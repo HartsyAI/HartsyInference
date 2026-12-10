@@ -18,8 +18,15 @@ public static unsafe class CheckpointConvertUtils
     /// <c>{p}.qkv.weight</c> and renames <c>to_out.0</c>, <c>norm_q</c> and <c>norm_k</c> to <c>out</c>, <c>q_norm</c> and
     /// <c>k_norm</c>, the fused layout <c>ZImageTransformer</c> loads. Every key ending in <c>.attention.to_q.weight</c> is
     /// fused, so pass a dictionary that holds only the transformer's layers. Quantized or mixed-dtype Q/K/V are refused here.</summary>
-    public static void FuseSplitAttention(Dictionary<string, Tensor> weights)
+    /// <param name="weights">The transformer's weights, rewritten in place.</param>
+    /// <param name="outputName">What the fused layout calls the output projection.</param>
+    /// <param name="queryNormName">What the fused layout calls the query norm.</param>
+    /// <param name="keyNormName">What the fused layout calls the key norm.</param>
+    /// <returns>The fused weights this allocated, for the caller to dispose.</returns>
+    public static IReadOnlyList<Tensor> FuseSplitAttention(Dictionary<string, Tensor> weights, string outputName = "out",
+        string queryNormName = "q_norm", string keyNormName = "k_norm")
     {
+        List<Tensor> created = new();
         List<string> qKeys = new();
         foreach (string key in weights.Keys)
             if (key.EndsWith(".attention.to_q.weight", StringComparison.Ordinal))
@@ -66,15 +73,17 @@ public static unsafe class CheckpointConvertUtils
             Buffer.MemoryCopy((void*)q.DataPointer, dst, fusedBytes, qBytes);
             Buffer.MemoryCopy((void*)k.DataPointer, dst + qBytes, fusedBytes - qBytes, kBytes);
             Buffer.MemoryCopy((void*)v.DataPointer, dst + qBytes + kBytes, fusedBytes - qBytes - kBytes, vBytes);
+            created.Add(fused);
             weights[prefix + "qkv.weight"] = fused;
             weights.Remove(qKey);
             weights.Remove(prefix + "to_k.weight");
             weights.Remove(prefix + "to_v.weight");
 
-            if (weights.Remove(prefix + "to_out.0.weight", out Tensor? outW)) weights[prefix + "out.weight"] = outW;
-            if (weights.Remove(prefix + "norm_q.weight", out Tensor? nq)) weights[prefix + "q_norm.weight"] = nq;
-            if (weights.Remove(prefix + "norm_k.weight", out Tensor? nk)) weights[prefix + "k_norm.weight"] = nk;
+            if (weights.Remove(prefix + "to_out.0.weight", out Tensor? outW)) weights[$"{prefix}{outputName}.weight"] = outW;
+            if (weights.Remove(prefix + "norm_q.weight", out Tensor? nq)) weights[$"{prefix}{queryNormName}.weight"] = nq;
+            if (weights.Remove(prefix + "norm_k.weight", out Tensor? nk)) weights[$"{prefix}{keyNormName}.weight"] = nk;
         }
+        return created;
     }
 
     // ── UNet Shared ──────────────────────────────────────────
@@ -989,12 +998,11 @@ public static unsafe class CheckpointConvertUtils
     /// <returns>A new dictionary without companion keys, with <c>Fp8ScaleFactor</c> populated on FP8 weights.</returns>
     /// <param name="residentNvfp4">Keep nvfp4 weights PACKED — relabelled <c>F4E2M1 [N, K]</c> with their scales on <see cref="Tensor.QuantInfo"/> — instead of unpacking them here. Opt-in, unlike int8: the eager path works and is what the CPU/Vulkan backends need, so only a caller that knows a CUDA backend will consume the weights should ask for it. AWQ layers carrying <c>pre_quant_scale</c> refuse and take the eager path regardless.</param>
     /// <param name="keepNvfp4Companions">Leave nvfp4 weights packed AND leave their <c>.weight_scale</c>/<c>.weight_scale_2</c> companions in the dictionary, for a consumer that dequantizes the format itself rather than reading <see cref="Tensor.QuantInfo"/>. Unlike <paramref name="residentNvfp4"/> this also covers AWQ layers, which is the point: <see cref="Tensor.QuantInfo"/> cannot express <c>pre_quant_scale</c>, so those layers have no resident representation and would otherwise be widened. Everything else — fp8, int8, NF4 — folds exactly as it does with this off.</param>
-    /// <param name="widenRowScaledFp8">Widen an E4M3 weight with one F32 scale per row to BF16. Off, such a weight is refused like any other non-scalar scale.</param>
     /// <param name="nvfp4DenseDType">With <paramref name="residentNvfp4"/>, the <see cref="QuantWeightInfo.DenseDType"/> each resident weight carries — the dtype it stands in for.</param>
     public static unsafe Dictionary<string, Tensor> ApplyFp8ScaledDequant(Dictionary<string, Tensor> source,
         bool nvfp4ToFp8 = false, bool residentNvfp4 = false, bool keepNvfp4Companions = false,
         Action<Tensor, Tensor>? onNvfp4Unpacked = null, DType? nvfp4DenseDType = null,
-        IReadOnlyDictionary<string, string>? fileMetadata = null, bool honourFullPrecisionPolicy = true, bool widenRowScaledFp8 = false)
+        IReadOnlyDictionary<string, string>? fileMetadata = null, bool honourFullPrecisionPolicy = true)
     {
         Lazy<HashSet<string>?> fileFullPrecision = new(() => Nvfp4LayoutNormalizer.FileLevelFullPrecisionLayers(fileMetadata));
         // W4A8/W6A8 layers decode to dense BF16 first: their .comfy_quant names a format the passes below do not
@@ -1090,22 +1098,23 @@ public static unsafe class CheckpointConvertUtils
                 // silently DROP the scale → the raw fp8 weight (±448) ran ~5× hot → the block activations exploded
                 // and every token collapsed to the dominant direction (the Wan-Animate checkerboard). Read the scalar
                 // as F32 for any real-valued scalar companion (F32 pass-through, else cast).
-                // A block/row scale is not a scalar: folding it away would run the raw fp8 weight unscaled.
+                // One F32 scale per row (Ideogram 4.6's fp8 release): no backend has an fp8 GEMM with row scales, so it widens here. The shape has to
+                // say so, [rows] or [rows, 1]: a grid of block scales can hold as many values as the weight has rows.
+                if (weightScales.TryGetValue(baseKey, out Tensor? rowScaleT) && rowScaleT.DType == DType.F32
+                    && kvp.Value.DType == DType.F8E4M3 && kvp.Value.Shape.Rank == 2
+                    && rowScaleT.ElementCount > 1 && rowScaleT.Shape[0] == kvp.Value.Shape[0]
+                    && (rowScaleT.Shape.Rank == 1 || (rowScaleT.Shape.Rank == 2 && rowScaleT.Shape[1] == 1)))
+                {
+                    result[key] = DequantFp8RowScaledToBf16(kvp.Value, rowScaleT);
+                    fp8RowScaled++;
+                    continue;
+                }
+                // A block scale is not a scalar: folding it away would run the raw fp8 weight unscaled.
                 if (weightScales.TryGetValue(baseKey, out Tensor? blockScaleT)
                     && blockScaleT.Shape.ElementCount > 1)
-                {
-                    // One scale per output row (BFL's fp8r). No backend GEMM takes fp8 row scales, so the weight is widened.
-                    if (widenRowScaledFp8 && blockScaleT.DType == DType.F32 && kvp.Value.DType == DType.F8E4M3 && kvp.Value.Shape.Rank == 2
-                        && blockScaleT.Shape[0] == kvp.Value.Shape[0] && blockScaleT.Shape.ElementCount == kvp.Value.Shape[0])
-                    {
-                        result[key] = DequantFp8RowsToBf16(kvp.Value, blockScaleT);
-                        fp8RowScaled++;
-                        continue;
-                    }
                     throw new HartsyInferenceException(
                         $"fp8 weight '{key}' has a non-scalar scale {blockScaleT.Shape}; only scalar scales fold into "
                         + "Fp8ScaleFactor. Bind block scales with QuantCompanionBinder instead of dropping them.");
-                }
                 if (weightScales.TryGetValue(baseKey, out Tensor? scaleT) && scaleT.Shape.ElementCount == 1
                     && (scaleT.DType == DType.F32 || scaleT.DType == DType.F16 || scaleT.DType == DType.BF16))
                 {
@@ -1176,7 +1185,7 @@ public static unsafe class CheckpointConvertUtils
             result[key] = kvp.Value;
         }
         if (fp8RowScaled > 0)
-            Logs.Info($"{fp8RowScaled} fp8 weights carry one scale per row; widened to BF16, so they take twice their file size.");
+            Logs.Info($"Fp8: widened {fp8RowScaled} weights with per-row scales to BF16 (2 bytes per parameter in host memory).");
         int nvfp4Total = nvfp4Resident + nvfp4Fp8 + nvfp4F16 + nvfp4Kept;
         if (nvfp4Total > 0)
         {
@@ -1189,12 +1198,36 @@ public static unsafe class CheckpointConvertUtils
         return result;
     }
 
-    /// <summary>An E4M3 weight <c>[rows, cols]</c> times its per-row scale, as BF16.</summary>
-    private static Tensor DequantFp8RowsToBf16(Tensor weight, Tensor rowScale)
+    /// <summary>An e4m3 weight <c>[rows, cols]</c> with one F32 scale per row as BF16, each value the BF16 product of the stored value and
+    /// the scale rounded to BF16, which is what the reference's <c>Fp8Linear</c> multiplies by on every call.</summary>
+    public static Tensor DequantFp8RowScaledToBf16(Tensor weight, Tensor rowScale)
     {
-        using Tensor grid = rowScale.Reshape(new TensorShape(weight.Shape[0], 1));
-        using Tensor values = Fp8BlockF32Codec.Dequantize(weight, grid, blockRows: 1, blockCols: checked((int)weight.Shape[1]));
-        return values.CastTo(DType.BF16);
+        ArgumentNullException.ThrowIfNull(weight);
+        ArgumentNullException.ThrowIfNull(rowScale);
+        long rows = weight.Shape[0], columns = weight.Shape[1];
+        if (weight.DType != DType.F8E4M3 || rowScale.DType != DType.F32 || rowScale.ElementCount != rows)
+            throw new ArgumentException($"Expected an F8_E4M3 matrix and {rows} F32 row scales; got {weight.DType.Name} and {rowScale.ElementCount} {rowScale.DType.Name}.");
+        float[] decoded = new float[256];
+        using (Tensor codes = new(new TensorShape(256), DType.F8E4M3))
+        {
+            Span<byte> bytes = codes.AsSpan<byte>();
+            for (int i = 0; i < 256; i++) bytes[i] = (byte)i;
+            using Tensor values = codes.CastTo(DType.F32);
+            values.AsReadOnlySpan<float>().CopyTo(decoded);
+        }
+        Tensor result = new(weight.Shape, DType.BF16);
+        nint source = (nint)weight.DataPointer, scales = (nint)rowScale.DataPointer, target = (nint)result.DataPointer;
+        CpuParallel.ForRanges(rows, 64, 1, (start, length) =>
+        {
+            for (long row = start; row < start + length; row++)
+            {
+                float scale = BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(((float*)scales)[row]));
+                byte* from = (byte*)source + row * columns;
+                ushort* to = (ushort*)target + row * columns;
+                for (long column = 0; column < columns; column++) to[column] = BFloat16Bits.FromFloat(decoded[from[column]] * scale);
+            }
+        });
+        return result;
     }
 
     /// <summary>The base names in <paramref name="source"/> that form a complete nvfp4 group: a U8 <c>.weight</c> with

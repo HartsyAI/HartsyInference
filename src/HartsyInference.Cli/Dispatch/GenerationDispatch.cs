@@ -1645,6 +1645,10 @@ public static class GenerationDispatch
         {
             extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsamplerPrecision] = upsamplerPrecision;
         }
+        if (parameters.GetStringOrNull("snapback") is { Length: > 0 } snapback)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.EditSnapback] = snapback;
+        }
         if (parameters.GetStringOrNull("reference-kv-cache") is { Length: > 0 } kvCache)
         {
             extra[HartsyInference.Engine.Features.RequestExtras.ReferenceKvCache] = kvCache;

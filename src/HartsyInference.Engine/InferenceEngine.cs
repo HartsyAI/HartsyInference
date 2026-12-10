@@ -564,6 +564,13 @@ public sealed class InferenceEngine : IInferenceEngine
         return recipe.InputLimitsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec));
     }
 
+    /// <summary>Why the recipe for <paramref name="spec"/> cannot run <paramref name="prompt"/>, or null when it can.</summary>
+    internal string? PromptRefusalFor(ModelSpec spec, string prompt)
+    {
+        IArchitectureRecipe recipe = ResolveRecipe(spec);
+        return recipe.PromptRefusalFor(RecipeResolution.ResolveVariant(recipe.Variants, spec), prompt);
+    }
+
     /// <summary>The weighting mechanism the recipe for <paramref name="spec"/> applies, resolved through the same
     /// registry lookup the construction path uses.</summary>
     internal Diffusion.Prompting.PromptWeightingMode PromptWeightingFor(ModelSpec spec)
@@ -588,9 +595,6 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <summary>The recipe registered for <paramref name="spec"/>.</summary>
     internal IArchitectureRecipe RecipeFor(ModelSpec spec) => ResolveRecipe(spec);
-
-    /// <summary>The output size <paramref name="request"/>'s own images call for (see <see cref="IArchitectureRecipe.OutputSizeFrom"/>).</summary>
-    internal (int Width, int Height)? OutputSizeFrom(ModelSpec spec, ImageRequest request) => ResolveRecipe(spec).OutputSizeFrom(request);
 
     /// <summary>The family id (catalog slug) that <paramref name="spec"/> resolves to, for diagnostics.</summary>
     internal static string FamilyIdFor(ModelSpec spec) => ResolveFamilyId(spec);

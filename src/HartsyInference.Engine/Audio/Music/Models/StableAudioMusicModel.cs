@@ -13,12 +13,11 @@ using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Audio;
 
-/// <summary>Stable Audio Open Small (<c>stabilityai/stable-audio-open-small</c>, via the ungated <c>FastVideo/stable-audio-open-small-Diffusers</c> repack) — T5-base prompt encode → rectified-flow DiT ping-pong denoise (8 steps, no CFG, ARC-distilled) → Oobleck VAE decode → 44.1 kHz stereo, up to ~11.89 s. DiT/VAE/timing-conditioner components are individually real-weight parity-verified (cosine 1.0 each); the composed pipeline is structurally wired but not yet validated end-to-end against a Python reference.</summary>
+/// <summary>Stable Audio Open Small (<c>stabilityai/stable-audio-open-small</c>, via the ungated <c>FastVideo/stable-audio-open-small-Diffusers</c> repack) — T5-base prompt encode → rectified-flow DiT ping-pong denoise (8 steps, no CFG, ARC-distilled) → Oobleck VAE decode → 44.1 kHz stereo, up to ~11.89 s.</summary>
 internal static class StableAudioMusicModel
 {
     private const string Repo = "FastVideo/stable-audio-open-small-Diffusers";
     private const string T5Repo = "google-t5/t5-base";
-    private const int T5MaxTokens = 64;
 
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
@@ -35,45 +34,30 @@ internal static class StableAudioMusicModel
         Task<string> t5Path = AudioModelCache.GetAsync(T5Repo, "model.safetensors", category: "music", ct: cancel);
         await Task.WhenAll(ditPath, vaePath, condPath, t5Path).ConfigureAwait(false);
 
-        StableAudioDitConfig config = StableAudioDitConfig.OpenSmall;
-
-        SafeTensorsLoader ditLoader = new();
+        SafeTensorsLoader ditLoader = new(), vaeLoader = new(), condLoader = new();
         ditLoader.Load(ditPath.Result);
-        StableAudioDit dit = new(config);
-        dit.LoadWeights(ditLoader.GetAllTensors());
-
-        SafeTensorsLoader vaeLoader = new();
         vaeLoader.Load(vaePath.Result);
-        OobleckConfig vaeConfig = OobleckConfig.StableAudioOpen;
-        Dictionary<string, Tensor> vaeWeights = OobleckKeyRemap.ToFlatSequentialLayout(vaeLoader.GetAllTensors(), vaeConfig);
-        OobleckVae vae = new(vaeConfig);
-        vae.LoadWeights(vaeWeights);
-
-        SafeTensorsLoader condLoader = new();
         condLoader.Load(condPath.Result);
-        StableAudioNumberEmbedder timing = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
-        timing.LoadWeights(condLoader.GetAllTensors(), "conditioners.seconds_total");
+        (StableAudioPipeline pipeline, StableAudioDit dit, _) = BuildSmall(
+            context.Backend, ditLoader.GetAllTensors(), vaeLoader.GetAllTensors(), condLoader.GetAllTensors());
+        StableAudioDitConfig config = dit.Config;
 
         SafeTensorsLoader t5Loader = new();
         t5Loader.Load(t5Path.Result);
         T5TextEncoder textEncoder = new(T5TextEncoderConfig.T5Base);
         textEncoder.LoadWeights(t5Loader.GetAllTensors());
-        T5Tokenizer tokenizer = new(maxLength: T5MaxTokens);
+        T5Tokenizer tokenizer = new(maxLength: config.PromptTokens);
 
-        StableAudioPipeline pipeline = new(context.Backend, dit, vae, timing, config);
         Logs.Info($"[Audio][Stable Audio] Loaded Open Small (44.1 kHz stereo, up to {config.MaxLatentTokens * (double)config.VaeDownsample / config.SampleRate:0.0}s).");
 
         MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            int[] promptIds = tokenizer.Encode(request.Prompt);
-            Tensor textEmbeds = textEncoder.Encode(device, [promptIds]);
-            device.Sync();
-            device.FreeWeights(textEncoder.EnumerateWeights());
+            Tensor textEmbeds = EncodePrompt(device, textEncoder, PromptIds(tokenizer, request.Prompt, config.PromptTokens));
             try
             {
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
-                    textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed);
+                    textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed, cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }
             finally
@@ -83,6 +67,20 @@ internal static class StableAudioMusicModel
         }
 
         return new MusicRunner(config.SampleRate, Synth, pipeline, dit, textEncoder, tokenizer, ditLoader, vaeLoader, condLoader, t5Loader);
+    }
+
+    /// <summary>Builds the Open Small pipeline from the diffusers-layout repack's three component files.</summary>
+    internal static (StableAudioPipeline Pipeline, StableAudioDit Dit, OobleckVae Vae) BuildSmall(IBackend backend,
+        IReadOnlyDictionary<string, Tensor> ditWeights, Dictionary<string, Tensor> vaeWeights, IReadOnlyDictionary<string, Tensor> condWeights)
+    {
+        StableAudioDitConfig config = StableAudioDitConfig.OpenSmall;
+        StableAudioDit dit = new(config);
+        dit.LoadWeights(ditWeights);
+        OobleckVae vae = new(OobleckConfig.StableAudioOpen);
+        vae.LoadWeights(OobleckKeyRemap.ToFlatSequentialLayout(vaeWeights, OobleckConfig.StableAudioOpen));
+        StableAudioNumberEmbedder timing = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
+        timing.LoadWeights(condWeights, "conditioners.seconds_total");
+        return (new StableAudioPipeline(backend, dit, vae, timing, config), dit, vae);
     }
 
     /// <summary>Comfy-Org's ungated copy of <c>stabilityai/stable-audio-open-1.0</c>'s <c>model.safetensors</c>, byte for byte
@@ -128,9 +126,7 @@ internal static class StableAudioMusicModel
         MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            Tensor textEmbeds = textEncoder.Encode(device, [PromptIds(tokenizer, request.Prompt, config.PromptTokens)]);
-            device.Sync();
-            device.FreeWeights(textEncoder.EnumerateWeights());
+            Tensor textEmbeds = EncodePrompt(device, textEncoder, PromptIds(tokenizer, request.Prompt, config.PromptTokens));
             try
             {
                 (float[] left, float[] right, int _, int _) = pipeline.GenerateVPrediction(
@@ -167,6 +163,21 @@ internal static class StableAudioMusicModel
         StableAudioNumberEmbedder start = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
         start.LoadWeights(all, "conditioner.conditioners.seconds_start");
         return (new StableAudioPipeline(backend, dit, vae, total, config, start), dit, vae);
+    }
+
+    /// <summary>The prompt's T5 states. The encoder's weights leave the device afterwards, also when the encode fails.</summary>
+    private static Tensor EncodePrompt(IBackend device, T5TextEncoder textEncoder, int[] promptIds)
+    {
+        try
+        {
+            Tensor states = textEncoder.Encode(device, [promptIds]);
+            device.Sync();
+            return states;
+        }
+        finally
+        {
+            device.FreeWeights(textEncoder.EnumerateWeights());
+        }
     }
 
     /// <summary>The prompt's T5 ids without padding: up to <paramref name="maxTokens"/> − 1 pieces, then EOS. The official

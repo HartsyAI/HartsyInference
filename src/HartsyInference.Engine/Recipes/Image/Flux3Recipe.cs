@@ -92,9 +92,6 @@ public sealed class Flux3Recipe : IArchitectureRecipe
     public IReadOnlyList<ImageData> ReferencesOf(ImageRequest request) => Flux3References.Collect(request);
 
     /// <inheritdoc/>
-    public (int Width, int Height)? OutputSizeFrom(ImageRequest request) => Flux3References.OutputSize(request);
-
-    /// <inheritdoc/>
     public bool Matches(string familyId) =>
         string.Equals(familyId, "flux3", StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "flux3-klein", StringComparison.OrdinalIgnoreCase)
@@ -111,7 +108,7 @@ public sealed class Flux3Recipe : IArchitectureRecipe
         try
         {
             CheckpointSource source = CheckpointSource.OpenShards(ShardSetDiscovery.Resolve(context.CheckpointPath),
-                CheckpointOpenOptions.ForNvfp4Consumer(context.Backend) with { WidenRowScaledFp8 = true });
+                CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
             owned.Add(source);
             CheckpointAttentionHints.Warn(source.Weights, "Flux3Recipe");
             Dictionary<string, Tensor> converted = Flux3CheckpointConverter.ConvertTransformer(source.Weights);

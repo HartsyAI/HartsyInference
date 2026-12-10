@@ -57,6 +57,11 @@ public interface IArchitectureRecipe
     /// even when its family weights; the default is the family-level <see cref="PromptWeighting"/>.</summary>
     Diffusion.Prompting.PromptWeightingMode PromptWeightingFor(ResolvedModelVariant? variant) => PromptWeighting;
 
+    /// <summary>Why <paramref name="variant"/> cannot run <paramref name="prompt"/> (a prompt tag its pipeline refuses), or null when it can.
+    /// Asked before a checkpoint loads, so such a tag costs nothing: a <c>&lt;segment:&gt;</c> pass otherwise fails only after the picture
+    /// it was to refine. The default refuses nothing.</summary>
+    string? PromptRefusalFor(ResolvedModelVariant? variant, string prompt) => null;
+
     /// <summary>This family's officially recommended sampling settings, used to fill the request tunables the caller
     /// left null. Every recipe declares its own; there is no generic fallback.</summary>
     ImageDefaults Defaults { get; }
@@ -69,11 +74,6 @@ public interface IArchitectureRecipe
 
     /// <summary>The official defaults for <paramref name="variant"/>; the default is the family-level <see cref="Defaults"/>.</summary>
     ImageDefaults DefaultsFor(ResolvedModelVariant? variant) => Defaults;
-
-    /// <summary>The output size <paramref name="request"/>'s own images call for when it names no size, or null to use the
-    /// family default. An edit model that repaints its reference returns the reference's size. The image service applies it
-    /// per side before the defaults, so a side the caller names is kept.</summary>
-    (int Width, int Height)? OutputSizeFrom(ImageRequest request) => null;
 
     /// <summary>The Hugging Face repository of this family's prompt upsampler, or null when it has none.</summary>
     string? PromptUpsamplerRepo => null;

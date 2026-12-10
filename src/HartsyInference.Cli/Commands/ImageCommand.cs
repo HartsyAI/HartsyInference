@@ -163,6 +163,11 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [Description("Path to an extra reference image for an edit family; repeatable. The init image is the first reference.")]
         public string[]? ReferenceImages { get; init; }
 
+        /// <summary>Whether an edit restores the pixels it did not change.</summary>
+        [CommandOption("--snapback")]
+        [Description("on (default): an edit restores the pixels it did not change from the first reference; off: the raw output. Ideogram 4.6 only.")]
+        public string? Snapback { get; init; }
+
         /// <summary>How edit references attend: cached keys/values (on) or in the live sequence (off).</summary>
         [CommandOption("--reference-kv-cache")]
         [Description("on (default): references attend through cached keys/values, ai-toolkit's kv_cache default; off: they ride "
@@ -394,6 +399,7 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         parameters.PutIfSet("iris-joint-depth", settings.IrisJointDepth);
         parameters.PutIfSet("prompt-upsampler", settings.PromptUpsampler);
         parameters.PutIfSet("prompt-upsampler-precision", settings.PromptUpsamplerPrecision);
+        parameters.PutIfSet("snapback", settings.Snapback);
         parameters.PutIfSet("reference-kv-cache", settings.ReferenceKvCache);
         parameters.PutIfSet("reference-max-pixels", settings.ReferenceMaxPixels);
         parameters.PutIfSet("reference-vision-pixels", settings.ReferenceVisionPixels);

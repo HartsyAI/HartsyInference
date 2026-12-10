@@ -68,7 +68,10 @@ public sealed class Qwen35VlGenerator
         int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
         (List<int> tokens, bool stopped) = Decode(_model, _tok, _backend, embeds, positions, nextPosition, seqLen, maxTokens, sampler, CancellationToken.None);
         int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
-        return new VisionGeneration(string.Concat(tokens.Select(token => PieceText(_tok, token, openId, closeId))), stopped);
+        return new VisionGeneration(string.Concat(tokens.Select(token => PieceText(_tok, token, openId, closeId))), stopped)
+        {
+            PromptTokens = seqLen, Tokens = tokens.Count,
+        };
     }
 
     /// <summary>Answers a rendered prompt that holds any number of images. <paramref name="ids"/> carries one
@@ -89,7 +92,7 @@ public sealed class Qwen35VlGenerator
         int[] positions = MRopePositions.Build(ids, imageTokenId, grids, out int nextPosition);
         (List<int> tokens, bool stopped) = Decode(model, tokenizer, backend, embeds, positions, nextPosition, ids.Length, maxTokens, sampler, cancel);
         // Decoded as one run: a character can be split over several tokens.
-        return new VisionGeneration(tokenizer.Decode(tokens), stopped);
+        return new VisionGeneration(tokenizer.Decode(tokens), stopped) { PromptTokens = ids.Length, Tokens = tokens.Count };
     }
 
     private static (List<int> Tokens, bool StoppedOnToken) Decode(Qwen35Model model, ILlmTokenizer tok, IBackend backend, Tensor embeds, int[] positions,

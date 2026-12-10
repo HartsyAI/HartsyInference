@@ -4,9 +4,11 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests.Shared;
@@ -425,9 +427,9 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>A checkpoint already quantized (an FP8 projection with a per-row scale) is refused by the conversion, which would otherwise widen
-    /// it and re-encode it without its scale, and by the as-stored load, which would cast it without its scale.</summary>
+    /// it and re-encode it without its scale. The as-stored load widens it with its scale.</summary>
     [Fact]
-    public void PreQuantizedCheckpoint_IsRefused()
+    public void PreQuantizedCheckpoint_IsRefusedByTheConversionAndWidenedByTheLoad()
     {
         (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43, fp8Projection: $"{Text}.layers.1.mlp.up_proj.weight");
         NotSupportedException converted = Assert.Throws<NotSupportedException>(() => Qwen3VlTextDecoder.Open(dir, config, _backend,
@@ -435,9 +437,12 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Assert.Contains("layers.1.mlp.up_proj.weight", converted.Message);
         Assert.Contains("Fp8Channel", converted.Message);
         Assert.False(File.Exists(Path.Combine(_root, "fp8.gguf")));
-        // The as-stored load refuses it too (the checkpoint reader will not drop a per-row scale; an FP8 tensor without one stops in Store).
-        Exception stored = Assert.ThrowsAny<Exception>(() => Qwen3VlTextDecoder.Open(dir, config, _backend));
-        Assert.Contains("layers.1.mlp.up_proj.weight", stored.Message);
+        using CheckpointSource source = CheckpointSource.OpenShards(Directory.GetFiles(dir, "*.safetensors"));
+        Tensor widened = source.Weights[$"{Text}.layers.1.mlp.up_proj.weight"];
+        Assert.Equal(DType.BF16, widened.DType);
+        // e4m3 code 0x40 is 2, so every weight is 2 times its row's scale of 0.01, rounded to BF16 on each step.
+        Assert.All(widened.AsReadOnlySpan<ushort>().ToArray(), bits => Assert.Equal(0.02f, BFloat16Bits.ToFloat(bits), 3));
+        using Qwen3VlTextDecoder stored = Qwen3VlTextDecoder.Open(dir, config, _backend);
     }
 
     /// <summary>A second open with the same cache path maps the file it finds (not rewritten, same logits); another block type on that path
@@ -550,11 +555,11 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
         if (fp8Projection is not null)
         {
-            // A compressed-tensors FP8 weight with a per-row scale, in a shard of its own (its values do not matter: the load must refuse it).
+            // A compressed-tensors FP8 weight with a per-row scale, in a shard of its own.
             Tensor plain = w[fp8Projection];
             w.Remove(fp8Projection);
             Tensor fp8 = Track(new Tensor(plain.Shape, DType.F8E4M3));
-            fp8.AsSpan<byte>().Clear();
+            fp8.AsSpan<byte>().Fill(0x40);
             Tensor scale = Track(new Tensor(new TensorShape(plain.Shape[0], 1), DType.F32));
             scale.AsSpan<float>().Fill(0.01f);
             SafeTensorsWriter.Save(Path.Combine(dir, "model-fp8.safetensors"),

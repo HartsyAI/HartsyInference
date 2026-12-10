@@ -30,6 +30,9 @@ public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer t
     private int _disposed;
 
     /// <inheritdoc/>
+    public (int Width, int Height)? DefaultSize(ImageRequest request) => Flux3References.OutputSize(request);
+
+    /// <inheritdoc/>
     public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
         CancellationToken cancel)
     {

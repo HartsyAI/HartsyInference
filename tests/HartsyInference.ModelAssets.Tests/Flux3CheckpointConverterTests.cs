@@ -136,9 +136,7 @@ public sealed class Flux3CheckpointConverterTests
             source["single_blocks.0.mlp_in.weight"].AsSpan<byte>().Fill(0x38);
             source["single_blocks.0.mlp_in.weight"].AsSpan<byte>()[3] = 0xC0;
             ((float[])[0.5f, 2f, 4f]).CopyTo(source["single_blocks.0.mlp_in.weight_scale"].AsSpan<float>());
-            // Only a caller that asks for it gets the widened weight.
-            Assert.Throws<HartsyInferenceException>(() => CheckpointConvertUtils.ApplyFp8ScaledDequant(source));
-            folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(source, widenRowScaledFp8: true);
+            folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(source);
             Assert.Equal(["single_blocks.0.mlp_in.weight"], folded.Keys);
             Tensor weight = folded["single_blocks.0.mlp_in.weight"];
             Assert.Equal(DType.BF16, weight.DType);
@@ -163,7 +161,7 @@ public sealed class Flux3CheckpointConverterTests
         };
         try
         {
-            Assert.Throws<HartsyInferenceException>(() => CheckpointConvertUtils.ApplyFp8ScaledDequant(source, widenRowScaledFp8: true));
+            Assert.Throws<HartsyInferenceException>(() => CheckpointConvertUtils.ApplyFp8ScaledDequant(source));
         }
         finally
         {
