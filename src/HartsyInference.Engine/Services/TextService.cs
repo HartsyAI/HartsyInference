@@ -1169,7 +1169,12 @@ public sealed partial class TextService : ITextService, IDisposable
             // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
             ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
             gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
-                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen, translator.Handle, cancel);
+                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen,
+                    ToToolSpecs(request.Tools), translator.Handle, cancel);
+            // A call the reply made ends the turn as a tool call, as on the text route; a forced tool keeps only its own calls.
+            IReadOnlyList<NativeToolCall> calls = request.ForceToolId is { Length: > 0 } forced ? [.. translator.Calls.Where(c => c.Name == forced)] : translator.Calls;
+            GenOutcome parsed = VisionOutcome(gen, reasoningOpen, sink);
+            return calls.Count == 0 ? parsed : parsed with { ToolCalls = calls, Stop = StopReason.ToolCall };
         }
         else if (slot.SsmModel is not null)
         {
@@ -3271,20 +3276,22 @@ public sealed partial class TextService : ITextService, IDisposable
         + "model's folder, as the catalog places it); none is loaded, so the image is refused rather than dropped. See the load log for why.";
 
     /// <summary>The conversation of a Qwen4 image request: the system prompt, every turn, and the one image as an <see cref="ImageBlock"/>
-    /// ahead of its turn's text. Tools and a second image are refused by name rather than dropped.</summary>
+    /// ahead of its turn's text, with tool calls and results as on the text route. A second image is refused by name rather than dropped.</summary>
     internal static IReadOnlyList<ChatMessage> Qwen4VisionMessages(TextRequest request)
     {
         int images = request.Messages.Sum(static m => m.Images?.Count ?? 0);
         if (images != 1)
             throw new NotSupportedException($"Qwen4 image input takes one image per request; this request carries {images}.");
-        if (request.Tools is { Count: > 0 })
-            throw new NotSupportedException("Qwen4 tool calls are not built on the image path; a request with an image and tools is refused by name.");
+        ValidateForcedTool(request);
         List<ChatMessage> messages = [];
-        if (!string.IsNullOrEmpty(request.SystemPrompt) && (request.Messages.Count == 0 || request.Messages[0].Role != TextRole.System))
-            messages.Add(ChatMessage.System(request.SystemPrompt));
+        bool ownSystem = request.Messages.Count > 0 && request.Messages[0].Role == TextRole.System;
+        if (!ownSystem && WithForceDirective(request.SystemPrompt, request.ForceToolId) is { Length: > 0 } system)
+            messages.Add(ChatMessage.System(system));
         foreach (TextMessage m in request.Messages)
         {
             ChatMessage message = ToChatMessage(m);
+            if (ownSystem && ReferenceEquals(m, request.Messages[0]))
+                message = message with { Content = WithForceDirective(message.Content, request.ForceToolId) ?? message.Content };
             if (m.Images is { Count: > 0 })
                 message = message with { Blocks = string.IsNullOrEmpty(m.Content) ? [new ImageBlock(0)] : [new ImageBlock(0), new TextBlock(m.Content)] };
             messages.Add(message);

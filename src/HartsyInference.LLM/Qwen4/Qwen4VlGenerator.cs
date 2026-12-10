@@ -59,11 +59,12 @@ public sealed class Qwen4VlGenerator
     /// <param name="maxTokens">The most tokens to generate.</param>
     /// <param name="sampling">The sampler settings.</param>
     /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
+    /// <param name="tools">The tools the model may call, rendered into the prompt by the same encoder as text; the reply's calls come out of its parser as events.</param>
     /// <param name="onEvent">Receives each reasoning and content delta as its token is decoded, from the reply parser the text route uses. The result holds the same texts whole.</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
     public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool? enableThinking, int? reasoningEffort, int maxTokens,
-        SamplingOptions sampling, out bool reasoningOpen, Action<ParsedEvent>? onEvent = null, CancellationToken cancel = default)
+        SamplingOptions sampling, out bool reasoningOpen, IReadOnlyList<ToolSpec>? tools = null, Action<ParsedEvent>? onEvent = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(messages);
@@ -72,7 +73,7 @@ public sealed class Qwen4VlGenerator
         int hidden = _model.Trunk.Config.HiddenSize;
         if (features.Hidden != hidden)
             throw new NotSupportedException($"The vision tower emits {features.Hidden}-wide rows; the Qwen4 trunk is {hidden} wide, so this mmproj is not its tower.");
-        EncodeOptions options = ChatTemplateEncoderAdapter.Options(addGenerationPrompt: true, enableThinking, tools: null, reasoningEffort)
+        EncodeOptions options = ChatTemplateEncoderAdapter.Options(addGenerationPrompt: true, enableThinking, tools, reasoningEffort)
             with { Images = [new ImageGrid(features.Grid.W, features.Grid.H)] };
         Qwen4ConversationEncoder encoder = new(_layout);
         EncodedConversation prompt = encoder.Encode(_tok, messages, options);
@@ -86,7 +87,7 @@ public sealed class Qwen4VlGenerator
         cancel.ThrowIfCancellationRequested();
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
         float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions);
-        IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools: null);
+        IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
         return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel);
     }
 
