@@ -21,6 +21,7 @@ public static class Conv2DKernels
         int padH,
         int padW)
     {
+        CpuF32Operands.Require(nameof(Conv2D), output, input, weight, bias);
         long N = input.Shape[0];
         long Cin = input.Shape[1];
         long H = input.Shape[2];
