@@ -32,7 +32,7 @@ internal static class Da3Catalog
     /// <summary>The single-view rows' ids.</summary>
     internal static readonly string[] SingleViewIds = [MonoLargeId, MetricLargeId];
 
-    // SMALL is Verified: the CPU F32 lane matches the official model and the CUDA F32 lane (RTX 3060) matches the CPU lane. BASE has CPU parity only, so it stays ValidationPending.
+    // SMALL, mono-large and metric-large are Verified: the CPU F32 lane matches the official model and the CUDA F32 lane (RTX 3060) matches the CPU lane. BASE has CPU parity only, so it stays ValidationPending.
 
     /// <summary>The SMALL row (ViT-S/14, 34.3M parameters).</summary>
     internal static CatalogEntry Small() =>
@@ -45,12 +45,12 @@ internal static class Da3Catalog
     /// <summary>The mono-large row (ViT-L/14, relative depth and sky).</summary>
     internal static CatalogEntry MonoLarge() =>
         SingleViewRow(MonoLargeId, "Mono Large (single-image relative depth and sky mask)", "DA3MONO-LARGE", "DA3-MONO-LARGE",
-            "7a799a7f95eb8d4c404c2ca8be3dc3276b350a417ddc4420db72ba850cc0e960", ModelStatus.ValidationPending);
+            "7a799a7f95eb8d4c404c2ca8be3dc3276b350a417ddc4420db72ba850cc0e960", ModelStatus.Verified);
 
     /// <summary>The metric-large row (ViT-L/14, canonical metric depth and sky).</summary>
     internal static CatalogEntry MetricLarge() =>
         SingleViewRow(MetricLargeId, "Metric Large (single-image metric depth with a focal length, and sky mask)", "DA3METRIC-LARGE", "DA3-METRIC-LARGE",
-            "bbea5b0b3ee389849cffa7ddae89de064a90abd2b055fc5aa99aac68db324776", ModelStatus.ValidationPending);
+            "bbea5b0b3ee389849cffa7ddae89de064a90abd2b055fc5aa99aac68db324776", ModelStatus.Verified);
 
     private static CatalogEntry Row(string id, string size, string backbone, string repoSize, string sha256, ModelStatus status) => new()
     {
