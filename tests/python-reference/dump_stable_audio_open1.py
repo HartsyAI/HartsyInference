@@ -118,6 +118,8 @@ def encode(args, tokenizer, t5, numbers):
     states = states * enc["attention_mask"].unsqueeze(-1).float()
     start = numbers["seconds_start"]([0.0], args.device)[0]
     total = numbers["seconds_total"]([args.seconds], args.device)[0]
+    # The mask is passed because upstream passes it; the DiT discards it (dit.py sets cross_attn_cond_mask = None), so the engine
+    # has none. The same holds for Open Small below.
     # ConditionedDiffusionModel.get_conditioning_inputs: cross-attention concatenates on the sequence, global on channels.
     cross = torch.cat([states, start, total], dim=1)
     mask = torch.cat([enc["attention_mask"].bool(), torch.ones(1, 2, dtype=torch.bool, device=args.device)], dim=1)

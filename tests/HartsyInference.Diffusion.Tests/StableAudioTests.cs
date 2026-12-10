@@ -18,11 +18,11 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>Stable Audio Open 1.0 against the official stable-audio-tools code (<c>tests/python-reference/dump_stable_audio_open1.py</c>):
-/// a tiny random model in the released structure as a unit test, and the released checkpoint stage by stage. The SDE noise is
+/// <summary>Stable Audio Open 1.0 and Open Small against the official stable-audio-tools code (<c>tests/python-reference/dump_stable_audio_open1.py</c>):
+/// tiny random models in the released structures as unit tests, and the released checkpoints stage by stage. The SDE noise is
 /// replayed, so the trajectory compares the sampler's arithmetic and not two random number generators.</summary>
 [Collection(DeviceMemoryCollection.Name)]
-public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
+public sealed class StableAudioTests(ITestOutputHelper output)
 {
     private const string Checkpoint = "HARTSY_STABLE_AUDIO_OPEN1", T5 = "HARTSY_STABLE_AUDIO_T5", Reference = "HARTSY_STABLE_AUDIO_OPEN1_REFERENCE";
     private const string SmallDit = "HARTSY_STABLE_AUDIO_SMALL_DIT", SmallReference = "HARTSY_STABLE_AUDIO_SMALL_REFERENCE";

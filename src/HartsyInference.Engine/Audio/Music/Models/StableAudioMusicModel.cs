@@ -53,9 +53,7 @@ internal static class StableAudioMusicModel
         MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            Tensor textEmbeds = textEncoder.Encode(device, [PromptIds(tokenizer, request.Prompt, config.PromptTokens)]);
-            device.Sync();
-            device.FreeWeights(textEncoder.EnumerateWeights());
+            Tensor textEmbeds = EncodePrompt(device, textEncoder, PromptIds(tokenizer, request.Prompt, config.PromptTokens));
             try
             {
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
@@ -128,9 +126,7 @@ internal static class StableAudioMusicModel
         MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            Tensor textEmbeds = textEncoder.Encode(device, [PromptIds(tokenizer, request.Prompt, config.PromptTokens)]);
-            device.Sync();
-            device.FreeWeights(textEncoder.EnumerateWeights());
+            Tensor textEmbeds = EncodePrompt(device, textEncoder, PromptIds(tokenizer, request.Prompt, config.PromptTokens));
             try
             {
                 (float[] left, float[] right, int _, int _) = pipeline.GenerateVPrediction(
@@ -167,6 +163,21 @@ internal static class StableAudioMusicModel
         StableAudioNumberEmbedder start = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
         start.LoadWeights(all, "conditioner.conditioners.seconds_start");
         return (new StableAudioPipeline(backend, dit, vae, total, config, start), dit, vae);
+    }
+
+    /// <summary>The prompt's T5 states. The encoder's weights leave the device afterwards, also when the encode fails.</summary>
+    private static Tensor EncodePrompt(IBackend device, T5TextEncoder textEncoder, int[] promptIds)
+    {
+        try
+        {
+            Tensor states = textEncoder.Encode(device, [promptIds]);
+            device.Sync();
+            return states;
+        }
+        finally
+        {
+            device.FreeWeights(textEncoder.EnumerateWeights());
+        }
     }
 
     /// <summary>The prompt's T5 ids without padding: up to <paramref name="maxTokens"/> − 1 pieces, then EOS. The official

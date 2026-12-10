@@ -67,6 +67,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfLessThan(steps, 1); // with no step the caller would get its own noise back to dispose
         (Tensor condTokens, Tensor globalCond) = BuildConditioning(textEmbeds, 0, duration);
         using Tensor ownedCond = condTokens, ownedGlobal = globalCond;
         StableAudioPingPongScheduler scheduler = new();
