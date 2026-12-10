@@ -1,4 +1,4 @@
-# Model Parity Verification — master checklist
+**Release CLI on the same card** (`hartsy vision -b cuda`, cold process, model load and the PNG/result writes included, a 641x475 crop of `docs/Research/images/world-viewer-w-held.jpg` processed at about 504x374, three runs per model under the GPU lock): the first run of each took 13.2 s (mono) and 11.9 s (metric, with `--focal-px 600`) while the checkpoint was read from disk, the next two 3.2 s and 3.3 s (mono) and 2.7 s and 3.2 s (metric). Peak `nvidia-smi` device memory, sampled every 25 ms, was 1472 MiB against a 1010 MiB idle baseline (462 MiB more), the same in all six runs. That figure is device-wide as `nvidia-smi` reports it, not the engine's own allocator count. Not run: Vulkan, images larger than 252x336 in the parity test. |# Model Parity Verification — master checklist
 
 > One living checklist for **every** model HartsyInference targets (all modalities), tracking the
 > **numerical parity verification loop**: load the real checkpoint → dump a reference from the upstream
