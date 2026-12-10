@@ -1198,9 +1198,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     // a capture-time cuMemAllocAsync becomes a GRAPH-OWNED allocation whose lifetime dies with the graph,
     // which must not back a pointer this class caches (callers fall back to transient per-call buffers in
     // that case; in practice the pre-capture warm-up forward pass sizes both buffers to their maximum
-    // before any capture begins, so the fallback never fires on the graph path).
-    private ulong _dp4aScratch;
-    private nuint _dp4aScratchBytes;
+    // before any capture begins, so the fallback never fires on the graph path). A graph leases the dp4a buffer it
+    // baked, so a later, larger eager call retires it instead of freeing it under the graph.
+    private readonly HighWaterWorkspace _dp4aWorkspace = new(static bytes => GpuTransferHelper.AllocateDevice((nuint)bytes),
+        GpuTransferHelper.FreeDevice);
     private ulong _argmaxScratch;
     private ulong _ssmDeltaScratch;
     private nuint _ssmDeltaScratchBytes;
@@ -1213,15 +1214,26 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return status != 0;   // CU_STREAM_CAPTURE_STATUS_NONE = 0
     }
 
-    /// <summary>Returns the persistent dp4a scratch grown to at least <paramref name="bytes"/>, or 0 mid-capture (use transient buffers).</summary>
+    /// <summary>Returns the persistent dp4a scratch grown to at least <paramref name="bytes"/>, or 0 mid-capture or when that
+    /// size did not fit (use transient buffers). The graph being captured leases the buffer it is handed.</summary>
     private ulong EnsureDp4aScratch(nuint bytes)
     {
-        if (bytes <= _dp4aScratchBytes) return _dp4aScratch;
-        if (StreamIsCapturing()) return 0;
-        if (_dp4aScratch != 0) GpuTransferHelper.FreeDevice(_dp4aScratch);
-        _dp4aScratch = GpuTransferHelper.AllocateDevice(bytes);
-        _dp4aScratchBytes = bytes;
-        return _dp4aScratch;
+        ulong scratch = _dp4aWorkspace.Use((long)bytes, CapturingGraph);
+        if (scratch != 0 || StreamIsCapturing()) return scratch;
+        return _dp4aWorkspace.Grow((long)bytes);
+    }
+
+    /// <summary>Bytes the dp4a scratch holds now.</summary>
+    internal long Dp4aScratchBytes => _dp4aWorkspace.Bytes;
+
+    /// <summary>Bytes of earlier dp4a scratch buffers kept alive because a captured graph still replays into them.</summary>
+    internal long Dp4aScratchRetainedBytes
+    {
+        get
+        {
+            using OpScope _op = EnterOp();
+            return _dp4aWorkspace.RetainedBytes;
+        }
     }
 
     /// <summary>Opt-in: mixed bf16/f32 GEMMs at F32 precision (cast bf16 weight UP, not truncate activation). Default <c>false</c>.</summary>
@@ -4143,7 +4155,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Every persistent leased workspace of this backend: the one place a new one is added, so graph release,
     /// the activations-freeing release and teardown cover it.</summary>
-    private HighWaterWorkspace[] Workspaces => [_int8V2Workspace, _decodePartials];
+    private HighWaterWorkspace[] Workspaces => [_int8V2Workspace, _decodePartials, _dp4aWorkspace];
 
     /// <summary>Drops the workspace leases of a graph that was disposed, reset or never finished capturing. While the
     /// stream still captures (an abort or end-capture that failed) the leases stay: a free issued now would be recorded
@@ -8686,17 +8698,20 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // memory-node overhead on sub-2B models). Arena buffers persist for the backend's lifetime, so
         // captured pointers stay valid across replays; overflow falls back to pool nodes (correct, slower).
         _capturingGraph = graph;
+        // Thread-local: this thread's own unsafe calls still fail the capture, but another thread's (a second backend or
+        // device allocating or freeing, outside this backend's op lock) are not refused process-wide as in global mode.
+        const int mode = CudaDriverApi.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
         try
         {
             if (EngineKnobs.GraphArena.Value)
             {
                 graph.ArenaBase = GpuTransferHelper.BeginGraphArena();
-                try { graph.Capture(recordWork); }
+                try { graph.Capture(recordWork, mode); }
                 finally { GpuTransferHelper.EndGraphArena(); }
             }
             else
             {
-                graph.Capture(recordWork);
+                graph.Capture(recordWork, mode);
             }
         }
         catch
@@ -9721,9 +9736,6 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (_stream is not null) Attempt("compute-stream drain", _stream.Synchronize);
             if (_uploadStream is not null) Attempt("upload-stream drain", _uploadStream.Synchronize);
 
-            ulong dp4aScratch = _dp4aScratch;
-            _dp4aScratch = 0;
-            _dp4aScratchBytes = 0;
             ulong argmaxScratch = _argmaxScratch;
             _argmaxScratch = 0;
             ulong ssmScratch = _ssmDeltaScratch;
@@ -9732,7 +9744,6 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             ulong[] workspaceBuffers = [.. Workspaces.SelectMany(static workspace => workspace.Detach())];
             if (state is not null)
             {
-                if (dp4aScratch != 0) Attempt("dp4a scratch", () => GpuTransferHelper.FreeDevice(state, dp4aScratch));
                 foreach (ulong workspaceBuffer in workspaceBuffers)
                     Attempt("persistent workspace", () => GpuTransferHelper.FreeDevice(state, workspaceBuffer));
                 if (argmaxScratch != 0) Attempt("argmax scratch", () => GpuTransferHelper.FreeDevice(state, argmaxScratch));
