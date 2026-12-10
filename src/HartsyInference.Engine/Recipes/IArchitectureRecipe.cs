@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Metadata;
 
@@ -66,6 +67,11 @@ public interface IArchitectureRecipe
 
     /// <summary>The official defaults for <paramref name="variant"/>; the default is the family-level <see cref="Defaults"/>.</summary>
     ImageDefaults DefaultsFor(ResolvedModelVariant? variant) => Defaults;
+
+    /// <summary>The output size <paramref name="request"/>'s own images call for when it names no size, or null to use the
+    /// family default. An edit model that repaints its reference returns the reference's size. The image service applies it
+    /// per side before the defaults, so a side the caller names is kept.</summary>
+    (int Width, int Height)? OutputSizeFrom(ImageRequest request) => null;
 
     /// <summary>What shapes this family's prompt text: encoder kinds, format, negative handling and what the prompt may
     /// carry. Declared only from a reviewed prompting guide (or the recipe's own encoder construction); the default

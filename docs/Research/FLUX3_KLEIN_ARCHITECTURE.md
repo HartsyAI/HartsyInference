@@ -25,14 +25,14 @@ agree too.
 |---|---|---|---|---|
 | 1 | Schedule shift | 16.0 since 2026-10-17 (62e90b9, "minor inference param change"); 6.93 at release | 6.93, as ComfyUI and diffusers still have | Real-weight A/B, then pick the default; a request's sigma shift already overrides it |
 | 2 | Base defaults | 50 steps; CFG 4 in the code and README, 3.5 on the card | 25 steps, CFG 3.5 (ComfyUI template) | Decide with the A/B in row 1 |
-| 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | Port `reference_canvas` and `prepare_reference` |
-| 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | Port `prepare_multi_reference` |
-| 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | Extend `LayoutPromptBuilder` |
+| 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | **Done:** `Flux3References`, byte-equal to BFL |
+| 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | **Done:** `Flux3References`, byte-equal to BFL |
+| 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | **Done:** a table written at the end of the prompt is read as BFL reads it and kept as typed |
 | 6 | Prompt upsampler | On by default; BFL says not to use the model without it | None; prompts go in as typed | Own phase, below |
-| 7 | VAE BatchNorm epsilon | 1e-4 (also ComfyUI and diffusers) | 1e-5 | One-line fix. About 1.5e-5 relative with the real statistics, so not visible |
+| 7 | VAE BatchNorm epsilon | 1e-4 (also ComfyUI and diffusers) | 1e-5 | **Done.** About 1.5e-5 relative with the real statistics, so not visible |
 | 8 | Low VRAM | n/a | The DiT is all-resident; it is not an `IStreamableDenoiser` | Block streaming through `BlockStreamingScope` |
-| 9 | Weight layouts | Root single file, `transformer/` diffusers shards, `variants/fp8r`, `variants/nvfp4` | Diffusers names are refused by the converter; `fp8r` is refused because its `weight_scale` has one value per row | Map diffusers names through `Flux3KeyNames`; fold per-row FP8 scales |
-| 10 | Catalog and names | "Klein" is the distilled build and "Klein Base" the undistilled one; files are `flux3-image-klein[-base]-*` | "FLUX.3 Klein" is the undistilled build; no transformer asset; comments name `_sd_` files | Rename, add catalog entries |
+| 9 | Weight layouts | Root single file, `transformer/` diffusers shards, `variants/fp8r`, `variants/nvfp4` | Diffusers names are refused by the converter; `fp8r` is refused because its `weight_scale` has one value per row | **Done:** any shard of a diffusers `transformer/` folder loads; `fp8r` loads widened to BF16, so it saves no memory |
+| 10 | Catalog and names | "Klein" is the distilled build and "Klein Base" the undistilled one; files are `flux3-image-klein[-base]-*` | "FLUX.3 Klein" is the undistilled build; no transformer asset; comments name `_sd_` files | **Done:** `flux3` is Klein, `flux3-klein-base` is Klein Base, both int8 with pinned hashes |
 | 11 | Timestep dtype | Times are held and embedded in BF16 | F32 | Keep. It explains part of any real-weight difference |
 | 12 | Noise | Drawn as `[tokens, 128]`, rounded to BF16 | Drawn as `[1, 128, H, W]` | Parity runs feed saved noise; equal seeds do not mean equal noise |
 | 13 | Prompt guide | n/a | The recipe points at `docs/prompting/flux-3.md`; the repo has no `docs/prompting` folder | Affects every recipe; reported, not fixed here |
@@ -176,5 +176,7 @@ On 2026-12-09 BFL's Hugging Face page lists no FLUX 3 Dev or other larger FLUX 3
 ## Engine mapping
 
 Family id `flux3`; variants `base` and `distilled` (structural on `ref_time_in`). Open items are in the gap analysis above.
-Two from the original port are still unchecked: the nvfp4 128-row tile alignment of a fused `qkv`, and Lanczos against the
-engine's antialiased bicubic for reference resizing.
+One from the original port is still unchecked: the nvfp4 128-row tile alignment of a fused `qkv`.
+
+The engine column above describes the state before this series; the plan column says what has changed since. An edit that names
+no size now takes its first reference's (`IArchitectureRecipe.OutputSizeFrom`).

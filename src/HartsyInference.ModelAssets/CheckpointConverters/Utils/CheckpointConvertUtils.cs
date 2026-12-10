@@ -1054,7 +1054,7 @@ public static unsafe class CheckpointConvertUtils
 
         // Which way each nvfp4 group went, reported once below: the native block-scaled GEMM can only ever see a
         // group that stayed resident, so "the knob was on and nothing engaged" is usually answered right here.
-        int nvfp4Resident = 0, nvfp4Fp8 = 0, nvfp4F16 = 0, nvfp4Kept = 0;
+        int nvfp4Resident = 0, nvfp4Fp8 = 0, nvfp4F16 = 0, nvfp4Kept = 0, fp8RowScaled = 0;
 
         Dictionary<string, Tensor> result = new(source.Count);
         foreach (KeyValuePair<string, Tensor> kvp in source)
@@ -1092,9 +1092,19 @@ public static unsafe class CheckpointConvertUtils
                 // A block/row scale is not a scalar: folding it away would run the raw fp8 weight unscaled.
                 if (weightScales.TryGetValue(baseKey, out Tensor? blockScaleT)
                     && blockScaleT.Shape.ElementCount > 1)
+                {
+                    // One scale per output row (BFL's fp8r). No backend GEMM takes fp8 row scales, so the weight is widened.
+                    if (blockScaleT.DType == DType.F32 && kvp.Value.DType == DType.F8E4M3 && kvp.Value.Shape.Rank == 2
+                        && blockScaleT.Shape.ElementCount == kvp.Value.Shape[0])
+                    {
+                        result[key] = DequantFp8RowsToBf16(kvp.Value, blockScaleT);
+                        fp8RowScaled++;
+                        continue;
+                    }
                     throw new HartsyInferenceException(
                         $"fp8 weight '{key}' has a non-scalar scale {blockScaleT.Shape}; only scalar scales fold into "
                         + "Fp8ScaleFactor. Bind block scales with QuantCompanionBinder instead of dropping them.");
+                }
                 if (weightScales.TryGetValue(baseKey, out Tensor? scaleT) && scaleT.Shape.ElementCount == 1
                     && (scaleT.DType == DType.F32 || scaleT.DType == DType.F16 || scaleT.DType == DType.BF16))
                 {
@@ -1164,6 +1174,8 @@ public static unsafe class CheckpointConvertUtils
 
             result[key] = kvp.Value;
         }
+        if (fp8RowScaled > 0)
+            Logs.Info($"{fp8RowScaled} fp8 weights carry one scale per row; widened to BF16, so they take twice their file size.");
         int nvfp4Total = nvfp4Resident + nvfp4Fp8 + nvfp4F16 + nvfp4Kept;
         if (nvfp4Total > 0)
         {
@@ -1174,6 +1186,14 @@ public static unsafe class CheckpointConvertUtils
                       + "checkpoint at all — CheckpointOpenOptions.ResidentNvfp4 is what leaves them packed."));
         }
         return result;
+    }
+
+    /// <summary>An E4M3 weight <c>[rows, cols]</c> times its per-row scale, as BF16.</summary>
+    private static Tensor DequantFp8RowsToBf16(Tensor weight, Tensor rowScale)
+    {
+        using Tensor grid = rowScale.Reshape(new TensorShape(weight.Shape[0], 1));
+        using Tensor values = Fp8BlockF32Codec.Dequantize(weight, grid, blockRows: 1, blockCols: checked((int)weight.Shape[1]));
+        return values.CastTo(DType.BF16);
     }
 
     /// <summary>The base names in <paramref name="source"/> that form a complete nvfp4 group: a U8 <c>.weight</c> with

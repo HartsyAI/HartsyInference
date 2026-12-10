@@ -586,6 +586,9 @@ public sealed class InferenceEngine : IInferenceEngine
         return recipe.DefaultsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec));
     }
 
+    /// <summary>The output size <paramref name="request"/>'s own images call for (see <see cref="IArchitectureRecipe.OutputSizeFrom"/>).</summary>
+    internal (int Width, int Height)? OutputSizeFrom(ModelSpec spec, ImageRequest request) => ResolveRecipe(spec).OutputSizeFrom(request);
+
     /// <summary>The family id (catalog slug) that <paramref name="spec"/> resolves to, for diagnostics.</summary>
     internal static string FamilyIdFor(ModelSpec spec) => ResolveFamilyId(spec);
 

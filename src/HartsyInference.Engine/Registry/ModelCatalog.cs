@@ -1452,16 +1452,31 @@ public static class ModelCatalog
                     SideModels.Flux2Vae,
                 ],
             },
+            // FLUX.3 Klein. BFL's repository is gated: accept the FLUX Kommunity License on its page and set HF_TOKEN.
+            // Licence: non-commercial, plus commercial use of outputs below US$5M revenue with content filters or output review.
+            // Not CliDrivable yet: nothing here has run on real weights.
             new CatalogEntry
             {
-                Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, flow-matching",
-                Status = vp,
-                // Not CliDrivable yet: the transformer lives in BFL's gated flux-3-image-klein-comfy repository (accept the
-                // FLUX Kommunity License), whose file layout is pinned once a real-weight run reads it — pass the full
-                // (flux3_image_klein_*) or step-distilled (flux3_image_klein_sd_*) file with --model-path until then.
-                CliDrivable = false,
+                Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, 16-step flow map",
+                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
                 Assets = new ModelAsset[]
                 {
+                    new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-int8-convrot.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2" },
+                    SideModels.Qwen3VL_4B,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "flux3-klein-base", Modality = img, DisplayName = "FLUX.3 Klein Base", Architecture = "per-mode + joint DiT, flow-matching",
+                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-base-int8-convrot.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92" },
                     SideModels.Qwen3VL_4B,
                     SideModels.Flux2Vae,
                 },

@@ -37,7 +37,7 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
 
     /// <summary>Creates the pipeline; <paramref name="vaeEncoder"/> is required for img2img, inpaint and references.</summary>
     public Flux3Pipeline(IBackend backend, LlamaStyleEncoder textEncoder, Flux3Transformer transformer, VaeDecoder vaeDecoder,
-        VaeEncoder? vaeEncoder, Tensor bnMean, Tensor bnVar, float bnEps = 1e-5f)
+        VaeEncoder? vaeEncoder, Tensor bnMean, Tensor bnVar, float bnEps = 1e-4f)
         : base(backend)
     {
         ArgumentNullException.ThrowIfNull(textEncoder);

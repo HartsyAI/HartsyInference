@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.CheckpointConverters;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.Registry;
 using Xunit;
 
@@ -105,6 +106,36 @@ public sealed class Flux3CheckpointConverterTests
             new Dictionary<string, Tensor> { ["single_blocks.0.mlp_in.weight_scale"] = tensor }));
     }
 
+    /// <summary>BFL's <c>variants/fp8r</c> file: E4M3 weights with one F32 scale per output row, folded on open.</summary>
+    [Fact]
+    public void Fp8RowScale_WidensEachRowByItsOwnScale()
+    {
+        Dictionary<string, Tensor> source = new Dictionary<string, Tensor>
+        {
+            ["single_blocks.0.mlp_in.weight"] = new Tensor(new TensorShape(3, 2), DType.F8E4M3),
+            ["single_blocks.0.mlp_in.weight_scale"] = new Tensor(new TensorShape(3), DType.F32),
+        };
+        Dictionary<string, Tensor>? folded = null;
+        try
+        {
+            // 0x38 is 1.0 and 0xC0 is -2.0 in E4M3.
+            source["single_blocks.0.mlp_in.weight"].AsSpan<byte>().Fill(0x38);
+            source["single_blocks.0.mlp_in.weight"].AsSpan<byte>()[3] = 0xC0;
+            ((float[])[0.5f, 2f, 4f]).CopyTo(source["single_blocks.0.mlp_in.weight_scale"].AsSpan<float>());
+            folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(source);
+            Assert.Equal(["single_blocks.0.mlp_in.weight"], folded.Keys);
+            Tensor weight = folded["single_blocks.0.mlp_in.weight"];
+            Assert.Equal(DType.BF16, weight.DType);
+            using Tensor values = weight.CastTo(DType.F32);
+            Assert.Equal([0.5f, 0.5f, 2f, -4f, 4f, 4f], values.AsSpan<float>().ToArray());
+        }
+        finally
+        {
+            DisposeAll(source);
+            if (folded is not null) DisposeAll(folded);
+        }
+    }
+
     [Fact]
     public void Detector_RoutesFlux3_AndNotFlux1OrFlux2()
     {
@@ -116,6 +147,8 @@ public sealed class Flux3CheckpointConverterTests
         ];
         Assert.Equal(ModelArchitecture.Flux3, ModelArchitectureDetector.Detect(keys));
         Assert.True(Flux3CheckpointConverter.MatchesByKeys(keys));
+        Assert.Equal(ModelArchitecture.Flux3, ModelArchitectureDetector.Detect(
+            ["mode_blocks.image.0.attn.to_out.0.weight", "single_stream_modulations.txt.linear.weight", "single_transformer_blocks.0.attn.to_q.weight"]));
         Assert.False(Flux3CheckpointConverter.MatchesByKeys(["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight"]));
     }
 
