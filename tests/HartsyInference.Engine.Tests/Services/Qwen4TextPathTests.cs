@@ -321,7 +321,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
-    public void DemandReader_Qwen4_KeepsStateOnTheHost_AndOffersSplitOffload()
+    public void DemandReader_Qwen4_ChargesDeviceKvForAttentionLayersOnly_AndOffersSplitOffload()
     {
         // The qwen4exp header keys: hyper_connection.count marks the gated residual, whose width the prefill charge must see.
         long? Qwen4Keys(string key) => key switch
@@ -342,13 +342,71 @@ public sealed class Qwen4TextPathTests : IDisposable
         };
         TextTensorInfo expert = new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256);
         TextTensorInfo dense = new("blk.0.attn_q.weight", DType.F32, 256 * 256);
+        // Block 3 is the one full-attention layer; blocks 0-2 are Gated DeltaNet layers, whose state stays on the host.
+        TextTensorInfo key = new("blk.3.attn_k.weight", DType.F32, 64 * 256);
 
-        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader([expert, dense], Qwen4Keys,
-            contextTokens: 1024, includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader([expert, dense, key], Qwen4Keys,
+            contextTokens: 1024, includeRedundantSplits: false, kvF16: true);
 
         Assert.True(demand.SplitExpertOffload);
-        Assert.Equal(0, demand.KvBytesPerToken);
+        // One layer, 2 KV heads x 32 head dim, an F32 key and value row each (the cache is F32 whatever kvF16 says).
+        Assert.Equal(2 * 2 * 32 * 4, demand.KvBytesPerToken);
         Assert.True(demand.PrefillBytesPerToken > 0);
+    }
+
+    /// <summary>The 35B-A3B shape: 40 trunk blocks, 10 of them full attention, 2 KV heads of 256, plus one draft block that is never run.
+    /// Its device K/V cache costs 40 KiB a token, 320 MiB at the planner's 8,192-token floor, and an offload plan's expert cache gives up
+    /// exactly that.</summary>
+    [Fact]
+    public void DemandReader_Qwen4_RealShape_ReservesTheAttentionKvCache_FromTheExpertCache()
+    {
+        long? Keys(string key) => key switch
+        {
+            "block_count" => 41,
+            "nextn_predict_layers" => 1,
+            "embedding_length" => 2048,
+            "attention.head_count" => 16,
+            "attention.head_count_kv" => 2,
+            "attention.key_length" => 256,
+            "attention.value_length" => 256,
+            "expert_count" => 256,
+            "expert_used_count" => 8,
+            "expert_feed_forward_length" => 512,
+            "hyper_connection.count" => 4,
+            _ => null,
+        };
+        List<TextTensorInfo> tensors = [new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 60L << 30), new("blk.0.attn_qkv_gate.weight", DType.Q8_0, 2L << 30)];
+        for (int layer = 3; layer < 40; layer += 4) tensors.Add(new($"blk.{layer}.attn_k.weight", DType.Q8_0, 512L * 2048));
+        tensors.Add(new("blk.40.attn_k.weight", DType.Q8_0, 512L * 2048));   // the draft block
+
+        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: TextPlacementPlanner.MinContextTokens,
+            includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand hostKv = demand with { KvBytesPerToken = 0 };
+        TextPlacementDevice card = new("cuda:0", 24 * Gib);
+        TextPlacement withKv = TextPlacementPlanner.Plan(demand, [card], hostFreeBytes: 64 * Gib, TextPlacementMode.Offload);
+        TextPlacement withoutKv = TextPlacementPlanner.Plan(hostKv, [card], hostFreeBytes: 64 * Gib, TextPlacementMode.Offload);
+
+        Assert.Equal(10 * 2 * 2 * 256 * 4, demand.KvBytesPerToken);
+        Assert.Equal(335_544_320L, demand.KvBytes);
+        Assert.True(withKv.Feasible, withKv.Reason);
+        Assert.Equal(demand.KvBytes, withoutKv.ExpertBudgetBytes - withKv.ExpertBudgetBytes);
+        // A longer request reserves proportionally more.
+        Assert.Equal(4 * demand.KvBytes, (demand with { ContextTokens = 4 * TextPlacementPlanner.MinContextTokens }).KvBytes);
+    }
+
+    [Fact]
+    public void KvSplit_Qwen4_ChargesEachFullAttentionLayerInItsOwnStage()
+    {
+        GgufTensorDescriptor[] descriptors =
+        [
+            Descriptor("blk.0.attn_qkv_gate.weight", DType.Q8_0, 64, 64),
+            Descriptor("blk.1.attn_k.weight", DType.Q8_0, 64, 64),
+            Descriptor("blk.3.attn_k.weight", DType.Q8_0, 64, 64),
+            Descriptor("blk.4.attn_k.weight", DType.Q8_0, 64, 64),   // a draft block past the 4 trunk layers
+            Descriptor("blk.3.attn_q.weight", DType.Q8_0, 64, 64),
+        ];
+
+        Assert.Equal([0L, 100L, 0L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100));
     }
 
     /// <summary>A qwen4exp-shaped demand: dense and routed-expert bytes, a layer count, and the split-offload capability the reader sets.</summary>

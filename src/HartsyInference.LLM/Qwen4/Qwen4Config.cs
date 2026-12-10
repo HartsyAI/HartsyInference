@@ -13,6 +13,10 @@ public sealed record Qwen4Config
     /// <summary>The PLE head count for an n-gram order and heads per order: <c>(ngram_size - 1) * heads_per_ngram</c>.</summary>
     public static int PleHeadsOf(int ngramSize, int headsPerNgram) => (ngramSize - 1) * headsPerNgram;
 
+    /// <summary>Device bytes one token adds to a full-attention layer's cache (<c>Qwen4AttentionCache</c>): an F32 key row and an F32
+    /// value row, each <paramref name="kvHeads"/> × <paramref name="headDim"/>.</summary>
+    public static long AttentionCacheBytesPerToken(long kvHeads, long headDim) => 2 * kvHeads * headDim * sizeof(float);
+
     /// <summary>The PLE layer's heads. Each writes one table row of <c>PleEmbedDim / PleHeads</c> values into the embedding.</summary>
     public int PleHeads => PleHeadsOf(NgramSize, HeadsPerNgram);
 

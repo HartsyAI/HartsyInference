@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
 using Xunit;
 
@@ -47,6 +48,35 @@ public sealed class Qwen4CachedDecodeTests
         using Qwen4DecodeState fresh = model.NewState();
         float[] again = model.Advance(fresh, ids[..20], null);
         AssertClose(model.Hidden(ids[..20]), again, 20, Tolerance);
+    }
+
+    /// <summary>The placement planner charges <see cref="Qwen4Config.AttentionCacheBytesPerToken"/> per token for each full-attention layer;
+    /// that must be what the attention cache allocates per row, and the Gated DeltaNet layers must have no such cache.</summary>
+    [Fact]
+    public void Cpu_AttentionCache_BytesPerRow_MatchThePlannerCharge()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        using Qwen4DecodeState st = model.NewState();
+        model.Advance(st, ids[..10], null);
+        model.Advance(st, ids[10..11], null);
+
+        long perToken = Qwen4Config.AttentionCacheBytesPerToken(model.Config.NumKvHeads, model.Config.HeadDim);
+        int attention = 0;
+        for (int i = 0; i < st.Layers.Length; i++)
+        {
+            Qwen4AttentionCache? cache = st.Layers[i].Attention;
+            Assert.Equal(model.Config.IsLinear(i), cache is null);
+            if (cache is null) continue;
+            attention++;
+            long rows = cache.Keys.Shape[2];
+            Assert.Equal(rows, cache.Values.Shape[2]);
+            long bytes = Tensor.ComputeByteSize(cache.Keys.Shape, cache.Keys.DType) + Tensor.ComputeByteSize(cache.Values.Shape, cache.Values.DType);
+            Assert.Equal(perToken * rows, bytes);
+        }
+        Assert.True(attention > 0, "the fixture has no full-attention layer");
     }
 
     /// <summary>A prefill longer than one pass runs as even passes; its rows and per-layer streams must match the one-pass run.</summary>

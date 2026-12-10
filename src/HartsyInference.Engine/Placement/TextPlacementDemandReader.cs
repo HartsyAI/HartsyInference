@@ -21,8 +21,8 @@ public readonly record struct TextTensorInfo(string Name, DType DType, long Elem
 /// device cannot read is widened to F32; a separate output head leaves the token embedding on the host; the routed experts
 /// (<c>*_exps</c>) are counted apart from the dense weights; and when the load keeps its fused projection copies (q|k|v and the dense
 /// FFN's gate|up) beside the originals, those tensors are counted twice. It is an estimate for a planning decision, so it rounds
-/// toward needing more. Known overestimates: the KV cache is sized for full attention on every layer, so a sliding-window or
-/// hybrid model needs less than it reads; and a per-layer array of KV head counts falls back to the query head count. Either can
+/// toward needing more. Known overestimates: the KV cache is sized for full attention on every layer (qwen4exp counts only its
+/// full-attention layers), so a sliding-window or other hybrid model needs less than it reads; and a per-layer array of KV head counts falls back to the query head count. Either can
 /// refuse a forced <c>gpu</c> placement that would have fit.
 /// </remarks>
 public static class TextPlacementDemandReader
@@ -65,9 +65,11 @@ public static class TextPlacementDemandReader
         int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
         int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
         long dense = 0, experts = 0;
+        int attentionLayers = 0;
         foreach (TextTensorInfo t in tensors)
         {
             if (draft > 0 && Qwen4MtpLayout.IsDraftTensor(t.Name, trunkLayers)) continue;
+            if (IsQwen4AttentionKey(t.Name)) attentionLayers++;
             // A separate head leaves the token embedding on the host. qwen4exp moves it to the first stage only from what that stage has
             // left after its planned weights (Qwen4Model.PlaceResidentStages), so it is not charged here: charging it shrank the expert cache.
             if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")) continue;
@@ -88,11 +90,11 @@ public static class TextPlacementDemandReader
         long hidden = archValue("embedding_length") ?? 0;
         long keyLength = archValue("attention.key_length") ?? (heads > 0 ? hidden / heads : 0);
         long valueLength = archValue("attention.value_length") ?? keyLength;
-        // qwen4exp keeps every layer's carried state — attention K/V rows, indexer keys, PLE gated values, the Gated DeltaNet
-        // conv and recurrent state — in host arrays, so a token adds no device KV; its prefill instead holds the gated
-        // residual stream, hyper_connection.count times wider than hidden.
+        // qwen4exp keeps K/V on the device for its full-attention layers only; the Gated DeltaNet state and the indexer stay on the host.
         long hcCount = archValue("hyper_connection.count") ?? 1;
-        long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+        long kvPerToken = qwen4
+            ? attentionLayers * Qwen4Config.AttentionCacheBytesPerToken(kvHeads, keyLength)
+            : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
         long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount,
             hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
@@ -187,6 +189,10 @@ public static class TextPlacementDemandReader
         }
         return null;
     }
+
+    /// <summary>Whether <paramref name="name"/> is a qwen4exp block's key projection, which only its full-attention layers have.</summary>
+    internal static bool IsQwen4AttentionKey(string name) =>
+        name.StartsWith("blk.", StringComparison.Ordinal) && name.EndsWith(".attn_k.weight", StringComparison.Ordinal);
 
     /// <summary>Bytes the device holds for one tensor: stored bytes, or F32 when the device cannot read the stored quant.</summary>
     private static long DeviceBytes(TextTensorInfo t) =>

@@ -773,6 +773,21 @@ public sealed partial class TextService : ITextService, IDisposable
         return (dense, expert, head);
     }
 
+    /// <summary>Each trunk layer's device K/V cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
+    /// projection), zero for a Gated DeltaNet layer, whose state stays on the host.</summary>
+    internal static long[] Qwen4KvSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers, long kvBytesPerLayer)
+    {
+        long[] kv = new long[layers];
+        foreach (GgufTensorDescriptor d in descriptors)
+        {
+            if (!TextPlacementDemandReader.IsQwen4AttentionKey(d.Name)) continue;
+            int dot = d.Name.IndexOf('.', 4);
+            if (int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
+                kv[layer] = kvBytesPerLayer;
+        }
+        return kv;
+    }
+
     /// <summary>Decides every stage's routed experts from that stage's own budget: the layer ranges, which stages cache their experts
     /// (<see cref="PlanQwen4ExpertOffload"/>), and each such stage's cache budget. A split whose every stage fits all its weights keeps all experts resident;
     /// otherwise the dense weights decide the ranges and each stage keeps its experts resident when they fit the room after its dense share, else caches them.
@@ -1341,8 +1356,9 @@ public sealed partial class TextService : ITextService, IDisposable
     /// ranges and every stage's experts from that stage's own budget (<see cref="PlanQwen4Residency"/>). A stage whose weights all fit uploads them,
     /// routed experts grouped per projection, during the load and keeps them for the model's lifetime. A stage whose experts do not fit keeps its dense
     /// weights resident and attaches one <see cref="MoeExpertOffload"/> sized from its budget: the experts fill the VRAM the dense weights leave, the rest
-    /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call.</summary>
-    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices)
+    /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
+    /// keeps room for its full-attention layers' device K/V cache at <paramref name="contextTokens"/>.</summary>
+    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens)
     {
         DisposeStageBackends(slot);
         using GgufLoader header = new();
@@ -1352,6 +1368,9 @@ public sealed partial class TextService : ITextService, IDisposable
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
         (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, contextTokens * Qwen4Config.AttentionCacheBytesPerToken(
+            header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.attention.head_count_kv"), header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.attention.key_length")));
+        long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
 
         // The budgets come from live backends, so a context's own memory is already out of the free figure the plan reads.
         List<IBackend> backends = new(shardDevices.Length);
@@ -1362,7 +1381,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
             budgets = BudgetsFor(backends);
-            (plan, offloaded, expertBudgets) = PlanQwen4Residency(shardDevices, budgets, perLayerDense, perLayerExpert, headBytes);
+            (plan, offloaded, expertBudgets) = PlanQwen4Residency(shardDevices, budgets, perLayerResident, perLayerExpert, headBytes);
             if (offloaded.Any(static b => b))
             {
                 // Fail before any weight is read: the planner's route refuses this combination, and an explicit device
@@ -1810,7 +1829,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (shardDevices.Length >= 2 && qwen4)
         {
-            LoadQwen4Split(slot, path, shardDevices);
+            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request));
             return;
         }
         if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly)
@@ -1832,7 +1851,7 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 if (qwen4)
                 {
-                    LoadQwen4Split(slot, path, [.. placement.Devices]);
+                    LoadQwen4Split(slot, path, [.. placement.Devices], PlannedContextTokens(request));
                 }
                 else
                 {
