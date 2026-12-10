@@ -25,7 +25,7 @@ public sealed class BerniniRealWeightTests(ITestOutputHelper output)
     public void EveryBlockMatchesTheReferenceOnTheCpu()
     {
         using CpuBackend backend = new();
-        Compare(backend, 2e-3);
+        Compare(backend, 2e-5);
     }
 
     [CudaRealWeightsFact(Weights, Reference)]
