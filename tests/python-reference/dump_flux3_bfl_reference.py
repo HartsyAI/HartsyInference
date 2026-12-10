@@ -2,13 +2,13 @@
 Checks the FLUX.3 tiny fixture against Black Forest Labs' own code and dumps BFL's sampling and sizing rules.
 
 dump_flux3_reference.py takes its velocities from ComfyUI's module. This script loads the same tiny weights into
-BFL's src/flux3/dit.py (black-forest-labs/flux-3-image-klein on GitHub, Apache-2.0) and prints the difference per
+BFL's src/flux3/dit.py (black-forest-labs/flux-3-image-klein on GitHub at bfc8889, Apache-2.0) and prints the difference per
 path, so the C# tests that match the fixture also match BFL's DiT. It then writes a JSON file with:
   schedules     timesteps(steps, alpha) for the released step counts and both published shifts
   canvases      reference_canvas(width, height) -> fitted size and padded canvas of a single reference
   multi         the size prepare_multi_reference gives each reference of a multi-reference edit
   pixels        size, inset and SHA-256 of the prepared RGB bytes for a synthetic image, one and several references
-  diffusers     the diffusers module name of every weight, from diffusers' own checkpoint conversion
+  diffusers     the diffusers module name of every weight, from diffusers' own checkpoint conversion (7db8167)
   boxes         bbox.to_canvas rows, and whether bbox.detect finds a table in each sample prompt
 
 BFL's DiT takes its sizes from module constants, so they are patched to the fixture's. Timesteps are kept in F32
