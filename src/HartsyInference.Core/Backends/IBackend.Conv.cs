@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
 
@@ -101,6 +102,8 @@ public partial interface IBackend
     unsafe void ConvTranspose2d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int strideH, int strideW, int padH, int padW)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
         if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
             throw new NotSupportedException($"ConvTranspose2d default fallback only supports F32 — got input={input.DType}, output={output.DType}, weight={weight.DType}, bias={bias?.DType}.");
         if (input.Shape.Rank != 4 || output.Shape.Rank != 4 || weight.Shape.Rank != 4)
@@ -173,6 +176,8 @@ public partial interface IBackend
     unsafe void Conv3d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int strideD, int strideH, int strideW, int padD, int padH, int padW)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
         if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
             throw new NotSupportedException($"Conv3d default fallback only supports F32 — got input={input.DType}, output={output.DType}, weight={weight.DType}, bias={bias?.DType}.");
         if (input.Shape.Rank != 5 || output.Shape.Rank != 5 || weight.Shape.Rank != 5)
@@ -233,6 +238,8 @@ public partial interface IBackend
             DepthwiseConv2dReference.ComputeBf16(output, input, weight, bias, strideH, strideW, padH, padW);
             return;
         }
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
         if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
             throw new NotSupportedException($"Conv2dDepthwise default fallback only supports F32 (or BF16 output) — got input={input.DType}, output={output.DType}, weight={weight.DType}, bias={bias?.DType}.");
 

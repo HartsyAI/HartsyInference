@@ -1,44 +1,83 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Tensors;
 using Xunit;
 
 namespace HartsyInference.Core.Tests.Conv;
 
-/// <summary>The CPU convolutions compute in F32 and read every operand through a <c>float*</c>. An operand of 16-bit elements must be
-/// refused: read as floats it gives wrong values and runs past the end of its storage.</summary>
-public sealed class CpuConvOperandDtypeTests
+/// <summary>The CPU convolutions and norms compute in F32 and read every operand through a <c>float*</c>. A weight or bias of 16-bit
+/// elements is converted once and kept beside the stored one; a 16-bit input is refused, because reading it as floats gives wrong
+/// values and runs past the end of its storage.</summary>
+public sealed class CpuWeightDtypeTests
 {
-    public static TheoryData<string, string, string> Cases()
+    private static readonly string[] Ops =
+        ["Conv2D 1x1", "Conv2D 3x3", "Conv1d", "ConvTranspose1d", "ConvTranspose2d", "Conv3d", "Conv2dDepthwise", "GroupNorm", "LayerNorm", "RmsNorm"];
+
+    public static TheoryData<string, string, string> WeightCases() => Cases("weight", "bias");
+
+    public static TheoryData<string, string, string> InputCases() => Cases("input");
+
+    private static TheoryData<string, string, string> Cases(params string[] operands)
     {
         TheoryData<string, string, string> cases = [];
-        foreach (string op in new[] { "Conv2D 1x1", "Conv2D 3x3", "Conv1d", "ConvTranspose1d", "ConvTranspose2d", "Conv3d", "Conv2dDepthwise" })
-            foreach (string operand in new[] { "input", "weight", "bias" })
+        foreach (string op in Ops)
+            foreach (string operand in operands)
                 foreach (string dtype in new[] { "BF16", "F16" })
-                    cases.Add(op, operand, dtype);
+                    if (op != "RmsNorm" || operand != "bias") cases.Add(op, operand, dtype);
         return cases;
     }
 
     [Theory]
-    [MemberData(nameof(Cases))]
-    public void AnOperandOf16BitElementsIsRefused(string op, string operand, string dtype)
+    [MemberData(nameof(WeightCases))]
+    public void A16BitWeightGivesTheResultOfItsF32Copy(string op, string operand, string dtype)
     {
         using CpuBackend backend = new();
         (Tensor input, Tensor weight, Tensor bias, TensorShape outputShape) = Operands(op);
         using Tensor expected = new(outputShape, DType.F32), actual = new(outputShape, DType.F32);
-        Run(backend, op, expected, input, weight, bias);
-        DType narrow = dtype == "BF16" ? DType.BF16 : DType.F16;
-        using Tensor converted = (operand switch { "input" => input, "weight" => weight, _ => bias }).CastTo(narrow);
+        using Tensor stored = (operand == "weight" ? weight : bias).CastTo(Narrow(dtype));
+        using Tensor widened = stored.CastTo(DType.F32);
+        Run(backend, op, expected, input, operand == "weight" ? widened : weight, operand == "bias" ? widened : bias);
 
-        Exception? refusal = Record.Exception(() => Run(backend, op, actual, operand == "input" ? converted : input,
-            operand == "weight" ? converted : weight, operand == "bias" ? converted : bias));
+        Run(backend, op, actual, input, operand == "weight" ? stored : weight, operand == "bias" ? stored : bias);
 
-        Assert.True(refusal is ArgumentException or NotSupportedException,
-            refusal is null ? $"{op} took a {dtype} {operand} and returned values {RelativeError(expected, actual):F2} away from the F32 result."
-                : $"{op} failed with {refusal.GetType().Name}: {refusal.Message}");
+        Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(actual.AsReadOnlySpan<float>()),
+            $"{op} with a {dtype} {operand} is {RelativeError(expected, actual):E2} away from the F32 result.");
+        foreach (Tensor tensor in new[] { input, weight, bias }) tensor.Dispose();
+    }
+
+    [Theory]
+    [MemberData(nameof(InputCases))]
+    public void AnInputOf16BitElementsIsRefused(string op, string operand, string dtype)
+    {
+        using CpuBackend backend = new();
+        (Tensor input, Tensor weight, Tensor bias, TensorShape outputShape) = Operands(op);
+        using Tensor output = new(outputShape, DType.F32);
+        using Tensor narrow = input.CastTo(Narrow(dtype));
+
+        Exception? refusal = Record.Exception(() => Run(backend, op, output, narrow, weight, bias));
+
+        Assert.True(refusal is ArgumentException or NotSupportedException, $"{op} took a {dtype} {operand}: {refusal?.Message ?? "no error"}");
         Assert.Contains("F32", refusal!.Message, StringComparison.Ordinal);
         foreach (Tensor tensor in new[] { input, weight, bias }) tensor.Dispose();
     }
+
+    [Fact]
+    public void AWeightIsConvertedOnceAndItsCopyDiesWithIt()
+    {
+        using Tensor f32 = Random(1, 4, 4);
+        Tensor stored = f32.CastTo(DType.BF16);
+
+        Tensor copy = CpuF32Weights.Of(stored);
+
+        Assert.Equal(DType.F32, copy.DType);
+        Assert.Same(copy, CpuF32Weights.Of(stored));
+        Assert.Same(f32, CpuF32Weights.Of(f32));
+        stored.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => copy.AsSpan<float>().Length);
+    }
+
+    private static DType Narrow(string dtype) => dtype == "BF16" ? DType.BF16 : DType.F16;
 
     /// <summary>The padded frames of a causal 3D convolution are built through the same kind of pointer.</summary>
     [Theory]
@@ -63,6 +102,8 @@ public sealed class CpuConvOperandDtypeTests
         "ConvTranspose1d" => (Random(1, 1, 4, 6), Random(2, 4, 5, 4), Random(3, 5), new TensorShape([1L, 5, 14])),
         "ConvTranspose2d" => (Random(1, 1, 4, 5, 5), Random(2, 4, 5, 2, 2), Random(3, 5), new TensorShape([1L, 5, 10, 10])),
         "Conv3d" => (Random(1, 1, 4, 3, 5, 5), Random(2, 5, 4, 3, 3, 3), Random(3, 5), new TensorShape([1L, 5, 3, 5, 5])),
+        "GroupNorm" => (Random(1, 1, 4, 6, 6), Random(2, 4), Random(3, 4), new TensorShape([1L, 4, 6, 6])),
+        "LayerNorm" or "RmsNorm" => (Random(1, 1, 3, 11), Random(2, 11), Random(3, 11), new TensorShape([1L, 3, 11])),
         "Conv2dDepthwise" => (Random(1, 1, 4, 6, 6), Random(2, 4, 1, 3, 3), Random(3, 4), new TensorShape([1L, 4, 6, 6])),
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
@@ -77,6 +118,9 @@ public sealed class CpuConvOperandDtypeTests
             case "ConvTranspose1d": backend.ConvTranspose1d(output, input, weight, bias, 2, 0, 0, 1, 1); break;
             case "ConvTranspose2d": backend.ConvTranspose2d(output, input, weight, bias, 2, 2, 0, 0); break;
             case "Conv3d": backend.Conv3d(output, input, weight, bias, 1, 1, 1, 1, 1, 1); break;
+            case "GroupNorm": backend.GroupNorm(output, input, weight, bias, 2, 1e-5f); break;
+            case "LayerNorm": backend.LayerNorm(output, input, weight, bias, 1e-5f); break;
+            case "RmsNorm": backend.RmsNorm(output, input, weight, 1e-5f); break;
             case "Conv2dDepthwise": backend.Conv2dDepthwise(output, input, weight, bias, 1, 1, 1, 1); break;
         }
     }
