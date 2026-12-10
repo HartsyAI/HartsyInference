@@ -22,6 +22,48 @@ public sealed class BiRefNetCatalogTests
         Assert.Equal((repo, file, folder, sha256), (asset.Repo, asset.RepoPath, asset.TargetSubdir, asset.Sha256));
     }
 
+    /// <summary>A row is Verified only when its own file was compared with upstream on real weights; docs/Checklists/PARITY_VERIFICATION.md holds the figures.</summary>
+    [Fact]
+    public void OnlyTheRowsComparedWithUpstreamAreVerified()
+    {
+        string[] compared = ["birefnet", "birefnet-512", "birefnet-dynamic", "birefnet-hr", "birefnet-lite", "birefnet-lite-2k", "birefnet-lucida", "birefnet-matting"];
+        string[] headerOnly =
+        [
+            "birefnet-cod", "birefnet-dis5k", "birefnet-dynamic-matting", "birefnet-hr-matting", "birefnet-hrsod", "birefnet-legacy", "birefnet-lite-matting", "birefnet-portrait",
+        ];
+
+        Assert.Equal(compared, WithStatus(ModelStatus.Verified));
+        Assert.Equal(headerOnly, WithStatus(ModelStatus.ValidationPending));
+
+        static IEnumerable<string> WithStatus(ModelStatus status) =>
+            BiRefNetCatalog.Ids.Where(id => ModelCatalog.Find(id)!.Status == status).Order(StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("birefnet", 1024, 1024)]
+    [InlineData("birefnet-512", 512, 512)]
+    [InlineData("birefnet-hr", 2048, 2048)]
+    [InlineData("birefnet-hr-matting", 2048, 2048)]
+    [InlineData("birefnet-lite", 1024, 1024)]
+    [InlineData("birefnet-lite-2k", 2560, 1440)]
+    [InlineData("birefnet-dynamic", 640, 416)]
+    [InlineData("birefnet-dynamic-matting", 640, 416)]
+    public void EachRowRunsAtTheSizeItsCardNames(string id, int width, int height)
+    {
+        Assert.Equal((width, height), BiRefNetCatalog.InputSizeOf(id).For(640, 427));
+    }
+
+    [Fact]
+    public void EveryRowIsInTheCatalogWithItsOwnFolderAndPin()
+    {
+        CatalogEntry[] rows = [.. BiRefNetCatalog.Ids.Select(id => ModelCatalog.Find(id)!)];
+
+        Assert.Equal(16, rows.Length);
+        Assert.All(rows, row => Assert.Equal(64, Assert.Single(row.Assets).Sha256!.Length));
+        Assert.Equal(16, rows.Select(row => row.Assets[0].TargetSubdir).Distinct().Count());
+        Assert.Equal(16, rows.Select(row => row.Assets[0].Sha256).Distinct().Count());
+    }
+
     [Theory]
     [InlineData("birefnet", VisionMode.Matting)]
     [InlineData("birefnet-lucida", VisionMode.Matting)]

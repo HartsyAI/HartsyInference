@@ -12,12 +12,17 @@ internal static unsafe class ConvBnFold
     /// <c>{bnKey}.weight/bias/running_mean/running_var</c>.</summary>
     public static (Tensor W, Tensor B) Fold(IReadOnlyDictionary<string, Tensor> w, string convKey, string bnKey, float eps)
     {
-        Tensor cw = Dinov2VisionEncoder.F32(w[$"{convKey}.weight"]);
-        Tensor? cb = w.TryGetValue($"{convKey}.bias", out Tensor? cbRaw) ? Dinov2VisionEncoder.F32(cbRaw) : null;
-        Tensor gamma = Dinov2VisionEncoder.F32(w[$"{bnKey}.weight"]);
-        Tensor beta = Dinov2VisionEncoder.F32(w[$"{bnKey}.bias"]);
-        Tensor mean = Dinov2VisionEncoder.F32(w[$"{bnKey}.running_mean"]);
-        Tensor var = Dinov2VisionEncoder.F32(w[$"{bnKey}.running_var"]);
+        // A 16-bit tensor is widened into a copy only this method holds: the list keeps the copies alive while their pointers are read.
+        List<Tensor> widened = [];
+        Tensor Take(string key)
+        {
+            Tensor source = w[key], f32 = Dinov2VisionEncoder.F32(source);
+            if (!ReferenceEquals(f32, source)) widened.Add(f32);
+            return f32;
+        }
+        Tensor cw = Take($"{convKey}.weight");
+        Tensor? cb = w.ContainsKey($"{convKey}.bias") ? Take($"{convKey}.bias") : null;
+        Tensor gamma = Take($"{bnKey}.weight"), beta = Take($"{bnKey}.bias"), mean = Take($"{bnKey}.running_mean"), var = Take($"{bnKey}.running_var");
 
         int outC = (int)cw.Shape[0];
         long perOut = cw.ElementCount / outC;
@@ -38,6 +43,7 @@ internal static unsafe class ConvBnFold
                 pfw[o * perOut + i] = pw[o * perOut + i] * scale;
             pfb[o] = ((pcb is null ? 0f : pcb[o]) - pm[o]) * scale + pb[o];
         }
+        foreach (Tensor copy in widened) copy.Dispose();
         return (foldedW, foldedB);
     }
 }

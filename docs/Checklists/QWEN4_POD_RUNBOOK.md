@@ -134,6 +134,7 @@ default). In `all` each stage is killed, with everything it started, after `QWEN
 | `offload` | A PyTorch process holds all but `QWEN4_BALLAST_FREE_MIB` (20,480) of GPU 0; probe with placement `offload`; the chat fact with the default placement and `CUDA_VISIBLE_DEVICES=0`; then all but `QWEN4_BALLAST_SPLIT_FREE_MIB` (12,288) of each GPU, less than the model across both, for split + offload on `cuda:0+cuda:1` | `offload/`, offload statistics in the probe JSON |
 | `cli` | The CLI cases of section 1 | `cli/results.tsv`, one log per case |
 | `api` | Starts the API on port 5077, runs `qwen4_api_check.py`, then `/admin/memory/free` | `api/api.json`, `server.log` |
+| `speed` (optional; one GPU) | Three commits (`QWEN4_SPEED_A/B/C`) on one prompt, 160 cached greedy steps each: B and C teacher-forced on A and compared with it; stage tables for C and A (`QWEN4_PROFILE_FROM=96`); `llama-bench` on the same card (`--n-cpu-moe`, since the model is larger than 24 GB). Each commit is its own worktree. `QWEN4_LINGER_MIN` keeps a finished pod up that long so the status port can be read | `speed/summary.txt`, `speed/*.json`, `speed/results.tsv` |
 | `hf-reference` | Pinned transformers (`c7dbc44b`) in a virtual environment; the release at a pinned revision; teacher-forced on llama.cpp's contexts | `hf-bf16/` |
 | `q8` | Q8_0 shards at the pinned GGUF revision; llama.cpp references and engine probes on them | `q8/` |
 | `collect` | `summary.txt` and `qwen4-run.tar.gz` (logits files left out) | |

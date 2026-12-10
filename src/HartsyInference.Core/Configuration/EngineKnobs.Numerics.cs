@@ -367,6 +367,25 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeIndexed =
         Bool("numerics.moeIndexed", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed experts of a small MoE batch (decode) entirely on the device with expert-indexed GEMVs; =0 returns to the host-routed per-expert loop.");
 
+    /// <summary>Kill-switch for the fused MoE decode stage of the models that opt in (<c>MoeConfig.FusedDecode</c>).</summary>
+    public static readonly Knob<bool> MoeFused =
+        Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops. Under expert offload the fused stage also needs numerics.moeIndexed.");
+
+    /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
+    public static readonly Knob<bool> Qwen4StepGraph =
+        Bool("numerics.qwen4StepGraph", false, KnobScope.Runtime, KnobDomain.Numerics, "=1 replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it (a stage with an expert offload, a layer past the attention budget and the n-gram layer run eagerly). The replay runs the eager step's kernels, so the results are the same. Off by default until verified on real weights: a capture is process-wide (global mode), so another thread's device allocation during it fails.");
+
+    /// <summary>Optional expert-offload admission mode: a missed expert admitted after this many misses, displacing the least recently used
+    /// resident; 0 keeps the default (decayed-frequency score admission and eviction).</summary>
+    public static readonly Knob<int> MoeAdmitAfterMisses =
+        Int("numerics.moeAdmitAfterMisses", 0, KnobScope.Construction, KnobDomain.Numerics,
+            "Expert offload admission mode, read when the offload is created: with K > 0 a missed routed expert is admitted into the full device cache once it has missed K times since its last admission (at most one per layer per step), and the least recently used resident is evicted; 0 (default) keeps the decayed-frequency score rule for both.",
+            static v => Math.Max(0, v));
+
+    /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
+    public static readonly Knob<bool> MoeFusedStreamMisses =
+        Bool("numerics.moeFusedStreamMisses", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, the fused MoE decode stage uploads each expert the device cache does not hold for that call and runs it with the cached ones (the cache and its admissions are unchanged; such rows count as streamed); =0 computes those experts on the CPU instead. Applies only where the fused stage runs (numerics.moeFused and numerics.moeIndexed on).");
+
     /// <summary>Readers that bring a layer's routed experts from a memory-mapped checkpoint into the page cache before the host-routed
     /// per-expert loop uploads them (<see cref="Memory.Host.MappedTensorPrefetch"/>), and a layer's weights before the ERNIE-5.5 stage preload
     /// uploads them; 0 turns the prefetch off.</summary>
