@@ -778,8 +778,9 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static long Qwen4AttentionReserveBytes(GgufMetadata m, int contextTokens)
     {
         string arch = Qwen4GgufArchitecture;
-        return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"), m.GetInteger($"{arch}.attention.key_length"),
-            m.GetInteger($"{arch}.embedding_length"), m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m));
+        return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"),
+            m.GetInteger($"{arch}.attention.key_length"), m.GetInteger($"{arch}.embedding_length"),
+            m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m));
     }
 
     /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
@@ -1422,12 +1423,15 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.Backend = placement.LastBackend;
         slot.ExtraStageBackends = [.. stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
         // PreloadExperts uploads each resident stage's weights now, the experts grouped per projection so the MoE layers route on the device.
-        Qwen4LoadOptions options = new() { ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null };
+        Qwen4LoadOptions options = new()
+        {
+            ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null,
+            ReservedContextTokens = contextTokens,
+        };
         try
         {
             SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, placement, options);
             slot.SsmModel = ssm;
-            ((Qwen4SsmModel)ssm.Model).Trunk.ReservedContextTokens = contextTokens;
             slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
 
             if (expertsOffloaded)
@@ -1924,16 +1928,19 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ssm)
         {
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
-            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement) : null;
+            // A device load preallocates each sequence's attention caches for the planned context; the CPU grows them as it goes.
+            int reservedContext = qwen4 && !backend.Device.IsCpu ? PlannedContextTokens(request) : 0;
+            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext) : null;
             bool qwen4Resident = residentQwen4 is not null;
-            slot.SsmModel = residentQwen4 ?? SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
+            slot.SsmModel = residentQwen4 ?? (qwen4
+                ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext })
+                : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend));
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
             // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
             if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
-            if (qwen4 && !backend.Device.IsCpu && slot.SsmModel.Model is Qwen4SsmModel qwen4Model) qwen4Model.Trunk.ReservedContextTokens = PlannedContextTokens(request);
             if (qwen4 && !qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
@@ -2140,12 +2147,13 @@ public sealed partial class TextService : ITextService, IDisposable
     /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
     /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
     /// model when the resident load took.</summary>
-    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement)
+    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext)
     {
         if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
         try
         {
-            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true });
+            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend,
+                new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext });
             Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
             return model;
         }

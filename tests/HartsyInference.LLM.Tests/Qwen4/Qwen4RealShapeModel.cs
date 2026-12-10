@@ -19,16 +19,17 @@ internal static class Qwen4RealShapeModel
             NumLayers = linear.Length, LinearLayers = linear, NumExperts = 4, NumExpertsPerTok = 2, PleLayers = [],
         };
 
-    /// <summary>The trunk on <paramref name="backend"/>; <paramref name="budget"/> overrides the indexer's token budget when above zero. With
+    /// <summary>The trunk on <paramref name="backend"/>; <paramref name="budget"/> overrides the indexer's token budget when above zero, and
+    /// <paramref name="reservedContext"/> is the load's <see cref="Qwen4LoadOptions.ReservedContextTokens"/>. With
     /// <paramref name="fileTypes"/> the matrices take the types the GGUF loader leaves them in for a Q8_0 file: every projection Q8_0 packed,
     /// the Gated DeltaNet output projection F16 (widened by its column permutation) and its beta/alpha projections F32.</summary>
-    internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false)
-        => Build(n => LlmPlacement.Single(backend, n), linear, seed, budget, fileTypes);
+    internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false,
+        int reservedContext = 0) => Build(n => LlmPlacement.Single(backend, n), linear, seed, budget, fileTypes, reservedContext: reservedContext);
 
     /// <summary>The trunk across the stages <paramref name="placement"/> gives for its layer count; <paramref name="vocab"/> overrides the
     /// vocabulary when above zero.</summary>
     internal static Qwen4Model Build(Func<int, LlmPlacement> placement, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false,
-        int vocab = 0)
+        int vocab = 0, int reservedContext = 0)
     {
         Qwen4Config cfg = Config(linear);
         if (vocab > 0) cfg = cfg with { VocabSize = vocab };
@@ -115,6 +116,6 @@ internal static class Qwen4RealShapeModel
         }
         // Resident as the engine loads a device stage.
         return Qwen4Model.FromWeights(placement(cfg.NumLayers), weights,
-            new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true });
+            new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext });
     }
 }

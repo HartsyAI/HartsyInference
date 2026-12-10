@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
@@ -90,8 +91,10 @@ public sealed class Qwen4CachedDecodeTests
         using IBackend cpu = new CpuBackend();
         string dir = Path.Combine(FixtureRoot, fixture);
         int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
-        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
-        model.ReservedContextTokens = ids.Length;
+        string modelDir = Path.Combine(dir, "model");
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(modelDir, "config.json"))).NumLayers;
+        using Qwen4Model model = Qwen4Model.Load(modelDir, LlmPlacement.Single(cpu, layers),
+            new Qwen4LoadOptions { ReservedContextTokens = ids.Length });
         Qwen4Config cfg = model.Config;
         long reserve = Qwen4Config.AttentionLayerReserveBytes(ids.Length, cfg.NumKvHeads, cfg.HeadDim, cfg.HiddenSize, cfg.IndexerBudget,
             cfg.IndexerCompressRatio);

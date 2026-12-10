@@ -67,9 +67,8 @@ public sealed class Qwen4AttentionDeviceCacheCudaTests
     private static void AssertDecodeMatchesPrefill(int budget, int prefill, int total, bool stepGraph = false, int reserved = 0)
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, [false], budget: budget, fileTypes: stepGraph);
+        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, [false], budget: budget, fileTypes: stepGraph, reservedContext: reserved);
         model.UseStepGraph = stepGraph;
-        model.ReservedContextTokens = reserved;
         int[] ids = Ids(model, total);
         int d = model.Config.HiddenSize;
         float[] full = model.Hidden(ids);
