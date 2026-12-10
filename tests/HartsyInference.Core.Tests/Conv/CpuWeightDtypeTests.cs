@@ -16,7 +16,7 @@ public sealed class CpuWeightDtypeTests
 
     public static TheoryData<string, string, string> WeightCases() => Cases("weight", "bias");
 
-    public static TheoryData<string, string, string> InputCases() => Cases("input");
+    public static TheoryData<string, string, string> InputCases() => Cases("input", "output");
 
     private static TheoryData<string, string, string> Cases(params string[] operands)
     {
@@ -24,7 +24,11 @@ public sealed class CpuWeightDtypeTests
         foreach (string op in Ops)
             foreach (string operand in operands)
                 foreach (string dtype in new[] { "BF16", "F16" })
-                    if (op != "RmsNorm" || operand != "bias") cases.Add(op, operand, dtype);
+                {
+                    if (op == "RmsNorm" && operand == "bias") continue;                                        // it has none
+                    if (op == "Conv2dDepthwise" && operand == "output" && dtype == "BF16") continue;          // the host kernel writes BF16
+                    cases.Add(op, operand, dtype);
+                }
         return cases;
     }
 
@@ -34,6 +38,7 @@ public sealed class CpuWeightDtypeTests
     {
         using CpuBackend backend = new();
         (Tensor input, Tensor weight, Tensor bias, TensorShape outputShape) = Operands(op);
+        using Tensor heldInput = input, heldWeight = weight, heldBias = bias;
         using Tensor expected = new(outputShape, DType.F32), actual = new(outputShape, DType.F32);
         using Tensor stored = (operand == "weight" ? weight : bias).CastTo(Narrow(dtype));
         using Tensor widened = stored.CastTo(DType.F32);
@@ -43,23 +48,22 @@ public sealed class CpuWeightDtypeTests
 
         Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(actual.AsReadOnlySpan<float>()),
             $"{op} with a {dtype} {operand} is {RelativeError(expected, actual):E2} away from the F32 result.");
-        foreach (Tensor tensor in new[] { input, weight, bias }) tensor.Dispose();
     }
 
     [Theory]
     [MemberData(nameof(InputCases))]
-    public void AnInputOf16BitElementsIsRefused(string op, string operand, string dtype)
+    public void AnInputOrOutputOf16BitElementsIsRefused(string op, string operand, string dtype)
     {
         using CpuBackend backend = new();
         (Tensor input, Tensor weight, Tensor bias, TensorShape outputShape) = Operands(op);
-        using Tensor output = new(outputShape, DType.F32);
+        using Tensor wideInput = input, heldWeight = weight, heldBias = bias;
+        using Tensor output = new(outputShape, operand == "output" ? Narrow(dtype) : DType.F32);
         using Tensor narrow = input.CastTo(Narrow(dtype));
 
-        Exception? refusal = Record.Exception(() => Run(backend, op, output, narrow, weight, bias));
+        Exception? refusal = Record.Exception(() => Run(backend, op, output, operand == "input" ? narrow : input, weight, bias));
 
         Assert.True(refusal is ArgumentException or NotSupportedException, $"{op} took a {dtype} {operand}: {refusal?.Message ?? "no error"}");
         Assert.Contains("F32", refusal!.Message, StringComparison.Ordinal);
-        foreach (Tensor tensor in new[] { input, weight, bias }) tensor.Dispose();
     }
 
     /// <summary>A 16-bit output is half the size the kernel writes, so taking one overwrites whatever lies behind it.</summary>

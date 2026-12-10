@@ -37,7 +37,7 @@ public sealed class AukVaeEncoder(AukVaeConfig config, AukVaeStats stats) : IDis
         Dispose();
         string g = $"{prefix}audio_encoder.generator";
         _stemWeight = Own(WeightNormFusion.LoadFused(weights, $"{g}.0.layer"));
-        _stemBias = Borrow(weights[$"{g}.0.layer.bias"]);
+        _stemBias = BindF32(weights[$"{g}.0.layer.bias"]);
         int n = config.DownsampleRates.Length;
         _downWeights = new Tensor[n];
         _downBiases = new Tensor[n];
@@ -47,7 +47,7 @@ public sealed class AukVaeEncoder(AukVaeConfig config, AukVaeStats stats) : IDis
         {
             int baseIdx = 2 + 3 * b;
             _downWeights[b] = Own(WeightNormFusion.LoadFused(weights, $"{g}.{baseIdx}.layer"));
-            _downBiases[b] = Borrow(weights[$"{g}.{baseIdx}.layer.bias"]);
+            _downBiases[b] = BindF32(weights[$"{g}.{baseIdx}.layer.bias"]);
             _stackWeights[b] = new Tensor[config.EncoderStackLayers * 2];
             _stackBiases[b] = new Tensor[config.EncoderStackLayers * 2];
             for (int i = 0; i < config.EncoderStackLayers; i++)
@@ -56,13 +56,13 @@ public sealed class AukVaeEncoder(AukVaeConfig config, AukVaeStats stats) : IDis
                 {
                     string conv = $"{g}.{baseIdx + 1}.layers.{i}.{(h == 0 ? 1 : 3)}";
                     _stackWeights[b][i * 2 + h] = Own(WeightNormFusion.LoadFused(weights, conv));
-                    _stackBiases[b][i * 2 + h] = Borrow(weights[$"{conv}.bias"]);
+                    _stackBiases[b][i * 2 + h] = BindF32(weights[$"{conv}.bias"]);
                 }
             }
         }
         string head = $"{g}.{2 + 3 * n}.layer";
         _headWeight = Own(WeightNormFusion.LoadFused(weights, head));
-        _headBias = Borrow(weights[$"{head}.bias"]);
+        _headBias = BindF32(weights[$"{head}.bias"]);
     }
 
     /// <summary>Encodes with Gaussian noise drawn from <see cref="DeterministicRng"/> seeded by <paramref name="seed"/>; the same seed and input give identical latents.</summary>
@@ -170,10 +170,11 @@ public sealed class AukVaeEncoder(AukVaeConfig config, AukVaeStats stats) : IDis
         return t;
     }
 
-    private Tensor Borrow(Tensor t)
+    /// <summary>The stored bias, or an owned F32 copy of a half-precision one.</summary>
+    private Tensor BindF32(Tensor stored)
     {
-        if (t.DType != DType.F32) return AukVae.F32(t, Own);
-        _borrowed.Add(t);
-        return t;
+        if (stored.DType != DType.F32) return Own(TensorCasts.EnsureF32(stored));
+        _borrowed.Add(stored);
+        return stored;
     }
 }
