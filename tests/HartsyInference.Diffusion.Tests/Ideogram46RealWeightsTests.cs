@@ -86,6 +86,9 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
             AddEdit("edit", "Change the fox to a white wolf. Keep everything else the same.", [first], timestep: 0.55f);
             AddEdit("two", "Put the fox from image 1 under the sign from image 2.", [first, second], timestep: 0.3f);
         }
+        // Encoding a reference frees every device buffer, so features that were not read back by then would be zeros.
+        foreach ((string name, Tensor tensor) in inputs.Where(input => input.Key.EndsWith(".features", StringComparison.Ordinal)))
+            Assert.True(tensor.AsReadOnlySpan<float>().ToArray().Any(value => value != 0f), $"{name} is all zeros.");
         SafeTensorsWriter.Save(path, inputs);
         foreach (Tensor tensor in inputs.Values) tensor.Dispose();
 

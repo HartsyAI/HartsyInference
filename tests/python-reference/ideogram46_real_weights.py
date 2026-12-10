@@ -2,10 +2,14 @@
 
 `weights` compares ComfyUI's INT8 file with the BF16 file, layer by layer: levels times row scale with the ConvRot rotation undone, written here
 from the format's definition and not from the engine. `forward` runs the reference on the BF16 file in float32 on the CPU with one block's weights
-in memory at a time; the model class and its forward are the reference's own. Needs torch and safetensors only.
+in memory at a time; the model class and its forward are the reference's own. `encoders` checks the inputs that comparison takes from the engine:
+the reference tokens against the reference's autoencoder, and the text features against a plain float32 Qwen3 decoder written here from the model's
+definition, on the same INT8 text encoder file dequantized (the reference's own text path needs a newer transformers). Needs torch and safetensors;
+`encoders` also needs transformers' Qwen2 tokenizer.
 
     python -I ideogram46_real_weights.py weights --int8 ideogram_4.6_int8_convrot.safetensors --bf16 ideogram_4.6_bf16.safetensors
     python -I ideogram46_real_weights.py forward --source <clone of ideogram4.6> --bf16 ideogram_4.6_bf16.safetensors --dir <folder of Ideogram46RealWeightsTests>
+    python -I ideogram46_real_weights.py encoders --source <clone> --vae flux2-vae.safetensors --rgb <the test's RGB file> --text qwen3vl_8b_int8_convrot.safetensors --tokenizer <folder> --dir <folder>
 """
 from __future__ import annotations
 
@@ -77,9 +81,7 @@ class OneAtATime(torch.nn.Module):
 
 
 def forward(args: argparse.Namespace) -> None:
-    package = types.ModuleType("ideogram4")
-    package.__path__ = [str(Path(args.source) / "src" / "ideogram4")]
-    sys.modules["ideogram4"] = package
+    reference_package(args.source)
     modeling = importlib.import_module("ideogram4.modeling_ideogram4_6")
     sys.path.insert(0, str(Path(__file__).parent))
     exact_rope = importlib.import_module("dump_ideogram46_tiny").exact_rope
@@ -100,6 +102,7 @@ def forward(args: argparse.Namespace) -> None:
         for case in sorted({k.split(".")[0] for k in inputs.keys()}):
             get = lambda name, case=case: inputs.get_tensor(f"{case}.{name}")
             features, noise, indicator = get("features"), get("noise"), get("indicator").long()[None]
+            assert features.count_nonzero(), f"{case}: the saved text features are all zero"
             total, text, image = indicator.shape[1], features.shape[1], noise.shape[1]
             llm, x, refs = torch.zeros(1, total, features.shape[2]), torch.zeros(1, total, 128), torch.zeros(1, total, 512)
             llm[:, :text], x[:, -image:] = features, noise
@@ -121,13 +124,108 @@ def forward(args: argparse.Namespace) -> None:
                     print(f"{case}: {path.stem} against the reference {rel(engine.get_tensor(case + '.velocity')):.2e}", flush=True)
 
 
+SIDE, AE_CHANNELS = 512, 32
+PROMPTS = {
+    "t2i": "A red fox standing in fresh snow at dawn, photograph.",
+    "edit": "Change the fox to a white wolf. Keep everything else the same.",
+    "two": "Put the fox from image 1 under the sign from image 2.",
+}
+TAPS = (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35)
+
+
+def relative(ours: torch.Tensor, expected: torch.Tensor) -> float:
+    return float((ours.double() - expected.double()).norm() / expected.double().norm())
+
+
+def reference_package(source: str) -> None:
+    package = types.ModuleType("ideogram4")
+    package.__path__ = [str(Path(source) / "src" / "ideogram4")]
+    sys.modules["ideogram4"] = package
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * weight
+
+
+def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    first, second = x.chunk(2, dim=-1)
+    return x * cos + torch.cat((-second, first), dim=-1) * sin
+
+
+def text_features(file, tokens: list[int]) -> torch.Tensor:
+    """Outputs of the 13 tapped Qwen3-VL-8B layers for a text-only prompt, interleaved per channel as the reference's `_encode_text` does."""
+    heads, shared, size, count = 32, 4, 128, len(tokens)
+    keys = set(file.keys())
+
+    def get(name: str) -> torch.Tensor:
+        return dequantized(file, name) if name.removesuffix(".weight") + ".comfy_quant" in keys else file.get_tensor(name).float()
+
+    hidden = get("model.embed_tokens.weight")[tokens]
+    # The three M-RoPE axes carry the same position for text, so the interleaving drops out.
+    angles = torch.outer(torch.arange(count).double(), 5e6 ** (-torch.arange(0, size, 2).double() / size))
+    cos, sin = (torch.cat((f(angles),) * 2, dim=-1).float() for f in (torch.cos, torch.sin))
+    taps = []
+    for layer in range(36):
+        w = lambda name, layer=layer: get(f"model.layers.{layer}.{name}.weight")
+        x = rms_norm(hidden, w("input_layernorm"))
+        q = rotate(rms_norm((x @ w("self_attn.q_proj").T).view(count, heads, size), w("self_attn.q_norm")).transpose(0, 1), cos, sin)
+        k = rotate(rms_norm((x @ w("self_attn.k_proj").T).view(count, -1, size), w("self_attn.k_norm")).transpose(0, 1), cos, sin)
+        v = (x @ w("self_attn.v_proj").T).view(count, -1, size).transpose(0, 1)
+        k, v = (t.repeat_interleave(shared, dim=0) for t in (k, v))
+        scores = (q @ k.transpose(1, 2)) / size**0.5 + torch.full((count, count), float("-inf")).triu(1)
+        hidden = hidden + (scores.softmax(-1) @ v).transpose(0, 1).reshape(count, -1) @ w("self_attn.o_proj").T
+        x = rms_norm(hidden, w("post_attention_layernorm"))
+        hidden = hidden + (torch.nn.functional.silu(x @ w("mlp.gate_proj").T) * (x @ w("mlp.up_proj").T)) @ w("mlp.down_proj").T
+        if layer in TAPS:
+            taps.append(hidden)
+    return torch.stack(taps, dim=-1).reshape(1, count, -1)
+
+
+def encoders(args: argparse.Namespace) -> None:
+    from transformers import Qwen2Tokenizer
+
+    reference_package(args.source)
+    autoencoder = importlib.import_module("ideogram4.autoencoder")
+    shift, scale = importlib.import_module("ideogram4.latent_norm").get_latent_norm()
+    with safe_open(str(Path(args.dir) / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
+        ae = autoencoder.AutoEncoder(autoencoder.AutoEncoderParams())
+        with safe_open(args.vae, "pt") as file:
+            state = {k: file.get_tensor(k) for k in file.keys()}
+        if any(k.startswith("encoder.down_blocks.") for k in state):
+            state = autoencoder.convert_diffusers_state_dict(state)
+        missing, _ = ae.load_state_dict(state, strict=False)
+        assert not [k for k in missing if k.startswith("encoder.")], missing
+        ae.float().eval()
+        rgb = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)
+        images = []
+        for image in rgb:
+            # The body of the reference's `_encode_reference_image`, which needs the whole pipeline to call.
+            z = ae.encoder(image.permute(2, 0, 1)[None].float() / 127.5 - 1.0)[:, :AE_CHANNELS].float()
+            tiles = (1, z.shape[2] // 2, z.shape[3] // 2)
+            middle, spread = (t.view(2, 2, AE_CHANNELS).permute(2, 0, 1).repeat(tiles) for t in (shift, scale))
+            grid = z.shape[2] // 4
+            images.append(((z - middle) / spread).view(1, AE_CHANNELS, grid, 4, grid, 4).permute(0, 2, 4, 3, 5, 1).reshape(1, grid * grid, -1))
+        for case, expected in (("edit", images[0]), ("two", torch.cat(images, dim=1))):
+            print(f"{case}: reference tokens against the reference's autoencoder {relative(inputs.get_tensor(case + '.references'), expected):.2e}", flush=True)
+        tokenizer = Qwen2Tokenizer.from_pretrained(args.tokenizer)
+        with safe_open(args.text, "pt") as file:
+            for case, prompt in PROMPTS.items():
+                tokens = tokenizer(f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")["input_ids"]
+                expected, ours = text_features(file, tokens), inputs.get_tensor(case + ".features")
+                assert ours.shape == expected.shape, (ours.shape, expected.shape)
+                layers = [relative(ours[..., i :: len(TAPS)], expected[..., i :: len(TAPS)]) for i in range(len(TAPS))]
+                print(f"{case}: {len(tokens)} tokens, text features {relative(ours, expected):.2e}; by layer " +
+                      ", ".join(f"{t}: {v:.1e}" for t, v in zip(TAPS, layers)) +
+                      f"; without the first token {relative(ours[:, 1:], expected[:, 1:]):.2e}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("weights", "forward"))
-    for name in ("int8", "bf16", "source", "dir"):
+    parser.add_argument("mode", choices=("weights", "forward", "encoders"))
+    for name in ("int8", "bf16", "source", "dir", "vae", "rgb", "text", "tokenizer"):
         parser.add_argument("--" + name)
     args = parser.parse_args()
-    weights(args) if args.mode == "weights" else forward(args)
+    {"weights": weights, "forward": forward, "encoders": encoders}[args.mode](args)
 
 
 if __name__ == "__main__":

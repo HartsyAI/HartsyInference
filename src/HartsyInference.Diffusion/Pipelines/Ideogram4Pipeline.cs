@@ -101,9 +101,12 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             Backend, [tokenIds], Ideogram4Config.QwenActivationLayersHf, interleavedLayout: true);
         if (weights is null || Prompting.CondTokenWeights.Apply(Backend, cond, null, weights).Cond is not Tensor scaled)
         {
+            // The caller holds this across the base prompt's own encode, whose FreeActivations drops device buffers without reading them back.
+            _ = cond.DataPointer;
             return cond;
         }
         cond.Dispose();
+        _ = scaled.DataPointer;
         return scaled;
     }
 
