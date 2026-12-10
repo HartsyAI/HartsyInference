@@ -7,7 +7,7 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 /// <summary>The BiRefNet encoder: a Swin-L transformer (embed 192, depths [2,2,18,2], heads [6,12,24,48], window 12)
 /// returning the four stage maps (1/4…1/32, 192/384/768/1536 channels), each passed through its own output LayerNorm.
 /// Weights use the upstream <c>bb.*</c> names with fused qkv already split by the converter.</summary>
-internal sealed unsafe class BiRefNetSwinBackbone
+internal sealed class BiRefNetSwinBackbone
 {
     private const int Embed = 192;
     private const int WindowSize = 12;
@@ -20,39 +20,39 @@ internal sealed unsafe class BiRefNetSwinBackbone
     private readonly Tensor?[] _downW = new Tensor?[3], _downNormW = new Tensor?[3], _downNormB = new Tensor?[3];
     private readonly Tensor?[] _outNormW = new Tensor?[4], _outNormB = new Tensor?[4];
 
-    /// <summary>Loads every <c>bb.*</c> tensor; <paramref name="owned"/> collects tensors cast to F32.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, List<Tensor> owned)
+    /// <summary>Loads every <c>bb.*</c> tensor; <paramref name="weights"/> keeps what the model frees and preloads.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, BiRefNetWeights weights)
     {
-        _patchW = BiRefNetOps.Own(w["bb.patch_embed.proj.weight"], owned);
-        _patchB = BiRefNetOps.Own(w["bb.patch_embed.proj.bias"], owned);
-        _patchNormW = BiRefNetOps.Own(w["bb.patch_embed.norm.weight"], owned);
-        _patchNormB = BiRefNetOps.Own(w["bb.patch_embed.norm.bias"], owned);
+        _patchW = weights.Take(w["bb.patch_embed.proj.weight"]);
+        _patchB = weights.Take(w["bb.patch_embed.proj.bias"]);
+        _patchNormW = weights.Take(w["bb.patch_embed.norm.weight"]);
+        _patchNormB = weights.Take(w["bb.patch_embed.norm.bias"]);
         for (int s = 0; s < 4; s++)
         {
             _blocks[s] = new SwinOps.BlockWeights[Depths[s]];
             for (int b = 0; b < Depths[s]; b++)
-                _blocks[s][b] = LoadBlock(w, $"bb.layers.{s}.blocks.{b}", owned);
+                _blocks[s][b] = LoadBlock(w, $"bb.layers.{s}.blocks.{b}", weights);
             if (s < 3)
             {
-                _downW[s] = BiRefNetOps.Own(w[$"bb.layers.{s}.downsample.reduction.weight"], owned);
-                _downNormW[s] = BiRefNetOps.Own(w[$"bb.layers.{s}.downsample.norm.weight"], owned);
-                _downNormB[s] = BiRefNetOps.Own(w[$"bb.layers.{s}.downsample.norm.bias"], owned);
+                _downW[s] = weights.Take(w[$"bb.layers.{s}.downsample.reduction.weight"]);
+                _downNormW[s] = weights.Take(w[$"bb.layers.{s}.downsample.norm.weight"]);
+                _downNormB[s] = weights.Take(w[$"bb.layers.{s}.downsample.norm.bias"]);
             }
-            _outNormW[s] = BiRefNetOps.Own(w[$"bb.norm{s}.weight"], owned);
-            _outNormB[s] = BiRefNetOps.Own(w[$"bb.norm{s}.bias"], owned);
+            _outNormW[s] = weights.Take(w[$"bb.norm{s}.weight"]);
+            _outNormB[s] = weights.Take(w[$"bb.norm{s}.bias"]);
         }
     }
 
     /// <summary>Runs the encoder on <c>[1,3,H,W]</c> (H, W multiples of 32). Returns the stage maps <c>[1,C,H/2^(s+2),W/2^(s+2)]</c>.</summary>
     public Tensor[] Forward(IBackend backend, Tensor image)
     {
-        Tensor padded = SwinOps.PadToMultiple(image, 4, out int pH, out int pW);
+        Tensor padded = SwinOps.PadToMultiple(backend, image, 4, out int pH, out int pW);
         int gh = pH / 4, gw = pW / 4;
         Tensor conv = new(new TensorShape(1, Embed, gh, gw), DType.F32);
         backend.Conv2D(conv, padded, _patchW!, _patchB, 4, 4, 0, 0);
         if (!ReferenceEquals(padded, image)) padded.Dispose();
 
-        Tensor tokens = SwinOps.ChannelsToTokens(conv, Embed, gh * gw);
+        Tensor tokens = SwinOps.ChannelsToTokens(backend, conv, Embed, gh * gw);
         conv.Dispose();
         Tensor x = new(tokens.Shape, DType.F32);
         backend.LayerNorm(x, tokens, _patchNormW!, _patchNormB!, LayerNormEps);
@@ -63,10 +63,10 @@ internal sealed unsafe class BiRefNetSwinBackbone
         for (int s = 0; s < 4; s++)
         {
             int heads = Heads[s];
+            using SwinWindowLayout regular = new(curH, curW, WindowSize, shift: 0), shifted = new(curH, curW, WindowSize, WindowSize / 2);
             for (int b = 0; b < Depths[s]; b++)
             {
-                int shift = b % 2 == 0 ? 0 : WindowSize / 2;
-                Tensor next = SwinOps.Block(backend, x, curH, curW, dim, heads, WindowSize, shift, LayerNormEps, _blocks[s][b]);
+                Tensor next = SwinOps.Block(backend, x, dim, heads, WindowSize, b % 2 == 0 ? regular : shifted, LayerNormEps, _blocks[s][b]);
                 x.Dispose();
                 x = next;
             }
@@ -85,16 +85,16 @@ internal sealed unsafe class BiRefNetSwinBackbone
         return outputs;
     }
 
-    private static SwinOps.BlockWeights LoadBlock(IReadOnlyDictionary<string, Tensor> w, string bp, List<Tensor> owned) => new()
+    private static SwinOps.BlockWeights LoadBlock(IReadOnlyDictionary<string, Tensor> w, string bp, BiRefNetWeights weights) => new()
     {
-        LnBeforeW = BiRefNetOps.Own(w[$"{bp}.norm1.weight"], owned), LnBeforeB = BiRefNetOps.Own(w[$"{bp}.norm1.bias"], owned),
-        QW = BiRefNetOps.Own(w[$"{bp}.attn.q.weight"], owned), QB = BiRefNetOps.Own(w[$"{bp}.attn.q.bias"], owned),
-        KW = BiRefNetOps.Own(w[$"{bp}.attn.k.weight"], owned), KB = BiRefNetOps.Own(w[$"{bp}.attn.k.bias"], owned),
-        VW = BiRefNetOps.Own(w[$"{bp}.attn.v.weight"], owned), VB = BiRefNetOps.Own(w[$"{bp}.attn.v.bias"], owned),
-        RelBiasTable = BiRefNetOps.Own(w[$"{bp}.attn.relative_position_bias_table"], owned),
-        OW = BiRefNetOps.Own(w[$"{bp}.attn.proj.weight"], owned), OB = BiRefNetOps.Own(w[$"{bp}.attn.proj.bias"], owned),
-        LnAfterW = BiRefNetOps.Own(w[$"{bp}.norm2.weight"], owned), LnAfterB = BiRefNetOps.Own(w[$"{bp}.norm2.bias"], owned),
-        Fc1W = BiRefNetOps.Own(w[$"{bp}.mlp.fc1.weight"], owned), Fc1B = BiRefNetOps.Own(w[$"{bp}.mlp.fc1.bias"], owned),
-        Fc2W = BiRefNetOps.Own(w[$"{bp}.mlp.fc2.weight"], owned), Fc2B = BiRefNetOps.Own(w[$"{bp}.mlp.fc2.bias"], owned),
+        LnBeforeW = weights.Take(w[$"{bp}.norm1.weight"]), LnBeforeB = weights.Take(w[$"{bp}.norm1.bias"]),
+        QW = weights.Take(w[$"{bp}.attn.q.weight"]), QB = weights.Take(w[$"{bp}.attn.q.bias"]),
+        KW = weights.Take(w[$"{bp}.attn.k.weight"]), KB = weights.Take(w[$"{bp}.attn.k.bias"]),
+        VW = weights.Take(w[$"{bp}.attn.v.weight"]), VB = weights.Take(w[$"{bp}.attn.v.bias"]),
+        RelBiasTable = weights.Take(w[$"{bp}.attn.relative_position_bias_table"]),
+        OW = weights.Take(w[$"{bp}.attn.proj.weight"]), OB = weights.Take(w[$"{bp}.attn.proj.bias"]),
+        LnAfterW = weights.Take(w[$"{bp}.norm2.weight"]), LnAfterB = weights.Take(w[$"{bp}.norm2.bias"]),
+        Fc1W = weights.Take(w[$"{bp}.mlp.fc1.weight"]), Fc1B = weights.Take(w[$"{bp}.mlp.fc1.bias"]),
+        Fc2W = weights.Take(w[$"{bp}.mlp.fc2.weight"]), Fc2B = weights.Take(w[$"{bp}.mlp.fc2.bias"]),
     };
 }

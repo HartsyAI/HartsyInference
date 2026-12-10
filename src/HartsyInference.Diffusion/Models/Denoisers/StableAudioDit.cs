@@ -37,8 +37,7 @@ public sealed unsafe class StableAudioDit : IDisposable
         _preprocessConvW = Pick(w, "preprocess_conv.weight");
         _postprocessConvW = Pick(w, "postprocess_conv.weight");
         _timestepFeaturesW = PickF32(w, "timestep_features.weight");
-        // Open Small projects the T5 tokens to the model width (project_cond_tokens); Open 1.0 does not, and its
-        // cross-attention reads the raw 768-wide tokens.
+        // Open Small's to_cond_embed widens the T5 tokens to the model width (project_cond_tokens); Open 1.0's keeps them 768 wide.
         _condEmbed0W = PickOpt(w, "to_cond_embed.0.weight");
         _condEmbed2W = PickOpt(w, "to_cond_embed.2.weight");
         if ((_condEmbed0W is null) != (_condEmbed2W is null))

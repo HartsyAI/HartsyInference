@@ -47,7 +47,8 @@ such cap.
 
 Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
 subject with a soft alpha channel; `birefnet-matting` and `birefnet-lucida` are the other BiRefNet checkpoints, and `rmbg` and
-`rmbg3` the Bria models. See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
+`rmbg3` the Bria models. On an RTX 3060 a BiRefNet cutout takes about 0.6 s with the default settings (TF32), close to PyTorch; Vulkan takes 12 to 15 s.
+See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
 
 ## CLI and HTTP
 

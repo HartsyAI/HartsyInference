@@ -99,10 +99,9 @@ public sealed record StableAudioDitConfig
     /// <summary>Stable Audio Open Small — 341M DiT, rectified-flow + ARC, pingpong 8 steps, CFG off, ~11.89 s.</summary>
     public static StableAudioDitConfig OpenSmall => new();
 
-    /// <summary>Stable Audio Open 1.0 — 1.06B DiT, EDM v-prediction, dpmpp-3m-sde 100 steps, CFG 7, ~47.55 s. The
-    /// prompt tokens reach cross-attention unprojected (<c>project_cond_tokens: false</c>), so its keys and values come
-    /// from the 768-wide T5 states as 12 heads of 64, repeated to the 24 query heads. Matches ComfyUI's
-    /// <c>AudioDiffusionTransformer</c> defaults, which load the real checkpoint.</summary>
+    /// <summary>Stable Audio Open 1.0 — 1.06B DiT, EDM v-prediction, dpmpp-3m-sde 100 steps, CFG 7, ~47.55 s. Its
+    /// <c>to_cond_embed</c> keeps the prompt tokens 768 wide (<c>project_cond_tokens: false</c>), so cross-attention has 12
+    /// key/value heads of 64, repeated to the 24 query heads.</summary>
     public static StableAudioDitConfig Open1_0 => new()
     {
         HiddenSize = 1536, NumLayers = 24, NumHeads = 24, CrossKvHeads = 12, HeadDim = 64,
