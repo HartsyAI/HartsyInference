@@ -152,7 +152,7 @@ The whole image path, resizes included, takes 0.60 to 0.85 s with the default kn
 
 Before PR #1759 most of the time was host code: the deformable convolution's sampling loops, cutting and masking the attention windows, every bilinear resize (`InterpolateBilinear2D` had no CUDA kernel) and the copies around them. Those are device ops now.
 
-**Not included.** BiRefNet-v2 (`Comfy-Org/BiRefNet-v2`) is a different network: a DINOv3 backbone and a new decoder, no tensor name in common. The other `ZhengPeng7` v1 checkpoints are not catalog rows. Vulkan has no `LeakyRelu`, which the decoder needs.
+**Not included.** BiRefNet-v2 (`Comfy-Org/BiRefNet-v2`) is a different network: a DINOv3 backbone and a new decoder, no tensor name in common. The other `ZhengPeng7` v1 checkpoints are not catalog rows.
 
 ### RMBG-1.4
 

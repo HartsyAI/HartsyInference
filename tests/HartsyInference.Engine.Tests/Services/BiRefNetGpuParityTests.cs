@@ -2,13 +2,14 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.Tests.Shared;
+using HartsyInference.Vulkan;
 using Xunit.Abstractions;
 
 namespace HartsyInference.Engine.Tests.Services;
 
-/// <summary>Every BiRefNet v1 checkpoint on CUDA against the upstream PyTorch CPU F32 reference, stage by stage: once with both TF32 knobs
-/// pinned off (F32) and once with the engine's default knobs. Needs <c>BIREFNET_&lt;NAME&gt;_PATH</c> and <c>BIREFNET_&lt;NAME&gt;_REF</c>
-/// (see <c>BiRefNetMattingParityTests</c>) and a CUDA device; otherwise each test is reported as skipped.</summary>
+/// <summary>The BiRefNet checkpoints on the GPU against the upstream PyTorch CPU F32 reference, stage by stage: on CUDA once with both TF32 knobs
+/// pinned off (F32) and once with the engine's default knobs, and on Vulkan. Needs <c>BIREFNET_&lt;NAME&gt;_PATH</c> and <c>BIREFNET_&lt;NAME&gt;_REF</c>
+/// (see <c>BiRefNetMattingParityTests</c>) and the device; otherwise each test is reported as skipped.</summary>
 [Trait("Category", "GpuIntegration")]
 [Collection(Da3GpuKnobsCollection.Name)]
 public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
@@ -18,7 +19,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     // TF32 rounds every GEMM and the attention to 10 mantissa bits; the bound is a ceiling, and the measured numbers are in the status document.
     private const double Tf32Tolerance = 5e-3;
 
-    private static readonly Lazy<string?> CudaFailure = new(Probe);
+    private static readonly Lazy<string?> CudaFailure = new(() => Probe(() => Open(fp32: true))), VulkanFailure = new(() => Probe(() => new VulkanBackend()));
 
     [BiRefNetGpuFact("MATTING")]
     public void Matting_Fp32_MatchesUpstream() => Run("MATTING", fp32: true);
@@ -38,13 +39,16 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     [BiRefNetGpuFact("LUCIDA")]
     public void Lucida_DefaultKnobs_NearUpstream() => Run("LUCIDA", fp32: false);
 
-    private void Run(string name, bool fp32)
+    [BiRefNetGpuFact("GENERAL", vulkan: true)]
+    public void General_Vulkan_MatchesUpstream() => Run("GENERAL", fp32: true, vulkan: true);
+
+    private void Run(string name, bool fp32, bool vulkan = false)
     {
-        using IBackend device = Open(fp32);
+        using IBackend device = vulkan ? new VulkanBackend() : Open(fp32);
         BiRefNetStageParity.Report report = BiRefNetStageParity.Run(device,
             Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!, matteRuns: 2);
 
-        string lane = fp32 ? "CudaFp32" : "CudaDefault";
+        string lane = vulkan ? "Vulkan" : fp32 ? "CudaFp32" : "CudaDefault";
         foreach (BiRefNetStageParity.StageError stage in report.Stages)
             output.WriteLine($"{lane} {name} {stage.Stage,-18} relRMS {stage.RelativeRms:E2} maxAbs {stage.MaxAbs:E2} at {stage.Seconds:0.00} s");
         output.WriteLine($"{lane} {name} matte max {report.MatteMaxLevels} levels, {report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one; "
@@ -80,11 +84,11 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
         else KnobStore.Clear(knob);
     }
 
-    private static string? Probe()
+    private static string? Probe(Func<IBackend> open)
     {
         try
         {
-            using IBackend backend = Open(fp32: true);
+            using IBackend backend = open();
             return null;
         }
         catch (Exception ex)
@@ -96,7 +100,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     /// <summary>A fact reported as skipped (never passed) when the checkpoint, its reference or the device is missing.</summary>
     private sealed class BiRefNetGpuFactAttribute : FactAttribute
     {
-        public BiRefNetGpuFactAttribute(string name)
+        public BiRefNetGpuFactAttribute(string name, bool vulkan = false)
         {
             foreach (string variable in new[] { $"BIREFNET_{name}_PATH", $"BIREFNET_{name}_REF" })
             {
@@ -104,7 +108,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
                 Skip = $"SKIPPED: {variable} is unset or not an existing file; the GPU comparison did not run.";
                 return;
             }
-            if (CudaFailure.Value is { } failure) Skip = $"SKIPPED: no usable CUDA device ({failure}); the GPU comparison did not run.";
+            if ((vulkan ? VulkanFailure : CudaFailure).Value is { } failure) Skip = $"SKIPPED: no usable {(vulkan ? "Vulkan" : "CUDA")} device ({failure}); the GPU comparison did not run.";
         }
     }
 }
