@@ -148,21 +148,37 @@ The transformer accepts natural language without it, so it is the last phase her
 
 | Layout | Files | Can the engine read it? |
 |---|---|---|
-| Comfy int8 (`int8_convrot`) | 9.59 GB single file | Yes, resident on the CUDA INT8 cores. One gap, below. |
+| Comfy int8 (`int8_convrot`) | 9.59 GB single file | Yes, resident on the CUDA INT8 cores. It needs the damp fix below. |
 | Comfy bf16 | 18.56 GB single file | Yes. |
-| Diffusers bf16 | 2 shards | Needs a remap: the loader accepts split `attention.to_q`, `to_k`, `to_v` and `to_out.0`, to be fused in the order q, k, v into `attention.qkv` and `attention.o`. |
-| fp8 | 2 shards, 9.3 GB | No. Each weight carries an F32 scale **per row** (`.weight_scale`, shape `[out]`), and `ApplyFp8ScaledDequant` refuses a non-scalar scale. No backend has an fp8 GEMM with row scales, so the weight is widened to BF16 at load, as the reference does on each call. |
+| Diffusers bf16 | 2 shards | Yes: `FuseSplitAttention` joins `attention.to_q`, `to_k` and `to_v` in that order into `attention.qkv`, and `to_out.0` becomes `attention.o`. Tested on synthetic files only. |
+| fp8 | 2 shards, 9.3 GB | Yes, widened to BF16 at load (`DequantFp8RowScaledToBf16`), as the reference does on each call. Each weight carries an F32 scale **per row** (`.weight_scale`, shape `[out]`), and no backend has an fp8 GEMM with row scales. Tested on synthetic files only. |
 | nf4 (bitsandbytes, double quant) | 2 shards, 5.7 GB | Yes, through `Nf4CompanionFold`, but it decodes to BF16 at load. There is no NF4 GEMM, so it saves download size, not memory. `nf4_keep_bf16.json` lists layers left in bf16, which the fold passes through. |
 
 **INT8 and the F16 damp.** `Ideogram4Block` scales two projections by 1/64 through `Tensor.Fp8ScaleFactor` and gives the norm after
-each a matching epsilon, so their raw outputs fit F16. The resident INT8 route does not read that factor
-(`CudaBackend.EnsureInt8RowScaleDev` uploads the row scales as stored), so on an INT8 checkpoint the epsilon changes and the damp
-does not happen. The factor has to be folded into the row scales. This also affects Z-Image INT8, which uses the same damp.
+each a matching epsilon, so their raw outputs fit F16. The INT8 routes did not read that factor, so on an INT8 checkpoint the epsilon
+changed and the damp did not happen. Z-Image INT8 made no image because of it. #1764 fixes the routes.
+
+**The real INT8 file** (`diffusion_models/ideogram_4.6_int8_convrot.safetensors`, sha256 `065b12b2...42d5af`): 903 tensors. 866 of them have the
+names, shapes and dtypes of Ideogram 4's INT8 file; 37 are new.
+
+- `ref_latent_proj.weight`, `ref_latent_proj.bias` and `reference_latent_indicator.weight`, in BF16.
+- `layers.N.attention.comfy_attention.config`, one per block. 27 name `comfy_kitchen_int8`, ComfyUI's INT8 attention; 7 hold an
+  empty list. They are not weights. The loader drops them and logs the count, and the engine runs its own attention.
+- In each of the 34 blocks, `adaln_modulation`, `attention.qkv`, `attention.o` and `feed_forward.w1` to `w3` are INT8 with ConvRot groups of 256
+  and a scale per row. Everything else is BF16. None of the 204 descriptors sets
+  `full_precision_matrix_mult`.
+
+**Where the test file came from.** The official repository is gated. The file used here is from the ungated copy
+`visualbruno/Ideogram-4.6-dev-Comfy` @9428166, and is used because its sha256 equals the one the official repository publishes for the same file
+(@d93b247, read through the model API with `blobs=true`). The catalog keeps pointing at the official repository. Repacks that were quantized
+again or have another hash are not used.
 
 ### Side models
 
 The ComfyUI repository's `qwen3vl_8b_int8_convrot.safetensors` has the same sha256 as the engine's `SideModels.Qwen3VL_8B_QwenImage21`,
-which is ungated, and its VAE has the same sha256 as `SideModels.Fibo2Vae`. Only the transformer is gated.
+which is ungated, and its VAE has the same sha256 as `SideModels.Fibo2Vae`. Only the transformer is gated. The recipe uses `SideModels.Flux2Vae`,
+which Ideogram 4 already fetches: 250 of its 251 tensors are the official file's byte for byte under diffusers names, and the last is the
+unused `bn.num_batches_tracked` counter.
 
 ## Licence
 
@@ -228,13 +244,10 @@ stand-in modules in their place and then runs the pipeline's own packing, refere
 3. Instruction captions and magic prompt.
 4. Real weights, evidence, model lists, version.
 
-Phases 1 to 3 need no weights. Phase 4 needs the gate on `ideogram-ai/Ideogram-4.6-dev-Comfy`; the `-dev`, `-fp8` and `-nf4`
-repositories have a gate each and are needed only to test those layouts on real files. Community repacks exist without a gate, but
-none is official, so they are not used.
+Phases 1 to 3 need no weights. The `-dev`, `-fp8` and `-nf4` repositories have a gate each and are needed only to test those layouts on real
+files, and `-dev` also for the magic prompt, whose system prompts are only there.
 
 ## Open questions
 
-- Key names, dtypes and the list of unquantized layers in the real INT8 file.
-- Which projections the INT8 descriptor marks `full_precision_matrix_mult`.
 - SwarmUI has no separate class for 4.6. Its sorter matches a 4.6 file as `ideogram-4`, because the keys are a superset, so the
   engine has to pick the variant from the weights and not from the class id.

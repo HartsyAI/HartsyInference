@@ -10,6 +10,7 @@ using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Lora;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.Tokenizers;
 
 using HartsyInference.Engine.Features;
@@ -236,11 +237,20 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
         CheckpointSource source = CheckpointSource.OpenShards(ShardSetDiscovery.Resolve(path), new CheckpointOpenOptions { Nvfp4ToFp8 = true });
         loaders.Add(source);
         Dictionary<string, Tensor> weights = new(source.Weights.Count, StringComparer.Ordinal);
+        int hints = 0;
         foreach ((string key, Tensor tensor) in source.Weights)
         {
             if (key.EndsWith(".scaled_fp8", StringComparison.Ordinal) || key == "scaled_fp8") continue;
+            if (ComfyAttentionHint.IsHint(key))
+            {
+                hints++;
+                continue;
+            }
             weights[CheckpointConvertUtils.StripTransformerPrefix(key)] = tensor;
         }
+        // Ideogram 4.6's int8 file names ComfyUI's int8 attention on most blocks. It is ComfyUI's approximation, not part of the model.
+        if (hints > 0)
+            Logs.Info($"[Ideogram4Recipe] {hints} blocks carry a ComfyUI attention hint; the engine runs its own attention.");
         loaders.AddRange(CheckpointConvertUtils.FuseSplitAttention(weights, outputName: "o", queryNormName: "norm_q", keyNormName: "norm_k"));
         return weights;
     }
