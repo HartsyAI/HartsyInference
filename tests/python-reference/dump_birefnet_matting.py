@@ -15,8 +15,8 @@ The same file runs every v1 Swin-L checkpoint (ZhengPeng7/BiRefNet and egeorcun/
     birefnet          9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154
     birefnet-lucida   a43e3dd84cbe84db76bd2015ef8f7034c9503c50d9b56fa2155803b69bd2f408
 
-``--image`` uses a photo instead of the synthetic scene. F16 checkpoints are widened to F32 first. ``--device cuda`` also prints
-forward times and peak memory. Where timm or kornia is not installed, stand-ins cover the names the module imports: stochastic
+``--image`` uses a photo instead of the synthetic scene. F16 checkpoints are widened to F32 first. ``--device cuda`` prints
+forward times with TF32 on, at PyTorch's defaults and off, and the peak memory. Where timm or kornia is not installed, stand-ins cover the names the module imports: stochastic
 depth (the identity in eval mode), weight initialisation (overwritten by the checkpoint) and the training-only Laplacian.
 """
 
@@ -144,13 +144,17 @@ def main() -> None:
     if args.device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     device_pixels = pixels.to(args.device)
-    for run in range(4 if args.device == "cuda" else 1):
-        bb_outputs.clear()
-        started = time.perf_counter()
-        outputs = model(device_pixels)
-        if args.device == "cuda":
-            torch.cuda.synchronize()
-        print(f"forward {run}: {time.perf_counter() - started:.3f} s")
+    # (label, TF32 in matrix products and attention, TF32 in convolutions); PyTorch's defaults are off and on. The exact setting runs last and is the one written.
+    settings = [("TF32 everywhere", True, True), ("PyTorch defaults", False, True), ("exact F32", False, False)] if args.device == "cuda" else [("cpu", False, False)]
+    for label, matmul, convolution in settings:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = matmul, convolution
+        for run in range(5 if args.device == "cuda" else 1):
+            bb_outputs.clear()
+            started = time.perf_counter()
+            outputs = model(device_pixels)
+            if args.device == "cuda":
+                torch.cuda.synchronize()
+            print(f"{label} forward {run}: {time.perf_counter() - started:.3f} s")
     if args.device == "cuda":
         print(f"peak allocated {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB, "
               f"reserved {torch.cuda.max_memory_reserved() / 2**20:.0f} MiB")
