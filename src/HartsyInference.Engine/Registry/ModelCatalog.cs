@@ -1372,7 +1372,8 @@ public static class ModelCatalog
                 CliDrivable = true,
                 Assets =
                 [
-                    new() { Repo = "black-forest-labs/FLUX.2-klein-9B", RepoPath = "flux-2-klein-9b.safetensors", Revision = "1498bcb8aaebb230bae82c34b02ecc4087beebac",
+                    new() { Repo = "black-forest-labs/FLUX.2-klein-9B", RepoPath = "flux-2-klein-9b.safetensors",
+                        Revision = "1498bcb8aaebb230bae82c34b02ecc4087beebac",
                         TargetSubdir = "Stable-Diffusion/Flux2", Role = "transformer",
                         Sha256 = "0975d6b77b5f510b99547d6724a208e36527df654e8f6134f59ece3f9f30da58" },
                     .. SideModels.Qwen3_8B_Fp8.Files,
@@ -1389,7 +1390,8 @@ public static class ModelCatalog
                 CliDrivable = true,
                 Assets =
                 [
-                    new() { Repo = "black-forest-labs/FLUX.2-klein-base-9B", RepoPath = "flux-2-klein-base-9b.safetensors", Revision = "8e4154e4c94c6eb08644d0761d404e1c28d325c2",
+                    new() { Repo = "black-forest-labs/FLUX.2-klein-base-9B", RepoPath = "flux-2-klein-base-9b.safetensors",
+                        Revision = "8e4154e4c94c6eb08644d0761d404e1c28d325c2",
                         TargetSubdir = "Stable-Diffusion/Flux2", Role = "transformer",
                         Sha256 = "4a54fad7f5f741b99eee217198daac20b8d8e515e2a1f5b064fd51cf074f95bd" },
                     .. SideModels.Qwen3_8B_Fp8.Files,

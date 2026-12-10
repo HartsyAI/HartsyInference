@@ -834,7 +834,8 @@ Vulkan: 1024², img2img, inpaint, regions, LoRA, the GGUF checkpoint, a card whe
   `base` in the file name selects the base build; a renamed base file without a hint runs as the distilled one, 8 steps without guidance.
 - **Pipeline:** `Flux2EditPipeline`, the counterpart of diffusers' `Flux2KleinPipeline`: empirical-mu schedule, masked prompt padding, true CFG against the
   empty prompt (a negative prompt replaces it), and block streaming.
-- **What it has that Klein 4B does not:** reference editing with one photo; the output is the photo's size, at most 1 MP.
+- **What it has that Klein 4B does not:** reference editing with one photo; the output is the photo's size, at most 1 MP. An init image sent without a mode
+  (SwarmUI's Init Image) is therefore a reference edit here, with its creativity ignored, where Klein 4B starts from the noised photo.
 - **What Klein 4B has that it does not:** strength-based image-to-image, inpaint, regions, seamless tiling, variation seed and the refiner (refused by name),
   and per-step prompt scheduling (`<alternate:>` and `<fromto:>` collapse to their first value). `<segment:>` refinement needs inpaint, so it fails after the
   base picture. Adding image-to-image and inpaint is a [ROADMAP](ROADMAP.md#6-diffusion--acceleration) item.

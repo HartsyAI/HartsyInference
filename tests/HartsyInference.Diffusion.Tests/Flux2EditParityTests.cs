@@ -193,7 +193,7 @@ public sealed class Flux2EditParityTests
             for (int i = 0; i < steps; i++)
             {
                 using Tensor diffusersPacked = reference.GetTensor($"latents_step_{i}");
-                using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, tiny.BnMean, tiny.BnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
+                using Tensor diffusers = tiny.Unpack(backend, diffusersPacked);
                 AssertRelRms($"latents after step {i}", latents[i], diffusers, i == 0 ? FirstStepTolerance : LoopTolerance);
             }
         }
@@ -241,7 +241,7 @@ public sealed class Flux2EditParityTests
             for (int i = 0; i < steps; i++)
             {
                 using Tensor diffusersPacked = expected.GetTensor($"{build}_step_{i}");
-                using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, tiny.BnMean, tiny.BnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
+                using Tensor diffusers = tiny.Unpack(backend, diffusersPacked);
                 AssertRelRms($"{build} latents after step {i}", latents[i], diffusers, LoopTolerance);
             }
         }
@@ -306,6 +306,10 @@ public sealed class Flux2EditParityTests
         public Tensor BnMean { get; } = IrisZTestData.Filled(0f, IrisZTestData.Channels);
 
         public Tensor BnVar { get; } = IrisZTestData.Filled(1f, IrisZTestData.Channels);
+
+        /// <summary>A packed latent as the pipeline's previews keep it.</summary>
+        public Tensor Unpack(CpuBackend backend, Tensor packed) =>
+            Flux2LatentOps.FromPackedTokens(backend, packed, 2, 3, BnMean, BnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
 
         public void Dispose()
         {

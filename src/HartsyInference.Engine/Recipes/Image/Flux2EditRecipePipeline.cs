@@ -17,7 +17,8 @@ namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>A constructed FLUX.2 Klein 9B or Open Vision Banana pipeline driven against the native <see cref="ImageRequest"/>. Without a
 /// <see cref="PromptTokenizer"/> (Open Vision Banana) the prompt names the task and reaches the text encoder <b>verbatim</b> (no emphasis,
-/// prompt-tag or region parsing: the task prompts carry parentheses, brackets and braces that grammar would rewrite). One photo, the init image in <see cref="Img2ImgMode.Reference"/>
+/// prompt-tag or region parsing: the task prompts carry parentheses, brackets and braces that grammar would rewrite).
+/// One photo, the init image in <see cref="Img2ImgMode.Reference"/>
 /// or the first of <see cref="ImageRequest.ReferenceImages"/>, is the reference the answer is painted for; without one it is
 /// plain text-to-image. Guidance is true CFG against the empty prompt, as diffusers' Klein pipeline runs it. Owns every
 /// disposable it is handed.</summary>
@@ -88,7 +89,8 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         ArgumentNullException.ThrowIfNull(photo);
         (int width, int height) = ReferenceSize(photo.Width, photo.Height);
         if (width < 16 || height < 16)
-            throw new ArgumentException($"A FLUX.2 reference edit needs a photo of at least 16 pixels a side; got {photo.Width}x{photo.Height}.", nameof(photo));
+            throw new ArgumentException(
+                $"A FLUX.2 reference edit needs a photo of at least 16 pixels a side; got {photo.Width}x{photo.Height}.", nameof(photo));
         ImageData image = photo;
         (int cappedWidth, int cappedHeight) = CappedSize(photo.Width, photo.Height);
         if (cappedWidth != photo.Width || cappedHeight != photo.Height)

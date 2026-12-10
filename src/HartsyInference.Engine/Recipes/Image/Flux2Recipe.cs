@@ -88,7 +88,8 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         || string.Equals(familyId, "iris-z-big", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc/>
-    /// <remarks>Only the Klein 9B and Open Vision Banana builds place their DiT through the streaming scope (<see cref="Flux2EditPipeline"/>). The plain
+    /// <remarks>Only the Klein 9B and Open Vision Banana builds place their DiT through the streaming scope
+    /// (<see cref="Flux2EditPipeline"/>). The plain
     /// FLUX.2 and Iris-Z pipelines preload the whole DiT, so they declare nothing and the family-level answer stays none.</remarks>
     public MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant) =>
         Flux2Variants.RunsEditPipeline(variant) ? MemoryCapabilities.BlockStreaming : MemoryCapabilities.None;
@@ -381,8 +382,9 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
 
     /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no loaded weight borrows from the source.</summary>
-    /// <remarks>Call with every weight the transformer loads. A weight borrows when it is one of the source's own tensors (which catches
-    /// the source-owned decodes) or any view of a file mapping.</remarks>
+    /// <remarks>Call with every weight the transformer loads: a partial list would close a file that a missing weight still reads. A weight
+    /// borrows when it is one of the source's own tensors (which catches the source-owned decodes), any view of a file mapping, or a
+    /// quantized weight: a split copies the packed rows, but the scales in its <see cref="Tensor.QuantInfo"/> stay the source's.</remarks>
     internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyCollection<Tensor> loaded, IDisposable prepared)
     {
         if (loaded.Count == 0)
@@ -390,7 +392,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         HashSet<Tensor> stored = new(source.Weights.Values, ReferenceEqualityComparer.Instance);
         foreach (Tensor weight in loaded)
         {
-            if (stored.Contains(weight) || MappedTensorReads.IsMappedView(weight))
+            if (stored.Contains(weight) || weight.QuantInfo is not null || MappedTensorReads.IsMappedView(weight))
             {
                 return new CompositeDisposable(source, prepared);
             }

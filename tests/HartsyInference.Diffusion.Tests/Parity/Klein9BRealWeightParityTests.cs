@@ -119,7 +119,8 @@ public sealed class Klein9BRealWeightParityTests(ITestOutputHelper output)
                 ["encodeSeconds"] = encodeSeconds,
                 ["stepEndSeconds"] = stepEnds,
             }, new JsonSerializerOptions { WriteIndented = true }));
-            output.WriteLine($"load {loadSeconds:F1} s, encode {encodeSeconds:F1} s, steps end at {string.Join(", ", stepEnds.Select(s => s.ToString("F1", CultureInfo.InvariantCulture)))} s, "
+            string ends = string.Join(", ", stepEnds.Select(end => end.ToString("F1", CultureInfo.InvariantCulture)));
+            output.WriteLine($"load {loadSeconds:F1} s, encode {encodeSeconds:F1} s, steps end at {ends} s, "
                 + $"{pipeline.LastStreamedBlocks} of 32 blocks streamed");
         }
         finally

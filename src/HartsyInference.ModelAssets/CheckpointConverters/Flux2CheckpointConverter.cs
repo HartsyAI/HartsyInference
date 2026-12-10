@@ -47,7 +47,16 @@ public sealed class Flux2CheckpointConverter(int hiddenSize, int mlpInner)
         foreach ((string key, Tensor stored) in allWeights)
         {
             Tensor tensor = prepare is null ? stored : prepare(stored);
-            convert(key, tensor, output);
+            try
+            {
+                convert(key, tensor, output);
+            }
+            catch
+            {
+                if (!ReferenceEquals(tensor, stored))
+                    tensor.Dispose();
+                throw;
+            }
             if (!ReferenceEquals(tensor, stored) && !output.Values.Any(kept => ReferenceEquals(kept, tensor)))
                 tensor.Dispose();
         }
