@@ -33,7 +33,8 @@ public sealed class PromptUpsamplingStageTests
     [Fact]
     public Task APipelineAnotherRequestHolds_IsKept() => WithEngine("cpu", HoldsItsPipeline);
 
-    /// <summary>The held pipeline's tensor has no host copy, so a sweep under it would turn it into zeros.</summary>
+    /// <summary>The held pipeline's tensor has no host copy when the stage starts, and the upsampler ends with an activation sweep, as
+    /// <see cref="Flux3PromptUpsampler"/> does. Either the stage's own release or that sweep could turn the tensor into zeros.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public Task OnCuda_APipelineAnotherRequestHolds_KeepsItsDeviceMemory() => WithEngine("cuda", HoldsItsPipeline);
@@ -104,6 +105,7 @@ public sealed class PromptUpsamplingStageTests
         public string Upsample(IBackend backend, string prompt, IReadOnlyList<ImageData> references, CancellationToken cancel = default)
         {
             recipe.KeptWereDisposed.Add(recipe.Built[0].Disposed);
+            backend.FreeActivations();
             return $"caption of {prompt}";
         }
 
