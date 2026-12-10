@@ -82,7 +82,7 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
         Dictionary<string, Tensor> cleared = [];
         using CompositeDisposable prepared = new();
 
-        Assert.Throws<InvalidOperationException>(() => Flux2Recipe.ReleaseUnborrowedSource(source, cleared, prepared));
+        Assert.Throws<InvalidOperationException>(() => Flux2Recipe.ReleaseUnborrowedSource(source, cleared.Values, prepared));
         Assert.All(source.Weights.Values, weight => Assert.False(MappedTensorReads.IsMappingClosed(weight)));
         DisposeCopies(source, cast);
     }
@@ -91,7 +91,7 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
     {
         using CompositeDisposable prepared = new();
 
-        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast, prepared);
+        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast.Values, prepared);
 
         Assert.Same(prepared, owner);
         Assert.All(source.Weights.Values, weight => Assert.True(MappedTensorReads.IsMappingClosed(weight)));
@@ -107,7 +107,7 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
         byte[] expected = cast[borrowed].AsReadOnlySpan<byte>().ToArray();
         using CompositeDisposable prepared = new();
 
-        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast, prepared);
+        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast.Values, prepared);
 
         Assert.NotSame(prepared, owner);
         // A closed mapping here would leave the borrowed weight reading freed pages.

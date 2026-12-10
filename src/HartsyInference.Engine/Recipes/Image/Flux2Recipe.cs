@@ -237,18 +237,14 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             // for quantized dtypes (needs GgufDequantizer instead).
             // Resolved before the cast: Open Vision Banana ships fp32 shards, which would sit at twice the bf16 footprint.
             ResolvedModelVariant variant = context.ResolveVariant(Flux2Variants.Catalog);
-            Dictionary<string, Tensor> castWeights = new Dictionary<string, Tensor>(source.Weights.Count);
-            foreach (KeyValuePair<string, Tensor> kvp in source.Weights)
-            {
-                castWeights[kvp.Key] = NarrowOnLoad(variant, kvp.Value);
-            }
-
             Flux2Config config = Flux2Variants.ConfigFor(variant);
             Logs.Info($"[Flux2Recipe] Architecture: hidden={config.HiddenSize}, depth={config.Depth} double + {config.DepthSingleBlocks} single → {DescribeConfig(config)}.");
 
             int mlpInner = (int)(config.HiddenSize * config.MlpRatio);
             Flux2CheckpointConverter converter = new Flux2CheckpointConverter(config.HiddenSize, mlpInner);
-            Dictionary<string, Tensor> converted = converter.ConvertTransformer(castWeights);
+            Dictionary<string, Tensor> converted = converter.ConvertTransformer(source.Weights, tensor => NarrowOnLoad(variant, tensor));
+            // Taken before the quant pass, which may swap in widened copies: what still reads the file is decided by the weights it read.
+            Tensor[] loaded = [.. converted.Values];
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
             // first GEMM, minutes into a generation.
@@ -256,8 +252,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                 QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends);
             // Tracked before the source can be released, so a failure there or further down frees the widened copies.
             checkpoint = new CompositeDisposable(source, prepared);
-            checkpoint = ReleaseUnborrowedSource(source, castWeights, prepared);
-            castWeights.Clear();
+            checkpoint = ReleaseUnborrowedSource(source, loaded, prepared);
 
             // The release's empty-prompt tensor loads first: it can need a download, and nothing heavier exists yet to strand.
             Tensor? irisEmptyPrompt = Flux2Variants.IsIrisZ(variant) ? LoadIrisZEmptyPrompt(context, variant, loaders) : null;
@@ -385,20 +380,17 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     internal static DType LoadedDType(ResolvedModelVariant? variant, DType stored) =>
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
 
-    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no cast weight borrows from the source.</summary>
-    /// <remarks>Call with every weight of <paramref name="source"/> cast, before the dictionary is cleared. A weight borrows when it
-    /// is the source's own tensor (which catches the source-owned decodes) or any view of a file mapping.</remarks>
-    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyDictionary<string, Tensor> castWeights,
-        IDisposable prepared)
+    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no loaded weight borrows from the source.</summary>
+    /// <remarks>Call with every weight the transformer loads. A weight borrows when it is one of the source's own tensors (which catches
+    /// the source-owned decodes) or any view of a file mapping.</remarks>
+    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyCollection<Tensor> loaded, IDisposable prepared)
     {
-        if (castWeights.Count != source.Weights.Count)
+        if (loaded.Count == 0)
+            throw new InvalidOperationException("No loaded weights were given: the borrow check needs every one.");
+        HashSet<Tensor> stored = new(source.Weights.Values, ReferenceEqualityComparer.Instance);
+        foreach (Tensor weight in loaded)
         {
-            throw new InvalidOperationException(
-                $"{castWeights.Count} cast weights for a checkpoint of {source.Weights.Count}: the borrow check needs every weight.");
-        }
-        foreach (KeyValuePair<string, Tensor> kvp in castWeights)
-        {
-            if (ReferenceEquals(kvp.Value, source.Weights[kvp.Key]) || MappedTensorReads.IsMappedView(kvp.Value))
+            if (stored.Contains(weight) || MappedTensorReads.IsMappedView(weight))
             {
                 return new CompositeDisposable(source, prepared);
             }

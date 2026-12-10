@@ -61,6 +61,36 @@ public sealed class Flux2EditParityTests
         Assert.Equal(new TensorShape(IrisZTestData.Mlp, IrisZTestData.Hidden), converted["transformer_blocks.0.ff.linear_in_gate.weight"].Shape);
     }
 
+    /// <summary>The load narrows every tensor into a copy. A copy that only fed a split is freed as soon as it is split, in both layouts: for a
+    /// 9B those add up to 12 GB that would otherwise wait for the garbage collector beside the weights in use.</summary>
+    [Theory]
+    [InlineData("weights.safetensors")]
+    [InlineData("weights_bfl.safetensors")]
+    public void ACopyThatOnlyFedASplitIsFreedAndTheConvertedWeightsAreUnchanged(string file)
+    {
+        using SafeTensorsLoader weights = Load(file);
+        Dictionary<string, Tensor> raw = weights.GetAllTensors();
+        Flux2CheckpointConverter converter = new(IrisZTestData.Hidden, IrisZTestData.Mlp);
+        Dictionary<string, Tensor> expected = converter.ConvertTransformer(raw);
+        List<Tensor> copies = [];
+
+        Dictionary<string, Tensor> converted = converter.ConvertTransformer(raw, stored =>
+        {
+            Tensor copy = Copy(stored);
+            copies.Add(copy);
+            return copy;
+        });
+
+        Assert.Equal(expected.Keys.Order(), converted.Keys.Order());
+        foreach ((string key, Tensor weight) in converted)
+            Assert.True(expected[key].AsReadOnlySpan<float>().SequenceEqual(weight.AsReadOnlySpan<float>()), key);
+        HashSet<Tensor> kept = new(converted.Values, ReferenceEqualityComparer.Instance);
+        Tensor[] dead = [.. copies.Where(copy => !kept.Contains(copy))];
+        Assert.NotEmpty(dead);
+        Assert.All(dead, copy => Assert.Throws<ObjectDisposedException>(() => copy.AsReadOnlySpan<float>().Length));
+        foreach (Tensor weight in converted.Values) weight.Dispose();
+    }
+
     [Fact]
     public void TheReferenceForwardMatchesDiffusers()
     {
