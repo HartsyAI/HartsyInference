@@ -67,18 +67,22 @@ public sealed partial class Qwen4Model
         be.Rotary(RotaryCall.TokenMajor(qRot, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, R));
         be.Rotary(RotaryCall.TokenMajor(kNorm, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, R));
 
-        // The selection needs the host indexer from the first call past the budget on; it takes every earlier row then, once.
+        // The selection needs an indexer from the first call past the budget on; it takes every earlier row then, once.
+        float scale = 1f / MathF.Sqrt(hd);
         if (!allVisible)
         {
             using StageProfiler.Scope live = StageProfiler.Begin(be, StageName, "attn.indexer_live");
-            cache.MakeIndexerLive();
+            if (HostSelection) cache.MakeIndexerLive();
+            else if (!cache.IndexerLive) cache.MakeDeviceIndexerLive(be, _selection[layer]);
+            else if (!cache.DeviceIndexerLive) throw new InvalidOperationException("The sequence's selection runs on the host; it cannot move to the device.");
         }
         cache.Append(be, kNorm, vT, T, allVisible ? xT : null, positions);
+        if (!allVisible && !HostSelection)
+            return SelectedAttention(be, cache, xT, qRot, gateRows, cosT, sinT, P, T, layer, scale, positions, sa);
 
         using Tensor qT = new(new TensorShape(1, Hq, T, hd), DType.F32);
         be.Permute0213(qT, qRot, T, Hq, hd);
-        float scale = 1f / MathF.Sqrt(hd);
-        if (allVisible && T <= DecodeAttentionRows)
+        if (allVisible && (T <= DecodeAttentionRows || !HostSelection))
         {
             // Every key at or before each query is visible: the causal decode over the cache, which writes the token-major context. A
             // backend with no kernel for it (a head dim below its rows' range) takes the compact path below; the CPU runs it by reference.

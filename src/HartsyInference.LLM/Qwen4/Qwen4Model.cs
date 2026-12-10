@@ -579,6 +579,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
         }
         AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        BuildSelectionWeights();
         // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
         foreach (int layer in _ple.Keys)
         {
@@ -614,7 +615,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public float[] Hidden(int[] ids) => Hidden(ids, null);
 
     /// <summary>Bytes the carried state of a <paramref name="tokens"/>-long sequence holds: per token, the attention keys and values, the
-    /// indexer's raw and pooled keys and the PLE gated values; and for each Gated DeltaNet layer its fixed conv history and recurrent state.</summary>
+    /// indexer's raw and pooled keys; and, fixed, each Gated DeltaNet layer's conv history and recurrent state and the n-gram layer's conv window.</summary>
     internal long EstimateStateBytes(int tokens)
     {
         long perToken = 4;   // the id
@@ -626,7 +627,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 fixedBytes += ((long)(_cfg.LinearConvKernel - 1) * ConvDim() + (long)_cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim * _cfg.LinearKeyHeadDim) * sizeof(float);
             else
                 perToken += (2L * kvWidth + Di + Di / G) * sizeof(float);
-            if (_ple.ContainsKey(i)) perToken += (long)_D * sizeof(float);
+            if (_ple.ContainsKey(i)) fixedBytes += (long)(_cfg.PleConvKernel - 1) * _cfg.NgramSize * _D * sizeof(float);
         }
         return fixedBytes + tokens * perToken;
     }
@@ -652,7 +653,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
                     reserve ? ReservedContextTokens : 0);
             }
-            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
+            // The n-gram layer's dilated conv reads back (kernel - 1) x dilation positions; nothing older is kept.
+            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D, keepRows: (_cfg.PleConvKernel - 1) * _cfg.NgramSize);
         }
         return st;
     }
@@ -688,7 +690,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 : $"past the {MaxSequenceTokens:N0} tokens the engine's per-token state holds for this model";
             throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, {limit}. Shorten the prompt or the reply limit (max tokens).");
         }
-        int rows = PassRows(st.Length, ids.Length, MaxPassRows);
+        // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
+        int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
         if (imageRows is not null || positions is not null)
         {
@@ -731,6 +734,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>The context length the checkpoint declares; <see cref="int.MaxValue"/> when it declares none.</summary>
     internal int ContextLimit { get; set; } = int.MaxValue;
+
+    /// <summary>Rows one pass runs on the device selection route: the stream (32 KiB a row on the 35B), the MoE's grouped rows and the
+    /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
+    public const int DevicePassRows = 2048;
 
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
     public const long PassMaskElements = 16L << 20;
