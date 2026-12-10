@@ -35,6 +35,10 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
 
+Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
+[audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
 timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
