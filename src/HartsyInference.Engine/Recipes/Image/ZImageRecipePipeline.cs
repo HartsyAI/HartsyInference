@@ -283,7 +283,6 @@ public sealed unsafe class ZImageRecipePipeline : IRecipePipeline
                                 region = scaled;
                             }
                             regionalCandidates!.Add(region);
-                            _ = region.DataPointer;
                             return region;
                         });
                 }
