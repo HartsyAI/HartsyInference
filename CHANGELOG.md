@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.476
+
+- BiRefNet foreground mattes now cover 20 checkpoints through `hartsy vision -m birefnet` (and `birefnet-lucida`, `birefnet-lite`, `birefnet-hr`, `birefnet-dynamic`, `birefnet-v2-dis5k` and more), the API and `VisionService`: 16 of v1 (Swin, MIT) and 4 of v2 (DINOv3 backbone, DINOv3 License). Ten of them match the upstream PyTorch code on real weights on CPU and CUDA; the other ten are checked by file header only. On an RTX 3060 a v1 image takes about 0.6 s instead of 19 s, and Depth Anything, MoGe and Grounding DINO gain from the same device resizes and window moves with byte-identical output.
+
 ## alpha.475
 
 - FLUX.2 Klein 9B and the undistilled Klein Base 9B (Black Forest Labs, FLUX Non-Commercial License: no commercial hosting) run text-to-image and one-photo editing on a 12 GB card through `hartsy image -m flux2-klein-9b` / `-m flux2-klein-base-9b`, matching the official transformer more closely than its own bf16 run; unlike Klein 4B they have no strength-based image-to-image, inpaint, regions or refiner.
