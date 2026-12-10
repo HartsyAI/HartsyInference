@@ -552,7 +552,7 @@ public static class SideModels
         Sha256 = "c5320595fc61859ccdd0282184208f7b781c983b8ce4c6bc3e7723a807d3d28d"
     };
 
-    /// <summary>Qwen3-VL-8B (int8_convrot) as repackaged for Qwen-Image 2.1. The exact file SwarmUI core downloads
+    /// <summary>Qwen3-VL-8B (int8_convrot) as repackaged for Qwen-Image 2.1, and byte for byte the encoder in Ideogram 4.6 dev's ComfyUI release. The exact file SwarmUI core downloads
     /// for its ComfyUI backend (<c>GetQwenImage21TextEncoder</c>), so the two backends share one 8.6 GB copy
     /// instead of holding 8.6 + 16.4 GB of the same encoder. Distinct from <see cref="Qwen3VL_8B"/>, Ideogram 4's
     /// fp8_scaled copy: 2.1 conditions on the last decoder layer with <b>no final norm</b>, a tap where weight

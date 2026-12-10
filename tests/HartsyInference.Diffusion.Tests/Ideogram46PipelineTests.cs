@@ -1,0 +1,243 @@
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Requests;
+using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.Diffusion.Utilities;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
+using HartsyInference.ModelAssets.SafeTensors;
+using Xunit;
+
+namespace HartsyInference.Diffusion.Tests;
+
+/// <summary><see cref="Ideogram4Pipeline"/> on the CPU over the Ideogram 4.6 tiny transformer (<see cref="Ideogram46ParityTests"/>), a random
+/// 36-layer text encoder and a random 32-channel VAE: the pipeline's image must equal the same stages run one by one, for 4.6 with and
+/// without references and for Ideogram 4's guided pair. Also the checkpoint layouts 4.6 ships in. Synthetic weights only.</summary>
+[Trait("Category", "SyntheticSmoke")]
+public sealed class Ideogram46PipelineTests : IDisposable
+{
+    private const int Size = 256, EncoderHidden = 16, LlmDim = 13 * EncoderHidden, Seed = 5;
+    private static readonly int[] Prompt = [3, 9, 27, 5, 11];
+    private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ideogram46");
+
+    private static readonly Ideogram4Config Tiny = Ideogram4Config.V46 with
+    {
+        EmbDim = 64, NumLayers = 2, NumHeads = 2, IntermediateSize = 96, AdalnDim = 16, LlmFeaturesDim = LlmDim, MropeSection = (6, 5, 5),
+    };
+
+    private readonly IDisposable _f32 = KnobProfile.Create("ideogram46-pipeline").With(EngineKnobs.DitF16, false).Push();
+    private readonly CpuBackend _backend = new();
+    private readonly SafeTensorsLoader _weights = new();
+    private readonly LlamaStyleEncoder _encoder;
+    private readonly VaeDecoder _decoder;
+    private readonly VaeEncoder _vaeEncoder;
+
+    public Ideogram46PipelineTests()
+    {
+        _weights.Load(Path.Combine(Dir, "weights.safetensors"));
+        LlamaStyleEncoderConfig encoder = LlamaStyleEncoderConfig.Qwen3_VL_8B with
+        {
+            HiddenSize = EncoderHidden, NumLayers = 36, NumQueryHeads = 2, NumKvHeads = 1, HeadDim = 8, IntermediateSize = 32, VocabSize = 64,
+        };
+        _encoder = new LlamaStyleEncoder(encoder);
+        _encoder.LoadWeights(EncoderWeights());
+        VaeConfig vae = IrisZTestData.Vae with { LatentChannels = 32 };
+        IrisZTestData.VaeWeights vaeWeights = new(latentChannels: 32);
+        _decoder = new VaeDecoder(vae);
+        _decoder.LoadWeights(vaeWeights);
+        _vaeEncoder = new VaeEncoder(vae);
+        _vaeEncoder.LoadWeights(vaeWeights);
+    }
+
+    [Fact]
+    public void AnEditRunsTheReferencesThroughTheTransformer()
+    {
+        using Ideogram4Transformer transformer = Load(Tiny);
+        using Ideogram4Pipeline pipeline = new(_backend, _encoder, transformer, null, _decoder, _vaeEncoder, Tiny);
+        using Tensor first = IrisZTestData.Random(new Random(1), 1, 3, 256, 320);
+        using Tensor second = IrisZTestData.Random(new Random(2), 1, 3, 384, 256);
+        Ideogram4SamplerPreset preset = Ideogram4SamplerPreset.V46Turbo12 with { NumSteps = 3 };
+
+        byte[] edit = pipeline.GenerateFromTokens(Prompt, Request(), preset, references: [first, second]).rgbData;
+        Assert.Equal(Expected(transformer, null, preset, first, second), edit);
+
+        // The transformer caches the projected references: the next request must not see the last one's.
+        byte[] swapped = pipeline.GenerateFromTokens(Prompt, Request(), preset, references: [second, first]).rgbData;
+        Assert.NotEqual(edit, swapped);
+        byte[] plain = pipeline.GenerateFromTokens(Prompt, Request(), preset).rgbData;
+        Assert.Equal(Expected(transformer, null, preset), plain);
+        Assert.NotEqual(edit, plain);
+    }
+
+    [Fact]
+    public void IdeogramFourStillRunsItsGuidedPair()
+    {
+        Ideogram4Config four = Tiny with { RefInChannels = 0 };
+        using Ideogram4Transformer conditional = Load(four);
+        using Ideogram4Transformer unconditional = Load(four, scale: 0.5f);
+        using Ideogram4Pipeline pipeline = new(_backend, _encoder, conditional, unconditional, _decoder, _vaeEncoder, four);
+        Ideogram4SamplerPreset preset = Ideogram4SamplerPreset.Turbo12 with { NumSteps = 3, GuidanceSchedule = [3f, 7f, 7f] };
+
+        Assert.Equal(Expected(conditional, unconditional, preset), pipeline.GenerateFromTokens(Prompt, Request(), preset).rgbData);
+
+        using Tensor reference = IrisZTestData.Random(new Random(1), 1, 3, 256, 256);
+        Assert.Throws<NotSupportedException>(() => pipeline.GenerateFromTokens(Prompt, Request(), preset, references: [reference]));
+        Assert.Throws<ArgumentException>(() => pipeline.GenerateFromTokens(Prompt, Request(), Ideogram4SamplerPreset.V46Turbo12));
+    }
+
+    [Fact]
+    public void TooManyReferenceTokensOrAnOffGridReferenceAreRefused()
+    {
+        using Ideogram4Transformer transformer = Load(Tiny);
+        using Ideogram4Pipeline pipeline = new(_backend, _encoder, transformer, null, _decoder, _vaeEncoder, Tiny with { MaxReferenceTokens = 100 });
+        using Tensor reference = IrisZTestData.Random(new Random(1), 1, 3, 256, 256);
+        using Tensor offGrid = IrisZTestData.Random(new Random(1), 1, 3, 256, 272);
+        Assert.Contains("128 tokens", Assert.Throws<ArgumentException>(
+            () => pipeline.GenerateFromTokens(Prompt, Request(), references: [reference, reference])).Message);
+        Assert.Contains("272x256", Assert.Throws<ArgumentException>(() => pipeline.GenerateFromTokens(Prompt, Request(), references: [offGrid])).Message);
+    }
+
+    [Fact]
+    public void Fp8WithRowScalesWidensToTheReferencesBf16Weight()
+    {
+        using SafeTensorsLoader fixture = new();
+        fixture.Load(Path.Combine(Dir, "reference.safetensors"));
+        Dictionary<string, Tensor> folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(new Dictionary<string, Tensor>
+        {
+            ["layers.0.feed_forward.w2.weight"] = fixture.GetTensor("fp8.weight"),
+            ["layers.0.feed_forward.w2.weight_scale"] = fixture.GetTensor("fp8.weight_scale"),
+        });
+        Tensor widened = Assert.Single(folded).Value;
+        using Tensor expected = fixture.GetTensor("fp8.expected");
+        Assert.Equal(DType.BF16, widened.DType);
+        Assert.Equal(expected.Shape, widened.Shape);
+        Assert.Equal(expected.AsReadOnlySpan<ushort>().ToArray(), widened.AsReadOnlySpan<ushort>().ToArray());
+    }
+
+    [Fact]
+    public void TheDiffusersSplitAttentionFusesToTheSameWeights()
+    {
+        Dictionary<string, Tensor> fused = _weights.GetAllTensors();
+        Dictionary<string, Tensor> split = new(StringComparer.Ordinal);
+        foreach ((string key, Tensor tensor) in fused)
+        {
+            if (key.EndsWith(".attention.qkv.weight", StringComparison.Ordinal))
+            {
+                long rows = tensor.Shape[0] / 3;
+                string prefix = key[..^"qkv.weight".Length];
+                split[prefix + "to_q.weight"] = tensor.SliceRows(0, rows);
+                split[prefix + "to_k.weight"] = tensor.SliceRows(rows, rows);
+                split[prefix + "to_v.weight"] = tensor.SliceRows(2 * rows, rows);
+            }
+            else
+            {
+                split[key.Replace(".attention.o.weight", ".attention.to_out.0.weight", StringComparison.Ordinal)] = tensor;
+            }
+        }
+        CheckpointConvertUtils.FuseSplitAttention(split, outputName: "o", queryNormName: "norm_q", keyNormName: "norm_k");
+
+        Assert.Equal(fused.Keys.Order(StringComparer.Ordinal), split.Keys.Order(StringComparer.Ordinal));
+        foreach ((string key, Tensor tensor) in fused)
+            Assert.Equal(tensor.AsReadOnlySpan<ushort>().ToArray(), split[key].AsReadOnlySpan<ushort>().ToArray());
+    }
+
+    public void Dispose()
+    {
+        _encoder.Dispose();
+        _weights.Dispose();
+        _backend.Dispose();
+        _f32.Dispose();
+    }
+
+    private static TextToImageRequest Request() => new() { Prompt = "", NegativePrompt = "", Width = Size, Height = Size, Steps = 3, CfgScale = 1f, Seed = Seed };
+
+    /// <summary>The image the stages give when run one by one: encode, pack the references, integrate, denormalize, decode.</summary>
+    private byte[] Expected(Ideogram4Transformer transformer, Ideogram4Transformer? unconditional, Ideogram4SamplerPreset preset, params Tensor[] references)
+    {
+        const int grid = Size / 16;
+        using Tensor features = _encoder.EncodeMultiLayer(_backend, [Prompt], Ideogram4Config.QwenActivationLayersHf, interleavedLayout: true);
+        (int Rows, int Columns)[] grids = [.. references.Select(r => ((int)r.Shape[2] / 32, (int)r.Shape[3] / 32))];
+        int referenceRows = grids.Sum(g => g.Rows * g.Columns);
+        using Tensor? packed = references.Length == 0 ? null : new Tensor(new TensorShape(1, referenceRows, 512), DType.F32);
+        int offset = 0;
+        for (int i = 0; i < references.Length; i++)
+        {
+            using Tensor latent = _vaeEncoder.Encode(_backend, references[i]);
+            using Tensor tokens = Ideogram4LatentOps.PatchifyToTokens(latent, grids[i].Rows, grids[i].Columns, 4);
+            Ideogram4LatentOps.ApplyInverseLatentNorm(tokens, 4);
+            tokens.AsReadOnlySpan<float>().CopyTo(packed!.AsSpan<float>()[offset..]);
+            offset += (int)tokens.ElementCount;
+        }
+        using Tensor positions = Ideogram4SequenceLayout.BuildPositionIds(Prompt.Length, grids, grid, grid);
+        using Tensor imagePositions = Ideogram4SequenceLayout.BuildPositionIds(0, [], grid, grid);
+        int[] roles = Ideogram4SequenceLayout.BuildIndicator(Prompt.Length, referenceRows, grid * grid);
+        int[] imageRoles = Ideogram4SequenceLayout.BuildIndicator(0, 0, grid * grid);
+        LogitNormalSchedule schedule = LogitNormalSchedule.ForResolution(Size, Size, preset.Mu, preset.Std, preset.Alpha);
+        float[] steps = LogitNormalSchedule.MakeStepIntervals(preset.NumSteps);
+        using Tensor z = SeedGenerator.CreateNoise(new TensorShape(1, grid * grid, 128), Seed);
+        for (int i = preset.NumSteps - 1; i >= 0; i--)
+        {
+            float t = schedule.Map(steps[i + 1]), delta = schedule.Map(steps[i]) - t;
+            using Tensor cond = transformer.Forward(_backend, features, z, t, positions, roles, null, referenceTokens: packed);
+            using Tensor? uncond = unconditional?.Forward(_backend, null, z, t, imagePositions, imageRoles, null);
+            float guidance = preset.UsesGuidance ? preset.GuidanceSchedule[i] : 1f;
+            ((Core.Backends.IBackend)_backend).GuidedEulerStep(z, cond, uncond ?? cond, Core.Backends.Guidance.GuidedEulerSpec.Lerp(guidance, delta));
+        }
+        Ideogram4LatentOps.ApplyLatentNorm(z);
+        using Tensor vaeInput = Ideogram4LatentOps.Unpatchify(z, grid, grid, 2);
+        using Tensor image = _decoder.DecodeTiled(_backend, vaeInput);
+        return ImagePostProcessor.TensorToRgbBytes(image);
+    }
+
+    /// <summary>The fixture's transformer with random text projections sized for the tiny encoder.</summary>
+    private Ideogram4Transformer Load(Ideogram4Config config, float scale = 1f)
+    {
+        Random rng = new(21);
+        Dictionary<string, Tensor> weights = _weights.GetAllTensors();
+        weights["llm_cond_norm.weight"] = IrisZTestData.Filled(1f, LlmDim);
+        weights["llm_cond_proj.weight"] = IrisZTestData.Random(rng, config.EmbDim, LlmDim);
+        if (!config.SupportsReferences)
+        {
+            foreach (string key in weights.Keys.Where(k => k.StartsWith("ref", StringComparison.Ordinal)).ToList()) weights.Remove(key);
+        }
+        if (scale != 1f)
+        {
+            Tensor output = weights["final_layer.linear.weight"].CastTo(DType.F32);
+            foreach (ref float value in output.AsSpan<float>()) value *= scale;
+            weights["final_layer.linear.weight"] = output;
+        }
+        Ideogram4Transformer transformer = new(config);
+        transformer.LoadWeights(weights);
+        return transformer;
+    }
+
+    private static Dictionary<string, Tensor> EncoderWeights()
+    {
+        Random rng = new(31);
+        Dictionary<string, Tensor> weights = new(StringComparer.Ordinal)
+        {
+            ["model.embed_tokens.weight"] = IrisZTestData.Random(rng, 64, EncoderHidden),
+            ["model.norm.weight"] = IrisZTestData.Filled(1f, EncoderHidden),
+        };
+        for (int i = 0; i < 36; i++)
+        {
+            string p = $"model.layers.{i}";
+            weights[$"{p}.self_attn.q_proj.weight"] = IrisZTestData.Random(rng, 16, EncoderHidden);
+            weights[$"{p}.self_attn.k_proj.weight"] = IrisZTestData.Random(rng, 8, EncoderHidden);
+            weights[$"{p}.self_attn.v_proj.weight"] = IrisZTestData.Random(rng, 8, EncoderHidden);
+            weights[$"{p}.self_attn.o_proj.weight"] = IrisZTestData.Random(rng, EncoderHidden, 16);
+            weights[$"{p}.self_attn.q_norm.weight"] = IrisZTestData.Filled(1f, 8);
+            weights[$"{p}.self_attn.k_norm.weight"] = IrisZTestData.Filled(1f, 8);
+            weights[$"{p}.input_layernorm.weight"] = IrisZTestData.Filled(1f, EncoderHidden);
+            weights[$"{p}.post_attention_layernorm.weight"] = IrisZTestData.Filled(1f, EncoderHidden);
+            weights[$"{p}.mlp.gate_proj.weight"] = IrisZTestData.Random(rng, 32, EncoderHidden);
+            weights[$"{p}.mlp.up_proj.weight"] = IrisZTestData.Random(rng, 32, EncoderHidden);
+            weights[$"{p}.mlp.down_proj.weight"] = IrisZTestData.Random(rng, EncoderHidden, 32);
+        }
+        return weights;
+    }
+}

@@ -70,6 +70,7 @@ def main() -> None:
     modeling = importlib.import_module("ideogram4.modeling_ideogram4_6")
     scheduler = importlib.import_module("ideogram4.scheduler")
     reference = importlib.import_module("ideogram4.pipeline_ideogram4_6")
+    quantized = importlib.import_module("ideogram4.quantized_loading")
 
     config = modeling.Ideogram4_6Config(
         emb_dim=EMB, num_layers=LAYERS, num_heads=HEADS, intermediate_size=FFN, adanln_dim=ADALN, llm_features_dim=LLM_DIM,
@@ -154,6 +155,11 @@ def main() -> None:
     for side in (1024, 2048, 4096):
         schedule = scheduler.get_schedule_for_resolution((side, side), known_mean=1.25, std=2.25, alpha=0.25)
         tensors[f"schedule.{side}"] = schedule(scheduler.make_step_intervals(12))
+
+    # One weight in the fp8 release's layout: e4m3 with a float32 scale per row, and the bf16 weight its Fp8Linear multiplies by.
+    fp8, fp8_scale = quantized.quantize_weight_to_fp8(model.layers[0].feed_forward.w2.weight)
+    tensors["fp8.weight"], tensors["fp8.weight_scale"] = fp8, fp8_scale
+    tensors["fp8.expected"] = fp8.to(torch.bfloat16) * fp8_scale.to(torch.bfloat16).unsqueeze(1)
 
     meta["snapped_sizes"] = {
         f"{w}x{h}": reference._snap_reference_size(pipe.config, (w, h))

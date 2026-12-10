@@ -18,15 +18,15 @@ using HartsyInference.Engine.Features;
 namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>A constructed Ideogram 4 pipeline driven against the native <see cref="ImageRequest"/>. <see cref="Ideogram4Pipeline"/> owns the Qwen3-VL forward, so this only chat-templates and trims the prompt tokens, snaps the resolution to Ideogram's 16-pixel grid, and maps <see cref="ImageRequest.Steps"/> onto the nearest official sampler preset (the preset carries the per-step asymmetric-CFG guidance schedule, so CfgScale and the negative prompt are ignored by design). Mirrors the SwarmUI backend's <c>Ideogram4Loader.Generate</c> drive path. Wraps the constructed Ideogram 4 pipeline plus its tokenizer and both transformers, taking ownership of every disposable.</summary>
-public sealed class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, Qwen3Tokenizer tokenizer, LlamaStyleEncoder textEncoder,
-    Ideogram4Transformer conditional, Ideogram4Transformer unconditional, IReadOnlyList<IDisposable> componentSources,
+public sealed partial class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, Qwen3Tokenizer tokenizer, LlamaStyleEncoder textEncoder,
+    Ideogram4Transformer conditional, Ideogram4Transformer? unconditional, IReadOnlyList<IDisposable> componentSources,
     MergedLoraStack? loraStack = null) : IRecipePipeline
 {
     private readonly Ideogram4Pipeline _pipeline = pipeline;
     private readonly Qwen3Tokenizer _tokenizer = tokenizer;
     private readonly LlamaStyleEncoder _textEncoder = textEncoder;
     private readonly Ideogram4Transformer _conditional = conditional;
-    private readonly Ideogram4Transformer _unconditional = unconditional;
+    private readonly Ideogram4Transformer? _unconditional = unconditional;
     private readonly IReadOnlyList<IDisposable> _componentSources = componentSources;
     private readonly MergedLoraStack? _loraStack = loraStack;
 
@@ -35,6 +35,7 @@ public sealed class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, Qwen3Tok
         CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (_conditional.Config.SupportsReferences) return GenerateV46(request, settings, progress, cancel);
         string prompt = request.Prompt;
 
         // Width/height must be multiples of 16 (2x2 patchify x 8x VAE), range 256-2048.
@@ -82,28 +83,8 @@ public sealed class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, Qwen3Tok
         // Declaring CondScale is what stops ImagesService collapsing `(word:N)`, so the recipe owns the grammar.
         // The base encode covers the region tags too, so a region's own weight would surface as a base weight —
         // RegionalPromptWeightSplit is where that question lives.
-        bool hasRegionParts = RegionalPromptResolver.HasRegionParts(prompt);
-        if (hasRegionParts && RegionalPromptWeightSplit.BaseTextCarriesWeight(prompt))
-        {
-            throw new NotSupportedException(
-                "Ideogram 4 cannot weight the base prompt and a region in the same request: the base encode "
-                + "covers the region tags too, so the two sets of weights would land on the same conditioning "
-                + "rows. Move the emphasis inside the region, or drop the region tags.");
-        }
-        WeightedTokenSequence promptSequence =
-            EncodeWeighted(RegionalPromptWeightSplit.BaseText(prompt, hasRegionParts));
+        (WeightedTokenSequence promptSequence, RegionalPlan? regionalPlan) = EncodePrompt(prompt, snappedW, snappedH, preset.NumSteps);
         int[] promptTokens = promptSequence.Tokens;
-
-        // Regional/object prompt parts, chat-templated + encoded via the SAME Qwen3-VL multi-layer tap
-        // configuration as the base prompt above (Ideogram4Pipeline.EncodeRegionText).
-        using Tensor? baseCondPlaceholder = hasRegionParts ? new Tensor(new TensorShape(1), DType.F32) : null;
-        RegionalPlan? regionalPlan = baseCondPlaceholder is null ? null
-            : RegionalPromptResolver.Resolve(prompt, baseCondPlaceholder, snappedW, snappedH, preset.NumSteps, encodeRegion: text =>
-            {
-                // Each region is its own leaf carrying its own emphasis, as encode_leaves does per region.
-                WeightedTokenSequence region = EncodeWeighted(PromptTagFlattening.Flatten(text));
-                return _pipeline.EncodeRegionText(region.Tokens, region);
-            });
 
         // TODO(E-IMG-4): img2img/inpaint, LoRA, ControlNet, IP-Adapter, refiner and ImageRequest.Components
         // overrides are deferred — text-to-image (+ regional prompting, above) only.
@@ -158,6 +139,32 @@ public sealed class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, Qwen3Tok
         };
     }
 
+    /// <summary>The base prompt's tokens and, when the prompt has region tags, the regional plan. The caller disposes the plan's regions.</summary>
+    private (WeightedTokenSequence Prompt, RegionalPlan? Regions) EncodePrompt(string prompt, int width, int height, int steps)
+    {
+        bool hasRegionParts = RegionalPromptResolver.HasRegionParts(prompt);
+        if (hasRegionParts && RegionalPromptWeightSplit.BaseTextCarriesWeight(prompt))
+        {
+            throw new NotSupportedException(
+                "Ideogram 4 cannot weight the base prompt and a region in the same request: the base encode "
+                + "covers the region tags too, so the two sets of weights would land on the same conditioning "
+                + "rows. Move the emphasis inside the region, or drop the region tags.");
+        }
+        WeightedTokenSequence sequence = EncodeWeighted(RegionalPromptWeightSplit.BaseText(prompt, hasRegionParts));
+        if (!hasRegionParts) return (sequence, null);
+
+        // Regional/object prompt parts, chat-templated + encoded via the SAME Qwen3-VL multi-layer tap
+        // configuration as the base prompt above (Ideogram4Pipeline.EncodeRegionText).
+        using Tensor baseCondPlaceholder = new Tensor(new TensorShape(1), DType.F32);
+        RegionalPlan? plan = RegionalPromptResolver.Resolve(prompt, baseCondPlaceholder, width, height, steps, encodeRegion: text =>
+        {
+            // Each region is its own leaf carrying its own emphasis, as encode_leaves does per region.
+            WeightedTokenSequence region = EncodeWeighted(PromptTagFlattening.Flatten(text));
+            return _pipeline.EncodeRegionText(region.Tokens, region);
+        });
+        return (sequence, plan);
+    }
+
     /// <summary>Strips the trailing run of <paramref name="padId"/> tokens <see cref="Qwen3Tokenizer.EncodeChat"/> right-pads with, keeping everything up to and including the last real token.</summary>
     private static int[] TrimRightPad(int[] tokens, int padId)
     {
@@ -190,7 +197,7 @@ public sealed class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, Qwen3Tok
         _tokenizer.Dispose();
         _textEncoder.Dispose();
         _conditional.Dispose();
-        _unconditional.Dispose();
+        _unconditional?.Dispose();
         foreach (IDisposable source in _componentSources)
         {
             source.Dispose();

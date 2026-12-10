@@ -1863,6 +1863,22 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Licence: Ideogram 4.6 Non-Commercial. Non-commercial use, or commercial use under US$1M total annual revenue; offering the
+                // model to others through an API or hosted service needs a separate agreement with Ideogram, so there is no mirror here. The
+                // repository is gated: accept its terms on Hugging Face and set a token, or place the file yourself.
+                Id = Recipes.Image.Ideogram4Variants.CatalogId, Modality = img, DisplayName = "Ideogram 4.6 dev", Architecture = "9.3B single-stream DiT with reference images",
+                Status = ModelStatus.ValidationPending, CliDrivable = true, HuggingFaceRepo = "ideogram-ai/Ideogram-4.6-dev-Comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ideogram-ai/Ideogram-4.6-dev-Comfy", RepoPath = "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+                        TargetSubdir = "Stable-Diffusion/Ideogram4", Role = "transformer (gated)",
+                        Sha256 = "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af" },
+                    SideModels.Qwen3VL_8B_QwenImage21,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
                 // F-Lite ships as a diffusers folder (no single-file release) — every file is listed so the
                 // full folder reconstitutes on disk; FLiteRecipe's ResolveFolderRoot walks up from any file
                 // inside dit_model/text_encoder/vae to find the shared root.

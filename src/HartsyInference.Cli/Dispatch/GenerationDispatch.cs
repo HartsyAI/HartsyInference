@@ -1607,6 +1607,10 @@ public static class GenerationDispatch
                 extra[key] = value;
             }
         }
+        if (parameters.GetStringOrNull("snapback") is { Length: > 0 } snapback)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.EditSnapback] = snapback;
+        }
         if (parameters.GetStringOrNull("reference-kv-cache") is { Length: > 0 } kvCache)
         {
             extra[HartsyInference.Engine.Features.RequestExtras.ReferenceKvCache] = kvCache;
