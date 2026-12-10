@@ -2,7 +2,7 @@
 
 Read with `git fetch origin manager/gpu-box-jobs && git show origin/manager/gpu-box-jobs:jobs/flux3-klein-4090-gpu-jobs.md`.
 
-Asked for by the manager session "Impliment New Models" for draft PRs #1750, #1753 and #1755. It queues **after the box's current jobs**.
+Asked for by the manager session "Impliment New Models" for #1755 (#1750 and #1753 are merged). It queues **after the box's current jobs**.
 **RTX 4090 only**: no 3060, no pod. For the GPU Agent session only; the user types any approval, the downloads below included, in that
 session's own chat. Run the steps as written. Where a value is to be read from the box, read it and report it; do not guess. No code changes,
 no PR.
@@ -34,13 +34,13 @@ License v1.0 (non-commercial, with a limited commercial use of outputs); the ups
 
 | File under `/mnt/model-storage/Models` | Bytes | sha256 | Source path |
 |---|---|---|---|
-| `Flux3/diffusion_models/flux3-image-klein-bf16.safetensors` | 11,097,404,512 | `c3e9813cdd049c831c836b2e9db61150e49a93fc1a4c63b256494642fee0bd7c` | `diffusion_models/` + same name |
-| `Flux3/diffusion_models/flux3-image-klein-int8-convrot.safetensors` | 5,827,874,779 | `847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2` | `diffusion_models/` + same name |
-| `Flux3/diffusion_models/flux3-image-klein-base-bf16.safetensors` | 11,076,957,072 | `5c921759dc03663dbb67df11d8e3d317d2d5b893b31b969c95dc77ebf861b19c` | `diffusion_models/` + same name |
-| `Flux3/diffusion_models/flux3-image-klein-base-int8-convrot.safetensors` | 5,807,427,339 | `8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92` | `diffusion_models/` + same name |
-| `Flux3/text_encoders/qwen3vl_4b_bf16.safetensors` | 8,875,719,408 | `f0b24fc5c8d7c0ea6ca909da14c20af5cac53f22506be942c6c956f838b9630f` | `text_encoders/` + same name |
-| `Flux3/text_encoders/qwen3vl_4b_int8_convrot.safetensors` | 4,858,559,240 | `32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c` | `text_encoders/` + same name |
-| `Flux3/vae/flux2-vae.safetensors` | 336,211,292 | `868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3` | `vae/` + same name |
+| `Stable-Diffusion/flux3-image-klein-bf16.safetensors` | 11,097,404,512 | `c3e9813cdd049c831c836b2e9db61150e49a93fc1a4c63b256494642fee0bd7c` | `diffusion_models/` + same name |
+| `Stable-Diffusion/flux3-image-klein-int8-convrot.safetensors` | 5,827,874,779 | `847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2` | `diffusion_models/` + same name |
+| `Stable-Diffusion/flux3-image-klein-base-bf16.safetensors` | 11,076,957,072 | `5c921759dc03663dbb67df11d8e3d317d2d5b893b31b969c95dc77ebf861b19c` | `diffusion_models/` + same name |
+| `Stable-Diffusion/flux3-image-klein-base-int8-convrot.safetensors` | 5,807,427,339 | `8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92` | `diffusion_models/` + same name |
+| `text_encoders/qwen3vl_4b_bf16.safetensors` | 8,875,719,408 | `f0b24fc5c8d7c0ea6ca909da14c20af5cac53f22506be942c6c956f838b9630f` | `text_encoders/` + same name |
+| `text_encoders/qwen3vl_4b_int8_convrot.safetensors` | 4,858,559,240 | `32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c` | `text_encoders/` + same name |
+| `VAE/flux2-vae.safetensors` (already on the box) | 336,213,556 | `d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5` | not from this copy: `Comfy-Org/flux2-dev`, `split_files/vae/flux2-vae.safetensors` |
 | `LLM/flux-3-image-klein-pup/model.safetensors` (group 3 only) | 18,819,722,392 | `f5062a1fba3e63afe5c88349a311903fec06c959b362f1247127e63d5c860ed4` | `text_encoders/qwen3.5_9b_flux3_prompt_upsampler_bf16.safetensors` (the same file, renamed) |
 
 The upsampler folder also needs these small files (group 3 only), from BFL's ungated Apache-2.0 repository
@@ -76,20 +76,22 @@ repository), into `/mnt/model-storage/outputs/flux3-klein/in/<path>`:
 
 - **A file is at another path with the right sha256:** symlink it to the path above and say so. Look with
   `find -L /mnt/model-storage/Models \( -iname '*flux3*' -o -iname '*flux-3*' -o -iname 'qwen3vl_4b*' -o -iname 'flux2-vae*' \)`.
-- **`flux2-vae.safetensors` with sha256 `d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5`:** that is the same VAE as BFL's main
-  repository ships it. It may stand in for the row above; say which one was used.
+- **The VAE:** `d64f3a68...` is the file the engine pins for FLUX.2 and FLUX.3, and the one the PC's runs used. BFL's `-comfy` repository ships
+  `868fe7b3...` (336,211,292 bytes) instead. The two were compared on the PC tensor by tensor: the same 250 weights, byte for byte, under other
+  names; only `bn.num_batches_tracked`, which nothing reads, differs. Do not fetch the second one. If the VAE is at `VAE/Flux/flux2-vae.safetensors`
+  instead, symlink it as above.
 - **A diffusion model, text encoder or VAE is missing, or any file has another sha256, and the user has not approved fetching it:** stop and
   report what is there. Run nothing. Never use a file whose sha256 differs, and never fetch one from another source.
 - **Only the upsampler is missing:** run groups 1, 2 and 4, skip group 3, and say so.
 
 ## Code
 
-Branch `feat/flux3-klein-finish-4` (#1755, contains #1750 and #1753), commit `5f708ac83ff2c8fabd8c01658fd0e580245ef58d`. Use this exact commit even if the branch
+Branch `feat/flux3-klein-finish-4` (#1755, contains the merged #1750 and #1753), commit `7dcb3f4ba41f2a8b90a549591c7e9290e9e601fb`. Use this exact commit even if the branch
 has moved.
 
 ```
 git -C <repo> fetch origin feat/flux3-klein-finish-4 manager/gpu-box-jobs
-git -C <repo> worktree add --detach <repo>/.claude/worktrees/flux3-klein 5f708ac83ff2c8fabd8c01658fd0e580245ef58d
+git -C <repo> worktree add --detach <repo>/.claude/worktrees/flux3-klein 7dcb3f4ba41f2a8b90a549591c7e9290e9e601fb
 cd <repo>/.claude/worktrees/flux3-klein && git rev-parse HEAD && dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -f net10.0 -c Release
 ```
 
@@ -117,16 +119,21 @@ the GPU and drew a different dog. If such a run already exists, keep its output 
 
 ```
 R=<repo>; G=<4090 index>
-W=$R/.claude/worktrees/flux3-klein; M=/mnt/model-storage/Models; O=/mnt/model-storage/outputs/flux3-klein; I=$O/in; F=$M/Flux3
+W=$R/.claude/worktrees/flux3-klein; M=/mnt/model-storage/Models; O=/mnt/model-storage/outputs/flux3-klein; I=$O/in
 mkdir -p $I/distilled $I/base $I/inputs && cd $O && echo '{}' > $O/empty.json && free -g | tee $O/memory.txt
 caption() { python3 -I -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['prompt'], end='')" $I/$1; }
 
 # run <name> <timeout seconds> <catalog id> <bf16|int8-convrot> <prompt text> [extra CLI arguments]
 run() {
   local name=$1 cap=$2 id=$3 build=$4 text=$5; shift 5
-  local used util try free dit=flux3-image-klein te=qwen3vl_4b_bf16
+  local used util try free f files dit=flux3-image-klein te=qwen3vl_4b_bf16
   [ $id = flux3-klein-base ] && dit=flux3-image-klein-base
   [ $build = int8-convrot ] && te=qwen3vl_4b_int8_convrot
+  files=("$M/Stable-Diffusion/$dit-$build.safetensors" "$M/text_encoders/$te.safetensors" "$M/VAE/flux2-vae.safetensors")
+  [[ " $* " == *" --prompt-upsampler "* ]] && files+=("$M/LLM/flux-3-image-klein-pup/model.safetensors")
+  for f in "${files[@]}"; do
+    [ -f "$f" ] || { echo "$name: MISSING FILE $f" | tee -a $O/summary.txt; return 7; }
+  done
   free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
   [ "$free" -ge 10 ] || { echo "$name: only ${free} GB free on /" | tee -a $O/summary.txt; return 8; }
   for try in 1 2 3 4 5 6; do   # up to a minute for the previous run to leave the card
@@ -139,7 +146,7 @@ run() {
   local start=$(date +%s)
   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$G timeout $cap dotnet \
     $W/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll image "$text" -m $id -b cuda \
-    --model-path $F/diffusion_models/$dit-$build.safetensors --text-encoder $F/text_encoders/$te.safetensors --vae $F/vae/flux2-vae.safetensors \
+    --model-path "${files[0]}" --text-encoder "${files[1]}" --vae "${files[2]}" \
     --settings-file $O/empty.json --set paths.modelsRoot=$M --set paths.allowDownloads=false --set paths.sideModelAutofetch=false \
     "$@" -o $O/$name < /dev/null > $O/$name.log 2>&1
   local code=$?; kill $watch
