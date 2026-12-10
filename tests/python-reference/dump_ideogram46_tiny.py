@@ -44,7 +44,7 @@ def stand_in(name: str) -> None:
 def exact_rope(rope: torch.nn.Module, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """The reference's MRoPE with the angle formed in float64. Output tokens sit at positions near 65536, where a float32 angle
     is only good to about 4e-3 rad; the engine forms it in double, so this is the table it has to match to the float32 floor."""
-    inverse = 1.0 / (5e6 ** (torch.arange(0, rope.head_dim, 2, dtype=torch.float64) / rope.head_dim))
+    inverse = 1.0 / (5e6 ** (torch.arange(0, rope.head_dim, 2, dtype=torch.float64, device=position_ids.device) / rope.head_dim))
     angles = position_ids.permute(2, 0, 1).double().unsqueeze(-1) * inverse
     mixed = angles[0].clone()
     for axis in (1, 2):
