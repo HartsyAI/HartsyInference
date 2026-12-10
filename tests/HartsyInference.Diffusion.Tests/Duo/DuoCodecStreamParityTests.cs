@@ -47,7 +47,7 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
     {
         using JsonDocument meta = Meta();
         using SafeTensorsLoader io = Open();
-        using MiniMaxH3VideoVaeDecoder decoder = VideoDecoder(io);
+        using MiniMaxH3VideoVaeDecoder decoder = DuoCodecFixture.VideoDecoder(io);
         IBackend backend = TestBackends.Cpu;
         int windows = meta.RootElement.GetProperty("video").GetProperty("windows").GetInt32();
         int stride = meta.RootElement.GetProperty("video").GetProperty("pixel_stride").GetInt32();
@@ -76,7 +76,7 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
     {
         using JsonDocument meta = Meta();
         using SafeTensorsLoader io = Open();
-        using MiniMaxH3VideoVaeDecoder decoder = VideoDecoder(io);
+        using MiniMaxH3VideoVaeDecoder decoder = DuoCodecFixture.VideoDecoder(io);
         int stride = meta.RootElement.GetProperty("video").GetProperty("pixel_stride").GetInt32();
         using Tensor latent = Batched(io.GetTensor("video.still.latent"));
         using Tensor pixels = decoder.Decode(TestBackends.Cpu, latent);
@@ -96,7 +96,7 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
     {
         using JsonDocument meta = Meta();
         using SafeTensorsLoader io = Open();
-        using MiniMaxH3VideoVaeDecoder decoder = VideoDecoder(io);
+        using MiniMaxH3VideoVaeDecoder decoder = DuoCodecFixture.VideoDecoder(io);
         int stride = meta.RootElement.GetProperty("video").GetProperty("pixel_stride").GetInt32();
         Overlaps(meta.RootElement, "temporal", -1, out int frames, out int tiles);
         Assert.True(frames > 0 && tiles == 0, $"temporal: frame overlaps outside [0, 1] {frames}, tile blends {tiles}; need some and none");
@@ -116,7 +116,7 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
     {
         using JsonDocument meta = Meta();
         using SafeTensorsLoader io = Open();
-        using MiniMaxH3VideoVaeDecoder decoder = VideoDecoder(io);
+        using MiniMaxH3VideoVaeDecoder decoder = DuoCodecFixture.VideoDecoder(io);
         IBackend backend = TestBackends.Cpu;
         using DuoVideoStreamDecoder stream = DuoVideoStreamDecoder.ForH3(decoder, backend);
         JsonElement video = meta.RootElement.GetProperty("video");
@@ -164,7 +164,7 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
         using SafeTensorsLoader io = Open();
         List<Tensor> widened = [];
         using Disposer release = new(widened);
-        using MiniMaxH3AudioVaeDecoder decoder = AudioDecoder(meta.RootElement, io, widened);
+        using MiniMaxH3AudioVaeDecoder decoder = DuoCodecFixture.AudioDecoder(io, widened, DuoCodecFixture.AudioConfig(meta.RootElement));
         IBackend backend = TestBackends.Cpu;
         DuoCodecSpec spec = DuoCodecSpec.Get("duo_5_17");
         using DuoAudioStreamDecoder stream = DuoAudioStreamDecoder.ForH3(decoder, backend, spec, lookaheadSteps: 0, contextSteps: 0);
@@ -297,40 +297,6 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
             return batched;
         }
     }
-
-    private static MiniMaxH3VideoVaeDecoder VideoDecoder(SafeTensorsLoader io)
-    {
-        MiniMaxH3VideoVaeDecoder decoder = new(new MiniMaxH3VideoVaeConfig { Heads = 2, DimHead = 8, NumLayers = 1, TileSize = 64, TileOverlapMin = 16 });
-        decoder.LoadWeights(Weights(io, "video.w."));
-        return decoder;
-    }
-
-    private static MiniMaxH3AudioVaeDecoder AudioDecoder(JsonElement meta, SafeTensorsLoader io, List<Tensor> widened)
-    {
-        JsonElement config = meta.GetProperty("audio").GetProperty("config");
-        MiniMaxH3AudioVaeDecoder decoder = new(new MiniMaxH3AudioVaeConfig
-        {
-            DecoderInputChannels = config.GetProperty("latent_dim").GetInt32(),
-            DecoderDim = config.GetProperty("decoder_dim").GetInt32(),
-        });
-        // The fixture stores the parameters as BF16 to stay small; the released file is F32, so the engine reads them widened, as it reads the release.
-        // The decoder borrows some of them, so the widened copies live as long as the test's decoder.
-        Dictionary<string, Tensor> weights = Weights(io, "audio.w.");
-        foreach (string key in weights.Keys.ToList())
-        {
-            if (weights[key].DType != DType.F32)
-            {
-                Tensor wide = weights[key].CastTo(DType.F32);
-                widened.Add(wide);
-                weights[key] = wide;
-            }
-        }
-        decoder.LoadWeights(weights);
-        return decoder;
-    }
-
-    private static Dictionary<string, Tensor> Weights(SafeTensorsLoader io, string prefix) =>
-        io.GetAllTensors().Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal)).ToDictionary(kv => kv.Key[prefix.Length..], kv => kv.Value);
 
     private static (double RelRms, float MaxAbs) Compare(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected)
     {

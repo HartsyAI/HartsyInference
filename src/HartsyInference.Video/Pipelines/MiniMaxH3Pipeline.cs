@@ -1186,12 +1186,6 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         if (!ReferenceEquals(f, t)) { f.Dispose(); }
     }
 
-    /// <summary><c>z += v * delta</c> in place.</summary>
-    private void EulerStep(Tensor z, Tensor velocity, float delta)
-    {
-        Backend.GuidedEulerStep(z, velocity, velocity, GuidedEulerSpec.Lerp(1f, delta));
-    }
-
     /// <summary>CFG-fused Euler step: <c>z += (uncond + g·(cond − uncond))·delta</c>, the shared <see cref="IBackend.GuidedEulerStep"/>.</summary>
     private void EulerStep(Tensor z, Tensor cond, Tensor uncond, float guidance, float delta)
     {

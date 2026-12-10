@@ -3,8 +3,8 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ModelAssets.CheckpointConverters;
 
-/// <summary>Converts a BiRefNet checkpoint (<c>ZhengPeng7/BiRefNet-matting</c>, the upstream <c>BiRefNet</c> module
-/// state dict) into the weight dictionary the C# BiRefNet loads. The only key rewrite is the Swin fused <c>attn.qkv</c>
+/// <summary>Converts a BiRefNet v1 checkpoint (the upstream <c>BiRefNet</c> module
+/// state dict: matting, general, Lucida) into the weight dictionary the C# BiRefNet loads. The only key rewrite is the Swin fused <c>attn.qkv</c>
 /// projection, split into separate <c>attn.q</c>/<c>attn.k</c>/<c>attn.v</c> row blocks (views into the source tensor,
 /// valid while its loader is alive). Every checkpoint key must either be routed or be one of the documented
 /// inference-unused buffers; an unrecognized key fails the conversion instead of being silently carried along.</summary>

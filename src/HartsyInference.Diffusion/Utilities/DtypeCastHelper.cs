@@ -7,18 +7,26 @@ namespace HartsyInference.Diffusion.Utilities;
 public static class DtypeCastHelper
 {
     /// <summary>Returns a tensor of <paramref name="target"/> dtype. If <paramref name="input"/> already matches, returns it unchanged (caller still owns it). Otherwise allocates a new tensor, dispatches to the backend-appropriate cast op, and — when <paramref name="disposeSourceOnCast"/> is true (default) — disposes the source so the caller doesn't have to track whether a cast happened.
-    /// <para>Pattern: <c>x = DtypeCastHelper.EnsureDtype(backend, x, DType.F32);</c> after which <c>x</c> is always F32 and the old reference is gone if it differed.</para></summary>
+    /// <para>Pattern: <c>x = DtypeCastHelper.EnsureDtype(backend, x, DType.F32);</c> after which <c>x</c> is always F32 and the old reference is gone if it differed.</para>
+    /// <para>When this throws, the source is left as it was (the caller still owns it) and the cast output it allocated is released.</para></summary>
     public static Tensor EnsureDtype(IBackend backend, Tensor input, DType target, bool disposeSourceOnCast = true)
     {
         if (input.DType == target) return input;
+        if (target != DType.F16 && target != DType.F32 && target != DType.BF16)
+        {
+            throw new InvalidOperationException($"DtypeCastHelper.EnsureDtype does not support target dtype {target}. Supported: F16, F32, BF16.");
+        }
         Tensor output = new Tensor(input.Shape, target);
-        if (target == DType.F16) backend.CastToF16(output, input);
-        else if (target == DType.F32) backend.CastToF32(output, input);
-        else if (target == DType.BF16) backend.CastToBf16(output, input);
-        else
+        try
+        {
+            if (target == DType.F16) backend.CastToF16(output, input);
+            else if (target == DType.F32) backend.CastToF32(output, input);
+            else backend.CastToBf16(output, input);
+        }
+        catch
         {
             output.Dispose();
-            throw new InvalidOperationException($"DtypeCastHelper.EnsureDtype does not support target dtype {target}. Supported: F16, F32, BF16.");
+            throw;
         }
         if (disposeSourceOnCast) input.Dispose();
         return output;
