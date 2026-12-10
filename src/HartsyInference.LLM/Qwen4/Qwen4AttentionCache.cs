@@ -146,12 +146,20 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run).</summary>
     internal void CommitReplayedRow() => Count++;
 
-    /// <summary>Takes back rows counted by a step whose device work never ran (a capture that failed); the buffers did not change.</summary>
+    /// <summary>Takes back the rows from <paramref name="count"/> on: a step whose device work never ran (a capture that failed), or a
+    /// conversation that goes back to an earlier prefix. The buffers keep their contents; the device indexer's keyed rows and pooled groups
+    /// are cut back with the count. The indexer must be live in the same way it was at <paramref name="count"/> (the caller checks), and a
+    /// host indexer does not take rows back.</summary>
     internal void RollBackTo(int count)
     {
         if (count < 0 || count > Count) throw new ArgumentOutOfRangeException(nameof(count));
-        if (DeviceIndexerLive && count < Count)
-            throw new InvalidOperationException("A cache whose selection runs on the device does not take rows back.");
+        if (_indexerLive && !DeviceIndexerLive && count < Count)
+            throw new InvalidOperationException("A cache whose selection runs on the host indexer does not take rows back.");
+        // Rows past the count are rewritten by the next append; a group cut short is pooled again when it completes.
+        _keyedRows = Math.Min(_keyedRows, count);
+        _pooledGroups = Math.Min(_pooledGroups, count / _compress);
+        if (_rowPositions.Count > 3 * count) _rowPositions.RemoveRange(3 * count, _rowPositions.Count - 3 * count);
+        if (_pendingPositions.Count > 3 * count) _pendingPositions.RemoveRange(3 * count, _pendingPositions.Count - 3 * count);
         Count = count;
     }
 

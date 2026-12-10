@@ -85,7 +85,7 @@ public sealed class Qwen4VlGenerator
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
         HashSet<int> stops = StopIds();
         List<int> history = [];
-        float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions);
+        float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens);
         int token = sampler.Next(logits, history);
         int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
         StringBuilder text = new();

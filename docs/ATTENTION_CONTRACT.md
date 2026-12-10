@@ -66,8 +66,8 @@ refused.
 A call with sequence lengths may also be **paged** (`AttentionCall.FromPagedDecodeWithLengths`): its `B` sequences share
 one layer's page buffers (key and value batch 1, whatever `B` is), and the I32 page table holds one line of equal width
 per sequence, `[B, pages per line]`. Row `r` of sequence `b` is buffer row `table[b, r / pageSize] × pageSize + r mod
-pageSize`; a line must reach its sequence's length, entries past it are never read, and a length is clamped to the
-rows its line reaches rather than to `Skv`. The stated highest page bounds the entries that are read. This is how a
+pageSize`; a line must reach its sequence's length, entries past it are never read, and a length longer than the page
+buffers' `Skv` rows is refused (so the line's reach and `Skv` never clamp it differently). The stated highest page bounds the entries that are read. This is how a
 sparse selection reads only its chosen keys: each query row is a sequence of one row whose line lists the pages it
 selected (Qwen4's indexer groups, its own incomplete group last). The host reference gathers each sequence's rows through
 its line and runs the contiguous call; CUDA's `flash.decode.lengths.paged` (F.10) reads them in place. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
