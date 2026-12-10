@@ -41,6 +41,10 @@ timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these win
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
 
+Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
+subject with a soft alpha channel; `birefnet-matting` and `birefnet-lucida` are the other BiRefNet checkpoints, and `rmbg` and
+`rmbg3` the Bria models. See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
+
 ## CLI and HTTP
 
 ```bash

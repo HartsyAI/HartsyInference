@@ -2970,21 +2970,9 @@ public static class ModelCatalog
                         Sha256 = "46ef7fe46f2ae284d8f1aaa24bfa5fca5ef25a34e2c7caa890a0029eb100e87f" },
                 },
             },
-            // BiRefNet-matting (trimap-free alpha matte). Pinned upstream revision eccde0a8cbdce7ac5fecfeb06340fe7b949e85d9;
-            // the sha256 verifies the bytes, since ModelAsset cannot name a revision. The model card declares MIT, but the
-            // repo ships no LICENSE file at that revision, so the weights' license is unverified.
-            new CatalogEntry
-            {
-                Id = "birefnet-matting", Modality = vis, DisplayName = "BiRefNet-matting (general foreground matting, Swin-L)",
-                Architecture = "Swin-L encoder + BiRefNet dual-scale decoder (deformable ASPP, gradient gates)", Status = vp,
-                CliDrivable = true,
-                Assets = new ModelAsset[]
-                {
-                    new() { Repo = "ZhengPeng7/BiRefNet-matting", RepoPath = "model.safetensors",
-                        TargetSubdir = "Vision/BiRefNet-matting", Role = "transformer",
-                        Sha256 = "a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb" },
-                },
-            },
+            BiRefNetCatalog.Matting(),
+            BiRefNetCatalog.General(),
+            BiRefNetCatalog.Lucida(),
 
             // Bria RMBG 3.0 (background removal, image). Not a segmentation net: Fibo 2.0 (8B flow-matching DiT, Qwen3-VL-4B, FLUX.2 VAE)
             // tuned to draw an alpha matte as an edit of the source image in 4 steps, so it runs through Fibo2Recipe's edit path and

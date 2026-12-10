@@ -40,9 +40,10 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
     public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend) => BuildPipeline(backend, videoEncoder: null);
 
     /// <summary>As <see cref="BuildPipeline(IBackend)"/>, with a video VAE encoder (which a chain's carried tail needs; the
-    /// caller keeps and disposes it) and the stage-timing and text-preload seams set.</summary>
+    /// caller keeps and disposes it) and the stage-timing, text-preload, latent-carry and mask-source seams set.</summary>
     public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend, MiniMaxH3VideoVaeEncoder? videoEncoder,
-        bool? stageTiming = null, Action<string>? stageSink = null, bool legacyTextEncoderPreload = false)
+        bool? stageTiming = null, Action<string>? stageSink = null, bool legacyTextEncoderPreload = false,
+        bool? chainCarryLatents = null, Action<Tensor>? videoSourceSink = null)
     {
         SafeTensorsLoader vaeWeights = new();
         vaeWeights.Load(Path.Combine("Fixtures/Duo", "duo_l3b_codec_stream.safetensors"));
@@ -56,6 +57,8 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
             StageTiming = stageTiming,
             StageSink = stageSink,
             LegacyTextEncoderPreload = legacyTextEncoderPreload,
+            ChainCarryLatents = chainCarryLatents,
+            VideoSourceSink = videoSourceSink,
         };
     }
 

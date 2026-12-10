@@ -27,5 +27,6 @@
   <ItemGroup>
     <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
     <None Include="DepthAnything3\Golden\*.f32" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\Shared\BiRefNetStageParity.cs" Link="Shared\BiRefNetStageParity.cs" />
   </ItemGroup>
 </Project>

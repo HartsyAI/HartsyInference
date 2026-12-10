@@ -21,7 +21,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Model id: clip (embed) or yolo8 / yolo11 (detect).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), or da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres).")]
+        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), or birefnet / birefnet-matting / birefnet-lucida (foreground matte).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
@@ -240,6 +240,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         if (id.Contains("upernet") || id.Contains("segmap"))
         {
             return "segmap";
+        }
+        if (id.StartsWith("birefnet", StringComparison.Ordinal))
+        {
+            return "matting";
         }
         if (id.Contains("rmbg"))
         {
