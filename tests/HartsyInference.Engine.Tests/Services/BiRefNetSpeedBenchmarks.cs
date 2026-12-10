@@ -44,6 +44,9 @@ public sealed class BiRefNetSpeedBenchmarks(ITestOutputHelper output)
             output.WriteLine($"whole image {run}: {clock.Elapsed.TotalSeconds:0.000} s");
         }
 
+        DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
+        output.WriteLine($"device pool reserved {memory.PoolReservedBytes >> 20} MiB, weights {memory.WeightBytes >> 20} MiB");
+
         if (profile is null) return;
         KnobStore.Set(EngineKnobs.Profile, true);
         KnobStore.Set(EngineKnobs.ProfileSync, true);

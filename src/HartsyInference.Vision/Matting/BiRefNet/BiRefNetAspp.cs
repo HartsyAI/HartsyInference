@@ -19,18 +19,16 @@ internal sealed class BiRefNetAspp
     private Tensor? _poolW, _poolB, _projW, _projB;
 
     /// <summary>Loads the branches and folds their BatchNorms; <paramref name="prefix"/> is the module's own prefix (e.g. <c>...dec_att</c>).</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor> owned)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, BiRefNetWeights weights)
     {
-        _aspp1.LoadWeights(w, $"{prefix}.aspp1", owned);
+        _aspp1.LoadWeights(w, $"{prefix}.aspp1", weights);
         for (int i = 0; i < _deforms.Length; i++)
-            _deforms[i].LoadWeights(w, $"{prefix}.aspp_deforms.{i}", owned);
+            _deforms[i].LoadWeights(w, $"{prefix}.aspp_deforms.{i}", weights);
 
         (Tensor poolW, Tensor poolB) = ConvBnFold.Fold(w, $"{prefix}.global_avg_pool.1", $"{prefix}.global_avg_pool.2", BatchNormEps);
         (Tensor projW, Tensor projB) = ConvBnFold.Fold(w, $"{prefix}.conv1", $"{prefix}.bn1", BatchNormEps);
-        owned.Add(poolW); owned.Add(poolB); owned.Add(projW); owned.Add(projB);
-        _poolW = poolW.IntoShape(new TensorShape(poolW.Shape[0], poolW.Shape[1]));   // the 1×1 conv runs on one position: a linear
-        owned.Add(_poolW);
-        _poolB = poolB; _projW = projW; _projB = projB;
+        _poolW = weights.Own(poolW.IntoShape(new TensorShape(poolW.Shape[0], poolW.Shape[1])));   // the 1×1 conv runs on one position: a linear
+        _poolB = weights.Own(poolB); _projW = weights.Own(projW); _projB = weights.Own(projB);
     }
 
     public Tensor Forward(IBackend backend, Tensor x)

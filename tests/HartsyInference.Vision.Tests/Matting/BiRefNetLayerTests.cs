@@ -16,7 +16,7 @@ public sealed unsafe class BiRefNetLayerTests
         using IBackend backend = new CpuBackend();
         Dictionary<string, Tensor> w = DeformWeights(offsetBias: 0f, regularSeed: 1);
         BiRefNetDeformConv layer = new(Kernel, Pad);
-        layer.LoadWeights(w, "layer", []);
+        layer.LoadWeights(w, "layer", new BiRefNetWeights());
         Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
 
         using Tensor actual = layer.Forward(backend, x);
@@ -34,7 +34,7 @@ public sealed unsafe class BiRefNetLayerTests
         Tensor offsetBias = w["layer.atrous_conv.offset_conv.bias"];
         for (int k = 0; k < Kernel * Kernel; k++) offsetBias.AsSpan<float>()[2 * k + 1] = 1f;
         BiRefNetDeformConv layer = new(Kernel, Pad);
-        layer.LoadWeights(w, "layer", []);
+        layer.LoadWeights(w, "layer", new BiRefNetWeights());
         Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
 
         using Tensor actual = layer.Forward(backend, x);

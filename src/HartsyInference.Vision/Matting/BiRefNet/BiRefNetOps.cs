@@ -6,7 +6,7 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 
 /// <summary>Tensor helpers the BiRefNet modules share: NCHW conv / bilinear / concat / activation calls routed
 /// through <see cref="IBackend"/>, the channel-broadcast multiply, and the upstream <c>image2patches</c> split.
-/// Every helper returns a fresh tensor the caller disposes, except <see cref="Own"/>, which tracks ownership.</summary>
+/// Every helper returns a fresh tensor the caller disposes.</summary>
 internal static class BiRefNetOps
 {
     /// <summary>Stride-1 convolution with symmetric zero padding; output size follows the kernel.</summary>
@@ -81,15 +81,5 @@ internal static class BiRefNetOps
         Tensor o = new(new TensorShape(1, c * grid * grid, th, tw), DType.F32);
         backend.CopyStrided(o, image, StridedCopySpec.Gather(StridedView.Of([c, grid, th, grid, tw]).Permute([0, 1, 3, 2, 4])));
         return o;
-    }
-
-    /// <summary>Takes ownership of a weight, converting it to F32 when needed. A tensor cast here is added to
-    /// <paramref name="owned"/> so the model frees it; an F32 input is returned as-is and stays with its loader.</summary>
-    public static Tensor Own(Tensor t, List<Tensor> owned)
-    {
-        if (t.DType == DType.F32) return t;
-        Tensor cast = t.CastTo(DType.F32);
-        owned.Add(cast);
-        return cast;
     }
 }

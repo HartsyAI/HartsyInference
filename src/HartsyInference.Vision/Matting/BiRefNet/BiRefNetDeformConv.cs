@@ -20,17 +20,16 @@ internal sealed class BiRefNetDeformConv(int kernel, int pad)
     private Tensor? _offsetW, _offsetB, _modulatorW, _modulatorB, _contractW, _contractB;
 
     /// <summary>Loads <c>{prefix}.atrous_conv.{offset_conv,modulator_conv,regular_conv}</c> and folds <c>{prefix}.bn</c> into the regular conv.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor> owned)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, BiRefNetWeights weights)
     {
-        _offsetW = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.offset_conv.weight"], owned);
-        _offsetB = TapPositions(BiRefNetOps.Own(w[$"{prefix}.atrous_conv.offset_conv.bias"], owned));
-        owned.Add(_offsetB);
-        _modulatorW = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.modulator_conv.weight"], owned);
-        _modulatorB = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.modulator_conv.bias"], owned);
+        _offsetW = weights.Take(w[$"{prefix}.atrous_conv.offset_conv.weight"]);
+        _offsetB = weights.Own(TapPositions(w[$"{prefix}.atrous_conv.offset_conv.bias"]));
+        _modulatorW = weights.Take(w[$"{prefix}.atrous_conv.modulator_conv.weight"]);
+        _modulatorB = weights.Take(w[$"{prefix}.atrous_conv.modulator_conv.bias"]);
         (Tensor regular, _contractB) = ConvBnFold.Fold(w, $"{prefix}.atrous_conv.regular_conv", $"{prefix}.bn", BatchNormEps);
         // Channel c · kernel² + tap of the stacked samples is the regular kernel's element (c, tap).
         _contractW = regular.IntoShape(new TensorShape(regular.Shape[0], regular.Shape[1] * kernel * kernel, 1, 1));
-        owned.Add(_contractW); owned.Add(_contractB);
+        weights.Own(_contractW); weights.Own(_contractB);
     }
 
     /// <summary>Runs the layer on <paramref name="x"/> <c>[1,C,H,W]</c>; returns <c>[1,OC,H,W]</c>.</summary>
@@ -93,7 +92,8 @@ internal sealed class BiRefNetDeformConv(int kernel, int pad)
     private Tensor TapPositions(Tensor offsetBias)
     {
         Tensor bias = new(offsetBias.Shape, DType.F32);
-        ReadOnlySpan<float> source = offsetBias.AsReadOnlySpan<float>();
+        using Tensor? converted = offsetBias.DType == DType.F32 ? null : offsetBias.CastTo(DType.F32);
+        ReadOnlySpan<float> source = (converted ?? offsetBias).AsReadOnlySpan<float>();
         Span<float> target = bias.AsSpan<float>();
         for (int tap = 0; tap < kernel * kernel; tap++)
         {

@@ -14,14 +14,14 @@ internal sealed class BiRefNetGdtGate
     private Tensor? _convW, _convB, _attnW, _attnB;
 
     /// <summary>Loads <c>{convPrefix}.0</c> with its BN at <c>{convPrefix}.1</c>, and the gate conv at <c>{attnPrefix}.0</c>.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string convPrefix, string attnPrefix, List<Tensor> owned)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string convPrefix, string attnPrefix, BiRefNetWeights weights)
     {
         (Tensor convW, Tensor convB) = ConvBnFold.Fold(w, $"{convPrefix}.0", $"{convPrefix}.1", BatchNormEps);
-        owned.Add(convW); owned.Add(convB);
+        weights.Own(convW); weights.Own(convB);
         _convW = convW;
         _convB = convB;
-        _attnW = BiRefNetOps.Own(w[$"{attnPrefix}.0.weight"], owned);
-        _attnB = BiRefNetOps.Own(w[$"{attnPrefix}.0.bias"], owned);
+        _attnW = weights.Take(w[$"{attnPrefix}.0.weight"]);
+        _attnB = weights.Take(w[$"{attnPrefix}.0.bias"]);
     }
 
     /// <summary>Returns <c>x · sigmoid(attn(relu(conv(x))))</c> as a fresh tensor; <paramref name="x"/> is left unchanged.</summary>

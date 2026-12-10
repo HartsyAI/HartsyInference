@@ -12,16 +12,16 @@ internal sealed class BiRefNetModel : IDisposable
     private readonly BiRefNetSwinBackbone _backbone = new();
     private readonly BiRefNetBasicDecBlk _squeeze = new();
     private readonly BiRefNetDecoder _decoder = new();
-    private readonly List<Tensor> _owned = new();
+    private readonly BiRefNetWeights _weights = new();
     private int _disposed;
 
     /// <summary>Loads the converted checkpoint (see <c>BiRefNetCheckpointConverter</c>).</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> converted)
     {
         ArgumentNullException.ThrowIfNull(converted);
-        _backbone.LoadWeights(converted, _owned);
-        _squeeze.LoadWeights(converted, "squeeze_module.0", _owned);
-        _decoder.LoadWeights(converted, _owned);
+        _backbone.LoadWeights(converted, _weights);
+        _squeeze.LoadWeights(converted, "squeeze_module.0", _weights);
+        _decoder.LoadWeights(converted, _weights);
     }
 
     /// <summary>Maps a normalized <c>[1,3,H,W]</c> image (H and W multiples of 32) to logits <c>[1,1,H,W]</c>.</summary>
@@ -32,6 +32,7 @@ internal sealed class BiRefNetModel : IDisposable
         if (h % 32 != 0 || w % 32 != 0)
             throw new ArgumentException($"BiRefNet input must have height and width divisible by 32; got {h}x{w}.", nameof(image));
 
+        backend.PreloadWeights(_weights.Resident);
         Tensor[] full = _backbone.Forward(backend, image);
         Tensor half = BiRefNetOps.Resize(backend, image, h / 2, w / 2);
         Tensor[] small = _backbone.Forward(backend, half);
@@ -71,8 +72,7 @@ internal sealed class BiRefNetModel : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (Tensor t in _owned) t.Dispose();
-        _owned.Clear();
+        _weights.Dispose();
         GC.SuppressFinalize(this);
     }
 }
