@@ -50,7 +50,9 @@ public sealed class ImagesService : IImagesService
                 IRecipePipeline pipeline = leased.Pipeline;
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.ModelReady, backend: _engine.Backend);
                 ImageDefaults defaults = _engine.DefaultsFor(spec);
-                ImageRequest resolved = defaults.Apply(request);
+                (int Width, int Height)? inputSize = request.Width is null && request.Height is null ? pipeline.DefaultSize(request) : null;
+                ImageRequest resolved = defaults.Apply(
+                    inputSize is { } size ? request with { Width = size.Width, Height = size.Height } : request);
 
                 // Upstream of every pipeline AND of the segment/region parsing below, so no pipeline sees a raw
                 // tag; what survives is whatever the resolved recipe declares it can act on.
