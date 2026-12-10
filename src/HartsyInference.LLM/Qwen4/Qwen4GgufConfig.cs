@@ -37,6 +37,7 @@ internal static class Qwen4GgufConfig
             HeadDim = (int)Required(m, "attention.key_length"),
             RotaryDim = (int)Required(m, "rope.dimension_count"),
             RopeTheta = Required(m, "rope.freq_base"),
+            MropeSection = MropeSectionOf(m.GetIntArray($"{Arch}.rope.dimension_sections"), (int)Required(m, "rope.dimension_count") / 2),
             RmsNormEps = m.GetFloat32($"{Arch}.attention.layer_norm_rms_epsilon", 1e-6f),
             LinearLayers = linear,
             LinearConvKernel = (int)Required(m, "ssm.conv_kernel"),
@@ -98,6 +99,21 @@ internal static class Qwen4GgufConfig
         if (full.Any(r => r != full[0]))
             throw new InvalidDataException("The qwen4exp GGUF's full-attention compress ratios differ between layers; the trunk reads one indexer_compress_ratio.");
         return full[0];
+    }
+
+    /// <summary>The M-RoPE sections (temporal, height, width) from llama.cpp's <c>rope.dimension_sections</c>, which pads them to four with a
+    /// trailing zero; empty when the file has none (text RoPE).</summary>
+    /// <exception cref="InvalidDataException">The array is not three sizes, plus an optional zero fourth, that sum to <paramref name="rotaryPairs"/>.</exception>
+    internal static int[] MropeSectionOf(int[]? sections, int rotaryPairs)
+    {
+        if (sections is null || sections.Length == 0) return [];
+        if (sections.Length is < 3 or > 4 || (sections.Length == 4 && sections[3] != 0) || sections[..3].Any(s => s < 0)
+            || sections[..3].Sum() != rotaryPairs)
+        {
+            throw new InvalidDataException($"The qwen4exp GGUF's rope.dimension_sections [{string.Join(", ", sections)}] is not three M-RoPE "
+                + $"sizes (temporal, height, width), with an optional zero fourth, that sum to its {rotaryPairs} rotary pairs.");
+        }
+        return sections[..3];
     }
 
     private static double Required(GgufMetadata m, string key)

@@ -1,0 +1,184 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Multimodal;
+using HartsyInference.LLM.Qwen4;
+using HartsyInference.Tests.Shared;
+using Xunit;
+
+namespace HartsyInference.Engine.Tests.Services;
+
+/// <summary>The qwen4exp image tower that loads on the first image (<see cref="Qwen4ImageTower"/>): which device encodes, when the tower stays,
+/// and the refusal when no device has room. Device stages are <see cref="DeviceStandIn"/> stand-ins that report a CUDA kind
+/// and a fixed memory reading and run the ops on the CPU, so the decisions run on the CPU lane.</summary>
+public sealed class Qwen4ImageTowerTests : IDisposable
+{
+    private const long Mib = 1L << 20, Gib = 1L << 30;
+
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "hartsy-qwen4-tower-" + Guid.NewGuid().ToString("N"));
+    private readonly string _mmproj;
+
+    public Qwen4ImageTowerTests()
+    {
+        Directory.CreateDirectory(_root);
+        _mmproj = Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf");
+        Qwen4TextPathTests.WriteTinyMmproj(_mmproj, 64);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(new long[] { 3000, 9000 }, new long[] { 0, 0 }, 2500L, 0, 0L)]       // stage 0 fits: it encodes, even with more free elsewhere
+    [InlineData(new long[] { 1000, 3000, 6000 }, new long[] { 0, 0, 0 }, 2500L, 2, 0L)] // stage 0 short: the device with the most free memory
+    [InlineData(new long[] { 1000, 2000 }, new long[] { 2000, 2000 }, 2500L, 0, 1500L)] // none fits: stage 0's cache gives the shortfall back
+    [InlineData(new long[] { 1000, 2000 }, new long[] { 0, 2000 }, 2500L, 1, 500L)]   // only another device's cache can
+    [InlineData(new long[] { 1000, 2000 }, new long[] { 0, 400 }, 2500L, -1, 0L)]     // no device, even after a trim
+    public void Choose_PrefersStageZero_ThenFreeMemory_ThenATrim(long[] free, long[] cached, long need, int device, long trim) =>
+        Assert.Equal(new Qwen4ImageTower.Choice(device, trim), Qwen4ImageTower.Choose(free, cached, need));
+
+    [Fact]
+    public void Keeps_OnlyWithThePlannerReserveFreeBesideTheCacheGrowth()
+    {
+        Assert.True(Qwen4ImageTower.Keeps(TextPlacementPlanner.ReserveBytes, 0));
+        Assert.False(Qwen4ImageTower.Keeps(TextPlacementPlanner.ReserveBytes - 1, 0));
+        Assert.False(Qwen4ImageTower.Keeps(TextPlacementPlanner.ReserveBytes + Gib, Gib + 1));
+    }
+
+    /// <summary>The tower is not loaded until the first image; on the CPU it encodes there and holds no device memory.</summary>
+    [Fact]
+    public void FirstImage_LoadsTheTower_OnTheCpu()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(cpu, null)]);
+        Assert.False(tower.Loaded);
+
+        Qwen4ImageFeatures features = tower.Encode(Image(), 8, 8);
+
+        Assert.True(tower.Loaded);
+        Assert.Equal(64, features.Tokens);
+        Assert.Null(tower.ResidentOn);
+    }
+
+    /// <summary>Stage 0 lacks room, the second device has plenty: the tower encodes there and stays, since the reserve is free beside it.</summary>
+    [Fact]
+    public void StageZeroShort_EncodesOnTheRoomierDevice_AndKeepsTheTower()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target0 = new CpuBackend(), target1 = new CpuBackend();
+        IBackend stage0 = Device(target0, 0, need - 1, out _);
+        IBackend stage1 = Device(target1, 1, 20 * Gib, out DeviceStandIn guard1);
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null), new Qwen4ImageTower.Device(stage1, null)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Same(stage1, tower.ResidentOn);
+        Assert.Empty(guard1.FreedWeights);
+    }
+
+    /// <summary>The device fits the encode but not the reserve beside the tower: the tower is freed right after the encode.</summary>
+    [Fact]
+    public void NoReserveBesideTheTower_FreesItAfterTheEncode()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, need + Mib, out DeviceStandIn guard);
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Null(tower.ResidentOn);
+        Assert.NotEmpty(guard.FreedWeights);
+    }
+
+    /// <summary>No device has room and none caches experts: the image is refused by name with the MB needed and free, never run on the CPU.</summary>
+    [Fact]
+    public void NoRoomAnywhere_IsRefusedWithTheBytesNeededAndFree()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, Mib / 2, out _);
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => tower.Encode(Image(), 8, 8));
+
+        Assert.Contains($"needs {need >> 20} MB", ex.Message);
+        Assert.Contains("cuda:0 0 MB free", ex.Message);
+        Assert.Contains("rather than encoded on the CPU", ex.Message);
+        Assert.Null(tower.ResidentOn);
+    }
+
+    /// <summary>Bytes the memory pool holds reserved but unused do not count as free until it is trimmed: the placement trims each device before it
+    /// reads, so a device whose pool holds the room is not refused.</summary>
+    [Fact]
+    public void Place_TrimsThePoolBeforeReadingFreeMemory()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = DeviceStandIn.Create(target, DeviceKind.Cuda(0), new DeviceMemoryUsage(Mib, 24 * Gib, -1, -1, -1, -1), out DeviceStandIn guard);
+        guard.FreeAfterTrim = 20 * Gib;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.True(guard.Trims >= 1);
+    }
+
+    private static IBackend Device(IBackend target, int ordinal, long free, out DeviceStandIn guard) =>
+        DeviceStandIn.Create(target, DeviceKind.Cuda(ordinal), new DeviceMemoryUsage(free, 24 * Gib, -1, -1, -1, -1), out guard);
+
+    private static byte[] Image()
+    {
+        byte[] rgb = new byte[8 * 8 * 3];
+        for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)(i * 37);
+        return rgb;
+    }
+
+    /// <summary>A CPU backend that names a CUDA device, reports a fixed memory reading and records the weights freed on it.</summary>
+    public class DeviceStandIn : DispatchProxy
+    {
+        private DeviceKind _device;
+        private DeviceMemoryUsage _memory;
+
+        public List<Tensor> FreedWeights { get; } = [];
+
+        /// <summary>How many times the pool was trimmed.</summary>
+        public int Trims { get; private set; }
+
+        /// <summary>The free bytes the device reports once its pool is trimmed; null leaves the reading as it was.</summary>
+        public long? FreeAfterTrim { get; set; }
+
+        public static IBackend Create(IBackend target, DeviceKind device, DeviceMemoryUsage memory, out DeviceStandIn guard)
+        {
+            IBackend proxy = Create<IBackend, DeviceStandIn>();
+            guard = (DeviceStandIn)(object)proxy;
+            guard._device = device;
+            guard._memory = memory;
+            HashSet<string> intercepted = new(StringComparer.Ordinal)
+            {
+                "get_" + nameof(IBackend.Device), nameof(IBackend.GetDeviceMemoryUsage), nameof(IBackend.FreeWeights), nameof(IBackend.TrimMemoryPool),
+            };
+            return ForwardingBackend.Create(target, null, proxy, intercepted);
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            string name = targetMethod?.Name ?? string.Empty;
+            if (name == "get_" + nameof(IBackend.Device)) return _device;
+            if (name == nameof(IBackend.GetDeviceMemoryUsage)) return _memory;
+            if (name == nameof(IBackend.TrimMemoryPool))
+            {
+                Trims++;
+                if (FreeAfterTrim is { } free) _memory = _memory with { FreeBytes = free };
+                return null;
+            }
+            if (name == nameof(IBackend.FreeWeights) && args is { Length: > 0 } && args[0] is IEnumerable<Tensor> freed) FreedWeights.AddRange(freed);
+            return null;
+        }
+    }
+}

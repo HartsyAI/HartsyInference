@@ -5,11 +5,13 @@ using HartsyInference.Engine.Registry;
 
 namespace HartsyInference.Engine.Tests.Registry;
 
-/// <summary>Every BiRefNet row's published safetensors header: the Swin-L rows hold the same 754 tensors with the same shapes, and the Swin-T rows the same 586,
-/// so one checkpoint of each backbone stands for the others. Reads only the headers, over HTTP ranges.</summary>
+/// <summary>Every BiRefNet row's published safetensors header: the rows of one backbone hold the same tensor names with the same shapes, so one
+/// checkpoint of each backbone stands for the others. Reads only the headers, over HTTP ranges.</summary>
 [Trait("Network", "Real")]
 public sealed class BiRefNetHeaderTests
 {
+    private static readonly Dictionary<string, int> TensorCounts = new() { ["Swin-L"] = 754, ["Swin-T"] = 586, ["DINOv3 ViT-L/16"] = 664, ["DINOv3 ViT-S+/16"] = 508 };
+
     [Fact]
     public async Task EveryRowHasTheShapesOfItsBackbone()
     {
@@ -20,10 +22,10 @@ public sealed class BiRefNetHeaderTests
             CatalogEntry row = ModelCatalog.Find(id)!;
             string backbone = row.DisplayName.Split(", ")[^1];
             Dictionary<string, string> shapes = await ShapesAsync(http, row.Assets[0]);
-            Assert.Equal(backbone == "Swin-T" ? 586 : 754, shapes.Count);
+            Assert.Equal(TensorCounts[backbone], shapes.Count);
             if (!byBackbone.TryAdd(backbone, shapes)) Assert.Equal(byBackbone[backbone], shapes);
         }
-        Assert.Equal(["Swin-L", "Swin-T"], byBackbone.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(TensorCounts.Keys.Order(StringComparer.Ordinal), byBackbone.Keys.Order(StringComparer.Ordinal));
     }
 
     private static async Task<Dictionary<string, string>> ShapesAsync(HttpClient http, ModelAsset asset)
