@@ -442,14 +442,19 @@ about 1.3 GB of it other programs.
 
 | Task | Size | Forwards per step | Step | Wall | Peak |
 |---|---|---|---|---|---|
+| Text to video (model defaults) | 848x480, 81 frames | 2 | 28.2 s | 1,254 s | 10.2 GB |
 | Picture edit (delete a bicycle) | 848x848 | 2 | 2.4 s | 118 s | 7.9 GB |
 | Video edit (add a snowman) | 640x352, 33 frames | 2 | 9.2 s | 415 s | 11.3 GB |
 | Five reference pictures to video | 640x368, 33 frames | 3 | 11 s | 577 s | 11.3 GB |
 | Video edit with a reference picture | 352x640, 33 frames | 4 | 16.4 s | 714 s | 8.0 GB |
 
-The first three ran before the VAE decode moved to BF16, so their peak is the old F32 decode. Looked at by eye: the edits keep the
+The picture edit, the snowman and the five-picture clip ran before the VAE decode moved to BF16, so their peak may be the old F32 decode. Looked at by eye: the edits keep the
 source and hold still from frame to frame. Seen wrong: the bicycle's basket was left on the wall, one arm breaks up in the last frames
 of the five-picture clip, and the swapped shirt came out closed over an undershirt the prompt asked to keep.
+
+**API.** `POST /v1/native/video/stream` ran a 512x512 picture edit (98 s, loading included) and a 480x272, 17-frame video edit (66 s), 20
+steps each, on the same card: every step and frame arrived as an event. An init image at 81 frames is refused with a 422 at planning. The
+video edit shows faint blotches on the snow in its last frames.
 
 **Speed against ByteDance's transformer** (BF16, torch 2.6.0 SDPA, same card, `dump_bernini.py bench`; ours is half a two-forward step):
 2,550 tokens 0.5 s against 0.62 s; 15,840 tokens 4.6 s against 5.95 s; 33,390 tokens 14.2 s against 19.4 s.
