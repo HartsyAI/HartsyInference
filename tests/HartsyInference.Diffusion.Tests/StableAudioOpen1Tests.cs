@@ -257,7 +257,6 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
 
         using T5Tokenizer tokenizer = new(maxLength: 64);
         int[] ids = StableAudioMusicModel.PromptIds(tokenizer, "128 BPM tech house drum loop", 64);
-        if (Environment.GetEnvironmentVariable("TEMP_OLD_PROMPT") == "1") ids = tokenizer.Encode("128 BPM tech house drum loop");
         using T5TextEncoder encoder = new(T5TextEncoderConfig.T5Base);
         encoder.LoadWeights(t5File.GetAllTensors());
         using Tensor text = encoder.Encode(backend, [ids]);
