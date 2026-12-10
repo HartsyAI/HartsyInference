@@ -34,6 +34,11 @@ public sealed record Qwen4Config
         contextTokens * AttentionCacheBytesPerToken(kvHeads, headDim) + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio)
         + IndexerReserveBytes(contextTokens, indexerHeadDim, compressRatio);
 
+    /// <summary>Bytes one Gated DeltaNet layer's carried state holds: its F32 conv history (<c>kernel - 1</c> rows of the conv width) and its
+    /// recurrent state (value heads x value dim x key dim).</summary>
+    public static long DeltaNetStateBytes(int convKernel, int convDim, int valueHeads, int valueHeadDim, int keyHeadDim) =>
+        ((long)(convKernel - 1) * convDim + (long)valueHeads * valueHeadDim * keyHeadDim) * sizeof(float);
+
     /// <summary>The device indexer's share of <see cref="AttentionLayerReserveBytes"/>: an F32 raw key per token and a pooled key per group.</summary>
     public static long IndexerReserveBytes(long contextTokens, int indexerHeadDim, int compressRatio) =>
         (contextTokens + contextTokens / Math.Max(1, compressRatio)) * indexerHeadDim * sizeof(float);

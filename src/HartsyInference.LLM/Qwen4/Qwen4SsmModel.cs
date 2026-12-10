@@ -8,7 +8,7 @@ namespace HartsyInference.LLM.Qwen4;
 /// <summary>A <c>qwen4exp</c> GGUF's Qwen4 trunk behind <see cref="ISsmModel"/>, so the shared SSM pipeline drives it like the other GGUF text models.</summary>
 /// <remarks>Cached decode: the sequence's per-layer state is carried between calls, so <see cref="ForwardLastLogits"/> runs only the new
 /// ids. <see cref="ResetState"/> clears the state. The trunk runs on the CPU and CUDA backends; any other backend is refused before the weights are read.</remarks>
-public sealed class Qwen4SsmModel : ISsmModel
+public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
 {
     private readonly Qwen4Model _model;
     private Qwen4DecodeState _state;
@@ -18,6 +18,7 @@ public sealed class Qwen4SsmModel : ISsmModel
     {
         _model = model;
         _state = model.NewState();
+        _stateContext = model.ReservedContextTokens;
         Metadata = metadata;
     }
 
@@ -92,6 +93,97 @@ public sealed class Qwen4SsmModel : ISsmModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         _state.Dispose();
         _state = _model.NewState();
+        ForgetConversation();
+        _stateContext = _model.ReservedContextTokens;
+    }
+
+    /// <summary>Most state marks a conversation keeps: the ends of its latest prompts, so a follow-up that diverges inside the last reply (a
+    /// template that re-renders it, a tool result in its place, a regenerated reply) or inside one of the few turns before goes back there.</summary>
+    public const int MaxMarks = Qwen4Model.MarksKept;
+
+    /// <summary>Tokens before a prompt's end at which its mark is taken: the template's generation prompt (the assistant header, an opened
+    /// reasoning block) is rendered differently once the reply is in the history, so a follow-up diverges a few tokens before the end of the
+    /// prompt it extends; a regenerated reply (the same prompt) needs a token to feed too. A follow-up re-prefills at most these.</summary>
+    public const int MarkLead = 16;
+
+    /// <summary>The state <see cref="MarkLead"/> tokens before the end of each recent prompt, oldest first (<see cref="Qwen4Model.Mark"/>).</summary>
+    private readonly List<Qwen4Model.StateMark> _marks = [];
+
+    /// <summary>The length at which <see cref="ForwardLastLogits"/> takes the next mark; -1 for none.</summary>
+    private int _markAt = -1;
+
+    /// <summary>The state began with an image prompt; its rows are not text ids, so it is not reused.</summary>
+    private bool _imageState;
+
+    /// <summary>The context the state's attention caches were sized for (0: they grow).</summary>
+    private int _stateContext;
+
+    /// <summary>The prefix-cache scope the state was built under (<see cref="ReusePrefix"/>); null when it may not be reused.</summary>
+    private string? _stateKey;
+
+    /// <summary>The marks the state holds now.</summary>
+    internal int MarkCount => _marks.Count;
+
+    private void ForgetConversation()
+    {
+        foreach (Qwen4Model.StateMark mark in _marks) mark.Dispose();
+        _marks.Clear();
+        _markAt = -1;
+        _imageState = false;
+        _stateKey = null;
+    }
+
+    /// <summary>Keeps the last conversation's state for a prompt under the same <paramref name="key"/> that starts with what it holds: every
+    /// id of the state (the last prompt and the reply as generated), or else the longest mark (<see cref="MarkLead"/> tokens before the end of
+    /// a recent prompt) the prompt starts with, the state going back to it. The prompt must be longer than what is kept and fit the context the caches were
+    /// sized for; otherwise the state starts over, sized by <see cref="ReserveContext"/>. Prefilling only the new tokens equals a fresh state
+    /// run in the same passes to the bit; against one pass over the whole prompt only the summation order of the passes differs.</summary>
+    public int ReusePrefix(IReadOnlyList<int> promptIds, int replyTokens, string key)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(promptIds);
+        ArgumentNullException.ThrowIfNull(key);
+        int kept = 0;
+        int need = _model.ContextFor(promptIds.Count, replyTokens);
+        if (key == _stateKey && !_imageState && !_state.Faulted && _state.Length > 0 && (need == 0 ? _stateContext == 0 : need <= _stateContext))
+        {
+            int held = _state.Length;
+            if (held < promptIds.Count && StartsWith(promptIds, _state.Ids, held))
+            {
+                kept = held;
+            }
+            else
+            {
+                for (int i = _marks.Count - 1; i >= 0 && kept == 0; i--)
+                {
+                    Qwen4Model.StateMark mark = _marks[i];
+                    if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids, mark.Length) && _model.TryRollBack(_state, mark))
+                        kept = mark.Length;
+                }
+                // Marks past the point the state went back to describe rows it no longer holds.
+                for (int i = _marks.Count - 1; i >= 0; i--)
+                {
+                    if (_marks[i].Length <= kept) continue;
+                    _marks[i].Dispose();
+                    _marks.RemoveAt(i);
+                }
+            }
+        }
+        if (kept == 0)
+        {
+            ResetState();
+            SizeState(promptIds.Count, replyTokens);
+        }
+        _stateKey = key;
+        _markAt = promptIds.Count - MarkLead > kept ? promptIds.Count - MarkLead : -1;
+        return kept;
+    }
+
+    private static bool StartsWith(IReadOnlyList<int> ids, List<int> prefix, int length)
+    {
+        for (int i = 0; i < length; i++)
+            if (ids[i] != prefix[i]) return false;
+        return true;
     }
 
     /// <summary>Sizes the new sequence's attention caches for the prompt and the reply (<see cref="Qwen4Model.PlanSequenceContext"/>): a
@@ -109,6 +201,7 @@ public sealed class Qwen4SsmModel : ISsmModel
         Qwen4DecodeState sized = _model.NewState(tokens);
         _state.Dispose();
         _state = sized;
+        _stateContext = tokens;
     }
 
     /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.</summary>
@@ -120,7 +213,20 @@ public sealed class Qwen4SsmModel : ISsmModel
         float[] hidden;
         try
         {
-            hidden = _model.Advance(_state, ids.ToArray(), null);
+            int[] all = ids.ToArray();
+            int split = _markAt - _state.Length;
+            if (split > 0 && split < all.Length)
+            {
+                // The prompt runs in two passes around the mark.
+                _model.Advance(_state, all[..split], null);
+                TakeMark();
+                hidden = _model.Advance(_state, all[split..], null);
+            }
+            else
+            {
+                hidden = _model.Advance(_state, all, null);
+                if (_markAt == _state.Length) TakeMark();
+            }
         }
         catch
         {
@@ -129,10 +235,24 @@ public sealed class Qwen4SsmModel : ISsmModel
             Qwen4DecodeState fresh = _model.NewState();
             _state.Dispose();
             _state = fresh;
+            ForgetConversation();
+            _stateContext = _model.ReservedContextTokens;
             throw;
         }
         int d = _model.Config.HiddenSize;
-        return _model.Project(hidden.AsSpan((ids.Count - 1) * d, d).ToArray(), 1);
+        return _model.Project(hidden.AsSpan(hidden.Length - d, d).ToArray(), 1);
+    }
+
+    /// <summary>Takes a mark of the state at its length now, dropping the oldest past <see cref="MaxMarks"/>.</summary>
+    private void TakeMark()
+    {
+        _markAt = -1;
+        if (_marks.Count == MaxMarks)
+        {
+            _marks[0].Dispose();
+            _marks.RemoveAt(0);
+        }
+        _marks.Add(_model.Mark(_state));
     }
 
     /// <summary>Starts a new sequence with an image prompt and returns the next-token logits. The placeholder rows take
@@ -150,6 +270,7 @@ public sealed class Qwen4SsmModel : ISsmModel
         if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
         ResetState();
         SizeState(ids.Count, replyTokens);
+        _imageState = true;
         float[] hidden;
         try
         {
@@ -169,6 +290,7 @@ public sealed class Qwen4SsmModel : ISsmModel
     {
         if (_disposed) return;
         _disposed = true;
+        ForgetConversation();
         _state.Dispose();
         _model.Dispose();
     }

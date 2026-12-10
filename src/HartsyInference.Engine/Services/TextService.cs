@@ -798,11 +798,23 @@ public sealed partial class TextService : ITextService, IDisposable
             m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m), m.GetInteger($"{arch}.attention.indexer.key_length"));
     }
 
+    /// <summary>Device bytes one qwen4exp Gated DeltaNet layer holds for the conversation marks a follow-up turn goes back to
+    /// (<c>Qwen4Model.MarksKept</c> copies of its state, <see cref="Qwen4Config.DeltaNetStateBytes"/>), read from the GGUF header.</summary>
+    internal static long Qwen4StateMarkBytes(GgufMetadata m)
+    {
+        string arch = Qwen4GgufArchitecture;
+        int valueHeads = (int)m.GetInteger($"{arch}.ssm.time_step_rank"), inner = (int)m.GetInteger($"{arch}.ssm.inner_size");
+        int keyDim = (int)m.GetInteger($"{arch}.ssm.state_size"), keyHeads = (int)m.GetInteger($"{arch}.ssm.group_count");
+        return Qwen4Model.MarksKept * Qwen4Config.DeltaNetStateBytes((int)m.GetInteger($"{arch}.ssm.conv_kernel"), 2 * keyHeads * keyDim + inner,
+            valueHeads, inner / Math.Max(1, valueHeads), keyDim);
+    }
+
     /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
-    /// projection), zero for a Gated DeltaNet layer, whose state stays on the host.</summary>
-    internal static long[] Qwen4KvSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers, long kvBytesPerLayer)
+    /// projection), <paramref name="linearBytesPerLayer"/> for a Gated DeltaNet layer (its conversation marks).</summary>
+    internal static long[] Qwen4KvSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers, long kvBytesPerLayer, long linearBytesPerLayer = 0)
     {
         long[] kv = new long[layers];
+        Array.Fill(kv, linearBytesPerLayer);
         foreach (GgufTensorDescriptor d in descriptors)
         {
             if (!TextPlacementDemandReader.IsQwen4AttentionKey(d.Name)) continue;
@@ -842,7 +854,8 @@ public sealed partial class TextService : ITextService, IDisposable
         long HeadBytes) PlanQwen4SplitFor(GgufLoader header, int layers, IReadOnlyList<string> devices, IReadOnlyList<long> budgets, int contextTokens)
     {
         (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
-        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens));
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens),
+            Qwen4StateMarkBytes(header.Metadata));
         long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
         (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] expertBudgets) =
             PlanQwen4Residency(devices, budgets, perLayerResident, perLayerExpert, headBytes);
@@ -888,10 +901,12 @@ public sealed partial class TextService : ITextService, IDisposable
         RetainedSequence? reuse = PrefixCacheScope.TryKey(slot, request, out string? scopedKey)
             ? (slot.PrefixCache ??= NewPrefixCacheStore()).Checkout(scopedKey) ?? new RetainedSequence()
             : null;
+        // A recurrent model that keeps its own last conversation (Qwen4) reuses it under the request's scope instead of the store.
+        string? ssmKey = slot.SsmPipeline is not null && PrefixCacheScope.TrySsmKey(slot, request, out string? scoped) ? scoped : null;
         GenerationResult result;
         try
         {
-            result = slot.SsmPipeline is not null ? slot.SsmPipeline.Generate(run.Request, run.OnToken, run.Generation)
+            result = slot.SsmPipeline is not null ? slot.SsmPipeline.Generate(run.Request, ssmKey, run.OnToken, run.Generation)
                 : slot.Pipeline!.Generate(run.Request, reuse, run.OnToken, run.Generation);
         }
         catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)

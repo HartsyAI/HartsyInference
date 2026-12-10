@@ -132,7 +132,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
         int stageEnd = 0;
         while (stageEnd < _layerBackends.Length && ReferenceEquals(_layerBackends[stageEnd], be)) stageEnd++;
-        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd));
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd) - StateMarkBytes(0, stageEnd));
     }
 
     /// <summary>Reply tokens a sequence's attention caches are sized for beyond its prompt when the caller names no reply budget.</summary>
@@ -197,7 +197,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             IBackend be = _layerBackends[start];
             int end = start;
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
-            stages.Add($"{be.Device} layers [{start},{end}) {AttentionReserveBytes(start, end) / (1024.0 * 1024.0):N0} MB");
+            stages.Add($"{be.Device} layers [{start},{end}) {AttentionReserveBytes(start, end) / (1024.0 * 1024.0):N0} MB, "
+                + $"{StateMarkBytes(start, end) / (1024.0 * 1024.0):N0} MB of conversation marks");
             start = end;
         }
         string source = ContextSetByUser ? "set by vram.textContextTokens" : "planned from the loading request; vram.textContextTokens sets it";
@@ -482,7 +483,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
-            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer);
+            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer) + StateMarkBytes(stage.StartLayer, stage.EndLayer);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)
