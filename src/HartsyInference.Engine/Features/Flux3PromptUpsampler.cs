@@ -69,6 +69,9 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         IReadOnlyDictionary<string, string> systemPrompts = JsonSerializer.Deserialize<Dictionary<string, string>>(
             File.ReadAllText(Path.Combine(directory, "system_prompts.json"))) ?? throw new InvalidDataException($"'{directory}' has an empty system_prompts.json.");
         DType? projections = precision is null ? FittingPrecision(config, backend) : DenseTextWeightPolicy.ParsePlainPrecision(precision);
+        // The shared policy keeps a projection as stored when the backend cannot hold the type, which would be 18 GB here.
+        if (projections is { } wanted && !backend.SupportsResidentQuant(wanted))
+            throw new NotSupportedException($"{backend.Capabilities.Name} cannot hold {wanted.Name} weights; pick another upsampler precision, or native.");
         HfQuantCheckpoint checkpoint = HfQuantCheckpoint.Open(directory);
         IReadOnlyDictionary<string, Tensor> weights;
         IDisposable owner;

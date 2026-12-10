@@ -2,6 +2,7 @@ using System.Text.Json;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
+using HartsyInference.LLM.Tests;
 using HartsyInference.Tests.Shared;
 using HartsyInference.Vision.Codec;
 using Xunit;
@@ -25,7 +26,7 @@ public sealed class Flux3PromptUpsamplerRealTests(ITestOutputHelper output)
     public void WritesCaptionsForBflsExamples()
     {
         string examples = Path.Combine(Environment.GetEnvironmentVariable(CheckoutVariable)!, "examples");
-        using CudaBackend backend = new(deviceOrdinal: 0);
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         using Flux3PromptUpsampler upsampler = Flux3PromptUpsampler.Load(Environment.GetEnvironmentVariable(FolderVariable)!, backend,
             Environment.GetEnvironmentVariable(PrecisionVariable) ?? "q4_k");
         DecodedPng dog = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(Path.Combine(examples, "inputs", "3.png")));
