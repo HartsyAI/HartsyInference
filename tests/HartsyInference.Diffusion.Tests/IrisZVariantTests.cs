@@ -66,7 +66,7 @@ public sealed class IrisZVariantTests
         Assert.Equal((50, 4.0f), (recipe.DefaultsFor(small).Steps, recipe.DefaultsFor(small).CfgScale));
         Assert.Equal((50, 3.5f), (recipe.DefaultsFor(big).Steps, recipe.DefaultsFor(big).CfgScale));
         Assert.Equal(ImageFeatures.RefEdit | ImageFeatures.Lora, recipe.SupportsFor(small));
-        Assert.Equal(recipe.Supports, recipe.SupportsFor(Resolved(Flux2Variants.Klein9B)));
+        Assert.Equal(recipe.Supports, recipe.SupportsFor(Resolved(Flux2Variants.Dev)));
         Assert.Equal(8, recipe.DefaultsFor(Resolved(Flux2Variants.Klein9B)).Steps);
     }
 

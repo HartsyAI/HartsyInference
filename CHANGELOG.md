@@ -3,6 +3,18 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.475
+
+- FLUX.2 Klein 9B and the undistilled Klein Base 9B (Black Forest Labs, FLUX Non-Commercial License: no commercial hosting) run text-to-image and one-photo editing on a 12 GB card through `hartsy image -m flux2-klein-9b` / `-m flux2-klein-base-9b`, matching the official transformer more closely than its own bf16 run; unlike Klein 4B they have no strength-based image-to-image, inpaint, regions or refiner.
+
+## alpha.473
+
+- Stable Audio Open 1.0 (Stability AI Community License) turns a prompt into up to 47 s of 44.1 kHz stereo music or sound effects through `hartsy music -m stable-audio-open-1.0` and `/v1/native/music`: it matches the official code on CPU, CUDA and Vulkan, and a 30 s clip at 100 steps takes about 26 s on an RTX 3060.
+
+## alpha.472
+
+- Depth Anything 3 mono and metric large (ByteDance-Seed, Apache-2.0) run one image through `hartsy vision -m da3-mono-l` (relative depth and a sky mask, no camera) and `-m da3-metric-l --focal-px <px>` (depth in metres from the image's focal length), and through the API and `VisionService` as `Depth` and `MetricDepth`; both match the official model on CPU (every stage within 3e-6) on the shared DINOv2 and DPT code, and the CUDA run on an RTX 3060 is recorded in the parity table.
+
 ## alpha.471
 
 - `hartsy video --preset h3-splat-orbit` runs ring 1 of H3-Image-to-Splat: the subject matted onto grey, a 124-frame MiniMax-H3 FL2VA orbit that starts and ends on it, and a BiRefNet matte per frame (no splat yet); the H3 DiT now stays resident or streams per request from that request's own memory need and honours `--vram-mode`, so the full orbit runs on a 24 GB RTX 4090 (992x992, 20 steps, about 2 hours with the DiT streamed).

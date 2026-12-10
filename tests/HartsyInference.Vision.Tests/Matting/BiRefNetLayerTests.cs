@@ -16,7 +16,7 @@ public sealed unsafe class BiRefNetLayerTests
         using IBackend backend = new CpuBackend();
         Dictionary<string, Tensor> w = DeformWeights(offsetBias: 0f, regularSeed: 1);
         BiRefNetDeformConv layer = new(Kernel, Pad);
-        layer.LoadWeights(w, "layer", []);
+        layer.LoadWeights(w, "layer", new BiRefNetWeights());
         Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
 
         using Tensor actual = layer.Forward(backend, x);
@@ -34,7 +34,7 @@ public sealed unsafe class BiRefNetLayerTests
         Tensor offsetBias = w["layer.atrous_conv.offset_conv.bias"];
         for (int k = 0; k < Kernel * Kernel; k++) offsetBias.AsSpan<float>()[2 * k + 1] = 1f;
         BiRefNetDeformConv layer = new(Kernel, Pad);
-        layer.LoadWeights(w, "layer", []);
+        layer.LoadWeights(w, "layer", new BiRefNetWeights());
         Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
 
         using Tensor actual = layer.Forward(backend, x);
@@ -43,12 +43,37 @@ public sealed unsafe class BiRefNetLayerTests
         AssertClose(expected, actual, 1e-4f);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void DeformConv_InSeveralPassesMatchesOnePass(int tapsPerPass)
+    {
+        using IBackend backend = new CpuBackend();
+        Dictionary<string, Tensor> w = DeformWeights(offsetBias: 0f, regularSeed: 3);
+        // Shifts and masks that differ per tap and position, and a bias: the passes must take each tap's own, and add the bias once.
+        w["layer.atrous_conv.offset_conv.weight"] = Pseudo(new TensorShape(2 * Kernel * Kernel, Channels, Kernel, Kernel), 4);
+        w["layer.atrous_conv.modulator_conv.weight"] = Pseudo(new TensorShape(Kernel * Kernel, Channels, Kernel, Kernel), 5);
+        w["layer.bn.bias"] = Filled(new TensorShape(OutChannels), 0.75f);
+        using BiRefNetWeights weights = new();
+        BiRefNetDeformConv whole = new(Kernel, Pad), split = new(Kernel, Pad, maxPassElements: tapsPerPass * Channels * Size * Size);
+        whole.LoadWeights(w, "layer", weights);
+        split.LoadWeights(w, "layer", weights);
+        Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
+
+        using Tensor expected = whole.Forward(backend, x);
+        using Tensor actual = split.Forward(backend, x);
+
+        AssertClose(expected, actual, 1e-6f);
+    }
+
     [Fact]
     public void Patchify_TilesImageIntoChannelsInUpstreamOrder()
     {
         Tensor image = Ramp(new TensorShape(1, 3, 4, 4));
 
-        using Tensor patches = BiRefNetOps.Patchify(image, 2);
+        using IBackend backend = new CpuBackend();
+        using Tensor patches = BiRefNetOps.Patchify(backend, image, 2);
 
         Assert.Equal(new long[] { 1, 12, 2, 2 }, Dims(patches));
         float* p = (float*)patches.DataPointer;
@@ -73,7 +98,8 @@ public sealed unsafe class BiRefNetLayerTests
         float[] g = [0f, 0.5f, 2f, -1f];
         g.AsSpan().CopyTo(gate.AsSpan<float>());
 
-        using Tensor product = BiRefNetOps.MulBroadcastGate(x, gate);
+        using IBackend backend = new CpuBackend();
+        using Tensor product = BiRefNetOps.MulBroadcastGate(backend, x, gate);
 
         float* p = (float*)product.DataPointer, xp = (float*)x.DataPointer;
         for (int c = 0; c < 2; c++)

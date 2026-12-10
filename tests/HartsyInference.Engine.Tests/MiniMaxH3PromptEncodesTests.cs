@@ -220,6 +220,87 @@ public sealed class MiniMaxH3PromptEncodesTests
         Assert.Equal(2, calls.Preload);
     }
 
+    private static MiniMaxH3PromptEncodes.Encode Ahead(string prompt, Calls calls, float seed = 50f,
+        Func<MiniMaxH3TextEncoder.Result>? encode = null) =>
+        new(PromptEncodingCacheTests.Key(prompt), encode ?? (() =>
+        {
+            calls.Positive++;
+            return PromptEncodingCacheTests.Encoded(seed);
+        }));
+
+    /// <summary>A chain's later prompts run in the first segment's window (one preload, one release) and are only cached; the later
+    /// segments then hit without any preload, and get the bytes the encode ahead stored.</summary>
+    [Fact]
+    public void EncodesAheadShareTheWindowAndLaterLookupsHitTheirBytes()
+    {
+        PromptEncodingCache cache = new(8, 1 << 20);
+        Calls calls = new Calls();
+        MiniMaxH3PromptEncodes.Resolve(cache,
+            new MiniMaxH3PromptEncodes.Encode(PromptEncodingCacheTests.Key("<image> a fox"), () =>
+            {
+                calls.Positive++;
+                return PromptEncodingCacheTests.Encoded(1f);
+            }),
+            null, () => calls.Preload++, () => calls.Sync++, () => calls.Release++,
+            [Ahead("a fox", calls), Ahead("a fox", calls), Ahead("<end image> a fox", calls, seed: 60f)]);
+
+        Assert.Equal(3, calls.Positive);
+        Assert.Equal(1, calls.Preload);
+        Assert.Equal(1, calls.Sync);
+        Assert.Equal(1, calls.Release);
+        Assert.Equal(3, cache.Count);
+
+        (MiniMaxH3TextEncoder.Result later, _) = Run(cache, calls, "a fox", null, seed: 9f);
+        Assert.Equal(PromptEncodingCacheTests.Encoded(50f).HiddenStates.AsReadOnlySpan<byte>().ToArray(),
+            later.HiddenStates.AsReadOnlySpan<byte>().ToArray());
+        Assert.Equal(3, calls.Positive);
+        Assert.Equal(1, calls.Preload);
+    }
+
+    /// <summary>An encode ahead that is already cached, or is the positive or the negative itself, does not run, and a full hit with
+    /// every encode ahead cached makes the encoder resident not at all.</summary>
+    [Fact]
+    public void AnEncodeAheadRunsOnlyForAMiss()
+    {
+        PromptEncodingCache cache = new(8, 1 << 20);
+        Calls calls = new Calls();
+        Run(cache, calls, "a fox", "blurry");
+        Run(cache, calls, "a cat", null);
+        Assert.Equal(2, calls.Preload);
+
+        MiniMaxH3PromptEncodes.Resolve(cache,
+            new MiniMaxH3PromptEncodes.Encode(PromptEncodingCacheTests.Key("a fox"), () => throw new InvalidOperationException()),
+            new MiniMaxH3PromptEncodes.Encode(PromptEncodingCacheTests.Key("blurry"), () => throw new InvalidOperationException()),
+            () => calls.Preload++, () => calls.Sync++, () => calls.Release++,
+            [Ahead("a fox", calls), Ahead("blurry", calls), Ahead("a cat", calls)]);
+
+        Assert.Equal(2, calls.Preload);
+        Assert.Equal(2, calls.Release);
+        Assert.Equal(2, calls.Positive);
+    }
+
+    /// <summary>A failed encode ahead releases the weights once and caches nothing from the window, the positive included.</summary>
+    [Fact]
+    public void AFailedEncodeAheadReleasesOnceAndCachesNothing()
+    {
+        PromptEncodingCache cache = new(8, 1 << 20);
+        Calls calls = new Calls();
+
+        Assert.Throws<InvalidOperationException>(() => MiniMaxH3PromptEncodes.Resolve(cache,
+            new MiniMaxH3PromptEncodes.Encode(PromptEncodingCacheTests.Key("<image> a fox"), () =>
+            {
+                calls.Positive++;
+                return PromptEncodingCacheTests.Encoded(1f);
+            }),
+            null, () => calls.Preload++, () => calls.Sync++, () => calls.Release++,
+            [Ahead("a fox", calls), Ahead("<end image> a fox", calls, encode: () => throw new InvalidOperationException("boom"))]));
+
+        Assert.Equal(1, calls.Preload);
+        Assert.Equal(1, calls.Release);
+        Assert.Equal(0, calls.Sync);
+        Assert.Equal(0, cache.Count);
+    }
+
     [Fact]
     public void AFailedEncodeReleasesTheWeightsAndCachesNothing()
     {
