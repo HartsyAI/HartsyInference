@@ -537,7 +537,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <see cref="ArgumentException"/>: the request is valid and the backend cannot serve it, so the API answers 501. It applies whether or not the request would be admitted solo,
     /// because the backend is the reason, not the load. The greedy and no-JSON conditions mirror <see cref="AdmitAndPrefill"/>'s graph eligibility, the only sampling this graph serves.</summary>
     private NotSupportedException? GraphRefusal(GenerationRequest request) =>
-        (request.GraphDecode ?? EngineKnobs.GraphDecode.Value) && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
+        (request.GraphDecode ?? EngineKnobs.GraphDecode.Value) && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && _graphModel?.GraphDecodeRefusal(_backend) is { } reason
             ? new NotSupportedException(reason) : null;
 
@@ -593,7 +593,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         // FixedKvCache instead of drawing from the shared pool — see DynamicBatchScheduler's class doc and
         // ActiveSeq's GraphSession field doc for why this is safe and why it's a one-way admission decision
         // (never converted later).
-        bool graphEligible = solo && !_graphCaptureUnavailable && req.Sampling.Greedy && !req.Sampling.HasJsonConstraint
+        bool graphEligible = solo && !_graphCaptureUnavailable && req.Sampling.Greedy && !req.Sampling.HasJsonConstraint && !req.Sampling.HasHostPenalty
             && (req.GraphDecode ?? EngineKnobs.GraphDecode.Value)
             && _graphModel is not null
             && (TestForceSupportsGraphDecode ?? _graphModel.SupportsGraphDecode(_backend));

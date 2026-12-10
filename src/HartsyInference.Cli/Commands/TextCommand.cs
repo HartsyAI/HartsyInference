@@ -133,6 +133,21 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [Description("Enable chat-template reasoning/\"thinking\" mode (Qwen3-family). Unset lets the model/template decide.")]
         public bool? Thinking { get; init; }
 
+        /// <summary>Presence penalty (llama.cpp semantics); unset is off.</summary>
+        [CommandOption("--presence-penalty")]
+        [Description("Presence penalty: subtracted once from the logit of every token already generated (see --repeat-last-n). Unset is off.")]
+        public float? PresencePenalty { get; init; }
+
+        /// <summary>Frequency penalty (llama.cpp semantics); unset is off.</summary>
+        [CommandOption("--frequency-penalty")]
+        [Description("Frequency penalty: subtracted from a token's logit once for each time it was already generated (see --repeat-last-n). Unset is off.")]
+        public float? FrequencyPenalty { get; init; }
+
+        /// <summary>How many of the latest generated tokens the repetition, presence and frequency penalties look at.</summary>
+        [CommandOption("--repeat-last-n")]
+        [Description("How many of the latest generated tokens the repetition, presence and frequency penalties see; negative (the default) is all, 0 turns them off.")]
+        public int? RepeatLastN { get; init; }
+
         /// <summary>Disable the model's reasoning/"thinking" mode. Mutually exclusive with <see cref="Thinking"/>.</summary>
         [CommandOption("--no-thinking")]
         [Description("Disable chat-template reasoning/\"thinking\" mode.")]
@@ -342,6 +357,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         {
             if (!File.Exists(teacherForce))
             {
+        parameters.PutIfSet("presence-penalty", settings.PresencePenalty);
+        parameters.PutIfSet("frequency-penalty", settings.FrequencyPenalty);
+        parameters.PutIfSet("repeat-last-n", settings.RepeatLastN);
                 AnsiConsole.MarkupLine($"[red]Teacher-force file not found:[/] {Markup.Escape(teacherForce)}");
                 return 1;
             }

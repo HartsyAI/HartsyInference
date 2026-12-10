@@ -112,7 +112,7 @@ public sealed class TextGenerationPipeline
         IGraphDecodable? graphModel = _model as IGraphDecodable;
         bool graphDecodeExplicit = request.GraphDecode ?? EngineKnobs.GraphDecode.Value;
         DeviceSamplerConfig? deviceSampler = DeviceSamplerFor(request.Sampling);
-        if (scores is null && graphDecodeExplicit && !request.Sampling.HasJsonConstraint
+        if (scores is null && graphDecodeExplicit && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && (request.Sampling.Greedy || (deviceSampler is not null && graphModel?.SupportsDeviceSampling(_backend) == true))
             && graphModel?.GraphDecodeRefusal(_backend) is { } refusal)
             throw new NotSupportedException(refusal);
@@ -171,7 +171,7 @@ public sealed class TextGenerationPipeline
             // capture, so per-stage graphs are a measured follow-up, not a default.
             // A sampled (non-greedy) request can replay a graph too when the backend draws on the device: top-k, temperature, top-p and
             // min-p are done there, which covers the common server defaults; anything else (no top-k, a larger k) stays on the host chain.
-            bool useGraphDecode = scores is null && !request.Sampling.HasJsonConstraint && graphDecodeRequested
+            bool useGraphDecode = scores is null && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty && graphDecodeRequested
                 && graphModel is not null && graphModel.SupportsGraphDecode(_backend)
                 && (request.Sampling.Greedy || (deviceSampler is not null && graphModel.SupportsDeviceSampling(_backend)));
 

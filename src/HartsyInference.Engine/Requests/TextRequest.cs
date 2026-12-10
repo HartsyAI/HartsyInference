@@ -41,6 +41,15 @@ public sealed record TextRequest
     /// <summary>Repetition penalty; null uses the model's recommended value, else no penalty.</summary>
     public double? RepetitionPenalty { get; init; }
 
+    /// <summary>llama.cpp's presence penalty: subtracted once from the logit of every token already generated within <see cref="PenaltyLastN"/>. Null or 0 is off. Must be finite.</summary>
+    public double? PresencePenalty { get; init; }
+
+    /// <summary>llama.cpp's frequency penalty: subtracted from a token's logit once for each time it was generated within <see cref="PenaltyLastN"/>. Null or 0 is off. Must be finite.</summary>
+    public double? FrequencyPenalty { get; init; }
+
+    /// <summary>How many of the most recent generated tokens the repetition, presence and frequency penalties look at. Null or negative takes every generated token; 0 turns all three off.</summary>
+    public int? PenaltyLastN { get; init; }
+
     /// <summary>Maximum tokens to generate.</summary>
     public int MaxTokens { get; init; } = 4096;
 

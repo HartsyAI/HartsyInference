@@ -154,6 +154,12 @@ public sealed class ChatCompletionRequest
     /// <summary>OpenAI-style <c>reasoning_effort</c>: a name (<c>low</c>, <c>high</c>, <c>max</c>) or an integer in [1, 100]. <c>medium</c> is not defined by the engine and is refused.</summary>
     [JsonPropertyName("reasoning_effort")] public JsonElement? ReasoningEffort { get; set; }
 
+    /// <summary>OpenAI's <c>presence_penalty</c>, with llama.cpp's meaning: subtracted once from the logit of each token already generated within <c>repeat_last_n</c>.</summary>
+    [JsonPropertyName("presence_penalty")] public float? PresencePenalty { get; set; }
+    /// <summary>OpenAI's <c>frequency_penalty</c>, with llama.cpp's meaning: subtracted from a token's logit once per time it was generated within <c>repeat_last_n</c>.</summary>
+    [JsonPropertyName("frequency_penalty")] public float? FrequencyPenalty { get; set; }
+    /// <summary>llama.cpp-server's <c>repeat_last_n</c>: how many of the latest generated tokens the repetition, presence and frequency penalties see; negative is all, 0 turns them off.</summary>
+    [JsonPropertyName("repeat_last_n")] public int? RepeatLastN { get; set; }
     /// <summary>Passes of the recurrent block for a looped model (Dory: 1 to 4); omitted takes the checkpoint's default. Ignored by other models.</summary>
     [JsonPropertyName("loops")] public int? Loops { get; set; }
 

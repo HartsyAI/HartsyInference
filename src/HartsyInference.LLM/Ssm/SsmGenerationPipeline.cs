@@ -80,7 +80,7 @@ public sealed class SsmGenerationPipeline
         // Reset carried state, then prefill (whole prompt) and decode (exactly one new token per step) — the
         // model advances its own recurrent state, so each step after the prefill is O(1), not O(context length).
         _model.ResetState();
-        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
+        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
             && GraphDecodeFits(_model, promptIds.Length, request.MaxTokens);

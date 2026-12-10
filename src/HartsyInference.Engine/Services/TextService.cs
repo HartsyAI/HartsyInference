@@ -449,6 +449,7 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         RequireValidRawTokenIds(request);
         ValidateForcedTool(request);
+        ValidatePenalties(request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
         request = request with { TenantId = TenantContext.Resolve(request.TenantId) };
         long diagnosticId = _engine.StartDiagnostics();
@@ -3176,20 +3177,39 @@ public sealed partial class TextService : ITextService, IDisposable
         };
     }
 
-    /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
+    /// <summary>Refuses a presence or frequency penalty that is not a finite float, as llama.cpp does, before any model work.</summary>
+    /// <exception cref="ArgumentException">A penalty is NaN or infinite.</exception>
+    internal static void ValidatePenalties(TextRequest request)
+    {
+        if (request.PresencePenalty is { } presence && !float.IsFinite((float)presence))
+            throw new ArgumentException("presence_penalty must be a finite number.");
+        if (request.FrequencyPenalty is { } frequency && !float.IsFinite((float)frequency))
+            throw new ArgumentException("frequency_penalty must be a finite number.");
+    }
+
+    /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed, uses a top-k only when the request sets one, and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
     private static SamplingOptions BuildVisionSampling(TextRequest request)
     {
+            PresencePenalty = (float)(request.PresencePenalty ?? 0),
+            FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+            PenaltyLastN = request.PenaltyLastN ?? -1,
         SamplingOptions sampling = VisionSampling(request);
         Logs.Info($"[TextService] Sampling: {DescribeSampling(sampling)}");
         return sampling;
     }
 
     /// <summary>The effective sampling values of a request, for its log line: greedy, or each filter's value (off when disabled).</summary>
-    internal static string DescribeSampling(SamplingOptions s) => s.Greedy
-        ? "greedy"
-        : string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} "
-            + $"min_p={(s.MinP > 0f ? s.MinP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} seed={s.Seed}");
+    internal static string DescribeSampling(SamplingOptions s)
+    {
+        if (s.Greedy) return "greedy";
+        System.Globalization.CultureInfo c = System.Globalization.CultureInfo.InvariantCulture;
+        string text = string.Create(c, $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(c) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(c) : "off")} ")
+            + string.Create(c, $"min_p={(s.MinP > 0f ? s.MinP.ToString(c) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(c) : "off")}");
+        if (s.PresencePenalty != 0f) text += string.Create(c, $" presence_penalty={s.PresencePenalty}");
+        if (s.FrequencyPenalty != 0f) text += string.Create(c, $" frequency_penalty={s.FrequencyPenalty}");
+        if (s.PenaltyLastN >= 0) text += string.Create(c, $" penalty_last_n={s.PenaltyLastN}");
+        return text + string.Create(c, $" seed={s.Seed}");
+    }
 
     private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
     {
@@ -3209,6 +3229,9 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         TextRole.System => "system",
         TextRole.Assistant => "assistant",
+        PresencePenalty = (float)(request.PresencePenalty ?? 0),
+        FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+        PenaltyLastN = request.PenaltyLastN ?? -1,
         TextRole.Tool => "tool",
         _ => "user",
     };
