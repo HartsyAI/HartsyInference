@@ -1,0 +1,53 @@
+JOB START 16:17:30 engine 7dcb3f4ba41f2a8b90a549591c7e9290e9e601fb
+dry exit 0 wall 44s idle 1156 MiB peak 7027 MiB
+denoise [2/2] 24 ms
+d_bf16_t2i exit 0 wall 83s idle 1154 MiB peak 13744 MiB
+denoise [15/16] 364 ms
+denoise [16/16] 367 ms
+d_bf16_edit exit 0 wall 27s idle 1153 MiB peak 14890 MiB
+denoise [15/16] 771 ms
+denoise [16/16] 768 ms
+d_int8-convrot_t2i exit 0 wall 12s idle 1153 MiB peak 9640 MiB
+denoise [15/16] 273 ms
+denoise [16/16] 271 ms
+d_int8-convrot_edit exit 0 wall 20s idle 1145 MiB peak 9842 MiB
+denoise [15/16] 597 ms
+denoise [16/16] 595 ms
+b_bf16_t2i exit 0 wall 66s idle 1145 MiB peak 12528 MiB
+denoise [24/25] 707 ms
+denoise [25/25] 707 ms
+b_bf16_edit exit 0 wall 59s idle 1145 MiB peak 12539 MiB
+denoise [24/25] 1418 ms
+denoise [25/25] 1417 ms
+b_int8-convrot_t2i exit 0 wall 43s idle 1143 MiB peak 9024 MiB
+denoise [24/25] 524 ms
+denoise [25/25] 522 ms
+b_int8-convrot_edit exit 0 wall 39s idle 1150 MiB peak 9068 MiB
+denoise [24/25] 1100 ms
+denoise [25/25] 1100 ms
+u0_flux3_t2i exit 0 wall 51s idle 1146 MiB peak 13682 MiB
+denoise [15/16] 348 ms
+denoise [16/16] 349 ms
+u0_flux3_edit exit 0 wall 26s idle 1141 MiB peak 14379 MiB
+denoise [15/16] 757 ms
+denoise [16/16] 755 ms
+u0_flux3-klein-base_t2i exit 0 wall 66s idle 1139 MiB peak 12516 MiB
+denoise [24/25] 691 ms
+denoise [25/25] 689 ms
+u0_flux3-klein-base_edit exit 0 wall 53s idle 1140 MiB peak 12076 MiB
+denoise [24/25] 1405 ms
+denoise [25/25] 1406 ms
+s16_d_t2i exit 0 wall 16s idle 1141 MiB peak 13234 MiB
+denoise [15/16] 369 ms
+denoise [16/16] 369 ms
+s16_d_edit exit 0 wall 27s idle 1159 MiB peak 14900 MiB
+denoise [15/16] 773 ms
+denoise [16/16] 773 ms
+s16_b_t2i exit 0 wall 46s idle 1163 MiB peak 12061 MiB
+denoise [49/50] 710 ms
+denoise [50/50] 709 ms
+s16_b_edit exit 0 wall 83s idle 1158 MiB peak 12068 MiB
+denoise [49/50] 1426 ms
+denoise [50/50] 1429 ms
+ALL RUNS DONE 16:31:34
+JOB END 16:31:34
