@@ -84,10 +84,10 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         foreach ((string name, Tensor tensor) in int8)
         {
             float[] w = Track(ProjectionOps.EnsureF32(tensor)).AsReadOnlySpan<float>().ToArray();
-            if (factors.Deltas!.FirstOrDefault(d => FullKey(d.Key) == name).Value is { } delta)
+            if (factors.Deltas.FirstOrDefault(d => FullKey(d.Key) == name).Value is LowRankAdjunctTerm { Down: Tensor down, Up: Tensor up } delta)
             {
-                ReadOnlySpan<float> a = delta.Down.AsReadOnlySpan<float>(), b = delta.Up.AsReadOnlySpan<float>();
-                (int outF, int inF, int rank) = ((int)tensor.Shape[0], (int)tensor.Shape[1], (int)delta.Down.Shape[0]);
+                ReadOnlySpan<float> a = down.AsReadOnlySpan<float>(), b = up.AsReadOnlySpan<float>();
+                (int outF, int inF, int rank) = ((int)tensor.Shape[0], (int)tensor.Shape[1], (int)down.Shape[0]);
                 for (int o = 0; o < outF; o++)
                     for (int i = 0; i < inF; i++)
                         for (int k = 0; k < rank; k++) w[o * inF + i] += delta.Scale * b[o * rank + k] * a[k * inF + i];
