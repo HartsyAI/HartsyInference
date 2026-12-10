@@ -7,7 +7,7 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 /// <summary>The BiRefNet encoder: a Swin-L transformer (embed 192, depths [2,2,18,2], heads [6,12,24,48], window 12)
 /// returning the four stage maps (1/4…1/32, 192/384/768/1536 channels), each passed through its own output LayerNorm.
 /// Weights use the upstream <c>bb.*</c> names with fused qkv already split by the converter.</summary>
-internal sealed unsafe class BiRefNetSwinBackbone
+internal sealed class BiRefNetSwinBackbone
 {
     private const int Embed = 192;
     private const int WindowSize = 12;
@@ -46,13 +46,13 @@ internal sealed unsafe class BiRefNetSwinBackbone
     /// <summary>Runs the encoder on <c>[1,3,H,W]</c> (H, W multiples of 32). Returns the stage maps <c>[1,C,H/2^(s+2),W/2^(s+2)]</c>.</summary>
     public Tensor[] Forward(IBackend backend, Tensor image)
     {
-        Tensor padded = SwinOps.PadToMultiple(image, 4, out int pH, out int pW);
+        Tensor padded = SwinOps.PadToMultiple(backend, image, 4, out int pH, out int pW);
         int gh = pH / 4, gw = pW / 4;
         Tensor conv = new(new TensorShape(1, Embed, gh, gw), DType.F32);
         backend.Conv2D(conv, padded, _patchW!, _patchB, 4, 4, 0, 0);
         if (!ReferenceEquals(padded, image)) padded.Dispose();
 
-        Tensor tokens = SwinOps.ChannelsToTokens(conv, Embed, gh * gw);
+        Tensor tokens = SwinOps.ChannelsToTokens(backend, conv, Embed, gh * gw);
         conv.Dispose();
         Tensor x = new(tokens.Shape, DType.F32);
         backend.LayerNorm(x, tokens, _patchNormW!, _patchNormB!, LayerNormEps);
@@ -63,10 +63,10 @@ internal sealed unsafe class BiRefNetSwinBackbone
         for (int s = 0; s < 4; s++)
         {
             int heads = Heads[s];
+            using SwinWindowLayout regular = new(curH, curW, WindowSize, shift: 0), shifted = new(curH, curW, WindowSize, WindowSize / 2);
             for (int b = 0; b < Depths[s]; b++)
             {
-                int shift = b % 2 == 0 ? 0 : WindowSize / 2;
-                Tensor next = SwinOps.Block(backend, x, curH, curW, dim, heads, WindowSize, shift, LayerNormEps, _blocks[s][b]);
+                Tensor next = SwinOps.Block(backend, x, dim, heads, WindowSize, b % 2 == 0 ? regular : shifted, LayerNormEps, _blocks[s][b]);
                 x.Dispose();
                 x = next;
             }

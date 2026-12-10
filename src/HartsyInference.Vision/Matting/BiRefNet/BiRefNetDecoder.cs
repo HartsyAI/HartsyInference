@@ -106,7 +106,7 @@ internal sealed class BiRefNetDecoder
     /// <summary>Patch injection at a site: the image tiled into the site's grid, run through its SimpleConvs.</summary>
     private Tensor Inject(IBackend backend, Tensor image, int site)
     {
-        Tensor patches = BiRefNetOps.Patchify(image, PatchGrids[site]);
+        Tensor patches = BiRefNetOps.Patchify(backend, image, PatchGrids[site]);
         Tensor injected = _ipt[site].Forward(backend, patches);
         patches.Dispose();
         return injected;

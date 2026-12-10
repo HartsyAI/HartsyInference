@@ -1,121 +1,118 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Vision.Annotators;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
-/// <summary>Modulated deformable convolution (DCNv2, stride 1, dilation 1) as the upstream <c>DeformableConv2d</c>
-/// runs it: an offset conv and a modulator conv predict the sampling shift and mask of every kernel tap, the input is
-/// bilinearly sampled at the shifted positions (zero outside the image, per corner), scaled by the mask, and the
-/// samples are contracted with the regular kernel as a GEMM over chunks of output positions. The regular conv's
-/// BatchNorm is folded at load, so the output is the post-BN pre-activation map.</summary>
-internal sealed unsafe class BiRefNetDeformConv
+/// <summary>Modulated deformable convolution (DCNv2, stride 1, dilation 1) as the upstream <c>DeformableConv2d</c> runs it: an offset conv and a
+/// modulator conv predict the sampling shift and mask of every kernel tap, the input is bilinearly sampled at the shifted positions (zero outside the
+/// image, per corner) and scaled by the mask, and the samples are contracted with the regular kernel. The samples of several taps are stacked as
+/// channels, so the contraction is a 1×1 convolution; a large map takes its taps in passes. The regular conv's BatchNorm is folded at load, so the
+/// output is the post-BN pre-activation map.</summary>
+internal sealed class BiRefNetDeformConv(int kernel, int pad)
 {
     private const float BatchNormEps = 1e-5f;
-    private const int MaxChunkElements = 4 << 20;
+    private const long MaxPassElements = 64L << 20;   // sampled values held at once
 
-    private readonly int _kernel, _pad;
-    private Tensor? _offsetW, _offsetB, _modulatorW, _modulatorB, _regularW, _regularB;
+    private static readonly GridSampleSpec _sampling = new(GridSampleCoordinates.Pixels, GridSamplePadding.Zeros);
 
-    public BiRefNetDeformConv(int kernel, int pad)
-    {
-        _kernel = kernel;
-        _pad = pad;
-    }
+    private Tensor? _offsetW, _offsetB, _modulatorW, _modulatorB, _contractW, _contractB;
 
     /// <summary>Loads <c>{prefix}.atrous_conv.{offset_conv,modulator_conv,regular_conv}</c> and folds <c>{prefix}.bn</c> into the regular conv.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor> owned)
     {
         _offsetW = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.offset_conv.weight"], owned);
-        _offsetB = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.offset_conv.bias"], owned);
+        _offsetB = TapPositions(BiRefNetOps.Own(w[$"{prefix}.atrous_conv.offset_conv.bias"], owned));
+        owned.Add(_offsetB);
         _modulatorW = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.modulator_conv.weight"], owned);
         _modulatorB = BiRefNetOps.Own(w[$"{prefix}.atrous_conv.modulator_conv.bias"], owned);
-        (Tensor foldedW, Tensor foldedB) = ConvBnFold.Fold(w, $"{prefix}.atrous_conv.regular_conv", $"{prefix}.bn", BatchNormEps);
-        owned.Add(foldedW); owned.Add(foldedB);
-        _regularW = foldedW;
-        _regularB = foldedB;
+        (Tensor regular, _contractB) = ConvBnFold.Fold(w, $"{prefix}.atrous_conv.regular_conv", $"{prefix}.bn", BatchNormEps);
+        // Channel c · kernel² + tap of the stacked samples is the regular kernel's element (c, tap).
+        _contractW = regular.IntoShape(new TensorShape(regular.Shape[0], regular.Shape[1] * kernel * kernel, 1, 1));
+        owned.Add(_contractW); owned.Add(_contractB);
     }
 
     /// <summary>Runs the layer on <paramref name="x"/> <c>[1,C,H,W]</c>; returns <c>[1,OC,H,W]</c>.</summary>
     public Tensor Forward(IBackend backend, Tensor x)
     {
-        int channels = (int)x.Shape[1], h = (int)x.Shape[2], w = (int)x.Shape[3];
-        int taps = _kernel * _kernel, cols = channels * taps, outChannels = (int)_regularW!.Shape[0];
-        int positions = h * w;
+        int channels = (int)x.Shape[1], h = (int)x.Shape[2], w = (int)x.Shape[3], taps = kernel * kernel;
+        using Tensor offset = BiRefNetOps.Conv(backend, x, _offsetW!, _offsetB, pad);
+        using Tensor modulatorLogits = BiRefNetOps.Conv(backend, x, _modulatorW!, _modulatorB, pad);
+        using Tensor gate = BiRefNetOps.Sigmoid(backend, modulatorLogits);
+        using Tensor modulator = new(gate.Shape, DType.F32);
+        backend.Scale(modulator, gate, 2f);
+        using Tensor pixels = PixelPositions(h, w);
 
-        Tensor offset = BiRefNetOps.Conv(backend, x, _offsetW!, _offsetB, _pad);
-        Tensor modRaw = BiRefNetOps.Conv(backend, x, _modulatorW!, _modulatorB, _pad);
-        Tensor modulator = BiRefNetOps.Sigmoid(backend, modRaw);
-        modRaw.Dispose();
-        Scale(modulator, 2f);
-
-        Tensor weight2d = _regularW!.Reshape(new TensorShape(outChannels, cols));
-        int chunk = Math.Max(1, Math.Min(positions, MaxChunkElements / cols));
-        Tensor samples = new(new TensorShape(chunk, cols), DType.F32);
-        Tensor chunkOut = new(new TensorShape(chunk, outChannels), DType.F32);
-        Tensor output = new(new TensorShape(1, outChannels, h, w), DType.F32);
-
-        float* xp = (float*)x.DataPointer;
-        float* offp = (float*)offset.DataPointer;
-        float* modp = (float*)modulator.DataPointer;
-        float* op = (float*)output.DataPointer;
-        for (int start = 0; start < positions; start += chunk)
+        int perPass = (int)Math.Clamp(MaxPassElements / ((long)channels * h * w), 1, taps);
+        Tensor? output = null;
+        for (int first = 0; first < taps; first += perPass)
         {
-            int n = Math.Min(chunk, positions - start);
-            // Re-acquire the GEMM buffers each chunk: on CUDA, Linear leaves its result device-resident, and the host copy
-            // is synchronized only when DataPointer is read after the call.
-            float* sp = (float*)samples.DataPointer;
-            for (int pi = 0; pi < chunk; pi++)
+            int count = Math.Min(perPass, taps - first);
+            using Tensor grid = new(new TensorShape(1, count * h, w, 2), DType.F32);
+            StridedView xy = StridedView.Of([count, h, w, 2]), shifts = StridedView.Of([taps, 2, h, w]).Slice(0, first, count);
+            backend.CopyStrided(grid, offset, new StridedCopySpec(xy.Select(3, 1), shifts.Select(1, 0)));   // offset channel 2k is tap k's y
+            backend.CopyStrided(grid, offset, new StridedCopySpec(xy.Select(3, 0), shifts.Select(1, 1)));
+            backend.AccumulateStrided(grid, pixels, new StridedCopySpec(xy, StridedView.Of([h, w, 2]).Broadcast(0, count)));
+
+            Tensor samples = new(new TensorShape(1, channels, count * h, w), DType.F32);
+            using (Tensor mask = new(new TensorShape(1, count, h, w), DType.F32))
             {
-                float* row = sp + (long)pi * cols;
-                if (pi >= n)
-                {
-                    new Span<float>(row, cols).Clear();
-                    continue;
-                }
-                int p = start + pi, py = p / w, px = p % w;
-                for (int tap = 0; tap < taps; tap++)
-                {
-                    int ky = tap / _kernel, kx = tap % _kernel;
-                    float sy = py - _pad + ky + offp[(2L * tap) * positions + p];
-                    float sx = px - _pad + kx + offp[(2L * tap + 1) * positions + p];
-                    float mask = modp[(long)tap * positions + p];
-                    for (int c = 0; c < channels; c++)
-                        row[c * taps + tap] = Bilinear(xp + (long)c * positions, h, w, sy, sx) * mask;
-                }
+                StridedCopies.SliceAxis(backend, mask, modulator, 1, first, count);
+                backend.GridSample2D(samples, x, grid, _sampling, mask);
             }
-            backend.Linear(chunkOut, samples, weight2d, _regularB);
-            float* cop = (float*)chunkOut.DataPointer;
-            for (int pi = 0; pi < n; pi++)
-                for (int oc = 0; oc < outChannels; oc++)
-                    op[(long)oc * positions + start + pi] = cop[(long)pi * outChannels + oc];
+            samples = samples.IntoShape(new TensorShape(1, channels * count, h, w));
+            Tensor part = Contract(backend, samples, channels, first, count);
+            samples.Dispose();
+            if (output is null)
+            {
+                output = part;
+                continue;
+            }
+            Tensor sum = BiRefNetOps.Add(backend, output, part);
+            output.Dispose();
+            part.Dispose();
+            output = sum;
         }
-
-        weight2d.Dispose();
-        samples.Dispose(); chunkOut.Dispose(); offset.Dispose(); modulator.Dispose();
-        return output;
+        return output!;
     }
 
-    private static void Scale(Tensor t, float factor)
+    /// <summary>The kernel's share of taps <paramref name="first"/>… applied to their stacked samples; the first pass carries the bias.</summary>
+    private Tensor Contract(IBackend backend, Tensor samples, int channels, int first, int count)
     {
-        float* p = (float*)t.DataPointer;
-        for (long i = 0; i < t.ElementCount; i++) p[i] *= factor;
+        int taps = kernel * kernel;
+        Tensor? bias = first == 0 ? _contractB : null;
+        if (count == taps) return BiRefNetOps.Conv(backend, samples, _contractW!, bias, pad: 0);
+        long outputs = _contractW!.Shape[0];
+        using Tensor share = new(new TensorShape(outputs, channels * count, 1, 1), DType.F32);
+        backend.CopyStrided(share, _contractW, StridedCopySpec.Gather(StridedView.Of([outputs, channels, taps]).Slice(2, first, count)));
+        return BiRefNetOps.Conv(backend, samples, share, bias, pad: 0);
     }
 
-    /// <summary>Bilinear sample of one HxW plane at (y, x), matching torchvision's <c>deform_conv2d</c>: outside
-    /// <c>(-1, size)</c> on either axis the sample is zero, and each of the four corners contributes only when it lies
-    /// inside the image.</summary>
-    private static float Bilinear(float* plane, int h, int w, float y, float x)
+    /// <summary>The offset conv's bias plus each tap's fixed place in the kernel, so the conv predicts a position relative to the output pixel.</summary>
+    private Tensor TapPositions(Tensor offsetBias)
     {
-        if (y <= -1f || y >= h || x <= -1f || x >= w) return 0f;
-        int y0 = (int)MathF.Floor(y), x0 = (int)MathF.Floor(x);
-        int y1 = y0 + 1, x1 = x0 + 1;
-        float ly = y - y0, lx = x - x0, hy = 1f - ly, hx = 1f - lx;
-        float v = 0f;
-        if (y0 >= 0 && x0 >= 0) v += hy * hx * plane[(long)y0 * w + x0];
-        if (y0 >= 0 && x1 <= w - 1) v += hy * lx * plane[(long)y0 * w + x1];
-        if (y1 <= h - 1 && x0 >= 0) v += ly * hx * plane[(long)y1 * w + x0];
-        if (y1 <= h - 1 && x1 <= w - 1) v += ly * lx * plane[(long)y1 * w + x1];
-        return v;
+        Tensor bias = new(offsetBias.Shape, DType.F32);
+        ReadOnlySpan<float> source = offsetBias.AsReadOnlySpan<float>();
+        Span<float> target = bias.AsSpan<float>();
+        for (int tap = 0; tap < kernel * kernel; tap++)
+        {
+            target[2 * tap] = source[2 * tap] + (tap / kernel - pad);
+            target[2 * tap + 1] = source[2 * tap + 1] + (tap % kernel - pad);
+        }
+        return bias;
+    }
+
+    /// <summary><c>(x, y)</c> of every output pixel, <c>[h, w, 2]</c>.</summary>
+    private static Tensor PixelPositions(int h, int w)
+    {
+        Tensor positions = new(new TensorShape(h, w, 2), DType.F32);
+        Span<float> xy = positions.AsSpan<float>();
+        for (int i = 0; i < h * w; i++)
+        {
+            xy[2 * i] = i % w;
+            xy[2 * i + 1] = i / w;
+        }
+        return positions;
     }
 }

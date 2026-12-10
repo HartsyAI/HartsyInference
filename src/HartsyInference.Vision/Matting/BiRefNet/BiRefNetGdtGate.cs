@@ -7,7 +7,7 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 /// <summary>Upstream gradient-guided gate (<c>gdt_convs_N</c> + <c>gdt_convs_attn_N</c>) applied at decoder levels 4–2 in
 /// eval mode: a 3×3 conv → BN → ReLU to 16 channels, a 1×1 conv to one channel, sigmoid, and the decoder feature is
 /// multiplied by that single-channel gate.</summary>
-internal sealed unsafe class BiRefNetGdtGate
+internal sealed class BiRefNetGdtGate
 {
     private const float BatchNormEps = 1e-5f;
 
@@ -34,7 +34,7 @@ internal sealed unsafe class BiRefNetGdtGate
         act.Dispose();
         Tensor gate = BiRefNetOps.Sigmoid(backend, logits);
         logits.Dispose();
-        Tensor gated = BiRefNetOps.MulBroadcastGate(x, gate);
+        Tensor gated = BiRefNetOps.MulBroadcastGate(backend, x, gate);
         gate.Dispose();
         return gated;
     }

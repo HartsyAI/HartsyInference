@@ -1,0 +1,76 @@
+using System.Diagnostics;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.ModelAssets.CheckpointConverters;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests;
+using HartsyInference.Vision.Matting.BiRefNet;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Engine.Tests.Services;
+
+/// <summary>BiRefNet seconds per image and device memory on CUDA, on the reference's own pixels (the network alone, as the PyTorch timing in
+/// <c>tests/python-reference/dump_birefnet_matting.py --device cuda</c> takes it) and on its RGB (the whole image path). With
+/// <c>BIREFNET_PROFILE_OUT</c> set to a file prefix, one more forward runs with the synced per-op and per-stage timers and writes both tables.
+/// Needs <c>BIREFNET_GENERAL_PATH</c>, <c>BIREFNET_GENERAL_REF</c> and a CUDA device.</summary>
+[Trait("Category", "GpuBenchmark")]
+[Collection(Da3GpuKnobsCollection.Name)]
+public sealed class BiRefNetSpeedBenchmarks(ITestOutputHelper output)
+{
+    private const int Runs = 4;
+
+    [RealWeightsFact("BIREFNET_GENERAL_PATH", "BIREFNET_GENERAL_REF")]
+    public void SecondsPerImage()
+    {
+        string? profile = Environment.GetEnvironmentVariable("BIREFNET_PROFILE_OUT");
+        using SafeTensorsLoader checkpoint = new(), reference = new();
+        checkpoint.Load(Environment.GetEnvironmentVariable("BIREFNET_GENERAL_PATH")!);
+        reference.Load(Environment.GetEnvironmentVariable("BIREFNET_GENERAL_REF")!);
+        using BiRefNetMatter matter = new();
+        matter.LoadWeights(BiRefNetCheckpointConverter.Convert(checkpoint.GetAllTensors()));
+        Tensor pixels = reference.GetTensor("pixels"), input = reference.GetTensor("input_rgb");
+        int height = (int)input.Shape[0], width = (int)input.Shape[1];
+        byte[] rgb = [.. input.AsReadOnlySpan<float>().ToArray().Select(v => (byte)v)];
+
+        using CudaBackend backend = new(0, Ernie5ModelGpuParityTests.PtxDirectory());
+        for (int run = 0; run < Runs; run++)
+            output.WriteLine($"network {run}: {Forward(backend, matter, pixels):0.000} s");
+        for (int run = 0; run < Runs; run++)
+        {
+            Stopwatch clock = Stopwatch.StartNew();
+            matter.Matte(backend, rgb, width, height);
+            output.WriteLine($"whole image {run}: {clock.Elapsed.TotalSeconds:0.000} s");
+        }
+
+        if (profile is null) return;
+        KnobStore.Set(EngineKnobs.Profile, true);
+        KnobStore.Set(EngineKnobs.ProfileSync, true);
+        KnobStore.Set(EngineKnobs.ProfileOut, profile);
+        KnobStore.Set(EngineKnobs.StageProfile, true);
+        try
+        {
+            backend.ResetOpProfile();
+            StageProfiler.Reset();
+            output.WriteLine($"network, synced per-op timers on: {Forward(backend, matter, pixels):0.000} s");
+            backend.DumpOpProfile("ops.txt");
+            File.WriteAllText(profile + ".stages.txt", StageProfiler.Report());
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.Profile);
+            KnobStore.Clear(EngineKnobs.ProfileSync);
+            KnobStore.Clear(EngineKnobs.ProfileOut);
+            KnobStore.Clear(EngineKnobs.StageProfile);
+        }
+    }
+
+    private static double Forward(IBackend backend, BiRefNetMatter matter, Tensor pixels)
+    {
+        Stopwatch clock = Stopwatch.StartNew();
+        using Tensor logits = matter.Logits(backend, pixels);
+        _ = logits.AsReadOnlySpan<float>()[0];   // the download waits for the device
+        return clock.Elapsed.TotalSeconds;
+    }
+}

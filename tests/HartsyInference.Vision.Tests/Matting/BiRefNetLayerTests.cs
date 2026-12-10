@@ -48,7 +48,8 @@ public sealed unsafe class BiRefNetLayerTests
     {
         Tensor image = Ramp(new TensorShape(1, 3, 4, 4));
 
-        using Tensor patches = BiRefNetOps.Patchify(image, 2);
+        using IBackend backend = new CpuBackend();
+        using Tensor patches = BiRefNetOps.Patchify(backend, image, 2);
 
         Assert.Equal(new long[] { 1, 12, 2, 2 }, Dims(patches));
         float* p = (float*)patches.DataPointer;
@@ -73,7 +74,8 @@ public sealed unsafe class BiRefNetLayerTests
         float[] g = [0f, 0.5f, 2f, -1f];
         g.AsSpan().CopyTo(gate.AsSpan<float>());
 
-        using Tensor product = BiRefNetOps.MulBroadcastGate(x, gate);
+        using IBackend backend = new CpuBackend();
+        using Tensor product = BiRefNetOps.MulBroadcastGate(backend, x, gate);
 
         float* p = (float*)product.DataPointer, xp = (float*)x.DataPointer;
         for (int c = 0; c < 2; c++)
