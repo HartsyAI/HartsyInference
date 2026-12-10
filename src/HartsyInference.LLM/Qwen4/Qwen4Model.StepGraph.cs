@@ -133,9 +133,8 @@ public sealed partial class Qwen4Model
         return table;
     }
 
-    /// <summary>True when this one-token step can run from captured graphs: opted in, every backend captures and has a position buffer, every
-    /// MoE layer runs the fused device-routed stage with no expert offload, and every attention cache still sees every key (past the budget
-    /// the host indexer selects).</summary>
+    /// <summary>True when this one-token step may try captured graphs: opted in, no capture has failed, and every backend keeps a device
+    /// position buffer. Whether each segment captures (fused MoE, no expert offload, every key visible) is decided per segment.</summary>
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
         if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed) return false;
@@ -395,12 +394,13 @@ public sealed partial class Qwen4Model
         return copy.AsReadOnlySpan<float>().ToArray();
     }
 
-    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables.</summary>
-    private (int Key, int Rope) Generations(Qwen4DecodeState st, int from, int to)
+    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables. The key is the
+    /// sum of their generations, which only grow, so any move gives a larger key and never one an older capture holds.</summary>
+    internal (int Key, int Rope) Generations(Qwen4DecodeState st, int from, int to)
     {
         int g = _ropeGeneration;
         for (int i = from; i < to; i++)
-            if (st.Layers[i].Attention is { } cache) g = g * 31 + cache.Generation;
+            if (st.Layers[i].Attention is { } cache) g += cache.Generation;
         return (g, _ropeGeneration);
     }
 

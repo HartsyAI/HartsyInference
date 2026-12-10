@@ -79,6 +79,27 @@ public sealed class Qwen4CachedDecodeTests
         Assert.True(attention > 0, "the fixture has no full-attention layer");
     }
 
+    /// <summary>A captured step is re-captured when its key changes, so the key must change whenever an attention cache moves and stay put
+    /// otherwise.</summary>
+    [Fact]
+    public void Cpu_StepGraphKey_ChangesExactlyWhenACacheGrows()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        using Qwen4DecodeState st = model.NewState();
+        int layers = model.Config.NumLayers;
+
+        model.Advance(st, ids[..2], null);
+        int first = model.Generations(st, 0, layers).Key;
+        model.Advance(st, ids[2..3], null);
+        Assert.Equal(first, model.Generations(st, 0, layers).Key);
+        // Past the 64-row first allocation every attention cache doubles and moves.
+        model.Advance(st, [.. Enumerable.Range(0, 64).Select(i => ids[i % ids.Length])], null);
+        Assert.True(model.Generations(st, 0, layers).Key > first);
+    }
+
     /// <summary>A prefill longer than one pass runs as even passes; its rows and per-layer streams must match the one-pass run.</summary>
     [Theory]
     [InlineData("tiny")]

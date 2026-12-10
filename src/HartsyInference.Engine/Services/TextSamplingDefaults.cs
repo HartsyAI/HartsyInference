@@ -24,10 +24,7 @@ internal static class TextSamplingDefaults
     /// <summary>The settings a request samples with, every field filled.</summary>
     internal readonly record struct Resolved(double Temperature, double TopP, int TopK, double MinP, double RepetitionPenalty);
 
-    // Qwen4-35B-A3B. Source: the Hugging Face model card Qwen/Qwen4-35B-A3B, "Best Practices" item 1 (README.md), which also lists
-    // presence_penalty 0.0 (thinking) and 1.5 (non-thinking); the engine has no presence penalty, so that one is not applied.
-    // generation_config.json carries the thinking values (temperature 1.0, top_p 0.95, top_k 20) and no min_p. repetition_penalty is 1.0 in both,
-    // which is the engine's off. The card's output lengths (262,144 reasoning, 131,072 final) are limits, not a default MaxTokens.
+    // The Qwen4-35B-A3B model card's "Best Practices"; its presence_penalty is not applied, since the engine has none.
     private static readonly Recommendation Qwen4 = new(
         Thinking: new Mode(Temperature: 1.0, TopP: 0.95, TopK: 20, MinP: 0.0, RepetitionPenalty: 1.0),
         NonThinking: new Mode(Temperature: 0.7, TopP: 0.80, TopK: 20, MinP: 0.0, RepetitionPenalty: 1.0));
