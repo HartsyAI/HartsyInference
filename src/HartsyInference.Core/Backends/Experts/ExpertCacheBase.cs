@@ -20,7 +20,6 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     private readonly HashSet<ExpertKey> _scratchSeen = [];
     private readonly List<ExpertKey> _scratchResident = [];
     private readonly List<ExpertKey> _scratchAbsent = [];
-    private readonly List<ExpertKey> _scratchPolicyKeys = [];
     private readonly List<(ExpertCacheEntry Entry, double Rank)> _scratchNear = [];
     private readonly Dictionary<ExpertCacheEntry, bool> _scratchFenced = new(ReferenceEqualityComparer.Instance);
     // With a ranked policy: the resident experts routed at least once, by rank, and per layer the ones never routed, by last use. Ranks
@@ -35,7 +34,15 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         return order != 0 ? order : a.Key.Expert.CompareTo(b.Key.Expert);
     }));
     private readonly Dictionary<ExpertLayerKey, SortedSet<ExpertCacheEntry>> _neverRouted = [];
-    private IRankedResidencyPolicy? _rankedPolicy;
+
+    /// <summary>Victim picks a ranked policy took from the rank index, and from the full scan; tests read them.</summary>
+    internal long RankedIndexPicks { get; private set; }
+
+    /// <inheritdoc cref="RankedIndexPicks"/>
+    internal long RankedScanPicks { get; private set; }
+
+    /// <summary>Test hook: every victim pick takes the full scan, the reference the rank index must match.</summary>
+    internal bool ForceRankedScan { get; set; }
     private readonly Dictionary<ExpertLayerKey, ExpertBank> _banks = [];
     private readonly Dictionary<ExpertKey, ExpertCacheEntry> _entries = [];
     private readonly Dictionary<ExpertLayerKey, long> _layerFrequency = [];
@@ -48,7 +55,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     private long _residentBytes;
     private long _protectedBytes;
     private ExpertLayerKey? _currentLayer;
-    private IAdaptiveResidencyPolicy? _residencyPolicy;
+    private IRankedResidencyPolicy? _residencyPolicy;
     private bool _disposed;
     private long _hits, _inFlightHits, _misses, _prefetches, _evictions, _bytesUploaded;
 
@@ -135,12 +142,12 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     }
 
     /// <summary>
-    /// Attaches an adaptive residency policy that chooses eviction victims among the evictable residents. Opt-in: without a policy
+    /// Attaches a ranked residency policy that chooses eviction victims among the evictable residents. Opt-in: without a policy
     /// the cache keeps its built-in order. Must be called once, before the first expert is requested or registered as resident.
     /// The policy is driven under the cache lock; the cache reports routed accesses (<see cref="Acquire"/>, <see cref="AcquireResident"/>),
     /// inserts and evictions, and falls back to the built-in order whenever the policy names no valid victim.
     /// </summary>
-    public void AttachResidencyPolicy(IAdaptiveResidencyPolicy policy)
+    public void AttachResidencyPolicy(IRankedResidencyPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         lock (_gate)
@@ -150,7 +157,6 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
             if (_tick != 0 || _entries.Count != 0)
                 throw new InvalidOperationException("A residency policy must be attached before the cache is used.");
             _residencyPolicy = policy;
-            _rankedPolicy = policy as IRankedResidencyPolicy;
         }
     }
 
@@ -355,7 +361,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
                 return before - _residentBytes;
             }
             List<ExpertCacheEntry> chosen = [];
-            ChoosePolicyVictims(before - targetResidentBytes, requested: null, protectedLayers: null, chosen);
+            ChooseRankedVictims(before - targetResidentBytes, requested: null, protectedLayers: null, chosen, _residencyPolicy!);
             foreach (ExpertCacheEntry victim in chosen) EvictEntry(victim);
             return before - _residentBytes;
         }
@@ -541,9 +547,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         }
         else
         {
-            freed = _residencyPolicy is IRankedResidencyPolicy ranked
-                ? ChooseRankedVictims(over, requested, protectedLayers, victims, ranked)
-                : ChoosePolicyVictims(over, requested, protectedLayers, victims);
+            freed = ChooseRankedVictims(over, requested, protectedLayers, victims, _residencyPolicy!);
         }
         if (freed < over)
         {
@@ -557,30 +561,8 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     }
 
     /// <summary>
-    /// Picks victims one at a time until <paramref name="over"/> bytes are covered. Each pick asks the policy among the resident,
-    /// unpinned candidates that are not loading. A pick the policy does not name, or names outside that set, falls back to the
-    /// first remaining candidate in the built-in order. That fallback can be an entry still loading, exactly as it can with no policy.
-    /// Cost: each pick scans the remaining candidates, so a pass that evicts k of n entries is O(n·k). The cache is small enough
-    /// that this has not mattered; revisit before the cache holds thousands of experts.
-    /// Returns the bytes covered. Caller holds the gate.
-    /// </summary>
-    private long ChoosePolicyVictims(
-        long over, HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen)
-    {
-        List<ExpertCacheEntry> remaining = Candidates(requested, protectedLayers).ToList();
-        long freed = 0;
-        while (freed < over && remaining.Count > 0)
-        {
-            ExpertCacheEntry victim = PickPolicyVictim(remaining);
-            remaining.Remove(victim);
-            chosen.Add(victim);
-            freed += victim.Bytes;
-        }
-        return freed;
-    }
-
-    /// <summary>
-    /// <see cref="ChoosePolicyVictims"/> for a ranked policy, with the same picks: each pick is one pass over the entries that keeps only the
+    /// Picks victims for the attached policy until <paramref name="over"/> bytes are covered, the picks the policy would make from the
+    /// sorted candidate list: each pick is one pass over the entries that keeps only the
     /// candidates near the least rank, then compares those by exact score and, among equal scores, by the built-in order, so the policy sees
     /// the weakest candidate first and its incumbent, which is all its choice reads. No candidate list is built or sorted. Caller holds the gate.
     /// </summary>
@@ -602,18 +584,17 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     /// <summary>Reports a routed access to the policy, re-ranking the expert in the index when it is resident.</summary>
     private void NoteAccess(ExpertKey key)
     {
-        if (_residencyPolicy is null) return;
-        ExpertCacheEntry? entry = null;
-        bool indexed = _rankedPolicy is not null && _entries.TryGetValue(key, out entry);
+        if (_residencyPolicy is not { } policy) return;
+        bool indexed = _entries.TryGetValue(key, out ExpertCacheEntry? entry);
         if (indexed) Unindex(entry!);
-        _residencyPolicy.NoteAccess(key);
+        policy.NoteAccess(key);
         if (indexed) Index(entry!);
     }
 
     private void Index(ExpertCacheEntry entry)
     {
-        if (_rankedPolicy is null) return;
-        entry.Rank = _rankedPolicy.RankOf(entry.Key);
+        if (_residencyPolicy is null) return;
+        entry.Rank = _residencyPolicy.RankOf(entry.Key);
         if (!double.IsNegativeInfinity(entry.Rank))
         {
             _byRank.Add(entry);
@@ -626,7 +607,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
 
     private void Unindex(ExpertCacheEntry entry)
     {
-        if (_rankedPolicy is null) return;
+        if (_residencyPolicy is null) return;
         if (!double.IsNegativeInfinity(entry.Rank)) _byRank.Remove(entry);
         else if (_neverRouted.TryGetValue(entry.Key.LayerKey, out SortedSet<ExpertCacheEntry>? layer)) layer.Remove(entry);
     }
@@ -634,11 +615,18 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     /// <summary>One pick of <see cref="ChooseRankedVictims"/> from the rank index. While no routed expert can score exactly zero
     /// (<see cref="IRankedResidencyPolicy.ZeroScoreRank"/> below every rank), the experts never routed score zero and tie, and among them the
     /// built-in order is colder layer, then older use (they hold no fence and are not protected); otherwise the candidates within the rank
-    /// slack of the least are compared exactly. Falls back to the scan when ranks could underflow to zero.</summary>
+    /// slack of the least are compared exactly. Falls back to the scan only while the least routed rank is at or under that rank, where a
+    /// routed expert's score could underflow to zero and tie with the never-routed ones; such an expert is the next victim, so the index
+    /// is used again once it leaves.</summary>
     private ExpertCacheEntry? PickRankedVictim(HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen,
         IRankedResidencyPolicy ranked)
     {
-        if (ranked.ZeroScoreRank >= 0) return PickRankedVictimByScan(requested, protectedLayers, chosen, ranked);
+        if (ForceRankedScan || _byRank.Min is { } leastRouted && leastRouted.Rank <= ranked.ZeroScoreRank)
+        {
+            RankedScanPicks++;
+            return PickRankedVictimByScan(requested, protectedLayers, chosen, ranked);
+        }
+        RankedIndexPicks++;
         ExpertCacheEntry? weakest = null;
         long weakestFrequency = 0;
         foreach (KeyValuePair<ExpertLayerKey, SortedSet<ExpertCacheEntry>> layer in _neverRouted)
@@ -766,27 +754,6 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         fenced = PurgeFences(entry);
         _scratchFenced[entry] = fenced;
         return fenced;
-    }
-
-    /// <summary>Asks the policy for one victim among <paramref name="remaining"/>; never returns an entry outside that list.</summary>
-    private ExpertCacheEntry PickPolicyVictim(List<ExpertCacheEntry> remaining)
-    {
-        ExpertCacheEntry fallback = remaining[0];
-        _scratchPolicyKeys.Clear();
-        foreach (ExpertCacheEntry candidate in remaining)
-        {
-            if (candidate.Pending is null) _scratchPolicyKeys.Add(candidate.Key);
-        }
-        if (_scratchPolicyKeys.Count == 0) return fallback;
-
-        ExpertKey named = _residencyPolicy!.ChooseVictim(CollectionsMarshal.AsSpan(_scratchPolicyKeys));
-        foreach (ExpertCacheEntry candidate in remaining)
-        {
-            if (candidate.Key != named) continue;
-            if (candidate.PinCount == 0 && candidate.Pending is null) return candidate;
-            break;
-        }
-        return fallback;
     }
 
     private void UploadMissing(List<ExpertWeights> missing, bool prefetch)

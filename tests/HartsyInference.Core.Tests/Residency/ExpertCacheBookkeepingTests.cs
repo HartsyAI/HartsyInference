@@ -21,10 +21,12 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
     // to admission or eviction moves it.
     private const ulong ExpectedDigest = 0x16ED45F1E6152158;
 
-    [Fact]
-    public void Decisions_MatchTheReferenceDigest()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Decisions_MatchTheReferenceDigest(bool fullScan)
     {
-        (ulong digest, _) = Run(tokens: 60);
+        (ulong digest, _, _) = Run(tokens: 60, fullScan: fullScan);
         output.WriteLine($"digest {digest:X16}");
         Assert.Equal(ExpectedDigest, digest);
     }
@@ -34,11 +36,27 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
     public void Bookkeeping_MicrosecondsPerLayerCall()
     {
         Run(tokens: 30);
-        (ulong digest, double microseconds) = Run(tokens: 200);
+        (ulong digest, double microseconds, _) = Run(tokens: 200);
         output.WriteLine($"digest {digest:X16}; plan + release + admission: {microseconds:F1} us per layer call, {microseconds * Layers / 1000:F2} ms per token");
     }
 
-    private static (ulong Digest, double MicrosecondsPerLayer) Run(int tokens)
+    /// <summary>Past the clock where a long-unrouted expert's score could underflow (<see cref="IRankedResidencyPolicy.ZeroScoreRank"/> at or
+    /// above zero; a steep decay gets there in about 70k accesses instead of 17.5M), the rank index must keep picking from its fast path and
+    /// still decide exactly as the full scan does (which the reference digest pins to the original sorted candidate list).</summary>
+    [Fact]
+    public void RankIndex_PastTheUnderflowClock_StaysOn_AndMatchesTheFullScan()
+    {
+        // A score decays to half in about 70 accesses here, so admission takes any miss just routed (score 1 > 0.5) and the cache evicts throughout.
+        (ulong indexed, _, (long indexAfter, long scans)) = Run(tokens: 260, decayPerStep: 0.99, admitMinScore: 0.5);
+        (ulong scanned, _, _) = Run(tokens: 260, decayPerStep: 0.99, admitMinScore: 0.5, fullScan: true);
+        output.WriteLine($"index picks past the clock {indexAfter}, scan picks {scans}");
+
+        Assert.Equal(scanned, indexed);
+        Assert.True(indexAfter > 0, "the rank index turned itself off once the clock passed the underflow rank");
+    }
+
+    private static (ulong Digest, double MicrosecondsPerLayer, (long IndexPicksPastClock, long ScanPicks) Picks) Run(int tokens,
+        double decayPerStep = 0.99996, double admitMinScore = 8.0, bool fullScan = false)
     {
         List<Tensor> tensors = [];
         Dictionary<ExpertKey, ExpertWeights> weights = [];
@@ -53,7 +71,10 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
         }
         long expertBytes = Resolve(new ExpertKey(0, 0)).Bytes;
         FakeDeviceCache cache = new(expertBytes * Layers * Experts * 3 / 4);
-        MoeExpertOffload offload = new(cache, new NullRunner(), new DecayedLfuHysteresisPolicy(0.99996, 0.25));
+        cache.ForceRankedScan = fullScan;
+        DecayedLfuHysteresisPolicy policy = new(decayPerStep, 0.25);
+        MoeExpertOffload offload = new(cache, new NullRunner(), policy) { AdmitMinScore = admitMinScore };
+        long indexPicksAtClock = -1;
         try
         {
             for (int l = 0; l < Layers; l++) offload.RegisterLayer(l, Experts, Resolve);
@@ -88,6 +109,7 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
                     foreach (ExpertKey miss in misses) digest = (digest ^ (ulong)(miss.Layer * Experts + miss.Expert)) * 1099511628211UL;
                     offload.AfterLayer(misses);
                     ticks += Stopwatch.GetTimestamp() - start;
+                    if (indexPicksAtClock < 0 && policy.ZeroScoreRank >= 0) indexPicksAtClock = cache.RankedIndexPicks;
                 }
             }
             bool[] present = new bool[Layers * Experts];
@@ -97,7 +119,8 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
             ExpertCacheStats stats = cache.Stats;
             digest = (digest ^ (ulong)stats.Evictions) * 1099511628211UL;
             digest = (digest ^ (ulong)stats.Prefetches) * 1099511628211UL;
-            return (digest, ticks * 1e6 / Stopwatch.Frequency / ((double)tokens * Layers));
+            long pastClock = indexPicksAtClock < 0 ? 0 : cache.RankedIndexPicks - indexPicksAtClock;
+            return (digest, ticks * 1e6 / Stopwatch.Frequency / ((double)tokens * Layers), (pastClock, cache.RankedScanPicks));
         }
         finally
         {

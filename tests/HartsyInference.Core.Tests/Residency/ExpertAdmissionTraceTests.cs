@@ -38,6 +38,28 @@ public sealed class ExpertAdmissionTraceTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void AdmitAfterMisses_AFillRestartsTheCount_SoAnEvictedExpertMissesKTimesAgain()
+    {
+        // Room for two: layer 0's experts 0 and 1 are admitted as fills on their first miss. Layer 1's expert 2 then misses twice and evicts the
+        // least recently used, expert 0. Expert 0's next miss is its first since it was admitted, so with K = 2 it must not displace anything.
+        (MoeExpertOffload offload, FakeDeviceCache cache) = Build(layers: 2, budgetExperts: 1, new LruResidencyPolicy(), admitAfter: 2);
+        using (offload)
+        {
+            Step(offload, 0, [0]);
+            Step(offload, 0, [1]);
+            Step(offload, 1, [2]);
+            Step(offload, 1, [2]);
+            Assert.Equal(1, cache.Stats.Evictions);
+
+            Assert.Equal([new ExpertKey(0, 0)], Step(offload, 0, [0]));
+            Assert.Equal(1, cache.Stats.Evictions);
+            bool[] present = new bool[3];
+            cache.LookupResident([new ExpertKey(0, 0), new ExpertKey(0, 1), new ExpertKey(1, 2)], present);
+            Assert.Equal([false, true, true], present);
+        }
+    }
+
     [Theory]
     [Trait("Category", "Slow")]
     [InlineData(0.8)]
@@ -53,7 +75,7 @@ public sealed class ExpertAdmissionTraceTests(ITestOutputHelper output)
     private void Report(string name, (double Misses, double Admitted) rate) =>
         output.WriteLine($"{name}: {rate.Misses:F2} misses, {rate.Admitted:F2} admissions per token");
 
-    private static (double Misses, double Admitted) Simulate(double zipf, IAdaptiveResidencyPolicy policy, int admitAfter)
+    private static (double Misses, double Admitted) Simulate(double zipf, IRankedResidencyPolicy policy, int admitAfter)
     {
         const int warmup = 300, tokens = 2000;
         (MoeExpertOffload offload, FakeDeviceCache _) = Build(Layers, Experts * Layers * 85 / 100 / Layers, policy, admitAfter);
@@ -108,7 +130,7 @@ public sealed class ExpertAdmissionTraceTests(ITestOutputHelper output)
         return copy;
     }
 
-    private static (MoeExpertOffload, FakeDeviceCache) Build(int layers, int budgetExperts, IAdaptiveResidencyPolicy policy, int admitAfter)
+    private static (MoeExpertOffload, FakeDeviceCache) Build(int layers, int budgetExperts, IRankedResidencyPolicy policy, int admitAfter)
     {
         Dictionary<ExpertKey, ExpertWeights> weights = [];
         ExpertWeights Resolve(ExpertKey key)

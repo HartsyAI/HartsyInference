@@ -58,7 +58,7 @@ public sealed class MoeExpertOffload : IDisposable
     /// <param name="scores">The eviction policy, attached to <paramref name="cache"/>; a <see cref="DecayedLfuHysteresisPolicy"/>'s recent-use scores
     /// are also what the default admission rule reads (another policy admits only by <see cref="AdmitAfterMisses"/>).</param>
     /// <param name="owned">Disposed with the offload after the cache, for whatever else the caller built for it.</param>
-    public MoeExpertOffload(ExpertCacheBase cache, IExpertHostRunner? host, IAdaptiveResidencyPolicy scores, IDisposable? owned = null)
+    public MoeExpertOffload(ExpertCacheBase cache, IExpertHostRunner? host, IRankedResidencyPolicy scores, IDisposable? owned = null)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(scores);
@@ -142,6 +142,7 @@ public sealed class MoeExpertOffload : IDisposable
         if (_admit.Count == 0) return;
         int started = CacheBase.Prefetch(CollectionsMarshal.AsSpan(_admit));
         Interlocked.Add(ref _admitted, started);
+        ForgetAdmittedMisses(_admit);
     }
 
     /// <summary>Uploads the misses the admission rule admits into the cache now, before the layer runs them, so an admitted expert is read
@@ -159,6 +160,7 @@ public sealed class MoeExpertOffload : IDisposable
         if (admitted.Count == 0) return 0;
         int started = CacheBase.Prefetch(CollectionsMarshal.AsSpan(admitted));
         Interlocked.Add(ref _admitted, started);
+        ForgetAdmittedMisses(admitted);
         return started;
     }
 
@@ -187,10 +189,20 @@ public sealed class MoeExpertOffload : IDisposable
             {
                 into.Add(key);
                 swaps--;
-                _missCounts.Remove(key);
             }
             if (fills == 0 && swaps == 0) break;
         }
+    }
+
+    /// <summary>Restarts the miss count of every key in <paramref name="admitted"/> whose upload started (it is in the cache now, by the fill
+    /// or the swap rule); a key the cache found no room for keeps its count.</summary>
+    private void ForgetAdmittedMisses(List<ExpertKey> admitted)
+    {
+        if (AdmitAfterMisses <= 0) return;
+        Span<bool> present = admitted.Count <= 64 ? stackalloc bool[admitted.Count] : new bool[admitted.Count];
+        CacheBase.LookupResident(CollectionsMarshal.AsSpan(admitted), present);
+        for (int i = 0; i < admitted.Count; i++)
+            if (present[i]) _missCounts.Remove(admitted[i]);
     }
 
     /// <summary>Bytes one expert of <paramref name="key"/>'s layer occupies; every expert of a layer has the same shape.</summary>
