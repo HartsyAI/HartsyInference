@@ -198,7 +198,8 @@ public static partial class Ideogram46Captions
         return WithLiteralCharacters(Encoding.UTF8.GetString(buffer.WrittenSpan));
     }
 
-    /// <summary>Writes non-ASCII characters literally, as the captions were in training. .NET's most relaxed encoder still escapes some of them,
+    /// <summary>Writes non-ASCII characters of <see cref="Utf8JsonWriter"/>'s output literally, as the captions were in training; other JSON may hold an escape
+    /// this does not expect. .NET's most relaxed encoder still escapes some of them,
     /// every character outside the basic plane (emoji) included.</summary>
     private static string WithLiteralCharacters(string json)
     {
@@ -210,7 +211,7 @@ public static partial class Ideogram46Captions
             {
                 text.Append(json[i]);
             }
-            else if (json[i + 1] == 'u' && int.Parse(json.AsSpan(i + 2, 4), System.Globalization.NumberStyles.HexNumber) is >= 0x7F and int code)
+            else if (json[i + 1] == 'u' && int.Parse(json.AsSpan(i + 2, 4), System.Globalization.NumberStyles.HexNumber) is >= 0x80 and int code)
             {
                 text.Append((char)code);
                 i += 5;

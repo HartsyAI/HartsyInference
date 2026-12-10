@@ -31,6 +31,24 @@ public static class Ideogram46Request
         return ReferenceImageResolver.Collect(request.Img2Img?.InitImage, request.ReferenceImages, ReferencePolicy, "Ideogram 4.6");
     }
 
+    /// <summary>Settings the request names and 4.6 has no use for, as one log line each. They are ignored, not refused, as Ideogram 4 treats them: clients send
+    /// a CFG scale and a negative prompt with every request.</summary>
+    public static IReadOnlyList<string> Ignored(ImageRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        List<string> notes = [];
+        if (request.CfgScale is float cfg && Math.Abs(cfg - 1f) > 1e-6f) notes.Add($"CFG {cfg} is ignored: Ideogram 4.6 dev runs without guidance.");
+        if (!string.IsNullOrWhiteSpace(request.NegativePrompt)) notes.Add("Negative prompt is ignored: Ideogram 4.6 dev has no negative branch.");
+        return notes;
+    }
+
+    /// <summary>Refuses region tags beside reference images, before anything is encoded: the two cannot share one sequence layout.</summary>
+    public static void RequireNoRegionsWithReferences(string prompt, int references)
+    {
+        if (references > 0 && RegionalPromptResolver.HasRegionParts(prompt))
+            throw new NotSupportedException("Regional prompting and reference images cannot be combined on Ideogram 4.6. Drop the region tags or the images.");
+    }
+
     /// <summary>The size to generate at. An output as large as the first reference is generated on that reference's token grid, so the edit
     /// lines up with it, and is resized to the exact size afterwards; any other size is floored to the output grid.</summary>
     public static (int Width, int Height) OutputSize(int width, int height, ImageData? firstReference)

@@ -170,7 +170,7 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
 
         /// <summary>The folder of the magic prompt adapter that expands the prompt first.</summary>
         [CommandOption("--magic-prompt")]
-        [Description("Expand the prompt into a JSON caption first, with the magic_prompt_lora folder of an Ideogram 4.6 repository. Ideogram 4.6 only.")]
+        [Description("Expand the prompt into a JSON caption first, with the magic_prompt_lora folder of an Ideogram 4.6 repository. Ideogram 4.6 only. Loads the 8B text encoder as a language model for each image, so the run takes longer.")]
         public string? MagicPrompt { get; init; }
 
         /// <summary>How edit references attend: cached keys/values (on) or in the live sequence (off).</summary>

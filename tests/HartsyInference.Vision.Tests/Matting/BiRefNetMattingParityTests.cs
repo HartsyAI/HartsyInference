@@ -22,6 +22,22 @@ public sealed class BiRefNetMattingParityTests(ITestOutputHelper output)
     [RealWeightsFact("BIREFNET_LUCIDA_PATH", "BIREFNET_LUCIDA_REF")]
     public void Lucida_MatchesUpstream() => Run("LUCIDA");
 
+    // One checkpoint per distinct shape and input size of the other rows.
+    [RealWeightsFact("BIREFNET_LITE_PATH", "BIREFNET_LITE_REF")]
+    public void Lite_SwinTiny_MatchesUpstream() => Run("LITE");
+
+    [RealWeightsFact("BIREFNET_LITE2K_PATH", "BIREFNET_LITE2K_REF")]
+    public void Lite2K_SwinTinyWideInput_MatchesUpstream() => Run("LITE2K");
+
+    [RealWeightsFact("BIREFNET_512_PATH", "BIREFNET_512_REF")]
+    public void Size512_MatchesUpstream() => Run("512");
+
+    [RealWeightsFact("BIREFNET_HR_PATH", "BIREFNET_HR_REF")]
+    public void HighResolution2048_MatchesUpstream() => Run("HR");
+
+    [RealWeightsFact("BIREFNET_DYNAMIC_PATH", "BIREFNET_DYNAMIC_REF")]
+    public void Dynamic_AtTheImagesSize_MatchesUpstream() => Run("DYNAMIC");
+
     private void Run(string name)
     {
         using CpuBackend backend = new();

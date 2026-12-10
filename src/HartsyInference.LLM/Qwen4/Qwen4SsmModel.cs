@@ -34,10 +34,15 @@ public sealed class Qwen4SsmModel : ISsmModel
     /// <paramref name="vocabSize"/> defaults to the embedded tokenizer's token count.</summary>
     /// <exception cref="InvalidDataException">The file has no embedded tokenizer and no <paramref name="vocabSize"/> is given, or a key the reader needs is missing.</exception>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (CPU and CUDA have one), or a packed matrix reaches the CPU backend.</exception>
-    internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null)
+    internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null) => Load(path, backend, new Qwen4LoadOptions(), vocabSize);
+
+    /// <summary>As <see cref="Load(string, IBackend, int?)"/> with <paramref name="options"/>: a single stage whose weights can stay resident
+    /// (and preloaded, with routed experts grouped per projection) on <paramref name="backend"/>, refused before any upload when they do not fit.</summary>
+    /// <exception cref="NotSupportedException">The stage's weights exceed its device budget (see <see cref="Qwen4LoadOptions.ResidentWeights"/>).</exception>
+    internal static Qwen4SsmModel Load(string path, IBackend backend, Qwen4LoadOptions options, int? vocabSize = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        return Open(path, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), vocabSize);
+        return Open(path, layers => LlmPlacement.Single(backend, layers), options, vocabSize);
     }
 
     /// <summary>Loads the GGUF across the stages of <paramref name="placement"/>: each stage's layers run on its backend, and the last stage runs

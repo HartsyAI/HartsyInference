@@ -2,13 +2,13 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Cuda;
 
-// Expert-indexed dp4a GEMV kernels (Kernels/moe/moe_id_*.cu: Q4_K, Q6_K, Q8_0, Q4_0) and the slot combine (moe_combine_slots.cu): the routed-expert
+// Expert-indexed dp4a GEMV kernels (Kernels/moe/moe_id_*.cu: Q4_K, Q5_K, Q6_K, Q8_0, Q4_0) and the slot combine (moe_combine_slots.cu): the routed-expert
 // stage of MoE decode with the expert chosen from device memory, so it needs no host round trip and can be graph-captured.
 public sealed partial class CudaKernels
 {
-    private CudaModule? _moeIdQ4kModule, _moeIdQ6kModule, _moeIdQ8_0Module, _moeIdQ4_0Module, _moeCombineSlotsModule;
+    private CudaModule? _moeIdQ4kModule, _moeIdQ5kModule, _moeIdQ6kModule, _moeIdQ8_0Module, _moeIdQ4_0Module, _moeCombineSlotsModule;
     private nint _moeGateUpIdQ4k, _moeDownIdQ4k, _moeGateUpIdQ6k, _moeDownIdQ6k, _moeGateUpIdQ8_0, _moeDownIdQ8_0;
-    private nint _moeGateUpIdQ4_0, _moeDownIdQ4_0;
+    private nint _moeGateUpIdQ4_0, _moeDownIdQ4_0, _moeGateUpIdQ5k, _moeDownIdQ5k, _moeDownIdKsplitQ5k;
     private nint _moeDownIdKsplitQ4k, _moeDownIdKsplitQ6k, _moeDownIdKsplitQ8_0, _moeDownIdKsplitQ4_0;
     private nint _moeCombineSlotsF32;
     private CudaModule? _moePrefillModule;
@@ -18,6 +18,7 @@ public sealed partial class CudaKernels
     public bool HasMoeExpertKernel(DType dtype) => dtype switch
     {
         _ when dtype == DType.Q4_K => _moeGateUpIdQ4k != 0 && _moeDownIdQ4k != 0,
+        _ when dtype == DType.Q5_K => _moeGateUpIdQ5k != 0 && _moeDownIdQ5k != 0,
         _ when dtype == DType.Q6_K => _moeGateUpIdQ6k != 0 && _moeDownIdQ6k != 0,
         _ when dtype == DType.Q8_0 => _moeGateUpIdQ8_0 != 0 && _moeDownIdQ8_0 != 0,
         _ when dtype == DType.Q4_0 => _moeGateUpIdQ4_0 != 0 && _moeDownIdQ4_0 != 0,
@@ -39,6 +40,14 @@ public sealed partial class CudaKernels
             _moeGateUpIdQ4k = _moeIdQ4kModule.GetFunction("moe_gateup_id_q4k");
             _moeDownIdQ4k = _moeIdQ4kModule.GetFunction("moe_down_id_q4k");
             _moeDownIdKsplitQ4k = _moeIdQ4kModule.GetFunction("moe_down_id_ksplit_q4k");
+        }
+        string q5k = Ptx("moe_id_q5k");
+        if (CanLoad(q5k))
+        {
+            _moeIdQ5kModule = LoadOwnedModule(q5k);
+            _moeGateUpIdQ5k = _moeIdQ5kModule.GetFunction("moe_gateup_id_q5k");
+            _moeDownIdQ5k = _moeIdQ5kModule.GetFunction("moe_down_id_q5k");
+            _moeDownIdKsplitQ5k = _moeIdQ5kModule.GetFunction("moe_down_id_ksplit_q5k");
         }
         string q6k = Ptx("moe_id_q6k");
         if (CanLoad(q6k))
@@ -80,6 +89,7 @@ public sealed partial class CudaKernels
             _moeCombinePairsF32 = _moePrefillModule.GetFunction("moe_combine_pairs_f32");
             _moeCastF16Bf16InPlace = _moePrefillModule.GetFunction("moe_cast_f16_to_bf16_inplace");
         }
+        LoadMoeFusedKernels();
     }
 
     /// <summary>Gate and up projections with the activation fused, for every (token, slot) row: one warp per output row.</summary>
@@ -89,7 +99,7 @@ public sealed partial class CudaKernels
     public unsafe void LaunchMoeGateUpId(DType format, ulong act, ulong xq, ulong xd, ulong xs, ulong gateW, ulong upW, ulong ids,
         long expertStride, int n, int k, int topk, int rows, int numExperts, bool gelu, nint stream)
     {
-        nint fn = format == DType.Q4_K ? _moeGateUpIdQ4k : format == DType.Q6_K ? _moeGateUpIdQ6k
+        nint fn = format == DType.Q4_K ? _moeGateUpIdQ4k : format == DType.Q5_K ? _moeGateUpIdQ5k : format == DType.Q6_K ? _moeGateUpIdQ6k
             : format == DType.Q4_0 ? _moeGateUpIdQ4_0 : _moeGateUpIdQ8_0;
         if (fn == 0) throw new InvalidOperationException($"moe_id kernels for {format} are not present in the Ptx folder.");
         if (format == DType.Q4_K) RequireQ4kGemvAlignment(gateW | upW, xq);
@@ -107,7 +117,7 @@ public sealed partial class CudaKernels
     public unsafe void LaunchMoeDownId(DType format, ulong output, ulong xq, ulong xd, ulong xs, ulong downW, ulong ids,
         long expertStride, int n, int k, int rows, int numExperts, nint stream)
     {
-        nint fn = format == DType.Q4_K ? _moeDownIdQ4k : format == DType.Q6_K ? _moeDownIdQ6k
+        nint fn = format == DType.Q4_K ? _moeDownIdQ4k : format == DType.Q5_K ? _moeDownIdQ5k : format == DType.Q6_K ? _moeDownIdQ6k
             : format == DType.Q4_0 ? _moeDownIdQ4_0 : _moeDownIdQ8_0;
         if (fn == 0) throw new InvalidOperationException($"moe_id kernels for {format} are not present in the Ptx folder.");
         if (format == DType.Q4_K) RequireQ4kGemvAlignment(downW, xq);
@@ -118,7 +128,7 @@ public sealed partial class CudaKernels
         a[0] = &oA; a[1] = &xqA; a[2] = &xdA; a[3] = &xsA; a[4] = &wA; a[5] = &iA; a[6] = &strideA;
         a[7] = &nA; a[8] = &kA; a[9] = &eA;
         uint ksplit = MoeDownKsplitWarps(n, k, rows);
-        nint split = format == DType.Q4_K ? _moeDownIdKsplitQ4k : format == DType.Q6_K ? _moeDownIdKsplitQ6k
+        nint split = format == DType.Q4_K ? _moeDownIdKsplitQ4k : format == DType.Q5_K ? _moeDownIdKsplitQ5k : format == DType.Q6_K ? _moeDownIdKsplitQ6k
             : format == DType.Q4_0 ? _moeDownIdKsplitQ4_0 : _moeDownIdKsplitQ8_0;
         if (ksplit > 1 && split != 0)
         {

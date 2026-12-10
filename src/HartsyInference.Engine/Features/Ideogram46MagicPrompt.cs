@@ -76,6 +76,7 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         ILlmTokenizer tokenizer;
         using (FileStream stream = File.OpenRead(Path.Combine(adapterFolder, "tokenizer.json"))) tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
         configJson ??= Qwen3Vl8BConfig;
+        // The chat model reads no processor_config.json; its defaults (mean and std 0.5, 65,536 to 16,777,216 pixels) are the values in the adapter folder's.
         int vocabulary;
         using (JsonDocument config = JsonDocument.Parse(configJson)) vocabulary = config.RootElement.GetProperty("text_config").GetProperty("vocab_size").GetInt32();
         using DuoIntentAdapterFile adapter = DuoIntentAdapterFile.Open(adapterFolder);
@@ -171,9 +172,7 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         Tensor batch = FeatureImaging.RgbToTensorZeroOne(rgb, width, height);
         using (batch)
         {
-            Tensor pixels = new(new TensorShape(3, height, width), DType.F32);
-            batch.AsReadOnlySpan<float>().CopyTo(pixels.AsSpan<float>());
-            return pixels;
+            return batch.Reshape(new TensorShape(3, height, width)).To(batch.Device);
         }
     }
 }
