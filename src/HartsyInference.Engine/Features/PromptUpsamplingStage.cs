@@ -35,24 +35,38 @@ public static class PromptUpsamplingStage
             $"The prompt upsampler folder '{folder}' does not exist. Download the Hugging Face repository '{repo}' into it.");
     }
 
-    /// <summary><paramref name="request"/> with its prompt rewritten, or unchanged when it asks for no upsampler.</summary>
+    /// <summary>Throws for a request whose upsampler cannot run: another family's, a missing folder, or a prompt it would damage.</summary>
+    internal static void Validate(IArchitectureRecipe recipe, ImageRequest request)
+    {
+        if (!IsRequested(request))
+            return;
+        if (SegmentRefinement.HasSegmentParts(request.Prompt))
+            throw new ArgumentException("A prompt with <segment:> or <clear:> parts cannot be upsampled: the rewrite would drop them.", nameof(request));
+        ResolveFolder(recipe, RequestExtras.String(request.Extra, RequestExtras.PromptUpsampler, null)!);
+    }
+
+    /// <summary><paramref name="request"/> with its prompt rewritten, or unchanged when it asks for no upsampler. The caller has run
+    /// <see cref="Validate"/>.</summary>
     internal static ImageRequest Apply(InferenceEngine engine, ModelSpec spec, ImageRequest request, CancellationToken cancel)
     {
         if (!IsRequested(request))
             return request;
-        if (SegmentRefinement.HasSegmentParts(request.Prompt))
-            throw new ArgumentException("A prompt with <segment:> or <clear:> parts cannot be upsampled: the rewrite would drop them.", nameof(request));
         IArchitectureRecipe recipe = engine.RecipeFor(spec);
         string folder = ResolveFolder(recipe, RequestExtras.String(request.Extra, RequestExtras.PromptUpsampler, null)!);
-        string caption = engine.GenerateWithVramCleanup(() =>
-        {
-            // A kept image model and the upsampler need not fit together; a pipeline uploads its weights again when it next runs.
-            engine.Backend.FreeAllDeviceMemory();
-            using IPromptUpsampler upsampler = recipe.OpenPromptUpsampler(folder, engine.Backend,
-                RequestExtras.String(request.Extra, RequestExtras.PromptUpsamplerPrecision, null));
-            return upsampler.Upsample(engine.Backend, request.Prompt, recipe.ReferencesOf(request), cancel);
-        });
-        Logs.Info($"[Features][PromptUpsampler] {caption}");
+        // A kept image model and the upsampler need not fit together; a pipeline uploads its weights again when it next runs. It goes before
+        // the upsampler opens, because the automatic precision is the widest that fits what is free.
+        FreeDevice();
+        // Reading and converting the files takes minutes the first time and touches no device, so it does not hold the device gate.
+        using IPromptUpsampler upsampler = recipe.OpenPromptUpsampler(folder, engine.Backend,
+            RequestExtras.String(request.Extra, RequestExtras.PromptUpsamplerPrecision, null));
+        string caption = engine.GenerateWithVramCleanup(() => upsampler.Upsample(engine.Backend, request.Prompt, recipe.ReferencesOf(request), cancel));
+        Logs.Debug($"[Features][PromptUpsampler] {caption}");
         return request with { Prompt = caption };
+
+        void FreeDevice() => engine.GenerateWithVramCleanup(() =>
+        {
+            engine.Backend.FreeAllDeviceMemory();
+            return true;
+        });
     }
 }

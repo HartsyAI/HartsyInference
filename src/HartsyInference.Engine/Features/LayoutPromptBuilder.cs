@@ -112,7 +112,13 @@ public static partial class LayoutPromptBuilder
         {
             return false;
         }
-        double ymin = element[0].GetDouble(), xmin = element[1].GetDouble(), ymax = element[2].GetDouble(), xmax = element[3].GetDouble();
+        return TryReadGridBox(element[0].GetDouble(), element[1].GetDouble(), element[2].GetDouble(), element[3].GetDouble(), out box);
+    }
+
+    /// <inheritdoc cref="TryReadGridBox(JsonElement, out double[])"/>
+    internal static bool TryReadGridBox(double ymin, double xmin, double ymax, double xmax, out double[] box)
+    {
+        box = [];
         if (!(ymin >= 0 && xmin >= 0 && ymax > ymin && xmax > xmin && ymax <= Grid && xmax <= Grid && Math.Max(ymax, xmax) > 1))
             return false;
         box = [ymin, xmin, ymax, xmax];

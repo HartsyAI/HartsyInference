@@ -144,10 +144,15 @@ public static class Flux3BoxTable
 
     private static double[]? Box(JsonNode? node)
     {
-        if (node is not JsonArray array)
+        if (node is not JsonArray { Count: 4 } array)
             return null;
-        using JsonDocument document = JsonDocument.Parse(array.ToJsonString());
-        return LayoutPromptBuilder.TryReadGridBox(document.RootElement, out double[] box) ? box : null;
+        double[] edges = new double[4];
+        for (int i = 0; i < edges.Length; i++)
+        {
+            if (array[i] is not JsonValue value || !value.TryGetValue(out edges[i]))
+                return null;
+        }
+        return LayoutPromptBuilder.TryReadGridBox(edges[0], edges[1], edges[2], edges[3], out double[] box) ? box : null;
     }
 
     private static JsonArray Array(double[] box) => [.. box.Select(edge => (JsonNode)edge)];

@@ -68,7 +68,9 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         Qwen35HfConfig config = Qwen35HfConfig.FromJson(configJson);
         IReadOnlyDictionary<string, string> systemPrompts = JsonSerializer.Deserialize<Dictionary<string, string>>(
             File.ReadAllText(Path.Combine(directory, "system_prompts.json"))) ?? throw new InvalidDataException($"'{directory}' has an empty system_prompts.json.");
-        DType? projections = precision is null ? FittingPrecision(config, backend) : DenseTextWeightPolicy.ParsePlainPrecision(precision);
+        DType? projections = precision is not null ? DenseTextWeightPolicy.ParsePlainPrecision(precision)
+            : backend is CpuBackend ? null
+            : FittingPrecision(ProjectionParameters(config), backend.FreeMemoryBytes(), backend.SupportsResidentQuant, backend.Capabilities.Name);
         // The shared policy keeps a projection as stored when the backend cannot hold the type, which would be 18 GB here.
         if (projections is { } wanted && !backend.SupportsResidentQuant(wanted))
             throw new NotSupportedException($"{backend.Capabilities.Name} cannot hold {wanted.Name} weights; pick another upsampler precision, or native.");
@@ -121,7 +123,10 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         if (references.Count > MaxReferences)
             throw new ArgumentException($"The FLUX.3 prompt upsampler reads at most {MaxReferences} references; got {references.Count}.", nameof(references));
         if (Flux3BoxTable.IsFinished(prompt))
+        {
+            Logs.Info($"{LogTag} the prompt already cites every box of its own table, so it is used as it is.");
             return prompt;
+        }
         (string text, string? boxes) = LayoutPromptBuilder.Split(prompt);
         bool edit = references.Count > 0;
         Stopwatch watch = Stopwatch.StartNew();
@@ -135,9 +140,12 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
             int room = ContextTokens - ids.Length;
             if (room < 1)
                 throw new ArgumentException($"The request is {ids.Length} tokens with its images; the upsampler holds {ContextTokens}.", nameof(prompt));
-            string answer = Write(backend, ids, imageTokens, grids, Math.Min(MaxCaptionTokens, room), edit ? 0f : TextToImagePresencePenalty, cancel);
+            int limit = Math.Min(MaxCaptionTokens, room);
+            VisionGeneration written = Write(backend, ids, imageTokens, grids, limit, edit ? 0f : TextToImagePresencePenalty, cancel);
+            string answer = written.Text.Trim();
             if (answer.Length == 0)
                 throw new InvalidOperationException("The FLUX.3 prompt upsampler wrote nothing.");
+            CheckComplete(written.StoppedOnToken, boxes is not null, limit);
             Logs.Info($"{LogTag} {ids.Length} prompt tokens, {answer.Length} characters written in {watch.ElapsedMilliseconds} ms.");
             return boxes is null ? answer : Flux3BoxTable.Reconcile(answer, boxes);
         }
@@ -145,6 +153,17 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         {
             foreach (Tensor tensor in imageTokens) tensor.Dispose();
         }
+    }
+
+    /// <summary>Warns of a caption cut off at the token limit, and refuses one that should end in a box table: half a table would stay in the
+    /// caption as text.</summary>
+    internal static void CheckComplete(bool stopped, bool boxes, int limit)
+    {
+        if (stopped)
+            return;
+        if (boxes)
+            throw new InvalidOperationException($"The FLUX.3 prompt upsampler was cut off at {limit} tokens before it finished the box table. Shorten the request or name fewer boxes.");
+        Logs.Warning($"{LogTag} the caption was cut off at {limit} tokens.");
     }
 
     /// <summary>The prompt as BFL renders it: the mode's system prompt, then a user turn of every image followed by the request.</summary>
@@ -236,17 +255,14 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         foreach (Tensor tensor in tensors) _ = tensor.DataPointer;
     }
 
-    private string Write(IBackend backend, int[] ids, IReadOnlyList<Tensor> imageTokens, IReadOnlyList<MRopeImageGrid> grids, int maxTokens,
+    private VisionGeneration Write(IBackend backend, int[] ids, IReadOnlyList<Tensor> imageTokens, IReadOnlyList<MRopeImageGrid> grids, int maxTokens,
         float presencePenalty, CancellationToken cancel)
     {
         SamplerChain sampler = SamplerChain.FromSteps([new PresencePenaltyStep(presencePenalty)], greedy: true, seed: 0);
         backend.PreloadWeights(_model.EnumerateWeights());
         try
         {
-            VisionGeneration written = Qwen35VlGenerator.Generate(_model, _tokenizer, backend, ids, _placeholders.ImagePadId, imageTokens, [.. grids], maxTokens, sampler, cancel);
-            if (!written.StoppedOnToken)
-                Logs.Warning($"{LogTag} the caption was cut off at {maxTokens} tokens.");
-            return written.Text.Trim();
+            return Qwen35VlGenerator.Generate(_model, _tokenizer, backend, ids, _placeholders.ImagePadId, imageTokens, [.. grids], maxTokens, sampler, cancel);
         }
         finally
         {
@@ -261,23 +277,28 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         && (weight.Name == HeadKey || (weight.Name.Contains(".layers.", StringComparison.Ordinal)
             && !weight.Name.EndsWith(".in_proj_a.weight", StringComparison.Ordinal) && !weight.Name.EndsWith(".in_proj_b.weight", StringComparison.Ordinal)));
 
-    /// <summary>The widest projection type whose weights leave room for the context on the device; null keeps BF16. The CPU keeps BF16 too.</summary>
-    private static DType? FittingPrecision(Qwen35HfConfig config, IBackend backend)
+    private static double ProjectionParameters(Qwen35HfConfig config) =>
+        9.0e9 * config.HiddenSize * config.HiddenSize * config.NumLayers / (4096.0 * 4096 * 32);
+
+    /// <summary>The widest projection type the device holds and has room for beside the context; null keeps BF16. When none fits, the narrowest it
+    /// holds, which may still run out of memory.</summary>
+    internal static DType? FittingPrecision(double parameters, long freeBytes, Func<DType, bool> holds, string device)
     {
-        if (backend is CpuBackend)
-            return null;
-        const double parameters = 9.0e9;
         const long working = 2L << 30;
-        double scale = (double)config.HiddenSize * config.HiddenSize * config.NumLayers / (4096.0 * 4096 * 32);
-        long room = backend.FreeMemoryBytes() - working;
-        if (room >= parameters * scale * 2)
+        long room = freeBytes - working;
+        if (room >= parameters * 2)
             return null;
-        foreach ((DType type, double bytes) in new[] { (DType.Q8_0, 1.07), (DType.Q6_K, 0.83), (DType.Q5_K, 0.69) })
+        DType? narrowest = null;
+        foreach ((DType type, double bytes) in new[] { (DType.Q8_0, 1.07), (DType.Q6_K, 0.83), (DType.Q5_K, 0.69), (DType.Q4_K, 0.57) })
         {
-            if (room >= parameters * scale * bytes && backend.SupportsResidentQuant(type))
+            if (!holds(type))
+                continue;
+            if (room >= parameters * bytes)
                 return type;
+            narrowest = type;
         }
-        return DType.Q4_K;
+        return narrowest ?? throw new NotSupportedException($"The prompt upsampler does not fit {device} as it is ({freeBytes >> 20} MB free), and {device} "
+            + "holds no quantized weights. Use a larger device, or the native precision to try anyway.");
     }
 
     /// <inheritdoc/>

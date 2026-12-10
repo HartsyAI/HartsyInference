@@ -1,6 +1,8 @@
 using System.Text.Json;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -68,6 +70,40 @@ public sealed class Flux3PromptUpsamplerTests
         DirectoryNotFoundException missing = Assert.Throws<DirectoryNotFoundException>(() =>
             PromptUpsamplingStage.ResolveFolder(new Flux3Recipe(), Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
         Assert.Contains("black-forest-labs/flux-3-image-klein-pup", missing.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ARequestThatCannotBeUpsampled_IsRefusedBeforeItIsQueued()
+    {
+        static ImageRequest With(string prompt, string upsampler) =>
+            new() { Prompt = prompt, Extra = new Dictionary<string, object> { [RequestExtras.PromptUpsampler] = upsampler } };
+        PromptUpsamplingStage.Validate(new ChromaRecipe(), new ImageRequest { Prompt = "a cat" });
+        Assert.Throws<NotSupportedException>(() => PromptUpsamplingStage.Validate(new ChromaRecipe(), With("a cat", "default")));
+        Assert.Throws<ArgumentException>(() => PromptUpsamplingStage.Validate(new Flux3Recipe(), With("a cat <segment:face> a happy face", Path.GetTempPath())));
+        PromptUpsamplingStage.Validate(new Flux3Recipe(), With("a cat", Path.GetTempPath()));
+    }
+
+    [Fact]
+    public void TheAutomaticPrecision_IsTheWidestThatFitsAndTheDeviceHolds()
+    {
+        const double parameters = 9.0e9;
+        static bool All(DType type) => true;
+        Assert.Null(Flux3PromptUpsampler.FittingPrecision(parameters, 24L << 30, All, "card"));
+        Assert.Equal(DType.Q8_0, Flux3PromptUpsampler.FittingPrecision(parameters, 12L << 30, All, "card"));
+        Assert.Equal(DType.Q4_K, Flux3PromptUpsampler.FittingPrecision(parameters, 7L << 30, All, "card"));
+        // Nothing fits: the narrowest the device holds, whichever that is.
+        Assert.Equal(DType.Q4_K, Flux3PromptUpsampler.FittingPrecision(parameters, 3L << 30, All, "card"));
+        Assert.Equal(DType.Q8_0, Flux3PromptUpsampler.FittingPrecision(parameters, 7L << 30, type => type == DType.Q8_0, "card"));
+        NotSupportedException none = Assert.Throws<NotSupportedException>(() => Flux3PromptUpsampler.FittingPrecision(parameters, 7L << 30, _ => false, "card"));
+        Assert.Contains("card", none.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ACutOffAnswer_IsRefusedOnlyWhenItShouldEndInABoxTable()
+    {
+        Flux3PromptUpsampler.CheckComplete(stopped: true, boxes: true, limit: 10);
+        Flux3PromptUpsampler.CheckComplete(stopped: false, boxes: false, limit: 10);
+        Assert.Throws<InvalidOperationException>(() => Flux3PromptUpsampler.CheckComplete(stopped: false, boxes: true, limit: 10));
     }
 
     /// <summary>Every mode's prompt, token for token, through the release's own tokenizer and chat template.</summary>

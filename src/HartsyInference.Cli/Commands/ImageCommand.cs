@@ -193,7 +193,8 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         /// <summary>Rewrites the prompt with the family's prompt upsampler first.</summary>
         [CommandOption("--prompt-upsampler")]
         [Description("Rewrite the prompt into a full caption first: 'default' for the family's upsampler under the models root, or its folder. "
-            + "FLUX.3 only; BFL recommends it for every prompt that is not already a caption.")]
+            + "FLUX.3 only; BFL recommends it for every prompt that is not already a caption. It loads before the image model and leaves before "
+            + "it, so every run pays for both loads, and the first run also converts the weights.")]
         public string? PromptUpsampler { get; init; }
 
         /// <summary>The precision the prompt upsampler loads at.</summary>

@@ -29,6 +29,8 @@ public sealed class ImagesService : IImagesService
         request = ResolveAutoInitMode(request, supported);
         RejectUnsupported(spec, request, supported);
         BackgroundRemovalStage.ModelIdFor(request);
+        if (PromptUpsamplingStage.IsRequested(request))
+            PromptUpsamplingStage.Validate(_engine.RecipeFor(spec), request);
         long diagnosticId = _engine.StartDiagnostics();
         return Task.Run(
             () =>

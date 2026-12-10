@@ -14,12 +14,10 @@ public sealed class Qwen35VlGenerator
 {
     private readonly Qwen35Model _model;
     private readonly ILlmTokenizer _tok;
-    private readonly Qwen3VlEncoder? _vision;
+    private readonly Qwen3VlEncoder _vision;
     private readonly IBackend _backend;
 
-    /// <param name="vision">The tower <see cref="Generate(Tensor, string, int, SamplingOptions?, string)"/> encodes its image with; null when the
-    /// caller brings encoded images.</param>
-    public Qwen35VlGenerator(Qwen35Model model, ILlmTokenizer tok, Qwen3VlEncoder? vision, IBackend backend)
+    public Qwen35VlGenerator(Qwen35Model model, ILlmTokenizer tok, Qwen3VlEncoder vision, IBackend backend)
     {
         _model = model; _tok = tok; _vision = vision; _backend = backend;
     }
@@ -29,8 +27,7 @@ public sealed class Qwen35VlGenerator
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null,
         string turnTail = DefaultTurnTail)
     {
-        Qwen3VlEncoder vision = _vision ?? throw new InvalidOperationException("This generator has no vision tower to encode an image with.");
-        MRopeImageGrid grid = Qwen3VlEncoder.MergedGrid(pixelValues, vision.PatchSize, vision.Merge);
+        MRopeImageGrid grid = Qwen3VlEncoder.MergedGrid(pixelValues, _vision.PatchSize, _vision.Merge);
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler (matches MultimodalGenerator).
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
         {
@@ -39,7 +36,7 @@ public sealed class Qwen35VlGenerator
         int hidden = _model.DModel;
 
         // 1. Encode the image → [1, imgTokens, hidden].
-        using Tensor imageEmbeds = vision.Encode(_backend, pixelValues);
+        using Tensor imageEmbeds = _vision.Encode(_backend, pixelValues);
         int imgTokens = (int)imageEmbeds.Shape[1];
         // 2. Qwen-VL ChatML wrapping (same token layout as qwen25vl):
         //    "<|im_start|>user\n<|vision_start|> [image] <|vision_end|>{q}<|im_end|>\n<|im_start|>assistant\n"
@@ -69,7 +66,7 @@ public sealed class Qwen35VlGenerator
 
         // 4. Prefill on the spliced embeddings, then single-token decode (state carries in the model).
         int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
-        (List<int> tokens, bool stopped) = Decode(embeds, positions, nextPosition, seqLen, maxTokens, sampler, CancellationToken.None);
+        (List<int> tokens, bool stopped) = Decode(_model, _tok, _backend, embeds, positions, nextPosition, seqLen, maxTokens, sampler, CancellationToken.None);
         int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
         return new VisionGeneration(string.Concat(tokens.Select(token => PieceText(_tok, token, openId, closeId))), stopped);
     }
@@ -90,27 +87,26 @@ public sealed class Qwen35VlGenerator
         model.EmbedLookup(embeds, ids);
         VisionTokenSplice.Apply(embeds, ids, imageTokenId, imageTokens);
         int[] positions = MRopePositions.Build(ids, imageTokenId, grids, out int nextPosition);
-        (List<int> tokens, bool stopped) = new Qwen35VlGenerator(model, tokenizer, null, backend)
-            .Decode(embeds, positions, nextPosition, ids.Length, maxTokens, sampler, cancel);
+        (List<int> tokens, bool stopped) = Decode(model, tokenizer, backend, embeds, positions, nextPosition, ids.Length, maxTokens, sampler, cancel);
         // Decoded as one run: a character can be split over several tokens.
         return new VisionGeneration(tokenizer.Decode(tokens), stopped);
     }
 
-    private (List<int> Tokens, bool StoppedOnToken) Decode(Tensor embeds, int[] positions, int nextPosition, int seqLen, int maxTokens, SamplerChain sampler,
-        CancellationToken cancel)
+    private static (List<int> Tokens, bool StoppedOnToken) Decode(Qwen35Model model, ILlmTokenizer tok, IBackend backend, Tensor embeds, int[] positions,
+        int nextPosition, int seqLen, int maxTokens, SamplerChain sampler, CancellationToken cancel)
     {
         List<int> history = new();
-        HashSet<int> stops = new(_tok.StopIds);
+        HashSet<int> stops = new(tok.StopIds);
 
-        _model.ResetState();
-        _model.ReserveContext(seqLen, 0, _backend);
+        model.ResetState();
+        model.ReserveContext(seqLen, 0, backend);
         float[] logits;
         {
-            (Tensor cos, Tensor sin) = _model.BuildMultimodalRope(positions, seqLen, 0, seqLen);
+            (Tensor cos, Tensor sin) = model.BuildMultimodalRope(positions, seqLen, 0, seqLen);
             using (cos)
             using (sin)
             {
-                logits = _model.ForwardEmbedsLastLogits(_backend, embeds, seqLen, cos, sin, nextPosition);
+                logits = model.ForwardEmbedsLastLogits(backend, embeds, seqLen, cos, sin, nextPosition);
             }
         }
         int token = sampler.Next(new Span<float>(logits), history);
@@ -119,7 +115,7 @@ public sealed class Qwen35VlGenerator
         {
             cancel.ThrowIfCancellationRequested();
             history.Add(token);
-            logits = _model.ForwardLastLogits(_backend, new[] { token });
+            logits = model.ForwardLastLogits(backend, new[] { token });
             token = sampler.Next(new Span<float>(logits), history);
         }
         return (history, stops.Contains(token));
