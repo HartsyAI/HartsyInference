@@ -125,6 +125,10 @@ A separate, optional stage: a LoRA and an `lm_head` on the same Qwen3-VL-8B turn
 text-to-image path runs it twice (brief, then caption), the edit path once with the reference images through the vision tower.
 The transformer accepts natural language without it, so it is the last phase here.
 
+The LoRA also changes the vision tower (blocks, merger and deepstack mergers), which matters for edits. ComfyUI's release of it is one BF16 file with the
+text encoder's names and no `lm_head`; the system prompts, sampling settings and tokenizer are only in the `magic_prompt_lora` folder of Ideogram's
+repositories.
+
 ## Reuse map
 
 | Stage | Owner | Change |
@@ -168,9 +172,14 @@ names, shapes and dtypes of Ideogram 4's INT8 file; 37 are new.
   and a scale per row. Everything else is BF16. None of the 204 descriptors sets
   `full_precision_matrix_mult`.
 
-**Where the test file came from.** The official repository is gated. The file used here is from the ungated copy
+Against the official bf16 file, the 257 unquantized tensors are identical and each INT8 weight is within 1.3 % relative RMS (0.8 % to 1.3 % for the
+worst layer of each kind), with the rotation undone by code written from the format's definition (`ideogram46_real_weights.py weights`, all
+204 weights, 2026-12-10).
+
+**Where the test files came from.** The official repository is gated. The INT8 file used here is from the ungated copy
 `visualbruno/Ideogram-4.6-dev-Comfy` @9428166, and is used because its sha256 equals the one the official repository publishes for the same file
-(@d93b247, read through the model API with `blobs=true`). The catalog keeps pointing at the official repository. Repacks that were quantized
+(@d93b247, read through the model API with `blobs=true`). The bf16 file
+(`33efa103...7b30d29`) is from `prithivMLmods/Ideogram-4.6-dev-GGUF` @dd10609, under the same rule. The catalog keeps pointing at the official repository. Repacks that were quantized
 again or have another hash are not used.
 
 ### Side models

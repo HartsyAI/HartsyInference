@@ -17,8 +17,8 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>Saves the engine's Ideogram 4.6 velocities on the released weights for <c>tests/python-reference/ideogram46_real_weights.py</c>, which
 /// runs the reference transformer on the same inputs and prints the differences. Two cases at 512 x 512: text-to-image, and an edit with one
-/// 512 x 512 reference. The text features and the reference tokens come from the engine's own encoders. Four lanes: the INT8 file and its
-/// BF16 expansion, each with F32 and F16 blocks. Asserts only that the velocities are finite; the comparison is the script's.</summary>
+/// 512 x 512 reference. The text features and the reference tokens come from the engine's own encoders. Four lanes: the INT8 file and the
+/// BF16 one, each with F32 and F16 blocks. Asserts only that the velocities are finite; the comparison is the script's.</summary>
 [Trait("Category", "Integration")]
 [Trait("Category", "GpuIntegration")]
 public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)

@@ -1,18 +1,17 @@
 """Ideogram 4.6 dev on the released weights: the unmodified reference transformer against the engine's saved velocities.
 
-The only release file at hand is ComfyUI's INT8 one, so `dequant` first writes it out as plain BF16 (levels times row scale, with the
-ConvRot rotation undone), and both sides then read that file. `forward` runs the reference in float32 on the CPU with one block's weights
+`weights` compares ComfyUI's INT8 file with the BF16 file, layer by layer: levels times row scale with the ConvRot rotation undone, written here
+from the format's definition and not from the engine. `forward` runs the reference on the BF16 file in float32 on the CPU with one block's weights
 in memory at a time; the model class and its forward are the reference's own. Needs torch and safetensors only.
 
-    python -I ideogram46_real_weights.py dequant --int8 ideogram_4.6_int8_convrot.safetensors --bf16 <out>.safetensors [--check <fp8 file>]
-    python -I ideogram46_real_weights.py forward --source <clone of ideogram4.6> --bf16 <out>.safetensors --dir <folder of Ideogram46RealWeightsTests>
+    python -I ideogram46_real_weights.py weights --int8 ideogram_4.6_int8_convrot.safetensors --bf16 ideogram_4.6_bf16.safetensors
+    python -I ideogram46_real_weights.py forward --source <clone of ideogram4.6> --bf16 ideogram_4.6_bf16.safetensors --dir <folder of Ideogram46RealWeightsTests>
 """
 from __future__ import annotations
 
 import argparse
 import importlib
 import json
-import struct
 import sys
 import time
 import types
@@ -32,15 +31,10 @@ def rotation(size: int) -> torch.Tensor:
     return matrix
 
 
-def dense(file, name: str) -> torch.Tensor:
-    """One weight in float32, whatever the file stores it as."""
-    weight = file.get_tensor(name)
+def dequantized(file, name: str) -> torch.Tensor:
     stem = name.removesuffix(".weight")
-    if weight.dtype != torch.int8:
-        scale = f"{stem}.weight_scale"
-        keys = file.keys()
-        return weight.float() * (file.get_tensor(scale).float() if weight.dtype == torch.float8_e4m3fn and scale in keys else 1.0)
     config = json.loads(bytes(file.get_tensor(f"{stem}.comfy_quant").tolist()).rstrip(b"\0 "))
+    weight = file.get_tensor(name)
     values = weight.float() * file.get_tensor(f"{stem}.weight_scale").float().reshape(-1, 1)
     if config.get("convrot"):
         size = config["convrot_groupsize"]
@@ -48,30 +42,25 @@ def dense(file, name: str) -> torch.Tensor:
     return values
 
 
-def dequant(args: argparse.Namespace) -> None:
-    with safe_open(args.int8, "pt") as file:
-        names = [k for k in file.keys() if not k.endswith((".comfy_quant", ".weight_scale", "comfy_attention.config"))]
-        if args.check:
-            # The same layer of Ideogram 4 from its INT8 and its fp8 file: the two agree only if the rotation is the right one.
-            with safe_open(args.check.replace("fp8_scaled", "int8_convrot"), "pt") as four, safe_open(args.check, "pt") as fp8:
-                for name in ("layers.0.attention.o.weight", "layers.17.feed_forward.w3.weight"):
-                    a, b = dense(four, name), dense(fp8, name)
-                    print(name, "INT8 against fp8, relative RMS", float((a - b).norm() / b.norm()))
-        shapes = {name: list(file.get_slice(name).get_shape()) for name in names}
-        header, offset = {}, 0
-        for name in names:
-            size = 2 * int(torch.tensor(shapes[name]).prod())
-            header[name] = {"dtype": "BF16", "shape": shapes[name], "data_offsets": [offset, offset + size]}
-            offset += size
-        blob = json.dumps(header, separators=(",", ":")).encode()
-        blob += b" " * (-len(blob) % 8)
-        partial = Path(args.bf16 + ".part")
-        with partial.open("wb") as out:
-            out.write(struct.pack("<Q", len(blob)) + blob)
-            for name in names:
-                out.write(dense(file, name).to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes())
-        partial.rename(args.bf16)
-    print("wrote", args.bf16, offset, "bytes of weights,", len(names), "tensors")
+def weights(args: argparse.Namespace) -> None:
+    worst: dict[str, float] = {}
+    same = 0
+    with safe_open(args.int8, "pt") as int8, safe_open(args.bf16, "pt") as bf16:
+        names = set(bf16.keys())
+        packed = {k for k in int8.keys() if k.endswith((".comfy_quant", ".weight_scale", "comfy_attention.config"))}
+        assert set(int8.keys()) - packed == names, "the two files hold different weights"
+        for name in sorted(names):
+            expected = bf16.get_tensor(name)
+            if int8.get_slice(name).get_dtype() != "I8":
+                assert torch.equal(int8.get_tensor(name), expected), f"{name} differs"
+                same += 1
+                continue
+            expected = expected.float()
+            kind = ".".join(part for part in name.split(".") if not part.isdigit())
+            worst[kind] = max(worst.get(kind, 0.0), float((dequantized(int8, name) - expected).norm() / expected.norm()))
+    print(f"{same} unquantized tensors are identical")
+    for kind, value in worst.items():
+        print(f"{kind}: INT8 against BF16, largest relative RMS {value:.2e}")
 
 
 class OneAtATime(torch.nn.Module):
@@ -134,11 +123,11 @@ def forward(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("dequant", "forward"))
-    for name in ("int8", "bf16", "check", "source", "dir"):
+    parser.add_argument("mode", choices=("weights", "forward"))
+    for name in ("int8", "bf16", "source", "dir"):
         parser.add_argument("--" + name)
     args = parser.parse_args()
-    dequant(args) if args.mode == "dequant" else forward(args)
+    weights(args) if args.mode == "weights" else forward(args)
 
 
 if __name__ == "__main__":
