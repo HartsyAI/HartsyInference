@@ -112,6 +112,9 @@ internal sealed class TextDeviceSlot
     /// model field: a MOSS-VL load leaves <see cref="Model"/> and <see cref="Pipeline"/> null.</summary>
     public MossVlRuntime? MossVl { get; set; }
 
+    /// <summary>A qwen4exp model's Qwen3-VL tower, loaded on the first image; null without a sidecar or for another model.</summary>
+    internal Qwen4ImageTower? Qwen4Tower { get; set; }
+
     /// <summary>The loaded sidecar mmproj path, or null when the model is text-only.</summary>
     public string? VisionPath { get; set; }
 

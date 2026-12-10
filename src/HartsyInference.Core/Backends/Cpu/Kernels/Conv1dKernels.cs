@@ -30,6 +30,9 @@ public static class Conv1dKernels
         Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int stride, int padLeft, int padRight, int dilation, int groups)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        CpuF32Operands.Require(nameof(Conv1d), output, input, weight, bias);
         if (input.Shape.Rank != 3) throw new ArgumentException($"input must be rank-3, got {input.Shape}.");
         if (weight.Shape.Rank != 3) throw new ArgumentException($"weight must be rank-3, got {weight.Shape}.");
         if (output.Shape.Rank != 3) throw new ArgumentException($"output must be rank-3, got {output.Shape}.");
@@ -95,8 +98,8 @@ public static class Conv1dKernels
         int group = oc / outPerGroup;
         int icStart = group * inPerGroup;
         float biasV = bp is null ? 0f : bp[oc];
-        int wRow = oc * inPerGroup * kernel;
-        int outBase = (b * cOut + oc) * tOut;
+        float* weights = wp + (long)oc * inPerGroup * kernel;
+        float* outRow = op + (long)row * tOut;
 
         if (stride == 1)
         {
@@ -108,15 +111,15 @@ public static class Conv1dKernels
             //
             // The per-element order of accumulation is unchanged (input channel major, then tap), so this
             // produces bit-identical results to the gather below.
-            for (int j = jStart; j < jEnd; j++) op[outBase + j] = biasV;
+            for (int j = jStart; j < jEnd; j++) outRow[j] = biasV;
 
             for (int ic = 0; ic < inPerGroup; ic++)
             {
-                int inBase = (b * cIn + icStart + ic) * tIn;
-                int wBase = wRow + ic * kernel;
+                float* inRow = ip + ((long)b * cIn + icStart + ic) * tIn;
+                float* taps = weights + (long)ic * kernel;
                 for (int k = 0; k < kernel; k++)
                 {
-                    float w = wp[wBase + k];
+                    float w = taps[k];
                     if (w == 0f) continue;
                     int shift = k * dilation - padLeft;
                     // Clamp to the window where src = j + shift is a real input sample; outside it the
@@ -125,8 +128,8 @@ public static class Conv1dKernels
                     int hi = Math.Min(jEnd, tIn - shift);
                     if (lo >= hi) continue;
 
-                    float* src = ip + inBase + shift;
-                    float* dst = op + outBase;
+                    float* src = inRow + shift;
+                    float* dst = outRow;
                     int j = lo;
                     if (Vector.IsHardwareAccelerated && hi - lo >= Vector<float>.Count)
                     {
@@ -152,16 +155,16 @@ public static class Conv1dKernels
             for (int ic = 0; ic < inPerGroup; ic++)
             {
                 int inCh = icStart + ic;
-                int inBase = (b * cIn + inCh) * tIn;
-                int wBase = wRow + ic * kernel;
+                float* inRow = ip + ((long)b * cIn + inCh) * tIn;
+                float* taps = weights + (long)ic * kernel;
                 for (int k = 0; k < kernel; k++)
                 {
                     int src = srcLeftmost + k * dilation;
                     if ((uint)src < (uint)tIn)
-                        acc += ip[inBase + src] * wp[wBase + k];
+                        acc += inRow[src] * taps[k];
                 }
             }
-            op[outBase + j] = acc;
+            outRow[j] = acc;
         }
     }
 
@@ -201,6 +204,9 @@ public static class Conv1dKernels
         Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int stride, int padLeft, int padRight, int dilation, int groups)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        CpuF32Operands.Require(nameof(ConvTranspose1d), output, input, weight, bias);
         if (input.Shape.Rank != 3) throw new ArgumentException($"input must be rank-3, got {input.Shape}.");
         if (weight.Shape.Rank != 3) throw new ArgumentException($"weight must be rank-3, got {weight.Shape}.");
         if (output.Shape.Rank != 3) throw new ArgumentException($"output must be rank-3, got {output.Shape}.");
@@ -245,26 +251,26 @@ public static class Conv1dKernels
             int oc = row - b * cOut;
             int g = oc / ocPerG;
             int ocLocal = oc - g * ocPerG;
-            int outBase = (b * cOut + oc) * tOut;
+            float* outRow = op + (long)row * tOut;
 
             float biasV = bp is null ? 0f : bp[oc];
-            for (int j = 0; j < tOut; j++) op[outBase + j] = biasV;
+            for (int j = 0; j < tOut; j++) outRow[j] = biasV;
 
             int icStart = g * icPerG;
             for (int ic = icStart; ic < icStart + icPerG; ic++)
             {
-                int inBase = (b * cIn + ic) * tIn;
-                int wBase = (ic * ocPerG + ocLocal) * kernel;
+                float* inRow = ip + ((long)b * cIn + ic) * tIn;
+                float* taps = wp + ((long)ic * ocPerG + ocLocal) * kernel;
                 for (int i = 0; i < tIn; i++)
                 {
-                    float xv = ip[inBase + i];
+                    float xv = inRow[i];
                     if (xv == 0f) continue;     // sparse-ish skip; helps when input has many zeros
                     int outStart = i * stride - padLeft;
                     for (int k = 0; k < kernel; k++)
                     {
                         int j = outStart + k * dilation;
                         if ((uint)j < (uint)tOut)
-                            op[outBase + j] += xv * wp[wBase + k];
+                            outRow[j] += xv * taps[k];
                     }
                 }
             }

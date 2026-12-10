@@ -13,6 +13,17 @@ public sealed partial class Qwen4Model
     /// <exception cref="NotSupportedException">The checkpoint has no <c>mrope_section</c>, so an image's height and width axes are not defined.</exception>
     public float[] HiddenWithImages(int[] ids, int imageTokenId, float[] imageRows, int[] positions)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        using Qwen4DecodeState fresh = NewState(reserve: false);
+        return AdvanceWithImages(fresh, ids, imageTokenId, imageRows, positions);
+    }
+
+    /// <summary>Runs an image prompt on top of <paramref name="st"/> as one pass and returns its hidden rows. The state keeps the position the
+    /// image run left (<see cref="Qwen4DecodeState.PositionDelta"/>), so the text rows a later <see cref="Advance"/> appends resume after it.</summary>
+    /// <exception cref="ArgumentException">The rows or positions do not fit the ids.</exception>
+    /// <exception cref="NotSupportedException">The checkpoint has no <c>mrope_section</c>, so an image's height and width axes are not defined.</exception>
+    internal float[] AdvanceWithImages(Qwen4DecodeState st, int[] ids, int imageTokenId, float[] imageRows, int[] positions)
+    {
         ArgumentNullException.ThrowIfNull(ids);
         ArgumentNullException.ThrowIfNull(imageRows);
         ArgumentNullException.ThrowIfNull(positions);
@@ -25,7 +36,6 @@ public sealed partial class Qwen4Model
             throw new ArgumentException($"The prompt holds {placeholders} image placeholders; {imageRows.Length} feature values is not {placeholders} rows of {_d}.", nameof(imageRows));
         if (placeholders > 0 && _cfg.MropeSection.Length != 3)
             throw new NotSupportedException("This checkpoint has no mrope_section, so an image's height and width positions are not defined.");
-        using Qwen4DecodeState fresh = NewState();
-        return Advance(fresh, ids, null, imageTokenId, imageRows, positions);
+        return Advance(st, ids, null, imageTokenId, imageRows, positions);
     }
 }

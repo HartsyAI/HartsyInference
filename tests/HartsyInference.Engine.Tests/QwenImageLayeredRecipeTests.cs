@@ -1,7 +1,10 @@
 using System.Text;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Catalog;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using Xunit;
@@ -62,6 +65,40 @@ public sealed class QwenImageLayeredRecipeTests
         {
             Directory.Delete(Path.GetDirectoryName(layered)!, recursive: true);
             Directory.Delete(Path.GetDirectoryName(plain)!, recursive: true);
+        }
+    }
+
+    /// <summary><c>-m qwen-image-layered</c> resolved its family to the catalog id, which no recipe matched, so generation stopped
+    /// with "has no registered image recipe" before loading anything.</summary>
+    [Fact]
+    public void TheCatalogId_ResolvesToTheQwenImageRecipe_AndTheHeaderPicksTheLayeredVariant()
+    {
+        string layered = HeaderOnlyCheckpoint("img_in.weight", QwenImageVariants.AdditionalTCondMarker);
+        try
+        {
+            ModelSpec spec = new()
+            {
+                Requested = QwenImageVariants.LayeredCatalogId,
+                Modality = Modality.Image,
+                Catalog = ModelCatalog.Find(QwenImageVariants.LayeredCatalogId),
+                LocalPath = layered,
+            };
+
+            Assert.NotNull(spec.Catalog);
+            Assert.IsType<QwenImageRecipe>(RecipeRegistry.Resolve(InferenceEngine.ResolveFamilyId(spec)));
+            ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(spec);
+            Assert.NotNull(variant);
+            Assert.True(variant.Is(QwenImageVariants.Layered));
+            Assert.Equal(ModelVariantSource.Structure, variant.Source);
+
+            ImageModelDescriptor descriptor = Assert.IsType<ImageModelDescriptor>(new RecipeCatalog().Describe(spec));
+            Assert.Equal(ImageFeatures.Img2Img | ImageFeatures.LayeredOutput | ImageFeatures.PromptWeighting, descriptor.Features);
+            Assert.Equal(ImageInputLimits.SingleInitImage, descriptor.InputLimits);
+            Assert.Equal("separate", descriptor.Prompt!.Negative);
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(layered)!, recursive: true);
         }
     }
 

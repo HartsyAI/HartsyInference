@@ -614,8 +614,8 @@ public static class ModelCatalog
         const ModelStatus vp = ModelStatus.ValidationPending;
         const ModelStatus st = ModelStatus.Structural;
 
-        return new List<CatalogEntry>
-        {
+        return
+        [
             // Text / LLM
             E("qwen2", txt, "Qwen2.5 (0.5B → 7B)", "Qwen2 dense transformer", ok, cli: true),
             new CatalogEntry
@@ -1363,6 +1363,43 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Flux.2 Klein 9B (step-distilled): BFL's single file, bf16, 18.2 GB; block-streamed on a card that cannot hold it. Licence:
+                // FLUX Non-Commercial v2.1. Testing and research are allowed; production use, or serving it to end users, needs a paid BFL
+                // licence, so it must not be hosted commercially. The repository is gated: accept the licence there and set a Hugging Face
+                // token, or place the file yourself (the sha256 is BFL's). Comfy-Org's Flux-2-Klein-9B repack carries no transformer.
+                Id = "flux2-klein-9b", Modality = img, DisplayName = "Flux.2 Klein 9B", Architecture = "FLUX.2 Klein DiT, flow-matching",
+                Status = vp,
+                CliDrivable = true,
+                Assets =
+                [
+                    new() { Repo = "black-forest-labs/FLUX.2-klein-9B", RepoPath = "flux-2-klein-9b.safetensors",
+                        Revision = "1498bcb8aaebb230bae82c34b02ecc4087beebac",
+                        TargetSubdir = "Stable-Diffusion/Flux2", Role = "transformer",
+                        Sha256 = "0975d6b77b5f510b99547d6724a208e36527df654e8f6134f59ece3f9f30da58" },
+                    .. SideModels.Qwen3_8B_Fp8.Files,
+                    SideModels.Flux2Vae,
+                ],
+            },
+            new CatalogEntry
+            {
+                // Flux.2 Klein Base 9B, the build before distillation: 50 steps, true CFG 4. Same size, licence, gate and hosting limit as
+                // flux2-klein-9b. Its tensors are named and shaped like the distilled file's, so this id (or "base" in the file name) is what
+                // tells the engine to run it with guidance.
+                Id = "flux2-klein-base-9b", Modality = img, DisplayName = "Flux.2 Klein Base 9B", Architecture = "FLUX.2 Klein DiT, flow-matching",
+                Status = vp,
+                CliDrivable = true,
+                Assets =
+                [
+                    new() { Repo = "black-forest-labs/FLUX.2-klein-base-9B", RepoPath = "flux-2-klein-base-9b.safetensors",
+                        Revision = "8e4154e4c94c6eb08644d0761d404e1c28d325c2",
+                        TargetSubdir = "Stable-Diffusion/Flux2", Role = "transformer",
+                        Sha256 = "4a54fad7f5f741b99eee217198daac20b8d8e515e2a1f5b064fd51cf074f95bd" },
+                    .. SideModels.Qwen3_8B_Fp8.Files,
+                    SideModels.Flux2Vae,
+                ],
+            },
+            new CatalogEntry
+            {
                 // Iris-Z-small (speridlabs/iris-z): FLUX.2 Klein base 9B fine-tuned to generate images and depth, served by
                 // Flux2Recipe's iris-z-small variant. Licence: FLUX non-commercial. Built and unit-tested; no real-weight run yet.
                 Id = "iris-z-small", Modality = img, DisplayName = "Iris-Z-small", Architecture = "FLUX.2 DiT with a depth grid, flow-matching",
@@ -1435,7 +1472,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 // Open Vision Banana 9B, zero-shot averaged checkpoint: FLUX.2 [klein] Base 9B fine-tune; fp32 shards (36.3 GB). Same
-                // licence terms as the 4B. Klein 9B has never run on real weights here, so this inherits that risk.
+                // licence terms as the 4B.
                 Id = "open-vision-banana-9b", Modality = img, DisplayName = "Open Vision Banana 9B", Architecture = "FLUX.2 Klein DiT, reference edit, flow-matching",
                 Status = vp,
                 CliDrivable = false,
@@ -1452,16 +1489,31 @@ public static class ModelCatalog
                     SideModels.Flux2Vae,
                 ],
             },
+            // FLUX.3 Klein. BFL's repository is gated: accept the FLUX Kommunity License on its page and set HF_TOKEN.
+            // Licence: non-commercial, plus commercial use of outputs below US$5M revenue with content filters or output review.
+            // Not CliDrivable yet: nothing here has run on real weights.
             new CatalogEntry
             {
-                Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, flow-matching",
-                Status = vp,
-                // Not CliDrivable yet: the transformer lives in BFL's gated flux-3-image-klein-comfy repository (accept the
-                // FLUX Kommunity License), whose file layout is pinned once a real-weight run reads it — pass the full
-                // (flux3_image_klein_*) or step-distilled (flux3_image_klein_sd_*) file with --model-path until then.
-                CliDrivable = false,
+                Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, 16-step flow map",
+                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
                 Assets = new ModelAsset[]
                 {
+                    new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-int8-convrot.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2" },
+                    SideModels.Qwen3VL_4B,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "flux3-klein-base", Modality = img, DisplayName = "FLUX.3 Klein Base", Architecture = "per-mode + joint DiT, flow-matching",
+                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-base-int8-convrot.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92" },
                     SideModels.Qwen3VL_4B,
                     SideModels.Flux2Vae,
                 },
@@ -1858,6 +1910,22 @@ public static class ModelCatalog
                         Sha256 = "49a946f1b0f8bcf5eab7d3b1ecc7b453c104e034cb1b592032745692724bd306" },
                     SideModels.Qwen3VL_8B,
                     SideModels.Ideogram4Unconditional,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
+                // Licence: Ideogram 4.6 Non-Commercial. Non-commercial use, or commercial use under US$1M total annual revenue; offering the
+                // model to others through an API or hosted service needs a separate agreement with Ideogram, so there is no mirror here. The
+                // repository is gated: accept its terms on Hugging Face and set a token, or place the file yourself.
+                Id = Recipes.Image.Ideogram4Variants.CatalogId, Modality = img, DisplayName = "Ideogram 4.6 dev", Architecture = "9.3B single-stream DiT with reference images",
+                Status = ModelStatus.ValidationPending, CliDrivable = true, HuggingFaceRepo = "ideogram-ai/Ideogram-4.6-dev-Comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ideogram-ai/Ideogram-4.6-dev-Comfy", RepoPath = "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+                        TargetSubdir = "Stable-Diffusion/Ideogram4", Role = "transformer (gated)",
+                        Sha256 = "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af" },
+                    SideModels.Qwen3VL_8B_QwenImage21,
                     SideModels.Flux2Vae,
                 },
             },
@@ -2618,22 +2686,28 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = ok,
-                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen); Swarm-verified 11.89s stereo 44.1kHz in 2.85s gen (2026-07-20)
+                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = vp,
+                // Pending since the 2026-12-10 prompt fix until its output has been listened to; the 2026-07-20 SwarmUI run predates the fix.
+                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen)
             },
             new CatalogEntry
             {
-                // Stable Audio Open 1.0 (Stability AI Community licence): v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to
-                // ~47.55 s of 44.1 kHz stereo. Comfy-Org's all-in-one stable-audio-tools file (DiT, Oobleck VAE, T5-base, timing
-                // conditioners); the hash is its LFS object id at Comfy-Org/stable-audio-open-1.0 @3eb100708b. Not yet run on
-                // real weights. `hartsy music -m stable-audio-open-1.0`.
+                // Stable Audio Open 1.0: v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to ~47.55 s of 44.1 kHz stereo.
+                // `hartsy music -m stable-audio-open-1.0`. The file is stabilityai's own model.safetensors (DiT, Oobleck VAE,
+                // timing conditioners), byte for byte, from Comfy-Org's ungated copy @3eb100708b; T5-base is a separate download.
+                // Licence: Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below
+                // US$1M annual revenue with registration; above that, an enterprise licence. Redistribution keeps the notice and
+                // "Powered by Stability AI".
                 Id = "stable-audio-open-1.0", Modality = mus, DisplayName = "Stable Audio Open 1.0",
-                Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = vp, CliDrivable = true,
+                Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = ok, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "Comfy-Org/stable-audio-open-1.0", RepoPath = "stable-audio-open-1.0.safetensors",
                         TargetSubdir = "music", AudioCategory = "music", Role = "transformer",
                         Sha256 = "7b20458a071231aaf32613b6fbc7945f28f34dbba4f295bb49bad56f5f66b57e" },
+                    new() { Repo = "google-t5/t5-base", RepoPath = "model.safetensors",
+                        TargetSubdir = "music", AudioCategory = "music", Role = "text encoder",
+                        Sha256 = "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4" },
                 },
             },
             new CatalogEntry
@@ -2902,9 +2976,11 @@ public static class ModelCatalog
             DepthPro2Catalog.Base(),
             DepthPro2Catalog.Large(),
             DepthPro2Catalog.HugePlus(),
-            // Depth Anything 3 any-view depth and camera pose: Apache-2.0 SMALL and BASE only (licences in Da3Catalog).
+            // Depth Anything 3: any-view depth and camera pose (SMALL, BASE) and single-image mono/metric large; Apache-2.0 only (licences in Da3Catalog).
             Da3Catalog.Small(),
             Da3Catalog.Base(),
+            Da3Catalog.MonoLarge(),
+            Da3Catalog.MetricLarge(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,
@@ -2968,21 +3044,7 @@ public static class ModelCatalog
                         Sha256 = "46ef7fe46f2ae284d8f1aaa24bfa5fca5ef25a34e2c7caa890a0029eb100e87f" },
                 },
             },
-            // BiRefNet-matting (trimap-free alpha matte). Pinned upstream revision eccde0a8cbdce7ac5fecfeb06340fe7b949e85d9;
-            // the sha256 verifies the bytes, since ModelAsset cannot name a revision. The model card declares MIT, but the
-            // repo ships no LICENSE file at that revision, so the weights' license is unverified.
-            new CatalogEntry
-            {
-                Id = "birefnet-matting", Modality = vis, DisplayName = "BiRefNet-matting (general foreground matting, Swin-L)",
-                Architecture = "Swin-L encoder + BiRefNet dual-scale decoder (deformable ASPP, gradient gates)", Status = vp,
-                CliDrivable = true,
-                Assets = new ModelAsset[]
-                {
-                    new() { Repo = "ZhengPeng7/BiRefNet-matting", RepoPath = "model.safetensors",
-                        TargetSubdir = "Vision/BiRefNet-matting", Role = "transformer",
-                        Sha256 = "a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb" },
-                },
-            },
+            .. BiRefNetCatalog.Rows(),
 
             // Bria RMBG 3.0 (background removal, image). Not a segmentation net: Fibo 2.0 (8B flow-matching DiT, Qwen3-VL-4B, FLUX.2 VAE)
             // tuned to draw an alpha matte as an edit of the source image in 4 steps, so it runs through Fibo2Recipe's edit path and
@@ -3678,6 +3740,6 @@ public static class ModelCatalog
                         Sha256 = "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340" },
                 },
             },
-        };
+        ];
     }
 }

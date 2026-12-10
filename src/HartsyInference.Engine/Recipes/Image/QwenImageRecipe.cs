@@ -90,7 +90,9 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
     }
 
     /// <inheritdoc/>
-    public bool Matches(string familyId) => string.Equals(familyId, "qwen-image", StringComparison.OrdinalIgnoreCase);
+    public bool Matches(string familyId) =>
+        string.Equals(familyId, "qwen-image", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, QwenImageVariants.LayeredCatalogId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Qwen-Image's official sampling settings: 50 steps at true-CFG 4.0 (diffusers <c>QwenImagePipeline.__call__</c>)
     /// at the model card's 1328x1328 (its 1:1 aspect entry).</summary>

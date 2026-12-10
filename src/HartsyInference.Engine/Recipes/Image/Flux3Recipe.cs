@@ -5,6 +5,7 @@ using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
@@ -16,8 +17,8 @@ using HartsyInference.ModelAssets.Metadata;
 namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>FLUX.3 Klein recipe (Black Forest Labs, ~5.6B per-mode + joint DiT; text-to-image, editing with up to 10
-/// references, native layout boxes). The checkpoint is the transformer in ComfyUI's single-file layout (BF16, int8
-/// ConvRot or NVFP4); the Qwen3-VL-4B text encoder (<see cref="SideModels.Qwen3VL_4B"/>, the file SwarmUI loads for this
+/// references, native layout boxes). The checkpoint is the transformer in BFL's and ComfyUI's single-file layout (BF16, int8
+/// ConvRot, NVFP4 or fp8r) or any one shard of the diffusers <c>transformer/</c> folder; the Qwen3-VL-4B text encoder (<see cref="SideModels.Qwen3VL_4B"/>, the file SwarmUI loads for this
 /// class; BFL's int8 ConvRot copy works as a component override) and the Flux.2 VAE
 /// (<see cref="SideModels.Flux2Vae"/>) resolve as side models. Full vs step-distilled is structural (see
 /// <see cref="Flux3Variants"/>). Drives through <see cref="Flux3RecipePipeline"/>.</summary>
@@ -29,7 +30,7 @@ public sealed class Flux3Recipe : IArchitectureRecipe
     /// <summary>The full build's sampling settings (ComfyUI template): 25 steps at true-CFG 3.5, 1024². The <c>er_sde</c> sampler
     /// is SwarmUI core's for Flux 3 Image (<c>WorkflowGenerator.cs</c>; <c>Model Support.md</c>, Flux 3 Image). The distilled
     /// build keeps the pipeline's sampler: its flow-map step targets the sampler's own sigmas.</summary>
-    public static ImageDefaults FamilyDefaults { get; } = new ImageDefaults { Revision = 2, Steps = 25, CfgScale = 3.5f, Sampler = "er_sde", Width = 1024, Height = 1024 };
+    public static ImageDefaults BaseDefaults { get; } = new ImageDefaults { Revision = 2, Steps = 25, CfgScale = 3.5f, Sampler = "er_sde", Width = 1024, Height = 1024 };
 
     /// <summary>The step-distilled build's settings: 16 steps (4–16) at CFG 1 (SwarmUI <c>Model Support.md</c>, Flux 3 Image 'sd').</summary>
     public static ImageDefaults DistilledDefaults { get; } = new ImageDefaults { Revision = 2, Steps = 16, CfgScale = 1.0f, Width = 1024, Height = 1024 };
@@ -68,19 +69,23 @@ public sealed class Flux3Recipe : IArchitectureRecipe
     public Diffusion.Prompting.PromptWeightingMode PromptWeighting => Diffusion.Prompting.PromptWeightingMode.CondScale;
 
     /// <inheritdoc/>
-    public ImageDefaults Defaults => FamilyDefaults;
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+
+    /// <inheritdoc/>
+    public ImageDefaults Defaults => DistilledDefaults;
 
     /// <inheritdoc/>
     public ModelVariantCatalog? Variants => Flux3Variants.Catalog;
 
     /// <inheritdoc/>
     public ImageDefaults DefaultsFor(ResolvedModelVariant? variant) =>
-        variant is not null && variant.Is(Flux3Variants.Distilled) ? DistilledDefaults : FamilyDefaults;
+        variant is not null && variant.Is(Flux3Variants.Base) ? BaseDefaults : DistilledDefaults;
 
     /// <inheritdoc/>
     public bool Matches(string familyId) =>
         string.Equals(familyId, "flux3", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(familyId, "flux3-klein", StringComparison.OrdinalIgnoreCase);
+        || string.Equals(familyId, "flux3-klein", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, "flux3-klein-base", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc/>
     public IRecipePipeline Construct(RecipeContext context)
@@ -92,8 +97,10 @@ public sealed class Flux3Recipe : IArchitectureRecipe
         List<IDisposable> owned = new List<IDisposable>();
         try
         {
-            CheckpointSource source = CheckpointSource.Open(context.CheckpointPath, CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
+            CheckpointSource source = CheckpointSource.OpenShards(ShardSetDiscovery.Resolve(context.CheckpointPath),
+                CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
             owned.Add(source);
+            CheckpointAttentionHints.Warn(source.Weights, "Flux3Recipe");
             Dictionary<string, Tensor> converted = Flux3CheckpointConverter.ConvertTransformer(source.Weights);
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             owned.Add(QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends));

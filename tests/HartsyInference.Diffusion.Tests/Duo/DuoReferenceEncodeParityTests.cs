@@ -53,7 +53,7 @@ public sealed class DuoReferenceEncodeParityTests(ITestOutputHelper output)
     {
         using SafeTensorsLoader io = Open("duo_l3_reference_io.safetensors");
         using SafeTensorsLoader weights = Open("duo_l3_reference_weights.safetensors");
-        MiniMaxH3VideoVaeEncoder encoder = Encoder(weights);
+        MiniMaxH3VideoVaeEncoder encoder = DuoCodecFixture.VideoEncoder(weights.GetAllTensors());
         using Tensor fitted = io.GetTensor("wide.fitted");
         using CpuBackend backend = new();
 
@@ -85,7 +85,7 @@ public sealed class DuoReferenceEncodeParityTests(ITestOutputHelper output)
 
         using Tensor fitted = io.GetTensor("wide.fitted");
         using CpuBackend backend = new();
-        float[] rows = DuoReferenceImage.EncodeRows(backend, Encoder(weights), fitted.AsReadOnlySpan<byte>(), Width, Height, config);
+        float[] rows = DuoReferenceImage.EncodeRows(backend, DuoCodecFixture.VideoEncoder(weights.GetAllTensors()), fitted.AsReadOnlySpan<byte>(), Width, Height, config);
 
         using Tensor bf16Latent = io.GetTensor("wide.latent_bf16");
         using Tensor bf16Shaped = new(reshaped.Shape, DType.F32);
@@ -106,17 +106,6 @@ public sealed class DuoReferenceEncodeParityTests(ITestOutputHelper output)
         }
         output.WriteLine($"bfloat16 rows: {differing} of {rows.Length} values one step apart from upstream's");
         Assert.True(differing <= rows.Length / 100, $"{differing} rounded values differ");
-    }
-
-    private static MiniMaxH3VideoVaeEncoder Encoder(SafeTensorsLoader weights)
-    {
-        MiniMaxH3VideoVaeEncoder encoder = new(new MiniMaxH3VideoVaeConfig
-        {
-            EncoderChannelMult = [1, 1, 1, 1, 2], EncoderSpaceDown = [2, 2, 2, 2, 1], EncoderTimeDown = [1, 2, 2, 1, 1], EncoderResBlocks = 1,
-            TileSize = 64, TileOverlapMin = 16,
-        });
-        encoder.LoadWeights(weights.GetAllTensors());
-        return encoder;
     }
 
     private static (double RelRms, float MaxAbs) Compare(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected)

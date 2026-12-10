@@ -153,6 +153,7 @@ public sealed partial class CudaKernels : IDisposable
     private readonly nint _lmEmbedGatherDecodeF32;
     private readonly nint _lmEmbedGatherDecodeF16;
     private readonly nint _lmEmbedGatherDecodeBF16;
+    private readonly nint _lmEmbedGatherDecodeQ8_0;
     private readonly nint _lmHistoryAppendDistinct;
     private readonly nint _lmRepetitionPenaltyF32;
     private readonly CudaModule _flashAttnF32Module;
@@ -984,6 +985,8 @@ public sealed partial class CudaKernels : IDisposable
         _lmEmbedGatherModule = LoadOwnedModule(Ptx("lm_embed_gather"));
         _lmEmbedGatherDecodeF16 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_f16");
         _lmEmbedGatherDecodeBF16 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_bf16");
+        // Optional: an older lm_embed_gather.ptx lacks it, and CanGatherEmbedRow then keeps a Q8_0 table on the host.
+        _lmEmbedGatherDecodeQ8_0 = _lmEmbedGatherModule.TryGetFunction("lm_embed_gather_decode_q8_0");
         // The distinct-history append lives in its own module so the hand-tuned lm_f32 PTX is not rebuilt for it.
         _lmHistoryModule = LoadOwnedModule(Ptx("lm_history_f32"));
         _lmHistoryAppendDistinct = _lmHistoryModule.GetFunction("lm_history_append_distinct");
@@ -1104,6 +1107,7 @@ public sealed partial class CudaKernels : IDisposable
         _mulMatVecQ5KQ8_1 = _mulMatVecQ5KQ8_1Module.GetFunction("mul_mat_vec_q5k_q8_1");
         LoadMoeKernels();
         LoadDitNormActKernels();
+        LoadHcGatedKernels();
         LoadSsmPrefillKernels();
         LoadChannelDecayPrefillKernel();
         LoadSelectiveScanKernel();
@@ -1126,6 +1130,7 @@ public sealed partial class CudaKernels : IDisposable
         LoadGuidanceKernels();
         LoadReductionKernels();
         LoadRowIndexKernels();
+        LoadResample2dKernels();
         LoadNeighborhoodAttentionKernels();
         LoadInt8AttentionV2Kernels();
         if (_skippedModules.Count > 0)
@@ -2057,7 +2062,7 @@ public sealed partial class CudaKernels : IDisposable
     /// <summary>N tile of the fused mma GEMM; N must be a whole multiple (M is predicated, N and K are not).</summary>
     private const int Int8MmaTileN = 256;
 
-    /// <summary>Whether the fused-dequant int8 mma GEMM can serve this shape. The kernel tiles 128x128x64 with no N/K remainder handling (M is predicated), so K and N must be whole multiples; every LTX-2.5 DiT shape is. Callers fall back to <see cref="Int8GemmExecutor"/> + the separate dequant kernel otherwise.</summary>
+    /// <summary>Whether the fused-dequant int8 mma GEMM can serve this shape. The kernel tiles 128(M) x 256(N) x 64(K) with no N/K remainder handling (M is predicated), so N must be a whole multiple of 256 and K of 64; every LTX-2.5 DiT shape is. Callers fall back to <see cref="Int8GemmExecutor"/> + the separate dequant kernel otherwise.</summary>
     public bool HasInt8MmaGemm(int m, int n, int k) =>
         _int8MmaModule is not null && m > 0 && n % Int8MmaTileN == 0 && k % 64 == 0;
 
@@ -2066,7 +2071,7 @@ public sealed partial class CudaKernels : IDisposable
         ulong bias, int m, int n, int k, uint actMode, nint stream)
         => LaunchInt8MmaGemmDequant(d, a, b, actScale, wScale, bias, m, n, k, actMode, stream, Int8MmaSwizzle);
 
-    /// <param name="swizzle">Layout arm. Exposed so a benchmark can time both entry points against the same cold buffers in ONE process — the env var is read once at type init, so an env-only switch would force separate processes and reintroduce the between-run spread the comparison is trying to resolve.</param>
+    /// <param name="swizzle">Layout arm. Exposed so a benchmark can time both entry points against the same cold buffers in ONE process, back to back, without changing <c>numerics.int8MmaSwizzle</c> knob state between calls.</param>
     /// <inheritdoc cref="LaunchInt8MmaGemmDequant(ulong,ulong,ulong,ulong,ulong,ulong,int,int,int,uint,nint)"/>
     public unsafe void LaunchInt8MmaGemmDequant(ulong d, ulong a, ulong b, ulong actScale, ulong wScale,
         ulong bias, int m, int n, int k, uint actMode, nint stream, bool swizzle)
@@ -3060,8 +3065,17 @@ public sealed partial class CudaKernels : IDisposable
 
     /// <summary>Device-indexed gather from a half- or bfloat16-stored table into an F32 row (lm_embed_gather.cu).</summary>
     public unsafe void LaunchEmbedGatherDecodeTable(ulong output, ulong embedTable, ulong tokenId, int hidden, bool bf16, nint stream)
+        => LaunchEmbedGatherDecodeStored(bf16 ? _lmEmbedGatherDecodeBF16 : _lmEmbedGatherDecodeF16, output, embedTable, tokenId, hidden, stream);
+
+    /// <summary>Device-indexed gather from a Q8_0-packed table into an F32 row (lm_embed_gather.cu); <paramref name="hidden"/> is whole blocks.</summary>
+    public void LaunchEmbedGatherDecodeQ8_0(ulong output, ulong embedTable, ulong tokenId, int hidden, nint stream)
+        => LaunchEmbedGatherDecodeStored(_lmEmbedGatherDecodeQ8_0, output, embedTable, tokenId, hidden, stream);
+
+    /// <summary>True when lm_embed_gather.ptx has the Q8_0 entry.</summary>
+    public bool HasEmbedGatherQ8_0 => _lmEmbedGatherDecodeQ8_0 != 0;
+
+    private unsafe void LaunchEmbedGatherDecodeStored(nint function, ulong output, ulong embedTable, ulong tokenId, int hidden, nint stream)
     {
-        nint function = bf16 ? _lmEmbedGatherDecodeBF16 : _lmEmbedGatherDecodeF16;
         if (function == 0) throw new InvalidOperationException("lm_embed_gather.ptx not present in the Ptx folder.");
         ulong outArg = output, embArg = embedTable, tokArg = tokenId;
         uint hiddenArg = (uint)hidden;

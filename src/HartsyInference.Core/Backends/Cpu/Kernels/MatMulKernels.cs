@@ -13,24 +13,11 @@ public static class MatMulKernels
     // VoiceFrontendAllocationTests is what checks the whole path allocates nothing.
     private static readonly unsafe Action<int, LinearTiles> LinearTileBody = LinearTile;
 
-    /// <summary>These kernels read tensor data as <c>float*</c>. A non-F32 tensor (e.g. bf16/f16 weights loaded
-    /// straight from a checkpoint) has half the bytes per element, so casting its pointer to <c>float*</c> reads
-    /// off the end of the allocation and corrupts the heap. Fail loudly instead: the CPU backend is F32-only, so
-    /// callers must cast weights to F32 (e.g. <see cref="Tensor.CastTo"/>) before dispatching here.</summary>
-    private static void RequireF32(Tensor output, Tensor a, Tensor b, Tensor? bias, string op)
-    {
-        if (output.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 ||
-            (bias is not null && bias.DType != DType.F32))
-            throw new ArgumentException(
-                $"{op}: the CPU backend is F32-only (got output={output.DType}, a={a.DType}, b={b.DType}" +
-                $"{(bias is not null ? $", bias={bias.DType}" : "")}). Cast non-F32 weights to F32 first.");
-    }
-
     /// <summary>Performs 2D general matrix multiplication: output[M,N] = a[M,K] @ b[K,N]. Uses a tiled approach with AVX2 vectorization for the inner accumulation loop. Both input matrices are expected in row-major layout.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void MatMul(Tensor output, Tensor a, Tensor b)
     {
-        RequireF32(output, a, b, null, nameof(MatMul));
+        CpuF32Operands.Require(nameof(MatMul), output, a, b, null);
         int M = (int)a.Shape[0];
         int K = (int)a.Shape[1];
         int N = (int)b.Shape[1];
@@ -39,7 +26,7 @@ public static class MatMulKernels
         float* pB = (float*)b.DataPointer;
         float* pOut = (float*)output.DataPointer;
 
-        NativeMemory.Clear(pOut, (nuint)(M * N * sizeof(float)));
+        NativeMemory.Clear(pOut, (nuint)M * (nuint)N * sizeof(float));
 
         // Tiled GEMM, fanned out over (row tile x column tile). Every (i, j) belongs to exactly one such pair,
         // so the split is race-free; the K tiles stay inside a task because they accumulate into the same
@@ -61,13 +48,13 @@ public static class MatMulKernels
                 {
                     for (int i = ii; i < iEnd; i++)
                     {
-                        float* rowA = pA + i * K;
-                        float* rowOut = pOut + i * N;
+                        float* rowA = pA + (long)i * K;
+                        float* rowOut = pOut + (long)i * N;
 
                         for (int k = kk; k < kEnd; k++)
                         {
                             float aVal = rowA[k];
-                            float* rowB = pB + k * N;
+                            float* rowB = pB + (long)k * N;
 
                             int j = jj;
 
@@ -118,7 +105,12 @@ public static class MatMulKernels
                 $"The CPU linear kernel takes int8 weights only as int8_tensorwise with per-row scales; this weight {weight.Shape} has none.");
         if (info.ConvRotGroupSize != 0)
             throw new NotSupportedException($"The CPU linear kernel does not undo the ConvRot rotation (group {info.ConvRotGroupSize}); dequantise the weight first.");
-        return HartsyInference.Core.Tensors.Int8ConvRotCodec.DequantToF32Exact(weight, info.RowScale);
+        Tensor dense = HartsyInference.Core.Tensors.Int8ConvRotCodec.DequantToF32Exact(weight, info.RowScale);
+        if (weight.Fp8ScaleFactor != 1f)
+        {
+            foreach (ref float value in dense.AsSpan<float>()) value *= weight.Fp8ScaleFactor;
+        }
+        return dense;
     }
 
     /// <summary>Linear layer: output[M,N] = input[M,K] × weight^T[K,N] + bias[N]. Weight is [N, K] row-major (PyTorch convention). Uses tiled GEMM with AVX2 for the matmul, then adds bias.</summary>
@@ -138,7 +130,7 @@ public static class MatMulKernels
         Tensor? b = biasF32 ?? bias;
         try
         {
-            RequireF32(output, input, w, b, nameof(LinearTransB));
+            CpuF32Operands.Require(nameof(LinearTransB), output, input, w, b);
             int N = (int)w.Shape[0]; // outDim
             int K = (int)w.Shape[1]; // inDim
             int M = (int)(input.ElementCount / K); // batch*seqLen
@@ -153,7 +145,7 @@ public static class MatMulKernels
             float* pW = (float*)w.DataPointer;
             float* pOut = (float*)output.DataPointer;
 
-            NativeMemory.Clear(pOut, (nuint)(M * N * sizeof(float)));
+            NativeMemory.Clear(pOut, (nuint)M * (nuint)N * sizeof(float));
 
             // Tiled GEMM: C[M,N] = A[M,K] × B^T[K,N] where B is stored as [N, K]
             // Access pattern: for each (i, j), sum_k A[i,k] * B[j,k]
@@ -171,10 +163,10 @@ public static class MatMulKernels
                 float* bPtr = (float*)b.DataPointer;
                 for (int m = 0; m < M; m++)
                 {
-                    int rowOffset = m * N;
+                    float* row = pOut + (long)m * N;
                     for (int n = 0; n < N; n++)
                     {
-                        pOut[rowOffset + n] += bPtr[n];
+                        row[n] += bPtr[n];
                     }
                 }
             }
@@ -206,8 +198,8 @@ public static class MatMulKernels
 
             for (int i = ii; i < iEnd; i++)
             {
-                float* rowA = pIn + i * K;
-                float* rowOut = pOut + i * N;
+                float* rowA = pIn + (long)i * K;
+                float* rowOut = pOut + (long)i * N;
 
                 int j = jj;
                 if (Avx2.IsSupported)
@@ -218,7 +210,7 @@ public static class MatMulKernels
                     // same order — so the output is bit-identical, only faster.
                     for (; j + 4 <= jEnd; j += 4)
                     {
-                        float* w0 = pW + j * K;
+                        float* w0 = pW + (long)j * K;
                         float* w1 = w0 + K;
                         float* w2 = w1 + K;
                         float* w3 = w2 + K;
@@ -252,7 +244,7 @@ public static class MatMulKernels
 
                 for (; j < jEnd; j++)
                 {
-                    float* rowW = pW + j * K;
+                    float* rowW = pW + (long)j * K;
                     float sum = 0f;
 
                     int k = kk;
@@ -312,6 +304,7 @@ public static class MatMulKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void BatchedMatMul(Tensor output, Tensor a, Tensor b)
     {
+        CpuF32Operands.Require(nameof(BatchedMatMul), output, a, b);
         long batchSize = a.Shape[0];
         long M = a.Shape[1];
         long K = a.Shape[2];

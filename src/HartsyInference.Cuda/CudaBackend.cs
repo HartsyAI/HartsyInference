@@ -836,6 +836,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             ReadOnlySpan<float> source = rowScale.AsReadOnlySpan<float>();
             if (source.Length == 1) scales.AsSpan().Fill(source[0]);
             else source[..n].CopyTo(scales);
+            // The GEMM is integer, so this row scale is where the weight's alpha has to go.
+            if (weight.Fp8ScaleFactor != 1f)
+                for (int i = 0; i < n; i++) scales[i] *= weight.Fp8ScaleFactor;
 
             ulong dev = GpuTransferHelper.AllocateDevice((nuint)(n * sizeof(float)));
             try
@@ -874,6 +877,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (_kernels is not { HasInt8DequantKernels: true }) return Int8UnpackRefusal.NoKernel;
         if (weight.Shape.Rank != 2) return Int8UnpackRefusal.Rank;
         if (fuseGelu || preGate is not null) return Int8UnpackRefusal.Fused;
+        // The unpack multiplies by the row scales, which already hold the factor (EnsureInt8RowScaleDev), and its GEMM by alpha, so it would count twice.
         return weight.Fp8ScaleFactor == 1f ? Int8UnpackRefusal.None : Int8UnpackRefusal.Fp8Scale;
     }
 
@@ -1307,12 +1311,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     // a capture-time cuMemAllocAsync becomes a GRAPH-OWNED allocation whose lifetime dies with the graph,
     // which must not back a pointer this class caches (callers fall back to transient per-call buffers in
     // that case; in practice the pre-capture warm-up forward pass sizes both buffers to their maximum
-    // before any capture begins, so the fallback never fires on the graph path).
-    private ulong _dp4aScratch;
-    private nuint _dp4aScratchBytes;
+    // before any capture begins, so the fallback never fires on the graph path). A graph leases the dp4a buffer it
+    // baked, so a later, larger eager call retires it instead of freeing it under the graph.
+    private readonly HighWaterWorkspace _dp4aWorkspace = new(static bytes => GpuTransferHelper.AllocateDevice((nuint)bytes),
+        GpuTransferHelper.FreeDevice);
     private ulong _argmaxScratch;
-    private ulong _ssmDeltaScratch;
-    private nuint _ssmDeltaScratchBytes;
+    // Leased like the dp4a scratch: a captured SSM delta step bakes this buffer's address, so a later larger call retires it.
+    private readonly HighWaterWorkspace _ssmDeltaWorkspace = new(static bytes => GpuTransferHelper.AllocateDevice((nuint)bytes),
+        GpuTransferHelper.FreeDevice);
     // Recorded fences come back here for reuse, so a fence per layer costs one record instead of an event create/destroy.
     private readonly Stack<nint> _fencePool = new();
 
@@ -1322,15 +1328,39 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return status != 0;   // CU_STREAM_CAPTURE_STATUS_NONE = 0
     }
 
-    /// <summary>Returns the persistent dp4a scratch grown to at least <paramref name="bytes"/>, or 0 mid-capture (use transient buffers).</summary>
+    /// <summary>Returns the persistent dp4a scratch grown to at least <paramref name="bytes"/>, or 0 mid-capture or when that
+    /// size did not fit (use transient buffers). The graph being captured leases the buffer it is handed.</summary>
     private ulong EnsureDp4aScratch(nuint bytes)
     {
-        if (bytes <= _dp4aScratchBytes) return _dp4aScratch;
-        if (StreamIsCapturing()) return 0;
-        if (_dp4aScratch != 0) GpuTransferHelper.FreeDevice(_dp4aScratch);
-        _dp4aScratch = GpuTransferHelper.AllocateDevice(bytes);
-        _dp4aScratchBytes = bytes;
-        return _dp4aScratch;
+        ulong scratch = _dp4aWorkspace.Use((long)bytes, CapturingGraph);
+        if (scratch != 0 || StreamIsCapturing()) return scratch;
+        return _dp4aWorkspace.Grow((long)bytes);
+    }
+
+    /// <summary>Bytes the SSM delta scratch holds now.</summary>
+    internal long SsmDeltaScratchBytes => _ssmDeltaWorkspace.Bytes;
+
+    /// <summary>Bytes of earlier SSM delta scratch buffers kept alive because a captured graph still replays into them.</summary>
+    internal long SsmDeltaScratchRetainedBytes
+    {
+        get
+        {
+            using OpScope _op = EnterOp();
+            return _ssmDeltaWorkspace.RetainedBytes;
+        }
+    }
+
+    /// <summary>Bytes the dp4a scratch holds now.</summary>
+    internal long Dp4aScratchBytes => _dp4aWorkspace.Bytes;
+
+    /// <summary>Bytes of earlier dp4a scratch buffers kept alive because a captured graph still replays into them.</summary>
+    internal long Dp4aScratchRetainedBytes
+    {
+        get
+        {
+            using OpScope _op = EnterOp();
+            return _dp4aWorkspace.RetainedBytes;
+        }
     }
 
     /// <summary>Opt-in: mixed bf16/f32 GEMMs at F32 precision (cast bf16 weight UP, not truncate activation). Default <c>false</c>.</summary>
@@ -2230,7 +2260,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 + "projection only. LinearFused must un-fuse when the weight carries one.");
         }
         LowRankAdjunctGemm.Accumulate(this, output, input,
-            weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct);
+            weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct, weight.OutputDamp);
     }
 
     private unsafe void LinearCore(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
@@ -2257,6 +2287,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             using Tensor dequantized = Int8RoundingMode(weight) == 2
                 ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
                 : Int8ConvRotCodec.DequantToBf16(weight, int8Info.RowScale, int8Info.ConvRotGroupSize, int8Info.ReferenceRounding);
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
@@ -2284,6 +2315,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 : packedInfo.DenseDType is { } dense
                     ? Nvfp4ResidentCodec.DequantToDense(weight, packedInfo.BlockScale, packedInfo.GlobalScale!, dense)
                     : Nvfp4ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale, packedInfo.GlobalScale!);
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
@@ -2564,7 +2596,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 DType gemvDtype = int8Unpack ? DType.BF16 : blockScaled is null ? UnpackedWeightDType(weight) : weight.DType;
                 // A float32-input INT8 layer (mode 2) keeps its exact float32 product: the GEMV reads a BF16 unpack, so it takes the float32 GEMM instead.
                 bool exactF32Int8 = int8Unpack && Int8RoundingMode(weight) == 2;
-                if (EnableBf16Gemv && !exactF32Int8 && _kernels!.HasFloatGemv && (gemvDtype == DType.BF16 || gemvDtype == DType.F16))
+                // These kernels have no alpha, so a scaled weight takes the GEMM.
+                if (EnableBf16Gemv && !exactF32Int8 && weight.Fp8ScaleFactor == 1f && _kernels!.HasFloatGemv
+                    && (gemvDtype == DType.BF16 || gemvDtype == DType.F16))
                 {
                     // The fused GEMV kernels take an F32 bias pointer. Checkpoints that keep their small
                     // linears in 16-bit float ship the bias in the SAME dtype (Krea2 fp8_scaled: BF16
@@ -4262,7 +4296,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Every persistent leased workspace of this backend: the one place a new one is added, so graph release,
     /// the activations-freeing release and teardown cover it.</summary>
-    private HighWaterWorkspace[] Workspaces => [_int8V2Workspace, _decodePartials];
+    private HighWaterWorkspace[] Workspaces => [.. ActivationWorkspaces, _dp4aWorkspace, _ssmDeltaWorkspace];
+
+    /// <summary>The workspaces an activation free gives back; the dp4a and SSM delta scratches outlive it, as they always have.</summary>
+    private HighWaterWorkspace[] ActivationWorkspaces => [_int8V2Workspace, _decodePartials];
 
     /// <summary>Drops the workspace leases of a graph that was disposed, reset or never finished capturing. While the
     /// stream still captures (an abort or end-capture that failed) the leases stay: a free issued now would be recorded
@@ -4713,18 +4750,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pNw = GpuTransferHelper.CopyToDevice(normW);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pO = GpuTransferHelper.AllocateDevice(outBytes);
-            // Persistent scratch for the row-parallel delta kernel's pre-norm readout. Sized on
-            // first use (the pre-capture warmup step), NEVER grown during capture — a graph would
-            // bake a dead pointer. hv*sv is model-constant, so a capture-time miss means the
-            // warmup was skipped; the launcher then falls back to the legacy single kernel.
-            nuint scratchBytes = (nuint)((hv * sv + 2 * hv) * sizeof(float));   // readout + per-head gate scalars
-            if (_ssmDeltaScratchBytes < scratchBytes && !StreamIsCapturing())
-            {
-                if (_ssmDeltaScratch != 0) GpuTransferHelper.FreeDevice(_ssmDeltaScratch);
-                _ssmDeltaScratch = GpuTransferHelper.AllocateDevice(scratchBytes);
-                _ssmDeltaScratchBytes = scratchBytes;
-            }
-            ulong oScratch = _ssmDeltaScratchBytes >= scratchBytes ? _ssmDeltaScratch : 0;
+            // Persistent scratch for the row-parallel delta kernel's pre-norm readout, never grown during capture; a
+            // capture leases it, so a later growth retires it. A capture-time miss falls back to the legacy single kernel.
+            long scratchBytes = (long)(hv * sv + 2 * hv) * sizeof(float);   // readout + per-head gate scalars
+            ulong oScratch = _ssmDeltaWorkspace.Use(scratchBytes, CapturingGraph);
+            if (oScratch == 0 && !StreamIsCapturing()) oScratch = _ssmDeltaWorkspace.Grow(scratchBytes);
             _kernels!.LaunchSsmDeltaStep(pO, pSt, pQ, pK, pV, pZ, pAl, pBe, pDt, pSa, pNw,
                 hv, sv, sk, repeat, eps, _stream.Handle, oScratch);
             GpuTransferHelper.CacheActivation(output, pO, outBytes);
@@ -5883,24 +5913,27 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (mask is not null)
             {
                 long maskHeadStride = sq * skv;
-                for (long bh = 0; bh < totalHeads; bh++)
+                long MaskBlock(long batchHead) => mask.Shape.Rank switch
                 {
-                    long batchIndex = bh / h;
-                    long headIndex = bh % h;
-                    long maskBlock = mask.Shape.Rank switch
-                    {
-                        2 => 0,
-                        3 => mask.Shape[0] == 1 ? 0 : headIndex,
-                        4 => (mask.Shape[0] == 1 ? 0 : batchIndex) * mask.Shape[1]
-                            + (mask.Shape[1] == 1 ? 0 : headIndex),
-                        _ => throw new InvalidOperationException("Validated SDPA mask rank changed before dispatch."),
-                    };
+                    2 => 0,
+                    3 => mask.Shape[0] == 1 ? 0 : batchHead % h,
+                    4 => (mask.Shape[0] == 1 ? 0 : batchHead / h) * mask.Shape[1]
+                        + (mask.Shape[1] == 1 ? 0 : batchHead % h),
+                    _ => throw new InvalidOperationException("Validated SDPA mask rank changed before dispatch."),
+                };
+                // Heads whose mask blocks follow each other share one launch: the kernel normalizes every row on its own, and one launch per
+                // head costs more than the softmax when the batch is thousands of small windows.
+                for (long bh = 0, run; bh < totalHeads; bh += run)
+                {
+                    long maskBlock = MaskBlock(bh);
+                    run = 1;
+                    while (bh + run < totalHeads && MaskBlock(bh + run) == maskBlock + run) run++;
                     ulong scorePointer = scoresBuf + (ulong)(bh * strideScores * elemSize);
                     ulong maskPointer = opMask + (ulong)(maskBlock * maskHeadStride * sizeof(float));
                     // Fuse F32 bias addition into softmax: -infinity remains exclusion and finite bias
                     // keeps its public precision even when the score/probability storage is F16.
                     _kernels!.LaunchAttentionSoftmax(
-                        scorePointer, maskPointer, (int)skv, (int)sq, isF16, _stream.Handle);
+                        scorePointer, maskPointer, (int)skv, checked((int)(run * sq)), isF16, _stream.Handle);
                 }
             }
             else
@@ -6651,7 +6684,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Smallest score tile, in bytes, <see cref="TileRows"/> sizes for however little free memory is reported. <c>cuMemGetInfo</c> can
     /// read far too low: on a Windows card a process past about 8 GiB of device allocations reports no free memory while gigabytes are free, and a
-    /// tile of one query row is one cuBLAS launch per head per row (about 800 thousand per call at 32 thousand tokens, minutes per layer).</summary>
+    /// tile of one query row is a softmax and two cuBLAS launches per row (plus one bias launch per head with a key bias), 32 thousand GEMMs too
+    /// small to fill the card for a 16-thousand-token call.</summary>
     internal const long MinTileScoreBytes = 128L << 20;
 
     /// <summary>What the tiled attention loop remembers of its allocation failures: the tile size in bytes the allocation last had to shrink to
@@ -6730,7 +6764,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <summary>The query-tiled loop of <see cref="SdpaTiledF32"/> over F32 device buffers, shared with the BF16 path
-    /// of <see cref="ScaledDotProductAttention"/>, which runs it on its F32 casts.</summary>
+    /// of <see cref="ScaledDotProductAttention"/>, which runs it on its F32 casts. Each tile issues one strided-batched QKᵀ and one
+    /// strided-batched PV GEMM over every head, in plain F32 even where TF32 is permitted, when the tile is tall enough
+    /// (<see cref="UsesBatchedGemms"/>), and one GEMM per head otherwise; a key bias is still accumulated head by head (its rows need not
+    /// sit at one stride).</summary>
     private unsafe void SdpaTiledF32Core(ulong pQ, ulong pK, ulong pV, ulong pOut, long totalHeads, long sq, long skv,
         long d, float scale, ulong pBias, long heads, AttentionMaskLayout biasLayout)
     {
@@ -6781,29 +6818,38 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
             long strideQ = sq * d, strideK = skv * d, strideV = skv * d, strideOut = sq * d;
             float alpha = scale, beta = 0f, one = 1f, zero = 0f;
+            int batch = checked((int)totalHeads);
+            TiledGemmForm form = ForcedTiledGemmForm();
+            // Plain F32 whatever SdpaF32Compute permits: cuBLAS takes TF32 for a TF32-permitted batched launch at shapes where the per-head
+            // GEMMs it replaced ran plain F32, and which shapes those are cannot be predicted, so plain F32 is the only choice never less
+            // accurate than the per-head loop.
+            const int compute = CublasApi.CUBLAS_COMPUTE_32F;
 
             for (long q0 = 0; q0 < sq; q0 += Br)
             {
                 long curBr = Math.Min(Br, sq - q0);
                 long tileStride = curBr * skv;   // per-head stride within the (packed) tile score buffer
+                ulong qTile = pQ + (ulong)(q0 * d * sizeof(float));
+                ulong oTile = pOut + (ulong)(q0 * d * sizeof(float));
+                bool perHead = form == TiledGemmForm.PerHead || (form == TiledGemmForm.Auto && !UsesBatchedGemms(curBr));
 
-                // QK^T per head: scores[curBr, Skv] = scale · Q[q0:q0+curBr] · Kᵀ
-                for (long bh = 0; bh < totalHeads; bh++)
-                {
-                    ulong qPtr = pQ + (ulong)((bh * strideQ + q0 * d) * sizeof(float));
-                    ulong kPtr = pK + (ulong)(bh * strideK * sizeof(float));
-                    ulong sPtr = scoresBuf + (ulong)(bh * tileStride * sizeof(float));
-                    CublasApi.cublasGemmEx(
+                // QK^T, every head in one strided-batched launch: scores[bh][curBr, Skv] = scale · Q[bh][q0:q0+curBr] · K[bh]ᵀ.
+                // Each head is an independent GEMM at a fixed stride from the last (Q and K by their head stride, the scores by the
+                // tile's), so this is the per-head loop's math in one call instead of totalHeads.
+                if (perHead) TiledQkPerHead(qTile, pK, scoresBuf, batch, curBr, skv, d, strideQ, strideK, tileStride, alpha);
+                else
+                    CublasApi.cublasGemmStridedBatchedEx(
                         _cublasHandle,
                         CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
                         (int)skv, (int)curBr, (int)d,
                         &alpha,
-                        kPtr, CublasApi.CUDA_R_32F, (int)d,
-                        qPtr, CublasApi.CUDA_R_32F, (int)d,
+                        pK, CublasApi.CUDA_R_32F, (int)d, strideK,
+                        qTile, CublasApi.CUDA_R_32F, (int)d, strideQ,
                         &beta,
-                        sPtr, CublasApi.CUDA_R_32F, (int)skv,
-                        SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
-                }
+                        scoresBuf, CublasApi.CUDA_R_32F, (int)skv, tileStride,
+                        batch,
+                        compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                SdpaTiledTileProbeForTest?.Invoke(q0);
 
                 // A key-only additive bias needs no [Sq,Skv] duplicate — one rank-1 accumulate covers a whole
                 // head's curBr rows. Looped per head/batch (not one accumulate across totalHeads*curBr) so a
@@ -6822,23 +6868,20 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 // Row-softmax over Skv for the (totalHeads·curBr) packed rows.
                 _kernels!.LaunchAttentionSoftmax(scoresBuf, 0, (int)skv, (int)(totalHeads * curBr), false, _stream.Handle);
 
-                // scores·V per head → out[q0:q0+curBr]
-                for (long bh = 0; bh < totalHeads; bh++)
-                {
-                    ulong sPtr = scoresBuf + (ulong)(bh * tileStride * sizeof(float));
-                    ulong vPtr = pV + (ulong)(bh * strideV * sizeof(float));
-                    ulong oPtr = pOut + (ulong)((bh * strideOut + q0 * d) * sizeof(float));
-                    CublasApi.cublasGemmEx(
+                // scores·V, every head in one strided-batched launch → out[bh][q0:q0+curBr].
+                if (perHead) TiledPvPerHead(pV, scoresBuf, oTile, batch, curBr, skv, d, strideV, tileStride, strideOut);
+                else
+                    CublasApi.cublasGemmStridedBatchedEx(
                         _cublasHandle,
                         CublasApi.CUBLAS_OP_N, CublasApi.CUBLAS_OP_N,
                         (int)d, (int)curBr, (int)skv,
                         &one,
-                        vPtr, CublasApi.CUDA_R_32F, (int)d,
-                        sPtr, CublasApi.CUDA_R_32F, (int)skv,
+                        pV, CublasApi.CUDA_R_32F, (int)d, strideV,
+                        scoresBuf, CublasApi.CUDA_R_32F, (int)skv, tileStride,
                         &zero,
-                        oPtr, CublasApi.CUDA_R_32F, (int)d,
-                        SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
-                }
+                        oTile, CublasApi.CUDA_R_32F, (int)d, strideOut,
+                        batch,
+                        compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
             Interlocked.Increment(ref _sdpaTiledExecutionCount);
         }
@@ -8862,12 +8905,24 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return (cos, sin);
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Q8_0 needs whole 32-value blocks per row and the <c>lm_embed_gather_decode_q8_0</c> entry, which an older PTX lacks.</remarks>
+    public bool CanGatherEmbedRow(DType tableType, int width)
+    {
+        if (tableType == DType.F32 || tableType == DType.F16 || tableType == DType.BF16) return true;
+        if (tableType != DType.Q8_0 || width % 32 != 0) return false;
+        EnsureKernels();
+        return _kernels!.HasEmbedGatherQ8_0;
+    }
+
     public unsafe void EmbedGatherDecodeStep(Tensor output, Tensor embedTable, ulong tokenId)
     {
         bool narrow = embedTable.DType == DType.F16 || embedTable.DType == DType.BF16;
-        if (tokenId == 0 || output.DType != DType.F32 || (embedTable.DType != DType.F32 && !narrow))
+        bool q8 = embedTable.DType == DType.Q8_0;
+        if (tokenId == 0 || output.DType != DType.F32 || (embedTable.DType != DType.F32 && !narrow && !q8)
+            || q8 && (output.ElementCount % 32 != 0 || _kernels is { HasEmbedGatherQ8_0: false }))
         {
-            throw new NotSupportedException("EmbedGatherDecodeStep requires an F32, F16 or BF16 embed table and a valid device token-id buffer.");
+            throw new NotSupportedException("EmbedGatherDecodeStep requires an F32, F16, BF16 or Q8_0 embed table and a valid device token-id buffer.");
         }
         using OpScope _op = EnterOp();
         EnsureKernels();
@@ -8875,7 +8930,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         ulong pEmb = GpuTransferHelper.CopyToDevice(embedTable);
         nuint outBytes = GpuTransferHelper.ByteSize(output);
         ulong pOut = GpuTransferHelper.AllocateDevice(outBytes);
-        if (narrow) _kernels!.LaunchEmbedGatherDecodeTable(pOut, pEmb, tokenId, hidden, embedTable.DType == DType.BF16, _stream.Handle);
+        if (q8) _kernels!.LaunchEmbedGatherDecodeQ8_0(pOut, pEmb, tokenId, hidden, _stream.Handle);
+        else if (narrow) _kernels!.LaunchEmbedGatherDecodeTable(pOut, pEmb, tokenId, hidden, embedTable.DType == DType.BF16, _stream.Handle);
         else _kernels!.LaunchEmbedGatherDecode(pOut, pEmb, tokenId, hidden, _stream.Handle);
         GpuTransferHelper.CacheActivation(output, pOut, outBytes);
     }
@@ -8952,6 +9008,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         GpuTransferHelper.CacheActivation(logits, pLogits, GpuTransferHelper.ByteSize(logits));
     }
 
+    /// <inheritdoc />
+    public long KernelLaunches => DriverCounters.Launches;
+
     /// <summary>Backend-agnostic graph capture (see IBackend); auto-free-on-relaunch since replays require repeated launches.</summary>
     /// <remarks>Validated on hardware (docs/Research/CUDA_GRAPH_FINDINGS.md): per-op stream-ordered activation
     /// allocations captured inside recordWork are freed before each relaunch and reuse the same virtual addresses,
@@ -8967,17 +9026,20 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // memory-node overhead on sub-2B models). Arena buffers persist for the backend's lifetime, so
         // captured pointers stay valid across replays; overflow falls back to pool nodes (correct, slower).
         _capturingGraph = graph;
+        // Thread-local: this thread's own unsafe calls still fail the capture, but another thread's (a second backend or
+        // device allocating or freeing, outside this backend's op lock) are not refused process-wide as in global mode.
+        const int mode = CudaDriverApi.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
         try
         {
             if (EngineKnobs.GraphArena.Value)
             {
                 graph.ArenaBase = GpuTransferHelper.BeginGraphArena();
-                try { graph.Capture(recordWork); }
+                try { graph.Capture(recordWork, mode); }
                 finally { GpuTransferHelper.EndGraphArena(); }
             }
             else
             {
-                graph.Capture(recordWork);
+                graph.Capture(recordWork, mode);
             }
         }
         catch
@@ -9795,7 +9857,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     protected override void OnActivationsFreeing()
     {
         StepGraphInvalidateForActivationFree();
-        foreach (HighWaterWorkspace workspace in Workspaces) workspace.ReleaseCurrent();
+        foreach (HighWaterWorkspace workspace in ActivationWorkspaces) workspace.ReleaseCurrent();
+        // These outlive the activations (graphs lease them); only a remembered out-of-memory is forgotten.
+        _dp4aWorkspace.ResetGrowthFailure();
+        _ssmDeltaWorkspace.ResetGrowthFailure();
     }
 
     private void StepGraphInvalidateForActivationFree()
@@ -10052,22 +10117,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (_stream is not null) Attempt("compute-stream drain", _stream.Synchronize);
             if (_uploadStream is not null) Attempt("upload-stream drain", _uploadStream.Synchronize);
 
-            ulong dp4aScratch = _dp4aScratch;
-            _dp4aScratch = 0;
-            _dp4aScratchBytes = 0;
             ulong argmaxScratch = _argmaxScratch;
             _argmaxScratch = 0;
-            ulong ssmScratch = _ssmDeltaScratch;
-            _ssmDeltaScratch = 0;
-            _ssmDeltaScratchBytes = 0;
             ulong[] workspaceBuffers = [.. Workspaces.SelectMany(static workspace => workspace.Detach())];
             if (state is not null)
             {
-                if (dp4aScratch != 0) Attempt("dp4a scratch", () => GpuTransferHelper.FreeDevice(state, dp4aScratch));
                 foreach (ulong workspaceBuffer in workspaceBuffers)
                     Attempt("persistent workspace", () => GpuTransferHelper.FreeDevice(state, workspaceBuffer));
                 if (argmaxScratch != 0) Attempt("argmax scratch", () => GpuTransferHelper.FreeDevice(state, argmaxScratch));
-                if (ssmScratch != 0) Attempt("SSM delta scratch", () => GpuTransferHelper.FreeDevice(state, ssmScratch));
                 Attempt("W8A8 caches", () => FreeW8A8Cache(state));
             }
             Attempt("FP8 input-scale cache", FreeAllFp8InputScales);

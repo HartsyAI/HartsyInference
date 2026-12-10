@@ -975,7 +975,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         // Outside the scope: Accumulate re-enters through the public ops, exactly as an ordinary caller would.
         if (weight.LowRankAdjunct is { IsActive: true } adjunct)
         {
-            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct);
+            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, weight.OutputDamp);
         }
     }
 
@@ -993,7 +993,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         // A LoRA that cannot merge into packed blocks rides as an adjunct; outside the scope, as Linear applies it.
         if (quantWeight.LowRankAdjunct is { IsActive: true } adjunct)
         {
-            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct);
+            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, quantWeight.OutputDamp);
         }
     }
 
@@ -3784,6 +3784,10 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
     }
 
     // ── Embed gather + argmax ───────────────────────────────────────────────────────────────────────────
+
+    /// <inheritdoc/>
+    public bool CanGatherEmbedRow(DType tableType, int width) =>
+        tableType == DType.F32 || (tableType == DType.F16 || tableType == DType.BF16) && width % 2 == 0;
 
     /// <summary>Gathers one row of an F32, F16 or BF16 embed table, selected by the device token id, widened to F32.</summary>
     /// <remarks>The table is uploaded in its stored dtype (no conversion), and the F16/BF16 shaders widen it exactly. A narrow

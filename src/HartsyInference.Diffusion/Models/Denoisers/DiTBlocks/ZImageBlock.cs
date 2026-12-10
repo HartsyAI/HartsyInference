@@ -84,7 +84,7 @@ public sealed unsafe class ZImageBlock
         // path is untouched when the flag is off so the baseline stays bit-identical.
         if (_useF16SandwichDamp)
         {
-            _attnOutWeight.Fp8ScaleFactor *= F16SandwichDamp.Factor;
+            _attnOutWeight.DampOutput(F16SandwichDamp.Factor);
         }
 
         _normQ.LoadWeights(weights[$"{prefix}.attention.q_norm.weight"]);
@@ -116,7 +116,7 @@ public sealed unsafe class ZImageBlock
         if (_useF16SandwichDamp)
         {
             // Damps silu(w1·x)·(w3·x) AND the w2 output linearly; ffn_norm2 cancels the factor with the matched eps.
-            _w3Weight.Fp8ScaleFactor *= F16SandwichDamp.Factor;
+            _w3Weight.DampOutput(F16SandwichDamp.Factor);
         }
     }
 
@@ -257,11 +257,13 @@ public sealed unsafe class ZImageBlock
         LowRankAdjunct? vAdj = qkv.LowRankAdjunct?.SliceRows(2L * h, h);
 
         Tensor q = new Tensor(splitShape, qkv.DType)
-            { Fp8ScaleFactor = qkv.Fp8ScaleFactor, QuantInfo = qInfo, LowRankAdjunct = qAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
+            { QuantInfo = qInfo, LowRankAdjunct = qAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
         Tensor k = new Tensor(splitShape, qkv.DType)
-            { Fp8ScaleFactor = qkv.Fp8ScaleFactor, QuantInfo = kInfo, LowRankAdjunct = kAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
+            { QuantInfo = kInfo, LowRankAdjunct = kAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
         Tensor v = new Tensor(splitShape, qkv.DType)
-            { Fp8ScaleFactor = qkv.Fp8ScaleFactor, QuantInfo = vInfo, LowRankAdjunct = vAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
+            { QuantInfo = vInfo, LowRankAdjunct = vAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
+
+        foreach (Tensor part in new[] { q, k, v }) part.CopyScaleFrom(qkv);
 
         byte* src = (byte*)qkv.DataPointer;
         Buffer.MemoryCopy(src, (void*)q.DataPointer, chunkBytes, chunkBytes);

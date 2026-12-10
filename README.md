@@ -35,11 +35,27 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
 
+Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
+[audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
 timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
+
+Images cover text-to-image, editing and inpainting across the families in
+[image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`
+runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistilled build; both are under the FLUX Non-Commercial
+License and must not be hosted commercially.
+
+Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
+subject with a soft alpha channel. There are 20 BiRefNet checkpoints, among them `birefnet-matting`, `birefnet-portrait`,
+`birefnet-hr` (2048 px), the small `birefnet-lite` and the newer `birefnet-v2-dis5k` (DINOv3 License); `rmbg` and `rmbg3` are the
+Bria models. On an RTX 3060 a `birefnet` cutout takes about 0.6 s with the default settings (TF32), close to PyTorch; Vulkan takes
+12 to 22 s, depending on the CPU.
+See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
 
 ## CLI and HTTP
 
@@ -75,8 +91,8 @@ features remain subject to their individual
 ## HairDeck: hair cards from one image
 
 HairDeck (`hairdeck`) turns one character image into a GLB of hair cards, with per-card colours and optional spring-bone
-chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck
-(its BiRefNet-matting preprocessing needs `LeakyRelu`, which the Vulkan backend does not implement). Weights are from
+chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck,
+because none of it has been checked there. Weights are from
 [`hyz317/HairDeck`](https://huggingface.co/hyz317/HairDeck) (Apache-2.0). Output is static (hair cards and chain tubes) or
 rigged (the cards skinned to the spring chains, with head-motion clips). VRM packaging is not implemented.
 

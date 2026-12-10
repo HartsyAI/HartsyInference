@@ -20,8 +20,8 @@ hartsy-opparity check --op attention --backend cuda --fixtures /data/fixtures
 ```
 
 - A **case** is one op invocation with seeded operands covering one caller's parameter set. Case sets live in
-  `tools/OpParity/Cases/`; `hartsy-opparity list` prints them. A new op family adds a case class and registers it.
-  Families today: `smoke`, `attention`, `layout` (the strided copy, accumulate and pad calls of [BACKEND_OPS.md](BACKEND_OPS.md)) `shuffle` (its pixel shuffles), `rotary` (every rotary position embedding) `qkvdecode` (the graph-decode QKV epilogue; its cases need a device position buffer, so they record on CUDA and Vulkan only) `normmod` (every norm-and-modulate form and the modulation chunk split), `gating` (the gated linear units, group gates, fused linear epilogues and the dense MoE gate), `guidance` (the guided Euler steps and the guided top-K logits), `rowindex` (the row gather, scatter-add and gather-add and the dense-grid scatter and gather), `point` (uniform fake quantization and the Fourier embedding) `neighborhood` (3D neighborhood attention) and `blocksparse` (3D block-sparse attention, judged against the CPU backend).
+  `tools/OpParity/Cases/`; `hartsy-opparity list` prints them. A new op family adds a case class there; the tool finds every class with a `Cases()`.
+  Families today: `smoke`, `attention`, `layout` (the strided copy, accumulate and pad calls of [BACKEND_OPS.md](BACKEND_OPS.md)), `shuffle` (its pixel shuffles), `rotary` (every rotary position embedding), `qkvdecode` (the graph-decode QKV epilogue; its cases need a device position buffer, so they record on CUDA and Vulkan only), `normmod` (every norm-and-modulate form and the modulation chunk split), `gating` (the gated linear units, group gates, fused linear epilogues and the dense MoE gate), `guidance` (the guided Euler steps and the guided top-K logits), `rowindex` (the row gather, scatter-add and gather-add and the dense-grid scatter and gather), `point` (uniform fake quantization and the Fourier embedding), `reduction` (sums of products), `resample` (the bilinear resize and the grid sample, judged against the CPU backend), `strided` (the strided copy and accumulate by the shape of their innermost run, judged on every backend, the CPU included, by the case's own element-by-element walk), `neighborhood` (3D neighborhood attention) and `blocksparse` (3D block-sparse attention, judged against the CPU backend).
 - `record` writes `inputs.safetensors`, `outputs.safetensors` and `manifest.json` under
   `{fixtures}/{family}/{case}/{backend}/`. The manifest holds the commit, backend and device, the hashes of the kernel
   artifacts the backend loads (PTX or SPIR-V), the settings file in force, the fixture hashes and the case's acceptance
@@ -35,6 +35,13 @@ hartsy-opparity check --op attention --backend cuda --fixtures /data/fixtures
   compiler output may change; `HostReference` for a case whose semantics the change corrects on purpose, which is
   compared against the CPU backend rather than the old output. Every output must be finite unless the case names it in
   `MayBeNonFinite` (masked logits, the LSE of a fully excluded row).
+- **What a pass means.** A `BitIdentical` or `Tolerance` case is compared with what the *same* backend gave in the recorded run, not with the CPU.
+  Recorded on an older commit, it shows that a change kept that backend's results. Recorded and checked with one build, it only shows that the case
+  runs and repeats. Neither shows that two backends agree; only the `HostReference` cases
+  do, and a case the recorded run could not serve. Of the 131 cases in `shuffle`, `rotary`, `qkvdecode`,
+  `normmod`, `gating`, `guidance`, `point` and `neighborhood`, which joined the list on 2026-12-10, 3 are `HostReference` (all in `gating`), and so far
+  the other 128 have only been recorded and checked with one build.
+- The last lines of a run count the cases compared or recorded and the ones skipped on that backend.
 - `check` also reports when a kernel artifact's hash differs from the one recorded, so a re-parameterized kernel is
   visible even when its numbers still pass.
 

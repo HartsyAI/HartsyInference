@@ -11,7 +11,7 @@ public partial interface IBackend
     unsafe void TriplaneGridSample(Tensor outputF, Tensor planes, Tensor? coords, long chunkStart,
         int count, int channels, int planeH, int planeW, float radius, int gridRes)
     {
-        if (outputF.DType != DType.F32 || planes.DType != DType.F32)
+        if (outputF.DType != DType.F32 || planes.DType != DType.F32 || (coords is not null && coords.DType != DType.F32))
             throw new NotSupportedException("TriplaneGridSample default fallback only supports F32.");
         float* pf = (float*)planes.DataPointer, of = (float*)outputF.DataPointer;
         float* cp = coords is null ? null : (float*)coords.DataPointer;

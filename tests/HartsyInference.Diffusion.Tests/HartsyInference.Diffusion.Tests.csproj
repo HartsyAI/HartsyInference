@@ -22,8 +22,11 @@
     <None Include="Fixtures\flux2_edit_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\longcat_image_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovis_image_tiny\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\stable_audio_open1_tiny\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Flux3\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Fibo2\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Ming\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Ideogram46\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\QwenImageLayered\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\fastframes_tiny\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\LtxVideo2VaeEncoder\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
@@ -48,6 +51,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
+    <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
   </ItemGroup>
 
   <ItemGroup>
