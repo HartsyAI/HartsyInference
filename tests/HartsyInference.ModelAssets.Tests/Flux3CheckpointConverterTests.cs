@@ -92,6 +92,19 @@ public sealed class Flux3CheckpointConverterTests
     }
 
     [Fact]
+    public void ComfyAttentionHint_IsNotKeptAsAWeight()
+    {
+        using Tensor embed = new(new TensorShape(2, 2), DType.F32);
+        using Tensor hint = new(new TensorShape(35), DType.U8);
+        Dictionary<string, Tensor> converted = Flux3CheckpointConverter.ConvertTransformer(new Dictionary<string, Tensor>(StringComparer.Ordinal)
+        {
+            ["emb_in.image.weight"] = embed,
+            ["content_mode_blocks.image.0.comfy_attention.config"] = hint,
+        });
+        Assert.Equal(["emb_in.image.weight"], converted.Keys);
+    }
+
+    [Fact]
     public void UnknownKey_IsRefused()
     {
         using Tensor tensor = new Tensor(new TensorShape(Hidden), DType.F32);
