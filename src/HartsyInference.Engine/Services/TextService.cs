@@ -912,14 +912,11 @@ public sealed partial class TextService : ITextService, IDisposable
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
         GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
+        Logs.Info($"[TextService] Sampling: {DescribeSampling(genRequest.Sampling)}");
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
-        // Muse Spark frames every reply in message headers with a reasoning channel, so its parser runs even without a stream.
-        bool museSpark = !rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer);
-        // A model whose tokenizer_config names its reply markers is parsed on them by token id, whatever the markers are called.
-        bool controlTokens = !rawCompletion && genRequest.EffectiveMessages() is not null && ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer);
-        bool structured = (!rawCompletion && template is ChatTemplateEncoderAdapter) || museSpark || controlTokens;
+        bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
         ITextStreamFilter? filter = _engine.CreateTextStreamFilter(new TextStreamFilterContext
         {
             Request = request,
@@ -949,13 +946,10 @@ public sealed partial class TextService : ITextService, IDisposable
             // A request that waits behind others says where it stands, as a status chunk.
             run.Request = run.Request with { OnQueued = position => emitStatus(new TextChunk { Kind = TextChunkKind.Status, Status = new TextStatus("queued", position) }) };
         }
-        // A structured parser also runs without a stream when the request offers tools: its tool calls are the only way a non-streaming reply can end on a call.
-        bool structuredTools = structured && request.Tools is { Count: > 0 };
-        // A prompt that ends inside a think block needs the parser without a stream too, or the reasoning would come back merged into the answer.
-        int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, run.Request, request, rawCompletion);
-        if (sink is not null || filter is not null || structuredTools || museSpark || controlTokens || reasoningClose is not null)
+        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null, literalIds);
+        if (parser is not null)
         {
-            run.Parser = CreateParser(template, tokenizer, run.Request, request, rawCompletion, literalIds, reasoningClose);
+            run.Parser = parser;
             Action<TextChunk> chunkSink = sink ?? (_ => { });
             if (filter is not null)
             {
@@ -1016,7 +1010,7 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
             if (FilterSink is null)
             {
-                return new GenOutcome(FinalText(Parser, calls.Count, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
+                return new GenOutcome(FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
@@ -1034,9 +1028,30 @@ public sealed partial class TextService : ITextService, IDisposable
         public void Dispose() => StopSource?.Dispose();
     }
 
-    /// <summary>The terminal text of a request without a filter. A structured parser's content is the visible text once it has reported calls (the raw decode still holds the markup); the passthrough parser's content is exactly what streamed, including the special literals it was asked to show (reasoning tags), which the raw decode skips. A Muse Spark parser's content is always the visible text, since its raw decode also holds the message headers and the reasoning.</summary>
-    internal static string FinalText(IOutputParser? parser, int callCount, string decoded)
-        => parser is PassthroughOutputParser or MuseSparkOutputParser or ControlTokenOutputParser || (parser is not null && callCount > 0) ? parser.Result.Content : decoded;
+    /// <summary>The terminal text of a request without a filter: the parser's content, which is what streamed and holds no reasoning or call markup; the raw decode only when no parser ran.</summary>
+    internal static string FinalText(IOutputParser? parser, string decoded) => parser is null ? decoded : parser.Result.Content;
+
+    /// <summary>The parser a request's tokens go through, or null when the raw decode is the answer. A structured parser always runs, streamed or not:
+    /// it is what splits reasoning from the answer (a prompt that ends inside a think block starts the reply in reasoning) and what reports tool calls.
+    /// A plain template runs the passthrough parser for a stream, or without one when its prompt ends inside a think block.</summary>
+    internal static IOutputParser? ParserFor(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest, TextRequest request,
+        bool rawCompletion, bool streamed, IReadOnlySet<int>? literalIds)
+    {
+        bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
+        int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, genRequest, request, rawCompletion);
+        if (!streamed && !structured && reasoningClose is null) return null;
+        return CreateParser(template, tokenizer, genRequest, request, rawCompletion, literalIds, reasoningClose);
+    }
+
+    /// <summary>True when the template's replies have a structured parser: an encoder's own format, Muse Spark's message headers, or the control
+    /// tokens a model's <c>tokenizer_config.json</c> names. A raw completion has none.</summary>
+    private static bool HasStructuredParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest, bool rawCompletion)
+    {
+        if (rawCompletion) return false;
+        if (template is ChatTemplateEncoderAdapter) return true;
+        return genRequest.EffectiveMessages() is not null
+            && (MuseSparkOutputParser.Handles(template, tokenizer) || ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer));
+    }
 
     /// <summary>The structured parser when the model's template exposes one, else the passthrough that keeps plain-decode streaming.</summary>
     private static IOutputParser CreateParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest,
@@ -1058,9 +1073,10 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             try
             {
-                return adapter.CreateParser(tokenizer, messages, request.EnableThinking, genRequest.Tools);
+                return adapter.CreateParser(tokenizer, messages, request.EnableThinking, genRequest.Tools, request.ReasoningEffort);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // With tools offered, plain text would drop every call the model makes: the failure stands instead.
+            catch (Exception ex) when (ex is not OperationCanceledException && genRequest.Tools is not { Count: > 0 })
             {
                 Logs.Warning($"Structured output parser unavailable, streaming plain text: {ex.Message}");
             }
@@ -3098,7 +3114,21 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
-    private static SamplingOptions BuildVisionSampling(TextRequest request) => SamplingOptions.Default with
+    private static SamplingOptions BuildVisionSampling(TextRequest request)
+    {
+        SamplingOptions sampling = VisionSampling(request);
+        Logs.Info($"[TextService] Sampling: {DescribeSampling(sampling)}");
+        return sampling;
+    }
+
+    /// <summary>The effective sampling values of a request, for its log line: greedy, or each filter's value (off when disabled).</summary>
+    internal static string DescribeSampling(SamplingOptions s) => s.Greedy
+        ? "greedy"
+        : string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} "
+            + $"min_p={(s.MinP > 0f ? s.MinP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} seed={s.Seed}");
+
+    private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
     {
         Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
         TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
