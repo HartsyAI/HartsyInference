@@ -153,6 +153,7 @@ public sealed partial class CudaKernels : IDisposable
     private readonly nint _lmEmbedGatherDecodeF32;
     private readonly nint _lmEmbedGatherDecodeF16;
     private readonly nint _lmEmbedGatherDecodeBF16;
+    private readonly nint _lmEmbedGatherDecodeQ8_0;
     private readonly nint _lmHistoryAppendDistinct;
     private readonly nint _lmRepetitionPenaltyF32;
     private readonly CudaModule _flashAttnF32Module;
@@ -984,6 +985,8 @@ public sealed partial class CudaKernels : IDisposable
         _lmEmbedGatherModule = LoadOwnedModule(Ptx("lm_embed_gather"));
         _lmEmbedGatherDecodeF16 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_f16");
         _lmEmbedGatherDecodeBF16 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_bf16");
+        // Optional: an older lm_embed_gather.ptx lacks it, and CanGatherEmbedRow then keeps a Q8_0 table on the host.
+        _lmEmbedGatherDecodeQ8_0 = _lmEmbedGatherModule.TryGetFunction("lm_embed_gather_decode_q8_0");
         // The distinct-history append lives in its own module so the hand-tuned lm_f32 PTX is not rebuilt for it.
         _lmHistoryModule = LoadOwnedModule(Ptx("lm_history_f32"));
         _lmHistoryAppendDistinct = _lmHistoryModule.GetFunction("lm_history_append_distinct");
@@ -1104,6 +1107,7 @@ public sealed partial class CudaKernels : IDisposable
         _mulMatVecQ5KQ8_1 = _mulMatVecQ5KQ8_1Module.GetFunction("mul_mat_vec_q5k_q8_1");
         LoadMoeKernels();
         LoadDitNormActKernels();
+        LoadHcGatedKernels();
         LoadSsmPrefillKernels();
         LoadChannelDecayPrefillKernel();
         LoadSelectiveScanKernel();
@@ -3061,8 +3065,17 @@ public sealed partial class CudaKernels : IDisposable
 
     /// <summary>Device-indexed gather from a half- or bfloat16-stored table into an F32 row (lm_embed_gather.cu).</summary>
     public unsafe void LaunchEmbedGatherDecodeTable(ulong output, ulong embedTable, ulong tokenId, int hidden, bool bf16, nint stream)
+        => LaunchEmbedGatherDecodeStored(bf16 ? _lmEmbedGatherDecodeBF16 : _lmEmbedGatherDecodeF16, output, embedTable, tokenId, hidden, stream);
+
+    /// <summary>Device-indexed gather from a Q8_0-packed table into an F32 row (lm_embed_gather.cu); <paramref name="hidden"/> is whole blocks.</summary>
+    public void LaunchEmbedGatherDecodeQ8_0(ulong output, ulong embedTable, ulong tokenId, int hidden, nint stream)
+        => LaunchEmbedGatherDecodeStored(_lmEmbedGatherDecodeQ8_0, output, embedTable, tokenId, hidden, stream);
+
+    /// <summary>True when lm_embed_gather.ptx has the Q8_0 entry.</summary>
+    public bool HasEmbedGatherQ8_0 => _lmEmbedGatherDecodeQ8_0 != 0;
+
+    private unsafe void LaunchEmbedGatherDecodeStored(nint function, ulong output, ulong embedTable, ulong tokenId, int hidden, nint stream)
     {
-        nint function = bf16 ? _lmEmbedGatherDecodeBF16 : _lmEmbedGatherDecodeF16;
         if (function == 0) throw new InvalidOperationException("lm_embed_gather.ptx not present in the Ptx folder.");
         ulong outArg = output, embArg = embedTable, tokArg = tokenId;
         uint hiddenArg = (uint)hidden;

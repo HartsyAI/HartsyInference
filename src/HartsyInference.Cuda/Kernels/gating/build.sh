@@ -5,6 +5,7 @@ THIS_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 KERNELS=(
     "glu_gate"
+    "hc_gated"
 )
 
 # shellcheck source=../build_common.sh

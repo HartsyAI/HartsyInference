@@ -1,0 +1,79 @@
+namespace HartsyInference.Cuda;
+
+// The fused gated residual read and write of a few decode rows (Kernels/gating/hc_gated.cu).
+public sealed partial class CudaKernels
+{
+    /// <summary>Most rows the fused read holds per launch (<c>HC_GATED_MAX_ROWS</c> in hc_gated.cu).</summary>
+    public const int HcGatedMaxRows = 8;
+
+    // Warps per block of the read kernels (HC_GATED_WARPS); the up kernel gives each warp this many columns before striding.
+    private const int HcGatedWarps = 8;
+    private const int HcGatedColumnsPerWarp = 2;
+
+    private CudaModule? _hcGatedModule;
+    private nint _hcGatedDown, _hcGatedUp, _hcGatedWrite;
+
+    /// <summary>True when hc_gated.ptx loaded.</summary>
+    public bool HasHcGatedKernels => _hcGatedWrite != 0;
+
+    // Optional module: its absence leaves the ops on the composed path.
+    private void LoadHcGatedKernels()
+    {
+        string path = Ptx("hc_gated");
+        if (!CanLoad(path)) return;
+        _hcGatedModule = LoadOwnedModule(path, required: false);
+        _hcGatedDown = _hcGatedModule.GetFunction("hc_gated_down_f32");
+        _hcGatedUp = _hcGatedModule.GetFunction("hc_gated_up_f32");
+        _hcGatedWrite = _hcGatedModule.GetFunction("hc_gated_write_f32");
+    }
+
+    // Dynamic shared memory the up kernel may take for the low-rank rows and the group scales.
+    private const int HcGatedSharedBudget = 32 * 1024;
+
+    /// <summary>True when the fused read serves <paramref name="rows"/> rows of <paramref name="n"/> groups of <paramref name="d"/> at rank
+    /// <paramref name="r"/>: at most <see cref="HcGatedMaxRows"/> rows, <paramref name="d"/> and <paramref name="r"/> multiples of 4 (float4
+    /// loads), and the low-rank rows within the shared-memory budget.</summary>
+    public static bool HcGatedReadFits(int rows, int n, int d, int r)
+        => rows <= HcGatedMaxRows && d % 4 == 0 && r % 4 == 0 && (long)rows * (r + n) * sizeof(float) <= HcGatedSharedBudget;
+
+    /// <summary>Bytes of the partial-dot and sum-of-squares scratch the read needs between its two launches.</summary>
+    public static nuint HcGatedReadScratchBytes(int rows, int n, int projRows) => (nuint)((long)rows * n * (projRows + 1) * sizeof(float));
+
+    /// <summary>The gated residual read in two launches: partial down (and inject) dots with the group sums of squares, then the
+    /// low-rank gate, the up product and the group mean. <paramref name="injectWeight"/> and <paramref name="inject"/> are 0 together.</summary>
+    public unsafe void LaunchHcGatedRead(ulong mixed, ulong inject, ulong x, ulong normScale, ulong down, ulong up, ulong injectWeight,
+        ulong scratch, int rows, int n, int d, int r, float eps, nint stream)
+    {
+        if (!HasHcGatedKernels) throw new InvalidOperationException("hc_gated.ptx not present in the Ptx folder.");
+        int projRows = r + (injectWeight != 0 ? n : 0);
+        ulong partial = scratch, ss = scratch + (ulong)((long)rows * projRows * n * sizeof(float));
+        ulong xA = x, wA = normScale, dA = down, iwA = injectWeight, pA = partial, sA = ss, uA = up, mA = mixed, ijA = inject;
+        int tA = rows, nA = n, dimA = d, rA = r, prA = projRows;
+        float eA = eps;
+        void** a = stackalloc void*[11];
+        a[0] = &xA; a[1] = &wA; a[2] = &dA; a[3] = &iwA; a[4] = &pA; a[5] = &sA; a[6] = &tA; a[7] = &nA; a[8] = &dimA; a[9] = &rA;
+        a[10] = &prA;
+        uint gemvBlocks = (uint)((projRows * n + HcGatedWarps - 1) / HcGatedWarps);
+        CudaDriverApi.cuLaunchKernel(_hcGatedDown, gemvBlocks + (uint)(rows * n), 1, 1, 32 * HcGatedWarps, 1, 1, 0, stream, (nint)a, 0)
+            .ThrowOnError();
+        void** b = stackalloc void*[13];
+        b[0] = &xA; b[1] = &wA; b[2] = &uA; b[3] = &pA; b[4] = &sA; b[5] = &mA; b[6] = &ijA; b[7] = &tA; b[8] = &nA; b[9] = &dimA;
+        b[10] = &rA; b[11] = &prA; b[12] = &eA;
+        uint upBlocks = (uint)Math.Max(1, (d + HcGatedWarps * HcGatedColumnsPerWarp - 1) / (HcGatedWarps * HcGatedColumnsPerWarp));
+        uint shared = (uint)((rows * r + rows * n) * sizeof(float));
+        CudaDriverApi.cuLaunchKernel(_hcGatedUp, upBlocks, 1, 1, 32 * HcGatedWarps, 1, 1, shared, stream, (nint)b, 0).ThrowOnError();
+    }
+
+    /// <summary><c>output[t, g, c] = residual[t, g, c] + inject[t, g] · sub[t, c]</c>, one thread per element.</summary>
+    public unsafe void LaunchHcGatedWrite(ulong output, ulong residual, ulong sub, ulong inject, int rows, int n, int d, nint stream)
+    {
+        if (!HasHcGatedKernels) throw new InvalidOperationException("hc_gated.ptx not present in the Ptx folder.");
+        ulong oA = output, rA = residual, sA = sub, iA = inject;
+        int tA = rows, nA = n, dA = d;
+        void** a = stackalloc void*[7];
+        a[0] = &oA; a[1] = &rA; a[2] = &sA; a[3] = &iA; a[4] = &tA; a[5] = &nA; a[6] = &dA;
+        long total = (long)rows * n * d;
+        uint grid = (uint)Math.Min((total + BlockSize - 1) / BlockSize, GatingMaxBlocks);
+        CudaDriverApi.cuLaunchKernel(_hcGatedWrite, grid, 1, 1, BlockSize, 1, 1, 0, stream, (nint)a, 0).ThrowOnError();
+    }
+}

@@ -21,12 +21,16 @@ public readonly record struct TextTensorInfo(string Name, DType DType, long Elem
 /// device cannot read is widened to F32; a separate output head leaves the token embedding on the host; the routed experts
 /// (<c>*_exps</c>) are counted apart from the dense weights; and when the load keeps its fused projection copies (q|k|v and the dense
 /// FFN's gate|up) beside the originals, those tensors are counted twice. It is an estimate for a planning decision, so it rounds
-/// toward needing more. Known overestimates: the KV cache is sized for full attention on every layer, so a sliding-window or
-/// hybrid model needs less than it reads; and a per-layer array of KV head counts falls back to the query head count. Either can
-/// refuse a forced <c>gpu</c> placement that would have fit.
+/// toward needing more. Known overestimates: the KV cache is sized for full attention on every layer (qwen4exp counts only its
+/// full-attention layers), so a sliding-window or other hybrid model needs less than it reads; and a per-layer array of KV head counts
+/// falls back to the query head count. Either can refuse a forced <c>gpu</c> placement that would have fit.
 /// </remarks>
 public static class TextPlacementDemandReader
 {
+    /// <summary>The key <see cref="FromHeader"/> asks for the qwen4exp indexer group size, which the GGUF stores per layer: not a GGUF key,
+    /// only the signal <see cref="FromGguf"/>'s lookup answers from <see cref="Qwen4Config.GgufIndexerCompressRatio"/>.</summary>
+    internal const string Qwen4CompressRatioKey = "attention.indexer.compress_ratio";
+
     /// <summary>Reads the header of the GGUF at <paramref name="path"/>.</summary>
     /// <param name="path">The checkpoint.</param>
     /// <param name="contextTokens">Tokens the KV cache is sized for.</param>
@@ -39,8 +43,10 @@ public static class TextPlacementDemandReader
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
         TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
-        TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16,
-            architecture: arch);
+        bool qwen4 = arch == SsmLanguageModel.Qwen4GgufArchitecture;
+        TextPlacementDemand demand = FromHeader(tensors,
+            key => qwen4 && key == Qwen4CompressRatioKey ? Qwen4Config.GgufIndexerCompressRatio(meta) : ReadInteger(meta, $"{arch}.{key}"),
+            contextTokens, includeRedundantSplits, kvF16, architecture: arch);
         ActivationKind activation = GgufConfigFactory.MoeExpertActivation(arch);
         if (demand.ExpertBytes == 0 || !demand.ExpertsHostRunnable || MoeFeedForward.HostRunsExpertActivation(activation)) return demand;
         return demand with
@@ -59,9 +65,19 @@ public static class TextPlacementDemandReader
         ArgumentNullException.ThrowIfNull(tensors);
         ArgumentNullException.ThrowIfNull(archValue);
         bool separateHead = tensors.Any(static t => t.Name == "output.weight");
+        // A qwen4exp file's draft (MTP) blocks are not run, uploaded or planned: llama.cpp's trunk is block_count - nextn_predict_layers.
+        bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
+            || archValue("hyper_connection.count") is not null;
+        int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
+        int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
         long dense = 0, experts = 0;
+        int attentionLayers = 0;
         foreach (TextTensorInfo t in tensors)
         {
+            if (draft > 0 && Qwen4MtpLayout.IsDraftTensor(t.Name, trunkLayers)) continue;
+            if (IsQwen4AttentionKey(t.Name)) attentionLayers++;
+            // A separate head leaves the token embedding on the host. qwen4exp moves it to the first stage only from what that stage has
+            // left after its planned weights (Qwen4Model.PlaceResidentStages), so it is not charged here: charging it shrank the expert cache.
             if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")) continue;
             long bytes = DeviceBytes(t);
             if (t.Name.Contains("_exps.", StringComparison.Ordinal))
@@ -74,26 +90,41 @@ public static class TextPlacementDemandReader
         }
 
         string? hostReason = ExpertsHostReason(tensors, archValue);
-        int layers = (int)(archValue("block_count") ?? 0);
+        int layers = trunkLayers;
         long heads = archValue("attention.head_count") ?? 1;
         long kvHeads = archValue("attention.head_count_kv") ?? heads;
         long hidden = archValue("embedding_length") ?? 0;
         long keyLength = archValue("attention.key_length") ?? (heads > 0 ? hidden / heads : 0);
         long valueLength = archValue("attention.value_length") ?? keyLength;
-        // qwen4exp keeps every layer's carried state — attention K/V rows, indexer keys, PLE gated values, the Gated DeltaNet
-        // conv and recurrent state — in host arrays, so a token adds no device KV; its prefill instead holds the gated
-        // residual stream, hyper_connection.count times wider than hidden.
-        bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
-            || archValue("hyper_connection.count") is not null;
+        // qwen4exp preallocates each full-attention layer's K/V for the context and its pending indexer rows on the device
+        // (Qwen4Config.AttentionLayerReserveBytes); the Gated DeltaNet state and the indexer stay on the host.
         long hcCount = archValue("hyper_connection.count") ?? 1;
-        long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
-        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount);
+        long kvPerToken = qwen4
+            ? attentionLayers * Qwen4Config.AttentionCacheBytesPerToken(kvHeads, keyLength)
+            : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+        long kvFixed = qwen4 && archValue("attention.indexer.top_k") is long budget
+            ? attentionLayers * Qwen4Config.PendingReserveBytes(contextTokens, (int)hidden, (int)budget,
+                (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio))
+            : 0;
+        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount,
+            hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
         {
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
             SplitExpertOffload = qwen4 && experts > 0,
+            KvFixedBytes = kvFixed,
+            PrefillBytesBound = qwen4 ? Qwen4PrefillBound(heads, prefillPerToken) : long.MaxValue,
         };
+    }
+
+    /// <summary>The most device bytes a qwen4exp prefill holds. The trunk runs a long prompt in passes
+    /// (<c>Qwen4Model.PassRows</c>): a pass's attention scores are at most <see cref="Qwen4Model.PassMaskElements"/> per head, and
+    /// a pass is at most the square root of that many rows, each holding <paramref name="perRowBytes"/> of activations.</summary>
+    private static long Qwen4PrefillBound(long heads, long perRowBytes)
+    {
+        long maxPassRows = (long)Math.Sqrt(Qwen4Model.PassMaskElements);
+        return heads * Qwen4Model.PassMaskElements * sizeof(float) + maxPassRows * perRowBytes;
     }
 
     /// <summary>F32 activation bytes one prompt token holds during prefill, which runs the whole prompt in one pass
@@ -103,8 +134,9 @@ public static class TextPlacementDemandReader
     /// MoE token's experts. The widest FFN comes from the tensor headers, since a model may vary it by layer (Gemma-4). Gemma-4's
     /// per-layer embeddings are built for the whole prompt before the first layer and held across the layers: the direct gather,
     /// the projection and the per-layer results, each a token by per-layer-width by layer count, so three of them at the peak.</summary>
+    /// <param name="hostPle">The per-layer embedding is computed on the host and never reaches the device (qwen4exp), so it adds nothing here.</param>
     private static long PrefillBytesPerToken(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength, long residualGroups = 1)
+        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength, long residualGroups = 1, bool hostPle = false)
     {
         bool mla = archValue("attention.key_length_mla") is not null;
         long keyWidth = archValue("attention.key_length_mla") ?? keyLength;
@@ -125,7 +157,7 @@ public static class TextPlacementDemandReader
                     ffnWidth = Math.Max(ffnWidth, t.Elements / hidden);
             }
         }
-        long pleWidth = PleEmbedDim(tensors, archValue);
+        long pleWidth = hostPle ? 0 : PleEmbedDim(tensors, archValue);
         // The residual stream is one hidden-wide buffer per hyper-connection group (qwen4exp); other models keep one.
         return (residualGroups * hidden + hidden * 3 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
     }
@@ -169,6 +201,10 @@ public static class TextPlacementDemandReader
         }
         return null;
     }
+
+    /// <summary>Whether <paramref name="name"/> is a qwen4exp block's key projection, which only its full-attention layers have.</summary>
+    internal static bool IsQwen4AttentionKey(string name) =>
+        name.StartsWith("blk.", StringComparison.Ordinal) && name.EndsWith(".attn_k.weight", StringComparison.Ordinal);
 
     /// <summary>Bytes the device holds for one tensor: stored bytes, or F32 when the device cannot read the stored quant.</summary>
     private static long DeviceBytes(TextTensorInfo t) =>
