@@ -1,3 +1,5 @@
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Core.Backends;
@@ -71,6 +73,9 @@ public sealed class LongCatVideoDistilledRecipe : IVideoRecipe, IVideoDeviceChec
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
 
     /// <inheritdoc/>
+    public HostMemoryModel? DescribeHostMemory => LongCatRecipeSupport.HostMemory;
+
+    /// <inheritdoc/>
     string? IVideoDeviceCheck.DeviceRefusal(IBackend backend, string checkpointPath) =>
         LongCatWeightFit.Refusal(backend, LongCatRecipeSupport.CheckpointDirectory(checkpointPath));
 
@@ -82,7 +87,8 @@ public sealed class LongCatVideoDistilledRecipe : IVideoRecipe, IVideoDeviceChec
         List<IDisposable> loaders = new List<IDisposable>();
         try
         {
-            LongCatParts parts = LongCatRecipeSupport.LoadParts(context, loaders, _sides, attachDmd: false, attachCfgStep: true);
+            LongCatParts parts = LongCatRecipeSupport.LoadParts(context, loaders, _sides, attachDmd: false, attachCfgStep: true,
+                attachRefinement: EngineKnobs.LongCatRefine.Value);
             LongCatVideoPipeline pipeline = new LongCatVideoPipeline(context.Backend, parts.Dit);
             Logs.Info("[LongCatVideoDistilledRecipe] LongCat-Video distilled ready (16 steps, cfg_step LoRA).");
             return new LongCatVideoRecipePipeline(context.Backend, pipeline, parts, loaders, distilled: true);

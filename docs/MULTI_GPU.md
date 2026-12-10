@@ -21,7 +21,7 @@ DiT sharding, CFG parallelism and context parallelism are mutually exclusive. Ex
 ## Contracts and limits
 
 - Layer/block sharding places contiguous ranges using available memory or explicit ratios. It pools weights, but sequential boundaries add transfers. LLM final norm/head/sampler live on the final stage; stage-local KV follows layer placement.
-- Staged LM decode disables graphs/speculation. SSM/Mamba and Gemma-4 per-layer embeddings are excluded. mllama and splice-style VLMs have sharded coverage; vision-state copying remains a performance concern.
+- Staged LM decode disables graphs/speculation. SSM/Mamba and Gemma-4 per-layer embeddings are excluded, except `qwen4exp`: its Qwen4 trunk splits layers across devices (full-recompute decode keeps no cross-stage state), and its routed experts may additionally offload per stage through `MoeExpertOffload`.
 - Most diffusion families use two stages. Qwen-Image supports N stages; three backend instances on two physical cards do not verify three physical GPUs. Sharding disables step graphs/cache/streaming; inspect family-specific fallback logs for unsupported compositions.
 - CFG replicas must fit both cards with operating headroom. Exception-only preload success can still leave the secondary thrashing; an active log alone does not prove a speed benefit.
 - Wan context parallelism has two-rank/no-dual-expert/no-step-cache restrictions. Qwen-Image CP exists, but the documented unequal-VRAM pair verified fallback, not active two-card execution. LLM tensor parallelism has exact-token correctness coverage; expert parallelism remains open.

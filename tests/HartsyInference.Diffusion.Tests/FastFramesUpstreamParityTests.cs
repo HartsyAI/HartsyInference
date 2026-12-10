@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -92,6 +93,54 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         }
     }
 
+    /// <summary>The frame cache's placement does not change the clip on CUDA either: offloaded to page-locked host memory, with every block
+    /// resident and with every block streamed (both on the upload stream), the latents and pixels are the resident cache's, bit for bit.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void AnOffloadedFrameCacheGivesTheSameClipOnCuda()
+    {
+        using IBackend cuda = HartsyInference.Engine.BackendFactory.CreateCuda(0);
+        AssertOffloadedClipMatchesResident(cuda);
+    }
+
+    /// <summary>The same on Vulkan, whose offloaded cache copies through ordinary ops (<see cref="BackendHostRowTransfer"/>): no page-locked
+    /// memory, no ahead uploads, the same bytes.</summary>
+    [VulkanDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void AnOffloadedFrameCacheGivesTheSameClipOnVulkan()
+    {
+        using IBackend vulkan = HartsyInference.Engine.BackendFactory.CreateVulkan();
+        Assert.Null(vulkan.HostRowTransfer);
+        AssertOffloadedClipMatchesResident(vulkan);
+    }
+
+    private void AssertOffloadedClipMatchesResident(IBackend backend)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        List<FastFramesFrame> expected = new FastFramesPipeline(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = LowVramMode.ForceOff, OffloadFrameCache = false,
+        }.Rollout(prompt, noise, Frames).ToList();
+        foreach (LowVramMode mode in (LowVramMode[])[LowVramMode.ForceOff, LowVramMode.ForceOn])
+        {
+            backend.FreeWeights(model.Transformer.EnumerateWeights());
+            using FastFramesPipeline offloaded = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+            {
+                StreamingMode = mode, OffloadFrameCache = true,
+            };
+            List<FastFramesFrame> actual = offloaded.Rollout(prompt, noise, Frames).ToList();
+            Assert.Equal(Frames, actual.Count);
+            for (int f = 0; f < Frames; f++)
+            {
+                Assert.Equal(expected[f].Latent, actual[f].Latent);
+                Assert.Equal(expected[f].Pixels, actual[f].Pixels);
+            }
+        }
+    }
+
     /// <summary>A cached pipeline runs clip after clip: the second clip reproduces the first from the same inputs. On CPU the placement is
     /// resident-only, so this checks the bookkeeping between clips; the CUDA variants below stream.</summary>
     [Fact]
@@ -112,6 +161,143 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         for (int f = 0; f < Frames; f++)
             Assert.True(first[f].Latent.AsSpan().SequenceEqual(second[f].Latent), $"latent frame {f} changed between clips.");
     }
+
+    /// <summary>The text cross-attention K/V kept for the clip give the bytes of projecting them in every pass, and the cache is open only
+    /// while the clip runs.</summary>
+    [Fact]
+    public void TheTextKvCacheGivesTheBytesOfThePerPassProjectionAndClosesWithTheClip()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend perPassBackend = new();
+        FastFramesPipeline perPass = new(perPassBackend, model.Transformer, model.Refiner, model.Decoder, Tiny) { CacheTextKv = false };
+        (List<FastFramesFrame> expected, bool openPerPass) = Collect(perPass.Rollout(prompt, noise, Frames), model);
+
+        using CpuBackend backend = new();
+        FastFramesPipeline cached = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+        (List<FastFramesFrame> actual, bool openCached) = Collect(cached.Rollout(prompt, noise, Frames), model);
+
+        Assert.False(openPerPass);
+        Assert.True(openCached, "the clip did not keep the text K/V");
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen, "the text K/V cache outlived the clip");
+        AssertSameClip(expected, actual, "cached text K/V");
+    }
+
+    /// <summary>The text K/V cache is keyed on the projected context's identity and cleared at the end of each clip, so a later clip on the same
+    /// pipeline reads its own text: another prompt gives what a pipeline that never cached gives for it, a new tensor holding the first prompt's
+    /// values gives the first clip again, and a prompt rewritten in place between clips gives what the per-pass projection gives in the same
+    /// sequence (the projected context itself is cached per prompt tensor, with or without the K/V cache).</summary>
+    [Fact]
+    public void ALaterClipOnThePipelineReadsItsOwnText()
+    {
+        using TinyModel model = new();
+        using Tensor promptA = PaddedPrompt(model);
+        using Tensor promptB = PaddedPrompt(model);
+        using Tensor promptA2 = PaddedPrompt(model);
+        Span<float> b = promptB.AsSpan<float>();
+        for (int i = 0; i < b.Length; i++)
+            b[i] = b[i] * 0.5f + 0.1f;
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend backend = new();
+        FastFramesPipeline cached = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+        List<FastFramesFrame> clipA = cached.Rollout(promptA, noise, Frames).ToList();
+        List<FastFramesFrame> clipB = cached.Rollout(promptB, noise, Frames).ToList();
+        List<FastFramesFrame> clipA2 = cached.Rollout(promptA2, noise, Frames).ToList();
+
+        using CpuBackend referenceBackend = new();
+        FastFramesPipeline perPass = new(referenceBackend, model.Transformer, model.Refiner, model.Decoder, Tiny) { CacheTextKv = false };
+        List<FastFramesFrame> referenceA = perPass.Rollout(promptA, noise, Frames).ToList();
+        List<FastFramesFrame> referenceB = perPass.Rollout(promptB, noise, Frames).ToList();
+
+        AssertSameClip(referenceB, clipB, "second prompt");
+        AssertSameClip(clipA, clipA2, "first prompt's values in a new tensor");
+        Assert.False(clipA[0].Latent.AsSpan().SequenceEqual(clipB[0].Latent), "the two prompts gave the same clip, so the test proves nothing");
+
+        Span<float> a = promptA.AsSpan<float>();
+        for (int i = 0; i < a.Length; i++)
+            a[i] = -a[i];
+        List<FastFramesFrame> rewritten = cached.Rollout(promptA, noise, Frames).ToList();
+        List<FastFramesFrame> referenceRewritten = perPass.Rollout(promptA, noise, Frames).ToList();
+        AssertSameClip(referenceRewritten, rewritten, "prompt rewritten in place");
+        AssertSameClip(referenceA, clipA, "first prompt");
+    }
+
+    private static (List<FastFramesFrame> Frames, bool CacheOpen) Collect(IEnumerable<FastFramesFrame> rollout, TinyModel model)
+    {
+        List<FastFramesFrame> frames = [];
+        bool open = false;
+        foreach (FastFramesFrame frame in rollout)
+        {
+            open |= model.Transformer.TextCrossAttentionKvOpen;
+            frames.Add(frame);
+        }
+        return (frames, open);
+    }
+
+    private static void AssertSameClip(List<FastFramesFrame> expected, List<FastFramesFrame> actual, string what)
+    {
+        Assert.Equal(expected.Count, actual.Count);
+        for (int f = 0; f < expected.Count; f++)
+        {
+            Assert.True(expected[f].Latent.AsSpan().SequenceEqual(actual[f].Latent), $"{what}: latent frame {f} differs.");
+            Assert.True(expected[f].Pixels.AsSpan().SequenceEqual(actual[f].Pixels), $"{what}: pixels of latent frame {f} differ.");
+        }
+    }
+
+    /// <summary>The stage timer is instrumentation only: with <c>diagnostics.stageProfile</c> on the clip is bit-identical to the clip with it
+    /// off, and it logs one line per latent frame and one totals line; with it off the pipeline holds no timer.</summary>
+    [Fact]
+    public void TheStageTimerChangesNothingAndLogsOneLinePerFramePlusTotals()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend backend = new();
+        FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+
+        Dictionary<string, long> beforeOff = StageCalls();
+        List<FastFramesFrame> off = pipeline.Rollout(prompt, noise, Frames).ToList();
+        Assert.Null(pipeline.LastStageTimer);
+        // Off, no scope records: every stage's call count is where it was.
+        Dictionary<string, long> afterOff = StageCalls();
+        Assert.Empty(afterOff.Where(stage => stage.Value != beforeOff.GetValueOrDefault(stage.Key)).Select(stage => stage.Key));
+        List<FastFramesFrame> on;
+        Dictionary<string, long> before = StageCalls();
+        using (KnobProfile.Create("fastframes-stage-timer").With(EngineKnobs.StageProfile, true).Push())
+            on = pipeline.Rollout(prompt, noise, Frames).ToList();
+        Dictionary<string, long> after = StageCalls();
+        long Calls(string label) => after.GetValueOrDefault(label) - before.GetValueOrDefault(label);
+
+        // Nine forwards (four steps and the clean pass of frame 0, two steps of each later frame) over two blocks.
+        const int forwards = 9, blockCalls = forwards * 2;
+        Assert.Equal(blockCalls, Calls("wan.selfAttn"));
+        Assert.Equal(blockCalls, Calls("wan.crossAttn"));
+        Assert.Equal(blockCalls, Calls("wan.ffn"));
+        Assert.Equal(blockCalls, Calls("frameWise.kvAppend"));
+        Assert.Equal(forwards, Calls("frameWise.textContext"));
+        Assert.Equal(2 * blockCalls, Calls("attention.sdpaTokenMajor") + Calls("attention.sdpaHeadMajor"));
+
+        for (int f = 0; f < Frames; f++)
+        {
+            Assert.True(off[f].Latent.AsSpan().SequenceEqual(on[f].Latent), $"latent frame {f} changed with the stage timer on.");
+            Assert.True(off[f].Pixels.AsSpan().SequenceEqual(on[f].Pixels), $"pixels of latent frame {f} changed with the stage timer on.");
+        }
+        List<string> lines = pipeline.LastStageTimer!.Lines;
+        Assert.Equal(Frames + 1, lines.Count);
+        Assert.StartsWith("[FastFrames] stages frame 0: step0 ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("step3 ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("| clean pass ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("| refine ", lines[1], StringComparison.Ordinal);
+        Assert.StartsWith("[FastFrames] stage totals, 3 frames (cache F32 resident, branches F32, streamed blocks 0 of 2)", lines[^1],
+            StringComparison.Ordinal);
+        output.WriteLine(string.Join(Environment.NewLine, lines));
+    }
+
+    private static Dictionary<string, long> StageCalls() =>
+        StageProfiler.Snapshot().ToDictionary(stage => stage.Label, stage => stage.Calls, StringComparer.Ordinal);
 
     /// <summary>A resident clip, then a streamed clip, on one CUDA pipeline. The residency query is the check. After the resident clip the
     /// generator's weights are on the device and the pin is marked resident. After the streamed clip no generator weight is still on the
@@ -390,6 +576,58 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         Assert.Throws<InvalidOperationException>(() => pipeline.GenerateFrames(prompt, new NaNNoise(), Frames).ToList());
     }
 
+    /// <summary>The frame cache's placement does not change the frames: a clip with the cache offloaded to host memory (each slot leaves the device
+    /// as written, each join stages it back) gives the same latents as a resident cache, on the CPU, with the same noise.</summary>
+    [Fact]
+    public void AnOffloadedFrameCacheGivesTheSameFramesAsAResidentOne()
+    {
+        using TinyModel model = new(f16Branches: false);
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend cpu = new();
+        List<FastFramesFrame> resident = new FastFramesPipeline(cpu, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = false,
+        }.Rollout(prompt, noise, Frames).ToList();
+        List<FastFramesFrame> offloaded = new FastFramesPipeline(cpu, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = true,
+        }.Rollout(prompt, noise, Frames).ToList();
+
+        Assert.Equal(Frames, offloaded.Count);
+        for (int f = 0; f < Frames; f++)
+            Assert.Equal(resident[f].Latent, offloaded[f].Latent);
+    }
+
+    /// <summary>The same on a CPU backend that page-locks the cache and copies ahead like CUDA's: the frames are the resident cache's, the cache is
+    /// page-locked within the host budget, and every copy token is consumed by the end of the clip.</summary>
+    [Fact]
+    public void APageLockedOffloadedFrameCacheGivesTheSameFramesAsAResidentOne()
+    {
+        using TinyModel model = new(f16Branches: false);
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend cpu = new();
+        List<FastFramesFrame> resident = new FastFramesPipeline(cpu, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = false,
+        }.Rollout(prompt, noise, Frames).ToList();
+        RecordingHostTransfer transfer = new();
+        List<FastFramesFrame> offloaded = new FastFramesPipeline(transfer.Wrap(cpu), model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = true,
+        }.Rollout(prompt, noise, Frames).ToList();
+
+        Assert.Equal(Frames, offloaded.Count);
+        for (int f = 0; f < Frames; f++)
+            Assert.Equal(resident[f].Latent, offloaded[f].Latent);
+        Assert.Empty(transfer.Outstanding);
+        Assert.Equal(0, transfer.PinnedBytes);
+        Assert.True(transfer.DownloadedRows > 0);
+    }
+
     private static Tensor PaddedPrompt(TinyModel model) =>
         // An owned copy: the fixture's prompt embeddings are already padded to the generator's 8 rows.
         FastFramesOps.CopyF32(model.Io["prompt_embeds"], new TensorShape(8, 16));
@@ -410,6 +648,79 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         double relative = Math.Sqrt(error / scale);
         output.WriteLine($"{what}: relative RMS {relative:E2}, max abs {maxAbs:E2}, reference RMS {Math.Sqrt(scale / expected.Length):E2}");
         Assert.True(relative < tolerance, $"{what}: relative RMS error {relative:E2} (max abs {maxAbs:E2}) against upstream, tolerance {tolerance:E1}");
+    }
+
+    /// <summary>Paths that skip the prefix sizing keep the cache-only check after the placement: a clip whose tiny cache fits 64 MB free still
+    /// runs there, though 64 MB is short of the 1 GiB activation allowance the sized path requires.</summary>
+    [Theory]
+    [InlineData(LowVramMode.ForceOn, false)]
+    [InlineData(LowVramMode.ForceOn, null)]
+    [InlineData(LowVramMode.Auto, false)]
+    public void AClipOnAPathThatSkipsTheSizingIsCheckedForItsCacheOnly(LowVramMode mode, bool? offloadFrameCache)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend cpu = new();
+        IBackend backend = ReportedVramBackend.Wrap(cpu, freeBytes: 64L << 20, totalBytes: 80L << 30, out _);
+
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = mode,
+            OffloadFrameCache = offloadFrameCache,
+        };
+
+        Assert.Equal(Frames, pipeline.Rollout(prompt, noise, Frames).Count());
+    }
+
+    /// <summary>A warm pinned prefix reused while still resident skips the sizing, so the second clip is checked for its cache only even when the
+    /// free memory has fallen below the activation allowance since the first.</summary>
+    [Fact]
+    public void AWarmPrefixReusedWhileResidentIsCheckedForItsCacheOnly()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend cpu = new();
+        IBackend backend = ReportedVramBackend.Wrap(cpu, freeBytes: 64L << 30, totalBytes: 80L << 30, out ReportedVramBackend reported);
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = LowVramMode.Auto,
+        };
+        Assert.Equal(Frames, pipeline.Rollout(prompt, noise, Frames).Count());
+        Assert.True(pipeline.GeneratorResident);
+
+        reported.FreeBytes = 64L << 20;
+
+        Assert.Equal(Frames, pipeline.Rollout(prompt, noise, Frames).Count());
+    }
+
+    /// <summary>Where the placement sized the prefix and the cache mode is automatic, a clip the placement could not make room for even at prefix 0
+    /// is refused before its first frame, in MB, with the retry named.</summary>
+    [Fact]
+    public void ASizedPlacementThatCannotHoldTheActivationAllowanceIsRefusedBeforeTheFirstFrame()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend cpu = new();
+        IBackend backend = ReportedVramBackend.Wrap(cpu, freeBytes: 64L << 20, totalBytes: 80L << 30, out _);
+        int frames = 0;
+
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = LowVramMode.Auto,
+        };
+
+        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() =>
+        {
+            foreach (FastFramesFrame _ in pipeline.Rollout(prompt, noise, Frames)) frames++;
+        });
+        Assert.Equal(0, frames);
+        Assert.Contains("MB free after placing the generator", refused.Message);
+        Assert.Contains("activations 1024 MB", refused.Message);
+        Assert.Contains("a retry places the generator again", refused.Message);
+        Assert.False(pipeline.GeneratorResident);
     }
 
     /// <summary>The fixture's checkpoints, loaded once per test. The sources stay open until the components are gone, because a

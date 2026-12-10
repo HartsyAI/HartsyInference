@@ -163,8 +163,9 @@ public sealed class Flux1Recipe : IArchitectureRecipe
             // VRAM per fp8 tensor and OOMs a 12 GB card partway through Flux text encoding, so keep the weights
             // fp8-resident with a transient per-GEMM dequant instead. The DiT casts on every card unless
             // numerics.fp8Native=true (see FluxTransformer.LoadWeights), so the cache stays on only for that native
-            // path, which casts nothing. Applied to EVERY placement backend: with the T5 on its own device, that
-            // device's backend needs the same flag or it re-inflates the fp8 encoder there.
+            // path, where the DiT casts nothing and the T5 (F32) casts transiently. Applied to EVERY placement backend:
+            // with the T5 on its own device, that device's backend needs the same flag or it re-inflates the fp8 encoder
+            // there.
             bool ditCastsFp8 = EngineKnobs.Fp8Native.Value != true;
             if (HasFp8Weights(transformerWeights) || HasFp8Weights(clipLWeights) || HasFp8Weights(t5Weights))
             {

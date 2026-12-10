@@ -31,6 +31,11 @@ public partial interface IBackend
         return new(null, null, "no attention rows; call AttentionHostReference.Run explicitly for host execution", null);
     }
 
+    /// <summary>Says that a call shaped like <paramref name="call"/> will run soon, so the backend may prepare what the kernel it would
+    /// plan needs (on CUDA, the cuDNN execution plan of that shape, built on a worker thread). Launches nothing, reads no operand data and
+    /// changes no result: the call later runs as it would have. The operands only give the shape and views. The default does nothing.</summary>
+    void PrepareAttention(in AttentionCall call) { }
+
     /// <summary>Whether <see cref="DecodeTreeMerge"/> runs on this backend. False by default: a caller then merges some other
     /// way, and a call made anyway is refused.</summary>
     bool HasDecodeMerge => false;
@@ -74,11 +79,12 @@ public partial interface IBackend
     /// <summary>Block-sparse attention over a 3D token grid (<see cref="BlockSparseAttentionReference"/>): each query block scores
     /// every key block by the dot product of the two blocks' mean rows, keeps the highest, and its tokens attend exactly those
     /// blocks' keys. Operands and output are in <c>(T, H, W)</c> raster order.</summary>
-    /// <param name="output">F32 <c>[B, H, Sq, D]</c>; must not be an input.</param>
-    /// <param name="query">F32 <c>[B, H, Sq, D]</c>, already normed and rotated.</param>
-    /// <param name="key">F32 <c>[B, H, Sk, D]</c>.</param>
-    /// <param name="value">F32 <c>[B, H, Sk, D]</c>.</param>
-    /// <param name="options">The grids, blocks, sparsity and score multiplier.</param>
+    /// <param name="output">F32 or BF16 <c>[B, H, Sq, D]</c>; must not be an input.</param>
+    /// <param name="query">F32 or BF16 <c>[B, H, Sq, D]</c>, already normed and rotated.</param>
+    /// <param name="key">The query's dtype, <c>[B, H, Sk, D]</c>.</param>
+    /// <param name="value">The query's dtype, <c>[B, H, Sk, D]</c>.</param>
+    /// <param name="options">The grids, blocks, sparsity and score multiplier. A backend may refuse a head dim or a block count it
+    /// has no kernel for.</param>
     /// <param name="selected">When not null, receives each query block's key blocks, ascending, as I32
     /// <c>[B, H, QueryBlocks, SelectedBlocks]</c>.</param>
     /// <exception cref="NotSupportedException">The backend has no block-sparse attention; see

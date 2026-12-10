@@ -35,6 +35,10 @@ public interface IArchitectureRecipe
     /// nobody has wired reports each configured-but-ignored setting instead of silently doing nothing with it.</summary>
     MemoryCapabilities MemorySupports => MemoryCapabilities.None;
 
+    /// <summary>The memory behaviours the pipeline of <paramref name="variant"/> wires; the default is the family-level <see cref="MemorySupports"/>.
+    /// A family overrides it where its variants run different pipelines, such as one build that streams its denoiser beside others that preload it.</summary>
+    MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant) => MemorySupports;
+
     /// <summary>True when the family refuses the CFG-parallel, DiT-shard and context-parallel placements. The engine refuses them before the
     /// memory report, so a refusing family never reaches the CFG-parallel warning; the recipe re-checks without a warning.</summary>
     bool RefusesUnhonouredPlacements => false;
@@ -77,4 +81,13 @@ public interface IArchitectureRecipe
     /// <remarks>Implementations must call the same formulas the pipeline budgets with, so the estimate a host routes on
     /// and the planner that later places the weights cannot disagree.</remarks>
     Planning.Memory.RecipeMemoryModel? DescribeMemory(ModelAssets.Checkpoints.CheckpointHeader header) => null;
+
+    /// <summary><see cref="DescribeMemory"/> for <paramref name="variant"/>; the default is the family-level description. A family
+    /// overrides it where a variant's pipeline budgets differently and the header alone cannot tell the variants apart.</summary>
+    Planning.Memory.RecipeMemoryModel? DescribeMemoryFor(ResolvedModelVariant? variant, ModelAssets.Checkpoints.CheckpointHeader header) =>
+        DescribeMemory(header);
+
+    /// <summary>The host copies the load of <paramref name="variant"/> makes; the default declares none, which plans the denoiser as
+    /// mapped views of its file. Independent of <see cref="DescribeMemoryFor"/>, so it never changes VRAM planning.</summary>
+    Planning.Memory.HostMemoryModel? DescribeHostMemoryFor(ResolvedModelVariant? variant) => null;
 }

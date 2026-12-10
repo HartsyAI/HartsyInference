@@ -1,0 +1,25 @@
+{
+  "torch": "2.11.0+cu128",
+  "transformers": "4.57.6",
+  "seed": 20261202,
+  "hidden": 32,
+  "layers": 3,
+  "heads": 4,
+  "kv_heads": 2,
+  "head_dim": 8,
+  "intermediate": 48,
+  "vocab": 64,
+  "seq_len": 12,
+  "pad_id": 0,
+  "taps": [
+    1,
+    2
+  ],
+  "valid_lengths": [
+    5,
+    1,
+    11,
+    12
+  ],
+  "padding_rows_max_abs_between_conventions": 2.6550791263580322
+}

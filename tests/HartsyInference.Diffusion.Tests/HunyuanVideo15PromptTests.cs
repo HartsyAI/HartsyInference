@@ -24,6 +24,25 @@ public sealed class HunyuanVideo15PromptTests
         Assert.Equal(HunyuanVideo15Prompt.SystemPrompt, Fixture().GetProperty("system_prompt").GetString());
     }
 
+    /// <summary>The engine's Qwen tokenisation of the chat-templated prompt (ids and crop point) against MovieRoll's own <c>text2tokens</c> with the released
+    /// Qwen2.5-VL-7B-Instruct tokenizer (<c>dump_hy15_token_ids.py</c>, upstream <c>0b5f73e</c>): newlines, quotes, CJK, accents, an emoji, a tab, numbers, punctuation,
+    /// the empty prompt, and a prompt long enough to cross 500 tokens.</summary>
+    [Fact]
+    public void QwenTokenIdsAndCropMatchTheReference()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "hy15_token_ids.json");
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
+        Qwen2Tokenizer tokenizer = new();
+        foreach (JsonElement testCase in document.RootElement.GetProperty("cases").EnumerateArray())
+        {
+            string prompt = testCase.GetProperty("prompt").GetString()!;
+            int[] expected = testCase.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+            (int[] ids, int crop) = HunyuanVideo15Prompt.Tokenize(tokenizer, prompt);
+            Assert.True(expected.AsSpan().SequenceEqual(ids), $"token ids differ for prompt '{prompt[..Math.Min(40, prompt.Length)]}': expected {expected.Length}, got {ids.Length}.");
+            Assert.Equal(testCase.GetProperty("crop_start").GetInt32(), crop);
+        }
+    }
+
     [Fact]
     public void GlyphTextExtractionAndFormattingMatchTheReference()
     {
@@ -36,6 +55,19 @@ public sealed class HunyuanVideo15PromptTests
             Assert.Equal(expectedTexts, HunyuanVideo15Prompt.ExtractGlyphTexts(prompt));
             Assert.Equal(expectedFormatted, HunyuanVideo15Prompt.FormatGlyphText(prompt));
         }
+    }
+
+    /// <summary>The ByT5 ids the recipe encodes: the formatted glyph text's bytes plus EOS, null without quotes, and past the 256-token window cut to 255 plus EOS
+    /// (the real-weight comparison checks the same ids against upstream's tokenizer).</summary>
+    [Fact]
+    public void GlyphTokenIdsEncodeTheGlyphTextAndCutAtTheWindow()
+    {
+        Assert.Equal(ByT5Tokenizer.Encode("Text \"HI\". "), HunyuanVideo15Prompt.GlyphTokenIds("a sign says \"HI\""));
+        Assert.Null(HunyuanVideo15Prompt.GlyphTokenIds("no quotes at all"));
+        int[] cut = HunyuanVideo15Prompt.GlyphTokenIds($"a banner \"{new string('A', 300)}\"")!;
+        Assert.Equal(HunyuanVideo15Prompt.ByT5MaxTokens, cut.Length);
+        Assert.Equal(ByT5Tokenizer.EosId, cut[^1]);
+        Assert.Equal(ByT5Tokenizer.Encode("Text \"" + new string('A', 300))[..254], cut[..254]);
     }
 
     [Fact]

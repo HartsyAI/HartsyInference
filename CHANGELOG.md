@@ -3,6 +3,78 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.471
+
+- `hartsy video --preset h3-splat-orbit` runs ring 1 of H3-Image-to-Splat: the subject matted onto grey, a 124-frame MiniMax-H3 FL2VA orbit that starts and ends on it, and a BiRefNet matte per frame (no splat yet); the H3 DiT now stays resident or streams per request from that request's own memory need and honours `--vram-mode`, so the full orbit runs on a 24 GB RTX 4090 (992x992, 20 steps, about 2 hours with the DiT streamed).
+
+## alpha.470
+
+- LongCat-Image (Meituan, Apache-2.0) runs text-to-image and instruction editing (`hartsy image -m longcat-image`, `longcat-image-edit`, `longcat-image-edit-turbo`) on the engine's Flux blocks, Qwen2.5-VL encoder and Flux VAE, block-streamed on a 12 GB card (1024², 20 steps in about 4.7 minutes on an RTX 3060); the text-encoder path is not yet compared with the Python reference.
+
+## alpha.469
+
+- Duo v1 conversations now run end to end on the released weights on a 24 GB + 12 GB pair of cards, not in real time (about 267 s per 0.708 s chunk in the demo run); history eviction and video decode now match upstream, the video decoder stays resident when it fits (a 20-block clip in 13:47 instead of 24:16), and conversations that cannot fit are refused with the memory figures.
+
+## alpha.468
+
+- Depth Anything 3 (ByteDance-Seed, SMALL and BASE, Apache-2.0) through `hartsy vision -m da3-s` / `da3-b`: relative depth and a camera (intrinsics and pose) for one image or the views of one scene (a folder is one scene), matching the official model on CPU and, for SMALL, on CUDA
+
+## alpha.467
+
+- Qwen-Image-Layered (Qwen, Apache-2.0) splits an input image into RGBA layers through `hartsy image -m qwen-image --init-image` with `--layers` and `--layer-resolution`, writing each layer as a `layer-NN.png` next to the composite; it ran on a 12 GB RTX 3060 for one 4-step probe only (about 330 s per step), and an empty prompt is encoded as is because the engine cannot caption the image the way upstream does.
+
+## alpha.466
+
+- Ovis-Image (AIDC-AI, 7B, Apache-2.0) text-to-image through `hartsy image -m ovis-image`: the Flux transformer now takes gated MLPs, a text RMSNorm, no pooled vector and text position ids, with a Qwen3-1.7B text encoder and the Flux.1 VAE; one 512x512 4-step image on the RTX 3060 (block-streamed), full-size run and reference image comparison still open.
+
+## alpha.465
+
+- SenseNova-Loop-9B (Q4_K_M) tokenizes like the Hugging Face reference, no longer makes a 4 GB F32 copy of its embedding table, runs its hyper-connections and graph decode on the device (about 18.5 to 24.4 tok/s on a 12 GB RTX 3060) and sizes its KV cache to the request; Qwen3.5-family GGUFs no longer fall to 1.3 tok/s when the embedding table is not resident (Qwen3.5-9B Q4_K_M: 47.2 tok/s).
+
+## alpha.464
+
+- LongCat-Video-Avatar 1.6 is up to 4 times faster at 832x480 (F16 attention by default on CUDA, host copies of streamed blocks) and makes 133- and 241-frame talking clips in a chain on a 24 GB card; SwarmUI gets clip-length and vocal-separation options.
+
+## alpha.463
+
+- RMBG 3.0 background removal draws its matte noise the way torch does on your card (`hartsy vision --seed N`), and on identical noise it agrees with the diffusers reference (Pearson 0.998).
+
+## alpha.462
+
+- Depth Pro 2 metric depth: F16 fused attention and an exact-F32 cuDNN convolution route make a warm S or B image about as fast as the official Python on a 12 GB RTX 3060 (S 103 ms, B 202 ms); SwarmUI gets a one-image depth route.
+
+## alpha.461
+
+- MovieRoll's long clips no longer show dark patches (the text rows no longer read the video history) and MovieRoll uses F16 attention on CUDA by default, about 5 times faster at 864x480; checked through SwarmUI.
+
+## alpha.460
+
+- MovieRoll now decodes long clips in chunks and plans its memory from the clip, so the default 81-frame 864x480 clip runs on a 24 GB card.
+
+## alpha.459
+
+- Amazon Ergo (1.1T MoE) is wired into the engine and checked against transformers on a tiny checkpoint (CPU, CUDA, Vulkan) and on three real MXFP4 layers, with a byte-weighted layer-split planner and a refusal by name for what does not fit; the full model has not been run yet.
+
+## alpha.458
+
+- FastFrames L generates an 81-frame clip in about 7 minutes on a 24 GB RTX 4090 (about 15 minutes before) and uses host memory more carefully.
+
+## alpha.457
+
+- RMBG 3.0 background removal now matches the diffusers reference on a 12 GB card: the cutout no longer comes out slightly translucent, and images are prepared the way diffusers does.
+
+## alpha.456
+
+- FastFrames S is about 3x faster per frame on an RTX 4090 and uses about 33% less VRAM, and FastFrames L now runs on a 24 GB card.
+
+## alpha.455
+
+- FLUX.2 Klein 9B and Open Vision Banana 9B default to an FP8 Qwen3-8B text encoder (`nvidia/Qwen3-8B-FP8`, Apache-2.0, two shards, 9.44 GB) in place of the fp4-mixed file, whose NVFP4 weights are 9.5% from bf16: on 40 COCO images the 9B's mIoU rises from 0.683 to 0.736 (diffusers with the bf16 encoder: 0.725). `numerics.flux2Qwen8bEncoder` selects `fp8`, `fp8-l6bf16` or `fp4mixed`; an install that already has the fp4-mixed file keeps using it, with a notice, until the setting names another build. An FP8 text-encoder weight with a scale companion the loader does not recognise is now refused instead of loaded unscaled.
+
+## alpha.454
+
+- Open Vision Banana 4B and 9B (FLUX.2 Klein fine-tunes that answer a task prompt with a painted segmentation, depth or normal map) are verified on real weights and fixed: LLM-style text encoders no longer take the native FP8 GEMM on SM 8.9+ cards, where rounding every activation to E4M3 corrupted the prompt features (wrong output on RTX 40-series for any model with an FP8 Qwen3, Mistral, Llama or Gemma text encoder); prompt padding rows take their reference's rotary positions on the FLUX.2 Klein edit path and Iris-Z small; the edit path streams DiT blocks so the 9B runs on a 12 GB card; instance segmentation (GrabCut), a FLUX.2 LoRA mapper, release-folder detection by merge manifest, flow-match sigmas bit-equal to diffusers, and release of the source checkpoint mapping after a cast load are added. The 9B still runs on its fp4-mixed text encoder, whose precision limits it; a replacement follows.
+
 ## alpha.453
 
 - Fixed the Fibo 2.0 int8 loader rejecting ComfyUI's `layers.N.attention.comfy_attention.config` hints (U8 `{"attention": "comfy_kitchen_int8"}`): they are checked, logged (the engine runs float attention by default; INT8 attention is an opt-in knob, numerically unverified against Comfy), and dropped. A malformed hint is refused; any backend name is accepted with a warning. A file at a pinned side-model path whose SHA-256 differs is refused by `ModelFileLocator.RequireOrEnsure`, which also serves Flux3, Krea2, MossImage and the reference adapter.

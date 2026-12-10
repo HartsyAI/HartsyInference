@@ -34,6 +34,19 @@ backend and model.
 element-wise `<1e-7`; GroupNorm/LayerNorm `<1e-6`; Linear/Conv GEMM `<1e-5`; full attention block
 `<1e-4`; full UNet/DiT pass `<1e-3`.
 
+**The timestep sinusoid is off the FP32 floor by itself, and a float64 reference does not show it.** Its phases
+reach hundreds of radians (timestep × frequency), where one float32 ulp is 6e-5 rad, so one frequency that rounds
+an ulp apart moves its `(cos, sin)` pair by 6e-5. Float32 `exp` is not the same in every library: at 256 channels
+`MathF.Exp` is correctly rounded on all 128 frequencies (Windows x64), torch 2.6.0's CPU `exp` on 122, numpy
+2.5.4's on 75. That alone puts `DiTUtils.SinusoidalTimestepEmbedding` 5e-6 relative RMS from diffusers and the
+velocity of a tiny DiT about 1e-5 from it. diffusers builds the sinusoid in float32 even in a `.double()` model
+(`get_timestep_embedding`: float32 `arange`, `timesteps.float()`), so its float64 run carries the same table and
+the gap looks like an engine error against both. Neither table is the more accurate one (each is 5e-6 to 6e-6 from
+the exact table). To bisect past it, feed the reference's own sinusoid and compare the stages after it; a timestep
+that differs by one ulp (a scheduler sigma) has the same effect on every high-frequency phase. (FLUX.2,
+2026-12-01: an unexplained 8e-6 was this; from diffusers' sinusoid the forward is 4.8e-7. Dumper:
+`tests/python-reference/dump_flux2_edit_tiny.py --stages`.)
+
 **Vision bisect variant:** write a Python forward using the **same folded weights** (isolates C# impl
 vs weights/converter); dump the preprocessed input to disk so C# reads identical bytes; run C#
 layer-by-layer; **check actual checkpoint tensor shapes against assumed shapes** before debugging
@@ -111,6 +124,24 @@ no bug, any more than one bad seed was proof there was one.
 - **Filter padding tokens out of caption embeddings.** Diffusers slices `embeds[mask]`; passing full
   padded `[1,64,2560]` feeds garbage pad-position hiddens (LLM hallucinations at causally-blind pads).
   Also unmasked T5 padding (~120 PAD tokens) dilutes the caption — truncate to real tokens.
+- **When the DiT reads the padding rows, their rotary position is part of the model, and "what transformers does" has two
+  answers.** A decoder called with `attention_mask` and no `position_ids` (Qwen3 in diffusers' `Flux2KleinPipeline` and in
+  iris-z-sdk) counts positions `0..L-1`, so each padding row sits at its own index. Qwen3-VL's `get_rope_index`, and
+  ComfyUI's `Flux3Qwen3VL`, use `cumsum(mask) - 1` masked to 1, so every padding row sits at position 1. Padding keys are
+  masked either way, so the real tokens match under both and only the padding rows differ. With no text mask in the DiT
+  that is enough to move the picture: OVB 4B with position 1 was 0.78-0.95 relative RMS off on the padding rows and 22° off
+  on normals, while the real tokens matched to 3e-3. Read the reference's encoder *call* per family and pick
+  `TextEncoderPadding.SequentialPositions` or `MaskDerivedPositions`; do not copy the sibling family's. Symptom of the wrong
+  one: all padding rows identical (position 1) where the reference's differ, or the reverse. Compare the features over
+  rows `[valid:L]` separately from `[0:valid]`; a whole-tensor or valid-only comparison hides it.
+- **Padding rows amplify encoder precision, in the reference too.** A pad token at an untrained position is numerically
+  loose: on the OVB prompts diffusers' own bf16 Qwen3-4B is 0.04-0.16 relative RMS from fp32 on the padding rows (0.008 on
+  the real tokens; per-row median up to 0.07 against 0.01), and that alone moves diffusers' final latent by 0.03-0.12. The engine's
+  fp8-mixed encoder file is about 4x bf16's per-row error on every row, which becomes 0.24-0.40 on the padding rows. So a
+  bound on "engine against a bf16 dump" can be out of reach with a correct encoder, and a quantized encoder that looks fine
+  on the real tokens may not be. Before blaming code: run the engine once with the reference's own encoder weights, and
+  measure the reference against itself with fp32 text features injected (`dump_ovb_reference.py --inputs-from`). An
+  aggregate over the real tokens is dominated by the few large-norm rows; compare per-row medians.
 - **A `ProjectionDim=0` preset silently disables pooled output.** SD3 CLIP-L needs `ProjectionDim=768`;
   reusing SDXL's preset (falls back to SD1.5's `ProjectionDim=0`) returns null pooled → NRE in
   `ConcatPooled`. (SD3.5 CLIP-L `text_projection` is 99.9999% zero by design — still must project.)
@@ -165,12 +196,25 @@ no bug, any more than one bad seed was proof there was one.
   65504 → solid black. Fix: never let such V reach an F16 row. Lens's attention asserts no F16 bound and takes the
   BF16 grant (F32's range); `numerics.sdpaF16`, which forces F16 for every caller, is refused there (`AttentionNumerics.WideRange`), so it no longer clips it. A power-of-two
   damp on V (scaled back out of the output) is exact on F32 rows if an F16 path must be used.
+- **MiniMax-H3 DiT attention is F32 storage, F16 refused.** Its residual stream reaches ~2.7e6 by the last block on real
+  weights and |V| has no F16 bound, so the DiT's attention layer sets `RefusedFormats = F16`: `numerics.sdpaF16` (cuDNN
+  saturating and materialized F16 rows) and INT8 v2's F16-PV form (`numerics.int8AttnV2F16Pv`, an unsaturated F16 V store)
+  cannot take its dense or chunked calls, and setting `sdpaF16` logs a warning. Do not re-enable F16 there for speed; the
+  measured route experiment (BF16 cuDNN, INT8 v2 u8, tiled F32) is the way to a faster H3 attention. The video VAE's
+  attention carries no such refusal.
 - **F16 damp in front of a norm without a matched eps = washed-out image, never a NaN.** A damp `c` on a
   projection that feeds an RMSNorm is exact only as `RMSNorm(c·x, c²·eps)`; with the plain eps the norm sees
   `c²·mean(x²) + eps`, so a sublayer with a small output is shrunk instead of normalized and the image goes hazy,
   low-contrast and loses composition (Ideogram 4 at 1/64). Tell: clean with `numerics.ditF16=false`, no Inf/NaN
   anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. A whole-stream damp read
   through LayerNorm (Chroma/Flux) is the same identity; it is safe only while the stream variance dwarfs `eps/c²`.
+- **The damped F16 block loop goes non-finite at low sigma on LongCat-Image, and Ovis-Image disables it too: the cause is not found.**
+  On the released LongCat weights (bf16, block-streamed, RTX 3060, 1024², same input and text rows) one forward each at sigma 1.0 (twice),
+  0.95 and 0.9 is finite, and every forward at 0.85 and below (down to 0.1) is entirely non-finite, so it is deterministic and
+  sigma-dependent, not a streaming or state problem. `numerics.ditF16=false` is finite and gives a coherent image. The F16 loop is about
+  1.6x faster per forward (3.3 s against 5.4 s warm). Not bisected to a tensor: the first thing to check is the modulation and gate
+  outputs of the AdaLN-Zero linears and the residual damp, which a model without a pooled vector reaches at a different scale than Flux.1.
+  `FluxConfig.LongCatImage` sets `AllowF16Loop = false`. `LongCatImagePipeline` logs per-stage `non-finite` counts under `diagnostics.logLevel=debug`.
 - **YaRN RoPE needs HF's dimension-index ramp + `attention_factor` mscale** (Lens: 1.3466×), not a
   wavelength ramp.
 - **Phi head_dim=96** (non-power-of-two) hit an infinite CUDA fallback recursion; pad the flash-attn
@@ -260,6 +304,53 @@ no bug, any more than one bad seed was proof there was one.
 - **fp8_scaled companions must fold into `Tensor.Fp8ScaleFactor` (cuBLAS alpha)**; the `.scaled_fp8`
   zero-byte marker is skipped; `MmapHandle.PointerAt` bound check loosened `>=`→`>` for past-the-end
   zero-byte tensors.
+- **The native fp8 GEMM rounds the ACTIVATION to E4M3, and a text encoder does not survive it.** On SM 8.9+
+  (`NativeFp8Gemm=True` in the `[Cuda] perf flags` line, the default there; Vulkan's fp8 Linear does the same) an fp8
+  weight's Linear quantizes its input to E4M3 with one per-tensor scale. Symptom: a wrong, prompt-dependent answer on
+  a 4090 that a 3060 gets right from the same files, and `--set numerics.fp8Native=false` fixes it. Open Vision Banana
+  4B painted a named class as background (bicycle mask 0 px on SM 8.9, 21,825 px on SM 8.6).
+  Measured on CPU with the real Qwen3-4B fp8-mixed encoder and that prompt (132 tokens padded to 512, taps 9/18/27,
+  a bit-exact port of `f32_to_e4m3` applied to the input of the 164 fp8 Linears the encode runs): each Linear input
+  takes 2.6% relative error from E4M3's three mantissa bits, against 0.17% for the BF16 cast route and 0.02% for F16.
+  (`Fp8ActivationRoundingMeasurementTests`, opt-in, reruns the comparison.)
+  At the taps the features are 42% off on average over the 512 tokens the DiT reads (3 to 5% on the real tokens, 34%
+  and 58% on the padding tokens at taps 18 and 27); the BF16 route is 1.6% off and F16 0.1%.
+  **It is the mantissa, not the scale:** a per-row scale measures 38%, because the inputs are not outlier-crushed
+  (largest input 91, crest factor 15 to 580, 0.08% of values rounded to zero on average and 7.7% in the worst
+  Linear). So a finer activation scale, or an executor that refuses a wide dynamic range, fixes nothing.
+  Fix: every LLM-style text encoder marks its weights `Tensor.SkipNativeFp8Gemm` at load through
+  `TextEncoderTensorHelpers.KeepOffNativeFp8Gemm` (`LlamaStyleEncoder`, `Gemma4TextEncoder`, `GptOssEncoder`, the
+  MiniMax-H3 language tower, `Qwen35TextEncoder`, and the `Qwen3VlVisionEncoder` tower that feeds them; T5 already
+  did). A new text encoder calls it too. The mark follows the weight through `Reshape`, `SliceRows`, `ReinterpretAs`,
+  `To` and the LoRA adjunct views; a dtype cast or a requantized copy is a new weight and starts unmarked. A DiT keeps
+  the native route only on its own measured parity: Qwen-Image's fp8 DiT is the open case
+  ([MULTI_GPU.md](../MULTI_GPU.md)).
+- **An fp8 file's scale companions are not all weight scales, and one the fold does not know loads unscaled with no
+  error.** `ApplyFp8ScaledDequant` folds a scalar `.weight_scale` / `.scale_weight` and reads `.input_scale` /
+  `.scale_input`; any other companion passes through it untouched. Read the header's leaf names before trusting an fp8
+  file from a new producer:
+  - `nvidia/Qwen3-8B-FP8` (ModelOpt, per-tensor): `weight` F8_E4M3 with a rank-0 F32 `weight_scale` that is exactly
+    absmax / 448, an `input_scale` (a calibrated activation scale, 7.6e-4 to 15.1 across the 252 Linears) and, on
+    `k_proj` / `v_proj`, a `k_scale` / `v_scale` (KV-cache scales, exactly 1.0 on all 36 layers). Only `weight_scale`
+    belongs to the weight: `weight * weight_scale` is 2.67e-2 relative RMS from `Qwen/Qwen3-8B` bf16 on every
+    projection class, where the raw values are 2e2 to 3e3 off and `* input_scale` 0.5 to 14. The engine keeps
+    activations in float, so the other three are for a runtime that quantizes activations: `TextEncoderQuantNormalizer`
+    drops `k_scale` / `v_scale`, and `input_scale` lands in `Fp8InputScaleFactor`. Its readers are the native fp8 GEMMs
+    (CUDA, Vulkan) and MiniMax-H3's modulate-to-fp8 step for a DiT weight; a text encoder's weights reach neither (the
+    entry above).
+  - `Qwen/Qwen3-8B-FP8` (128x128 blocks): the only scale is `weight_scale_inv`, shape `[rows/128, cols/128]`. Nothing
+    folds it, so the E4M3 values would run as the weight. `TextEncoderQuantNormalizer` refuses an fp8 weight that
+    still has a scale-named companion after the fold, naming the companion. The refusal covers text encoders only: a
+    DiT opened through `CheckpointSource` with such a companion still loads unscaled.
+  - A per-channel `weight_scale` (`RedHatAI/Qwen3-8B-FP8-dynamic`) is refused by the fold itself.
+- **Qwen3-8B's massive activation is written by layer 6's MLP, and quantizing those three projections moves it.** Row 0
+  of every prompt (the `<|im_start|>` token) has an RMS of about 355 where every other row has 1 to 5, so a flat error
+  over the real rows is the error of row 0. An all-FP8 build (`nvidia/Qwen3-8B-FP8`) puts row 0 at 1.6e-2 to 1.8e-2 from
+  diffusers bf16 at taps 9 / 18 / 27; the same build with `model.layers.6.mlp.{gate,up,down}_proj` in bf16 puts it at
+  1.2e-3 to 3.3e-3 and leaves the other rows where they were (3.1e-2 / 4.7e-2 / 4.6e-2 on the prompt's own rows).
+  Comfy's `qwen_3_8b_fp4mixed` keeps exactly those three projections in BF16, which is why its row 0 is 2e-3 to 3e-3
+  while its other rows are 5.5e-2 to 1.2e-1 (173 NVFP4 projections). The tell in a ModelOpt file is the largest
+  `input_scale`: 15.07 on `model.layers.6.mlp.down_proj`. Read a text encoder's error per row, never flat.
 - **W8A8 real-checkpoint activations are 3–5× uglier than synthetic** (relL2 3–5.5e-3 synthetic →
   1.35–2.52e-2 real). **Local per-layer relL2 improvement does NOT predict e2e SSIM** — SmoothQuant
   dropped aggregate local relL2 29% yet **regressed** SSIM 0.9210→0.9144. Error terms add in
@@ -348,6 +439,14 @@ no bug, any more than one bad seed was proof there was one.
 - **Timestep embedding:** SD1.5 uses `flip_sin_to_cos=True` → `[cos, sin]` layout (not `[sin,cos]`), and
   frequency divisor `/(half_dim - 1)` not `/half_dim`. Hunyuan3D `max_period = time_factor = 1000`, not
   10000. F5-TTS uses a **×1000 timestep sinusoid scale**.
+- **diffusers' flow-match sigmas are float32 arithmetic, not float64 cast at the end**, whenever the pipeline
+  passes `sigmas = np.linspace(1.0, 1/N, N)` with a mu (checked for the FLUX.1-dev, FLUX.2 klein and Qwen-Image
+  configs and Krea 2's pipeline defaults): the grid is cast to float32 first, then `e / (e + (1/t - 1))` with `e = float32(exp(mu))` and a float64
+  mu. The algebraically equal `s*t / (1 + (s-1)*t)` on `1 - i/N` with `exp((float)mu)` differs on about half of all
+  sigmas (up to 32 ulp), and one ulp of timestep moves every high-frequency phase of the timestep sinusoid (5e-5 on
+  a tiny DiT under CFG). Build a dynamic-shift schedule with `FlowMatchEulerDiscreteScheduler.FromMu` and a float64
+  mu; it is bit-equal to diffusers (`FlowMatchSigmaParityTests`). When the pipeline passes no sigmas, diffusers'
+  scheduler uses another grid, `linspace(sigma_max, sigma_min)`: a different schedule, not a rounding matter.
 - **Position IDs for DiT caption vs image tokens:** caption gets per-token frame indices `1..capPaddedLen`
   (h=w=0); image tokens share one frame `capPaddedLen+1` with varying h/w; pad slots stay (0,0,0). Use
   padded length, not real length (synthetic tests with real==padded mask the diff).
@@ -427,6 +526,23 @@ no bug, any more than one bad seed was proof there was one.
 ---
 
 ## GPU residency / throughput (CUDA)
+
+- **A block-streamed DiT still needs its whole weight set in host RAM, and nothing plans for that yet.** Streaming
+  saves device memory only: every block stays in host memory for the whole loop and is copied to the device each
+  forward. Open Vision Banana 9B on a 12 GB card (FP32 release narrowed to F16, 6 of 32 blocks resident) measured
+  36.5 GB of process commit and 35.5 GB of working set on a 48 GB Windows host (RTX 3060, 2026-12-02), and took the
+  machine's available RAM to a few MiB. The 4B measured 21 GB resident and 18 GB streamed. When the host is short
+  of RAM the copies page: the 9B's copy into pinned memory fell from 8.6 GB/s to about 2 GB/s, first steps took 25
+  to 35 s, and the load took up to 11.5 minutes. Plan on 48 GB of RAM for the 9B with little else running; a 32 GB
+  host will thrash or fail to commit. `Flux2EditPipeline` logs one `[VRAM] FLUX.2 reference edit: N blocks stream
+  from host memory. Host RAM: ...` line when it places a streamed DiT (the DiT's bytes, the process commit and the
+  machine's available RAM), and makes it a warning under 2 GB available. The planner has no host-RAM term.
+- **Compare streamed and resident step times over a full loop, not two steps (cause OPEN, not diagnosed).** The
+  first steps of a resident OVB-4B loop log about half the steady step time: a two-step run logged 2.4 s for its
+  second step, and 28-step runs logged 2.7 to 2.9 s for step 1 and 3.4 s for step 3, then a steady 4.8 s, which
+  the loop wall over steps confirms (4.7 to 4.8 s). In the parity harness the first loop after load logged 0.22 s
+  a step and every later loop 0.95 s. Streamed loops did not show it (6.1 s in both two-step and 28-step runs).
+  Until the cause is known, take a step time from the loop's wall clock over a full run.
 
 - **OPEN, not diagnosed: CUDA graph decode and eager decode produce different text for the same greedy request.**
   Qwen3-4B Q4_K_M, 8,192 prompt tokens, 128 generated, seed 42, RTX 4090: the eager lanes give one text (SHA-256
@@ -609,6 +725,21 @@ run-by-run history is in git and in `ROADMAP.md` §3.
   writing into a caller's F32 buffer (2 bytes written, 4 read) → every other element garbage → NaN within
   1–2 ops → all-black Flux. Cast FP8 inputs up to F16 for the multiply but land the result in an
   output-dtype buffer.
+- **`Tensor.Fp8ScaleFactor` is a GEMM alpha on every weight dtype, not only on fp8.** The F16 block loops
+  (`numerics.ditF16`: Flux.1, Flux.2, Chroma, Qwen-Image, Z-Image, Ideogram 4) put their residual damp on it for
+  16-bit and F32 weights, and scale the bias values to match. A product path that reads the factor only for fp8
+  runs a BF16 or F16 checkpoint's stream undamped: it overflows F16 and the image is solid black, while an fp8
+  checkpoint of the same model is fine because its cast applies the factor. Tell: black on one checkpoint dtype
+  only, and `numerics.ditF16=false` gives a clean image. On Vulkan, `Linear`, `QuantizedMatMul`, `MatMul` and
+  `BatchedMatMul` pass `GemmScale(operand)` as alpha, and the two Linear paths without an alpha (`gemv_quant`, the
+  INT8 Linear) decline a scaled weight. Other ops that take a weight do not read the factor, among them `Conv2D`,
+  `Conv1d`, `ConvTranspose1d`, `ConvTranspose2d`, `Conv2dDepthwise`, `Fp8BlockLinear`, `BlockDiagonalLinear` and
+  `MoeExpertsGrouped`; no F16 loop damps their weights today, so damping one of those needs the op taught first.
+- **A step-graph capture that runs out of memory is not the cause of a wrong image.** Capture retains every
+  intermediate of the recorded step (Flux.2 Klein 4B at 512²: 4.3 GB beside 7.4 GB of weights, so it never fits
+  12 GB), the owner reruns the step eagerly, and the output is the eager output. The warning and its stack trace
+  sit right before a black image in the log and read like its cause; rule it in or out with
+  `numerics.ditGraphDefaultOn=false` (`numerics.ditGraph=false` does not turn off a default-on model).
 - **Tensor-core/coopmat paths must store to whatever dtype the pipeline allocated.** An F16-only output
   guard made the coopmat path inert on Flux (Linears allocate F32 output) — 1.4% "improvement" = never
   launched. Relax to F16-or-F32 with an `OUTPUT_F32` spec-const. Gate coopmat on actual shape enumeration
@@ -652,6 +783,11 @@ run-by-run history is in git and in `ROADMAP.md` §3.
 - **Slab granularity matters more than allocation count near VRAM limit.** 256MB slabs OOM'd mid-load on a
   12GB 3060 (Flux ~12GB); 64MB/8MB slabs fit into post-deferred-free gaps. Add an `OnOutOfMemory`
   drain+retry.
+- **Vulkan streams no weights, whatever the recipe declares.** It has no `StreamingCache`, so
+  `BlockStreamingScope.Open` preloads every block; "model supports BlockStreaming" in the memory line is the
+  recipe's capability, not the backend's. A DiT bigger than the card fills it and fails on some later
+  `vkAllocateMemory` (MovieRoll's 33 GB F32 file on a 4090, 2026-12-05). Size fits from the header, and size
+  files with `LinkedFileLength`: a symbolic link's `FileInfo.Length` is its own (83 bytes on that box). Resolve links segment by segment (`FileSystemPathIdentity.Canonicalize`), not by joining a relative target to the path as written: a Hugging Face snapshot shard (`../../blobs/<sha>`) under a linked model folder otherwise points outside the cache.
 - **Cache-miss upload buffers must be tracked and drained** or each step leaks one `VkBuffer` per miss
   (Mesa validation catches it, the NVIDIA blob doesn't).
 - **`VkAccessFlags2` sync2 constants are easy to get wrong** and NVIDIA over-flushes so tests pass anyway:
@@ -872,6 +1008,13 @@ run-by-run history is in git and in `ROADMAP.md` §3.
   with `MESA_VK_DEVICE_SELECT=list vulkaninfo --summary`) to pin ordinal 0 to a specific physical device —
   works even for pure-NVIDIA multi-GPU boxes, not just mixed-vendor ones. Useful for CI/benchmark scripts
   that need a deterministic, known-idle target.
+- **`ErrorDeviceLost` from `vkQueueSubmit2` around large attention calls on a Windows display card** (driver event
+  `nvlddmkm` 153; RTX 3060, driver 610.88, default watchdog settings). Seen twice, surfacing during a dense attention call: F32
+  operands at 42,240 tokens and 8 heads, and BF16 operands at 14,080 tokens and 1 head (head dim 128). Block-sparse attention
+  had run in the same process just before both, the first time as one unsplit 754 ms dispatch. **Cause not established, not
+  fixed.** Long work in one submission is one candidate; `BlockSparseAttention` now splits large passes
+  (`DispatchBlockSparse`), dense attention is unchanged. After a device loss, read the Windows System event log before running
+  again, and size up from the smallest case. [Both runs](../../benchmarks/attention/reports/block-sparse-3060.md#device-losses-in-earlier-runs).
 - **Push descriptors regressed 7% on NVIDIA** (pool-ring is highly tuned there) — not every "best
   practice" generalizes; kept default-off, opt-in `HARTSYINFERENCE_VK_PUSH_DESCRIPTORS=1` for AMD/Intel.
 - **INT8 `dotPacked4x8` overload is selected by operand type:** `uint[]` → unsigned, `int[]` → signed.
@@ -1088,6 +1231,12 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   RWKV-6 rescale) and the SigLIP mmproj swap under [Weight layout](#weight-layout--transpose--converter-parity).
 - **Qwen3.5 Gated DeltaNet:** missing `q *= 1/√head_dim` before the recurrence produces fluent-looking
   word salad (not a crash).
+- **A Qwen3.5-family GGUF writes `tokenizer.ggml.pre = qwen35`, which must select the Qwen3.5 split regex (`GgufTokenizer.Qwen35PreTokenRegex`) and NFC.
+  Unmapped it fell to the GPT-2 default split, and a paragraph break after a full stop became two newline tokens (ids 198, 198) where the
+  reference has one (271), a quiet difference in every prompt with a blank line. Found by encoding the same chat message through the GGUF's own
+  template and tokenizer and comparing ids with the Hugging Face tokenizer (`SenseNovaLoopRealTokenizerTests`, `GgufTokenizerCorpusTests`).
+  The SenseNova-Loop-9B release's own `tokenizer.json` has the Qwen2 split (no combining marks), the Qwen3.5 base and llama.cpp's `qwen35` have
+  the mark-aware one; the engine follows the GGUF's name, so only text with combining marks (Hindi, Thai) differs from that release file.
 - **Some llama.cpp Qwen3.5 GGUFs store the Gated DeltaNet value heads TILED when there are more value than key heads.** In the
   SenseNova fork at 24ea7bb (conversion/qwen.py `_LinearAttentionVReorderBase`) that covers qkv V rows, z, a, b, `A_log`, `dt_bias`,
   conv V channels and the `out_proj` columns. This engine and transformers use GROUPED order (value head `h` reads key head `h / repeat`).
@@ -1102,6 +1251,51 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   `GgufRealFileCorrelationTests` dequantizes every tensor of a lower-bit file and correlates it with the Q8_0
   copy of the same model. Near 0.2 is a layout bug (a permuted scale read, a wrong sign table); 0.95–0.99 is
   the quantization's own loss. A model that loads and generates fluent garbage in one quant only is this.
+- **A load-time quant cache that converts from spinning disks at a few MB/s is likely faulting its source page by page** (cause read from
+  the code; the new reader's conversions on the box ran about 24 to 30 times faster, but the two causes were not separated, see the
+  [Duo page](../Research/DUO_V1_WEIGHTS.md#quant-cache-converter-read-order-pr-1634-2026-12-04)). `ShardedSafeTensorSet` advised every mapped shard `MADV_RANDOM` (opt-in since, next entry)
+  (`ShardSetOptions.AdviseRandom`, Linux only), which turns off readahead, so a CPU conversion that touches a whole tensor through the mapping
+  reads it one page per fault. On the GPU box's RAID0 of two disks the Qwen3-VL-32B Q6_K conversion read 4.8 MB/s against 288 MB/s for
+  `dd bs=16M`; NVMe serves the same faults fast, so PCs never showed it. `HfQuantWeightCache` now registers and converts weights in shard
+  file order: one reader copies each weight and its scale companions into owned memory with 16 MiB positional reads
+  (`HfQuantCheckpoint.ReadSource`, `ShardedSafeTensorSet.ReadCopy`), at most `ProduceAhead` weights ahead of the write, and the cache is
+  written front to back in that order. Other code that touches a whole mapped tensor on the CPU needs the same treatment. `MappedUploadStaging` reads a registered mapped tensor by `pread` before its upload; whether every device upload
+  goes through it was not checked.
+- **CPU code that walks a whole mapped safetensors tensor at a few MB/s on spinning disks is likely faulting it page by page** (the cause is
+  read from the code; one Linux run has isolated the advice, for LongCat's INT8 widening: see the measurement below the table). A shard mapped with `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux
+  only), which turns off readahead. The GPU box's RAID0 of two disks served the old Qwen3-VL-32B Q6_K cache conversion (name order, four
+  conversions at once, all through the mapping) at 4.8 MB/s against 288 MB/s for `dd bs=16M`. NVMe serves the same faults fast, so PCs never
+  show it. `AdviseRandom` is now opt-in, for checkpoints too large to page in whose mapped tensors are touched sparsely. Code that converts a
+  whole weight reads it into owned memory with 16 MiB positional reads instead of touching the mapping, each weight front to back:
+  `HfQuantCheckpoint.ReadSource` (`ShardedSafeTensorSet.ReadCopy`) for the quant cache and the MiniMax-M3 loader, which also take the weights in file order, and
+  `ShardedSafeTensorSet.ReadOwnedCopy` for every `QuantizedWeightPolicy` widening of a weight borrowed from a mapped safetensors file (a
+  shard set or `SafeTensorsLoader`; LongCat's INT8 release on a CPU shard among them), which takes them in dictionary order. Per caller:
+
+  | Caller | What touches the mapping | `AdviseRandom` |
+  |---|---|---|
+  | `HfQuantCheckpoint.cs:69`, `:92`: Qwen3-VL `Qwen3VlTextDecoder.cs:154`, MOSS-VL `MossVlTextDecoder.cs:135`, Haru `HaruPipeline.cs:66`, Drama 3 `FishAudioDrama3Model.cs:84` | quant cache converts through `ReadSource`; weights kept as stored stay views (Drama 3's expert offload reads a whole expert per miss); uses of the other views not traced | off |
+  | `MossVlVisionTower.cs:87`, `CheckpointRepacker/Program.cs:919` | every tower weight borrowed or decoded; whole-file NF4 conversion | off |
+  | `MiniMaxM3HfLoader.cs:41` | every text weight produced; converted ones through `ReadSource` in file order, stored-as-is ones stay views | off |
+  | `LongCatCheckpoint.cs:89` | every tensor mapped; F32 to BF16 hold, FP8 FFN conversion, INT8 widening (`QuantizedWeightPolicy.cs:121`) | off |
+  | `LongCatWeightFit.cs:37`, `KimiVisionInput.cs:81`, `ErgoLayerBytes.cs:21` | headers only | off |
+  | `DeepSeekV41Checkpoint.cs:81` | routed experts mapped and touched sparsely, 475 GiB (the reason the advice was added) | on |
+  | `KimiK31CheckpointWeights.cs:21` | packed routed experts stay views; dense weights widened once at load | on |
+  | `BlockFp8CheckpointWeights.cs:31` (ERNIE-5.5, Sage S2.1 Flash, Maxwell) | FP8 weights stay views; Maxwell streams experts per forward; ERNIE and Sage not traced | on |
+  | `ErgoHfLoader.cs:70`, `:109` | MXFP4 experts stay views of a 1.1T mapping; shared projections transposed once at load | on |
+  | `Hy4FlashCheckpoint.cs:40`, `:41` | only the embedding and Engram tables are mapped, read by row; the rest is pread | on |
+
+  **Measured once (JOB R, 2026-12-04, the GPU box: i7-6900K, RAID0 of two spinning disks; engine main `e77f456dc`).** `LongCatInt8WideningLoadTimeTests`, LongCat's INT8 CPU widening of `base_model_int8` (15.88 GB: 633 MiB of other weights and 15,113 MiB of INT8), page cache cold before each run, `MemoryMax 52G`. One run per arm is recorded, no repeat:
+
+  | Arm | Time | Rate | Max RSS | `md0` read rate |
+  |---|---|---|---|---|
+  | A1, mapped with `MADV_RANDOM` (the old behaviour) | 416.3 s | 38.1 MB/s | 15.8 GB | median 38 MB/s (peak 47) |
+  | A2, the policy path of PR #1637 (owned 16 MiB reads) | 79.6 s, includes Open | 199.0 MB/s | 33.4 GB | median 204 MB/s |
+  | A3, mapped, readahead (no advice) | 85.2 s | 185.9 MB/s | 16.0 GB | not given |
+
+  A2 passes the rule fixed before the run (at least 100 MB/s). A1 and A3 read the same bytes through the mapping and differ in the advice alone: 4.9 times, so the advice by itself costs the time. The two fast arms reach 186 to 199 MB/s, below the 290 MB/s raw sequential rate; a cause such as the smaller reads of the widening was **not tested**. A2's max RSS is about twice the mapped arms' (cause not examined). **Not measured:** the other loader folders on the box (`maxwell-v1-flash`, `deepseek-v4.1-flash`). The Diffusion test project is VSTest, so run it as `dotnet test <csproj> -o <dir> --filter LongCatInt8WideningLoadTimeTests`.
+
+  Load-time walks that still go through an advised mapping, and fault page by page on Linux: Kimi widening its dense weights to F32, Ergo transposing its shared projections, and `DeepSeekV41HostModelLoader.cs:152-160` (`Reader.Matrix` and `Reader.Vector` dequantize whole dense projections to F32). They need `ReadCopy` before they run from spinning disks. Whether every device
+  upload of a borrowed weight reads by `pread` (`MappedUploadStaging`) was not checked.
 
 ---
 
@@ -1245,6 +1439,37 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   finalize for a length falls back to that length's own heuristic. Measure before guessing: per-phase plan counters
   (`CudaBackend.CudnnConvPlanStats`) found it, while GPU clocks (P2 throughout), the per-job pool trim and cuBLASLt
   planning (0.3 ms) were ruled out by samples and counters.
+- **A growing attention prefix paid a new cuDNN SDPA plan per length, about 40 ms on the first step of every FastFrames
+  frame (3060 and 4090).** The opposite split from the conv case above: the heuristic query is about 1 ms and the
+  finalize, a runtime compile of the fused kernel, is the 40 ms, so reusing the engine choice saves nothing. On cuDNN 9.21
+  SM 8.6 no SDPA engine takes `IS_DYNAMIC_SHAPE_ENABLED`, and one plan at the longest prefix with a key bias would compute
+  every padded key (more than the builds cost). The frame cache now names the next frame's prefix length
+  (`KvPrefix.NextTokens`) and the layer asks `IBackend.PrepareAttention` for it once; CUDA finalizes that plan on a
+  worker thread with a second cuDNN handle, and the next frame executes it on the compute handle. Same graph, heuristic
+  and engine config, so the same bytes. Measure with `HartsyInference.GpuBenchmarks prefix-attention` (`--ahead 150`
+  against no flag: first-call minus steady, per length).
+- **A FastFrames clip with the frame cache offloaded to host memory got slower every frame, then fell off a cliff (L on
+  the 4090: frames 16-21 at 52-115 s against 17-33 s, GPU busy 28% falling to 6%).** Each block's read staged every
+  earlier slot from host memory: a fresh zeroed host copy of each slot, a pageable upload, a device concat, and a
+  synchronizing copy back of each written slot, so the host's allocation churn and the bytes grew with the frame index
+  and the GPU waited on the host. With the cache forced to host (`vram.frameCacheOffload=true`) on the 3060 (S, 49
+  frames) the staging took 52 s of 64 s of step time, the process faulted in about 2 GB/s of fresh pages, and two frames
+  took 18-21 s when free RAM fell to about 5 GB. The offloaded cache now keeps the rows in host memory in the cache's
+  storage dtype, uploads only the rows a device buffer lacks into one of two staged buffers the attention reads in place,
+  copies just the written slot back, and uploads the next block's rows on the upload stream while the current block
+  computes (`IHostRowTransfer`). The second half of L's slowdown is host RAM: a streamed block is read from the DiT file
+  through the page cache every forward (`MmapHandle.ReadAt`, 14 GB per forward for 21 streamed blocks), and the frame
+  cache is anonymous memory that never pages out (swap full), so as it grows the page cache drops below the streamed set
+  and a cyclic scan just above the cache's size hits almost nothing. Allocating and page-locking the whole 25.6 GB cache
+  at the first frame made that happen from frame 2 (4090, 2026-12-03: 112 s per frame, SM 5%, 361 GB read from disk,
+  the step's unprofiled time 97% of it). `FastFramesPipeline.PlanOffloadHost` now counts the streamed blocks: when the
+  cache, the streamed blocks and a 6 GiB reserve fit what is available, the streamed blocks are kept as host copies
+  (read from the file once) and the cache page-locks the rest; otherwise the cache leaves the streamed set its page
+  cache and a warning says the blocks will be re-read. With both changes the L 81-frame clip ran in 419 s on the 4090
+  (engine `0019bb086`, 2026-12-03; the earlier measurement was 928 s), with 30.5 GB read from disk in all, nearly all of
+  it in the first forward. Measure with `diagnostics.stageProfile=true`: `cache upload`
+  and `block stream` are now their own buckets, beside `nvidia-smi dmon -s pucvmet`, `vmstat 1` (`bi`) and a host-memory
+  sampler.
 - **A 2-5 s idle gap made host-bound synthesis 20-35 ms slower while the GPU stayed in P2 at full clock.** Kokoro's
   plan heuristics, NSF DSP and kernel launches run on the host, and the `schedutil` governor plus C6 had clocked the
   cores down during the gap (the CPU-only heuristic time rose from 61 to 73 ms per sentence with it). Sample host
@@ -1323,6 +1548,43 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   - Give the extracted `*Reference` an explicit dtype guard. `WanRmsNormChannelReference` reads every operand as
     `float*`; without the guard an F16 tensor is reinterpreted bit-for-bit into plausible garbage, trading a loud
     crash for a quiet wrong answer.
+
+- **MovieRoll (and any video VAE decoded whole): a decode that spills or refuses.** The whole-clip decode holds the VAE's F32 weights (5 GB) and
+  several copies of the last level's activations (`128 x frames x H x W` F32: 1.1 GB each at 17 frames and 480x272, 17 GB at 81 frames and 864x480).
+  On a 12 GB card the driver gives the process about 8 GiB, the rest spills to system memory (the engine's "past the video memory it is given" warning) and
+  the pipeline decode ran 55 s instead of 16 s (chunks of one); past 2^31 elements it refused the clip. Decode in latent-frame chunks (`HunyuanVideo15Vae.Decode(backend, latent,
+  chunkFrames)`, the reference's T-cache scheme: causal-conv tails, attention history, first-frame upsample flag) and size the chunk from an activation budget
+  (256 MiB for MovieRoll). Measured on the 3060: whole 42.5 s at 7,990 MiB, chunks of two 16.6 s at 8,929 MiB, chunks of one 13.9 s at 7,123 MiB.
+- **An out-of-memory error right after a denoise step is not always the decode.** Match the refused size against the run's tensors first. Duo's 1.2 causal
+  release at 640x832 (one block, RTX 4090, `cd1651d31`) asked for 71.1 MiB after its second step: one 2600-row key slice of 56 heads by 128, so the history
+  commit, not the VAE decode. That commit held every transformer block's full keys and values and then sliced them all, beside about 10 GB of codec weights
+  placed before the denoise (derived from the code and the log; after the fix 640x832, 640x1024 and 640x1280 completed on the 4090, JOB B1e). Slice each block as it finishes, place codecs only around their decodes, and plan
+  both peaks before the load (`DuoMemoryPlan`).
+- **A slow Duo conversation on a host that is full: what separated the cgroup cap from global reclaim (one run, the INT8 release's J6 under a 56 GiB cap on the GPU box).**
+  The counters read were `memory.max` against the user slice, `pgsteal_direct` (0) against `pgsteal_kswapd` (118 million): no direct reclaim, so the cap was not the
+  limiter. Then `MemFree` and `Cached` (0.4 GiB and 40.8 GB: the host itself was full), the resident share of each DiT shard (8.0 to 8.3 GiB of
+  20.0 GiB, the latest-read shards whole and the others at 2 to 4 percent), and the disk's read rate against the refault rate (220 to 270 MB/s against
+  56,000 to 66,000 pages/s: every page read from disk refaulted). The Intent's GGUF cache stayed mapped and fully resident after its upload (16.7 GB; the process's
+  `RssFile` 19.8 GiB). A fix that gives those pages back is merged (PR #1647, 2026-12-07); at window 34 it ran 11:36 on against 18:42 off (G1w34, 2026-12-09). This reading is of that one run; the
+  other slow runs (S1, J3, 416 to 537 s per chunk, cold DiT) were not diagnosed this way, and JOB B1c's 40G against 54G question stays open
+  ([run](../Research/DUO_V1_WEIGHTS.md#conversations-on-released-weights-gpu-box-report-of-2026-12-05)).
+- **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
+  noise from one `torch.Generator`; seeding each draw with `seed + i` reproduces only the first. Keep the stream (`TorchCompatibleNoise.Stream`) and replay the
+  reference's draws in call order when comparing.
+- **A rolling distilled sampler cannot be compared at its final latents.** A small velocity difference (1e-4 with F32 weights, 3e-2 with F16) grows about six
+  times per step because the later steps have larger `dt` and the network is sensitive to its input: MovieRoll's rollout on the same noise and text features ends
+  0.125 (F32 weights) and 0.56 (F16 weights) from upstream's, and upstream's own bf16 differs from its F32 by 0.36 and 0.16 on its first two forwards. Compare each forward on
+  the reference's own window (teacher forced), compare the Euler algebra, and report the rollout.
+- **A video clip plans every DiT block resident, then runs out of memory in the first KV-cache write.** A flat headroom does not cover a cache that grows with the clip: MovieRoll's F32 cache is 13.5 GiB at 864x480 and 81 frames (26.5 MB per latent frame per block), beside a 15.2 GiB DiT, and the plan line printed "prefix 54 of 54".
+  Read the plan line (`[VRAM] .../denoise plan: ... headroom ... prefix N of M`) against the clip's cache and activation estimate; size the headroom from the clip and let blocks stream (PR #1546; `vram.movieRollKv` forces the cache's type).
+- **An SDPA stand-in for FlashAttention that runs out of memory at a few thousand tokens.** Torch's fused SDPA kernels need four-dimensional inputs; a 3-D `[H, L, D]` call takes the math kernel and builds the full `[H, Lq, Lk]` score matrix (3.6 GiB for an 11,000-token window in bf16).
+  Call it on `[1, H, L, D]` and take the queries in chunks (`fa_shim/flash_attn_interface.py`).
+- **A slow MovieRoll load is the disk.** The engine reads the DiT's 33 GB (F32 file), Qwen's 9.4 GB and the VAE's 5 GB at every process start: 453 s at 105 MB/s from an
+  HDD. No engine setting shortens it; keep the models on an SSD and give the host RAM for the page cache. A load reading the whole DiT again at every forward
+  (`numerics.movieRollStreamBlocks` on) is slower still on an HDD.
+- **Upstream MovieRoll needs FlashAttention-3 (Hopper) at import.** Reference runs on other cards replace it with torch SDPA (`tests/python-reference/movieroll_reference/fa_shim`)
+  and `safetensors.safe_open` maps a 33 GB file copy-on-write, which Windows charges to the commit limit ("the paging file is too small"): read tensors with
+  positional reads instead.
 
 ---
 

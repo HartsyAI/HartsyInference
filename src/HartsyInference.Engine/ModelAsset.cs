@@ -12,6 +12,16 @@ public sealed record ModelAsset
     /// <summary>Path of the file within the repo, e.g. "diffusion_models/krea2_turbo_fp8_scaled.safetensors".</summary>
     public required string RepoPath { get; init; }
 
+    /// <summary>Commit of <see cref="Repo"/> the file is fetched at, so a later push to the repository cannot change or remove it.
+    /// Null fetches the default branch.</summary>
+    public string? Revision { get; init; }
+
+    /// <summary>Names of the only tensors to fetch from the safetensors file at <see cref="RepoPath"/>, by HTTP byte range, when a
+    /// model needs a few tensors of a multi-gigabyte file. The saved file is a safetensors file holding them in this order
+    /// (<see cref="HuggingFace.SafeTensorsSubset"/> fixes its layout), <see cref="Sha256"/> is that file's hash, and it,
+    /// <see cref="Revision"/> and <see cref="TargetName"/> are required. Empty fetches the whole file.</summary>
+    public IReadOnlyList<string> Tensors { get; init; } = [];
+
     /// <summary>Destination folder relative to the models root, e.g. "Stable-Diffusion/Krea2" or "VAE/QwenImage".</summary>
     public required string TargetSubdir { get; init; }
 

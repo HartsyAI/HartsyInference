@@ -15,4 +15,9 @@
     <ProjectReference Include="..\..\src\HartsyInference.ModelAssets\HartsyInference.ModelAssets.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
+    <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
+  </ItemGroup>
+
 </Project>

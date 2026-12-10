@@ -192,6 +192,32 @@ public sealed class DuoLayoutTests
         }
     }
 
+    /// <summary>Upstream's audio times are <c>block["start_ms"] * 0.04 + torch.arange(steps)</c>: a Python float plus an integer tensor, which torch
+    /// computes in float32. Over 30 chunks of clock the float64 sum differs from that by up to 2.0e-5 clock units (block 19); the time sits in the
+    /// RoPE phase, so the gap grows with the clock. Every audio time of blocks 0 to 29 must be the float32 sum exactly.</summary>
+    [Fact]
+    public void AudioTimesAreFloat32SumsOfTheBlockClock()
+    {
+        DuoGrid frame = new(5, 4, 4);
+        double worstFloat64Gap = 0;
+        for (int block = 0; block < 30; block++)
+        {
+            DuoBlockInput input = DuoBlockStream.BlockInput(block, 0, frame);
+            DuoSampleInput sample = OneBlock() with { Blocks = [input] };
+            DuoLayout layout = DuoLayoutBuilder.BuildChunk(sample, 0, DuoRopePolicy.New, clean: false);
+            float clock = (float)(input.StartMs * DuoLayoutBuilder.ClockPerMs);
+            for (int i = 0; i < layout.AudioRows.Length; i++)
+            {
+                int step = i % input.AudioSteps;
+                double time = layout.Positions[layout.AudioRows[i] * 3];
+                Assert.Equal((double)(clock + step), time);
+                worstFloat64Gap = Math.Max(worstFloat64Gap, Math.Abs(time - ((input.StartMs * DuoLayoutBuilder.ClockPerMs) + step)));
+            }
+        }
+        // The check can see the rounding: a float64 sum would miss it by this much somewhere in the 30 blocks.
+        Assert.InRange(worstFloat64Gap, 1e-5, 1e-4);
+    }
+
     private static double[] Row(DuoLayout layout, int row) =>
         [layout.Positions[row * 3], layout.Positions[row * 3 + 1], layout.Positions[row * 3 + 2]];
 }

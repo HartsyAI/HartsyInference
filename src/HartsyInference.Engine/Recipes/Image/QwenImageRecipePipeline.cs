@@ -20,7 +20,7 @@ using HartsyInference.Core.Runtime;
 namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>A constructed Qwen-Image pipeline driven against the native <see cref="ImageRequest"/>. <see cref="QwenImagePipeline"/> owns the text-encoder forward, so this only builds the templated Qwen token ids plus the prefix-drop indices and calls <see cref="QwenImagePipeline.GenerateFromTokens"/>. Mirrors the SwarmUI backend's <c>QwenImageLoader.Generate</c> drive path for both text-to-image and the Qwen-Image-Edit reference path (see <see cref="QwenImageEditConditioning"/>). Wraps the constructed Qwen-Image pipeline plus its components, taking ownership of every disposable.</summary>
-public sealed class QwenImageRecipePipeline(QwenImagePipeline pipeline, Qwen3Tokenizer tokenizer,
+public sealed partial class QwenImageRecipePipeline(QwenImagePipeline pipeline, Qwen3Tokenizer tokenizer,
     LlamaStyleEncoder textEncoder, QwenImageTransformer transformer, QwenImageVaeDecoder vae,
     QwenImageVaeEncoder? vaeEncoder, Qwen25VlMultimodalEncoder? multimodalEncoder,
     Qwen25VlVisionEncoder? visionEncoder, ResolvedModelVariant variant, bool refTimestepZero, List<IDisposable> loaders,
@@ -46,6 +46,7 @@ public sealed class QwenImageRecipePipeline(QwenImagePipeline pipeline, Qwen3Tok
     private readonly QwenImageEditTemplate? _editTemplate = QwenImageVariants.TemplateFor(variant);
     private readonly ResolvedModelVariant _variant = variant;
     private readonly bool _refTimestepZero = refTimestepZero;
+    private readonly bool _layered = variant.Is(QwenImageVariants.Layered);
     private readonly List<IDisposable> _loaders = loaders;
     private int _disposed;
     private readonly IDisposable? _ggufHandle = ggufHandle;
@@ -57,6 +58,8 @@ public sealed class QwenImageRecipePipeline(QwenImagePipeline pipeline, Qwen3Tok
         CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (_layered)
+            return GenerateLayered(request, settings, progress, cancel);
         string prompt = request.Prompt;
         string negative = request.NegativePrompt ?? "";
         int steps = settings.Steps;
@@ -175,7 +178,7 @@ public sealed class QwenImageRecipePipeline(QwenImagePipeline pipeline, Qwen3Tok
     }
 
     /// <summary>Builds the Qwen-Image templated token sequence (real length, no padding — the pipeline has no attention mask) plus the prefix-drop index: the count of leading system-block + user-header tokens whose hidden states the pipeline discards (diffusers' <c>prompt_template_encode_start_idx</c>). Special tokens are inserted by id; the prompt's text is tokenized per emphasis span so each id carries its own weight, and the template ids carry weight 1.</summary>
-    internal static (WeightedTokenSequence tokens, int dropIndex) EncodeWithTemplate(Qwen3Tokenizer tokenizer, string prompt)
+    internal static (WeightedTokenSequence tokens, int dropIndex) EncodeWithTemplate(Qwen3Tokenizer tokenizer, string prompt, int maxTokens = MaxTokens)
     {
         List<int> prefix = new List<int>(64);
         prefix.Add(Qwen3Tokenizer.ImStartId);
@@ -192,7 +195,7 @@ public sealed class QwenImageRecipePipeline(QwenImagePipeline pipeline, Qwen3Tok
         suffix.AddRange(tokenizer.EncodeRaw("assistant\n"));
         WeightedTokenSequence sequence = WeightedTokenBuilder.Build(
             prompt, tokenizer.EncodeRaw, CollectionsMarshal.AsSpan(prefix), CollectionsMarshal.AsSpan(suffix));
-        return (sequence.Truncate(MaxTokens), dropIndex);
+        return (sequence.Truncate(maxTokens), dropIndex);
     }
 
     /// <inheritdoc/>

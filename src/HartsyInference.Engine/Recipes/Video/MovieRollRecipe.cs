@@ -1,4 +1,7 @@
+using System.Diagnostics;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
@@ -73,16 +76,23 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
 
     /// <inheritdoc/>
-    public bool RefusesUnhonouredPlacements => true;
-
-    /// <summary>The note on how the released DiT is held on a backend without streaming: FP32 off CUDA, since the F16 cast is CUDA only.</summary>
-    internal const string DitHoldDetail = " (held at its FP32 load dtype; the F16 cast is CUDA only)";
+    /// <remarks>The DiT is held as F16 copies made on the host: BF16 on every backend, the released FP32 on CUDA. A CPU run keeps the FP32
+    /// mapped, which this, written for the GPU path that streams, counts as copied.</remarks>
+    public HostMemoryModel? DescribeHostMemory => new()
+    {
+        DenoiserCopiedAs = stored => stored == DType.BF16 || stored == DType.F32 ? DType.F16 : stored,
+    };
 
     /// <inheritdoc/>
+    public bool RefusesUnhonouredPlacements => true;
+
+    /// <inheritdoc/>
+    /// <remarks>Judged on the card's size only: a model still cached when the request is planned may be evicted before the load, which then checks the
+    /// free memory too (<see cref="Construct"/>).</remarks>
     string? IVideoDeviceCheck.DeviceRefusal(IBackend backend, string checkpointPath)
     {
         if (!File.Exists(checkpointPath)) return null;
-        return VideoWeightFit.Refusal(backend, "MovieRoll", () => (new FileInfo(checkpointPath).Length, DitHoldDetail));
+        return MovieRollDitFit.Refusal(backend, () => CheckpointHeader.Read(checkpointPath).Descriptors.Values, checkFree: false);
     }
 
     /// <summary>Why the checkpoint's tensors cannot run: a quantized (FP8 or INT8) DiT has no load path here, so only FP32 and BF16 (and the F16 cast
@@ -106,6 +116,79 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
     public static IReadOnlyList<DType> DitHalfCastSources(IBackend backend) =>
         backend is HartsyInference.Cuda.CudaBackend ? [DType.BF16, DType.F32] : [DType.BF16];
 
+    /// <summary>The rolling sampler's options for a clip of <paramref name="chunks"/> output chunks: the distilled chain, no guidance. The chunks that drain the queue
+    /// after the last real chunk have that chunk's size (upstream <c>chunk_sizes[-1]</c>): four latent frames, except in a one-chunk clip, whose only chunk is
+    /// the first of five.</summary>
+    internal static MovieRollSamplerOptions SamplerOptions(int chunks) => new()
+    {
+        ChunkFrames = ChunkFrames,
+        FirstChunkFrames = FirstChunkFrames,
+        TailChunkFrames = chunks == 1 ? FirstChunkFrames : ChunkFrames,
+        NumChunks = chunks,
+        FullHistoryBlocks = FullHistoryBlocks,
+        ContextNoise = ContextNoise,
+        KvRecomputeEnabled = true,
+        KvRecomputeThreshold = KvRecomputeThreshold,
+        KvRecomputeRecentK = KvRecomputeRecentK,
+        // The distilled chain has no classifier-free guidance: a null Cfg is the no-CFG path.
+        Cfg = null,
+    };
+
+    /// <summary>Whether the DiT's block attention may narrow to F16: <c>numerics.movieRollAttentionF16</c> (on by default) on CUDA only. CPU and Vulkan keep the F32 attention whatever the knob says.</summary>
+    internal static bool AttentionF16For(bool cuda) => cuda && EngineKnobs.MovieRollAttentionF16.Value;
+
+    /// <summary>Builds the DiT from an open checkpoint: its blocks are converted and cast from the mapped file as the forward reaches them when the knob
+    /// <c>numerics.movieRollStreamBlocks</c> is on and the backend has a streaming cache (<paramref name="streamLoader"/> is then the loader), otherwise the
+    /// whole F16 DiT is converted and held (the released F32 weights stay F32 when <paramref name="halfCast"/> is false). Everything the DiT keeps is added to <paramref name="loaders"/>. The caller has already refused a backend that cannot hold it.</summary>
+    internal static HunyuanVideo15Dit LoadDit(IBackend backend, CheckpointSource ditSource, HunyuanVideo15Config config, List<IDisposable> loaders,
+        out HunyuanVideo15BlockLoader? streamLoader, bool halfCast = true)
+    {
+        // A parity run holds the released F32 weights as they are (halfCast false); the product casts them to F16 on CUDA.
+        IReadOnlyList<DType> castSources = halfCast ? DitHalfCastSources(backend) : [];
+        streamLoader = null;
+        HunyuanVideo15Dit dit = new(config) { AllowF16Attention = AttentionF16For(backend is HartsyInference.Cuda.CudaBackend) };
+        if (EngineKnobs.MovieRollStreamBlocks.Value && backend.StreamingCache is not null)
+        {
+            // Streamed load: the DiT's blocks are converted and cast from the mapped checkpoint as the forward reaches them, so the host holds one
+            // block's F16 weights rather than the whole DiT. Same converter and cast as below, so the outputs are the same bits.
+            string? streamQuant = QuantRefusal(ditSource.Weights.Values.Select(weight => weight.DType));
+            if (streamQuant is not null) throw new NotSupportedException(streamQuant);
+            HunyuanVideo15BlockLoader blockLoader = HunyuanVideo15BlockLoader.FromCheckpoint(dit, config, backend, ditSource, castSources);
+            loaders.Add(blockLoader);
+            blockLoader.LoadShared();
+            dit.LoadBlock = blockLoader.LoadBlock;
+            dit.UnloadBlock = blockLoader.UnloadBlock;
+            streamLoader = blockLoader;
+            return dit;
+        }
+
+        Dictionary<string, Tensor> ditWeights = HunyuanVideo15CheckpointConverter.Convert(
+            new Dictionary<string, Tensor>(ditSource.Weights, StringComparer.Ordinal), config.NumBlocks, config.HiddenSize);
+        string? quant = QuantRefusal(ditWeights.Values.Select(weight => weight.DType));
+        if (quant is not null) throw new NotSupportedException(quant);
+        if (ditWeights.Count == 0)
+            throw new InvalidOperationException($"MovieRoll checkpoint '{ditSource.Path}' has no recognized DiT weights after conversion.");
+        // F16 for the native F16 GEMM: BF16 on every backend, FP32 (the released file) on CUDA only.
+        Dictionary<string, Tensor> ditF16 = VaePrecisionHelper.CastWeights(ditWeights, castSources, DType.F16);
+        // The converter's copies are released here, except those the DiT keeps as they are (a backend that casts nothing): the split
+        // attention weights were F32 copies the cast replaced, and they were held until the process ended before this change.
+        HashSet<Tensor> mapped = new(ditSource.Weights.Values, ReferenceEqualityComparer.Instance);
+        HashSet<Tensor> converted = new(ditWeights.Values, ReferenceEqualityComparer.Instance);
+        HashSet<Tensor> kept = new(ditF16.Values, ReferenceEqualityComparer.Instance);
+        foreach (Tensor tensor in converted)
+        {
+            if (mapped.Contains(tensor)) continue;
+            if (kept.Contains(tensor)) loaders.Add(tensor);
+            else tensor.Dispose();
+        }
+        foreach (Tensor copy in ditF16.Values)
+        {
+            if (!mapped.Contains(copy) && !converted.Contains(copy)) loaders.Add(copy);
+        }
+        dit.LoadWeights(ditF16);
+        return dit;
+    }
+
     /// <inheritdoc/>
     public IVideoRecipePipeline Construct(RecipeContext context)
     {
@@ -116,6 +199,8 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
         HunyuanVideo15Dit? dit = null;
         HunyuanVideo15Vae? vae = null;
         LlamaStyleEncoder? llama = null;
+        HunyuanVideo15BlockLoader? streamLoader = null;
+        long loadStart = Stopwatch.GetTimestamp();
         try
         {
             Logs.Info($"[MovieRollRecipe] Loading + converting DiT: {Path.GetFileName(context.CheckpointPath)}.");
@@ -123,29 +208,12 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
             CheckpointSource ditSource = CheckpointSource.Open(context.CheckpointPath);
             loaders.Add(ditSource);
             HunyuanVideo15Config config = HunyuanVideo15Config.Full;
-            // Refused before anything is converted or copied: a backend without streaming cannot hold this DiT, whatever it is cast to.
-            string? fit = VideoWeightFit.Refusal(context.Backend, "MovieRoll", () => (new FileInfo(context.CheckpointPath).Length, DitHoldDetail));
+            // Refused before anything is converted, copied or uploaded: a backend without streaming holds the whole DiT at its checkpoint dtype,
+            // sized from the header's inventory against the device's free memory and its size.
+            string? fit = MovieRollDitFit.Refusal(context.Backend, () => ditSource.Header.Descriptors.Values, checkFree: true);
             if (fit is not null) throw new NotSupportedException(fit);
-            Dictionary<string, Tensor> ditWeights = HunyuanVideo15CheckpointConverter.Convert(
-                new Dictionary<string, Tensor>(ditSource.Weights, StringComparer.Ordinal), config.NumBlocks, config.HiddenSize);
-            string? quant = QuantRefusal(ditWeights.Values.Select(weight => weight.DType));
-            if (quant is not null) throw new NotSupportedException(quant);
-            if (ditWeights.Count == 0)
-                throw new InvalidOperationException($"MovieRoll checkpoint '{context.CheckpointPath}' has no recognized DiT weights after conversion.");
-            // DisableCacheWeightCasts turns off the device-side cache of per-dtype weight casts: each cached cast would be a second device copy of a
-            // block the DiT streams. The BF16 to F16 copies below are made once on the host, and they are what the DiT keeps.
             RecipeBackendFlags.DisableCacheWeightCasts(context, "MovieRollRecipe");
-            // F16 for the native F16 GEMM: BF16 on every backend, FP32 (the released file) on CUDA only. Only the cast copies are owned here; the rest
-            // are the container's.
-            Dictionary<string, Tensor> ditF16 = VaePrecisionHelper.CastWeights(ditWeights, DitHalfCastSources(context.Backend), DType.F16);
-            HashSet<Tensor> converted = new(ditWeights.Values, ReferenceEqualityComparer.Instance);
-            foreach (Tensor copy in ditF16.Values)
-            {
-                if (!converted.Contains(copy)) loaders.Add(copy);
-            }
-
-            dit = new HunyuanVideo15Dit(config);
-            dit.LoadWeights(ditF16);
+            dit = LoadDit(context.Backend, ditSource, config, loaders, out streamLoader, halfCast: !EngineKnobs.MovieRollF32Weights.Value);
 
             string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.MovieRollVae, onProgress: null, context.Cancel).GetAwaiter().GetResult();
             // The VAE stays fp32. Its layers make their own F32 copies of the weights, so an F16 cast would save nothing and only lose precision.
@@ -166,8 +234,8 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
             // The window is one chunk per denoising step (the DMD rollout requires window == len(denoising_step_list)).
             MovieRollPipeline pipeline = new MovieRollPipeline(context.Backend, dit!, vae!,
                 MovieRollSchedule.Distilled(DenoisingSteps, windowSize: DenoisingSteps.Length, TimestepShift));
-            Logs.Info("[MovieRollRecipe] MovieRoll ready (distilled text-to-video).");
-            return new MovieRollRecipePipeline(context.Backend, pipeline, dit!, vae!, llama!, qwen, new Qwen2Tokenizer(), glyphFactory, loaders);
+            Logs.Info($"[MovieRollRecipe] MovieRoll ready (distilled text-to-video) after {Stopwatch.GetElapsedTime(loadStart).TotalSeconds:F1} s.");
+            return new MovieRollRecipePipeline(context.Backend, pipeline, dit!, vae!, llama!, qwen, new Qwen2Tokenizer(), glyphFactory, loaders, streamLoader);
         }
         catch (Exception ex)
         {

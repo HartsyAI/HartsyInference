@@ -56,6 +56,23 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         singleGroup && EngineKnobs.WanF16.Value && _config.F16Branches && !_config.IsMixtureOfExperts && backend.SupportsF16Activations
             ? DitDtype.Act : DType.F32;
 
+    /// <summary>The dtype a resident <see cref="FrameKvCache"/> for <see cref="ForwardFrame"/> stores in on <paramref name="backend"/>,
+    /// at <paramref name="tokensPerFrame"/> tokens per frame and up to <paramref name="maxFrames"/> frames: the dtype the self-attention
+    /// reads its keys and values in. That is the branch dtype, except under F32 branches on a backend whose planned row casts the
+    /// attention's F32 operands to F16 at both the shortest and the longest prefix and reads the cache in place (CUDA's cuDNN row), where
+    /// it is F16: that row reads the same values either way, and the cache takes half the memory and no per-step cast.</summary>
+    public DType FrameCacheDType(IBackend backend, int tokensPerFrame, int maxFrames) =>
+        _blocks[0].SelfAttentionKvDType(backend, BranchActivation(backend, singleGroup: true), tokensPerFrame, checked(tokensPerFrame * maxFrames));
+
+    /// <summary>Whether the self-attention reads a <see cref="FrameKvCache"/> stored in <see cref="FrameCacheDType"/> in place at every prefix of the
+    /// clip; when it does not, every block's attention copies its prefix in the branch dtype.</summary>
+    public bool FrameCacheReadInPlace(IBackend backend, int tokensPerFrame, int maxFrames)
+    {
+        DType branch = BranchActivation(backend, singleGroup: true);
+        return _blocks[0].SelfAttentionReadsPrefixInPlace(backend, branch, FrameCacheDType(backend, tokensPerFrame, maxFrames), tokensPerFrame,
+            checked(tokensPerFrame * maxFrames));
+    }
+
     /// <summary>The dtype one forward's branches compute in: <see cref="BranchActivation"/>, or F32 for a forward with an image
     /// context, whose path is F32-only, or the step cache, which keeps today's path. Context parallelism runs the same dtype
     /// as one GPU: <see cref="CpKvExchange"/> trades the K/V rows in whatever dtype the branch computes.</summary>
@@ -347,24 +364,39 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         Tensor hidden = WanDitOps.Patchify(backend, latentFrame, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchB);
         (Tensor temb, Tensor timestepProj) = WanDitOps.ConditionTimeGroups(backend, [timestep], _config.FreqDim, dim,
             _timeEmb1W!, _timeEmb1B, _timeEmb2W!, _timeEmb2B, _timeProjW!, _timeProjB);
-        (Tensor encoderProj, _) = GetOrBuildContext(backend, encoder, null, dim);
-        // On a GPU backend this runs the F16 attention and FFN branches when BranchActivation picks F16 (L; S is F32 at inner width 1536);
-        // the F32 oracle (ForwardFrameCausal) does not cover that path.
+        Tensor encoderProj;
+        using (StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.TextContext))
+            (encoderProj, _) = GetOrBuildContext(backend, encoder, null, dim);
+        // On a GPU backend this runs the F16 attention and FFN branches when BranchActivation picks F16 (L; S is F32 at inner width 1536,
+        // with its cache in FrameCacheDType); the F32 oracle (ForwardFrameCausal) does not cover that path.
         DType act = BranchActivation(backend, singleGroup: true);
         ConstantKvCache[]? textKv = _textKv is { } scope && scope.Activation == act ? scope.Caches : null;
 
         Tensor cur = hidden;
-        for (int i = 0; i < _blocks.Length; i++)
+        try
         {
-            BeforeBlockForward?.Invoke(i);
-            Tensor next = _blocks[i].Forward(backend, cur, encoderProj, timestepProj, _rope, cos, sin, s,
-                selfAttnKvRewrite: cache.RewriteFor(i, frameIndex), textKv: textKv?[i], branchDType: act);
-            cur.Dispose();
-            cur = next;
+            // Under the auto-promotion size, so without this every block's rotary uploads the tables again.
+            backend.PreloadWeights([cos, sin]);
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                if (BeforeBlockForward is { } beforeBlock)
+                {
+                    using StageProfiler.Scope _ = StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.BlockStream);
+                    beforeBlock(i);
+                }
+                Tensor next = _blocks[i].Forward(backend, cur, encoderProj, timestepProj, _rope, cos, sin, s,
+                    selfAttnKvRewrite: cache.RewriteFor(i, frameIndex), textKv: textKv?[i], branchDType: act);
+                cur.Dispose();
+                cur = next;
+            }
+        }
+        finally
+        {
+            backend.FreeWeights([cos, sin]);
+            cos.Dispose();
+            sin.Dispose();
         }
         timestepProj.Dispose();
-        cos.Dispose();
-        sin.Dispose();
 
         Tensor projected = WanDitOps.FinalLayer(backend, cur, temb, _finalScaleShift!, _projOutW!, _projOutB, s, dim, _config.Eps, s);
         Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, 1, gh, gw, _config.PatchSize);
@@ -390,15 +422,20 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
     /// <summary>Keeps every block's text cross-attention K/V, per backend and context, pinned across the per-step activation
     /// sweep until the returned scope is disposed, for the forwards whose blocks carry <paramref name="activation"/>. The contexts
     /// must not be rewritten in place while it is open.</summary>
-    public IDisposable CacheTextCrossAttentionKv(DType activation)
+    public IDisposable CacheTextCrossAttentionKv(DType activation) =>
+        TryCacheTextCrossAttentionKv(activation) ?? throw new InvalidOperationException("The text cross-attention K/V cache is already open.");
+
+    /// <summary><see cref="CacheTextCrossAttentionKv"/>, or null when the cache is already open.</summary>
+    public IDisposable? TryCacheTextCrossAttentionKv(DType activation)
     {
         ConstantKvCache[] caches = new ConstantKvCache[_blocks.Length];
         for (int i = 0; i < caches.Length; i++) caches[i] = new ConstantKvCache(contextsPerBackend: 2, pinned: true);
         TextKvScope scope = new(this, caches, activation);
-        if (Interlocked.CompareExchange(ref _textKv, scope, null) is not null)
-            throw new InvalidOperationException("The text cross-attention K/V cache is already open.");
-        return scope;
+        return Interlocked.CompareExchange(ref _textKv, scope, null) is null ? scope : null;
     }
+
+    /// <summary>True while a text cross-attention K/V cache is open, for tests.</summary>
+    internal bool TextCrossAttentionKvOpen => Volatile.Read(ref _textKv) is not null;
 
     /// <summary>Device bytes the cache holds for <paramref name="contexts"/> contexts of <paramref name="contextTokens"/> rows on one
     /// backend, in the <paramref name="activation"/> dtype.</summary>

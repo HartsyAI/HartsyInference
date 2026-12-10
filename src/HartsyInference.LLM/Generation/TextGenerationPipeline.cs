@@ -19,6 +19,9 @@ public sealed class TextGenerationPipeline
     private readonly ILlmTokenizer _tokenizer;
     private readonly IChatTemplate _template;
     private readonly IBackend _backend;
+
+    /// <summary>Checks a request's prompt length and generation budget before its cache is allocated: returns the reason to refuse it, or null to admit it. Unset admits everything.</summary>
+    public Func<int, int, string?>? Admission { get; init; }
     private readonly HashSet<int> _stopIds;
 
     /// <summary>Tensor-parallel transformer when this pipeline runs TP; null otherwise. Mutually exclusive with <see cref="_model"/> — TP has its own forward/logits and no graph/speculative/staged paths.</summary>
@@ -117,6 +120,8 @@ public sealed class TextGenerationPipeline
         // Fixed-capacity KV (O(n) appends, bounded VRAM) sized for the prompt + the requested generation, unless
         // `reuse` already holds one (AcquireCache), in which case its common prefix with `promptIds` is kept —
         // grown by copy when the retained buffer is too small — and only the diverging tail below is prefilled.
+        // A deployment that bounds its context (Ergo) refuses an over-long request here, by name, before any cache is allocated or a token prefilled.
+        if (Admission?.Invoke(promptIds.Length, maxNew) is { } admissionRefusal) throw new HartsyInferenceException(admissionRefusal);
         int maxSeq = promptIds.Length + maxNew + 1;
         (ISequenceState cache, int reusedLen) = AcquireCache(reuse, promptIds, maxSeq, request.PrefixCacheCapacityHint, request.Loops ?? 0);
         bool committed = false;

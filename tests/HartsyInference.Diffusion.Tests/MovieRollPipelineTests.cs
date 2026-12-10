@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
@@ -8,6 +9,7 @@ using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
@@ -15,7 +17,8 @@ namespace HartsyInference.Diffusion.Tests;
 /// noise, a rerun with the same seed is identical, and the decode of the scaled latents matches a hand decode on a 4-channel tiny VAE), not parity.
 /// Parity for the sampler loop is in <see cref="MovieRollRollingParityTests"/>.</summary>
 [Trait("Category", "SyntheticSmoke")]
-public sealed class MovieRollPipelineTests
+[Collection(MovieRollGenerateCollection.Name)]
+public sealed class MovieRollPipelineTests(ITestOutputHelper output)
 {
     private const int Channels = 4;
     private const int Height = 2;
@@ -92,6 +95,106 @@ public sealed class MovieRollPipelineTests
         for (int i = 0; i < a.Length; i++) Assert.Equal(b[i], a[i]);
     }
 
+    [Fact]
+    public void GenerateWritesTheSampledLatentsWhenTheDumpKnobIsSet()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"movieroll-latents-{Guid.NewGuid():N}", "latents.safetensors");
+        try
+        {
+            KnobStore.Set(EngineKnobs.MovieRollDumpLatents, path);
+            using Fixture fixture = new();
+            using SafeTensorsLoader vaeWeights = new();
+            vaeWeights.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "hy15_vae_tiny_z4.safetensors"));
+            HunyuanVideo15VaeConfig config = new()
+            {
+                LatentChannels = Channels, BlockOutChannels = [4, 8, 16, 32, 32], LayersPerBlock = 2,
+                SpatialCompression = 16, TemporalCompression = 4, ScalingFactor = 2f,
+            };
+            HunyuanVideo15Vae vae = new(config);
+            vae.LoadWeights(vaeWeights.GetAllTensors()
+                .Where(pair => pair.Key.StartsWith("encoder.", StringComparison.Ordinal) || pair.Key.StartsWith("decoder.", StringComparison.Ordinal))
+                .ToDictionary(pair => pair.Key, pair => pair.Value));
+            using MovieRollPipeline pipeline = new(fixture.Backend, fixture.Dit, vae, MovieRollSchedule.Base(4, 2, 5.0));
+
+            using Tensor frames = pipeline.Generate(Options, fixture.Qwen, fixture.ByT5, fixture.NegativeQwen, fixture.NegativeByt5, Height, Width, SeededNoise(7));
+
+            using SafeTensorsLoader written = new();
+            written.Load(path);
+            using Tensor dumped = written.GetTensor("latents");
+            using Tensor direct = fixture.DirectSample(SeededNoise(7));
+            Assert.Equal(direct.Shape, dumped.Shape);
+            ReadOnlySpan<float> a = dumped.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> b = direct.AsReadOnlySpan<float>();
+            for (int i = 0; i < a.Length; i++) Assert.Equal(b[i], a[i]);
+        }
+        finally
+        {
+            KnobStore.ResetOverrides();
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(11)]
+    [InlineData(23)]
+    public void AnF16KvRolloutStaysNearTheF32KvRolloutThroughTrimsAndRecomputes(long seed)
+    {
+        // Options: five chunks, whole-history block 0 and a sink-recent block 1, a recompute at three cached chunks, CFG: the cache is updated, trimmed, adopted and
+        // read at every kind of step.
+        using Fixture fixture = new();
+        using Tensor wide = fixture.DirectSample(SeededNoise(seed));
+        using Tensor narrow = fixture.DirectSample(SeededNoise(seed), DType.F16);
+
+        double relative = RelativeRms(wide, narrow);
+        output.WriteLine($"KV_F16 seed {seed}: relative RMS of the F16-KV rollout against the F32-KV rollout {relative:E3} (latents {wide.Shape}, RMS {Rms(wide):E3})");
+        Assert.Equal(wide.Shape, narrow.Shape);
+        Assert.True(relative <= F16KvRolloutBound, $"relative RMS {relative:E3} exceeds {F16KvRolloutBound:E0}.");
+        Assert.True(relative > 0, "the two caches differ in their stored bits, so identical latents would mean the F16 cache is not in use");
+    }
+
+    /// <summary>The bound on the relative RMS of the clean latents of the whole rolling run (tiny DiT, CPU, F32 weights, 5 chunks, a recompute, CFG) between an
+    /// F16-KV cache and an F32-KV cache on the same noise. Measured 2026-12-03 on seeds 7, 11 and 23: 5.66e-6, 6.09e-6 and 5.60e-6 (one F16 rounding of a stored value is
+    /// 2^-11 = 4.9e-4 relative; the rollout averages it over every value a window attends); the bound is 5e-5, about eight times the worst. The tiny
+    /// config says the cache is read back right at every kind of step; it does not measure the released model, whose rollout amplifies a small difference
+    /// (the F16 weights alone move the final latents by 0.56, PARITY_VERIFICATION.md), so a real-weight comparison is a separate run.</summary>
+    private const double F16KvRolloutBound = 5e-5;
+
+    private static double Rms(Tensor tensor)
+    {
+        double sum = 0;
+        foreach (float x in tensor.AsReadOnlySpan<float>()) sum += (double)x * x;
+        return Math.Sqrt(sum / tensor.ElementCount);
+    }
+
+    private static double RelativeRms(Tensor reference, Tensor actual)
+    {
+        ReadOnlySpan<float> a = reference.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> b = actual.AsReadOnlySpan<float>();
+        double diff = 0, norm = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            double d = (double)a[i] - b[i];
+            diff += d * d;
+            norm += (double)a[i] * a[i];
+        }
+        return Math.Sqrt(diff / norm);
+    }
+
+    [Fact]
+    public void ThePipelineStoresF16KvWhenAskedAndMatchesTheSamplerOnAnF16Cache()
+    {
+        using Fixture fixture = new();
+        using MovieRollPipeline pipeline = new(fixture.Backend, fixture.Dit, new HunyuanVideo15Vae(HunyuanVideo15VaeConfig.Default), MovieRollSchedule.Base(4, 2, 5.0),
+            kvStorage: DType.F16);
+        using Tensor latents = pipeline.SampleLatents(Options, fixture.Qwen, fixture.ByT5, fixture.NegativeQwen, fixture.NegativeByt5, Height, Width, SeededNoise(7));
+
+        using Tensor direct = fixture.DirectSample(SeededNoise(7), DType.F16);
+        ReadOnlySpan<float> a = latents.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> b = direct.AsReadOnlySpan<float>();
+        for (int i = 0; i < a.Length; i++) Assert.Equal(b[i], a[i]);
+    }
+
     /// <summary>Draws the same noise sequence for a seed: each call takes the next seed, so the sampler's draws are reproducible.</summary>
     private static Func<int, Tensor> SeededNoise(long seed)
     {
@@ -138,9 +241,9 @@ public sealed class MovieRollPipelineTests
             MovieRollSchedule.Base(4, 2, 5.0));
 
         /// <summary>The sampler on its own with the same inputs, to compare the pipeline's latents against.</summary>
-        public Tensor DirectSample(Func<int, Tensor> noise)
+        public Tensor DirectSample(Func<int, Tensor> noise, DType? storage = null)
         {
-            using MovieRollKvCache cache = new(Backend);
+            using MovieRollKvCache cache = new(Backend, long.MaxValue, storage ?? DType.F32);
             cache.Init(Dit.StreamLayerNames(), Height, Width);
             MovieRollSampler sampler = new(Backend, Dit, MovieRollSchedule.Base(4, 2, 5.0));
             return sampler.Sample(cache, Options, Qwen, ByT5, NegativeQwen, NegativeByt5, noise);

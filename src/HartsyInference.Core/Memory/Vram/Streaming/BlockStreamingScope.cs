@@ -24,7 +24,7 @@ public sealed class BlockStreamingScope : IDisposable
     private bool _disposed;
 
     internal BlockStreamingScope(BlockStreamingOptions options, int residentPrefixBlocks,
-        BlockStreamingController? streamer)
+        BlockStreamingController? streamer, bool prefixSized = false)
     {
         _denoiser = options.Denoiser;
         // The planner leaves this much free while the scope is open; the attention gate budget is half of it (see NoteAttentionHeadroom).
@@ -35,6 +35,7 @@ public sealed class BlockStreamingScope : IDisposable
         _perStepTrim = options.PerStepTrim;
         _streamer = streamer;
         ResidentPrefixBlocks = residentPrefixBlocks;
+        PrefixSized = prefixSized;
     }
 
     /// <summary>Places <paramref name="options"/>'s denoiser on its backend and returns the scope that owns the placement until it is disposed.</summary>
@@ -69,8 +70,9 @@ public sealed class BlockStreamingScope : IDisposable
 
         // Both planners preload the shared weights themselves — the resident-prefix one has to do it before it
         // frees and re-sizes a pinned prefix, the all-or-nothing one after the planner's availability query.
+        bool sized = false;
         int prefix = options.Policy == BlockStreamingPolicy.AllOrNothing ? PlanAllOrNothing(options, planner, blocks)
-            : PlanResidentPrefix(options, planner, blocks, blockBytes);
+            : PlanResidentPrefix(options, planner, blocks, blockBytes, out sized);
 
         if (prefix > 0)
         {
@@ -80,7 +82,7 @@ public sealed class BlockStreamingScope : IDisposable
         {
             Logs.Info($"[VRAM] {options.ModelName}/denoise: {blockCount} blocks, {ByteFormat.Mb(totalBlockBytes)} total, " +
                 $"resident prefix {blockCount}, streamed 0.");
-            return new BlockStreamingScope(options, blockCount, streamer: null);
+            return new BlockStreamingScope(options, blockCount, streamer: null, sized);
         }
 
         IStreamingBlock[] streamed = new IStreamingBlock[blockCount - prefix];
@@ -88,18 +90,41 @@ public sealed class BlockStreamingScope : IDisposable
         BlockStreamingController streamer = new BlockStreamingController(cache, streamed,
             prefetchAhead: options.PrefetchAhead, retainBehind: 0, backend: options.PerStepTrim ? backend : null);
         denoiser.BeforeBlockForward = i => { if (i >= prefix) streamer.BeforeBlockForward(i - prefix); };
-        streamer.Prime();
+        try
+        {
+            streamer.Prime();
+        }
+        catch
+        {
+            // No scope is returned to undo this: unhook, evict what the failed prime did upload, and release the pool and any pinned
+            // host copies (vram.streamHostCopyMb) as a disposed scope would.
+            denoiser.BeforeBlockForward = null;
+            try
+            {
+                streamer.EvictAll();
+            }
+            catch (Exception cleanup)
+            {
+                Logs.Warning($"[VRAM] {options.ModelName}/denoise: evicting after a failed prime also failed: {cleanup.Message}");
+            }
+            streamer.Dispose();
+            throw;
+        }
         long streamedBytes = 0;
         for (int b = prefix; b < blockCount; b++) streamedBytes += blockBytes[b];
         Logs.Info($"[VRAM] {options.ModelName}/denoise: {blockCount} blocks, {ByteFormat.Mb(totalBlockBytes)} total, " +
             $"resident prefix {prefix}{(options.Pin?.Resident == true ? " (persistent, no re-upload)" : "")}, " +
             $"streamed {streamed.Length} ({ByteFormat.Mb(streamedBytes)}/forward), " +
             $"prefetchAhead={options.PrefetchAhead}, headroom {ByteFormat.Mb(options.HeadroomBytes)}.");
-        return new BlockStreamingScope(options, prefix, streamer);
+        return new BlockStreamingScope(options, prefix, streamer, sized);
     }
 
     /// <summary>Blocks kept device-resident for the whole loop; the streamed suffix starts here.</summary>
     public int ResidentPrefixBlocks { get; }
+
+    /// <summary>True when this placement sized the prefix against the free memory it measured, so the headroom is free beside it. False when the
+    /// sizing was skipped: no streaming, forced streaming, a pinned prefix reused while still resident, or a diagnostics-pinned count.</summary>
+    public bool PrefixSized { get; }
 
     /// <summary>Blocks riding the sliding window.</summary>
     public int StreamedBlocks => _denoiser.BlockCount - ResidentPrefixBlocks;
@@ -148,8 +173,9 @@ public sealed class BlockStreamingScope : IDisposable
 
     /// <summary>The <see cref="BlockStreamingPolicy.ResidentPrefix"/> split: trim, measure, park what fits.</summary>
     private static int PlanResidentPrefix(BlockStreamingOptions options, VramPlanner planner,
-        IStreamingBlock[] blocks, long[] blockBytes)
+        IStreamingBlock[] blocks, long[] blockBytes, out bool sized)
     {
+        sized = false;
         IBackend backend = options.Backend;
         IStreamableDenoiser denoiser = options.Denoiser;
         ResidentPrefixPin? pin = options.Pin;
@@ -196,21 +222,24 @@ public sealed class BlockStreamingScope : IDisposable
         int prefix;
         if (pin is null)
         {
-            prefix = ResidentPrefixSizing.Size(freeAfterShared, headroom, blockBytes);
+            prefix = SizePrefix(freeAfterShared, headroom, options.StreamingWindowBytes, blockBytes);
+            sized = true;
         }
         else
         {
             if (pin.PinnedBlocks < 0 || options.TokenLoad > pin.SizedTokens)
             {
-                pin.PinnedBlocks = ResidentPrefixSizing.Size(freeAfterShared, headroom, blockBytes);
+                pin.PinnedBlocks = SizePrefix(freeAfterShared, headroom, options.StreamingWindowBytes, blockBytes);
                 pin.SizedTokens = options.TokenLoad;
+                sized = true;
             }
             prefix = pin.PinnedBlocks;
             if (!pin.Resident && prefix > 0)
             {
                 // Re-upload path: free VRAM can be tighter than the sizing generation saw. Squeeze THIS generation
                 // to what fits but keep the pin, so a later one tops back up instead of re-sizing downward forever.
-                int fit = ResidentPrefixSizing.Size(backend.FreeMemoryBytes(), headroom, blockBytes);
+                int fit = SizePrefix(backend.FreeMemoryBytes(), headroom, options.StreamingWindowBytes, blockBytes);
+                sized = true;
                 if (fit < prefix)
                 {
                     Logs.Info($"[VRAM] {options.ModelName}/denoise: pinned prefix {prefix} squeezed to {fit} for " +
@@ -220,11 +249,23 @@ public sealed class BlockStreamingScope : IDisposable
             }
         }
         // Diagnostics only (diagnostics.streamResidentPrefix, default off): pin the count instead of the free-memory sizing.
-        if (EngineKnobs.StreamResidentPrefix.Value is int pinnedPrefix) prefix = Math.Clamp(pinnedPrefix, 0, blockBytes.Length);
+        if (EngineKnobs.StreamResidentPrefix.Value is int pinnedPrefix)
+        {
+            prefix = Math.Clamp(pinnedPrefix, 0, blockBytes.Length);
+            sized = false;
+        }
         Logs.Info($"[VRAM] {options.ModelName}/denoise plan: free after shared {ByteFormat.Mb(freeAfterShared)}, shared {ByteFormat.Mb(sharedBytes)}, " +
-            $"headroom {ByteFormat.Mb(headroom)}, spendable {ByteFormat.Mb(freeAfterShared - headroom)}, " +
+            $"headroom {ByteFormat.Mb(headroom)}, window if streamed {ByteFormat.Mb(options.StreamingWindowBytes)}, spendable {ByteFormat.Mb(freeAfterShared - headroom)}, " +
             $"block 0 {ByteFormat.Mb(blockBytes.Length > 0 ? blockBytes[0] : 0)}, prefix {prefix} of {blockBytes.Length}.");
         return prefix;
+    }
+
+    /// <summary>The resident prefix for <paramref name="freeBytes"/>: every block when they all fit beside <paramref name="headroomBytes"/>, otherwise the blocks that fit once <paramref name="windowBytes"/> is kept free as well.</summary>
+    internal static int SizePrefix(long freeBytes, long headroomBytes, long windowBytes, ReadOnlySpan<long> blockBytes)
+    {
+        int resident = ResidentPrefixSizing.Size(freeBytes, headroomBytes, blockBytes);
+        return resident >= blockBytes.Length || windowBytes <= 0 ? resident
+            : ResidentPrefixSizing.Size(freeBytes, headroomBytes + windowBytes, blockBytes);
     }
 
     private static long SumBytes(IEnumerable<Tensor> tensors)

@@ -69,7 +69,10 @@ internal static class Fibo2EditImages
 
     /// <summary>The two copies of every image, sized for <paramref name="width"/> x <paramref name="height"/>, and the number of
     /// vision tokens each vision copy yields. Caller disposes.</summary>
-    public static Prepared Prepare(IReadOnlyList<ImageData> images, int width, int height, Qwen3VlImageProcessor processor, int visionFactor)
+    /// <param name="pilResampling">True for diffusers' <c>BriaFibo2ImageProcessor</c> arithmetic (RMBG 3.0's reference): a PIL LANCZOS cover-crop and a PIL
+    /// <c>thumbnail</c> then PIL BICUBIC to the vision grid. False keeps ComfyUI's bicubic form (Fibo 2.0's other builds).</param>
+    public static Prepared Prepare(IReadOnlyList<ImageData> images, int width, int height, Qwen3VlImageProcessor processor, int visionFactor,
+        bool pilResampling = false)
     {
         ArgumentNullException.ThrowIfNull(images);
         ArgumentNullException.ThrowIfNull(processor);
@@ -83,15 +86,21 @@ internal static class Fibo2EditImages
             for (int i = 0; i < images.Count; i++)
             {
                 (int cropW, int cropH) = images.Count == 1 ? (width, height) : TrainedSize(images[i].Width, images[i].Height);
-                ImageData crop = FeatureImaging.CoverCrop(images[i], cropW, cropH);
+                ImageData crop = pilResampling ? FeatureImaging.CoverCropLanczosPil(images[i], cropW, cropH) : FeatureImaging.CoverCrop(images[i], cropW, cropH);
                 pixels.Add(FeatureImaging.RgbToTensorMinusOneOne(crop.Rgb, cropW, cropH));
 
                 // Qwen3-VL sees each crop at most 768 pixels a side, then on its 32-pixel grid (ComfyUI thumbnail + to_qwen_grid).
-                (int thumbW, int thumbH) = Thumbnail(cropW, cropH);
+                (int thumbW, int thumbH) = pilResampling ? FeatureImaging.PilThumbnailSize(cropW, cropH, VisionMaxSide) : Thumbnail(cropW, cropH);
                 ImageData thumb = thumbW == cropW && thumbH == cropH
-                    ? crop : new ImageData { Rgb = FeatureImaging.ResizeRgb24(crop, thumbW, thumbH), Width = thumbW, Height = thumbH };
+                    ? crop
+                    : new ImageData
+                    {
+                        Rgb = pilResampling ? FeatureImaging.ResizeRgb24BicubicPil(crop, thumbW, thumbH) : FeatureImaging.ResizeRgb24(crop, thumbW, thumbH),
+                        Width = thumbW,
+                        Height = thumbH,
+                    };
                 (int gridH, int gridW) = processor.SmartResize(thumbH, thumbW);
-                byte[] gridRgb = FeatureImaging.ResizeRgb24(thumb, gridW, gridH);
+                byte[] gridRgb = pilResampling ? FeatureImaging.ResizeRgb24BicubicPil(thumb, gridW, gridH) : FeatureImaging.ResizeRgb24(thumb, gridW, gridH);
                 vision.Add(ToChw(gridRgb, gridW, gridH));
                 padCounts[i] = gridH / visionFactor * (gridW / visionFactor);
             }

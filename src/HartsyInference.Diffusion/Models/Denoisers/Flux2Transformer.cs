@@ -56,6 +56,9 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
     /// and the final AdaLN-continuous norm cancels the factor before proj_out (the Chroma/Flux.1 recipe).</summary>
     private bool _f16Mode;
 
+    /// <summary>Whether the block loop runs in F16, fixed when the weights were loaded; false before that.</summary>
+    public bool F16BlockLoop => _f16Mode;
+
     // True when any loaded weight is block-quantized (GGUF Q4_K/... or nvfp4) — the transient-dequant regime
     // that decides the step-graph default (see StepGraphEnabled).
     private bool _hasQuantizedWeights;
@@ -242,7 +245,29 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
     /// the velocity of every token; the caller keeps the first grid. Batch 1; no modality embedding is involved.</summary>
     /// <param name="packedTokens"><c>[1, grids·H·W, in_channels]</c>, the target grid first.</param>
     public Tensor ForwardWithReferences(IBackend backend, Tensor packedTokens, Tensor textEmbeddings, float sigma,
+        int hPacked, int wPacked, ReadOnlySpan<float> gridTimes) =>
+        ForwardReferenceLayout(backend, packedTokens, textEmbeddings, sigma, null, hPacked, wPacked, gridTimes);
+
+    /// <summary><see cref="ForwardWithReferences(IBackend, Tensor, Tensor, float, int, int, ReadOnlySpan{float})"/> from a
+    /// supplied timestep sinusoid, so a parity test can pass the reference's own table (it is not bit-reproducible, see
+    /// <see cref="DiTUtils.SinusoidalTimestepEmbedding"/>) and compare everything after it.</summary>
+    /// <param name="timestepSinusoid"><c>[1, timestep channels]</c> F32, laid out <c>[cos, sin]</c>; it stays the caller's.</param>
+    internal Tensor ForwardWithReferences(IBackend backend, Tensor packedTokens, Tensor textEmbeddings, Tensor timestepSinusoid,
         int hPacked, int wPacked, ReadOnlySpan<float> gridTimes)
+    {
+        ArgumentNullException.ThrowIfNull(timestepSinusoid);
+        if (timestepSinusoid.DType != DType.F32 || timestepSinusoid.Shape.Rank != 2 || timestepSinusoid.Shape[0] != 1
+            || timestepSinusoid.Shape[1] != _config.TimestepChannels)
+        {
+            throw new ArgumentException(
+                $"The timestep sinusoid must be F32 [1, {_config.TimestepChannels}], got {timestepSinusoid.DType} {timestepSinusoid.Shape}.",
+                nameof(timestepSinusoid));
+        }
+        return ForwardReferenceLayout(backend, packedTokens, textEmbeddings, 0f, timestepSinusoid, hPacked, wPacked, gridTimes);
+    }
+
+    private Tensor ForwardReferenceLayout(IBackend backend, Tensor packedTokens, Tensor textEmbeddings, float sigma,
+        Tensor? timestepSinusoid, int hPacked, int wPacked, ReadOnlySpan<float> gridTimes)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(packedTokens);
@@ -259,7 +284,7 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
                 $"{gridTimes.Length} grids of {hPacked}x{wPacked} need packed tokens [1, {expected}, {_config.InChannels}], got {packedTokens.Shape}.",
                 nameof(packedTokens));
         }
-        Tensor temb = ComputeTimestepEmbedding(backend, sigma, 0f, 1);
+        Tensor temb = ComputeTimestepEmbedding(backend, sigma, 0f, 1, timestepSinusoid);
         try
         {
             return ForwardWithTemb(backend, packedTokens, textEmbeddings, temb, hPacked, wPacked, null, null, gridTimes.ToArray());
@@ -748,7 +773,7 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
 
         int inCh = _config.TimestepChannels;
         Tensor sinHost = new Tensor(new TensorShape(1, inCh), DType.F32);
-        ComputeSinusoidalTimestep(sinHost, sigma * 1000.0f, 1, inCh);
+        DiTUtils.SinusoidalTimestepEmbedding(sinHost, sigma * 1000.0f, 1, inCh);
         _sinFixed ??= new Tensor(sinHost.Shape, DType.F32);
         backend.CopyInto(_sinFixed, sinHost);
         sinHost.Dispose();
@@ -780,7 +805,7 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
             if (_config.GuidanceEmbed && _guidanceLinear1Weight != null)
             {
                 Tensor gHost = new Tensor(new TensorShape(1, inCh), DType.F32);
-                ComputeSinusoidalTimestep(gHost, guidanceScale * 1000.0f, 1, inCh);
+                DiTUtils.SinusoidalTimestepEmbedding(gHost, guidanceScale * 1000.0f, 1, inCh);
                 _guidanceSinFixed ??= new Tensor(gHost.Shape, DType.F32);
                 backend.CopyInto(_guidanceSinFixed, gHost);
                 gHost.Dispose();
@@ -849,27 +874,36 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
         temb.Dispose();
     }
 
-    private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, float guidanceScale, int batch)
+    /// <summary>The timestep embedding of <paramref name="sigma"/>, or of a caller-owned <paramref name="timestepSinusoid"/>.</summary>
+    private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, float guidanceScale, int batch,
+        Tensor? timestepSinusoid = null)
     {
         int inCh = _config.TimestepChannels;
 
         // Pipeline passes timestep/1000 as `sigma`, so scale back up to match the Flux.2
         // reference `timestep = timestep * 1000` before sinusoidal embedding.
         TensorShape sinShape = new TensorShape(batch, inCh);
-        Tensor sinEmbed = new Tensor(sinShape, DType.F32);
-        ComputeSinusoidalTimestep(sinEmbed, sigma * 1000.0f, batch, inCh);
-
+        Tensor? ownSin = null;
         Tensor? guidanceSin = null;
-        if (_config.GuidanceEmbed && _guidanceLinear1Weight != null)
+        try
         {
-            guidanceSin = new Tensor(sinShape, DType.F32);
-            ComputeSinusoidalTimestep(guidanceSin, guidanceScale * 1000.0f, batch, inCh);
+            if (timestepSinusoid is null)
+            {
+                ownSin = new Tensor(sinShape, DType.F32);
+                DiTUtils.SinusoidalTimestepEmbedding(ownSin, sigma * 1000.0f, batch, inCh);
+            }
+            if (_config.GuidanceEmbed && _guidanceLinear1Weight != null)
+            {
+                guidanceSin = new Tensor(sinShape, DType.F32);
+                DiTUtils.SinusoidalTimestepEmbedding(guidanceSin, guidanceScale * 1000.0f, batch, inCh);
+            }
+            return ComputeTembFromSin(backend, timestepSinusoid ?? ownSin!, guidanceSin, batch);
         }
-
-        Tensor temb = ComputeTembFromSin(backend, sinEmbed, guidanceSin, batch);
-        sinEmbed.Dispose();
-        guidanceSin?.Dispose();
-        return temb;
+        finally
+        {
+            ownSin?.Dispose();
+            guidanceSin?.Dispose();
+        }
     }
 
     /// <summary>temb MLP core from (already-built) sinusoidal embeddings — all device ops, so the step-graph
@@ -909,27 +943,6 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
         }
 
         return temb;
-    }
-
-    /// <summary>Sinusoidal timestep embedding with flip_sin_to_cos=True, downscale_freq_shift=0.</summary>
-    private static void ComputeSinusoidalTimestep(Tensor output, float timestep, int batch, int inCh)
-    {
-        float* outPtr = (float*)output.DataPointer;
-        int halfDim = inCh / 2;
-        // diffusers Timesteps uses max_period=10000 by default for the sinusoidal table
-        float maxPeriod = 10000.0f;
-
-        for (int b = 0; b < batch; b++)
-        {
-            int baseOffset = b * inCh;
-            for (int i = 0; i < halfDim; i++)
-            {
-                float freq = MathF.Exp(-MathF.Log(maxPeriod) * i / halfDim);
-                float angle = timestep * freq;
-                outPtr[baseOffset + i] = MathF.Cos(angle);
-                outPtr[baseOffset + halfDim + i] = MathF.Sin(angle);
-            }
-        }
     }
 
     /// <summary>Final layer: AdaLayerNormContinuous (SiLU(temb) → Linear → split [shift, scale]) → LayerNorm(no affine) → modulate <c>(1+scale)*x + shift</c> → proj_out. The converter applies BFL→diffusers half-swap on <c>norm_out.linear</c> so the layout here is <c>[scale, shift]</c>.</summary>

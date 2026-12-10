@@ -190,6 +190,29 @@ public sealed record LlamaStyleEncoderConfig
         BosTokenId = 151643,
     };
 
+    /// <summary>Qwen3-1.7B preset (28 layers, hidden=2048, GQA 16:8, head_dim=128, intermediate=6144, vocab=151936, tied embeddings):
+    /// the language tower of Ovis2.5-2B, which Ovis-Image uses as its text encoder (<c>Comfy-Org/Ovis-Image/split_files/text_encoders/ovis_2.5.safetensors</c>,
+    /// <c>model.*</c> keys beside the unused <c>vision_model.*</c> / <c>visual_tokenizer.*</c> / <c>vte.*</c>). From the repo's <c>text_encoder/config.json</c>
+    /// (<c>Qwen3Model</c>): theta 1e6, RMSNorm eps 1e-6, no attention bias.</summary>
+    public static LlamaStyleEncoderConfig Qwen3_1_7B => new()
+    {
+        HiddenSize = 2048,
+        NumLayers = 28,
+        NumQueryHeads = 16,
+        NumKvHeads = 8,
+        HeadDim = 128,
+        IntermediateSize = 6144,
+        VocabSize = 151936,
+        RmsNormEps = 1e-6f,
+        RopeTheta = 1_000_000f,
+        MaxPositionEmbeddings = 40960,
+        QkHeadNorm = true,
+        AttentionBias = false,
+        HasFinalNorm = true,
+        EosTokenId = 151645,
+        BosTokenId = 151643,
+    };
+
     /// <summary>Qwen3-4B preset (36 layers, hidden=2560, GQA 32:8, head_dim=128, vocab=151936). Matches the safetensors at Comfy-Org/Flux2-klein/text_encoders/qwen_3_4b.safetensors.</summary>
     public static LlamaStyleEncoderConfig Qwen3_4B => new()
     {
@@ -212,7 +235,7 @@ public sealed record LlamaStyleEncoderConfig
 
     /// <summary>Qwen3-8B preset (36 layers, hidden=4096, GQA 32:8, head_dim=128, intermediate=12288,
     /// vocab=151936). Same Qwen3 family as 4B — only hidden + intermediate change.
-    /// Used by Flux.2 Klein 9B (`Comfy-Org/flux2-klein-9B/.../qwen_3_8b_*.safetensors`).
+    /// Used by Flux.2 Klein 9B and Open Vision Banana 9B, from the per-tensor FP8 build (SideModels.Qwen3_8B_Fp8).
     /// Comfy's fp4-mixed build (SideModels.Qwen3_8B_Fp4Mixed) loads too: its nvfp4 groups dequantize at load.</summary>
     public static LlamaStyleEncoderConfig Qwen3_8B => new()
     {

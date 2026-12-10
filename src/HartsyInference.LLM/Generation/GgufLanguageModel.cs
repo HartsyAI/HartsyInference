@@ -51,7 +51,7 @@ public sealed class GgufLanguageModel : IDisposable
         => new(null, owner, config, transformer, tokenizer, template);
 
     /// <summary>Architectures that are NOT <see cref="GenericTransformer"/> decoders — dense/MoE-transformer config inference (head_count etc.) is meaningless and throws for these (e.g. mamba2's <c>attention.head_count</c> is 0, so head_dim = hidden/heads divides by zero); route them through <see cref="Ssm.SsmLanguageModel"/> instead.</summary>
-    internal static readonly HashSet<string> SsmArchitectures = ["mamba", "mamba2", "rwkv6", "rwkv", "rwkv7", "qwen35", "qwen35moe", "sensenova_loop"];
+    internal static readonly HashSet<string> SsmArchitectures = ["mamba", "mamba2", "rwkv6", "rwkv", "rwkv7", "qwen35", "qwen35moe", "sensenova_loop", "qwen4exp"];
 
     internal static ILlmTokenizer BuildTokenizer(GgufMetadata meta)
     {
@@ -96,7 +96,7 @@ public sealed class GgufLanguageModel : IDisposable
         string pre = meta.GetString("tokenizer.ggml.pre") ?? "default";
         return new GgufTokenizer(tokens, merges, tokenType, bos, eos, extraStops, PreTokenRegexFor(pre),
             ignoreMerges: PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Llama3 or PreTokenizerFamily.Tekken,
-            preTokenizer: PreTokenizerPipelineFor(pre));
+            preTokenizer: PreTokenizerPipelineFor(pre), normalizeNfc: PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Qwen35);
     }
 
     /// <summary>The Hugging Face <c>pre_tokenizer</c> of Flint (digit groups, CJK runs, then words), which no single split regex expresses.</summary>
@@ -112,15 +112,20 @@ public sealed class GgufLanguageModel : IDisposable
     internal static PreTokenizerPipeline? PreTokenizerPipelineFor(string pre) => pre == "flint" ? FlintPipeline.Value : null;
 
     /// <summary>The pre-tokenizer families that choose a split regex.</summary>
-    internal enum PreTokenizerFamily { Default, Llama3, Gpt4o, Qwen2, Tekken }
+    internal enum PreTokenizerFamily { Default, Llama3, Gpt4o, Qwen2, Qwen35, Tekken }
 
-    /// <summary>Maps a <c>tokenizer.ggml.pre</c> name to its family. <c>qwen2</c> is llama.cpp's QWEN2 split; <c>tekken</c> and <c>pixtral</c>
+    /// <summary>Maps a <c>tokenizer.ggml.pre</c> name to its family. <c>qwen2</c> is llama.cpp's QWEN2 split and <c>qwen35</c> its QWEN35 split (the same with combining marks as letters); <c>tekken</c> and <c>pixtral</c>
     /// (Mistral Nemo, Pixtral, and the NVIDIA Nemotron Dory GGUF, which writes <c>pixtral</c>) are its TEKKEN/PIXTRAL split.</summary>
     internal static PreTokenizerFamily PreTokenizerFamilyFor(string pre) => pre switch
     {
         "llama-bpe" or "llama3" or "smaug-bpe" => PreTokenizerFamily.Llama3,
         "gpt-4o" or "o200k" => PreTokenizerFamily.Gpt4o,
+        // Qwen3.5-family GGUFs (SenseNova-Loop-9B among them) write pre = qwen35. Unmapped it fell to the GPT-2 default, which splits a paragraph break
+        // after a full stop into two newline tokens (ids 198, 198) where the reference has one (271).
         "qwen2" or "kolibri1" => PreTokenizerFamily.Qwen2,
+        "qwen35" => PreTokenizerFamily.Qwen35,
+        // qwen4exp GGUFs write pre = qwen4; the Qwen4 HF tokenizer splits with the Qwen3.5 pattern (Qwen4ChatEncoder.PreTokenPattern).
+        "qwen4" => PreTokenizerFamily.Qwen35,
         "tekken" or "pixtral" => PreTokenizerFamily.Tekken,
         _ => PreTokenizerFamily.Default,
     };
@@ -131,6 +136,7 @@ public sealed class GgufLanguageModel : IDisposable
         PreTokenizerFamily.Llama3 => Llama3PreTokenRegex,
         PreTokenizerFamily.Gpt4o => Gpt4oPreTokenRegex,
         PreTokenizerFamily.Qwen2 => Qwen2PreTokenRegex,
+        PreTokenizerFamily.Qwen35 => Qwen35PreTokenRegex,
         PreTokenizerFamily.Tekken => TekkenPreTokenRegex,
         _ => null,
     };
@@ -169,6 +175,7 @@ public sealed class GgufLanguageModel : IDisposable
     }
 
     internal const string Qwen2PreTokenRegex = GgufTokenizer.Qwen2PreTokenRegex;
+    internal const string Qwen35PreTokenRegex = GgufTokenizer.Qwen35PreTokenRegex;
 
     // Tekken byte-level pre-token split (Mistral's tokenizer.json, llama.cpp TEKKEN/PIXTRAL).
     private const string TekkenPreTokenRegex =

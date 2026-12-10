@@ -13,6 +13,11 @@ public sealed class GgufTokenizer : ILlmTokenizer
     public const string Qwen2PreTokenRegex =
         @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+    /// <summary>The Qwen3.5 split regex (the <c>tokenizer.json</c> of Qwen/Qwen3.5-0.8B and llama.cpp's <c>qwen35</c> pre-tokenizer): the Qwen2 split with
+    /// combining marks (<c>\p{M}</c>) counted as letters, so a mark stays with the word it modifies.</summary>
+    public const string Qwen35PreTokenRegex =
+        @"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
     private const int TypeControl = 3;
     private const int TypeUserDefined = 4;
 
@@ -31,6 +36,7 @@ public sealed class GgufTokenizer : ILlmTokenizer
     private readonly HashSet<int> _specialIds;
     private readonly Regex? _preTokenRegex;                  // family-specific pre-token split
     private readonly PreTokenizerPipeline? _pipeline;        // multi-stage HF pre-tokenizer (wins over the regex)
+    private readonly bool _normalizeNfc;                     // the tokenizer.json normalizer is NFC (Qwen3.5): composed text before the split
     private readonly bool _ignoreMerges;                     // emit a whole pre-token directly if it's in vocab
     private readonly byte[]?[] _tokenBytes;                  // lazily filled id → decoded bytes
 
@@ -40,12 +46,13 @@ public sealed class GgufTokenizer : ILlmTokenizer
     public string? EosToken { get; }
     public IReadOnlyList<int> StopIds { get; }
 
-    /// <summary>Builds from GGUF metadata arrays. <paramref name="tokens"/> is the full vocab (index = id); <paramref name="merges"/> are "left right" byte-level pairs in rank order; <paramref name="tokenType"/> (optional) marks control/user-defined tokens; <paramref name="extraStopIds"/> adds end-of-turn ids. <paramref name="preTokenizerRegex"/> overrides the default GPT-2 split regex (Llama-3 differs in digit grouping and contraction casing); <paramref name="ignoreMerges"/> mirrors HF's <c>ignore_merges</c> — a pre-token that is itself a vocab entry is emitted directly instead of being re-derived by BPE. <paramref name="preTokenizer"/> (HF multi-stage pipeline) takes precedence over <paramref name="preTokenizerRegex"/>.</summary>
+    /// <summary>Builds from GGUF metadata arrays. <paramref name="tokens"/> is the full vocab (index = id); <paramref name="merges"/> are "left right" byte-level pairs in rank order; <paramref name="tokenType"/> (optional) marks control/user-defined tokens; <paramref name="extraStopIds"/> adds end-of-turn ids. <paramref name="preTokenizerRegex"/> overrides the default GPT-2 split regex (Llama-3 differs in digit grouping and contraction casing); <paramref name="ignoreMerges"/> mirrors HF's <c>ignore_merges</c> — a pre-token that is itself a vocab entry is emitted directly instead of being re-derived by BPE. <paramref name="preTokenizer"/> (HF multi-stage pipeline) takes precedence over <paramref name="preTokenizerRegex"/>; <paramref name="normalizeNfc"/> composes the text to Unicode NFC first, as the Qwen3.5 <c>tokenizer.json</c> normalizer does.</summary>
     public GgufTokenizer(string[] tokens, string[]? merges, int[]? tokenType, int? bosId, int? eosId,
         IReadOnlyList<int>? extraStopIds = null, string? preTokenizerRegex = null, bool ignoreMerges = false,
-        PreTokenizerPipeline? preTokenizer = null)
+        PreTokenizerPipeline? preTokenizer = null, bool normalizeNfc = false)
     {
         _pipeline = preTokenizer;
+        _normalizeNfc = normalizeNfc;
         _preTokenRegex = preTokenizer is not null ? null : preTokenizerRegex is null ? DefaultPreTokenRegex
             : new Regex(preTokenizerRegex, RegexOptions.Compiled);
         _ignoreMerges = ignoreMerges;
@@ -102,6 +109,7 @@ public sealed class GgufTokenizer : ILlmTokenizer
     public int[] EncodeOrdinary(string text)
     {
         if (text.Length == 0) return [];
+        if (_normalizeNfc) text = NfcText.Compose(text);
         List<int> ids = [];
         if (_pipeline is not null)
         {

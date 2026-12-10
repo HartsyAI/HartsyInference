@@ -1,18 +1,24 @@
 using System.ComponentModel;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
 using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Infra;
 
-/// <summary>Shared multi-GPU placement options mirroring the SwarmUI extension's settings; all numbers are CUDA ordinals (fastest-first — NOT nvidia-smi order).</summary>
-public class PlacementCliSettings : CommandSettings
+/// <summary>The primary-device option every generation command shares; a command that runs on one device and has no multi-GPU placement derives from
+/// this rather than from <see cref="PlacementCliSettings"/>, which adds the placement flags. Apply it with <c>new InferenceEngine(backend, gpu)</c>.</summary>
+public class GpuCliSettings : CommandSettings
 {
     [CommandOption("--gpu")]
     [Description("Primary CUDA device ordinal (default 0). Fastest-first ordering, not nvidia-smi order.")]
     public int? Gpu { get; init; }
+}
 
+/// <summary>Shared multi-GPU placement options mirroring the SwarmUI extension's settings; all numbers are CUDA ordinals (fastest-first — NOT nvidia-smi order).</summary>
+public class PlacementCliSettings : GpuCliSettings
+{
     [CommandOption("--te-gpu")]
     [Description("Run the text encoders (CLIP/T5/umT5/…) on this CUDA ordinal instead of the primary GPU.")]
     public int? TextEncoderGpu { get; init; }
@@ -141,7 +147,7 @@ public static class PlacementCli
         {
             if (!string.IsNullOrWhiteSpace(model) && File.Exists(model))
             {
-                return new FileInfo(model).Length;
+                return LinkedFileLength.Of(model);
             }
         }
         catch (Exception ex)

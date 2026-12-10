@@ -93,6 +93,62 @@ public static class FeatureImaging
         return dst;
     }
 
+    /// <summary>Bria's diffusers <c>BriaFibo2ImageProcessor._resize_and_crop</c>: the image scaled by <c>max(height / h, width / w)</c> to
+    /// <c>ceil</c>-rounded sizes with PIL's LANCZOS (<see cref="Resample.LanczosPil8"/>, byte-equal to Pillow), then the centre cropped with floor-halved
+    /// offsets. A same-size image is returned unchanged.</summary>
+    public static ImageData CoverCropLanczosPil(ImageData image, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), $"Crop size must be positive; got {width}x{height}.");
+        if (image.Width == width && image.Height == height)
+            return image;
+        double scale = Math.Max(height / (double)image.Height, width / (double)image.Width);
+        int scaledW = (int)Math.Ceiling(image.Width * scale), scaledH = (int)Math.Ceiling(image.Height * scale);
+        byte[] scaled = new byte[(long)scaledW * scaledH * 3];
+        Resample.LanczosPil8(image.Rgb, image.Width, image.Height, 3, scaled, scaledW, scaledH);
+        int left = (scaledW - width) / 2, top = (scaledH - height) / 2;
+        byte[] cropped = new byte[(long)width * height * 3];
+        for (int row = 0; row < height; row++)
+            Buffer.BlockCopy(scaled, ((top + row) * scaledW + left) * 3, cropped, row * width * 3, width * 3);
+        return new ImageData { Rgb = cropped, Width = width, Height = height };
+    }
+
+    /// <summary>The size PIL's <c>Image.thumbnail((limit, limit))</c> gives an image: unchanged when it already fits, else scaled to the limit with the
+    /// other side rounded to the nearer of floor and ceil by aspect error (never below 1).</summary>
+    public static (int Width, int Height) PilThumbnailSize(int width, int height, int limit)
+    {
+        if (width <= limit && height <= limit)
+            return (width, height);
+        double aspect = width / (double)height;
+        int x = limit, y = limit;
+        if (x / (double)y >= aspect)
+            x = RoundAspect(y * aspect, n => Math.Abs(aspect - n / (double)y));
+        else
+            y = RoundAspect(x / aspect, n => n == 0 ? 0 : Math.Abs(aspect - x / (double)n));
+        return (x, y);
+
+        static int RoundAspect(double number, Func<int, double> key)
+        {
+            int floor = (int)Math.Floor(number), ceil = (int)Math.Ceiling(number);
+            return Math.Max(key(ceil) < key(floor) ? ceil : floor, 1);
+        }
+    }
+
+    /// <summary>Resizes RGB24 with PIL's BICUBIC (<see cref="Resample.BicubicPil8"/>); a same-size image is copied.</summary>
+    public static byte[] ResizeRgb24BicubicPil(ImageData image, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), $"Target size must be positive; got {width}x{height}.");
+        byte[] dst = new byte[(long)width * height * 3];
+        if (image.Width == width && image.Height == height)
+            Array.Copy(image.Rgb, dst, dst.Length);
+        else
+            Resample.BicubicPil8(image.Rgb, image.Width, image.Height, 3, dst, width, height);
+        return dst;
+    }
+
     /// <summary>Covers <paramref name="width"/>×<paramref name="height"/> at the image's own aspect (a bicubic scale, then the
     /// smaller overhang centred and cropped away); the same size as the image returns it unchanged.</summary>
     public static ImageData CoverCrop(ImageData image, int width, int height)

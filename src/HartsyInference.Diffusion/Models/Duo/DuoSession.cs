@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
@@ -20,7 +21,8 @@ public sealed record DuoOutput(IReadOnlyList<DuoDecodedBlock> Video, IReadOnlyLi
 
 /// <summary>Runs one Duo conversation end to end: the chunk session denoises each block in order, and the clean latents stream through the video
 /// and audio decoders. The video rows of a block are unpacked into the decoder's <c>[1, 24, 5, H, W]</c> chunk with the H3 video layout. The
-/// decoders publish one block late, so the run ends with their End calls. The caller owns the decoders and the cache.</summary>
+/// decoders publish one block late, so the run ends with their End calls. The caller owns the decoders and the cache. Each call that runs a
+/// decoder runs inside the caller's scope for that decoder, if it gives one, so a decoder's weights need be on the device only while it decodes.</summary>
 public sealed class DuoSession
 {
     private const int ChunkLatents = 5;
@@ -30,11 +32,19 @@ public sealed class DuoSession
     private readonly DuoAudioStreamDecoder _audio;
     private readonly MiniMaxH3Config _config;
     private readonly DuoSampleInput _sample;
+    private readonly Func<DuoCodecKind, IDisposable>? _decodeScope;
+    private readonly Func<bool>? _releaseOnOutOfVram;
     private bool _ran;
 
+    /// <param name="decodeScope">Opened before a call that runs a decoder and disposed after it; null runs the decoders as they are.</param>
+    /// <param name="releaseOnOutOfVram">Called when a block or a decode runs out of device memory: true when it freed what the caller held beyond
+    /// the per-call route, and the call is then retried once.</param>
     public DuoSession(MiniMaxH3Transformer transformer, IBackend backend, MiniMaxH3Config config, DuoSampleInput sample, DuoRopePolicy rope,
-        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio)
+        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio, Func<DuoCodecKind, IDisposable>? decodeScope = null,
+        Func<bool>? releaseOnOutOfVram = null)
     {
+        _decodeScope = decodeScope;
+        _releaseOnOutOfVram = releaseOnOutOfVram;
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _sample = sample ?? throw new ArgumentNullException(nameof(sample));
         _video = video ?? throw new ArgumentNullException(nameof(video));
@@ -89,31 +99,38 @@ public sealed class DuoSession
         for (int block = 0; block < blocks; block++)
         {
             int done = block * run.Steps;
-            (float[] rows, float[] audioRows) = _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block],
-                run.Steps, run.Shift, onStep is null ? null : step => onStep(done + step), cancel, run.Renoise?[block]);
+            Action<int>? blockStep = DuoOutOfVramRetry.Forward(onStep is null ? null : step => onStep(done + step));
+            (float[] rows, float[] audioRows) = DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"block {block}",
+                () => _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block], run.Steps, run.Shift,
+                    blockStep, cancel, run.Renoise?[block]));
             using (Tensor chunk = Chunk(rows, block))
             {
-                video.AddRange(_video.OnChunk(chunk));
+                video.AddRange(Decode(DuoCodecKind.Video, _video.NextChunkDecodes, () => _video.OnChunk(chunk)));
             }
-            Publish(audio, _audio.OnBlock(audioRows));
+            Publish(audio, Decode(DuoCodecKind.Audio, _audio.NextCallDecodes, () => _audio.OnBlock(audioRows)));
         }
-        video.AddRange(_video.End());
-        Publish(audio, _audio.End());
+        video.AddRange(Decode(DuoCodecKind.Video, _video.EndDecodes, _video.End));
+        Publish(audio, Decode(DuoCodecKind.Audio, _audio.NextCallDecodes, _audio.End));
         return new DuoOutput(video, audio);
     }
 
+    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call) =>
+        DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"{kind} decode", () => DuoDecodeScope.Run(_decodeScope, kind, decodes, call));
+
     /// <summary>The video rows of one block as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the backend.</summary>
-    private Tensor Chunk(float[] rows, int block)
+    private Tensor Chunk(float[] rows, int block) => UnpackChunk(rows, _sample.Blocks[block].Video, _config, block);
+
+    /// <summary>A block's packed video rows as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the device.</summary>
+    internal static Tensor UnpackChunk(float[] rows, DuoGrid grid, MiniMaxH3Config config, int block)
     {
-        DuoGrid grid = _sample.Blocks[block].Video;
         if (grid.Frames != ChunkLatents)
         {
             throw new InvalidOperationException($"Block {block} has {grid.Frames} latent frames; a duo_5_17 chunk has {ChunkLatents}.");
         }
-        Tensor packed = DuoDeviceWindow.Upload(new TensorShape(grid.VideoRows, _config.VideoPatchDim), rows);
+        Tensor packed = DuoDeviceWindow.Upload(new TensorShape(grid.VideoRows, config.VideoPatchDim), rows);
         try
         {
-            return MiniMaxH3Latents.UnpackVideo(packed, grid.Frames, grid.Height, grid.Width, _config);
+            return MiniMaxH3Latents.UnpackVideo(packed, grid.Frames, grid.Height, grid.Width, config);
         }
         finally
         {

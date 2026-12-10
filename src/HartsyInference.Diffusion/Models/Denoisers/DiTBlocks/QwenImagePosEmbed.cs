@@ -34,13 +34,28 @@ public static class QwenImagePosEmbed
         return rows;
     }
 
+    /// <summary>Frame position of Qwen-Image-Layered's condition image (diffusers <c>QwenEmbedLayer3DRope._compute_condition_freqs</c>: the
+    /// last entry of the negative frame table, position −1).</summary>
+    public const float ConditionFrame = -1f;
+
+    /// <summary>Text start position of Qwen-Image-Layered (<c>QwenEmbedLayer3DRope</c>): the largest half-extent over the main grid and every
+    /// reference grid, at least the reference count (the layer index of the condition image's slot, diffusers' <c>layer_num</c>).</summary>
+    public static int Layer3dTextPositionStart(int hPacked, int wPacked, ReadOnlySpan<(int H, int W)> refGrids)
+    {
+        int start = TextPositionStart(hPacked, wPacked);
+        foreach ((int rh, int rw) in refGrids)
+            start = Math.Max(start, Math.Max(rh / 2, rw / 2));
+        return Math.Max(start, refGrids.Length);
+    }
+
     /// <summary>Rows for the joint <c>[text ; image ; reference grids]</c> sequence. Text rows use
     /// <paramref name="txtPositionStart"/> + s when <paramref name="ropeText"/> is set, and position 0 otherwise (identity
     /// rotation, Mage-Flow's <c>apply_text_rotary_emb=false</c>). Image rows are the global tokens
     /// <c>[imgTokenStart, imgTokenStart + imgTokenCount)</c>, so a context-parallel rank keeps global positions; a negative
-    /// count means the whole grid. Each reference grid follows, at frame <c>index + 1</c>, centred on its own grid.</summary>
+    /// count means the whole grid. Each reference grid follows, at frame <c>index + 1</c>, centred on its own grid; with
+    /// <paramref name="layer3d"/> (Qwen-Image-Layered) the last reference grid is the condition image at <see cref="ConditionFrame"/>.</summary>
     public static float[] JointRows(int hPacked, int wPacked, int txtSeqLen, int txtPositionStart, bool ropeText,
-        ReadOnlySpan<(int H, int W)> refGrids, int imgTokenStart, int imgTokenCount)
+        ReadOnlySpan<(int H, int W)> refGrids, int imgTokenStart, int imgTokenCount, bool layer3d = false)
     {
         int imgCount = imgTokenCount < 0 ? hPacked * wPacked : imgTokenCount;
         int refSeqLen = 0;
@@ -62,7 +77,8 @@ public static class QwenImagePosEmbed
         {
             (int refH, int refW) = refGrids[r];
             int refCount = refH * refW;
-            FillGrid(rows.AsSpan(offset * NumAxes, refCount * NumAxes), refH, refW, tokenStart: 0, tokenCount: refCount, frame: r + 1);
+            FillGrid(rows.AsSpan(offset * NumAxes, refCount * NumAxes), refH, refW, tokenStart: 0, tokenCount: refCount,
+                frame: layer3d && r == refGrids.Length - 1 ? ConditionFrame : r + 1);
             offset += refCount;
         }
         return rows;

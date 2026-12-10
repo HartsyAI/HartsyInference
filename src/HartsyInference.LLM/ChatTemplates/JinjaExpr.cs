@@ -14,6 +14,13 @@ internal abstract class Expr
 }
 
 /// <summary>Dynamic-typed value helpers (string / bool / long / double / null / list / dict).</summary>
+/// <summary>How <see cref="Values.ToJson(object?, JsonStyle)"/> writes JSON: the options of Python's <c>json.dumps</c> that chat templates pass to <c>tojson</c>.</summary>
+internal sealed record JsonStyle(bool EnsureAscii, string ItemSeparator, string KeySeparator, bool SortKeys, int? Indent = null)
+{
+    /// <summary>What <c>tojson</c> does with no arguments in transformers: non-ASCII kept, Python's default separators, keys in insertion order.</summary>
+    public static JsonStyle Default { get; } = new(false, ", ", ": ", false);
+}
+
 internal static class Values
 {
     public static bool Truthy(object? v) => v switch
@@ -33,7 +40,7 @@ internal static class Values
         bool b => b ? "True" : "False",
         string s => s,
         long l => l.ToString(CultureInfo.InvariantCulture),
-        double d => d.ToString(CultureInfo.InvariantCulture),
+        double d => PyFloat(d),
         _ => v.ToString() ?? string.Empty,
     };
 
@@ -52,10 +59,13 @@ internal static class Values
     };
 
     /// <summary>Serializes a value to compact JSON for the <c>tojson</c> filter (used by tool-calling blocks in Qwen/Llama templates); handles the value graph the engine produces: null/bool/long/double/string/List/Dictionary.</summary>
-    public static string ToJson(object? v)
+    public static string ToJson(object? v) => ToJson(v, JsonStyle.Default);
+
+    /// <summary>The <c>tojson</c> filter with Python's <c>json.dumps</c> options: <c>ensure_ascii</c>, <c>separators</c> and <c>sort_keys</c> (no <c>indent</c>).</summary>
+    public static string ToJson(object? v, JsonStyle style)
     {
         StringBuilder sb = new();
-        WriteJson(sb, v);
+        WriteJson(sb, v, style);
         return sb.ToString();
     }
 
@@ -86,13 +96,48 @@ internal static class Values
             case JsonValueKind.False:
                 return false;
             case JsonValueKind.Number:
-                return element.TryGetInt64(out long whole) ? whole : element.GetDouble();
+                return element.TryGetInt64(out long whole) ? (object)whole : element.GetDouble();
             default:
                 return null;
         }
     }
 
-    private static void WriteJson(StringBuilder sb, object? v)
+    /// <summary>Python's <c>repr(float)</c>: the shortest digits that round-trip, <c>1.0</c> for a whole number, an exponent only below 1e-4 or from 1e16 (<c>1e-05</c>, <c>1e+16</c>), <c>nan</c> and <c>inf</c>.</summary>
+    internal static string PyFloat(double d)
+    {
+        if (double.IsNaN(d)) return "nan";
+        if (double.IsInfinity(d)) return d > 0 ? "inf" : "-inf";
+        if (d == 0) return double.IsNegative(d) ? "-0.0" : "0.0";
+        string r = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
+        int e = r.IndexOf('E');
+        int exponent = e < 0 ? 0 : int.Parse(r[(e + 1)..], CultureInfo.InvariantCulture);
+        string mantissa = e < 0 ? r : r[..e];
+        int dot = mantissa.IndexOf('.');
+        string whole = dot < 0 ? mantissa : mantissa[..dot], fraction = dot < 0 ? "" : mantissa[(dot + 1)..];
+        string digits = whole + fraction;
+        int point = whole.Length + exponent;
+        int lead = 0;
+        while (lead < digits.Length - 1 && digits[lead] == '0') lead++;
+        digits = digits[lead..];
+        point -= lead;
+        digits = digits.TrimEnd('0');
+        if (digits.Length == 0) digits = "0";
+        int scientific = point - 1;
+        string text;
+        if (scientific >= -4 && scientific < 16)
+        {
+            text = point <= 0 ? "0." + new string('0', -point) + digits
+                : digits.Length <= point ? digits + new string('0', point - digits.Length) + ".0"
+                : digits[..point] + "." + digits[point..];
+        }
+        else
+        {
+            text = digits[..1] + (digits.Length > 1 ? "." + digits[1..] : "") + "e" + (scientific < 0 ? "-" : "+") + Math.Abs(scientific).ToString("00", CultureInfo.InvariantCulture);
+        }
+        return d < 0 ? "-" + text : text;
+    }
+
+    private static void WriteJson(StringBuilder sb, object? v, JsonStyle style, int level = 0)
     {
         switch (v)
         {
@@ -100,36 +145,52 @@ internal static class Values
             case bool b: sb.Append(b ? "true" : "false"); break;
             case long l: sb.Append(l.ToString(CultureInfo.InvariantCulture)); break;
             case int i: sb.Append(i.ToString(CultureInfo.InvariantCulture)); break;
-            case double d: sb.Append(d.ToString("R", CultureInfo.InvariantCulture)); break;
-            case string s: WriteJsonString(sb, s); break;
+            case double d:
+                sb.Append(double.IsNaN(d) ? "NaN" : double.IsInfinity(d) ? (d > 0 ? "Infinity" : "-Infinity") : PyFloat(d));
+                break;
+            case string s: WriteJsonString(sb, s, style.EnsureAscii); break;
             case Dictionary<string, object?> dict:
+                if (dict.Count == 0) { sb.Append("{}"); break; }
                 sb.Append('{');
                 bool firstK = true;
-                foreach (KeyValuePair<string, object?> kv in dict)
+                IEnumerable<KeyValuePair<string, object?>> entries = style.SortKeys ? dict.OrderBy(static kv => kv.Key, StringComparer.Ordinal) : dict;
+                foreach (KeyValuePair<string, object?> kv in entries)
                 {
-                    if (!firstK) sb.Append(", ");
+                    if (!firstK) sb.Append(style.ItemSeparator);
                     firstK = false;
-                    WriteJsonString(sb, kv.Key);
-                    sb.Append(": ");
-                    WriteJson(sb, kv.Value);
+                    NewLine(sb, style, level + 1);
+                    WriteJsonString(sb, kv.Key, style.EnsureAscii);
+                    sb.Append(style.KeySeparator);
+                    WriteJson(sb, kv.Value, style, level + 1);
                 }
+                NewLine(sb, style, level);
                 sb.Append('}');
                 break;
             default:
+                List<object?> items = AsList(v);
+                if (items.Count == 0) { sb.Append("[]"); break; }
                 sb.Append('[');
                 bool firstE = true;
-                foreach (object? e in AsList(v))
+                foreach (object? e in items)
                 {
-                    if (!firstE) sb.Append(", ");
+                    if (!firstE) sb.Append(style.ItemSeparator);
                     firstE = false;
-                    WriteJson(sb, e);
+                    NewLine(sb, style, level + 1);
+                    WriteJson(sb, e, style, level + 1);
                 }
+                NewLine(sb, style, level);
                 sb.Append(']');
                 break;
         }
     }
 
-    private static void WriteJsonString(StringBuilder sb, string s)
+    /// <summary>With an indent, a line break and the indent for <paramref name="level"/>; without one, nothing.</summary>
+    private static void NewLine(StringBuilder sb, JsonStyle style, int level)
+    {
+        if (style.Indent is { } width) sb.Append('\n').Append(' ', width * level);
+    }
+
+    private static void WriteJsonString(StringBuilder sb, string s, bool ensureAscii)
     {
         sb.Append('"');
         foreach (char c in s)
@@ -140,8 +201,11 @@ internal static class Values
                 case '\n': sb.Append("\\n"); break;
                 case '\r': sb.Append("\\r"); break;
                 case '\t': sb.Append("\\t"); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
                 default:
-                    if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                    // Python's json.dumps writes every control character and, with ensure_ascii, every non-ASCII one as \uXXXX (DEL only with ensure_ascii).
+                    if (c < 0x20 || (ensureAscii && c >= 0x7F)) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
                     else sb.Append(c);
                     break;
             }
@@ -373,7 +437,11 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
             case "items":
                 if (v is Dictionary<string, object?> dict) return dict.Select(kv => (object?)new List<object?> { kv.Key, kv.Value }).ToList();
                 throw new InvalidOperationException("Jinja filter 'items' needs a mapping.");
-            case "tojson": return Values.ToJson(v);
+            case "tojson": return Values.ToJson(v, ReadJsonStyle(scope));
+            case "selectattr": return SelectAttribute(v, scope, keep: true);
+            case "rejectattr": return SelectAttribute(v, scope, keep: false);
+            case "map": return Map(v, scope);
+            case "unique": return Unique(v, scope);
             case "list": return Values.AsList(v);
             case "string": return Values.ToStr(v);
             case "replace": return Replace(Values.ToStr(v), args, scope);
@@ -383,6 +451,145 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
                   return (onFalsy ? !Values.Truthy(v) : v is null) && args.Count > 0 ? args[0].Eval(scope) : v; }
             default: throw new NotSupportedException($"Jinja filter '{name}'");
         }
+    }
+
+    /// <summary>The arguments of the filter call split into positional values and <c>name=value</c> ones.</summary>
+    private (List<object?> Positional, Dictionary<string, object?> Named) Evaluate(JinjaEngine.Scope scope)
+    {
+        List<object?> positional = [];
+        Dictionary<string, object?> named = new(StringComparer.Ordinal);
+        foreach (Expr a in args)
+        {
+            if (a is NamedArgExpr na) named[na.Name] = na.Value.Eval(scope);
+            else positional.Add(a.Eval(scope));
+        }
+        return (positional, named);
+    }
+
+    /// <summary>The options of transformers' <c>tojson</c> override (<c>ensure_ascii</c>, <c>indent</c>, <c>separators</c>, <c>sort_keys</c>, in that positional order).</summary>
+    private JsonStyle ReadJsonStyle(JinjaEngine.Scope scope)
+    {
+        (List<object?> positional, Dictionary<string, object?> named) = Evaluate(scope);
+        string[] order = ["ensure_ascii", "indent", "separators", "sort_keys"];
+        for (int i = 0; i < positional.Count; i++)
+        {
+            if (i >= order.Length) throw new FormatException("Jinja 'tojson' takes at most four arguments.");
+            named[order[i]] = positional[i];
+        }
+        JsonStyle style = JsonStyle.Default;
+        foreach (KeyValuePair<string, object?> option in named)
+        {
+            switch (option.Key)
+            {
+                case "ensure_ascii": style = style with { EnsureAscii = Values.Truthy(option.Value) }; break;
+                case "sort_keys": style = style with { SortKeys = Values.Truthy(option.Value) }; break;
+                case "indent":
+                    if (option.Value is null) break;
+                    if (!Values.IsNum(option.Value) || Values.ToD(option.Value) < 0) throw new FormatException("Jinja 'tojson' indent must be a non-negative number.");
+                    style = style with { Indent = (int)Values.ToD(option.Value) };
+                    break;
+                case "separators":
+                    if (option.Value is null) break;
+                    if (option.Value is not List<object?> { Count: 2 } pair) throw new FormatException("Jinja 'tojson' separators must be a pair of strings.");
+                    style = style with { ItemSeparator = Values.ToStr(pair[0]), KeySeparator = Values.ToStr(pair[1]) };
+                    break;
+                default: throw new NotSupportedException($"Jinja 'tojson' argument '{option.Key}'");
+            }
+        }
+        // json.dumps with an indent and no separators drops the space after the item comma.
+        if (style.Indent is not null && !named.ContainsKey("separators")) style = style with { ItemSeparator = "," };
+        return style;
+    }
+
+    /// <summary>Jinja's attribute lookup for <c>selectattr</c>, <c>rejectattr</c>, <c>map</c> and <c>unique</c>: a dotted path through mappings and list indexes; not found is Jinja's undefined.</summary>
+    private static (bool Found, object? Value) Attribute(object? item, string path)
+    {
+        object? current = item;
+        foreach (string segment in path.Split('.'))
+        {
+            if (current is Dictionary<string, object?> map && map.TryGetValue(segment, out object? next)) current = next;
+            else if (current is List<object?> list && int.TryParse(segment, System.Globalization.NumberStyles.None, CultureInfo.InvariantCulture, out int index) && index < list.Count) current = list[index];
+            else return (false, null);
+        }
+        return (true, current);
+    }
+
+    /// <summary><c>selectattr(attribute[, test[, argument]])</c> and <c>rejectattr</c>: the items whose attribute passes the test (truthy when none is named).</summary>
+    private object? SelectAttribute(object? v, JinjaEngine.Scope scope, bool keep)
+    {
+        (List<object?> positional, _) = Evaluate(scope);
+        if (positional.Count == 0) throw new FormatException($"Jinja '{(keep ? "selectattr" : "rejectattr")}' needs an attribute name.");
+        string attribute = Values.ToStr(positional[0]);
+        string? test = positional.Count > 1 ? Values.ToStr(positional[1]) : null;
+        object? argument = positional.Count > 2 ? positional[2] : null;
+        List<object?> result = [];
+        foreach (object? item in Values.AsList(v))
+        {
+            (bool found, object? value) = Attribute(item, attribute);
+            bool passes = test is null ? found && Values.Truthy(value) : RunTest(test, found, value, argument);
+            if (passes == keep) result.Add(item);
+        }
+        return result;
+    }
+
+    private static bool RunTest(string test, bool found, object? value, object? argument) => test switch
+    {
+        "defined" => found,
+        "undefined" => !found,
+        "none" => found && value is null,
+        "string" => found && value is string,
+        "mapping" => found && value is Dictionary<string, object?>,
+        "number" => found && Values.IsNum(value),
+        "boolean" => found && value is bool,
+        "sequence" => found && value is List<object?> or string,
+        "iterable" => found && value is System.Collections.IEnumerable,
+        "true" => found && value is true,
+        "false" => found && value is false,
+        "eq" or "equalto" or "==" => found && Values.Eq(value, argument),
+        "ne" or "!=" => !found || !Values.Eq(value, argument),
+        "in" => found && Values.In(value, argument),
+        "lt" or "lessthan" or "<" => found && Compare(value, argument) < 0,
+        "le" or "<=" => found && Compare(value, argument) <= 0,
+        "gt" or "greaterthan" or ">" => found && Compare(value, argument) > 0,
+        "ge" or ">=" => found && Compare(value, argument) >= 0,
+        _ => throw new NotSupportedException($"Jinja test '{test}' in selectattr/rejectattr"),
+    };
+
+    private static int Compare(object? a, object? b) => Values.IsNum(a) && Values.IsNum(b) ? Values.ToD(a).CompareTo(Values.ToD(b)) : string.CompareOrdinal(Values.ToStr(a), Values.ToStr(b));
+
+    /// <summary><c>map(attribute='name'[, default=...])</c>, or <c>map('filter', args...)</c>: each item's attribute, or each item through the named filter.</summary>
+    private object? Map(object? v, JinjaEngine.Scope scope)
+    {
+        (List<object?> positional, Dictionary<string, object?> named) = Evaluate(scope);
+        List<object?> items = Values.AsList(v);
+        if (named.TryGetValue("attribute", out object? attribute))
+        {
+            bool hasDefault = named.TryGetValue("default", out object? fallback);
+            string path = Values.ToStr(attribute);
+            return items.Select(item => Attribute(item, path) is (true, var found) ? found : hasDefault ? fallback : null).ToList();
+        }
+        if (positional.Count == 0) throw new FormatException("Jinja 'map' needs an attribute= or a filter name.");
+        string filter = Values.ToStr(positional[0]);
+        List<Expr> rest = [.. positional.Skip(1).Select(static p => (Expr)new LiteralExpr(p))];
+        return items.Select(item => new FilterExpr(new LiteralExpr(item), filter, rest).Eval(scope)).ToList();
+    }
+
+    /// <summary><c>unique([case_sensitive=False][, attribute=...])</c>: the first of each distinct value, in order; strings compare without regard to case unless asked.</summary>
+    private object? Unique(object? v, JinjaEngine.Scope scope)
+    {
+        (_, Dictionary<string, object?> named) = Evaluate(scope);
+        bool caseSensitive = named.TryGetValue("case_sensitive", out object? cs) && Values.Truthy(cs);
+        string? attribute = named.TryGetValue("attribute", out object? attr) && attr is not null ? Values.ToStr(attr) : null;
+        List<object?> seen = [], result = [];
+        foreach (object? item in Values.AsList(v))
+        {
+            object? key = attribute is null ? item : Attribute(item, attribute).Value;
+            if (!caseSensitive && key is string text) key = text.ToLowerInvariant();
+            if (seen.Any(existing => Values.Eq(existing, key))) continue;
+            seen.Add(key);
+            result.Add(item);
+        }
+        return result;
     }
 
     /// <summary>Jinja's <c>replace(old, new[, count])</c>: every occurrence, or only the first <c>count</c> when given (Python <c>str.replace</c>).</summary>
@@ -403,6 +610,16 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
         }
         return sb.Append(s, at, s.Length - at).ToString();
     }
+}
+
+/// <summary>A <c>**mapping</c> argument in a call: the mapping's keys are keyword arguments. It evaluates to the mapping.</summary>
+internal sealed class SpreadArgExpr(Expr value) : Expr
+{
+    public override IEnumerable<Expr> Children => [value];
+
+    public Expr Value => value;
+
+    public override object? Eval(JinjaEngine.Scope scope) => value.Eval(scope);
 }
 
 /// <summary>A keyword argument <c>name=value</c> in a call; evaluates to its value so positional consumers work, while <see cref="CallExpr"/> for <c>namespace(...)</c> inspects the name.</summary>
@@ -465,6 +682,7 @@ internal sealed class CallExpr(Expr callee, List<Expr> args) : Expr
                 foreach (Expr a in args)
                 {
                     if (a is NamedArgExpr na) named[na.Name] = na.Value.Eval(scope);
+                    else if (a is SpreadArgExpr spread) Spread(spread, scope, named);
                     else positional.Add(a.Eval(scope));
                 }
                 return macro.Invoke(positional, named, scope);
@@ -477,8 +695,23 @@ internal sealed class CallExpr(Expr callee, List<Expr> args) : Expr
                 {
                     Dictionary<string, object?> ns = new();
                     foreach (Expr a in args)
+                    {
                         if (a is NamedArgExpr na) ns[na.Name] = na.Value.Eval(scope);
+                        else if (a is SpreadArgExpr spread) Spread(spread, scope, ns);
+                    }
                     return ns;
+                }
+                case "dict":
+                {
+                    // Python's dict(mapping_or_pairs, **overrides): a new mapping, the positional argument's entries first, then the keywords.
+                    Dictionary<string, object?> made = new(StringComparer.Ordinal);
+                    foreach (Expr a in args)
+                    {
+                        if (a is NamedArgExpr na) made[na.Name] = na.Value.Eval(scope);
+                        else if (a is SpreadArgExpr spread) Spread(spread, scope, made);
+                        else CopyInto(a.Eval(scope), made);
+                    }
+                    return made;
                 }
                 case "strftime_now":
                     // Date-string helper used in some default system prompts; value is not load-bearing.
@@ -499,6 +732,32 @@ internal sealed class CallExpr(Expr callee, List<Expr> args) : Expr
             }
         }
         throw new NotSupportedException("Unsupported Jinja call expression.");
+    }
+
+    private static void Spread(SpreadArgExpr spread, JinjaEngine.Scope scope, Dictionary<string, object?> into)
+    {
+        if (spread.Value.Eval(scope) is not Dictionary<string, object?> map) throw new InvalidOperationException("Jinja '**' needs a mapping.");
+        foreach (KeyValuePair<string, object?> kv in map) into[kv.Key] = kv.Value;
+    }
+
+    /// <summary>The positional argument of <c>dict(...)</c>: a mapping, or a list of key/value pairs.</summary>
+    private static void CopyInto(object? source, Dictionary<string, object?> into)
+    {
+        switch (source)
+        {
+            case null: break;
+            case Dictionary<string, object?> map:
+                foreach (KeyValuePair<string, object?> kv in map) into[kv.Key] = kv.Value;
+                break;
+            case List<object?> pairs:
+                foreach (object? pair in pairs)
+                {
+                    if (pair is not List<object?> { Count: 2 } kv) throw new InvalidOperationException("Jinja 'dict' needs a mapping or a list of key/value pairs.");
+                    into[Values.ToStr(kv[0])] = kv[1];
+                }
+                break;
+            default: throw new InvalidOperationException("Jinja 'dict' needs a mapping or a list of key/value pairs.");
+        }
     }
 
     private static List<object?> SplitString(string s, object? sep)
@@ -692,6 +951,8 @@ internal static class ExprParser
         if (t.TrySymbol(")")) return args;
         do
         {
+            // Mapping spread: **expr contributes every key of the mapping as a keyword argument.
+            if (t.TrySymbol("**")) { args.Add(new SpreadArgExpr(ParseTernary(t))); continue; }
             // Keyword argument: ident '=' expr (but not '==', which is a comparison).
             int save = t.Save();
             if (t.TryReadIdent(out string name) && !t.PeekSymbol("==") && t.TrySymbol("="))

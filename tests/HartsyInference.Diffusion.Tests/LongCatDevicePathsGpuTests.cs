@@ -13,8 +13,10 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The LongCat paths on CUDA and Vulkan against the CPU backend, on the tiny config: the same weights and inputs, and the same final
 /// latent within <see cref="Bound"/>. Covered: the uncached avatar modes, the row-tiled self-attention projection and FFN, the offloaded
-/// key and value cache, the gated distillation LoRA and the two-LoRA mix, and (Vulkan only; CUDA has <see cref="LongCatCudaParityTests"/>) the
-/// cached video and avatar loops. CUDA runs under <see cref="ExactGemmScope"/>. Skipped where the device does not open.</summary>
+/// key and value cache, the gated distillation LoRA and the two-LoRA mix (factors copied, and borrowed from the file as the recipes
+/// attach them), the multi-speaker loops (uncached, cached and offloaded cache), and
+/// (Vulkan only; CUDA has <see cref="LongCatCudaParityTests"/>) the cached video and avatar loops. CUDA runs under <see cref="ExactGemmScope"/>.
+/// Skipped where the device does not open.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
 {
@@ -50,6 +52,12 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
     [VulkanDeviceFact]
     public void Vulkan_GatedDistillationLoras_MatchTheCpu() => GatedLoras(Device.Vulkan);
 
+    [CudaDeviceFact]
+    public void Cuda_MultiSpeakerLoops_MatchTheCpu() => MultiSpeaker(Device.Cuda);
+
+    [VulkanDeviceFact]
+    public void Vulkan_MultiSpeakerLoops_MatchTheCpu() => MultiSpeaker(Device.Vulkan);
+
     [VulkanDeviceFact]
     public void Vulkan_CachedVideoAndAvatarLoops_MatchTheCpu()
     {
@@ -78,6 +86,23 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
             reference: backend => RunAvatar(backend, config, weights, LongCatAvatarMode.Avc, cached: true),
             onDevice: backend => RunAvatar(backend, config, weights, LongCatAvatarMode.Avc, cached: true, offload: true)));
 
+    private void MultiSpeaker(Device device) => WithWeights(LongCatTestData.TinyAvatar, avatar: true, (config, weights) =>
+    {
+        // Two speakers and a silent track over the 2 x 2 token grid: one region each, and one silent person.
+        LongCatSpeakers speakers = new(3, 4, Height / 2, Width / 2, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        foreach ((LongCatAvatarMode mode, bool cached, bool offload) in new[]
+        {
+            (LongCatAvatarMode.Ai2v, false, false), (LongCatAvatarMode.Avc, false, false), (LongCatAvatarMode.Avc, true, false),
+            (LongCatAvatarMode.Avc, true, true),
+        })
+        {
+            // The reference side holds the cache on the CPU either way; the device side stages it block by block when offloaded.
+            Compare(device, $"speakers {mode}{(cached ? offload ? " offloaded" : " cached" : "")}",
+                reference: backend => RunAvatar(backend, config, weights, mode, cached, speakers: speakers),
+                onDevice: backend => RunAvatar(backend, config, weights, mode, cached, offload: offload, speakers: speakers));
+        }
+    });
+
     private void GatedLoras(Device device) => WithWeights(LongCatTestData.TinyAvatar, avatar: true, (config, weights) =>
     {
         string directory = Path.Combine(Path.GetTempPath(), "longcat-device-lora-" + Guid.NewGuid().ToString("N"));
@@ -86,10 +111,10 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
         {
             using LongCatLoraFixture dmd = new(Path.Combine(directory, "dmd.safetensors"), config, 17);
             using LongCatLoraFixture opsd = new(Path.Combine(directory, "opsd.safetensors"), config, 19);
-            foreach (bool mixed in new[] { false, true })
+            foreach ((bool mixed, bool borrow) in new[] { (false, false), (true, false), (false, true), (true, true) })
             {
-                string label = mixed ? "two-LoRA mix" : "gated DMD";
-                Compare(device, label, backend => RunDistilled(backend, config, weights, dmd.Path, mixed ? opsd.Path : null));
+                string label = (mixed ? "two-LoRA mix" : "gated DMD") + (borrow ? ", borrowed factors" : "");
+                Compare(device, label, backend => RunDistilled(backend, config, weights, dmd.Path, mixed ? opsd.Path : null, borrow: borrow));
                 // The adapters reach the result: the same run with nothing attached to the gates differs.
                 using CpuBackend cpu = new();
                 float[] with = RunDistilled(cpu, config, weights, dmd.Path, mixed ? opsd.Path : null);
@@ -155,7 +180,8 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
 
     /// <summary>One avatar segment: the three-pass guidance on the linear schedule, or the distilled 8-step path when gates are given.</summary>
     private static float[] RunAvatar(IBackend backend, LongCatConfig config, Dictionary<string, Tensor> weights, LongCatAvatarMode mode, bool cached,
-        bool offload = false, int? tileRows = null, AdjunctGate? gate = null, LongCatAvatarLoraSchedule? mix = null)
+        bool offload = false, int? tileRows = null, AdjunctGate? gate = null, LongCatAvatarLoraSchedule? mix = null,
+        LongCatSpeakers? speakers = null)
     {
         int cond = mode switch { LongCatAvatarMode.At2v => 0, LongCatAvatarMode.Ai2v => 1, _ => 2 };
         bool distilled = gate is not null || mix is not null;
@@ -163,7 +189,7 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
         LongCatPrompt positive = Prompt(rng, config), negative = Prompt(rng, config);
         float[] noise = LongCatTestData.RandomValues(rng, config.InChannels * Frames * Hw);
         float[]? condLatents = cond == 0 ? null : LongCatTestData.RandomValues(rng, config.InChannels * cond * Hw);
-        float[] audio = LongCatTestData.RandomValues(rng, Frames * config.AudioContextTokens * config.AudioOutputDim);
+        float[] audio = LongCatTestData.RandomValues(rng, Frames * (speakers?.Tracks ?? 1) * config.AudioContextTokens * config.AudioOutputDim);
         float[] unconditionalAudio = LongCatTestData.RandomValues(rng, audio.Length);
         using LongCatTransformer transformer = new(config);
         transformer.LoadWeights(weights);
@@ -179,14 +205,15 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
         LongCatAvatarRun run = new(config.InChannels, Frames, Height, Width, noise, positive, negative, audio,
             distilled ? null : unconditionalAudio, distilled ? DistillSteps : Steps,
             distilled ? LongCatAvatarSchedule.Kind.Distill8 : LongCatAvatarSchedule.Kind.Linear, 7f, distilled ? 1f : 2f, distilled ? 1f : 1.5f,
-            mode, cond, condLatents, UseKvCache: cached, LoraGate: gate, OffloadKv: offload, LoraMix: mix);
+            mode, cond, condLatents, UseKvCache: cached, LoraGate: gate, OffloadKv: offload, LoraMix: mix, Speakers: speakers);
         return new LongCatAvatarPipeline(backend, transformer).Denoise(run).Latents;
     }
 
     /// <summary>The distilled run with its LoRA files attached as gated adapters: the DMD gate alone, or the two-LoRA mix when
-    /// <paramref name="opsdPath"/> is given or <paramref name="mixedWithoutFiles"/> is set. A null path attaches nothing to that gate.</summary>
+    /// <paramref name="opsdPath"/> is given or <paramref name="mixedWithoutFiles"/> is set. A null path attaches nothing to that gate.
+    /// <paramref name="borrow"/> attaches the files' factors as views of the files.</summary>
     private static float[] RunDistilled(IBackend backend, LongCatConfig config, Dictionary<string, Tensor> weights, string? dmdPath,
-        string? opsdPath, bool mixedWithoutFiles = false)
+        string? opsdPath, bool mixedWithoutFiles = false, bool borrow = false)
     {
         AdjunctGate dmdGate = new(), opsdGate = new();
         using LoraFile? dmd = dmdPath is null ? null : LoraFile.Load(dmdPath);
@@ -194,9 +221,9 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
         using LoraStack stack = new();
         Dictionary<string, Tensor> patched = new(weights, StringComparer.Ordinal);
         if (dmd is not null)
-            stack.AddGated(dmd, dmdGate);
+            stack.AddGated(dmd, dmdGate, borrowFactors: borrow);
         if (opsd is not null)
-            stack.AddGated(opsd, opsdGate);
+            stack.AddGated(opsd, opsdGate, borrowFactors: borrow);
         if (dmd is not null || opsd is not null)
             stack.ApplyTo(patched, LoraTarget.Transformer, backend);
         bool mixed = opsdPath is not null || mixedWithoutFiles;

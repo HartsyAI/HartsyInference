@@ -72,6 +72,9 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         _txtFfn = new SwiGluFfn(hiddenSize, mlpDim);
     }
 
+    /// <summary>Whether the joint and window attention may narrow to F16. True by default for the DiTs that share this block; the MovieRoll DiT sets it false. Read when the attention is built, in LoadWeights.</summary>
+    internal bool AllowF16Attention { get; set; } = true;
+
     /// <summary>Loads weights using diffusers naming under <c>transformer_blocks.{i}.*</c>. Modulation linears project temb to <c>6 * hidden</c>; attention is bias=True; QK-norm is RMSNorm; FFNs are GELU(approximate) with <c>ff.net.0.proj</c> + <c>ff.net.2</c> naming.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix)
     {
@@ -124,14 +127,14 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         _attention = new JointAttention(
             new JointAttentionConfig
             {
-                Heads = _numHeads, HeadDim = _headDim, ConcatOrder = [0, 1], AllowF16 = true,
+                Heads = _numHeads, HeadDim = _headDim, ConcatOrder = [0, 1], AllowF16 = AllowF16Attention,
                 TokenMajorRoute = AttentionRoute.TokenMajor, HeadMajorForSage = true,
             },
             [_imgAttn, _txtAttn]);
         // AllowF16 as the joint layer: the QK RMS norm bounds the scores, so the window attention may narrow to F16 too.
         _windowAttend = new AttentionLayer(new AttentionLayerConfig
         {
-            Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, AllowF16 = true,
+            Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, AllowF16 = AllowF16Attention,
             TokenMajorRoute = AttentionRoute.TokenMajor, HeadMajorForSage = true,
         });
     }
@@ -366,6 +369,20 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
     public MovieRollWindowOutput ForwardWindow(IBackend backend, Tensor image, Tensor? text, Tensor? txtTemb, Tensor frameTemb,
         TokenSegmentLayout layout, HunyuanImageRope rope, float[] positions, Tensor? cacheKeys, Tensor? cacheValues, bool returnKv)
     {
+        if ((cacheKeys is null) != (cacheValues is null))
+            throw new ArgumentException("The cache's keys and values come together.", nameof(cacheKeys));
+        KvHistory? whole = cacheKeys is null ? null : new KvHistory(cacheKeys, cacheValues, null, null, cacheKeys.Shape.Rank == 4 ? cacheKeys.Shape[1] : 0);
+        return ForwardWindow(backend, image, text, txtTemb, frameTemb, layout, rope, positions, whole, returnKv);
+    }
+
+    /// <summary>The window of <see cref="ForwardWindow(IBackend, Tensor, Tensor?, Tensor?, Tensor, TokenSegmentLayout, HunyuanImageRope, float[], Tensor?, Tensor?, bool)"/>
+    /// over a cache history that may be stored in F16: each F16 chunk is widened to F32 into its place in the joined keys and values, so the history is read once
+    /// (the join the F32 path makes already) and no F32 copy of it exists beside the join.</summary>
+    public MovieRollWindowOutput ForwardWindow(IBackend backend, Tensor image, Tensor? text, Tensor? txtTemb, Tensor frameTemb,
+        TokenSegmentLayout layout, HunyuanImageRope rope, float[] positions, KvHistory? history, bool returnKv)
+    {
+        Tensor? cacheKeys = history?.Keys, cacheValues = history?.Values;
+        IReadOnlyList<Tensor>? keyChunks = history?.KeyChunks, valueChunks = history?.ValueChunks;
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(image);
         ArgumentNullException.ThrowIfNull(frameTemb);
@@ -386,16 +403,32 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
             throw new ArgumentException("A denoising window takes its text stream; pass returnKv to encode a window without text.", nameof(text));
         if (text is not null && (text.Shape.Rank != 3 || text.Shape[0] != 1 || text.Shape[2] != _hiddenSize || text.DType != DType.F32))
             throw new ArgumentException($"The text stream is [1, St, {_hiddenSize}] F32; got {text.Shape} {text.DType}.", nameof(text));
-        if ((cacheKeys is null) != (cacheValues is null))
-            throw new ArgumentException("The cache's keys and values come together.", nameof(cacheKeys));
         int sc = 0;
         if (cacheKeys is not null && cacheValues is not null)
         {
             if (cacheKeys.Shape.Rank != 4 || cacheKeys.Shape[0] != 1 || cacheKeys.Shape[2] != _numHeads || cacheKeys.Shape[3] != _headDim
                 || cacheKeys.DType != DType.F32 || !cacheValues.Shape.Equals(cacheKeys.Shape) || cacheValues.DType != DType.F32)
                 throw new ArgumentException($"The cache is [1, Sc, {_numHeads}, {_headDim}] F32 keys and values; got {cacheKeys.Shape} and {cacheValues.Shape}.",
-                    nameof(cacheKeys));
+                    nameof(history));
             sc = (int)cacheKeys.Shape[1];
+        }
+        else if (keyChunks is not null && valueChunks is not null)
+        {
+            if (keyChunks.Count != valueChunks.Count)
+                throw new ArgumentException("The cache's key and value chunks come together.", nameof(history));
+            for (int i = 0; i < keyChunks.Count; i++)
+            {
+                Tensor k = keyChunks[i], v = valueChunks[i];
+                if (k.Shape.Rank != 4 || k.Shape[0] != 1 || k.Shape[2] != _numHeads || k.Shape[3] != _headDim
+                    || k.DType != DType.F16 || !v.Shape.Equals(k.Shape) || v.DType != DType.F16)
+                    throw new ArgumentException($"A cache chunk is [1, tokens, {_numHeads}, {_headDim}] F16 keys and values; got {k.Shape} {k.DType} and {v.Shape} {v.DType}.",
+                        nameof(history));
+                sc = checked(sc + (int)k.Shape[1]);
+            }
+        }
+        else if (history is not null && (keyChunks is not null || cacheKeys is not null))
+        {
+            throw new ArgumentException("The cache's keys and values come together.", nameof(history));
         }
         int axes = rope.AxesDim.Length;
         if (positions.Length != checked((sc + sw) * axes))
@@ -445,36 +478,51 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
                 imgK = ConcatTokens(backend, cacheKeys, imgK!, sc + sw, headOwned: false);
                 imgV = ConcatTokens(backend, cacheValues, imgV!, sc + sw, headOwned: false);
             }
+            else if (keyChunks is not null && valueChunks is not null && sc > 0)
+            {
+                imgK = JoinNarrowedHistory(backend, keyChunks, imgK!, sc + sw);
+                imgV = JoinNarrowedHistory(backend, valueChunks, imgV!, sc + sw);
+            }
             // Separate slots: the query and key tables keep their own signatures, so every block of this window reuses them.
             rope.RotateRows(backend, imgQ!, positions.AsSpan(sc * axes), sw, _numHeads, slot: 0);
             rope.RotateRows(backend, imgK!, positions, sc + sw, _numHeads, slot: 1);
 
-            // Joint attention over [cache, window] keys and [window, text] queries; the text rows attend over everything. Each operand stays
-            // tracked by the finally until the attention call takes it, so a throw before that disposes it exactly once.
-            attendQ = imgQ; attendK = imgK; attendV = imgV;
-            imgQ = imgK = imgV = null;
-            if (!returnKv)
+            // Joint attention. With no cache (and for an encode, which has no text) one attention covers [window, text] queries over [window, text] keys.
+            // With a cache the image rows attend [cache, window, text] but the TEXT rows attend only [window, text], never the cache: MovieRoll's inference
+            // attention (chunk_inference_attention) keeps the prompt independent of the visual history ("text does not see cond"). Letting the text rows see the
+            // cache changes the text stream, which every later block's image attention reads, and the change grows with the cache.
+            if (!returnKv && sc > 0)
             {
-                attendQ = ConcatTokens(backend, attendQ!, txtQ!, total);
-                txtQ = null;
-                attendK = ConcatTokens(backend, attendK!, txtK!, total + sc);
-                txtK = null;
-                attendV = ConcatTokens(backend, attendV!, txtV!, total + sc);
-                txtV = null;
+                (imgAttended, txtAttended) = AttendWithCache(backend, ref imgQ, ref imgK, ref imgV, ref txtQ, ref txtK, ref txtV, sc, sw, st);
             }
-            TensorShape flatShape = new(1, total, _hiddenSize);
-            attended = _windowAttend.Attend(backend, attendQ!, attendK!, attendV!, flatShape, default(AttentionCallContext));
-            attendQ = attendK = attendV = null;   // Attend took the operands
+            else
+            {
+                // Each operand stays tracked by the finally until the attention call takes it, so a throw before that disposes it exactly once.
+                attendQ = imgQ; attendK = imgK; attendV = imgV;
+                imgQ = imgK = imgV = null;
+                if (!returnKv)
+                {
+                    attendQ = ConcatTokens(backend, attendQ!, txtQ!, total);
+                    txtQ = null;
+                    attendK = ConcatTokens(backend, attendK!, txtK!, total + sc);
+                    txtK = null;
+                    attendV = ConcatTokens(backend, attendV!, txtV!, total + sc);
+                    txtV = null;
+                }
+                TensorShape flatShape = new(1, total, _hiddenSize);
+                attended = _windowAttend.Attend(backend, attendQ!, attendK!, attendV!, flatShape, default(AttentionCallContext));
+                attendQ = attendK = attendV = null;   // Attend took the operands
 
-            imgAttended = new Tensor(new TensorShape(1, sw, _hiddenSize), DType.F32);
-            JointAttention.SplitRows(backend, imgAttended, attended, 1, total, 0);
-            if (!returnKv)
-            {
-                txtAttended = new Tensor(txtShape, DType.F32);
-                JointAttention.SplitRows(backend, txtAttended, attended, 1, total, sw);
+                imgAttended = new Tensor(new TensorShape(1, sw, _hiddenSize), DType.F32);
+                JointAttention.SplitRows(backend, imgAttended, attended, 1, total, 0);
+                if (!returnKv)
+                {
+                    txtAttended = new Tensor(txtShape, DType.F32);
+                    JointAttention.SplitRows(backend, txtAttended, attended, 1, total, sw);
+                }
+                attended.Dispose();
+                attended = null;
             }
-            attended.Dispose();
-            attended = null;
 
             // The post-attention sub-blocks are shared with the other entry points. An encode pass has no text stream and returns the window's K and V.
             (Tensor imgFinal, Tensor? txtFinal) = FinishBlock(backend, StreamAdaLN.Segments(attnMod!, ffnMod!), image, imgAttended!,
@@ -572,6 +620,71 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         }
     }
 
+    /// <summary>The attention of a window with a cache and a text stream: the image rows (<paramref name="imgQ"/>, the window) over [cache, window, text] keys and values, and the text rows over
+    /// [window, text] only. <paramref name="imgK"/> and <paramref name="imgV"/> are the roped cache-plus-window rows; the window's own rows are their last <paramref name="sw"/>. Every operand is
+    /// consumed (and the refs nulled) as it is taken, so the caller's finally disposes only what is left on a throw.</summary>
+    private (Tensor ImgAttended, Tensor TxtAttended) AttendWithCache(IBackend backend, ref Tensor? imgQ, ref Tensor? imgK, ref Tensor? imgV, ref Tensor? txtQ, ref Tensor? txtK, ref Tensor? txtV,
+        int sc, int sw, int st)
+    {
+        AttentionLayer attend = _windowAttend ?? throw new InvalidOperationException("LoadWeights before ForwardWindow.");
+        Tensor? winK = null, winV = null, txtKCopy = null, txtVCopy = null, kImg = null, vImg = null, kTxt = null, vTxt = null, imgAttended = null;
+        try
+        {
+            // The text rows' keys and values: the window's rows (slice copies, before the joined tensors are consumed) and the text, in that order.
+            winK = new Tensor(new TensorShape(1, sw, _numHeads, _headDim), DType.F32);
+            winV = new Tensor(new TensorShape(1, sw, _numHeads, _headDim), DType.F32);
+            StridedCopies.SliceAxis(backend, winK, imgK!, 1, sc, sw);
+            StridedCopies.SliceAxis(backend, winV, imgV!, 1, sc, sw);
+            Tensor textK = txtK!, textV = txtV!;
+            txtKCopy = new Tensor(textK.Shape, DType.F32);
+            txtVCopy = new Tensor(textV.Shape, DType.F32);
+            StridedCopies.SliceAxis(backend, txtKCopy, textK, 1, 0, st);
+            StridedCopies.SliceAxis(backend, txtVCopy, textV, 1, 0, st);
+
+            // The text rows first, so their operands (a window of K and V and the text's) are gone before the image rows' joined [cache, window, text] keys and values exist: the two
+            // sets never coexist, which keeps the transient beside the joins at about one and a half window frame-layers (see MovieRollMemoryPlan).
+            kTxt = ConcatTokens(backend, winK, txtKCopy, sw + st);
+            winK = null; txtKCopy = null;
+            vTxt = ConcatTokens(backend, winV, txtVCopy, sw + st);
+            winV = null; txtVCopy = null;
+            Tensor tq = txtQ!, tk = kTxt!, tv = vTxt!;
+            txtQ = null; kTxt = vTxt = null;   // Attend takes the operands
+            Tensor txtAttended = attend.Attend(backend, tq, tk, tv, new TensorShape(1, st, _hiddenSize), default(AttentionCallContext));
+            try
+            {
+                kImg = ConcatTokens(backend, imgK!, textK, sc + sw + st);
+                imgK = null; txtK = null;
+                vImg = ConcatTokens(backend, imgV!, textV, sc + sw + st);
+                imgV = null; txtV = null;
+                Tensor q = imgQ!;
+                imgQ = null;
+                Tensor k = kImg!, v = vImg!;
+                kImg = vImg = null;   // Attend takes the operands
+                imgAttended = attend.Attend(backend, q, k, v, new TensorShape(1, sw, _hiddenSize), default(AttentionCallContext));
+            }
+            catch
+            {
+                txtAttended.Dispose();
+                throw;
+            }
+            Tensor result = imgAttended!;
+            imgAttended = null;
+            return (result, txtAttended);
+        }
+        finally
+        {
+            winK?.Dispose();
+            winV?.Dispose();
+            txtKCopy?.Dispose();
+            txtVCopy?.Dispose();
+            kImg?.Dispose();
+            vImg?.Dispose();
+            kTxt?.Dispose();
+            vTxt?.Dispose();
+            imgAttended?.Dispose();
+        }
+    }
+
     /// <summary>Concatenates two token-major <c>[1, S, heads, D]</c> operands along the token axis into a new <c>[1, totalTokens, heads, D]</c>.
     /// <paramref name="tail"/> is always disposed (also when the concatenation throws); <paramref name="head"/> is disposed only when
     /// <paramref name="headOwned"/> is set, since the cache's tensors belong to the caller.</summary>
@@ -587,6 +700,42 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         {
             if (headOwned) head.Dispose();
             tail.Dispose();
+        }
+    }
+
+    /// <summary>The F32 keys or values of a cache stored in F16 followed by <paramref name="tail"/>: each chunk is widened to F32 (<c>CastToF32</c>, one fast kernel) and the widened chunks and the tail
+    /// are joined with one <c>Concat</c>, the primitive the F32 path joins its history with. The widened chunks exist together for the call (one operand's history in F32, in turn K then V); a
+    /// scatter into a fresh output was tried first and was slow: <c>CopyStrided</c> into part of an output that has no device buffer yet uploads the output's host buffer (zeros) before the
+    /// first scatter, once per join, 54 layers x K and V x every pass (<c>CudaBackend.RunLayout</c>, <c>fresh: false</c>). The tail is released.</summary>
+    private Tensor JoinNarrowedHistory(IBackend backend, IReadOnlyList<Tensor> chunks, Tensor tail, int totalTokens)
+    {
+        List<Tensor> parts = new(chunks.Count + 1);
+        try
+        {
+            foreach (Tensor chunk in chunks)
+            {
+                Tensor wide = new(chunk.Shape, DType.F32);
+                parts.Add(wide);
+                backend.CastToF32(wide, chunk);
+            }
+            parts.Add(tail);
+            Tensor joined = new(new TensorShape(1, totalTokens, _numHeads, _headDim), DType.F32);
+            try
+            {
+                backend.Concat(joined, parts.ToArray(), 1);
+            }
+            catch
+            {
+                joined.Dispose();
+                throw;
+            }
+            return joined;
+        }
+        finally
+        {
+            // The widened chunks and the tail (appended last, so also released here when the widening failed before it was appended).
+            foreach (Tensor part in parts) part.Dispose();
+            if (!parts.Contains(tail)) tail.Dispose();
         }
     }
 

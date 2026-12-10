@@ -1,5 +1,7 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -130,7 +132,10 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
 
         long scratchElements = 0;
         foreach (LanguageBlock b in _blocks)
+        {
             scratchElements = Math.Max(scratchElements, b.DequantScratchElements);
+            TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(b.EnumerateWeights());
+        }
         _dequantScratchElements = scratchElements;
 
         LanguageBlock first = _blocks[0];
@@ -160,11 +165,19 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         {
             throw new InvalidOperationException("The checkpoint has no 'visual.*' tower, so it encodes no images.");
         }
-        Qwen3VlImageProcessor processor = new Qwen3VlImageProcessor(_visionConfig, MinPixels, MaxPixels,
+        return VisionTokenCount(_visionConfig, height, width);
+    }
+
+    /// <summary>The same count for a given tower configuration, with no weights loaded — what a pre-flight that sizes
+    /// the presentation ahead of the encoder needs.</summary>
+    public static int VisionTokenCount(Qwen3VlVisionConfig visionConfig, int height, int width)
+    {
+        ArgumentNullException.ThrowIfNull(visionConfig);
+        Qwen3VlImageProcessor processor = new Qwen3VlImageProcessor(visionConfig, MinPixels, MaxPixels,
             imageMean: NormalizationMean, imageStd: NormalizationStd);
         (int dstH, int dstW) = processor.SmartResize(height, width);
-        return MiniMaxH3TextEncoding.MergedTokenCount(dstH / _visionConfig.PatchSize, dstW / _visionConfig.PatchSize,
-            _visionConfig.SpatialMergeSize);
+        return MiniMaxH3TextEncoding.MergedTokenCount(dstH / visionConfig.PatchSize, dstW / visionConfig.PatchSize,
+            visionConfig.SpatialMergeSize);
     }
 
     /// <summary>Tokenizes <paramref name="prompt"/> with H3's presentation rules and encodes it.</summary>
@@ -178,12 +191,14 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
     /// <summary>Encodes an already-built presentation. <paramref name="referenceImages"/> carries one entry per spliced
     /// vision block in sequence order: an RGB <c>[3, H, W]</c> still, or a <c>[T, 3, H, W]</c> frame stack filling the
     /// temporal patch. Both are in <c>[0, 1]</c> and expand to the same token count at equal resolution.</summary>
+    /// <param name="cancel">Checked before the vision tower and before each language layer.</param>
     public Result Encode(IBackend backend, MiniMaxH3TextEncoding.Encoded presentation,
-        IReadOnlyList<Tensor>? referenceImages = null)
+        IReadOnlyList<Tensor>? referenceImages = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(presentation);
         ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         if (_embedWeight is null)
             throw new InvalidOperationException("MiniMaxH3TextEncoder.LoadWeights must run before Encode.");
 
@@ -194,18 +209,32 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         // One buffer for every quantized linear in the tower, instead of a host allocation per projection per layer.
         Tensor? dequantScratch = _dequantScratchElements > 0 ? Nvfp4Linear.CreateDequantScratch(_dequantScratchElements)
             : null;
+        Tensor? ropeCos = null;
+        Tensor? ropeSin = null;
         try
         {
             bool[] visualMask = new bool[seqLen];
             for (int s = 0; s < seqLen; s++) visualMask[s] = tokenIds[s] == _imageTokenId;
             if (visionOut.Length > 0) SpliceVisionTokens(hidden, visionOut, visualMask, seqLen);
 
-            (int[] posT, int[] posH, int[] posW) = BuildRopeIndex(tokenIds, visionOut);
-            (float[] cos, float[] sin) = BuildInterleavedMropeTable(posT, posH, posW);
+            // One full-width table pair per encode, copied to the backend once and shared by every layer.
+            (Tensor hostCos, Tensor hostSin) = BuildRopeTables(tokenIds, _imageTokenId, ImageGrids(visionOut),
+                _headDim, _ropeTheta, _mropeSection);
+            try
+            {
+                ropeCos = TextEncoderTensorHelpers.MakeResidentCopy(backend, hostCos);
+            }
+            catch
+            {
+                hostSin.Dispose();
+                throw;
+            }
+            ropeSin = TextEncoderTensorHelpers.MakeResidentCopy(backend, hostSin);
 
             for (int i = 0; i < _blocks.Count; i++)
             {
-                Tensor next = _blocks[i].Forward(backend, hidden, cos, sin, seqLen, this, dequantScratch);
+                cancel.ThrowIfCancellationRequested();
+                Tensor next = _blocks[i].Forward(backend, hidden, ropeCos, ropeSin, seqLen, this, dequantScratch);
                 hidden.Dispose();
                 hidden = next;
                 if (visionOut.Length > 0 && i < visionOut[0].Output.DeepstackFeatures.Length)
@@ -230,6 +259,8 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         finally
         {
             dequantScratch?.Dispose();
+            ropeCos?.Dispose();
+            ropeSin?.Dispose();
             hidden.Dispose();
             foreach (VisionResult vr in visionOut)
             {
@@ -247,6 +278,20 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             foreach (Tensor w in block.EnumerateWeights())
                 yield return w;
         if (_vision is not null)
+            foreach (Tensor w in _vision.EnumerateWeights())
+                yield return w;
+    }
+
+    /// <summary>The weights an encode reads on the device, for a preload: the language blocks, and the vision tower when
+    /// <paramref name="vision"/> is set. The embedding table is left out: <see cref="LookupEmbeddings"/> gathers its rows on
+    /// the host and no device op reads it, so making it resident only moved the whole table (3.1 GB at F32) across the bus
+    /// and held that much device memory through the encode. A text-only encode never runs the vision tower.</summary>
+    public IEnumerable<Tensor> EnumerateDeviceWeights(bool vision)
+    {
+        foreach (LanguageBlock block in _blocks)
+            foreach (Tensor w in block.EnumerateWeights())
+                yield return w;
+        if (vision && _vision is not null)
             foreach (Tensor w in _vision.EnumerateWeights())
                 yield return w;
     }
@@ -341,6 +386,8 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             Tensor input = referenceImages![i];
             (Tensor pix, int gt, int gh, int gw) = input.Shape.Rank == 4 ? processor.Preprocess(FrameViews(input))
                 : processor.Preprocess(input);
+            // ImageGrids gives every block a temporal extent of 1; the processor's frame-count check guarantees it.
+            System.Diagnostics.Debug.Assert(gt == 1, $"Vision block {i} preprocessed to {gt} temporal patches; M-RoPE assumes 1.");
             outputs[i] = new VisionResult(_vision.Forward(backend, pix, gt, gh, gw), gh, gw);
             pix.Dispose();
             if (outputs[i].Output.NumMergedTokens != presentation.VisionBlockTokenCounts[i])
@@ -431,67 +478,34 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         }
     }
 
-    /// <summary>HF <c>get_rope_index</c>: text runs advance all three axes together, an image run takes
-    /// <c>(base, base + row, base + col)</c> and the base then advances by <c>max(rows, cols)</c>.</summary>
-    private (int[] T, int[] H, int[] W) BuildRopeIndex(int[] tokenIds, VisionResult[] visionOut)
+    /// <summary>The merged grid of each vision block, in sequence order. Its temporal extent is 1: a still preprocesses
+    /// to <c>gt = 1</c>, and <see cref="Qwen3VlImageProcessor"/> refuses a frame stack that is not exactly one temporal
+    /// patch, so a stack is <c>gt = 1</c> too (asserted in <see cref="RunVisionTower"/>).</summary>
+    private MRopeImageGrid[] ImageGrids(VisionResult[] visionOut)
     {
-        // TODO(mrope-shared): move onto Core.Rope.MRopePositions and MRopeTable (layouts pinned by MRopeTests).
-        int seqLen = tokenIds.Length;
-        int[] pt = new int[seqLen], ph = new int[seqLen], pw = new int[seqLen];
         int merge = _visionConfig?.SpatialMergeSize ?? 2;
-        int current = 0, imgIdx = 0, s = 0;
-        while (s < seqLen)
-        {
-            if (tokenIds[s] != _imageTokenId)
-            {
-                pt[s] = ph[s] = pw[s] = current;
-                current++;
-                s++;
-                continue;
-            }
-            VisionResult vr = visionOut[imgIdx];
-            int llmH = vr.GridH / merge;
-            int llmW = vr.GridW / merge;
-            int count = vr.Output.NumMergedTokens;
-            for (int i = 0; i < count; i++)
-            {
-                pt[s + i] = current;
-                ph[s + i] = current + (i / llmW) % llmH;
-                pw[s + i] = current + i % llmW;
-            }
-            current += Math.Max(llmH, llmW);
-            s += count;
-            imgIdx++;
-        }
-        return (pt, ph, pw);
+        MRopeImageGrid[] grids = new MRopeImageGrid[visionOut.Length];
+        for (int i = 0; i < visionOut.Length; i++)
+            grids[i] = new MRopeImageGrid(1, visionOut[i].GridH / merge, visionOut[i].GridW / merge);
+        return grids;
     }
 
-    /// <summary>Interleaved-M-RoPE split-half table sized <c>seqLen · headDim/2</c>: frequency <c>j</c> reads axis
-    /// <c>j % 3</c> inside the interleaved region and the temporal axis beyond it.</summary>
-    private (float[] Cos, float[] Sin) BuildInterleavedMropeTable(int[] pt, int[] ph, int[] pw)
+    /// <summary>Qwen3-VL's interleaved M-RoPE as host F32 rotate-half tables <c>[1, seqLen, headDim]</c> (caller owns):
+    /// HF <c>get_rope_index</c> positions (<see cref="MRopePositions"/>; text advances all three axes together, an image
+    /// run takes <c>(base, base + row, base + col)</c> and the base then advances by <c>max(rows, cols)</c>), and
+    /// frequency pair <c>j</c> reads axis <c>j % 3</c> inside the interleaved region and the temporal axis beyond it
+    /// (<see cref="MRopePairAxes"/>).</summary>
+    internal static (Tensor Cos, Tensor Sin) BuildRopeTables(int[] tokenIds, int imageTokenId,
+        ReadOnlySpan<MRopeImageGrid> grids, int headDim, float ropeTheta, int[] mropeSection)
     {
-        int seqLen = pt.Length;
-        int half = _headDim / 2;
+        int seqLen = tokenIds.Length;
+        int half = headDim / 2;
+        int[] positions = MRopePositions.Build(tokenIds, imageTokenId, grids, out _);
+        byte[] pairAxes = MRopePairAxes.Build(mropeSection, half, MRopeLayout.Interleaved);
         double[] invFreq = new double[half];
         for (int j = 0; j < half; j++)
-            invFreq[j] = 1.0 / Math.Pow(_ropeTheta, (double)(2 * j) / _headDim);
-        int interleavedLen = Math.Min(half, _mropeSection[1] * 3);
-
-        float[] cos = new float[(long)seqLen * half];
-        float[] sin = new float[(long)seqLen * half];
-        for (int s = 0; s < seqLen; s++)
-        {
-            long b = (long)s * half;
-            for (int j = 0; j < half; j++)
-            {
-                int axis = j < interleavedLen ? j % 3 : 0;
-                int pos = axis == 0 ? pt[s] : axis == 1 ? ph[s] : pw[s];
-                double angle = pos * invFreq[j];
-                cos[b + j] = (float)Math.Cos(angle);
-                sin[b + j] = (float)Math.Sin(angle);
-            }
-        }
-        return (cos, sin);
+            invFreq[j] = 1.0 / Math.Pow(ropeTheta, (double)(2 * j) / headDim);
+        return MRopeTable.BuildTensors(positions, seqLen, 0, seqLen, invFreq, 1.0, pairAxes, headDim, headDim);
     }
 
     private static IReadOnlyList<(int Start, int Stop, int Tag)> ToTupleRuns(
@@ -571,7 +585,7 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
                     yield return t;
         }
 
-        public Tensor Forward(IBackend backend, Tensor hidden, float[] ropeCos, float[] ropeSin,
+        public Tensor Forward(IBackend backend, Tensor hidden, Tensor ropeCos, Tensor ropeSin,
             int seqLen, MiniMaxH3TextEncoder owner, Tensor? dequantScratch)
         {
             int hiddenSize = owner._hiddenSize;
@@ -598,9 +612,9 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             Tensor qMh = new Tensor(queryHeadShape, DType.F32);
             Tensor kMh = new Tensor(kvHeadShape, DType.F32);
             Tensor vMh = new Tensor(kvHeadShape, DType.F32);
-            FlatToHeads(qMh, qFlat, seqLen, queryHeads, headDim);
-            FlatToHeads(kMh, kFlat, seqLen, kvHeads, headDim);
-            FlatToHeads(vMh, vFlat, seqLen, kvHeads, headDim);
+            backend.Permute0213(qMh, qFlat, seqLen, queryHeads, headDim);
+            backend.Permute0213(kMh, kFlat, seqLen, kvHeads, headDim);
+            backend.Permute0213(vMh, vFlat, seqLen, kvHeads, headDim);
             qFlat.Dispose();
             kFlat.Dispose();
             vFlat.Dispose();
@@ -614,8 +628,8 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             qMh = qNormed;
             kMh = kNormed;
 
-            ApplyRopeSplitHalf(qMh, ropeCos, ropeSin, queryHeads, seqLen, headDim);
-            ApplyRopeSplitHalf(kMh, ropeCos, ropeSin, kvHeads, seqLen, headDim);
+            backend.Rotary(RotaryCall.HeadMajor(qMh, ropeCos, ropeSin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, headDim));
+            backend.Rotary(RotaryCall.HeadMajor(kMh, ropeCos, ropeSin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, headDim));
 
             Tensor attnOut = new Tensor(queryHeadShape, DType.F32);
             // Causal grouped-query attention: K and V keep their kvHeads, no score mask is built.
@@ -626,7 +640,8 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             vMh.Dispose();
 
             Tensor attnFlat = new Tensor(queryShape, DType.F32);
-            HeadsToFlat(attnFlat, attnOut, seqLen, queryHeads, headDim);
+            // permute(0,2,1,3) is its own inverse with the sequence and head arguments swapped.
+            backend.Permute0213(attnFlat, attnOut, queryHeads, seqLen, headDim);
             attnOut.Dispose();
 
             Tensor attnProj = new Tensor(hiddenShape, DType.F32);
@@ -681,51 +696,6 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             if (_gate is not null) yield return _gate;
             if (_up is not null) yield return _up;
             if (_down is not null) yield return _down;
-        }
-
-        private static void FlatToHeads(Tensor output, Tensor input, int seqLen, int heads, int headDim)
-        {
-            float* src = (float*)input.DataPointer;
-            float* dst = (float*)output.DataPointer;
-            long bytes = (long)headDim * sizeof(float);
-            for (int s = 0; s < seqLen; s++)
-                for (int h = 0; h < heads; h++)
-                    Buffer.MemoryCopy(src + ((long)s * heads + h) * headDim,
-                        dst + ((long)h * seqLen + s) * headDim, bytes, bytes);
-        }
-
-        private static void HeadsToFlat(Tensor output, Tensor input, int seqLen, int heads, int headDim)
-        {
-            float* src = (float*)input.DataPointer;
-            float* dst = (float*)output.DataPointer;
-            long bytes = (long)headDim * sizeof(float);
-            for (int s = 0; s < seqLen; s++)
-                for (int h = 0; h < heads; h++)
-                    Buffer.MemoryCopy(src + ((long)h * seqLen + s) * headDim,
-                        dst + ((long)s * heads + h) * headDim, bytes, bytes);
-        }
-
-        private static void ApplyRopeSplitHalf(Tensor x, float[] cos, float[] sin, int heads, int seqLen, int headDim)
-        {
-            int half = headDim / 2;
-            float* p = (float*)x.DataPointer;
-            for (int h = 0; h < heads; h++)
-            {
-                for (int s = 0; s < seqLen; s++)
-                {
-                    long off = ((long)h * seqLen + s) * headDim;
-                    int posOff = s * half;
-                    for (int i = 0; i < half; i++)
-                    {
-                        float c = cos[posOff + i];
-                        float sn = sin[posOff + i];
-                        float a = p[off + i];
-                        float b = p[off + i + half];
-                        p[off + i] = a * c - b * sn;
-                        p[off + i + half] = b * c + a * sn;
-                    }
-                }
-            }
         }
     }
 }

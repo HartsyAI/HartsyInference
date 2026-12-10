@@ -23,8 +23,8 @@ internal static class DepthPro2Catalog
         Sha256 = "8f567d1c97ff916137288668f6bd306ce2094da2e2b852b0e4539dbb139c8c86",
     };
 
-    // All four sizes are Verified: the CPU F32 lane matches the reference on every size, and CUDA (S also Vulkan) matches the CPU lane. F16/BF16, INT8, the 4090 and
-    // Vulkan for B, L and H+ have not run.
+    // All four sizes are Verified: the CPU F32 lane matches the reference on every size, and CUDA and Vulkan match the CPU lane (RTX 3060 for every size; the RTX 4090 ran
+    // S, B, L and H+). F16/BF16 and INT8 are refused: the depth and focal heads take F32 only.
 
     /// <summary>The S row.</summary>
     internal static CatalogEntry Small() =>

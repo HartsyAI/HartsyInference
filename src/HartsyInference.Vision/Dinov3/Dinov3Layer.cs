@@ -12,15 +12,18 @@ internal sealed class Dinov3Layer
     private readonly int _hidden, _numHeads, _headDim, _inter;
     private readonly float _eps;
     private readonly bool _gated, _qvBias;
+    private readonly Dinov3AttentionPrecision _attention;
     private Tensor? _n1W, _n1B, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2;
     private Tensor? _gateW, _gateB;   // SwiGLU only: silu(gate_proj(x)) * up_proj(x)
     private AttentionLayer? _attn;
+    private AttentionLayer? _attnHalf;   // the same weights with a 16-bit attention permission; used on CUDA only
     private Tensor? _qW, _qB, _kW, _vW, _vB, _oW, _oB;
 
     /// <param name="qvBias">Whether the query and value projections carry a bias (every <c>facebook/dinov3</c> checkpoint). False reads none and
     /// refuses a checkpoint that has one, as <paramref name="gated"/> does for the MLP.</param>
-    public Dinov3Layer(int hidden, int numHeads, int inter, float eps, bool gated, bool qvBias = true)
+    public Dinov3Layer(int hidden, int numHeads, int inter, float eps, bool gated, bool qvBias = true, Dinov3AttentionPrecision attention = Dinov3AttentionPrecision.Exact)
     {
+        _attention = attention;
         _hidden = hidden; _numHeads = numHeads; _headDim = hidden / numHeads; _inter = inter; _eps = eps; _gated = gated; _qvBias = qvBias;
     }
 
@@ -68,12 +71,20 @@ internal sealed class Dinov3Layer
             _gateW = Take("mlp.gate_proj.weight", i, h);
             _gateB = Take("mlp.gate_proj.bias", i);
         }
+        AttentionLayerWeights attentionWeights = new()
+        {
+            Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = null, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,
+        };
         _attn = new AttentionLayer(
-            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32 },
-            new AttentionLayerWeights
+            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32 }, attentionWeights);
+        // A 16-bit permission lets CUDA use cuDNN's fused attention; Vulkan and the CPU keep F32 (Vulkan's flash row would take the same permission and
+        // move the F32 bound), so the permissioned layer is only used where the backend is CUDA.
+        _attnHalf = _attention == Dinov3AttentionPrecision.Exact ? null : new AttentionLayer(
+            new AttentionLayerConfig
             {
-                Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = null, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,
-            });
+                Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32,
+                AllowF16 = _attention == Dinov3AttentionPrecision.F16, AllowBf16 = _attention == Dinov3AttentionPrecision.Bf16,
+            }, attentionWeights);
     }
 
     /// <summary>Forgets the block's tensors; whoever holds the copies disposes them.</summary>
@@ -82,6 +93,7 @@ internal sealed class Dinov3Layer
         _n1W = _n1B = _ls1 = _n2W = _n2B = _fc1W = _fc1B = _fc2W = _fc2B = _ls2 = _gateW = _gateB = null;
         _qW = _qB = _kW = _vW = _vB = _oW = _oB = null;
         _attn = null;
+        _attnHalf = null;
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -99,7 +111,7 @@ internal sealed class Dinov3Layer
         QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin, seq);
 
         Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        Tensor attn = _attn!.Forward(backend, n1, n1, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
+        Tensor attn = AttentionFor(backend).Forward(backend, n1, n1, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
         n1.Dispose();
         Tensor attnScaled = LayerScale(backend, attn, _ls1!);
         Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attnScaled); attnScaled.Dispose();
@@ -117,11 +129,11 @@ internal sealed class Dinov3Layer
         if ((cos is null) != (sin is null)) throw new ArgumentException("Give both RoPE tables or neither.", nameof(cos));
         Tensor n1 = new(x.Shape, DType.F32);
         backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        (Tensor q, Tensor k, Tensor v) = _attn!.ProjectSelf(backend, n1, releaseInput: true);
+        (Tensor q, Tensor k, Tensor v) = AttentionFor(backend).ProjectSelf(backend, n1, releaseInput: true);
         if (cos is not null)
         {
             QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin, (int)x.Shape[1]);
-            _attn.RotateQk(backend, q, k, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
+            AttentionFor(backend).RotateQk(backend, q, k, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
         }
         return (q, k, v);
     }
@@ -132,7 +144,7 @@ internal sealed class Dinov3Layer
     {
         int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
         TensorShape shape = new(batch, seq, _hidden);
-        Tensor attn = _attn!.ProjectOutput(backend, attended);
+        Tensor attn = AttentionFor(backend).ProjectOutput(backend, attended);
         Tensor attnScaled = LayerScale(backend, attn, _ls1!);
         Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attnScaled); attnScaled.Dispose();
         Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
@@ -142,7 +154,9 @@ internal sealed class Dinov3Layer
     }
 
     /// <summary>The attention layer of this block, for callers that attend over their own key/value rows.</summary>
-    public AttentionLayer Attention => _attn ?? throw new InvalidOperationException("Load the block's weights first.");
+    /// <summary>The block's attention for <paramref name="backend"/>: the 16-bit permissioned one on CUDA when the encoder asked for it, else the exact one.</summary>
+    public AttentionLayer AttentionFor(IBackend backend) =>
+        _attnHalf is not null && backend.Device.IsCuda ? _attnHalf : _attn ?? throw new InvalidOperationException("Load the block's weights first.");
 
     // t[b,s,c] *= gamma[c], on the backend for any batch: AffineBroadcastLastDim takes a [D] scale and applies it to every row of [B, S, D],
     // so a batch of frames needs no host loop (which would pull a resident tensor back to the host and push it up again).

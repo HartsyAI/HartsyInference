@@ -23,6 +23,14 @@ public sealed class ZImageCheckpointConverter
 
     }
 
+    /// <summary>Embedder names the bf16 Ming-Image DiT ships with (<c>all_x_embedder.2-1.*</c>, <c>all_final_layer.2-1.*</c>)
+    /// and the canonical Z-Image names they map to. The int8 file uses the canonical names.</summary>
+    private static readonly (string Alias, string Canonical)[] EmbedderAliases =
+    [
+        ("all_x_embedder.2-1.", "x_embedder."),
+        ("all_final_layer.2-1.", "final_layer."),
+    ];
+
     /// <summary>Partitions a flat dict of Z-Image safetensors keys.</summary>
     /// <remarks>Quantization companions are expected to be folded already — <see cref="Checkpoints.CheckpointSource"/>
     /// does it before any converter runs, because a converter strips key prefixes that its <c>.weight_scale</c>
@@ -30,6 +38,7 @@ public sealed class ZImageCheckpointConverter
     public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights)
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(ZImageCheckpointConverter));
+        ValidateEmbedderLayouts(allWeights);
 
         Dictionary<string, Tensor> transformer = new(allWeights.Count);
         Dictionary<string, Tensor> vae = new();
@@ -40,15 +49,8 @@ public sealed class ZImageCheckpointConverter
             string key = kvp.Key;
             Tensor tensor = kvp.Value;
 
-            // Optional `model.diffusion_model.` / `transformer.` wrapper, plus the `_orig_mod.`
-            // torch.compile artifact prefix (Lodestone pixel-proto dumps, same as Chroma Radiance).
-            string transformerKey = key;
-            if (key.StartsWith("model.diffusion_model.", StringComparison.Ordinal))
-                transformerKey = key["model.diffusion_model.".Length..];
-            else if (key.StartsWith("transformer.", StringComparison.Ordinal))
-                transformerKey = key["transformer.".Length..];
-            if (transformerKey.StartsWith("_orig_mod.", StringComparison.Ordinal))
-                transformerKey = transformerKey["_orig_mod.".Length..];
+            string transformerKey = UnwrapTransformerKey(key);
+            transformerKey = RenameEmbedderAlias(transformerKey);
 
             if (IsTransformerKey(transformerKey))
             {
@@ -70,6 +72,10 @@ public sealed class ZImageCheckpointConverter
             }
         }
 
+        // Zeta-Chroma shares this partitioner but has its own embedder width and a dec_net head in place of final_layer,
+        // so its layout is checked by its own converter, not against the Z-Image shapes below.
+        if (!ZetaChromaCheckpointConverter.IsZetaChroma(transformer))
+            ValidateEmbedderShapes(transformer);
         bool isFp8Mix = DetectFp8Mix(transformer);
 
         return new ConvertedWeights
@@ -123,6 +129,81 @@ public sealed class ZImageCheckpointConverter
         if (numRefiner <= 0) numRefiner = 2;
 
         return (maxLayer + 1, numRefiner, hidden, ffnDim, DetectFp8Mix(transformerWeights));
+    }
+
+    /// <summary>Strips the optional <c>model.diffusion_model.</c> / <c>transformer.</c> wrapper and the <c>_orig_mod.</c> prefix.</summary>
+    private static string UnwrapTransformerKey(string key)
+    {
+        string transformerKey = key;
+        if (key.StartsWith("model.diffusion_model.", StringComparison.Ordinal))
+            transformerKey = key["model.diffusion_model.".Length..];
+        else if (key.StartsWith("transformer.", StringComparison.Ordinal))
+            transformerKey = key["transformer.".Length..];
+        if (transformerKey.StartsWith("_orig_mod.", StringComparison.Ordinal))
+            transformerKey = transformerKey["_orig_mod.".Length..];
+        return transformerKey;
+    }
+
+    private static string RenameEmbedderAlias(string transformerKey)
+    {
+        foreach ((string alias, string canonical) in EmbedderAliases)
+        {
+            if (transformerKey.StartsWith(alias, StringComparison.Ordinal))
+                return canonical + transformerKey[alias.Length..];
+        }
+        return transformerKey;
+    }
+
+    /// <summary>A checkpoint names each embedder once. Finding both the alias and the canonical name for the same
+    /// embedder is a conflicting layout, refused by name rather than letting one silently overwrite the other.</summary>
+    private static void ValidateEmbedderLayouts(IReadOnlyDictionary<string, Tensor> allWeights)
+    {
+        foreach ((string alias, string canonical) in EmbedderAliases)
+        {
+            string? aliasKey = null, canonicalKey = null;
+            foreach (string key in allWeights.Keys)
+            {
+                string transformerKey = UnwrapTransformerKey(key);
+                if (aliasKey is null && transformerKey.StartsWith(alias, StringComparison.Ordinal)) aliasKey = key;
+                if (canonicalKey is null && transformerKey.StartsWith(canonical, StringComparison.Ordinal)) canonicalKey = key;
+            }
+            if (aliasKey is not null && canonicalKey is not null)
+                throw new ArgumentException(
+                    $"Conflicting Z-Image {canonical.TrimEnd('.')} layouts: '{aliasKey}' and '{canonicalKey}' are both present. "
+                    + "A checkpoint names this embedder one way only.",
+                    nameof(allWeights));
+        }
+    }
+
+    /// <summary>Shape checks on the embedder and final-layer weights after renaming. The embedder maps the patch
+    /// width (inChannels·p²·fPatch, 64 for Z-Image) to the hidden size, and the final layer maps back.</summary>
+    private static void ValidateEmbedderShapes(IReadOnlyDictionary<string, Tensor> transformer)
+    {
+        if (transformer.TryGetValue("x_embedder.weight", out Tensor? x))
+        {
+            Expect(x.Shape.Rank == 2, "x_embedder.weight", "a rank-2 [hidden, patchDim] weight");
+            long hidden = x.Shape[0];
+            if (transformer.TryGetValue("x_embedder.bias", out Tensor? xBias))
+                Expect(xBias.Shape.Rank == 1 && xBias.Shape[0] == hidden, "x_embedder.bias", $"a [{hidden}] bias");
+            if (transformer.TryGetValue("cap_embedder.1.weight", out Tensor? capLinear))
+                Expect(capLinear.Shape.Rank == 2 && capLinear.Shape[0] == hidden, "cap_embedder.1.weight", $"hidden size {hidden} on its output axis");
+            if (transformer.TryGetValue("final_layer.linear.weight", out Tensor? finalLinear))
+            {
+                long patchDim = x.Shape[1];
+                Expect(finalLinear.Shape.Rank == 2 && finalLinear.Shape[0] == patchDim && finalLinear.Shape[1] == hidden,
+                    "final_layer.linear.weight", $"[{patchDim}, {hidden}] (patch dim out, hidden in)");
+                if (transformer.TryGetValue("final_layer.linear.bias", out Tensor? finalBias))
+                    Expect(finalBias.Shape.Rank == 1 && finalBias.Shape[0] == patchDim, "final_layer.linear.bias", $"a [{patchDim}] bias");
+            }
+            if (transformer.TryGetValue("final_layer.adaLN_modulation.1.weight", out Tensor? adaLN))
+                Expect(adaLN.Shape.Rank == 2 && adaLN.Shape[0] == hidden, "final_layer.adaLN_modulation.1.weight", $"hidden size {hidden} on its output axis");
+        }
+    }
+
+    private static void Expect(bool ok, string key, string expected)
+    {
+        if (!ok)
+            throw new ArgumentException($"Z-Image embedder '{key}' has the wrong shape; expected {expected}.", key);
     }
 
     private static bool IsTransformerKey(string key)

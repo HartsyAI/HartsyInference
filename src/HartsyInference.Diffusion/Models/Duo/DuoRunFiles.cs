@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace HartsyInference.Diffusion.Models.Duo;
 
 /// <summary>Reads one Duo run from a folder, for the experimental file input of the CLI route. <c>manifest.json</c> names little-endian float32
-/// files for the shared Intent rows, the reference latent rows, each block's body Intent rows and initial noise, and for the distilled
+/// files for the shared Intent rows, the reference latent rows (<c>referenceVideo</c>; or <c>referenceImage</c>, a PNG or JPEG portrait the
+/// caller encodes, see <see cref="DuoReferenceImage"/>), each block's body Intent rows and initial noise, and for the distilled
 /// solver each block's re-noise (<c>renoiseVideo</c> and <c>renoiseAudio</c>), along with the step count and the flow shift. Every file's length is checked against the sample's counts before a run starts, so a bad file fails here and not in the
 /// middle of a denoise. The Intent rows are supplied by the user; no Intent model runs.</summary>
 public static class DuoRunFiles
@@ -15,7 +16,13 @@ public static class DuoRunFiles
     /// <summary>Reads the run in <paramref name="directory"/> for <paramref name="sample"/>. The widths are the row widths of the text, the video and
     /// the audio rows.</summary>
     /// <exception cref="InvalidDataException">The manifest is missing, malformed, or names a file of the wrong length or with a block count that differs from the sample.</exception>
-    public static DuoRun Read(string directory, DuoSampleInput sample, int textWidth, int videoWidth, int audioWidth)
+    public static DuoRun Read(string directory, DuoSampleInput sample, int textWidth, int videoWidth, int audioWidth) =>
+        Read(directory, sample, textWidth, videoWidth, audioWidth, encodedReference: true);
+
+    /// <summary><see cref="Read(string, DuoSampleInput, int, int, int)"/>; with <paramref name="encodedReference"/> false the reference rows are not read
+    /// and <see cref="DuoRun.ReferenceVideo"/> is empty: the caller encodes the reference from a portrait and puts its rows there.</summary>
+    /// <exception cref="InvalidDataException">As the other overload.</exception>
+    public static DuoRun Read(string directory, DuoSampleInput sample, int textWidth, int videoWidth, int audioWidth, bool encodedReference)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ArgumentNullException.ThrowIfNull(sample);
@@ -35,7 +42,11 @@ public static class DuoRunFiles
         }
 
         float[] shared = Load(directory, manifest.SharedText, (sample.SharedDescriptionRows + sample.SharedCueRows) * textWidth, "sharedText");
-        float[] reference = Load(directory, manifest.ReferenceVideo, sample.Reference.VideoRows * videoWidth, "referenceVideo");
+        RequireOneReference(manifest, manifestPath);
+        // Without pre-encoded rows the reference is encoded from a portrait (the folder's referenceImage or the request's) by the caller.
+        float[] reference = encodedReference
+            ? Load(directory, manifest.ReferenceVideo, sample.Reference.VideoRows * videoWidth, "referenceVideo")
+            : [];
         List<float[]> body = [], noiseVideo = [], noiseAudio = [];
         List<DuoRenoise> renoise = [];
         for (int block = 0; block < sample.Blocks.Count; block++)
@@ -89,7 +100,46 @@ public static class DuoRunFiles
             DuoBlockFiles files = manifest.Blocks[block] ?? throw new InvalidDataException($"{manifestPath}: block {block} is null.");
             body[block] = Rows(directory, files.BodyText, textWidth, $"blocks[{block}].bodyText");
         }
-        return new DuoRunShape(shared, body);
+        RequireOneReference(manifest, manifestPath);
+        string? image = null;
+        if (!string.IsNullOrEmpty(manifest.ReferenceImage))
+        {
+            image = ResolveInside(directory, manifest.ReferenceImage, "referenceImage");
+            if (!File.Exists(image))
+            {
+                throw new InvalidDataException($"referenceImage: {manifest.ReferenceImage} does not exist.");
+            }
+        }
+        return new DuoRunShape(shared, body) { ReferenceImage = image, ReferenceLatent = !string.IsNullOrEmpty(manifest.ReferenceVideo) };
+    }
+
+    /// <summary>Whether the manifest in <paramref name="directory"/> names a reference (<c>referenceVideo</c> or <c>referenceImage</c>); null when
+    /// the folder holds no manifest that reads, which the full read reports.</summary>
+    internal static bool? NamesReference(string directory)
+    {
+        string path = Path.Combine(directory, "manifest.json");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            DuoRunManifest manifest = ReadManifest(path);
+            return !string.IsNullOrEmpty(manifest.ReferenceVideo) || !string.IsNullOrEmpty(manifest.ReferenceImage);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A folder gives the reference as encoded rows or as a portrait, not both.</summary>
+    private static void RequireOneReference(DuoRunManifest manifest, string manifestPath)
+    {
+        if (!string.IsNullOrEmpty(manifest.ReferenceVideo) && !string.IsNullOrEmpty(manifest.ReferenceImage))
+        {
+            throw new InvalidDataException($"{manifestPath} names both referenceVideo and referenceImage; give the reference one way.");
+        }
     }
 
     private static DuoRunManifest ReadManifest(string path)
@@ -167,6 +217,8 @@ public static class DuoRunFiles
         public string? SharedText { get; set; }
 
         public string? ReferenceVideo { get; set; }
+
+        public string? ReferenceImage { get; set; }
 
         public List<DuoBlockFiles?>? Blocks { get; set; }
     }

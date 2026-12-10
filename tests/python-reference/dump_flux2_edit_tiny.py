@@ -10,6 +10,11 @@ the maintainers' machine, any equivalent works):
     python tests/python-reference/dump_flux2_edit_tiny.py --out tests/HartsyInference.Diffusion.Tests/Fixtures/flux2_edit_tiny
 
 Everything is float32 on CPU. meta.json records the torch and diffusers versions used.
+
+`--stages <folder>` does not rebuild the fixture. It reads the committed weights and inputs, writes every intermediate
+of the sigma-0.6 reference call in float32 and float64 to `<folder>/stages.safetensors` (with the float32-vs-float64
+relative RMS of each stage in `stages.json`), and rewrites `timestep_sinusoid.safetensors` in the fixture. That is how
+a float32 gap is bisected: the first stage where the engine leaves diffusers' own float32-vs-float64 distance.
 """
 from __future__ import annotations
 
@@ -23,7 +28,6 @@ from safetensors.torch import save_file
 
 import diffusers
 from diffusers import Flux2Transformer2DModel, FlowMatchEulerDiscreteScheduler
-from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
 
 # The FLUX.2 klein base repos' scheduler_config.json (black-forest-labs/FLUX.2-klein-base-4B @ a3b4f48).
 SCHEDULER_CONFIG = {
@@ -48,6 +52,9 @@ STEPS, GUIDANCE = 3, 3.5
 
 
 def timesteps_and_sigmas(tokens: int, steps: int):
+    # Imported here: the pipeline module needs transformers, which the stage dump does not.
+    from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
+
     scheduler = FlowMatchEulerDiscreteScheduler.from_config(SCHEDULER_CONFIG)
     sigmas = np.linspace(1.0, 1 / steps, steps)
     mu = compute_empirical_mu(image_seq_len=tokens, num_steps=steps)
@@ -55,11 +62,101 @@ def timesteps_and_sigmas(tokens: int, steps: int):
     return scheduler, mu
 
 
+def save_sinusoid(fixture: Path, sinusoid: torch.Tensor) -> None:
+    """diffusers' own timestep sinusoid of the sigma-0.6 call. Flux2EditParityTests feeds it to the engine, so that the
+    rest of the forward is compared at the float32 floor; the header records the build that wrote it, because float32
+    `exp` is not the same in every build."""
+    save_file({"sigma0p6": sinusoid.detach().float().contiguous()}, str(fixture / "timestep_sinusoid.safetensors"),
+              metadata={"torch": torch.__version__, "diffusers": diffusers.__version__})
+
+
+def dump_stages(fixture: Path, stages_out: Path) -> None:
+    """Every intermediate of the fixture's reference call (sigma 0.6, target + one reference), in float32 and float64.
+
+    Reads the committed weights and inputs instead of re-randomising, so the stages belong to the fixture whatever
+    torch build runs this. Keys are `<dtype>/<module>.in`, `<dtype>/<module>.out` (`.out0`, `.out1` for a tuple), plus
+    `<dtype>/timestep` (the scaled timestep the sinusoid sees). diffusers builds the sinusoid in float32 even in a
+    float64 model (`get_timestep_embedding` uses a float32 arange and `timesteps.float()`), so `f64/…time_proj.out` is
+    float32-accurate only, and everything downstream of it is float64 arithmetic on that float32 sinusoid.
+    """
+    from safetensors.torch import load_file
+
+    weights = load_file(str(fixture / "weights.safetensors"))
+    inputs = load_file(str(fixture / "reference.safetensors"))
+    packed_noise = inputs["noise"].flatten(2).transpose(1, 2).contiguous()
+    tensors: dict[str, torch.Tensor] = {}
+    floors: dict[str, float] = {}
+
+    def run(dtype: torch.dtype, tag: str) -> None:
+        model = Flux2Transformer2DModel(
+            patch_size=1, in_channels=CHANNELS, num_layers=1, num_single_layers=2, attention_head_dim=16,
+            num_attention_heads=2, joint_attention_dim=CONTEXT, timestep_guidance_channels=256, mlp_ratio=3.0,
+            axes_dims_rope=(4, 4, 4, 4), rope_theta=2000, eps=1e-6, guidance_embeds=False,
+        ).eval()
+        model.load_state_dict(weights)
+        model = model.to(dtype)
+
+        def keep(name: str, value) -> None:
+            if isinstance(value, torch.Tensor):
+                tensors[f"{tag}/{name}"] = value.detach().clone().contiguous()
+            elif isinstance(value, (tuple, list)):
+                for i, item in enumerate(value):
+                    if isinstance(item, torch.Tensor):
+                        tensors[f"{tag}/{name}{i}"] = item.detach().clone().contiguous()
+
+        def hook(name: str):
+            def record(_module, args, kwargs, output):
+                if args:
+                    keep(f"{name}.in", args[0])
+                for key, value in kwargs.items():
+                    keep(f"{name}.in.{key}", value)
+                keep(f"{name}.out", output)
+            return record
+
+        for name, module in model.named_modules():
+            if name:
+                module.register_forward_hook(hook(name), with_kwargs=True)
+        timestep = torch.tensor([0.6], dtype=dtype)
+        tensors[f"{tag}/timestep"] = (timestep.to(dtype) * 1000).clone()
+        with torch.no_grad():
+            velocity = model(
+                hidden_states=torch.cat([packed_noise, inputs["ref_tokens"]], dim=1).to(dtype),
+                encoder_hidden_states=inputs["cond"].to(dtype), timestep=timestep, img_ids=inputs["img_ids"].to(dtype),
+                txt_ids=inputs["txt_ids"].to(dtype), guidance=None, return_dict=False)[0]
+        tensors[f"{tag}/velocity"] = velocity.clone()
+
+    run(torch.float32, "f32")
+    run(torch.float64, "f64")
+    for key in sorted(k for k in tensors if k.startswith("f32/")):
+        other = tensors.get("f64/" + key[4:])
+        if other is None or not other.is_floating_point() or other.shape != tensors[key].shape:
+            continue
+        norm = float(other.norm())
+        if norm > 0:
+            floors[key[4:]] = float((tensors[key].double() - other).norm()) / norm
+    save_sinusoid(fixture, tensors["f32/time_guidance_embed.time_proj.out"])
+    stages_out.mkdir(parents=True, exist_ok=True)
+    save_file({k: v for k, v in tensors.items() if v.is_floating_point()}, str(stages_out / "stages.safetensors"))
+    (stages_out / "stages.json").write_text(json.dumps({
+        "torch": torch.__version__, "diffusers": diffusers.__version__,
+        "committedVelocityVsThisF32RelRms": float((tensors["f32/velocity"] - inputs["velocity_ref_sigma0p6"]).norm()
+                                                  / inputs["velocity_ref_sigma0p6"].norm()),
+        "f32VsF64RelRms": floors,
+    }, indent=1))
+    print("wrote", stages_out, "stages", len(tensors))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
+    parser.add_argument("--stages", help="write every intermediate of the committed fixture in --out to this folder "
+                                         "(float32 and float64) and stop; in the fixture only timestep_sinusoid.safetensors "
+                                         "is rewritten")
     args = parser.parse_args()
     out = Path(args.out)
+    if args.stages:
+        dump_stages(out, Path(args.stages))
+        return
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(1234)
 
@@ -138,6 +235,8 @@ def main() -> None:
                                           "timesteps": [float(t) for t in sched.timesteps]}
 
     save_file({k: v.contiguous().float() for k, v in tensors.items()}, str(out / "reference.safetensors"))
+    with torch.no_grad():
+        save_sinusoid(out, model.time_guidance_embed.time_proj(torch.tensor([0.6], dtype=torch.float32) * 1000))
     (out / "meta.json").write_text(json.dumps({
         "torch": torch.__version__, "diffusers": diffusers.__version__, "patH": PAT_H, "patW": PAT_W,
         "channels": CHANNELS, "context": CONTEXT, "textLen": TEXT_LEN, "steps": STEPS, "guidance": GUIDANCE,

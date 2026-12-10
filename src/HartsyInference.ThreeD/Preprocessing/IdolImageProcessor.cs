@@ -34,7 +34,7 @@ public static class IdolImageProcessor
         double scale = (double)Size / Math.Min(width, height);
         int scaledWidth = Math.Max(1, (int)Math.Round(width * scale, MidpointRounding.ToEven));
         int scaledHeight = Math.Max(1, (int)Math.Round(height * scale, MidpointRounding.ToEven));
-        byte[] scaled = PilRgba.ResizeLanczos(ForegroundPixels.ToRgba(rgb, coverage), width, height, scaledWidth, scaledHeight);
+        byte[] scaled = HartsyInference.Core.Imaging.PilRgba.ResizeLanczos(ForegroundPixels.ToRgba(rgb, coverage), width, height, scaledWidth, scaledHeight);
 
         // The decision is the original image's, the one the engine's validator and memory planner made; the resize cannot flip it.
         if (!HasRealAlpha(coverage))
@@ -57,7 +57,7 @@ public static class IdolImageProcessor
         byte[] plane = new byte[scaledWidth * scaledHeight];
         for (int i = 0; i < plane.Length; i++)
             plane[i] = scaled[i * 4 + 3];
-        byte[] eroded = PilRgba.MinFilter3(plane, scaledWidth, scaledHeight);
+        byte[] eroded = PilFilters.MinFilter3(plane, scaledWidth, scaledHeight);
         for (int i = 0; i < eroded.Length; i++)
             scaled[i * 4 + 3] = eroded[i];
 
@@ -72,8 +72,8 @@ public static class IdolImageProcessor
             throw new ArgumentException("The object is too small to crop.", nameof(alpha));
 
         byte[] crop = ForegroundPixels.CropRgba(scaled, scaledWidth, scaledHeight, x0, y0, x1, y1);
-        byte[] square = PilRgba.ResizeLanczos(crop, x1 - x0, y1 - y0, Size, Size);
-        return new PreparedImage(PilRgba.CompositeOnBlack(square, Size, Size), Size, Size);
+        byte[] square = HartsyInference.Core.Imaging.PilRgba.ResizeLanczos(crop, x1 - x0, y1 - y0, Size, Size);
+        return new PreparedImage(PilFilters.CompositeOnBlack(square, Size, Size), Size, Size);
     }
 
     /// <summary>Whether the coverage plane carries a matte: some pixel is not fully opaque (idol-sdk's <c>has_real_alpha</c>).</summary>

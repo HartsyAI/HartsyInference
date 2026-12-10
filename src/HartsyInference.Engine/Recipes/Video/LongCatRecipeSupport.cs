@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
@@ -15,6 +16,7 @@ using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.ModelAssets.Lora;
 using HartsyInference.Video;
@@ -25,7 +27,7 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// is the DiT's own <see cref="LongCatConfig.InChannels"/>, so a tiny config and the release (16 channels) share one path.</summary>
 internal sealed record LongCatParts(LongCatTransformer Dit, int Channels, int CaptionChannels, bool HasAudio, IWanVaeDecoder Decoder,
     IWanVaeEncoder Encoder, T5TextEncoder Umt5, T5Tokenizer Tokenizer, AdjunctGate? DmdGate = null, AdjunctGate? OpsdGate = null,
-    AdjunctGate? CfgStepGate = null);
+    AdjunctGate? CfgStepGate = null, AdjunctGate? RefinementGate = null);
 
 /// <summary>Where the umT5 and VAE come from. Null in production (the engine's side-model downloads); a test injects small stand-ins here, so the
 /// recipe path runs end to end without the multi-gigabyte files. Each factory returns objects the caller owns.</summary>
@@ -36,6 +38,13 @@ internal sealed record LongCatSideModels(Func<(T5TextEncoder Encoder, T5Tokenize
 /// first-frame conditioning, latent decode) that the base and avatar families run in common.</summary>
 internal static class LongCatRecipeSupport
 {
+    /// <summary>The host copies a LongCat load makes: an F32 DiT is copied to BF16 while <c>numerics.longcatDitBf16</c> is on (the default);
+    /// BF16, F16 and INT8 releases stay mapped.</summary>
+    internal static HostMemoryModel HostMemory => new()
+    {
+        DenoiserCopiedAs = stored => stored == DType.F32 && EngineKnobs.LongCatDitBf16.Value ? DType.BF16 : stored,
+    };
+
     /// <summary>Temporal compression of the Wan 2.1 VAE: a clip of <c>1 + 4·(latentFrames − 1)</c> frames.</summary>
     internal const int TemporalCompressionFactor = 4;
 
@@ -66,18 +75,31 @@ internal static class LongCatRecipeSupport
     internal const int ActivationTileRows = LongCatBlock.DefaultTileRows;
 
     /// <summary>The device headroom the streaming plan reserves before it sizes the resident prefix: the fixed context, pool and safety terms, plus
-    /// the step's activations. Activations split by what the tiling bounds: the per-token block copies that stay whole (about 14 × hidden F32 elements
-    /// per token: the residual, norm, joined Q, K and V, attention output) scale with the tokens, and one tile's fused QKV and SwiGLU intermediates
-    /// (3 × hidden + 3 × FFN per row) scale with the tile. The first 4090 runs measured the untiled estimate; the split is derived from it, not
-    /// re-measured, and needs a GPU re-check against a tiled run.</summary>
-    internal static long ActivationHeadroomBytes(long tokens, int hidden, int ffnHidden)
+    /// the step's activations. Activations split by what the tiling bounds: the per-token block copies that stay whole (<paramref name="wholeRows"/>
+    /// F32 rows of the hidden width per token, <see cref="WholeRowsPerToken"/> by default: the residual, norm, joined Q, K and V, attention output)
+    /// scale with the tokens, and one tile's fused QKV and SwiGLU intermediates (3 × hidden + 3 × FFN per row) scale with the tile. The first 4090
+    /// runs measured the untiled estimate; the split is derived from it, not re-measured, and needs a GPU re-check against a tiled run.</summary>
+    internal static long ActivationHeadroomBytes(long tokens, int hidden, int ffnHidden, int wholeRows = WholeRowsPerToken)
     {
         const long bytesPerElement = 4;
-        long wholePerToken = 14L * hidden * bytesPerElement;
+        long wholePerToken = (long)wholeRows * hidden * bytesPerElement;
         long tileRows = Math.Min(tokens, ActivationTileRows);
         long tileBytes = tileRows * (3L * hidden + 3L * ffnHidden) * bytesPerElement;
         return FixedPoolBytes + SafetyBytes + tokens * wholePerToken + tileBytes;
     }
+
+    /// <summary>The whole F32 rows of the hidden width per token the estimate counts by default: 14. The prefix sizing of every LongCat scope uses it.</summary>
+    internal const int WholeRowsPerToken = 14;
+
+    /// <summary>The whole rows per token the refusal of an uncached later run counts when the block self-attention runs F16 (cuDNN): 12, from the
+    /// forward peaks LongCatActivationPeakGpuTests measures. The F32 attention keeps 14: its tiled rows size their score tiles from the free memory,
+    /// so its peak follows what the card has free.</summary>
+    internal const int WholeRowsPerTokenF16Attention = 12;
+
+    /// <summary>The rows per token the chain's refusal counts: the later run's own figure, or the default when the later run's own scope also refuses
+    /// (it holds staged bytes, as with several speakers), so the two checks agree and a chain is not refused after segment 0.</summary>
+    internal static int ChainRefusalRows(LongCatLaterRunFigures figures, bool laterScopeRefuses) =>
+        laterScopeRefuses ? WholeRowsPerToken : figures.WholeRows;
 
     /// <summary>The attention tokens one denoise step sees at a latent grid: latent frames × (latent height / 2) × (latent width / 2), the DiT's 2×2 patch.</summary>
     internal static long TokenCount(int latentFrames, int latentHeight, int latentWidth) =>
@@ -98,10 +120,52 @@ internal static class LongCatRecipeSupport
             backend.TrimMemoryPool();
             RequireRoom(backend.FreeMemoryBytes(), 0, headroom - cacheBytes, cacheBytes, "The chain's later run");
         }
-        return BlockStreamingScope.Open(new BlockStreamingOptions
+        BlockStreamingScope scope = BlockStreamingScope.Open(new BlockStreamingOptions
         {
             Backend = backend, Denoiser = parts.Dit, ModelName = modelName, HeadroomBytes = headroom,
         });
+        if (scope.Streaming && backend.StreamingCache is { } cache)
+            KeepStreamedBlocksInRam(cache, parts.Dit, scope.ResidentPrefixBlocks, modelName);
+        return scope;
+    }
+
+    /// <summary>Has the streaming cache keep host copies of as many streamed blocks as host memory allows. Every forward reads every streamed
+    /// block again, and the checkpoint is a file mapping: without copies each read goes through the page cache, which a cyclic scan larger than the
+    /// cache it gets misses on every block, so the weights come from the disk each forward. Measured on the 3060 box (1.6 INT8, 15,042 MB
+    /// streamed, an HDD holding the checkpoint): 130 s of a 146 s forward was that read, at the disk's 100 MB/s. A copy is read from the file once
+    /// and uploaded from RAM afterwards: with 6 GB of copies (19 of 48 blocks) a copied block's upload took under 30 ms instead of 3.1 s, and the
+    /// second forward 99.7 s instead of 146 s. When the whole set does not fit, the first blocks get copies and the rest stay on the file path: a part
+    /// that is always in RAM beats a page cache that a cyclic scan evicts before reuse. Raises the cap the scope set from
+    /// <c>vram.streamHostCopyMb</c>, never lowers it.</summary>
+    private static void KeepStreamedBlocksInRam(IStreamingWeightCache cache, LongCatTransformer dit, int residentPrefix, string modelName)
+    {
+        long streamed = 0;
+        for (int b = residentPrefix; b < dit.BlockCount; b++)
+            streamed += dit.GetBlock(b).EstimatedWeightBytes;
+        long? available = HostMemoryInfo.AvailableBytes();
+        long copies = StreamedCopyBytes(streamed, available, HostReserveBytes);
+        if (copies > cache.HostCopyCapBytes)
+            cache.HostCopyCapBytes = copies;
+        string where = available is long a ? $" of {MiB(a)} MiB available" : " (host memory unknown)";
+        Logs.Info($"[VRAM] {modelName}/denoise: streamed blocks {MiB(streamed)} MiB per forward; host copies up to {MiB(cache.HostCopyCapBytes)} MiB"
+            + $"{where}, {MiB(HostReserveBytes)} MiB left to the system" + (cache.HostCopyCapBytes >= streamed ? "."
+                : "; the rest is re-read from the checkpoint file every forward (slow on a hard disk)."));
+    }
+
+    /// <summary>The host memory the streamed-block copies leave to the system, the engine's own growth and other programs (FastFrames keeps the same
+    /// reserve beside its offloaded cache, <c>FastFramesPipeline.MinPinnedReserveBytes</c>: the 3060 box slowed sharply once free memory fell to
+    /// about 5 GB).</summary>
+    internal const long HostReserveBytes = 6L << 30;
+
+    /// <summary>The host-copy cap for <paramref name="streamedBytes"/> of streamed blocks: the available memory less <paramref name="reserveBytes"/>,
+    /// at most the streamed bytes and 1/32 over them (a block a little over its estimate is still copied), and 0 when the host reports no
+    /// available memory.</summary>
+    internal static long StreamedCopyBytes(long streamedBytes, long? availableBytes, long reserveBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(streamedBytes);
+        if (availableBytes is not long available || streamedBytes == 0)
+            return 0;
+        return Math.Clamp(available - reserveBytes, 0, streamedBytes + streamedBytes / 32);
     }
 
     /// <summary>The device bytes a cached step holds for one block beyond its activations: the staged pair of the cached keys and values, and the joined
@@ -148,18 +212,19 @@ internal static class LongCatRecipeSupport
         return null;
     }
 
-    /// <summary>The later runs' figures for one build: the token count of a later step, its KV cache bytes, the measured peak it may use, and whether
-    /// its cache is offloaded. A mixed (1.6) run is uncached: its step runs every context and new frame, holds no cache, has no measurement, and
-    /// does not offload.</summary>
-    internal sealed record LongCatLaterRunFigures(long Tokens, long CacheBytes, long? MeasuredPeak, bool OffloadKv);
+    /// <summary>The later runs' figures for one build: the token count of a later step, its KV cache bytes, the measured peak it may use, whether
+    /// its cache is offloaded, and the whole rows per token its refusal counts. A mixed (1.6) run is uncached: its step runs every context and new
+    /// frame, holds no cache, has no measurement, and does not offload; its refusal counts <see cref="WholeRowsPerTokenF16Attention"/> when the
+    /// self-attention runs F16, the uncached forward that figure was measured on. A cached run keeps <see cref="WholeRowsPerToken"/>.</summary>
+    internal sealed record LongCatLaterRunFigures(long Tokens, long CacheBytes, long? MeasuredPeak, bool OffloadKv, int WholeRows = WholeRowsPerToken);
 
     internal static LongCatLaterRunFigures LaterRunFigures(bool mixed, LongCatAvatarChainPlan plan, int latentHeight, int latentWidth,
-        LongCatConfig config, int pixelWidth, int pixelHeight, bool distilled, DeviceType device)
+        LongCatConfig config, int pixelWidth, int pixelHeight, bool distilled, DeviceType device, bool f16Attention = false)
     {
         if (mixed)
         {
             return new LongCatLaterRunFigures(TokenCount(plan.ContextLatents + 1 + plan.NewLatentsPerSegment, latentHeight, latentWidth), 0, null,
-                OffloadKv: false);
+                OffloadKv: false, f16Attention ? WholeRowsPerTokenF16Attention : WholeRowsPerToken);
         }
         return new LongCatLaterRunFigures(TokenCount(plan.NewLatentsPerSegment, latentHeight, latentWidth),
             CachedStepBytes(config, plan.ContextLatents + 1, latentHeight, latentWidth),
@@ -168,8 +233,8 @@ internal static class LongCatRecipeSupport
 
     /// <summary>The activation budget of a later run: the measured reserved peak plus its margin when the size was measured, else the per-token
     /// estimate (the fixed pool, the safety margin, and the activations of <paramref name="tokens"/> rows).</summary>
-    internal static long ActivationBudget(long tokens, int hidden, int ffnHidden, long? measuredPeakBytes) =>
-        measuredPeakBytes is long peak ? peak + MeasuredMarginBytes : ActivationHeadroomBytes(tokens, hidden, ffnHidden);
+    internal static long ActivationBudget(long tokens, int hidden, int ffnHidden, long? measuredPeakBytes, int wholeRows = WholeRowsPerToken) =>
+        measuredPeakBytes is long peak ? peak + MeasuredMarginBytes : ActivationHeadroomBytes(tokens, hidden, ffnHidden, wholeRows);
 
     /// <summary>The headroom a run reserves: the activation budget (see <see cref="ActivationBudget"/>) and the KV cache.</summary>
     internal static long BudgetHeadroomBytes(long tokens, int hidden, int ffnHidden, long? measuredPeakBytes, long cacheBytes) =>
@@ -191,23 +256,30 @@ internal static class LongCatRecipeSupport
         }
     }
 
-    /// <summary>The activation budget of a later run of <paramref name="tokens"/> rows, the figure its streaming scope reserves: measured when the size
-    /// has a measurement, else the per-token estimate.</summary>
-    internal static long LaterRunHeadroom(LongCatParts parts, long tokens, long? measuredPeakBytes = null) =>
-        ActivationBudget(tokens, parts.Dit.Config.HiddenSize, parts.Dit.Config.FfnHiddenDim, measuredPeakBytes);
+    /// <summary>The activation budget the chain's refusal counts for a later run of <paramref name="tokens"/> rows: measured when the size has a
+    /// measurement, else the per-token estimate at <paramref name="wholeRows"/> rows per token. The later run's own streaming scope still plans on
+    /// <see cref="WholeRowsPerToken"/>; a lower figure here only stops a refusal, it does not make more blocks resident.</summary>
+    internal static long LaterRunHeadroom(LongCatParts parts, long tokens, long? measuredPeakBytes = null, int wholeRows = WholeRowsPerToken) =>
+        ActivationBudget(tokens, parts.Dit.Config.HiddenSize, parts.Dit.Config.FfnHiddenDim, measuredPeakBytes, wholeRows);
 
     /// <summary>Before any segment runs: an upper bound on a later run's budget. The free memory is read after a pool trim. Only the shared weights
     /// not yet on the device are subtracted, so a shared weight that an earlier step already uploaded (the audio projection, once it is used twice)
     /// is not counted twice. A later run's free memory cannot exceed this, so a refusal here is one the later run would also get.
     /// <paramref name="stagedBytes"/> is the later run's cached-step bytes, which its scope has to cover as well; <paramref name="measuredPeakBytes"/>
-    /// is the size's measured reserved peak, or null when the size has none.</summary>
-    internal static void RequireChainRoom(IBackend backend, LongCatParts parts, long laterTokens, long stagedBytes, long? measuredPeakBytes = null)
+    /// is the size's measured reserved peak, or null when the size has none; <paramref name="wholeRows"/> is the estimate's rows per token
+    /// (<see cref="LongCatLaterRunFigures.WholeRows"/>). The figures are logged before the check, so a chain that passes records them too.</summary>
+    internal static void RequireChainRoom(IBackend backend, LongCatParts parts, long laterTokens, long stagedBytes, long? measuredPeakBytes = null,
+        int wholeRows = WholeRowsPerToken)
     {
         backend.TrimMemoryPool();
         if (!HasDeviceBudget(backend))
             return;
-        RequireRoom(backend.FreeMemoryBytes(), NonResidentSharedBytes(backend, parts.Dit), LaterRunHeadroom(parts, laterTokens, measuredPeakBytes),
-            stagedBytes, "The chain's later run");
+        long free = backend.FreeMemoryBytes(), shared = NonResidentSharedBytes(backend, parts.Dit);
+        long headroom = LaterRunHeadroom(parts, laterTokens, measuredPeakBytes, wholeRows);
+        Logs.Info($"[VRAM] longcat chain: the later run of {laterTokens} tokens counts {MiB(headroom)} MiB of activation headroom ("
+            + (measuredPeakBytes is null ? $"{wholeRows} rows per token" : "measured peak") + $"), {MiB(stagedBytes)} MiB of KV cache and "
+            + $"{MiB(shared)} MiB of shared weights to place, against {MiB(free)} MiB free: {(free - shared - headroom - stagedBytes) >> 20} MiB spare.");
+        RequireRoom(free, shared, headroom, stagedBytes, "The chain's later run");
     }
 
     /// <summary>Whether the backend has device memory to budget. One without it (the CPU, which reports a total of 0) has no room to check: its 0 free
@@ -260,6 +332,10 @@ internal static class LongCatRecipeSupport
     internal static string DmdLoraPath(string checkpointPath) =>
         Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "dmd_lora.safetensors");
 
+    /// <summary>Why a continuation is not refined: refused at planning from the knob, and by a pipeline built with the refinement.</summary>
+    internal const string RefineContinuationRefusal =
+        "The 720p refinement (numerics.longcatRefine) runs on text-to-video and image-to-video, not on a continuation.";
+
     /// <summary>The planning refusals of the base family (the base and the distilled build): no driving speech, and a chain length the base recipe
     /// does not read. Null when the request is one the base family can run.</summary>
     internal static string? BaseRequestRefusal(HartsyInference.Engine.Requests.VideoRequest request,
@@ -269,6 +345,8 @@ internal static class LongCatRecipeSupport
             return "LongCat-Video has no driving audio; speech-driven video is longcat-avatar.";
         if (request.ChainTotalFrames is not null)
             return "Long video on LongCat-Video is not wired yet; the request's chain length would be ignored.";
+        if (request.VideoContinuation is not null && EngineKnobs.LongCatRefine.Value)
+            return RefineContinuationRefusal;
         if (request.VideoContinuation is not null)
         {
             if (request.InitImage is not null)
@@ -304,7 +382,7 @@ internal static class LongCatRecipeSupport
         {
             throw new NotSupportedException($"LoRA '{name}' did not apply in full: {report.Applied} units applied, "
                 + $"{report.SkippedMissing} with no target in this checkpoint, {report.SkippedShape} with a mismatched shape. "
-                + "The distilled base build needs all of them; refusing to run a partly applied LoRA.");
+                + "LongCat needs all of them; refusing to run a partly applied LoRA.");
         }
     }
 
@@ -312,11 +390,26 @@ internal static class LongCatRecipeSupport
     internal static string CfgStepLoraPath(string checkpointPath) =>
         Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "cfg_step_lora.safetensors");
 
+    /// <summary>Where the 720p refinement's LoRA sits: <c>lora/refinement_lora.safetensors</c> beside the checkpoint's folder (the
+    /// reference layout).</summary>
+    internal static string RefinementLoraPath(string checkpointPath) =>
+        Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "refinement_lora.safetensors");
+
+    /// <summary>The refinement LoRA's path, which must exist when the refinement is asked for.</summary>
+    internal static string RequireRefinementLora(string checkpointPath)
+    {
+        string path = RefinementLoraPath(checkpointPath);
+        if (!File.Exists(path))
+            throw new NotSupportedException($"The 720p refinement needs its LoRA at '{path}', which is not there: it is "
+                + "lora/refinement_lora.safetensors of meituan-longcat/LongCat-Video (3.2 GB). Refusing to refine without it.");
+        return path;
+    }
+
     /// <summary>Loads the parts. With <paramref name="attachDmd"/>, the DMD LoRA is attached as a runtime gated term on the DiT's weights (the
     /// INT8 base included), so it is live only while its <see cref="AdjunctGate"/> is enabled. A missing LoRA file is refused here, before any
     /// weight is read, so a distilled request never runs on the bare base.</summary>
     internal static LongCatParts LoadParts(RecipeContext context, List<IDisposable> loaders, LongCatSideModels? sides, bool attachDmd = false,
-        LongCatLoraFiles? mixedLoras = null, bool attachCfgStep = false)
+        LongCatLoraFiles? mixedLoras = null, bool attachCfgStep = false, bool attachRefinement = false)
     {
         // The placements the engine sets that LongCat cannot honour: CFG-parallel, DiT shards and context parallel are refused; a separate text-encoder
         // or VAE backend is warned about by the engine, which checks first (UnhonouredBackends); this second check does not warn again.
@@ -333,22 +426,36 @@ internal static class LongCatRecipeSupport
             if (LongCatWeightFit.Refusal(backend, CheckpointDirectory(context.CheckpointPath)) is { } refusal)
                 throw new NotSupportedException(refusal);
         }
+        // The refinement's own refusals come before any weight is read.
+        if (attachRefinement)
+        {
+            if (!context.Backend.HasBlockSparseAttention)
+                throw new NotSupportedException($"The 720p refinement needs block-sparse attention, which the {context.Backend.Device} "
+                    + "backend does not run.");
+            RequireRefinementLora(context.CheckpointPath);
+        }
         LongCatCheckpoint checkpoint = LongCatCheckpoint.Open(CheckpointDirectory(context.CheckpointPath));
         loaders.Add(checkpoint);
+        // numerics.longcatFp8Ffn holds those weights at a byte an element; a cached 16-bit cast of each would add twice that back.
+        if (EngineKnobs.LongCatFp8Ffn.Value)
+            RecipeBackendFlags.DisableCacheWeightCasts(context, "LongCatRecipeSupport");
         // An INT8 checkpoint arrives as dense keys whose linears are I8 with their row scale attached (LongCatCheckpoint). The weight policy
         // keeps an int8 linear packed only where a backend runs it, and widens it elsewhere, before the DiT captures the weights.
         Dictionary<string, Tensor> weights = new(checkpoint.Weights, StringComparer.Ordinal);
-        loaders.Add(QuantizedWeightPolicy.PrepareForBackends(weights, context.TransformerBackends, DType.F32));
+        loaders.Add(QuantizedWeightPolicy.PrepareForBackends(weights, context.TransformerBackends, WidenedDType(checkpoint)));
         // Before the LoRAs and the DiT, which carry a weight's companions on from here.
         ApplyInt8WeightOnly(weights);
         // The DiT is registered before any LoRA or weight is read, so a failure at any later step disposes it, and the LoRA files and their
-        // stack join the loaders the moment each is built, in the order that disposes the stack after the files it was built from.
+        // stack join the loaders the moment each is built. The stack borrows the files' factors, so it goes in ahead of them and is disposed
+        // first.
         LongCatTransformer dit = new(checkpoint.Config);
         loaders.Add(dit);
         AdjunctGate? dmdGate = null;
         AdjunctGate? opsdGate = null;
         AdjunctGate? cfgStepGate = null;
+        AdjunctGate? refinementGate = null;
         List<GatedLora> gatedLoras = [];
+        int firstLoraFile = loaders.Count;
         if (mixedLoras is { } mixed)
         {
             // The 1.6 pair: the DMD and OPSD LoRAs, each at multiplier 1; the mixed schedule switches their gates per step.
@@ -359,8 +466,8 @@ internal static class LongCatRecipeSupport
             loaders.Add(opsd);
             dmdGate = new AdjunctGate();
             opsdGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(dmd, dmdGate, 1f));
-            gatedLoras.Add(new GatedLora(opsd, opsdGate, 1f));
+            gatedLoras.Add(new GatedLora(dmd, dmdGate, 1f, BorrowFactors: true));
+            gatedLoras.Add(new GatedLora(opsd, opsdGate, 1f, BorrowFactors: true));
         }
         else if (attachDmd)
         {
@@ -370,7 +477,7 @@ internal static class LongCatRecipeSupport
             LoraFile dmd = LoraFile.Load(dmdPath);
             loaders.Add(dmd);
             dmdGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(dmd, dmdGate, DmdMultiplier));
+            gatedLoras.Add(new GatedLora(dmd, dmdGate, DmdMultiplier, BorrowFactors: true));
         }
         if (attachCfgStep)
         {
@@ -378,18 +485,32 @@ internal static class LongCatRecipeSupport
             LoraFile cfgStep = LoraFile.Load(RequireCfgStepLora(context.CheckpointPath));
             loaders.Add(cfgStep);
             cfgStepGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(cfgStep, cfgStepGate, 1f));
+            gatedLoras.Add(new GatedLora(cfgStep, cfgStepGate, 1f, BorrowFactors: true));
+        }
+        if (attachRefinement)
+        {
+            // On only for the refinement's own denoise (LongCatRefineStage).
+            LoraFile refinement = LoraFile.Load(RequireRefinementLora(context.CheckpointPath));
+            loaders.Add(refinement);
+            refinementGate = new AdjunctGate();
+            gatedLoras.Add(new GatedLora(refinement, refinementGate, 1f, BorrowFactors: true));
         }
         if (gatedLoras.Count > 0)
         {
             // The one LoRA path: RecipeLoraMerge merges the gated adapters into the transformer weights before the DiT captures them.
             LoraStack merged = RecipeLoraMerge.Apply((IReadOnlyList<LoraResolver.LoraSpec>?)null, context.Backend,
                 new LoraMergeTargets { Transformer = weights }, "LongCat", gatedLoras)!;
-            if (attachCfgStep)
+            if (attachCfgStep || attachRefinement)
             {
                 try
                 {
-                    RequireFullyApplied(merged.Report, "cfg_step_lora.safetensors");
+                    // The report sums every adapter of the stack, so one that applied in part is caught with either.
+                    List<string> required = [];
+                    if (attachCfgStep)
+                        required.Add("cfg_step_lora.safetensors");
+                    if (attachRefinement)
+                        required.Add("refinement_lora.safetensors");
+                    RequireFullyApplied(merged.Report, string.Join(" and ", required));
                 }
                 catch
                 {
@@ -397,9 +518,12 @@ internal static class LongCatRecipeSupport
                     throw;
                 }
             }
-            loaders.Add(merged);
+            loaders.Insert(firstLoraFile, merged);
         }
-        dit.LoadWeights(weights);
+        // Read by the blocks when they build their attention in LoadWeights.
+        dit.AllowF16Attention = AttentionF16For(context.TransformerBackends.All(static b => b is HartsyInference.Cuda.CudaBackend));
+        Logs.Info($"[LongCatRecipeSupport] numerics.longcatAttentionF16: block self-attention {(dit.AllowF16Attention ? "may narrow to F16 (CUDA)" : "stays F32")}.");
+        dit.LoadWeights(weights, checkpoint.IsInt8);
 
         (IWanVaeDecoder decoder, IWanVaeEncoder encoder) = sides is null
             ? LoadProductionVae(loaders, context.Cancel)
@@ -417,8 +541,12 @@ internal static class LongCatRecipeSupport
         // The avatar's audio modules are the audio_proj.* weights; a base checkpoint has none.
         bool hasAudio = checkpoint.Weights.Keys.Any(key => key.StartsWith("audio_proj.", StringComparison.Ordinal));
         return new LongCatParts(dit, checkpoint.Config.InChannels, checkpoint.Config.CaptionChannels, hasAudio, decoder, encoder, umt5, tokenizer, dmdGate,
-            opsdGate, cfgStepGate);
+            opsdGate, cfgStepGate, refinementGate);
     }
+
+    /// <summary>Whether the DiT's block self-attention may narrow to F16: <c>numerics.longcatAttentionF16</c> (on by default) on CUDA only. CPU and Vulkan keep
+    /// the F32 attention whatever the knob says.</summary>
+    internal static bool AttentionF16For(bool cuda) => cuda && EngineKnobs.LongcatAttentionF16.Value;
 
     /// <summary>Under <c>numerics.longcatInt8WeightOnly</c>, marks every packed <c>int8_tensorwise</c> linear for a full-precision GEMM
     /// (<see cref="QuantWeightInfo.FullPrecisionMatMul"/>), which the CUDA backend reads: the weight is dequantized and the activations stay as they
@@ -432,13 +560,19 @@ internal static class LongCatRecipeSupport
         {
             if (weight.DType != DType.I8 || weight.QuantInfo is not { Format: "int8_tensorwise", RowScale: not null } info)
                 continue;
-            weight.QuantInfo = info with { FullPrecisionMatMul = true };
+            // LongCat's reference dequantizes in BF16 with nearest-even rounding (quantization.py @ 58eb336, lines 27-31): the flag selects that
+            // for this layer only; other families keep their own dequant.
+            weight.QuantInfo = info with { FullPrecisionMatMul = true, ReferenceRounding = true };
             marked++;
         }
         Logs.Info($"[LongCatRecipeSupport] numerics.longcatInt8WeightOnly: {marked} INT8 linears marked weight-only (CUDA unpacks each for a dense "
             + "GEMM on every call).");
         return marked;
     }
+
+    /// <summary>The dtype a packed weight a backend cannot hold widens to. A GGUF block quant takes BF16: at F32 an 11.7 GiB repack would hold
+    /// about 57 GiB on the host. An INT8 release takes F32, which keeps the exact products of its float32-input layers.</summary>
+    internal static DType WidenedDType(LongCatCheckpoint checkpoint) => checkpoint.IsGguf ? DType.BF16 : DType.F32;
 
     /// <summary>The checkpoint's folder. The catalog's primary asset is the first shard, so a file path resolves to the folder it sits in.</summary>
     internal static string CheckpointDirectory(string path) =>

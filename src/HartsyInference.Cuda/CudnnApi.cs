@@ -161,7 +161,15 @@ internal static partial class CudnnApi
     internal const int CUDNN_BEHAVIOR_NOTE_RUNTIME_COMPILATION = 0;
 
     // cudnnBackendNumericalNote_t
+    internal const int CUDNN_NUMERICAL_NOTE_TENSOR_CORE = 0;
+    internal const int CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS = 1;
+    internal const int CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION = 2;
+    internal const int CUDNN_NUMERICAL_NOTE_FFT = 3;
     internal const int CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC = 4;
+    internal const int CUDNN_NUMERICAL_NOTE_WINOGRAD = 5;
+    internal const int CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_4x4 = 6;
+    internal const int CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_6x6 = 7;
+    internal const int CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_13x13 = 8;
 
     // cudnnBackendHeurMode_t
     internal const int CUDNN_HEUR_MODE_A = 3;

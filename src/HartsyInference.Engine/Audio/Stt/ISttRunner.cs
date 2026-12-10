@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Audio;
@@ -18,4 +19,7 @@ internal interface ISttRunner : IDisposable
     /// <summary>Transcribes music into a symbolic score, or returns null for the speech models, which have no
     /// notion of one. Only SheetSage2 implements this.</summary>
     ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request);
+
+    /// <summary>The weights a decode places on the device, for a caller that places them ahead of it; empty when the model does not list them.</summary>
+    IEnumerable<Tensor> Weights => [];
 }

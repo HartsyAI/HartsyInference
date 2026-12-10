@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
+using HartsyInference.Core.Runtime;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tools.WeightsMirror;
@@ -196,7 +197,7 @@ static MirrorManifestItem VerifyItem(MirrorItem item, string modelsRoot, string 
     MirrorManifestItem existing = manifest.Items.FirstOrDefault(m => m.Id == item.Id) ?? throw new InvalidDataException("The manifest has no entry for it; run it first.");
     string source = Path.GetFullPath(Path.Combine(modelsRoot, item.LocalSource));
     string output = Path.GetFullPath(Path.Combine(staged, item.Output));
-    bool whole = new FileInfo(source).Length <= wholeBelow;
+    bool whole = LinkedFileLength.Of(source) <= wholeBelow;
     Console.WriteLine($"[{item.Id}] verifying against the source ({(whole ? "whole-file reader" : "tensor-by-tensor reader")})");
     PickleRepackVerification verification = StreamingPickleRepack.Verify(source, output, item.Recursive, whole);
     if (!verification.Equal)

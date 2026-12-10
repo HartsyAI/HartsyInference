@@ -87,9 +87,9 @@ public static class GatedDeltaNetReference
         AdvanceHistory(hist, mixed, seq, kernel, convDim);
     }
 
-    /// <summary>Host <see cref="IBackend.SsmDeltaPrefill"/>.</summary>
+    /// <summary>Host <see cref="IBackend.SsmDeltaPrefill"/>; <paramref name="sigmoidGate"/> gives the Qwen4 output gate of <see cref="IBackend.SsmDeltaPrefillSigmoidGate"/>.</summary>
     public static unsafe void DeltaScan(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
-        Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps)
+        Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps, bool sigmoidGate = false)
     {
         int seq = ValidateDeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat);
         int keyDim = hv / repeat * sk, valueDim = hv * sv;
@@ -120,7 +120,7 @@ public static class GatedDeltaNetReference
                 float* vv = vp + (long)s * valueDim + (long)h * sv;
                 float* ov = o + (long)s * valueDim + (long)h * sv;
                 DeltaStep(hs, sv, sk, gExp, null, b, kv, qv, vv, ov, rowDot);
-                GatedNorm(ov, zp + (long)s * valueDim + (long)h * sv, nw, sv, eps);
+                GatedNorm(ov, zp + (long)s * valueDim + (long)h * sv, nw, sv, eps, sigmoidGate);
             }
         });
     }
@@ -243,8 +243,8 @@ public static class GatedDeltaNetReference
         for (int c = 0; c < dim; c++) x[c] = x[c] * inv * postScale;
     }
 
-    /// <summary>Qwen3.5's gated norm, norm first then gate: <c>o = rmsnorm(o)·normW·silu(z)</c>.</summary>
-    private static unsafe void GatedNorm(float* o, float* z, float* normW, int dim, float eps)
+    /// <summary>Qwen3.5's gated norm, norm first then gate: <c>o = rmsnorm(o)·normW·silu(z)</c>, or <c>sigmoid(z)</c> when <paramref name="sigmoidGate"/> is set (Qwen4).</summary>
+    private static unsafe void GatedNorm(float* o, float* z, float* normW, int dim, float eps, bool sigmoidGate)
     {
         float var = 0f;
         for (int c = 0; c < dim; c++) var += o[c] * o[c];
@@ -252,7 +252,8 @@ public static class GatedDeltaNetReference
         for (int c = 0; c < dim; c++)
         {
             float zv = z[c];
-            o[c] = o[c] * inv * normW[c] * (zv / (1f + MathF.Exp(-zv)));
+            float gate = sigmoidGate ? 1f / (1f + MathF.Exp(-zv)) : zv / (1f + MathF.Exp(-zv));
+            o[c] = o[c] * inv * normW[c] * gate;
         }
     }
 

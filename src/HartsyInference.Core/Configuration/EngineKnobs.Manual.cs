@@ -28,6 +28,12 @@ public static partial class EngineKnobs
         BoolOverride("numerics.fp4Native", KnobScope.Construction, KnobDomain.Numerics,
             "Native block-scaled (NVFP4/MXFP4/MXFP8) tensor-core GEMMs on Blackwell; unset is off until validated on a card.");
 
+    /// <summary>Where a FastFrames clip keeps its frame KV cache: unset offloads it to host memory only when it does not fit the free
+    /// VRAM, true always offloads, false keeps it on the device and refuses a clip that does not fit.</summary>
+    public static readonly Knob<bool?> FrameCacheOffload =
+        BoolOverride("vram.frameCacheOffload", KnobScope.Runtime, KnobDomain.Vram,
+            "Where a FastFrames clip keeps its frame KV cache: unset offloads it to host memory only when it does not fit the free VRAM; true always offloads; false keeps it on the device.");
+
     /// <summary>Forces LTX-2 two-stage (base + refine) sampling on or off; unset follows the checkpoint's config.</summary>
     public static readonly Knob<bool?> Ltx2TwoStage =
         BoolOverride("numerics.ltx2TwoStage", KnobScope.Construction, KnobDomain.Numerics,

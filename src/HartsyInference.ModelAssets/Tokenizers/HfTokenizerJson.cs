@@ -5,6 +5,28 @@ namespace HartsyInference.ModelAssets.Tokenizers;
 /// <summary>Builds the engine's byte-level BPE core (<see cref="GgufTokenizer"/>) from a HuggingFace <c>tokenizer.json</c> file — the single artifact the Llama-3 / Qwen / Mistral repos actually ship. Reuses the existing BPE implementation rather than depending on the two-file <c>vocab.json</c> + <c>merges.txt</c> split (which has to be extracted out-of-band). Reads the <c>model.vocab</c> / <c>model.merges</c> / <c>added_tokens</c> arrays, the <c>ignore_merges</c> flag, and the full <c>pre_tokenizer</c> stage sequence (Split behaviors, invert, ByteLevel) via <see cref="PreTokenizerPipeline"/> so the family-specific tokenization (e.g. Llama-3's digit grouping) is reproduced exactly.</summary>
 public static class HfTokenizerJson
 {
+    /// <summary>Whether the <c>tokenizer.json</c> declares a BPE model with <c>byte_fallback</c>, the SentencePiece-style layout <see cref="SentencePieceBpeTokenizer"/> reads; a byte-level BPE file does not.</summary>
+    public static bool DeclaresByteFallback(ReadOnlySpan<byte> json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json.ToArray());
+        JsonElement root = doc.RootElement;
+        bool fallback = root.TryGetProperty("model", out JsonElement model) && model.ValueKind == JsonValueKind.Object
+            && model.TryGetProperty("byte_fallback", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
+        // A byte-level pre-tokenizer or decoder means a GPT-2-style file that happens to carry the flag.
+        return fallback && !MentionsByteLevel(root, "pre_tokenizer") && !MentionsByteLevel(root, "decoder");
+    }
+
+    private static bool MentionsByteLevel(JsonElement root, string stage)
+    {
+        if (!root.TryGetProperty(stage, out JsonElement element) || element.ValueKind != JsonValueKind.Object) return false;
+        if (element.TryGetProperty("type", out JsonElement type) && type.ValueKind == JsonValueKind.String && type.GetString() == "ByteLevel") return true;
+        foreach (string list in new[] { "pretokenizers", "decoders" })
+            if (element.TryGetProperty(list, out JsonElement items) && items.ValueKind == JsonValueKind.Array
+                && items.EnumerateArray().Any(static i => i.ValueKind == JsonValueKind.Object && i.TryGetProperty("type", out JsonElement t) && t.ValueKind == JsonValueKind.String && t.GetString() == "ByteLevel"))
+                return true;
+        return false;
+    }
+
     /// <summary>Parses a byte-level-BPE <c>tokenizer.json</c> stream into a ready <see cref="GgufTokenizer"/>. The caller owns <paramref name="json"/> (this does not dispose it). <paramref name="extraStopIds"/> is forwarded to the tokenizer for end-of-turn handling. <paramref name="bosToken"/> / <paramref name="eosToken"/> name the added-token literals for families that do not use the Llama-3 names.</summary>
     public static GgufTokenizer LoadByteLevelBpe(Stream json, IReadOnlyList<int>? extraStopIds = null,
         string? bosToken = null, string? eosToken = null)
@@ -66,8 +88,14 @@ public static class HfTokenizerJson
             && im.ValueKind == JsonValueKind.True;
 
         return new GgufTokenizer(tokens, merges, tokenType, bosId, eosId, extraStopIds,
-            ignoreMerges: ignoreMerges, preTokenizer: pipeline);
+            ignoreMerges: ignoreMerges, preTokenizer: pipeline, normalizeNfc: ReadNormalizer(root));
     }
+
+    /// <summary>True when the <c>normalizer</c> is NFC (Qwen's files), which composes decomposed text before the split as Hugging Face
+    /// does. Other normalizers stay unapplied, as before.</summary>
+    private static bool ReadNormalizer(JsonElement root) =>
+        root.TryGetProperty("normalizer", out JsonElement normalizer) && normalizer.ValueKind == JsonValueKind.Object
+        && normalizer.TryGetProperty("type", out JsonElement type) && type.GetString() == "NFC";
 
     /// <summary>The special-token ids the <c>post_processor</c> wraps a single sequence in, which Hugging Face adds when it encodes with
     /// <c>add_special_tokens=True</c> (the default, and what a serving <c>/v1/completions</c> endpoint does with a raw prompt). A missing or null

@@ -4,17 +4,17 @@ using Xunit;
 
 namespace HartsyInference.Core.Tests.Residency;
 
-/// <summary>The streaming window's bytes: prefetchAhead + 1 blocks at the widest block's size, the amount a headroom must include.</summary>
+/// <summary>The streaming window's bytes: prefetchAhead + 2 blocks at the widest block's size, the amount a headroom must include.</summary>
 public sealed class StreamingWindowTests
 {
     [Fact]
-    public void TheWindowIsPrefetchAheadPlusOneTimesTheWidestBlock()
+    public void TheWindowIsPrefetchAheadPlusTwoTimesTheWidestBlock()
     {
         IStreamableDenoiser denoiser = DispatchProxy.Create<IStreamableDenoiser, FakeDenoiser>();
         ((FakeDenoiser)(object)denoiser).Sizes = [100, 400, 250];
 
-        Assert.Equal(3 * 400, StreamingWindow.Bytes(denoiser, prefetchAhead: 2));
-        Assert.Equal(1 * 400, StreamingWindow.Bytes(denoiser, prefetchAhead: 0));
+        Assert.Equal(4 * 400, StreamingWindow.Bytes(denoiser, prefetchAhead: 2));
+        Assert.Equal(2 * 400, StreamingWindow.Bytes(denoiser, prefetchAhead: 0));
     }
 
     /// <summary>A denoiser with block sizes; the window reads only the count and each block's estimated bytes.</summary>

@@ -14,6 +14,9 @@ public sealed class DuoLoraSource : IDisposable
 
     private DuoLoraSource(IDisposable? owner) => _owner = owner;
 
+    /// <summary>The key prefix the LoRA was read under (<c>models.student.</c> or <c>models.generator.</c>); null for a safetensors file, which has none.</summary>
+    public string? FamilyPrefix { get; private set; }
+
     /// <summary>Module names that have both an A and a B matrix, sorted.</summary>
     public IReadOnlyCollection<string> Modules => _modules;
 
@@ -34,7 +37,7 @@ public sealed class DuoLoraSource : IDisposable
         try
         {
             string prefix = familyPrefix ?? PickFamily(checkpoint);
-            DuoLoraSource source = new(checkpoint);
+            DuoLoraSource source = new(checkpoint) { FamilyPrefix = prefix };
             foreach (KeyValuePair<string, DcpTensorEntry> entry in checkpoint.Entries)
             {
                 if (!entry.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;

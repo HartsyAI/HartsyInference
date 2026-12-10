@@ -14,7 +14,7 @@ using HartsyInference.Video.Encoding;
 namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>A constructed LongCat-Video pipeline: umT5 prompts, optional first-frame conditioning or video continuation, the flow-match denoising
-/// loop, and the Wan 2.1 VAE decode.</summary>
+/// loop, the Wan 2.1 VAE decode, and, when built with the refinement LoRA, the 720p refinement (<see cref="LongCatRefineStage"/>).</summary>
 public sealed class LongCatVideoRecipePipeline : IVideoRecipePipeline
 {
     /// <summary>The continuation's conditioning: the reference's <c>num_cond_frames</c> default of 13 pixel frames, which is four latents
@@ -56,7 +56,11 @@ public sealed class LongCatVideoRecipePipeline : IVideoRecipePipeline
     internal VideoGenerationResult GenerateFrom(VideoRequest request, VideoEffectiveSettings settings, LongCatContinuation.Source? continuation,
         IProgress<StepPreview>? progress, CancellationToken cancel)
     {
-        // The distilled build's cfg_step LoRA is live for this run only; the undistilled runs see the base weights.
+        // Planning reads the knob as it is now; this pipeline may have been built under another value.
+        if (continuation is not null && _parts.RefinementGate is not null)
+            throw new NotSupportedException(LongCatRecipeSupport.RefineContinuationRefusal);
+        // The distilled build's cfg_step LoRA is live for the generation only, not for the refinement after it; the undistilled runs see the
+        // base weights.
         using IDisposable? cfgStepScope = _distilled ? _parts.CfgStepGate?.Enable(1f) : null;
         cancel.ThrowIfCancellationRequested();
         // A continuation generates at the aspect bucket of its source, not at the requested size (see LongCatContinuation).
@@ -115,6 +119,14 @@ public sealed class LongCatVideoRecipePipeline : IVideoRecipePipeline
 
         byte[][] decoded = LongCatRecipeSupport.DecodeFrames(_backend, _parts.Decoder, latents, _parts.Channels, latentFrames, latentHeight, latentWidth);
         Logs.Info($"[LongCatVideoRecipePipeline] Decoded {decoded.Length} frames {width}x{height}.");
+        if (_parts.RefinementGate is not null)
+        {
+            cfgStepScope?.Dispose();
+            (byte[][] refined, int refinedWidth, int refinedHeight) = LongCatRefineStage.Run(_backend, _pipeline, _parts, decoded, width,
+                height, request.InitImage, positive, seed, settings.FlowShift ?? LongCatRecipeSupport.BaseFlowShift, bridge, cancel);
+            // Twice the frames over the same time: the demo writes the refined clip at twice the generation's rate.
+            return VideoRecipeUtils.ToResult(refined, refinedWidth, refinedHeight, request, audio: null, fps: 2 * settings.Fps);
+        }
         if (continuation is null)
             return VideoRecipeUtils.ToResult(decoded, width, height, request, audio: null, fps: settings.Fps);
 

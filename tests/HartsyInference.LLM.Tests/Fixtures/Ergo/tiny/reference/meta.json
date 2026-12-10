@@ -1,0 +1,35 @@
+{
+ "transformers": "5.25.0.dev0",
+ "torch": "2.6.0+cu124",
+ "seed": 20261203,
+ "tokens": [
+  342,
+  295,
+  274,
+  212,
+  224,
+  68,
+  161,
+  129,
+  85,
+  189,
+  228,
+  13,
+  65,
+  10,
+  138,
+  326
+ ],
+ "prefill": 6,
+ "window": 8,
+ "layers": 8,
+ "global_layers": [
+  3,
+  7
+ ],
+ "zero_expert": {
+  "layer": 2,
+  "expert": 5
+ },
+ "notes": "f32: float32 forward on BF16-rounded weights; bf16: matrices bfloat16, norms/router/gates/embedding float32"
+}

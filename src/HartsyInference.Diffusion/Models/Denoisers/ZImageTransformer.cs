@@ -2,11 +2,13 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
+using HartsyInference.Diffusion.Models.Denoisers.SanaWm;
 using HartsyInference.Diffusion.Prompting;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
-/// <summary>Z-Image diffusion transformer (Lumina2/NextDiT). Processes Qwen3-encoded caption tokens through context_refiner, packed image latent tokens through noise_refiner with timestep modulation, then concatenates and runs through 30 main layers with multi-axis RoPE. The final layer applies AdaLN(scale, shift) to image tokens only and projects back to patch space.</summary>
+/// <summary>Z-Image diffusion transformer (Lumina2/NextDiT). Processes Qwen3-encoded caption tokens through context_refiner, packed image latent tokens through noise_refiner with timestep modulation, then concatenates and runs through 30 main layers with multi-axis RoPE. The final layer applies AdaLN(scale, shift) to image tokens only and projects back to patch space.
+/// <para>Padding follows <see cref="ZImageConfig.PadStrategy"/>. <see cref="ZImagePadStrategy.Learned"/> (default) fills pad slots with the learned pad tokens and attends them. <see cref="ZImagePadStrategy.ZeroMasked"/> zero-fills them and excludes them as attention keys through an additive key bias, which the noise refiners, the context refiners and the main layers all receive. An optional second caption stream (already at the DiT width) is appended after <c>cap_embedder</c> and joins the same caption sequence.</para></summary>
 public sealed unsafe class ZImageTransformer : IDisposable
 {
     private readonly ZImageConfig _config;
@@ -22,8 +24,8 @@ public sealed unsafe class ZImageTransformer : IDisposable
     // timestep-INDEPENDENT, yet were recomputed every denoise step (~14 wasted block-forwards + 3 host
     // cos/sin table builds per step). Two bounded entries are required: Z-Image-Base alternates positive and
     // negative captions for CFG, so a single-entry cache deterministically evicts itself on every forward.
-    // Entries are keyed on encoder-output identity and padded length; regional conditioning bypasses the cache
-    // because its caption stream is plan/step-dependent.
+    // Entries are keyed on encoder-output identity (both caption streams) and padded length; regional conditioning
+    // bypasses the cache because its caption stream is plan/step-dependent.
     private readonly RefinedCaptionCacheEntry[] _refinedCaptionCache =
         [new RefinedCaptionCacheEntry(), new RefinedCaptionCacheEntry()];
     private long _refinedCaptionUseClock;
@@ -62,9 +64,14 @@ public sealed unsafe class ZImageTransformer : IDisposable
     private Tensor? _finalAdaLNWeight, _finalAdaLNBias;
     private Tensor? _finalLinearWeight, _finalLinearBias;
 
-    // Learned padding embeddings: cap_pad_token, x_pad_token, both shape [1, hidden].
+    // Learned padding embeddings: cap_pad_token, x_pad_token, both shape [1, hidden]. Read only on the Learned route.
     private Tensor? _capPadToken;
     private Tensor? _xPadToken;
+
+    /// <summary>Test seam: runs on the padded tensor after the pad slots are filled on the ZeroMasked route, with
+    /// (tensor, realLen, paddedLen). Tests write garbage into the pad rows here to prove a valid token cannot depend on
+    /// pad content. Null in production.</summary>
+    internal Action<Tensor, int, int>? PadFillHook { get; set; }
 
     public ZImageTransformer(ZImageConfig config)
     {
@@ -189,16 +196,18 @@ public sealed unsafe class ZImageTransformer : IDisposable
     /// <param name="latent">Input latent [B, in_channels, H, W] in latent space (already VAE-scaled).</param>
     /// <param name="captionEmbeddings">Qwen3-encoded caption [B, capRealLen, capFeatDim=2560].</param>
     /// <param name="sigma">Current sigma (flow-match noise level, 0..1).</param>
+    /// <param name="captionExtra">Optional second caption stream [B, L2, hidden] already at the DiT width (Ming's
+    /// directvlm rows). Appended after <c>cap_embedder</c>; the combined caption is padded and refined together.</param>
     /// <returns>Predicted velocity [B, in_channels, H, W] (in patch-space → unpatchified).</returns>
     public Tensor Forward(IBackend backend, Tensor latent, Tensor captionEmbeddings, float sigma,
-        RegionalPlan? regionalPlan = null, int regionalStep = 0)
+        RegionalPlan? regionalPlan = null, int regionalStep = 0, Tensor? captionExtra = null)
     {
         int batch = (int)latent.Shape[0];
         int inChannels = (int)latent.Shape[1];
         int patch = _config.PatchSize;
 
         (Tensor imgTokens, Tensor tEmb, int hPacked, int wPacked) =
-            ForwardCore(backend, latent, captionEmbeddings, sigma, regionalPlan, regionalStep);
+            ForwardCore(backend, latent, captionEmbeddings, sigma, regionalPlan, regionalStep, captionExtra: captionExtra);
         int imgRealLen = hPacked * wPacked;
 
         // ── 8. Final layer: AdaLN(scale only) → LayerNorm-no-affine + modulate → Linear → unpatchify ──
@@ -268,11 +277,12 @@ public sealed unsafe class ZImageTransformer : IDisposable
     /// The returned tensor is transformer-owned cache state; callers must not dispose it. Pipelines call this
     /// before measuring the denoise loop so the cache miss's intentional host materializations are reported as
     /// preparation rather than misattributed to a per-step residency failure.</summary>
-    internal Tensor PreparePackedCaption(IBackend backend, Tensor captionEmbeddings)
+    internal Tensor PreparePackedCaption(IBackend backend, Tensor captionEmbeddings, Tensor? captionExtra = null)
     {
-        int capRealLen = (int)captionEmbeddings.Shape[1];
+        ValidateCaptionExtra(captionExtra, 1);
+        int capRealLen = CaptionRealLength(captionEmbeddings, captionExtra);
         int capPaddedLen = PadUpTo(capRealLen, _config.SeqMultiOf);
-        return EnsureRefinedCaption(backend, captionEmbeddings, 1, capRealLen, capPaddedLen, _packedActivationDtype);
+        return EnsureRefinedCaption(backend, captionEmbeddings, captionExtra, 1, capRealLen, capPaddedLen, _packedActivationDtype);
     }
 
     /// <summary>Denoise-step core in packed token space (the Krea2 <c>ForwardPatched</c> pattern): consumes the
@@ -284,35 +294,39 @@ public sealed unsafe class ZImageTransformer : IDisposable
     /// fixed per-step region (<see cref="PackedCore"/>) is CUDA-graph-captured once and replayed per step —
     /// tEmb is refreshed into a fixed buffer, the cached caption is pinned device-resident (a pageable re-upload
     /// inside capture is illegal), and the velocity lands in a fixed pre-capture buffer the caller must NOT
-    /// dispose. Self-disables on capture failure; see the Krea2Transformer reference recipe.</para></summary>
+    /// dispose. Self-disables on capture failure; see the Krea2Transformer reference recipe.</para>
+    /// <para>The graph is not used when the ZeroMasked route has pad slots: the key bias is built per step from host
+    /// lengths, which a captured graph would bake in. Those steps run eagerly through the same fixed buffers.</para></summary>
     public Tensor ForwardPacked(IBackend backend, Tensor packedLatent, Tensor captionEmbeddings, float sigma,
-        int hPacked, int wPacked, Utilities.DeviceFeatureCache? stepCache = null)
+        int hPacked, int wPacked, Utilities.DeviceFeatureCache? stepCache = null, Tensor? captionExtra = null)
     {
         if (packedLatent.Shape.Rank != 3 || packedLatent.Shape[0] != 1)
             throw new ArgumentException($"packedLatent must be [1, imgSeq, C·p²], got {packedLatent.Shape}.", nameof(packedLatent));
+        ValidateCaptionExtra(captionExtra, 1);
 
         int imgRealLen = hPacked * wPacked;
         int imgPaddedLen = PadUpTo(imgRealLen, _config.SeqMultiOf);
-        int capRealLen = (int)captionEmbeddings.Shape[1];
+        int capRealLen = CaptionRealLength(captionEmbeddings, captionExtra);
         int capPaddedLen = PadUpTo(capRealLen, _config.SeqMultiOf);
         // Turbo uses the audited F16 hot path when enabled. Base remains F32 because its unnormalized attention V
         // range exceeds F16; see the matching Base-specific SDPA policy in ZImageBlock.
         DType act = _packedActivationDtype;
 
         Tensor tEmb = ComputeTimestepEmbedding(backend, sigma, 1);
-        Tensor refinedCaption = PreparePackedCaption(backend, captionEmbeddings);
+        Tensor refinedCaption = PreparePackedCaption(backend, captionEmbeddings, captionExtra);
         EnsureRefinerRope(hPacked, wPacked, imgPaddedLen);
         EnsureFullRope(hPacked, wPacked, imgPaddedLen, capPaddedLen);
 
-        // Graph mode requires the pipeline-routed fixed latent AND a pad-free image sequence (PadImage is a
-        // host op — capture-illegal). Everything else falls back to the eager drain-free path.
-        // An armed step cache is per-step-variable topology — a captured graph cannot replay it.
+        // Graph mode requires the pipeline-routed fixed latent AND a pad-free sequence (PadImage is a host op —
+        // capture-illegal; the ZeroMasked key bias is host-built per step). Everything else falls back to the eager
+        // drain-free path. An armed step cache is per-step-variable topology — a captured graph cannot replay it.
+        bool maskedRoute = _config.PadStrategy == ZImagePadStrategy.ZeroMasked && (imgPaddedLen != imgRealLen || capPaddedLen != capRealLen);
         bool graphMode = stepCache is null && DiTBlocks.DitStepGraph.Enabled && backend.StepGraphSupported && !_graphDead
-            && ReferenceEquals(packedLatent, _latentFixed) && imgPaddedLen == imgRealLen;
+            && ReferenceEquals(packedLatent, _latentFixed) && imgPaddedLen == imgRealLen && !maskedRoute;
         if (!graphMode)
         {
             Tensor eager = PackedCore(backend, packedLatent, refinedCaption, tEmb, hPacked, wPacked,
-                imgRealLen, imgPaddedLen, capPaddedLen, act, stepCache);
+                imgRealLen, imgPaddedLen, capRealLen, capPaddedLen, act, stepCache);
             tEmb.Dispose();
             return eager;
         }
@@ -365,7 +379,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         try
         {
             Tensor projected = PackedCore(backend, packedLatent, refinedCaption, _tEmbFixed, hPacked, wPacked,
-                imgRealLen, imgPaddedLen, capPaddedLen, act);
+                imgRealLen, imgPaddedLen, capRealLen, capPaddedLen, act);
             backend.CopyInto(_graphVelocity, projected);   // last captured op: land the velocity at a fixed, normal buffer
             projected.Dispose();
         }
@@ -377,7 +391,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
             _graphDead = _captureFailures.RecordFailure();
             HartsyInference.Core.Logging.Logs.Warning($"[Z-Image graph] capture invalidated — falling back to eager: {ex}");
             Tensor projected = PackedCore(backend, packedLatent, refinedCaption, _tEmbFixed, hPacked, wPacked,
-                imgRealLen, imgPaddedLen, capPaddedLen, act);
+                imgRealLen, imgPaddedLen, capRealLen, capPaddedLen, act);
             backend.CopyInto(_graphVelocity, projected);
             projected.Dispose();
             return _graphVelocity;
@@ -395,7 +409,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
                 _graphDead = _captureFailures.RecordFailure();
                 HartsyInference.Core.Logging.Logs.Warning($"[Z-Image graph] capture failed — falling back to eager: {ex.Message}");
                 Tensor projected = PackedCore(backend, packedLatent, refinedCaption, _tEmbFixed, hPacked, wPacked,
-                    imgRealLen, imgPaddedLen, capPaddedLen, act);
+                    imgRealLen, imgPaddedLen, capRealLen, capPaddedLen, act);
                 backend.CopyInto(_graphVelocity, projected);
                 projected.Dispose();
             }
@@ -408,10 +422,11 @@ public sealed unsafe class ZImageTransformer : IDisposable
     /// every step for a given (caption, resolution) — the property that makes it CUDA-graph-capturable.
     /// Caller owns <paramref name="tEmb"/>; the caption is cache-owned.</summary>
     private Tensor PackedCore(IBackend backend, Tensor packedLatent, Tensor refinedCaption, Tensor tEmb,
-        int hPacked, int wPacked, int imgRealLen, int imgPaddedLen, int capPaddedLen, DType act,
+        int hPacked, int wPacked, int imgRealLen, int imgPaddedLen, int capRealLen, int capPaddedLen, DType act,
         Utilities.DeviceFeatureCache? stepCache = null)
     {
         int hidden = _config.HiddenSize;
+        List<Tensor> scratch = [];
 
         Tensor imgEmbedded = new Tensor(new TensorShape(1, imgRealLen, hidden), DType.F32);
         backend.Linear(imgEmbedded, packedLatent, _xEmbedderWeight!, _xEmbedderBias);
@@ -431,10 +446,11 @@ public sealed unsafe class ZImageTransformer : IDisposable
             imgPadded = imgF16;
         }
 
+        Tensor? noiseBias = KeyBias(backend, 1, imgPaddedLen, [(0, imgRealLen)], scratch);
         Tensor refinedImage = imgPadded;
         for (int i = 0; i < _noiseRefiners.Length; i++)
         {
-            Tensor next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope);
+            Tensor next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope, noiseBias);
             refinedImage.Dispose();
             refinedImage = next;
         }
@@ -443,6 +459,10 @@ public sealed unsafe class ZImageTransformer : IDisposable
         backend.Concat(concat, new[] { refinedImage, refinedCaption }, dim: 1);
         refinedImage.Dispose();
 
+        // Main-layer key bias over [image | caption]: valid image rows, then valid caption rows past the padded image block.
+        Tensor? mainBias = KeyBias(backend, 1, imgPaddedLen + capPaddedLen,
+            [(0, imgRealLen), (imgPaddedLen, imgPaddedLen + capRealLen)], scratch);
+
         // Across-step First-Block cache (QwenImageTransformer wiring): main layer 0 always runs and its
         // output gates; hit = layers 1..N-1 replaced by layer0 + previous residual. Refiners always run.
         Tensor x = concat;
@@ -450,7 +470,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         int startLayer = 0;
         if (stepCache is not null && _layers.Length > 1)
         {
-            Tensor layer0 = _layers[0].Forward(backend, x, tEmb, _rope);
+            Tensor layer0 = _layers[0].Forward(backend, x, tEmb, _rope, mainBias);
             x.Dispose();
             x = layer0;
             startLayer = 1;
@@ -468,7 +488,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         }
         for (int i = startLayer; i < _layers.Length; i++)
         {
-            Tensor next = _layers[i].Forward(backend, x, tEmb, _rope);
+            Tensor next = _layers[i].Forward(backend, x, tEmb, _rope, mainBias);
             if (x != cacheAnchor) x.Dispose();
             x = next;
         }
@@ -492,6 +512,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
 
         Tensor finalProj = ApplyFinalLayer(backend, realImage, tEmb, 1, imgRealLen);
         realImage.Dispose();
+        DisposeAll(scratch);
         return finalProj;
     }
 
@@ -579,7 +600,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
     /// AdaLN final layer — Zeta-Chroma disposes it unused (its decoder head conditions on the tokens only).</summary>
     internal (Tensor imgTokens, Tensor tEmb, int hPacked, int wPacked) ForwardCore(
         IBackend backend, Tensor latent, Tensor captionEmbeddings, float sigma,
-        RegionalPlan? regionalPlan = null, int regionalStep = 0, int packedH = 0, int packedW = 0)
+        RegionalPlan? regionalPlan = null, int regionalStep = 0, int packedH = 0, int packedW = 0, Tensor? captionExtra = null)
     {
         // Packed fast path (the drain-free pipeline loop): `latent` is ALREADY the [B, imgRealLen, C·p²] token
         // grid (rank 3) with the grid dims passed explicitly — patchify is skipped and the caller keeps
@@ -588,6 +609,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         int batch = (int)latent.Shape[0];
         int hidden = _config.HiddenSize;
         int patch = _config.PatchSize;
+        ValidateCaptionExtra(captionExtra, batch);
 
         int hPacked, wPacked;
         if (packedInput)
@@ -608,6 +630,11 @@ public sealed unsafe class ZImageTransformer : IDisposable
         }
         int imgRealLen = hPacked * wPacked;
         int imgPaddedLen = PadUpTo(imgRealLen, _config.SeqMultiOf);
+        bool hasRegions = regionalPlan is not null && regionalPlan.Regions.Count > 0;
+        if (hasRegions && captionExtra is not null)
+            throw new NotSupportedException("Regional prompts cannot be combined with a second caption stream (the Ming directvlm rows); no upstream path defines it.");
+        if (hasRegions && _config.PadStrategy == ZImagePadStrategy.ZeroMasked)
+            throw new NotSupportedException("Regional prompts are not implemented on the ZeroMasked (Ming) padding route.");
 
         // Regional conditioning: append region caption streams (so they share cap_embedder +
         // context_refiner) and remember each region's caption-relative column range + image-grid
@@ -616,14 +643,14 @@ public sealed unsafe class ZImageTransformer : IDisposable
         bool ownsCaption = false;
         List<(int Start, int End)>? regionCapRanges = null;
         List<float[]>? regionGridMasks = null;
-        if (regionalPlan is not null && regionalPlan.Regions.Count > 0)
+        if (hasRegions)
         {
             (effCaption, _, regionCapRanges, regionGridMasks) =
-                RegionalConditioningLayout.BuildTextStream(regionalPlan, captionEmbeddings, hPacked, wPacked);
+                RegionalConditioningLayout.BuildTextStream(regionalPlan!, captionEmbeddings, hPacked, wPacked);
             ownsCaption = true;
         }
 
-        int capRealLen = (int)effCaption.Shape[1];
+        int capRealLen = CaptionRealLength(effCaption, captionExtra);
         int capPaddedLen = PadUpTo(capRealLen, _config.SeqMultiOf);
 
         // ── 1. Timestep embedding ──
@@ -632,10 +659,10 @@ public sealed unsafe class ZImageTransformer : IDisposable
 
         // ── 2. Caption embedding: cap_embedder + pad + context_refiner stack — CACHED across steps ──
         // Timestep-independent; regional runs bypass the cache (their caption stream is step-dependent).
-        bool captionCacheable = regionalPlan is null || regionalPlan.Regions.Count == 0;
+        bool captionCacheable = !hasRegions;
         Tensor refinedCaption = captionCacheable
-            ? EnsureRefinedCaption(backend, effCaption, batch, capRealLen, capPaddedLen, DType.F32)
-            : ComputeRefinedCaption(backend, effCaption, batch, capRealLen, capPaddedLen);
+            ? EnsureRefinedCaption(backend, effCaption, captionExtra, batch, capRealLen, capPaddedLen, DType.F32)
+            : ComputeRefinedCaption(backend, effCaption, captionExtra, batch, capRealLen, capPaddedLen);
         if (ownsCaption)
         {
             effCaption.Dispose();
@@ -661,10 +688,12 @@ public sealed unsafe class ZImageTransformer : IDisposable
         // Image-only RoPE for noise_refiner (cached by shape signature — timestep-independent).
         EnsureRefinerRope(hPacked, wPacked, imgPaddedLen);
 
+        List<Tensor> scratch = [];
+        Tensor? noiseBias = KeyBias(backend, batch, imgPaddedLen, [(0, imgRealLen)], scratch);
         Tensor refinedImage = imgPadded;
         for (int i = 0; i < _noiseRefiners.Length; i++)
         {
-            Tensor next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope);
+            Tensor next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope, noiseBias);
             refinedImage.Dispose();
             refinedImage = next;
             ZImageDebugDump.Dump($"noise_refiner.{i}", refinedImage);
@@ -682,7 +711,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         }
         else
         {
-            concat = Lumina2Transformer.ConcatAlongSeqDim(refinedImage, refinedCaption, batch, imgPaddedLen, capPaddedLen, hidden);
+            concat = DiTUtils.ConcatAlongSeqDim(refinedImage, refinedCaption);
         }
         if (ownsRefinedCaption)
             refinedCaption.Dispose();
@@ -706,17 +735,21 @@ public sealed unsafe class ZImageTransformer : IDisposable
             }
             attnBias = RegionalAttentionBias.Build(imgPaddedLen + capPaddedLen, 0, imgRealLen, absRanges, regionGridMasks!, regionWeights);
         }
+        // Pad-slot key mask for the main layers (ZeroMasked only; null on the Learned route and when nothing is padded).
+        Tensor? mainBias = attnBias ?? KeyBias(backend, batch, imgPaddedLen + capPaddedLen,
+            [(0, imgRealLen), (imgPaddedLen, imgPaddedLen + capRealLen)], scratch);
 
         // ── 6. Main layers ──
         Tensor x = concat;
         for (int i = 0; i < _layers.Length; i++)
         {
-            Tensor next = _layers[i].Forward(backend, x, tEmb, _rope, attnBias);
+            Tensor next = _layers[i].Forward(backend, x, tEmb, _rope, mainBias);
             x.Dispose();
             x = next;
             ZImageDebugDump.Dump($"layers.{i}", x);
         }
         attnBias?.Dispose();
+        DisposeAll(scratch);
 
         // ── 7. Slice off image portion (front of the [image, caption] sequence), trim pad tokens ──
         // B=1: the real image tokens are the CONTIGUOUS front rows [0, imgRealLen) of x, so slice + pad-trim
@@ -740,15 +773,19 @@ public sealed unsafe class ZImageTransformer : IDisposable
         return (realImage, tEmb, hPacked, wPacked);
     }
 
-    /// <summary>Computes the timestep embedding [B, adaLNEmbedDim] via sinusoidal × 1000 → Linear → SiLU → Linear.</summary>
+    /// <summary>Computes the timestep embedding [B, adaLNDim] via sinusoidal × 1000 → Linear → SiLU → Linear; both widths come from the weights.</summary>
     private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, int batch)
     {
-        int adaLNDim = _config.AdaLNEmbedDim;
+        // The sinusoid width is mlp.0's input (256 for Z-Image; the frequency embedding), and the output width is mlp.2's
+        // output, which is min(hidden, 256) — the AdaLN input width. The two differ for narrow DiTs (the Ming fixture is 256 → 64),
+        // so both come from the weights; ZImageConfig carries no AdaLN width. For Z-Image-Turbo/Base both are 256.
+        int sinDim = (int)_tEmbLinear1Weight!.Shape[1];
+        int adaLNDim = (int)_tEmbLinear2Weight!.Shape[0];
         float scaled = sigma * _config.TimestepScale;
 
-        TensorShape sinShape = new TensorShape(batch, adaLNDim);
+        TensorShape sinShape = new TensorShape(batch, sinDim);
         Tensor sinEmb = new Tensor(sinShape, DType.F32);
-        DiTUtils.SinusoidalTimestepEmbedding(sinEmb, scaled, batch, adaLNDim);
+        DiTUtils.SinusoidalTimestepEmbedding(sinEmb, scaled, batch, sinDim);
 
         // mlp.0 projects sinusoidal[adaLNDim] → mlp_hidden (1024 in Z-Image-Turbo). Read the dim from the actual weight shape.
         int mlpHidden = (int)_tEmbLinear1Weight!.Shape[0];
@@ -772,22 +809,24 @@ public sealed unsafe class ZImageTransformer : IDisposable
 
     /// <summary>Returns a refined caption stream from the bounded two-entry cache, recomputing on a key /
     /// padded-length / dtype miss. Two entries keep Z-Image-Base's alternating positive and negative captions
-    /// hot. Cached tensors are host-materialized so they survive activation sweeps; graph mode may additionally
-    /// pin an entry device-resident, so eviction must FreeWeights before Dispose.</summary>
-    private Tensor EnsureRefinedCaption(IBackend backend, Tensor captionEmbeddings, int batch, int capRealLen,
-        int capPaddedLen, DType act)
+    /// hot. The key is the identity of BOTH caption streams (the primary encoder output and the optional second
+    /// stream), so a different second stream never reuses a refined caption. Cached tensors are host-materialized so
+    /// they survive activation sweeps; graph mode may additionally pin an entry device-resident, so eviction must
+    /// FreeWeights before Dispose.</summary>
+    private Tensor EnsureRefinedCaption(IBackend backend, Tensor captionEmbeddings, Tensor? captionExtra, int batch,
+        int capRealLen, int capPaddedLen, DType act)
     {
         foreach (RefinedCaptionCacheEntry entry in _refinedCaptionCache)
         {
-            if (ReferenceEquals(entry.Key, captionEmbeddings) && entry.PaddedLength == capPaddedLen
-                && entry.Value is not null && entry.Value.DType == act)
+            if (ReferenceEquals(entry.Key, captionEmbeddings) && ReferenceEquals(entry.ExtraKey, captionExtra)
+                && entry.PaddedLength == capPaddedLen && entry.Value is not null && entry.Value.DType == act)
             {
                 entry.LastUse = ++_refinedCaptionUseClock;
                 return entry.Value;
             }
         }
 
-        Tensor refined = ComputeRefinedCaption(backend, captionEmbeddings, batch, capRealLen, capPaddedLen);
+        Tensor refined = ComputeRefinedCaption(backend, captionEmbeddings, captionExtra, batch, capRealLen, capPaddedLen);
         bool installed = false;
         try
         {
@@ -839,6 +878,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
             }
             target.Value = refined;
             target.Key = captionEmbeddings;
+            target.ExtraKey = captionExtra;
             target.PaddedLength = capPaddedLen;
             target.LastUse = ++_refinedCaptionUseClock;
             installed = true;
@@ -864,12 +904,25 @@ public sealed unsafe class ZImageTransformer : IDisposable
         }
     }
 
-    /// <summary>cap_embedder → pad → caption-RoPE → context_refiner stack. Timestep-independent; the caller
-    /// owns the returned tensor (the cacheable path routes through <see cref="EnsureRefinedCaption"/>).</summary>
-    private Tensor ComputeRefinedCaption(IBackend backend, Tensor caption, int batch, int capRealLen, int capPaddedLen)
+    /// <summary>cap_embedder → [second stream appended] → pad → caption-RoPE → context_refiner stack. Timestep-independent;
+    /// the caller owns the returned tensor (the cacheable path routes through <see cref="EnsureRefinedCaption"/>).
+    /// <paramref name="capRealLen"/> is the combined length (primary plus second stream).</summary>
+    private Tensor ComputeRefinedCaption(IBackend backend, Tensor caption, Tensor? captionExtra, int batch, int capRealLen, int capPaddedLen)
     {
-        Tensor capProjected = EmbedCaption(backend, caption, batch, capRealLen);
+        int hidden = _config.HiddenSize;
+        int primaryLen = (int)caption.Shape[1];
+        Tensor capProjected = EmbedCaption(backend, caption, batch, primaryLen);
         ZImageDebugDump.Dump("cap_embedder", capProjected);
+        if (captionExtra is not null)
+        {
+            // The second stream is already at the DiT width: cast it to the projected dtype and append it on the caption
+            // axis, so the caption positions and the context refiners see one continuous sequence.
+            Tensor extra = captionExtra.DType == capProjected.DType ? captionExtra : captionExtra.CastTo(capProjected.DType);
+            Tensor joined = DiTUtils.ConcatAlongSeqDim(capProjected, extra);
+            capProjected.Dispose();
+            if (!ReferenceEquals(extra, captionExtra)) extra.Dispose();
+            capProjected = joined;
+        }
         Tensor capPadded = PadCaption(capProjected, capRealLen, capPaddedLen, batch);
         // PadCaption may return the input unchanged when paddedLen==realLen — only dispose if it allocated a new tensor.
         if (!ReferenceEquals(capPadded, capProjected))
@@ -882,14 +935,17 @@ public sealed unsafe class ZImageTransformer : IDisposable
         _captionRope.Precompute(capPosIds);
         capPosIds.Dispose();
 
+        List<Tensor> scratch = [];
+        Tensor? refBias = KeyBias(backend, batch, capPaddedLen, [(0, capRealLen)], scratch);
         Tensor refined = capPadded;
         for (int i = 0; i < _contextRefiners.Length; i++)
         {
-            Tensor next = _contextRefiners[i].Forward(backend, refined, _captionRope);
+            Tensor next = _contextRefiners[i].Forward(backend, refined, _captionRope, refBias);
             refined.Dispose();
             refined = next;
             ZImageDebugDump.Dump($"context_refiner.{i}", refined);
         }
+        DisposeAll(scratch);
         return refined;
     }
 
@@ -939,7 +995,8 @@ public sealed unsafe class ZImageTransformer : IDisposable
         return projected;
     }
 
-    /// <summary>Pads caption tokens up to <paramref name="paddedLen"/> using <c>cap_pad_token</c> for the trailing slots.</summary>
+    /// <summary>Pads caption tokens up to <paramref name="paddedLen"/>. Learned route: <c>cap_pad_token</c> broadcast (or
+    /// zero when absent). ZeroMasked route: zero fill; the key bias keeps those slots out of attention.</summary>
     private Tensor PadCaption(Tensor capProjected, int realLen, int paddedLen, int batch)
     {
         if (paddedLen == realLen)
@@ -951,7 +1008,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
 
         float* srcPtr = (float*)capProjected.DataPointer;
         float* outPtr = (float*)output.DataPointer;
-        float* padPtr = _capPadToken is not null ? (float*)_capPadToken.DataPointer : null;
+        float* padPtr = _config.PadStrategy == ZImagePadStrategy.Learned && _capPadToken is not null ? (float*)_capPadToken.DataPointer : null;
 
         for (int b = 0; b < batch; b++)
         {
@@ -975,10 +1032,12 @@ public sealed unsafe class ZImageTransformer : IDisposable
             }
         }
 
+        if (_config.PadStrategy == ZImagePadStrategy.ZeroMasked)
+            PadFillHook?.Invoke(output, realLen, paddedLen);
         return output;
     }
 
-    /// <summary>Pads image tokens up to <paramref name="paddedLen"/> using <c>x_pad_token</c>.</summary>
+    /// <summary>Pads image tokens up to <paramref name="paddedLen"/>. Learned route: <c>x_pad_token</c>. ZeroMasked route: zero fill.</summary>
     private Tensor PadImage(Tensor imgEmbedded, int realLen, int paddedLen, int batch)
     {
         if (paddedLen == realLen)
@@ -990,7 +1049,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
 
         float* srcPtr = (float*)imgEmbedded.DataPointer;
         float* outPtr = (float*)output.DataPointer;
-        float* padPtr = _xPadToken is not null ? (float*)_xPadToken.DataPointer : null;
+        float* padPtr = _config.PadStrategy == ZImagePadStrategy.Learned && _xPadToken is not null ? (float*)_xPadToken.DataPointer : null;
 
         for (int b = 0; b < batch; b++)
         {
@@ -1012,7 +1071,49 @@ public sealed unsafe class ZImageTransformer : IDisposable
             }
         }
 
+        if (_config.PadStrategy == ZImagePadStrategy.ZeroMasked)
+            PadFillHook?.Invoke(output, realLen, paddedLen);
         return output;
+    }
+
+    /// <summary>ZeroMasked key padding mask: an additive <c>[batch, 1, 1, seqLen]</c> F32 bias that is 0 on the valid key slots
+    /// (the union of <paramref name="valid"/> ranges) and −∞ on every pad slot. A pad key is excluded outright
+    /// (docs/ATTENTION_CONTRACT.md §4), so no pad content can reach a valid query; the value never reaches a finite softmax.
+    /// Returns null on the Learned route, and when every slot is valid (nothing to mask). The tensor joins
+    /// <paramref name="scratch"/> and is released by the caller once the attention calls that read it have run.</summary>
+    private Tensor? KeyBias(IBackend backend, int batch, int seqLen, (int Start, int End)[] valid, List<Tensor> scratch)
+    {
+        if (_config.PadStrategy != ZImagePadStrategy.ZeroMasked)
+            return null;
+        int validCount = 0;
+        float[] row = new float[seqLen];
+        foreach ((int start, int end) in valid)
+        {
+            for (int s = start; s < end; s++)
+                row[s] = 1f;
+            validCount += end - start;
+        }
+        if (validCount >= seqLen)
+            return null;
+
+        float[] flat = new float[batch * seqLen];
+        for (int b = 0; b < batch; b++)
+            Array.Copy(row, 0, flat, b * seqLen, seqLen);
+        return DiTUtils.KeyPaddingBias(backend, flat.AsSpan(), batch, seqLen, float.NegativeInfinity, scratch);
+    }
+
+    /// <summary>Caption length the transformer sees: the primary encoder output plus the optional second stream.</summary>
+    private static int CaptionRealLength(Tensor caption, Tensor? captionExtra)
+        => (int)caption.Shape[1] + (captionExtra is null ? 0 : (int)captionExtra.Shape[1]);
+
+    private void ValidateCaptionExtra(Tensor? captionExtra, int batch)
+    {
+        if (captionExtra is null)
+            return;
+        if (captionExtra.Shape.Rank != 3 || captionExtra.Shape[0] != batch || captionExtra.Shape[2] != _config.HiddenSize)
+            throw new ArgumentException(
+                $"The second caption stream must be [B, L, {_config.HiddenSize}] (already at the DiT width) with B={batch}; got {captionExtra.Shape}.",
+                nameof(captionExtra));
     }
 
     /// <summary>Patchify: [B, C, H, W] → [B, hPacked*wPacked, pH*pW*C]. Diffusers Z-Image (`transformer_z_image.py:542-549`) uses inner-most order (pH, pW, C) — channel is the FASTEST-VARYING axis inside each patch, NOT the slowest. The matching <c>x_embedder</c> Linear was trained with this convention. </summary>
@@ -1148,7 +1249,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         int patchOutDim = _config.InChannels * _config.PatchSize * _config.PatchSize * _config.FramePatchSize;
 
         // SiLU first (final_layer's adaLN_modulation Sequential is `[SiLU, Linear]`).
-        TensorShape tShape = new TensorShape(batch, _config.AdaLNEmbedDim);
+        TensorShape tShape = new TensorShape(batch, tEmb.Shape[1]);
         Tensor activated = new Tensor(tShape, tEmb.DType);
         backend.Silu(activated, tEmb);
 
@@ -1179,6 +1280,13 @@ public sealed unsafe class ZImageTransformer : IDisposable
         return projected;
     }
 
+    private static void DisposeAll(List<Tensor> tensors)
+    {
+        foreach (Tensor t in tensors)
+            t.Dispose();
+        tensors.Clear();
+    }
+
     private static int PadUpTo(int n, int multiple)
     {
         int rem = n % multiple;
@@ -1188,6 +1296,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
     private sealed class RefinedCaptionCacheEntry
     {
         public object? Key;
+        public Tensor? ExtraKey;
         public Tensor? Value;
         public int PaddedLength = -1;
         public long LastUse;
@@ -1195,6 +1304,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         public void Clear()
         {
             Key = null;
+            ExtraKey = null;
             Value = null;
             PaddedLength = -1;
             LastUse = 0;

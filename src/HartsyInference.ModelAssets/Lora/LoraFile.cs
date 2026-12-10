@@ -65,6 +65,10 @@ public sealed class LoraFile : IDisposable
             {
                 layers = Fibo2LoraMapper.ParseLayers(loader, out fullWeightDiffs);
             }
+            else if (format == LoraFormat.Flux2)
+            {
+                layers = Flux2LoraMapper.ParseLayers(loader, ownedTensors, out fullWeightDiffs);
+            }
             else
             {
                 layers = format switch

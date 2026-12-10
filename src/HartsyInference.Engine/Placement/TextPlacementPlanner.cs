@@ -1,3 +1,5 @@
+using HartsyInference.Core.Logging;
+
 namespace HartsyInference.Engine.Placement;
 
 /// <summary>How a text model's weights are placed on the devices it runs on.</summary>
@@ -64,6 +66,10 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
 
     /// <summary>Why <see cref="ExpertsHostRunnable"/> is false; null when it is true.</summary>
     public string? ExpertsHostReason { get; init; }
+
+    /// <summary>Whether a layer split may spill each stage's routed experts that do not fit its device to the host (and on to
+    /// storage through the memory map) instead of refusing the split — the qwen4exp trunk's per-stage expert offload.</summary>
+    public bool SplitExpertOffload { get; init; }
 }
 
 /// <summary>One candidate device: its selector (<c>cuda:0</c>) and the bytes it has free now.</summary>
@@ -122,8 +128,18 @@ public static class TextPlacementPlanner
         if (mode == TextPlacementMode.Gpu || (mode == TextPlacementMode.Auto && single.Feasible)) return single;
 
         TextPlacement split = Split(demand, devices);
-        if (mode == TextPlacementMode.Split) return split;
+        if (mode == TextPlacementMode.Split)
+        {
+            // A split the resident weights do not fit still runs when each stage's experts can spill to the host.
+            return split.Feasible || !demand.SplitExpertOffload ? split : SplitOffload(demand, devices, hostFreeBytes);
+        }
         if (mode == TextPlacementMode.Auto && split.Feasible && devices.Count > 1) return split;
+
+        if (demand.SplitExpertOffload && devices.Count > 1)
+        {
+            TextPlacement splitOffload = SplitOffload(demand, devices, hostFreeBytes);
+            if (mode == TextPlacementMode.Auto && splitOffload.Feasible) return splitOffload;
+        }
 
         TextPlacement offload = Offload(demand, primary, hostFreeBytes);
         if (mode == TextPlacementMode.Offload) return offload;
@@ -189,6 +205,74 @@ public static class TextPlacementPlanner
             ? $"Split across {string.Join(" and ", names)}: each stage fits its share, prefill included."
             : $"{worst.Device} has {Gb(worst.FreeBytes)} free; its share of the split plus the prefill needs {Gb(worstNeed)}.";
         return new TextPlacement(TextPlacementMode.Split, fits, names, 0, worstNeed, worst.FreeBytes, reason);
+    }
+
+    /// <summary>A layer split whose stages keep only their dense weights resident: each stage's routed experts fill the VRAM its
+    /// dense share leaves (<paramref name="hostFreeBytes"/> is not a refusal — experts past every cache run on the host from the
+    /// memory-mapped checkpoint, page cache first, then storage). Feasible when every stage's dense share plus prefill and reserve
+    /// fits and the caches together hold at least <see cref="MinExpertBudgetBytes"/>; the reason names each device's expert budget
+    /// and the host/SSD share.</summary>
+    private static TextPlacement SplitOffload(TextPlacementDemand demand, IReadOnlyList<TextPlacementDevice> devices, long? hostFreeBytes)
+    {
+        string[] names = [.. devices.Select(static d => d.Device)];
+        long free = devices.Sum(static d => d.FreeBytes);
+        if (devices.Count < 2)
+        {
+            return new TextPlacement(TextPlacementMode.Split, false, names, 0, 0, free, "A split needs at least two GPUs.");
+        }
+        if (!demand.ExpertsHostRunnable)
+        {
+            return new TextPlacement(TextPlacementMode.Split, false, names, 0, 0, free,
+                $"Split expert offload runs missed experts on the CPU, and {demand.ExpertsHostReason}");
+        }
+        if (free <= 0)
+        {
+            return new TextPlacement(TextPlacementMode.Split, false, names, 0, 0, free, "The GPUs report no free memory.");
+        }
+        // Each stage is charged its free-memory share of the dense weights and KV cache, a full prefill and its reserve — the
+        // same accounting Split uses, minus the routed experts, which are the spillable part.
+        long shared = demand.DenseBytes + demand.KvBytes;
+        long[] budgets = new long[devices.Count];
+        long totalBudget = 0;
+        bool denseFits = true;
+        string? denseMiss = null;
+        for (int s = 0; s < devices.Count; s++)
+        {
+            TextPlacementDevice d = devices[s];
+            long stageNeed = (long)(shared * (d.FreeBytes / (double)free)) + demand.PrefillBytes + ReserveBytes;
+            if (stageNeed > d.FreeBytes)
+            {
+                denseFits = false;
+                denseMiss ??= $"{d.Device} has {Gb(d.FreeBytes)} free; its share of the split plus the prefill needs {Gb(stageNeed)}.";
+            }
+            long stageExpertDemand = (long)(demand.ExpertBytes * (d.FreeBytes / (double)free));
+            budgets[s] = Math.Max(0, Math.Min(d.FreeBytes - stageNeed, stageExpertDemand));
+            totalBudget += budgets[s];
+        }
+        if (!denseFits)
+        {
+            return new TextPlacement(TextPlacementMode.Split, false, names, 0, 0, free, denseMiss!);
+        }
+        if (totalBudget < MinExpertBudgetBytes)
+        {
+            return new TextPlacement(TextPlacementMode.Split, false, names, 0, MinExpertBudgetBytes, free,
+                $"The dense split leaves {Gb(totalBudget)} of expert cache across {names.Length} GPUs, under the "
+                + $"{Gb(MinExpertBudgetBytes)} minimum; the routed experts would all run on the CPU.");
+        }
+        long hostExperts = demand.ExpertBytes - totalBudget;
+        if (hostExperts > 0 && hostFreeBytes is long hostFreeKnown && hostExperts > hostFreeKnown)
+        {
+            Logs.Warning($"[TextPlacement] Split offload: {Gb(hostExperts)} of routed experts stay on the host, past the "
+                + $"{Gb(hostFreeKnown)} of free RAM — the overflow streams from the memory-mapped checkpoint (storage).");
+        }
+        string host = hostExperts <= 0
+            ? "every expert cached on the GPUs"
+            : hostFreeBytes is long hostFree && hostExperts > hostFree
+                ? $"{Gb(hostExperts)} of experts stay on the host, past the {Gb(hostFree)} of free RAM — streamed from storage"
+                : $"{Gb(hostExperts)} of experts stay on the host";
+        string perDevice = string.Join(", ", devices.Select((d, s) => $"{d.Device} caches {Gb(budgets[s])}"));
+        return new TextPlacement(TextPlacementMode.Split, true, names, 0, shared + totalBudget, free,
+            $"Split across {string.Join(" and ", names)} with per-stage expert offload: {perDevice}; {host}.");
     }
 
     private static TextPlacement Offload(TextPlacementDemand demand, TextPlacementDevice device, long? hostFreeBytes)

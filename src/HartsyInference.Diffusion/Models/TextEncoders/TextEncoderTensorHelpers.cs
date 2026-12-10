@@ -15,6 +15,13 @@ internal static unsafe class TextEncoderTensorHelpers
         catch (Exception error) { Logs.Error($"Failed to release text encoder {description}.", error); }
     }
 
+    /// <summary>Marks an encoder's weights <see cref="Tensor.SkipNativeFp8Gemm"/>. A native fp8 GEMM rounds each activation to E4M3's three mantissa
+    /// bits; through a language model's layers that rounding compounds into the features every denoising step reads.</summary>
+    internal static void KeepOffNativeFp8Gemm(IEnumerable<Tensor> weights)
+    {
+        foreach (Tensor weight in weights) weight.SkipNativeFp8Gemm = true;
+    }
+
     /// <summary>Copies a small request constant through the backend once so every layer reuses its device-resident activation. A reshape/view is deliberately not used: views have a different tensor identity and therefore cannot find the producer's activation-cache entry.</summary>
     internal static Tensor MakeResidentCopy(IBackend backend, Tensor host)
     {
@@ -186,15 +193,17 @@ internal static unsafe class TextEncoderTensorHelpers
     }
 
     /// <summary>Per-row <see cref="GatherRopeRows"/> for a right-padded batch: row <c>b</c>, token <c>s</c> takes position
-    /// <c>s</c> while <c>s &lt; validLengths[b]</c> and <paramref name="paddedPosition"/> after. Result is <c>[B, S, half]</c>.</summary>
+    /// <c>s</c> while <c>s &lt; validLengths[b]</c> and <see cref="TextEncoderPadding.PositionOf"/> of
+    /// <paramref name="paddedPosition"/> after. Result is <c>[B, S, half]</c>.</summary>
     internal static float[] GatherPaddedRopeRows(float[] halfTable, int half, int seqLen, int[] validLengths, int paddedPosition)
     {
         float[] gathered = new float[(long)validLengths.Length * seqLen * half];
         for (int b = 0; b < validLengths.Length; b++)
         {
+            TextEncoderPadding layout = new(validLengths[b], paddedPosition);
             for (int s = 0; s < seqLen; s++)
             {
-                int position = s < validLengths[b] ? s : paddedPosition;
+                int position = layout.PositionOf(s);
                 Array.Copy(halfTable, (long)position * half, gathered, ((long)b * seqLen + s) * half, half);
             }
         }

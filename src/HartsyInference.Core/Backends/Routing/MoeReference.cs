@@ -6,7 +6,7 @@ namespace HartsyInference.Core.Backends.Routing;
 
 /// <summary>CPU reference for the MoE routing, dispatch and combine primitives; CUDA is tested against it.</summary>
 /// <remarks>Route reproduces the host router of the LLM package exactly: strict-greater scans (lowest index wins a tie),
-/// the same float operation order, and the HF <c>masked_fill</c> quirk for dropped groups.</remarks>
+/// the same float operation order, and the HF <c>masked_fill(-inf)</c> for dropped groups (the device default of <see cref="MoeRouteArgs.MaskedGroupValue"/>).</remarks>
 public static class MoeReference
 {
     /// <summary>Checks tensor shapes, dtypes and args for <see cref="Route"/>; shared by every backend.</summary>

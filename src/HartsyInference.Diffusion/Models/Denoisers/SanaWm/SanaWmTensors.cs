@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.SanaWm;
 
@@ -48,19 +49,7 @@ internal static class SanaWmTensors
 
     /// <summary>Makes a host-built tensor an activation of <paramref name="backend"/>, so every later reader shares one device
     /// copy. Takes ownership of <paramref name="host"/>; on the CPU it is returned as it is.</summary>
-    internal static Tensor Stage(IBackend backend, Tensor host)
-    {
-        if (backend.Device.IsCpu)
-            return host;
-        try
-        {
-            return Copy(backend, host, host.Shape);
-        }
-        finally
-        {
-            host.Dispose();
-        }
-    }
+    internal static Tensor Stage(IBackend backend, Tensor host) => DiTUtils.StageHost(backend, host);
 
     /// <summary>A new host F32 tensor with every element set to <paramref name="value"/>.</summary>
     internal static Tensor Filled(TensorShape shape, float value)

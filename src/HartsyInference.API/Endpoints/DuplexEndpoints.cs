@@ -141,28 +141,14 @@ public static class DuplexEndpoints
 
     private static async Task<NativeDuplexOpenRequest> ReadOpenAsync(WebSocket socket, JsonSerializerOptions json, CancellationToken ct)
     {
-        using MemoryStream message = new();
-        byte[] buffer = new byte[16 * 1024];
-        WebSocketReceiveResult result;
-        do
-        {
-            result = await socket.ReceiveAsync(buffer, ct);
-            if (result.MessageType == WebSocketMessageType.Close)
-            {
-                throw new OperationCanceledException("The client closed the socket before opening a conversation.");
-            }
-            message.Write(buffer, 0, result.Count);
-            if (message.Length > 64L * 1024 * 1024)
-            {
-                throw new InvalidOperationException("The open message is too large (64 MB at most, including the voice reference).");
-            }
-        }
-        while (!result.EndOfMessage);
-        if (result.MessageType != WebSocketMessageType.Text)
+        (WebSocketMessageType type, byte[] data) = await WebSocketMessaging.ReadMessageAsync(socket, 64L * 1024 * 1024,
+                "The open message (including the voice reference)", ct)
+            ?? throw new OperationCanceledException("The client closed the socket before opening a conversation.");
+        if (type != WebSocketMessageType.Text)
         {
             throw new InvalidOperationException("The first message must be text: the JSON open request.");
         }
-        NativeDuplexOpenRequest open = JsonSerializer.Deserialize<NativeDuplexOpenRequest>(message.ToArray(), json)
+        NativeDuplexOpenRequest open = JsonSerializer.Deserialize<NativeDuplexOpenRequest>(data, json)
             ?? throw new InvalidOperationException("The open request is empty.");
         if (open.LeadFrames is < 0 or > 8)
         {
@@ -198,39 +184,16 @@ public static class DuplexEndpoints
             }
             if (result.MessageType == WebSocketMessageType.Text)
             {
-                if (IsCloseMessage(buffer.AsSpan(carry, result.Count)))
+                string? kind = WebSocketMessaging.MessageType(buffer.AsSpan(carry, result.Count), out JsonDocument? doc);
+                doc?.Dispose();
+                if (kind == "close")
                 {
                     return;
                 }
                 continue;
             }
-            int bytes = carry + result.Count;
-            int whole = bytes / width;
-            for (int i = 0; i < whole; i++)
-            {
-                samples[i] = pcm16
-                    ? BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(i * 2, 2)) / 32768f
-                    : BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(i * 4, 4));
-            }
+            (int whole, carry) = WebSocketMessaging.DecodePcm(buffer, carry + result.Count, pcm16, samples);
             voice.PushUserAudio(samples.AsSpan(0, whole));
-            carry = bytes - whole * width;
-            if (carry > 0)
-            {
-                buffer.AsSpan(whole * width, carry).CopyTo(buffer);
-            }
-        }
-    }
-
-    private static bool IsCloseMessage(ReadOnlySpan<byte> text)
-    {
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(text.ToArray());
-            return doc.RootElement.TryGetProperty("type", out JsonElement type) && type.GetString() == "close";
-        }
-        catch (JsonException)
-        {
-            return false;
         }
     }
 
@@ -264,63 +227,13 @@ public static class DuplexEndpoints
         }
     }
 
-    private static async Task SendJsonAsync(WebSocket socket, JsonSerializerOptions json, object message, CancellationToken ct)
-    {
-        if (socket.State != WebSocketState.Open)
-        {
-            return;
-        }
-        try
-        {
-            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(message, json);
-            await socket.SendAsync(payload, WebSocketMessageType.Text, true, ct);
-        }
-        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
-        {
-            // The client is gone; there is nobody to tell.
-        }
-    }
+    private static Task SendJsonAsync(WebSocket socket, JsonSerializerOptions json, object message, CancellationToken ct) =>
+        WebSocketMessaging.SendJsonAsync(socket, json, message, ct);
 
-    private static async Task CloseOutputAsync(WebSocket socket, WebSocketCloseStatus status)
-    {
-        try
-        {
-            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            {
-                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
-                await socket.CloseOutputAsync(status, "conversation ended", timeout.Token);
-            }
-        }
-        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
-        {
-            // Already closed from the other side.
-        }
-    }
+    private static Task CloseOutputAsync(WebSocket socket, WebSocketCloseStatus status) =>
+        WebSocketMessaging.CloseOutputAsync(socket, status, "conversation ended");
 
-    private static async Task CloseAsync(WebSocket socket, WebSocketCloseStatus status)
-    {
-        try
-        {
-            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived or WebSocketState.CloseSent)
-            {
-                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
-                await socket.CloseAsync(status, "conversation ended", timeout.Token);
-            }
-        }
-        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
-        {
-            // Already closed from the other side.
-        }
-    }
+    private static Task CloseAsync(WebSocket socket, WebSocketCloseStatus status) => WebSocketMessaging.CloseAsync(socket, status, "conversation ended");
 
-    private static async Task Swallow(Task task)
-    {
-        try
-        {
-            await task;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
-        {
-        }
-    }
+    private static Task Swallow(Task task) => WebSocketMessaging.Swallow(task);
 }

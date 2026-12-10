@@ -14,14 +14,15 @@ namespace HartsyInference.Diffusion.Utilities;
 internal static class SavedNoise
 {
     /// <summary>Noise of <paramref name="shape"/>: the file <paramref name="knob"/> names when it is set, else the seeded draw.</summary>
-    internal static Tensor Create(Knob<string?> knob, TensorShape shape, int seed, string logTag) =>
-        Create(knob, knob.Value, shape, seed, logTag);
+    internal static Tensor Create(Knob<string?> knob, TensorShape shape, int seed, string logTag, Func<TensorShape, int, Tensor>? seededDraw = null) =>
+        Create(knob, knob.Value, shape, seed, logTag, seededDraw);
 
     /// <summary>The same with the file the caller took from the setting's value, for a setting that names one file per part of a generation.</summary>
-    internal static Tensor Create(Knob<string?> knob, string? path, TensorShape shape, int seed, string logTag)
+    /// <param name="seededDraw">What draws the noise when no file is named: the model's reference generator (torch's), or null for the engine's own <see cref="SeedGenerator"/>.</param>
+    internal static Tensor Create(Knob<string?> knob, string? path, TensorShape shape, int seed, string logTag, Func<TensorShape, int, Tensor>? seededDraw = null)
     {
         if (string.IsNullOrWhiteSpace(path))
-            return SeedGenerator.CreateNoise(shape, seed);
+            return seededDraw is null ? SeedGenerator.CreateNoise(shape, seed) : seededDraw(shape, seed);
         Logs.Warning($"[{logTag}] {knob.Id} replaces the seeded noise with {path} (shape {shape}).");
         return LoadFloat32Npy(path, shape);
     }

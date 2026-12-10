@@ -18,20 +18,29 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>Parity of the FLUX.2 reference-edit forward, the diffusers-layout reader and the pipeline loop against
 /// diffusers (see <c>Fixtures/flux2_edit_tiny/meta.json</c> for the versions that wrote the fixture; regenerate with
-/// <c>tests/python-reference/dump_flux2_edit_tiny.py</c>). Random tiny weights in diffusers key names, F32 CPU on both sides.
+/// <c>tests/python-reference/dump_flux2_edit_tiny.py</c>, whose <c>--stages</c> mode writes every intermediate in float32 and
+/// float64 for a bisect). Random tiny weights in diffusers key names, F32 CPU on both sides.
 /// This covers the DiT, the position ids, the shared timestep, CFG, the Euler step and the sigma schedule; the VAE and the
 /// text encoder are separate and are covered by the real-weight layer-diff.</summary>
 public sealed class Flux2EditParityTests
 {
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "flux2_edit_tiny");
 
-    // Measured, not derived: the C# F32 forward sits 8e-6 (relative RMS) from diffusers here, and from float64, while diffusers' own
-    // F32 sits 4.5e-7 from float64 (`velocityF32VsF64RelRms` in meta.json), so the gap is ours, about 18x the rounding floor. It is the
-    // existing Flux2Transformer F32 path (the target-only call is as far off as the call with references) and is NOT bisected: RoPE
-    // precision (checked: 2e-7), SiLU (4.5e-8) and attention (9e-8) are not the cause. 8e-6 cannot hide a layout error such as a wrong
-    // T coordinate or timestep, which move the output by 1e-2 or more. Loop error grows with CFG 3.5 (5.6e-5 after two steps).
-    private const double ForwardTolerance = 2e-5;
-    private const double LoopTolerance = 2e-4;
+    // Relative RMS, measured on Windows x64 against the fixture; the bisect is in TROUBLESHOOTING.md (parity methodology).
+    // From diffusers' own timestep sinusoid: 4.8e-7 (F32), 3.2e-7 (float64), 4.0e-7 (target only). diffusers F32 is itself
+    // 3.7e-7 from float64, so this is the rounding floor; the bound is 3x the measurement.
+    private const double ForwardTolerance = 1.5e-6;
+
+    // Stock path, own sinusoid: velocity 7.9e-6 to 8.1e-6; the sinusoid is 5.4e-6 from diffusers' and 6.3e-6 from the exact
+    // table (diffusers': 5.4e-6). One frequency rounds an ulp apart in torch's exp at a phase of 520 rad; another platform's
+    // exp can round others, hence about 2.5x. A wrong T coordinate or timestep moves the output by 1e-2 or more.
+    private const double StockForwardTolerance = 2e-5;
+    private const double SinusoidTolerance = 1.5e-5;
+
+    // Loop after steps 0, 1, 2: 6.5e-6, 1.7e-5, 1.1e-5, with sigmas and timesteps bit-equal to diffusers'. That is the
+    // sinusoid alone under CFG 3.5: against a diffusers loop given a correctly rounded sinusoid it is 5.2e-7, 1.4e-6, 1.1e-6.
+    private const double FirstStepTolerance = 2e-5;
+    private const double LoopTolerance = 5e-5;
 
     private static Flux2Config Tiny => IrisZTestData.Config(modalities: 0);
 
@@ -67,15 +76,53 @@ public sealed class Flux2EditParityTests
         Assert.Equal(6, packed.Shape[1]);
 
         using Tensor both = Concat(backend, packed, refTokens);
-        using Tensor velocity = transformer.ForwardWithReferences(backend, both, cond, 0.6f, 2, 3, [0f, 10f]);
         using Tensor expected = reference.GetTensor("velocity_ref_sigma0p6");
         using Tensor expected64 = reference.GetTensor("velocity_ref_sigma0p6_f64");
-        AssertRelRms("target + reference velocity vs float64", velocity, expected64, ForwardTolerance);
-        AssertRelRms("target + reference velocity", velocity, expected, ForwardTolerance);
-
-        using Tensor aloneVelocity = transformer.ForwardWithReferences(backend, packed, cond, 0.6f, 2, 3, [0f]);
         using Tensor aloneExpected = reference.GetTensor("velocity_noref_sigma0p6");
-        AssertRelRms("target-only velocity", aloneVelocity, aloneExpected, ForwardTolerance);
+
+        // Everything after the timestep sinusoid, from the sinusoid diffusers used: the float32 floor.
+        using SafeTensorsLoader sinusoids = Sinusoid();
+        using Tensor sinusoid = sinusoids.GetTensor("sigma0p6");
+        using (Tensor velocity = transformer.ForwardWithReferences(backend, both, cond, sinusoid, 2, 3, [0f, 10f]))
+        {
+            AssertRelRms("target + reference velocity vs float64, diffusers sinusoid", velocity, expected64, ForwardTolerance);
+            AssertRelRms("target + reference velocity, diffusers sinusoid", velocity, expected, ForwardTolerance);
+        }
+        using (Tensor aloneVelocity = transformer.ForwardWithReferences(backend, packed, cond, sinusoid, 2, 3, [0f]))
+            AssertRelRms("target-only velocity, diffusers sinusoid", aloneVelocity, aloneExpected, ForwardTolerance);
+
+        // The stock path, which builds the sinusoid itself.
+        using (Tensor velocity = transformer.ForwardWithReferences(backend, both, cond, 0.6f, 2, 3, [0f, 10f]))
+        {
+            AssertRelRms("target + reference velocity vs float64", velocity, expected64, StockForwardTolerance);
+            AssertRelRms("target + reference velocity", velocity, expected, StockForwardTolerance);
+        }
+        using (Tensor aloneVelocity = transformer.ForwardWithReferences(backend, packed, cond, 0.6f, 2, 3, [0f]))
+            AssertRelRms("target-only velocity", aloneVelocity, aloneExpected, StockForwardTolerance);
+    }
+
+    [Fact]
+    public void TheTimestepSinusoidIsWithinExpRoundingOfDiffusersAndOfTheExactTable()
+    {
+        int channels = Tiny.TimestepChannels;
+        using Tensor ours = new(new TensorShape(1, channels), DType.F32);
+        DiTUtils.SinusoidalTimestepEmbedding(ours, 0.6f * 1000.0f, 1, channels);
+        using SafeTensorsLoader sinusoids = Sinusoid();
+        using Tensor diffusers = sinusoids.GetTensor("sigma0p6");
+        AssertRelRms("timestep sinusoid", ours, diffusers, SinusoidTolerance);
+
+        // The table in float64, [cos, sin]: both float32 tables sit a few 1e-6 from it, so neither is the reference for the other.
+        using Tensor exact = new(new TensorShape(1, channels), DType.F32);
+        Span<float> values = exact.AsSpan<float>();
+        int half = channels / 2;
+        for (int i = 0; i < half; i++)
+        {
+            double phase = 600.0 * Math.Exp(-Math.Log(10000.0) * i / half);
+            values[i] = (float)Math.Cos(phase);
+            values[half + i] = (float)Math.Sin(phase);
+        }
+        AssertRelRms("timestep sinusoid vs the float64 table", ours, exact, SinusoidTolerance);
+        AssertRelRms("diffusers timestep sinusoid vs the float64 table", diffusers, exact, SinusoidTolerance);
     }
 
     [Fact]
@@ -125,7 +172,7 @@ public sealed class Flux2EditParityTests
             {
                 using Tensor diffusersPacked = reference.GetTensor($"latents_step_{i}");
                 using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, bnMean, bnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
-                AssertRelRms($"latents after step {i}", latents[i], diffusers, LoopTolerance);
+                AssertRelRms($"latents after step {i}", latents[i], diffusers, i == 0 ? FirstStepTolerance : LoopTolerance);
             }
         }
         finally
@@ -142,18 +189,19 @@ public sealed class Flux2EditParityTests
         {
             string[] parts = entry.Name.Split('_');
             int tokens = int.Parse(parts[0]), steps = int.Parse(parts[1]);
-            float mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps);
-            FlowMatchEulerDiscreteScheduler scheduler = new(MathF.Exp(mu));
+            // The schedule as Flux2EditPipeline builds it; diffusers' float32 sigmas and timesteps, bit for bit.
+            double mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps);
+            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
             scheduler.SetTimesteps(steps);
 
-            Assert.True(Math.Abs(mu - entry.Value.GetProperty("mu").GetDouble()) < 1e-5, $"{entry.Name}: mu {mu}");
-            float[] expectedSigmas = entry.Value.GetProperty("sigmas").EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
-            float[] sigmas = scheduler.Sigmas();
-            Assert.Equal(expectedSigmas.Length, sigmas.Length);
-            for (int i = 0; i < sigmas.Length; i++)
-                Assert.True(Math.Abs(sigmas[i] - expectedSigmas[i]) < 2e-6f, $"{entry.Name}: sigma {i} is {sigmas[i]}, diffusers {expectedSigmas[i]}");
+            Assert.Equal(entry.Value.GetProperty("mu").GetDouble(), mu);
+            Assert.Equal(Floats(entry.Value, "sigmas"), scheduler.Sigmas());
+            Assert.Equal(Floats(entry.Value, "timesteps"), scheduler.Timesteps.ToArray());
         }
     }
+
+    private static float[] Floats(JsonElement schedule, string name) =>
+        schedule.GetProperty(name).EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
 
     private static SafeTensorsLoader Weights()
     {
@@ -166,6 +214,14 @@ public sealed class Flux2EditParityTests
     {
         SafeTensorsLoader loader = new();
         loader.Load(Path.Combine(Dir, "reference.safetensors"));
+        return loader;
+    }
+
+    /// <summary>The timestep sinusoid diffusers built for the sigma-0.6 call; the file header names the torch build.</summary>
+    private static SafeTensorsLoader Sinusoid()
+    {
+        SafeTensorsLoader loader = new();
+        loader.Load(Path.Combine(Dir, "timestep_sinusoid.safetensors"));
         return loader;
     }
 

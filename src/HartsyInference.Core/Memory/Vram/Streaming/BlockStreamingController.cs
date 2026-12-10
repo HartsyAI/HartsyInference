@@ -52,7 +52,12 @@ public sealed class BlockStreamingController : IDisposable
         {
             cache.PinUploadSource = true;
         }
+        // Host copies of the streamed weights (vram.streamHostCopyMb, default 0): the per-forward file read becomes a copy from RAM.
+        cache.HostCopyCapBytes = HostCopyCapBytesForMb(EngineKnobs.StreamHostCopyMb.Value);
     }
+
+    /// <summary>The host-copy cap in bytes for a <c>vram.streamHostCopyMb</c> value.</summary>
+    internal static long HostCopyCapBytesForMb(long mb) => mb << 20;
 
     /// <summary>The number of blocks under management.</summary>
     public int BlockCount => _blocks.Count;
@@ -80,7 +85,8 @@ public sealed class BlockStreamingController : IDisposable
 
     /// <summary>Call before block <paramref name="blockIdx"/>'s forward pass: awaits it, prefetches ahead, evicts past retain window.</summary>
     /// <remarks>Kicks off prefetch for <c>blockIdx + prefetchAhead</c> and evicts <c>blockIdx - retainBehind - 1</c> if outside the retain
-    /// window. Indexes outside <c>[0, BlockCount)</c> are no-ops.</remarks>
+    /// window. Indexes outside <c>[0, BlockCount)</c> are no-ops. Block 0 starts a pass: every block past the prefetch window is evicted
+    /// first, so the previous pass's tail does not stay on the device beside this pass's window.</remarks>
     public void BeforeBlockForward(int blockIdx)
     {
         ThrowIfDisposed();
@@ -88,6 +94,15 @@ public sealed class BlockStreamingController : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(blockIdx),
                 $"Block index {blockIdx} out of range [0, {_blocks.Count}).");
+        }
+
+        // No later call evicts a pass's tail; left resident it would sit beside the next pass's window, past StreamingWindow.Bytes.
+        if (blockIdx == 0)
+        {
+            for (int i = _prefetchAhead + 1; i < _blocks.Count; i++)
+            {
+                EvictBlock(i);
+            }
         }
 
         EnsureResident(blockIdx);
@@ -116,6 +131,8 @@ public sealed class BlockStreamingController : IDisposable
             EvictBlock(i);
         }
         _cache.DrainAndReleasePool();
+        // Pinned copies are DMA sources, so they are freed only after the drain above.
+        _cache.ReleaseHostCopies();
     }
 
     /// <summary>Returns the stream-ordered pool's reservations to the driver; call once at the end of every denoise step of a streamed loop.</summary>

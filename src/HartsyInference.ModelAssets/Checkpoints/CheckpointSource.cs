@@ -22,7 +22,8 @@ namespace HartsyInference.ModelAssets.Checkpoints;
 /// <c>.safetensors</c> whatever they hold, and a misread extension fails deep inside a parser rather than here.</para>
 /// <para><b>Lifetime:</b> the weights borrow memory-mapped file data. They are valid until this source is disposed, and
 /// a caller keeping tensors past that point reads freed pages. A converter's output normally borrows too, so the
-/// recipe holds the source for as long as it holds the converted weights.</para></remarks>
+/// recipe holds the source for as long as it holds the converted weights, and may release it early only when every tensor it
+/// keeps is its own copy (as <c>Flux2Recipe</c> does after narrowing).</para></remarks>
 public sealed class CheckpointSource : IDisposable
 {
     private readonly IDisposable _handle;

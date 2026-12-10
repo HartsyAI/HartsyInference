@@ -1,0 +1,580 @@
+{
+ "ovbCommit": "d457d3f7fe3a871d757956167ed552a1b4762ad8",
+ "height": 48,
+ "width": 64,
+ "generationHeight": 36,
+ "generationWidth": 48,
+ "seeds": [
+  0,
+  12345
+ ],
+ "tau": 58.0,
+ "thetaSize": 0.0008,
+ "thetaErosion": 0.1,
+ "gamma": 1.0,
+ "gapfillRadius": 3.0,
+ "gapfillThreshold": 58.0,
+ "grabcut": {
+  "iterations": 2,
+  "band": {
+   "mode": "fixed",
+   "radius": 3
+  },
+  "ring_scale": 1.0,
+  "crop_margin": 5,
+  "min_area_ratio": 0.9
+ },
+ "pool": [
+  {
+   "name": "blue",
+   "rgb": [
+    30,
+    60,
+    220
+   ]
+  },
+  {
+   "name": "lime",
+   "rgb": [
+    170,
+    235,
+    40
+   ]
+  },
+  {
+   "name": "red",
+   "rgb": [
+    220,
+    30,
+    30
+   ]
+  },
+  {
+   "name": "sky blue",
+   "rgb": [
+    120,
+    200,
+    235
+   ]
+  },
+  {
+   "name": "dark green",
+   "rgb": [
+    20,
+    90,
+    35
+   ]
+  },
+  {
+   "name": "pink",
+   "rgb": [
+    250,
+    130,
+    190
+   ]
+  },
+  {
+   "name": "apricot",
+   "rgb": [
+    255,
+    180,
+    120
+   ]
+  },
+  {
+   "name": "mint",
+   "rgb": [
+    150,
+    240,
+    180
+   ]
+  },
+  {
+   "name": "wine",
+   "rgb": [
+    110,
+    30,
+    60
+   ]
+  },
+  {
+   "name": "magenta",
+   "rgb": [
+    230,
+    40,
+    200
+   ]
+  },
+  {
+   "name": "navy",
+   "rgb": [
+    20,
+    25,
+    110
+   ]
+  },
+  {
+   "name": "green",
+   "rgb": [
+    40,
+    160,
+    50
+   ]
+  },
+  {
+   "name": "yellow",
+   "rgb": [
+    250,
+    225,
+    30
+   ]
+  },
+  {
+   "name": "brown",
+   "rgb": [
+    130,
+    75,
+    40
+   ]
+  },
+  {
+   "name": "white",
+   "rgb": [
+    250,
+    250,
+    250
+   ]
+  },
+  {
+   "name": "olive",
+   "rgb": [
+    120,
+    120,
+    25
+   ]
+  },
+  {
+   "name": "lavender",
+   "rgb": [
+    200,
+    170,
+    235
+   ]
+  },
+  {
+   "name": "teal",
+   "rgb": [
+    20,
+    130,
+    130
+   ]
+  },
+  {
+   "name": "orange",
+   "rgb": [
+    245,
+    130,
+    30
+   ]
+  },
+  {
+   "name": "hot pink",
+   "rgb": [
+    255,
+    40,
+    150
+   ]
+  },
+  {
+   "name": "plum",
+   "rgb": [
+    150,
+    70,
+    140
+   ]
+  },
+  {
+   "name": "gray",
+   "rgb": [
+    140,
+    140,
+    140
+   ]
+  },
+  {
+   "name": "purple",
+   "rgb": [
+    140,
+    30,
+    170
+   ]
+  },
+  {
+   "name": "beige",
+   "rgb": [
+    235,
+    220,
+    170
+   ]
+  },
+  {
+   "name": "steel blue",
+   "rgb": [
+    70,
+    130,
+    180
+   ]
+  },
+  {
+   "name": "cyan",
+   "rgb": [
+    40,
+    210,
+    210
+   ]
+  },
+  {
+   "name": "royal blue",
+   "rgb": [
+    55,
+    90,
+    210
+   ]
+  },
+  {
+   "name": "sea green",
+   "rgb": [
+    45,
+    170,
+    120
+   ]
+  },
+  {
+   "name": "rust",
+   "rgb": [
+    180,
+    70,
+    25
+   ]
+  },
+  {
+   "name": "mustard",
+   "rgb": [
+    205,
+    170,
+    30
+   ]
+  },
+  {
+   "name": "mauve",
+   "rgb": [
+    200,
+    150,
+    170
+   ]
+  },
+  {
+   "name": "maroon",
+   "rgb": [
+    125,
+    25,
+    30
+   ]
+  }
+ ],
+ "ties": [
+  {
+   "rgb": [
+    55,
+    15,
+    30
+   ],
+   "tied": [
+    0,
+    9
+   ],
+   "cKDTree": 0
+  },
+  {
+   "rgb": [
+    210,
+    230,
+    35
+   ],
+   "tied": [
+    2,
+    13
+   ],
+   "cKDTree": 13
+  },
+  {
+   "rgb": [
+    160,
+    185,
+    235
+   ],
+   "tied": [
+    4,
+    17
+   ],
+   "cKDTree": 17
+  },
+  {
+   "rgb": [
+    70,
+    105,
+    30
+   ],
+   "tied": [
+    5,
+    16
+   ],
+   "cKDTree": 16
+  },
+  {
+   "rgb": [
+    240,
+    85,
+    195
+   ],
+   "tied": [
+    6,
+    10
+   ],
+   "cKDTree": 6
+  },
+  {
+   "rgb": [
+    225,
+    140,
+    180
+   ],
+   "tied": [
+    6,
+    31
+   ],
+   "cKDTree": 31
+  },
+  {
+   "rgb": [
+    250,
+    155,
+    75
+   ],
+   "tied": [
+    7,
+    19
+   ],
+   "cKDTree": 7
+  },
+  {
+   "rgb": [
+    245,
+    200,
+    145
+   ],
+   "tied": [
+    7,
+    24
+   ],
+   "cKDTree": 7
+  },
+  {
+   "rgb": [
+    230,
+    175,
+    75
+   ],
+   "tied": [
+    7,
+    30
+   ],
+   "cKDTree": 30
+  },
+  {
+   "rgb": [
+    200,
+    245,
+    215
+   ],
+   "tied": [
+    8,
+    15
+   ],
+   "cKDTree": 15
+  },
+  {
+   "rgb": [
+    145,
+    190,
+    160
+   ],
+   "tied": [
+    8,
+    22
+   ],
+   "cKDTree": 8
+  },
+  {
+   "rgb": [
+    175,
+    195,
+    175
+   ],
+   "tied": [
+    8,
+    31
+   ],
+   "cKDTree": 31
+  },
+  {
+   "rgb": [
+    130,
+    50,
+    100
+   ],
+   "tied": [
+    9,
+    21
+   ],
+   "cKDTree": 9
+  },
+  {
+   "rgb": [
+    190,
+    55,
+    170
+   ],
+   "tied": [
+    10,
+    21
+   ],
+   "cKDTree": 10
+  },
+  {
+   "rgb": [
+    185,
+    35,
+    185
+   ],
+   "tied": [
+    10,
+    23
+   ],
+   "cKDTree": 10
+  },
+  {
+   "rgb": [
+    45,
+    130,
+    155
+   ],
+   "tied": [
+    18,
+    25
+   ],
+   "cKDTree": 25
+  },
+  {
+   "rgb": [
+    250,
+    85,
+    90
+   ],
+   "tied": [
+    19,
+    20
+   ],
+   "cKDTree": 19
+  },
+  {
+   "rgb": [
+    225,
+    150,
+    30
+   ],
+   "tied": [
+    19,
+    30
+   ],
+   "cKDTree": 30
+  },
+  {
+   "rgb": [
+    145,
+    105,
+    140
+   ],
+   "tied": [
+    21,
+    22
+   ],
+   "cKDTree": 21
+  },
+  {
+   "rgb": [
+    145,
+    50,
+    155
+   ],
+   "tied": [
+    21,
+    23
+   ],
+   "cKDTree": 23
+  },
+  {
+   "rgb": [
+    105,
+    135,
+    160
+   ],
+   "tied": [
+    22,
+    25
+   ],
+   "cKDTree": 25
+  },
+  {
+   "rgb": [
+    170,
+    145,
+    155
+   ],
+   "tied": [
+    22,
+    31
+   ],
+   "cKDTree": 31
+  },
+  {
+   "rgb": [
+    55,
+    170,
+    195
+   ],
+   "tied": [
+    25,
+    26
+   ],
+   "cKDTree": 26
+  }
+ ],
+ "prompts": {
+  "car/0": "[TASK: INSTANCE_SEGMENTATION] This image shows segmentation masks for car from the input image. The background is set to black color [0, 0, 0]. Each car instance is represented by a solid mask, and a different color is used for each mask. Instances are numbered by where their mask first appears in a left-to-right scan of the image (ties broken top to bottom). The 1st car is blue, the 2nd is lime, the 3rd is red, the 4th is sky blue, the 5th is dark green, the 6th is pink, the 7th is apricot, the 8th is mint, the 9th is wine, the 10th is magenta, the 11th is navy, the 12th is green, the 13th is yellow, the 14th is brown, the 15th is white, the 16th is olive, the 17th is lavender, the 18th is teal, the 19th is orange, the 20th is hot pink, the 21st is plum, the 22nd is gray, the 23rd is purple, the 24th is beige, the 25th is steel blue, the 26th is cyan, the 27th is royal blue, the 28th is sea green, the 29th is rust, the 30th is mustard, the 31st is mauve, the 32nd is maroon.",
+  "car/1": "[TASK: INSTANCE_SEGMENTATION] This image shows segmentation masks for car from the input image. The background is set to black color [0, 0, 0]. Each car is represented by a different color. Instances are numbered by where their mask first appears in a left-to-right scan of the image (ties broken top to bottom). The 1st car is blue, the 2nd is lime, the 3rd is red, the 4th is sky blue, the 5th is dark green, the 6th is pink, the 7th is apricot, the 8th is mint, the 9th is wine, the 10th is magenta, the 11th is navy, the 12th is green, the 13th is yellow, the 14th is brown, the 15th is white, the 16th is olive, the 17th is lavender, the 18th is teal, the 19th is orange, the 20th is hot pink, the 21st is plum, the 22nd is gray, the 23rd is purple, the 24th is beige, the 25th is steel blue, the 26th is cyan, the 27th is royal blue, the 28th is sea green, the 29th is rust, the 30th is mustard, the 31st is mauve, the 32nd is maroon.",
+  "car/2": "[TASK: INSTANCE_SEGMENTATION] Generate an instance segmentation visualization of this image. Each \"car\" is colored differently. Leave everything else black [0, 0, 0]. Instances are numbered by where their mask first appears in a left-to-right scan of the image (ties broken top to bottom). The 1st car is blue, the 2nd is lime, the 3rd is red, the 4th is sky blue, the 5th is dark green, the 6th is pink, the 7th is apricot, the 8th is mint, the 9th is wine, the 10th is magenta, the 11th is navy, the 12th is green, the 13th is yellow, the 14th is brown, the 15th is white, the 16th is olive, the 17th is lavender, the 18th is teal, the 19th is orange, the 20th is hot pink, the 21st is plum, the 22nd is gray, the 23rd is purple, the 24th is beige, the 25th is steel blue, the 26th is cyan, the 27th is royal blue, the 28th is sea green, the 29th is rust, the 30th is mustard, the 31st is mauve, the 32nd is maroon.",
+  "car/3": "[TASK: INSTANCE_SEGMENTATION] This image is a segmentation task derived from the input. The \"car\" instances are each represented by a unique, solid color on a black [0, 0, 0] background. Instances are numbered by where their mask first appears in a left-to-right scan of the image (ties broken top to bottom). The 1st car is blue, the 2nd is lime, the 3rd is red, the 4th is sky blue, the 5th is dark green, the 6th is pink, the 7th is apricot, the 8th is mint, the 9th is wine, the 10th is magenta, the 11th is navy, the 12th is green, the 13th is yellow, the 14th is brown, the 15th is white, the 16th is olive, the 17th is lavender, the 18th is teal, the 19th is orange, the 20th is hot pink, the 21st is plum, the 22nd is gray, the 23rd is purple, the 24th is beige, the 25th is steel blue, the 26th is cyan, the 27th is royal blue, the 28th is sea green, the 29th is rust, the 30th is mustard, the 31st is mauve, the 32nd is maroon.",
+  "driver's seat/2": "[TASK: INSTANCE_SEGMENTATION] Generate an instance segmentation visualization of this image. Each \"driver's seat\" is colored differently. Leave everything else black [0, 0, 0]. Instances are numbered by where their mask first appears in a left-to-right scan of the image (ties broken top to bottom). The 1st driver's seat is blue, the 2nd is lime, the 3rd is red, the 4th is sky blue, the 5th is dark green, the 6th is pink, the 7th is apricot, the 8th is mint, the 9th is wine, the 10th is magenta, the 11th is navy, the 12th is green, the 13th is yellow, the 14th is brown, the 15th is white, the 16th is olive, the 17th is lavender, the 18th is teal, the 19th is orange, the 20th is hot pink, the 21st is plum, the 22nd is gray, the 23rd is purple, the 24th is beige, the 25th is steel blue, the 26th is cyan, the 27th is royal blue, the 28th is sea green, the 29th is rust, the 30th is mustard, the 31st is mauve, the 32nd is maroon."
+ },
+ "versions": {
+  "opencv": "4.10.0",
+  "numpy": "2.2.6",
+  "scipy": "1.15.3",
+  "pillow": "13.0.0",
+  "python": "3.12.10",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cv2Threads": 1
+ },
+ "note": "synthetic inputs; masks are uint8 stacks [instances, H, W]; inst<k>_* are the GrabCut stages of instance k at seed 0"
+}

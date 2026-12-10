@@ -27,6 +27,16 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     }
 
     /// <inheritdoc/>
+    public void PlaceWeights()
+    {
+        lock (CallLock)
+        {
+            ThrowIfClosed();
+            _backend.PreloadWeights(_runner.Weights);
+        }
+    }
+
+    /// <inheritdoc/>
     public string Transcribe(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
     {
         ThrowIfClosed();
@@ -42,10 +52,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
             throw new ArgumentException("A transcriber lease returns plain text; request word timestamps or diarization "
                 + "through ITranscribeService.RunAsync.", nameof(options));
         }
-        LongFormTranscription.RequireWithinLimit(_runner.MaxInputSeconds, pcm.Length / (double)sampleRate, nameof(pcm));
-        float[] audio = sampleRate == _inputSampleRate ? pcm.ToArray()
-            : Resampler.Create(sampleRate, _inputSampleRate).Resample(pcm);
-        IReadOnlyList<SpeechWindow> windows = LongFormTranscription.Plan(audio, _inputSampleRate, _runner.MaxInputSeconds);
+        (float[] audio, IReadOnlyList<SpeechWindow> windows) = Prepare(pcm, sampleRate);
         string text;
         lock (CallLock)
         {
@@ -65,5 +72,64 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
             }
         }
         return text?.Trim() ?? string.Empty;
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<WordSegment> TranscribeWords(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
+    {
+        ThrowIfClosed();
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+        if (pcm.IsEmpty)
+        {
+            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
+        }
+        if (options.Diarization)
+        {
+            throw new ArgumentException("A transcriber lease does not diarize; request it through "
+                + "ITranscribeService.RunAsync.", nameof(options));
+        }
+        AudioRequest timed = options with { WordTimestamps = true };
+        (float[] audio, IReadOnlyList<SpeechWindow> windows) = Prepare(pcm, sampleRate);
+        IReadOnlyList<SttSegment>? segments;
+        lock (CallLock)
+        {
+            ThrowIfClosed();
+            try
+            {
+                segments = windows.Count > 1
+                    ? LongFormTranscription.Transcribe(_runner, _backend, audio, _inputSampleRate, windows, timed,
+                        timed: true, Closing).Segments
+                    : _runner.TranscribeTimed(_backend, audio, timed);
+            }
+            catch (OperationCanceledException) when (Closing.IsCancellationRequested)
+            {
+                ThrowIfClosed();
+                throw;
+            }
+        }
+        if (segments is null)
+        {
+            throw new NotSupportedException($"'{ModelKey}' emits no timestamp tokens, so it cannot time words; "
+                + "only the Whisper family can.");
+        }
+        List<WordSegment> words = new List<WordSegment>(segments.Count);
+        foreach (SttSegment segment in segments)
+        {
+            if (segment.IsWord)
+            {
+                words.Add(new WordSegment { Word = segment.Text.Trim(), Start = segment.Start, End = segment.End });
+            }
+        }
+        return words;
+    }
+
+    /// <summary>Checks the clip against the length limit and returns it at the runner's rate, planned into its windows.</summary>
+    private (float[] Audio, IReadOnlyList<SpeechWindow> Windows) Prepare(ReadOnlySpan<float> pcm, int sampleRate)
+    {
+        LongFormTranscription.RequireWithinLimit(_runner.MaxInputSeconds, pcm.Length / (double)sampleRate, nameof(pcm));
+        float[] audio = sampleRate == _inputSampleRate ? pcm.ToArray()
+            : Resampler.Create(sampleRate, _inputSampleRate).Resample(pcm);
+        return (audio, LongFormTranscription.Plan(audio, _inputSampleRate, _runner.MaxInputSeconds));
     }
 }
