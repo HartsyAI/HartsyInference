@@ -129,6 +129,10 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Wan 2.2 TI2V-5B to ComfyUI parity (warm 6.6 s vs 4.5 s at 512×320, 25 f, 20 steps on a 4090). The gap is the
   denoise: GEMMs already run near the card's F16 rate, and ~1.5 s per generation is per-op glue across ~330 ops per
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
+- [ ] Bernini-R: the A14B pair at 848x480 on the RTX 4090 (memory, step time, real clips), a block comparison of the released pair,
+  a SwarmUI class, and the reference's motion-edit sentence ([status](MODEL_STATUS_VIDEO.md#bernini-r)).
+- [ ] Plain Wan 2.1 decodes its VAE in F32, which takes 11.0 GB at 848x480 and spills on a 12 GB card, and
+  `WanVideoPipeline.WanDecodeReserveBytes` expects 5.0 GB. Bernini-R already decodes in BF16 (`Wan21VaeDecoder` `computeDtype`).
 - [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
   camera solve, a splat rasteriser, 3DGS training, guided rings 2 to 4 and the Stage 2 polish are not ported
   ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)). On hold: the DA3 camera-pose check failed on 2026-12-09

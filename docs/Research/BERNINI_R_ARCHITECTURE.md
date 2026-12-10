@@ -9,7 +9,7 @@ status is in [video status](../Checklists/MODEL_STATUS_VIDEO.md).
 
 | What | Pin |
 |---|---|
-| Comfy weights | `Comfy-Org/Bernini-R` (repackaged single files), Apache-2.0 per its card |
+| Comfy weights | `Comfy-Org/Bernini-R` @ `f7fd9812e54095d0c511d5e7429e6d8f6acc381a` (repackaged single files), Apache-2.0 per its card |
 | Original weights | `ByteDance/Bernini-R-1.3B-Diffusers`, `ByteDance/Bernini-R-Diffusers` (A14B pair), Apache-2.0 |
 | `wan2.1_bernini_1.3B_fp16.safetensors` | 2,838,276,200 B, sha256 `80fa7848325b948eb29c61b46af5c22a748b0b1f1d66039f6f56c5c77e9ed803` |
 | `wan2.2_bernini_r_high_noise_fp8_scaled.safetensors` | 15,574,833,216 B, sha256 `9ff3d7369da98f8eaf71045f7d0e99d5e344eea5e7dc934a930608786fe73f52` |
@@ -66,6 +66,23 @@ image edit) the output takes that source's size.
 
 ## Memory
 
-`WanVideoPipeline.WanActivationReserveBytes` counts target tokens. An 848x480 81-frame target is 33,390 tokens and a source
+The denoise reserve is `WanVideoPipeline.WanActivationReserveBytes` over the target's tokens and those of the largest condition. An 848x480 81-frame target is 33,390 tokens and a source
 video of the same size doubles that. At width 5120 with F32 branches the reserve is 7.0 GB for text to video and 12.5 GB for
-a video edit, beside a 14.5 GiB fp8 expert. So the pair needs block streaming on a 12 GB card, and on a 24 GB card for edits.
+a video edit, beside a 14.4 GB fp8 expert. These are the planner's estimates, not readings. The pair therefore streams the blocks that do
+not fit, one expert on the card at a time, and frees the first expert when the second takes over.
+
+The Wan 2.1 VAE decodes one latent frame at a time, so its memory depends on the size of the picture and not on the length of the clip:
+11.0 GB in F32 and 5.2 GB in BF16 at 848x480. Bernini-R uses BF16.
+
+## Engine surface
+
+| Part | Where |
+|---|---|
+| Context tokens and source ids | `WanVideoTransformer.ForwardInContext`, `WanRope.BuildSourceCosSin` |
+| Denoise loop, expert placement, decode | `WanVideoPipeline.GenerateInContext` |
+| Guidance chain | `ChainedGuidance`, described per task by `WanInContextGuidance` |
+| Sampler grid | `FlowUniPCMultistepScheduler.SetDiffusersTimesteps` |
+| Task, prompt sentence, sizes, frame sampling, refusals | `BerniniRequestRules` |
+| Detection and family | `WanVideoVariants.Bernini` routes to `BerniniRecipe` |
+
+A guidance scale of 1 or less runs the fully conditioned forward alone, for a guidance-distilled LoRA. No such LoRA has been run.
