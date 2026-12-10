@@ -39,14 +39,14 @@ def rotation(size: int) -> torch.Tensor:
     return matrix
 
 
-def dequantized(file, name: str) -> torch.Tensor:
+def dequantized(file, name: str, device: str = "cpu") -> torch.Tensor:
     stem = name.removesuffix(".weight")
     config = json.loads(bytes(file.get_tensor(f"{stem}.comfy_quant").tolist()).rstrip(b"\0 "))
-    weight = file.get_tensor(name)
-    values = weight.float() * file.get_tensor(f"{stem}.weight_scale").float().reshape(-1, 1)
+    weight = file.get_tensor(name).to(device)
+    values = weight.float() * file.get_tensor(f"{stem}.weight_scale").to(device).float().reshape(-1, 1)
     if config.get("convrot"):
         size = config["convrot_groupsize"]
-        values = (values.reshape(-1, size) @ rotation(size)).reshape(weight.shape)
+        values = (values.reshape(-1, size) @ rotation(size).to(device)).reshape(weight.shape)
     return values
 
 
@@ -74,15 +74,15 @@ def weights(args: argparse.Namespace) -> None:
 class Int8Weights:
     """The INT8 file read as if it were the BF16 one, so the reference can run on the weights the engine ran on."""
 
-    def __init__(self, file) -> None:
-        self.file = file
+    def __init__(self, file, device: str) -> None:
+        self.file, self.device = file, device
         self.names = [k for k in file.keys() if not k.endswith((".comfy_quant", ".weight_scale", "comfy_attention.config"))]
 
     def keys(self) -> list[str]:
         return self.names
 
     def get_tensor(self, name: str) -> torch.Tensor:
-        return dequantized(self.file, name) if self.file.get_slice(name).get_dtype() == "I8" else self.file.get_tensor(name)
+        return dequantized(self.file, name, self.device) if self.file.get_slice(name).get_dtype() == "I8" else self.file.get_tensor(name)
 
 
 class OneAtATime(torch.nn.Module):
@@ -98,20 +98,20 @@ class OneAtATime(torch.nn.Module):
         return block(*args, **kwargs)
 
 
-def load_transformer(source: str, file) -> torch.nn.Module:
+def load_transformer(source: str, file, device: str) -> torch.nn.Module:
     reference_package(source)
     modeling = importlib.import_module("ideogram4.modeling_ideogram4_6")
     config = modeling.Ideogram4_6Config()
     with torch.device("meta"):
         model = modeling.Ideogram4_6Transformer(config)
     layers = len(model.layers)
-    block = model.layers[0].to_empty(device="cpu")
+    block = model.layers[0].to_empty(device=device)
     model.layers = torch.nn.ModuleList([OneAtATime([block], file, i) for i in range(layers)])
-    rest = {k: file.get_tensor(k).float() for k in file.keys() if not k.startswith("layers.")}
+    rest = {k: file.get_tensor(k).to(device).float() for k in file.keys() if not k.startswith("layers.")}
     missing, unexpected = model.load_state_dict(rest, strict=False, assign=True)
     assert not unexpected and all(k.startswith("layers.") for k in missing), (missing, unexpected)
     model.rotary_emb = type(model.rotary_emb)(
-        head_dim=config.emb_dim // config.num_heads, base=config.rope_theta, mrope_section=config.mrope_section)
+        head_dim=config.emb_dim // config.num_heads, base=config.rope_theta, mrope_section=config.mrope_section).to(device)
     return model
 
 
@@ -120,14 +120,14 @@ def forward(args: argparse.Namespace) -> None:
     exact_rope = importlib.import_module("dump_ideogram46_tiny").exact_rope
     folder = Path(args.dir)
     with safe_open(args.bf16, "pt") as file, safe_open(str(folder / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
-        model = load_transformer(args.source, file)
+        model = load_transformer(args.source, file, args.device)
         released = type(model.rotary_emb).forward
         for case in sorted({k.split(".")[0] for k in inputs.keys()}):
-            get = lambda name, case=case: inputs.get_tensor(f"{case}.{name}")
+            get = lambda name, case=case: inputs.get_tensor(f"{case}.{name}").to(args.device)
             features, noise, indicator = get("features"), get("noise"), get("indicator").long()[None]
             assert features.count_nonzero(), f"{case}: the saved text features are all zero"
             total, text, image = indicator.shape[1], features.shape[1], noise.shape[1]
-            llm, x, refs = torch.zeros(1, total, features.shape[2]), torch.zeros(1, total, 128), torch.zeros(1, total, 512)
+            llm, x, refs = (torch.zeros(1, total, width, device=args.device) for width in (features.shape[2], 128, 512))
             llm[:, :text], x[:, -image:] = features, noise
             if f"{case}.references" in inputs.keys():
                 refs[:, text : total - image] = get("references")
@@ -137,7 +137,7 @@ def forward(args: argparse.Namespace) -> None:
                 start = time.time()
                 velocities[rope] = model(
                     llm_features=llm, x=x, ref_latents=refs, t=get("timestep"), position_ids=get("positions"),
-                    segment_ids=torch.ones(1, total, dtype=torch.long), indicator=indicator)[:, -image:]
+                    segment_ids=torch.ones_like(indicator), indicator=indicator)[:, -image:].cpu()
                 print(f"{case}: reference, {rope}, {total} tokens, {time.time() - start:.0f} s", flush=True)
             base = velocities["exact angle"]
             rel = lambda v: float((v.float() - base).norm() / base.norm())
@@ -225,11 +225,11 @@ def sample(args: argparse.Namespace) -> None:
     scheduler = importlib.import_module("ideogram4.scheduler")
     weights = "int8" if args.int8 else "bf16"
     with safe_open(args.int8 or args.bf16, "pt") as file, safe_open(str(folder / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
-        model = load_transformer(args.source, Int8Weights(file) if args.int8 else file)
-        get = lambda name: inputs.get_tensor(f"{case}.{name}")
+        model = load_transformer(args.source, Int8Weights(file, args.device) if args.int8 else file, args.device)
+        get = lambda name: inputs.get_tensor(f"{case}.{name}").to(args.device)
         features, z, indicator = get("features"), get("noise"), get("indicator").long()[None]
         total, text, image = indicator.shape[1], features.shape[1], z.shape[1]
-        llm, refs = torch.zeros(1, total, features.shape[2]), torch.zeros(1, total, 512)
+        llm, refs = (torch.zeros(1, total, width, device=args.device) for width in (features.shape[2], 512))
         llm[:, :text] = features
         if f"{case}.references" in inputs.keys():
             refs[:, text : total - image] = get("references")
@@ -238,12 +238,12 @@ def sample(args: argparse.Namespace) -> None:
         steps = scheduler.make_step_intervals(12)
         for i in range(11, -1, -1):
             start, t, s = time.time(), float(schedule(steps[i + 1].unsqueeze(0))), float(schedule(steps[i].unsqueeze(0)))
-            x = torch.cat((torch.zeros(1, total - image, 128), z), dim=1)
+            x = torch.cat((torch.zeros(1, total - image, 128, device=args.device), z), dim=1)
             z = z + (s - t) * model(
-                llm_features=llm, x=x, ref_latents=refs, t=torch.tensor([t]), position_ids=get("positions"),
-                segment_ids=torch.ones(1, total, dtype=torch.long), indicator=indicator)[:, -image:]
+                llm_features=llm, x=x, ref_latents=refs, t=torch.tensor([t], device=args.device), position_ids=get("positions"),
+                segment_ids=torch.ones_like(indicator), indicator=indicator)[:, -image:]
             print(f"{case}: step {12 - i}, t {t:.4f} to {s:.4f}, {time.time() - start:.0f} s", flush=True)
-        grid = SIDE // 16
+        grid, z = SIDE // 16, z.cpu()
         latent = (z * scale + shift).view(1, grid, grid, 2, 2, AE_CHANNELS).permute(0, 5, 1, 3, 2, 4).reshape(1, AE_CHANNELS, grid * 2, grid * 2)
         expected = ((ae.decoder(latent).clamp(-1.0, 1.0) + 1.0) * 127.5).round()[0].permute(1, 2, 0)
     source = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)[0].float()
@@ -295,6 +295,7 @@ def main() -> None:
     parser.add_argument("mode", choices=("weights", "forward", "encoders", "sample"))
     for name in ("int8", "bf16", "source", "dir", "vae", "rgb", "text", "tokenizer", "case"):
         parser.add_argument("--" + name)
+    parser.add_argument("--device", default="cpu", help="where the transformer runs, one block at a time")
     args = parser.parse_args()
     {"weights": weights, "forward": forward, "encoders": encoders, "sample": sample}[args.mode](args)
 
