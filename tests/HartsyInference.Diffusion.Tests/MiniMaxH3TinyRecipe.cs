@@ -29,7 +29,10 @@ internal sealed class MiniMaxH3TinyRecipe(string family, bool chainReady = false
     /// <summary>Text tower layers: enough that a cancel can land between two of them.</summary>
     public const int TextLayers = 3;
 
-    private const int TextHeadDim = 4, TextInner = 4, Vocab = 151_936;
+    /// <summary>The text tower's head width, which its rope tables carry per token.</summary>
+    internal const int TextHeadDim = 4;
+
+    private const int TextInner = 4, Vocab = 151_936;
     private readonly MiniMaxH3Recipe _metadata = new();
 
     public string Name => family;
