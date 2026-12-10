@@ -91,8 +91,8 @@ features remain subject to their individual
 ## HairDeck: hair cards from one image
 
 HairDeck (`hairdeck`) turns one character image into a GLB of hair cards, with per-card colours and optional spring-bone
-chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck
-(its BiRefNet-matting preprocessing needs `LeakyRelu`, which the Vulkan backend does not implement). Weights are from
+chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck,
+because none of it has been checked there. Weights are from
 [`hyz317/HairDeck`](https://huggingface.co/hyz317/HairDeck) (Apache-2.0). Output is static (hair cards and chain tubes) or
 rigged (the cards skinned to the spring chains, with head-motion clips). VRM packaging is not implemented.
 
