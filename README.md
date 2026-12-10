@@ -41,6 +41,11 @@ timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these win
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
 
+Images cover text-to-image, editing and inpainting across the families in
+[image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`
+runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistilled build; both are under the FLUX Non-Commercial
+License and must not be hosted commercially.
+
 Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
 subject with a soft alpha channel; `birefnet-matting` and `birefnet-lucida` are the other BiRefNet checkpoints, and `rmbg` and
 `rmbg3` the Bria models. See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).

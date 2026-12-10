@@ -87,7 +87,7 @@ public sealed record Flux2Config
     };
 
     /// <summary>Flux.2 Klein 9B preset: 8 double + 24 single, hidden=4096, 32 heads, joint_attention_dim=12288. Verified against the headers of
-    /// <c>flux-2-klein-9b.safetensors</c> and <c>flux-2-klein-base-9b.safetensors</c>, and by a real-weight layer diff of the former.</summary>
+    /// <c>flux-2-klein-9b.safetensors</c> and <c>flux-2-klein-base-9b.safetensors</c>, and by a real-weight layer diff of both.</summary>
     public static Flux2Config Klein9B => new()
     {
         HiddenSize = 4096,

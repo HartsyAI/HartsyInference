@@ -1470,7 +1470,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 // Open Vision Banana 9B, zero-shot averaged checkpoint: FLUX.2 [klein] Base 9B fine-tune; fp32 shards (36.3 GB). Same
-                // licence terms as the 4B. Klein 9B has never run on real weights here, so this inherits that risk.
+                // licence terms as the 4B.
                 Id = "open-vision-banana-9b", Modality = img, DisplayName = "Open Vision Banana 9B", Architecture = "FLUX.2 Klein DiT, reference edit, flow-matching",
                 Status = vp,
                 CliDrivable = false,
