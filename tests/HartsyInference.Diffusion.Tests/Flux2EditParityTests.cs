@@ -141,15 +141,7 @@ public sealed class Flux2EditParityTests
         int steps = meta.GetProperty("steps").GetInt32();
         float guidance = (float)meta.GetProperty("guidance").GetDouble();
 
-        IrisZTestData.VaeWeights vaeWeights = new();
-        VaeDecoder decoder = new(IrisZTestData.Vae);
-        decoder.LoadWeights(vaeWeights);
-        VaeEncoder encoder = new(IrisZTestData.Vae);
-        encoder.LoadWeights(vaeWeights);
-        using Tensor bnMean = IrisZTestData.Filled(0f, IrisZTestData.Channels);
-        using Tensor bnVar = IrisZTestData.Filled(1f, IrisZTestData.Channels);
-        using Flux2EditPipeline pipeline = new(backend, new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_4B), transformer, decoder,
-            encoder, bnMean, bnVar, Tiny, [9, 18, 27]);
+        using TinyEditPipeline tiny = new(backend, transformer);
 
         List<Tensor> latents = new();
         TextToImageRequest request = new()
@@ -163,7 +155,7 @@ public sealed class Flux2EditParityTests
             InitialNoise = noise,
         };
         // The preview is the packed latent un-packed and BatchNorm-denormalised; the same call turns the diffusers step into it.
-        pipeline.EditFromTokens(cond, uncond, [new ReferenceLatentTokens(refTokens, 2, 3)], request,
+        tiny.Pipeline.EditFromTokens(cond, uncond, [new ReferenceLatentTokens(refTokens, 2, 3)], request,
             progress => latents.Add(Copy(progress.Latent!)));
         try
         {
@@ -171,8 +163,56 @@ public sealed class Flux2EditParityTests
             for (int i = 0; i < steps; i++)
             {
                 using Tensor diffusersPacked = reference.GetTensor($"latents_step_{i}");
-                using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, bnMean, bnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
+                using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, tiny.BnMean, tiny.BnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
                 AssertRelRms($"latents after step {i}", latents[i], diffusers, i == 0 ? FirstStepTolerance : LoopTolerance);
+            }
+        }
+        finally
+        {
+            foreach (Tensor latent in latents) latent.Dispose();
+        }
+    }
+
+    /// <summary>The two loops FLUX.2 Klein 9B runs without a photo, from BFL's single-file names as <c>flux-2-klein-9b.safetensors</c> ships them:
+    /// the distilled build's 4 steps with one pass each, and the base build's true CFG.</summary>
+    [Theory]
+    [InlineData("distilled", 4, 1f)]
+    [InlineData("base", 3, 4f)]
+    public void TheTextToImageLoopMatchesDiffusersFromTheSingleFileLayout(string build, int steps, float guidance)
+    {
+        using IDisposable f32 = KnobProfile.Create("klein-parity").With(EngineKnobs.DitF16, false).Push();
+        using CpuBackend backend = new();
+        using SafeTensorsLoader weights = Load("weights_bfl.safetensors");
+        Assert.False(Flux2CheckpointConverter.IsDiffusersLayout(weights.GetAllTensors().Keys));
+        using Flux2Transformer transformer = Transformer(weights);
+        using SafeTensorsLoader inputs = Reference();
+        using SafeTensorsLoader expected = Load("text_to_image.safetensors");
+        using Tensor noise = inputs.GetTensor("noise");
+        using Tensor cond = inputs.GetTensor("cond");
+        using Tensor uncond = inputs.GetTensor("uncond");
+        using TinyEditPipeline tiny = new(backend, transformer);
+        TextToImageRequest request = new()
+        {
+            Prompt = "",
+            Width = 3 * 16,
+            Height = 2 * 16,
+            Steps = steps,
+            CfgScale = guidance,
+            Seed = 1,
+            InitialNoise = noise,
+        };
+
+        List<Tensor> latents = new();
+        try
+        {
+            tiny.Pipeline.EditFromTokens(cond, guidance > 1f ? uncond : null, [], request, progress => latents.Add(Copy(progress.Latent!)));
+
+            Assert.Equal(steps, latents.Count);
+            for (int i = 0; i < steps; i++)
+            {
+                using Tensor diffusersPacked = expected.GetTensor($"{build}_step_{i}");
+                using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, tiny.BnMean, tiny.BnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
+                AssertRelRms($"{build} latents after step {i}", latents[i], diffusers, LoopTolerance);
             }
         }
         finally
@@ -203,26 +243,46 @@ public sealed class Flux2EditParityTests
     private static float[] Floats(JsonElement schedule, string name) =>
         schedule.GetProperty(name).EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
 
-    private static SafeTensorsLoader Weights()
+    private static SafeTensorsLoader Load(string fileName)
     {
         SafeTensorsLoader loader = new();
-        loader.Load(Path.Combine(Dir, "weights.safetensors"));
+        loader.Load(Path.Combine(Dir, fileName));
         return loader;
     }
 
-    private static SafeTensorsLoader Reference()
-    {
-        SafeTensorsLoader loader = new();
-        loader.Load(Path.Combine(Dir, "reference.safetensors"));
-        return loader;
-    }
+    private static SafeTensorsLoader Weights() => Load("weights.safetensors");
+
+    private static SafeTensorsLoader Reference() => Load("reference.safetensors");
 
     /// <summary>The timestep sinusoid diffusers built for the sigma-0.6 call; the file header names the torch build.</summary>
-    private static SafeTensorsLoader Sinusoid()
+    private static SafeTensorsLoader Sinusoid() => Load("timestep_sinusoid.safetensors");
+
+    /// <summary>The edit pipeline over a tiny random VAE with an identity BatchNorm; the transformer stays the caller's.</summary>
+    private sealed class TinyEditPipeline : IDisposable
     {
-        SafeTensorsLoader loader = new();
-        loader.Load(Path.Combine(Dir, "timestep_sinusoid.safetensors"));
-        return loader;
+        public TinyEditPipeline(CpuBackend backend, Flux2Transformer transformer)
+        {
+            IrisZTestData.VaeWeights vaeWeights = new();
+            VaeDecoder decoder = new(IrisZTestData.Vae);
+            decoder.LoadWeights(vaeWeights);
+            VaeEncoder encoder = new(IrisZTestData.Vae);
+            encoder.LoadWeights(vaeWeights);
+            Pipeline = new Flux2EditPipeline(backend, new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_4B), transformer, decoder,
+                encoder, BnMean, BnVar, Tiny, [9, 18, 27]);
+        }
+
+        public Flux2EditPipeline Pipeline { get; }
+
+        public Tensor BnMean { get; } = IrisZTestData.Filled(0f, IrisZTestData.Channels);
+
+        public Tensor BnVar { get; } = IrisZTestData.Filled(1f, IrisZTestData.Channels);
+
+        public void Dispose()
+        {
+            Pipeline.Dispose();
+            BnMean.Dispose();
+            BnVar.Dispose();
+        }
     }
 
     private static JsonElement Meta() => JsonDocument.Parse(File.ReadAllText(Path.Combine(Dir, "meta.json"))).RootElement;
