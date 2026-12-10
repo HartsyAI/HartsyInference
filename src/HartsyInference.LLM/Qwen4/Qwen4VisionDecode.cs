@@ -3,8 +3,8 @@ using HartsyInference.LLM.Sampling;
 
 namespace HartsyInference.LLM.Qwen4;
 
-/// <summary>Greedy decoding of an image prompt on the Qwen4 trunk. Full recompute per token (the host trunk keeps no cache), so each step reruns the
-/// prompt, its image rows and its M-RoPE positions, and appends the chosen token at the next text position on all three axes.</summary>
+/// <summary>Greedy decoding of an image prompt on the Qwen4 trunk. The prompt and its image rows run once into a carried state; each new token
+/// then runs alone, at the text position the image run left (<see cref="Qwen4DecodeState.PositionDelta"/>).</summary>
 public static class Qwen4VisionDecode
 {
     /// <summary>Returns the <paramref name="maxNewTokens"/> greedy continuation ids of an image prompt.</summary>
@@ -21,30 +21,21 @@ public static class Qwen4VisionDecode
         ArgumentNullException.ThrowIfNull(grids);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxNewTokens);
         int hidden = model.Config.HiddenSize;
-
-        int[] start = MRopePositions.Build(prompt, imageTokenId, grids, out int nextPosition);
-        int n = prompt.Length;
-        List<int> ids = [.. prompt];
-        List<int>[] axes = [new List<int>(n + maxNewTokens), new List<int>(n + maxNewTokens), new List<int>(n + maxNewTokens)];
-        for (int a = 0; a < 3; a++)
-            for (int i = 0; i < n; i++) axes[a].Add(start[a * n + i]);
+        int[] positions = MRopePositions.Build(prompt, imageTokenId, grids, out _);
 
         // The greedy preset of the shared sampler chain (the same chain the text path draws from), not a private argmax.
         SamplerChain sampler = SamplerChain.FromOptions(SamplingOptions.GreedyPreset, null, model.Config.VocabSize);
+        List<int> ids = [.. prompt];
         int[] generated = new int[maxNewTokens];
+        using Qwen4DecodeState state = model.NewState();
+        float[] rows = model.AdvanceWithImages(state, prompt, imageTokenId, imageRows, positions);
+        float[] last = rows.AsSpan((prompt.Length - 1) * hidden, hidden).ToArray();
         for (int step = 0; step < maxNewTokens; step++)
         {
-            int T = ids.Count;
-            int[] positions = new int[3 * T];
-            for (int a = 0; a < 3; a++) axes[a].CopyTo(positions, a * T);
-            float[] rows = model.HiddenWithImages([.. ids], imageTokenId, imageRows, positions);
-            float[] last = rows.AsSpan((T - 1) * hidden, hidden).ToArray();
-            float[] logits = model.Project(last, 1);
-            int next = sampler.Next(logits, ids);
+            int next = sampler.Next(model.Project(last, 1), ids);
             generated[step] = next;
             ids.Add(next);
-            for (int a = 0; a < 3; a++) axes[a].Add(nextPosition);
-            nextPosition++;
+            if (step + 1 < maxNewTokens) last = model.Advance(state, [next], null);
         }
         return generated;
     }

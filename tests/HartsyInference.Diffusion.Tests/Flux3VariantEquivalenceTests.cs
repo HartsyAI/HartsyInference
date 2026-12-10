@@ -15,6 +15,8 @@ public sealed class Flux3VariantEquivalenceTests
     [InlineData(new[] { "ref_time_in.in_layer.weight" }, true)]
     [InlineData(new[] { "model.diffusion_model.ref_time_in.in_layer.weight" }, true)]
     [InlineData(new[] { "diffusion_model.ref_time_in.in_layer.weight", "emb_in.image.weight" }, true)]
+    [InlineData(new[] { "target_timestep_embedder.linear_1.weight" }, true)]
+    [InlineData(new[] { "timestep_embedder.linear_1.weight" }, false)]
     [InlineData(new[] { "ref_time_in.out_layer.weight" }, false)]
     [InlineData(new[] { "time_in.in_layer.weight" }, false)]
     [InlineData(new[] { "emb_in.image.weight" }, false)]

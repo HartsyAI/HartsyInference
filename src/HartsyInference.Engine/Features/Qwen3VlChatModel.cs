@@ -94,11 +94,11 @@ public sealed class Qwen3VlChatModel : IDisposable
     {
         string? weightsPath = options.WeightsPath;
         Qwen3VlTextAdapter? adapter = options.TextAdapter;
-        string configPath = Path.Combine(directory, HfCheckpointDirectory.ConfigFileName);
-        Qwen3VlConfig config = Qwen3VlConfig.FromFile(configPath);
+        Qwen3VlConfig config;
         Qwen3VlVisionConfig visionConfig;
-        using (JsonDocument doc = JsonDocument.Parse(File.ReadAllText(configPath)))
+        using (JsonDocument doc = JsonDocument.Parse(options.ConfigJson ?? File.ReadAllText(Path.Combine(directory, HfCheckpointDirectory.ConfigFileName))))
         {
+            config = Qwen3VlConfig.FromJson(doc.RootElement);
             // transformers' Qwen3VLVisionPatchMerger runs nn.GELU() (exact) after the tanh-GELU blocks.
             visionConfig = Qwen3VlVisionConfig.FromJson(doc.RootElement.GetProperty("vision_config")) with { MergerExactGelu = true };
         }

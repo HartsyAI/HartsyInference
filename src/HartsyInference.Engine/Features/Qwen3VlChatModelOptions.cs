@@ -11,6 +11,9 @@ public sealed record Qwen3VlChatModelOptions
     /// <summary>Weights elsewhere than the folder's shards: a directory of shards or one safetensors file.</summary>
     public string? WeightsPath { get; init; }
 
+    /// <summary>The model's <c>config.json</c> text, for weights that ship without one; null reads it from the folder.</summary>
+    public string? ConfigJson { get; init; }
+
     /// <summary>An overlay on the text model (vocabulary cut, replaced embedding rows, low-rank deltas); the model takes ownership.</summary>
     public Qwen3VlTextAdapter? TextAdapter { get; init; }
 
