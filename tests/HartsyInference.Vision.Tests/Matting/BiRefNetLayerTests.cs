@@ -118,6 +118,31 @@ public sealed unsafe class BiRefNetLayerTests
                 }
     }
 
+    [Fact]
+    public void V2DilatedDepthwiseConvolution_KeepsEachChannelToItsOwnKernel()
+    {
+        const int dilation = 3, height = 7, width = 8;
+        using IBackend backend = new CpuBackend();
+        Tensor x = Pseudo(new TensorShape(1, OutChannels, height, width), 7), weight = Pseudo(new TensorShape(OutChannels, 1, Kernel, Kernel), 8);
+        using BiRefNetWeights weights = new();
+
+        using Tensor actual = new BiRefNetV2Conv(dilation: dilation).Load(new Dictionary<string, Tensor> { ["conv.weight"] = weight }, "conv", null, weights).Forward(backend, x);
+
+        Assert.Equal(new long[] { 1, OutChannels, height, width }, Dims(actual));
+        for (int i = 0; i < actual.ElementCount; i++)
+        {
+            int c = i / (height * width), y = i / width % height, column = i % width;
+            float sum = 0f;
+            for (int tap = 0; tap < Kernel * Kernel; tap++)
+            {
+                int sy = y + (tap / Kernel - 1) * dilation, sx = column + (tap % Kernel - 1) * dilation;
+                if (sy < 0 || sy >= height || sx < 0 || sx >= width) continue;
+                sum += weight.AsReadOnlySpan<float>()[c * Kernel * Kernel + tap] * x.AsReadOnlySpan<float>()[(c * height + sy) * width + sx];
+            }
+            Assert.Equal(sum, actual.AsReadOnlySpan<float>()[i], 1e-5f);
+        }
+    }
+
     [Theory]
     [InlineData(1, 0)]
     [InlineData(4, 0)]

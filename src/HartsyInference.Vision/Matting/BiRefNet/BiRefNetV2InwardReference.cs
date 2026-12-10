@@ -80,7 +80,8 @@ internal sealed class BiRefNetV2InwardReference(bool windowed)
         return patches;
     }
 
-    /// <summary>The detail attends the decoder feature inside each window; upstream resizes nothing here, because both maps already have one size.</summary>
+    /// <summary>The detail attends the decoder feature inside each window; upstream resizes nothing here, because both maps already have one size. A map that is
+    /// no multiple of the window is padded with zeros after the projections and attends them unmasked, as upstream does (no catalog size needs it).</summary>
     private Tensor WindowGate(IBackend backend, Tensor semantic, Tensor detail)
     {
         int h = (int)detail.Shape[2], w = (int)detail.Shape[3], width = _query.Channels, heads = width / HeadDim;

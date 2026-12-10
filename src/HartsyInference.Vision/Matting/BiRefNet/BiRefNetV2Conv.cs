@@ -18,8 +18,9 @@ internal sealed class BiRefNetV2Conv(bool gelu = false, int dilation = 1, float 
     /// <c>[out, in]</c> weight loads as a 1×1 convolution.</summary>
     public BiRefNetV2Conv Load(IReadOnlyDictionary<string, Tensor> w, string conv, string? norm, BiRefNetWeights weights)
     {
-        _weight = weights.Take(w[$"{conv}.weight"]);
-        if (_weight.Shape.Rank == 2) _weight = weights.Own(_weight.Reshape(new TensorShape(_weight.Shape[0], _weight.Shape[1], 1, 1)));
+        Tensor weight = w[$"{conv}.weight"];
+        // The linear layers are the feed-forward ones of the context branches, a few KB each, so their reshaped copy costs nothing.
+        _weight = weight.Shape.Rank == 2 ? weights.Own(weight.CastTo(DType.F32).IntoShape(new TensorShape(weight.Shape[0], weight.Shape[1], 1, 1))) : weights.Take(weight);
         _bias = w.TryGetValue($"{conv}.bias", out Tensor? bias) ? weights.Take(bias) : null;
         if (norm is null) return this;
         _normW = weights.Take(w[$"{norm}.weight"]);

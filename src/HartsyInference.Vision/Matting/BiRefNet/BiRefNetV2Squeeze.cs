@@ -26,10 +26,8 @@ internal sealed class BiRefNetV2Squeeze
         using Tensor reduced = _in.Forward(backend, x);
         using Tensor a = _branches[0].Forward(backend, reduced), b = _branches[1].Forward(backend, reduced),
             c = _branches[2].Forward(backend, reduced), d = _branches[3].Forward(backend, reduced);
-        Tensor mean = BiRefNetOps.GlobalMean(backend, reduced);
-        mean = mean.IntoShape(new TensorShape(1, mean.Shape[1], 1, 1));
+        using Tensor mean = BiRefNetOps.GlobalMean(backend, reduced).IntoShape(new TensorShape(1, reduced.Shape[1], 1, 1));
         using Tensor summary = _pooled.Forward(backend, mean);
-        mean.Dispose();
         using Tensor everywhere = BiRefNetOps.Spread(backend, summary, (int)x.Shape[2], (int)x.Shape[3]);
         using Tensor stacked = BiRefNetOps.Concat(backend, a, b, c, d, everywhere);
         using Tensor merged = _merge.Forward(backend, stacked);

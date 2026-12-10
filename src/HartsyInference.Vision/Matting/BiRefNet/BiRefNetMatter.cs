@@ -1,6 +1,7 @@
 using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.Vision.Codec;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
@@ -20,13 +21,23 @@ public sealed class BiRefNetMatter(BiRefNetInputSize? inputSize = null) : IDispo
     private IBiRefNetNetwork? _network;
     private int _disposed;
 
-    /// <summary>Loads the converted weight dictionary. Call once before <see cref="Matte"/>.</summary>
+    /// <summary>Loads the converted weight dictionary. Call once before <see cref="Matte"/>. A load that throws leaves the matter as it was: without a
+    /// network, or with the one loaded before.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> converted)
     {
         ArgumentNullException.ThrowIfNull(converted);
+        IBiRefNetNetwork network = BiRefNetCheckpointConverter.IsV2(converted) ? new BiRefNetV2Model() : new BiRefNetModel();
+        try
+        {
+            network.LoadWeights(converted);
+        }
+        catch
+        {
+            network.Dispose();
+            throw;
+        }
         _network?.Dispose();
-        _network = BiRefNetV2Model.Matches(converted) ? new BiRefNetV2Model() : new BiRefNetModel();
-        _network.LoadWeights(converted);
+        _network = network;
     }
 
     /// <summary>Foreground alpha for interleaved RGB24 pixels, row-major <c>height × width</c>, in [0, 1].</summary>

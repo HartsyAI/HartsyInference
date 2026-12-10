@@ -46,11 +46,15 @@ public sealed class BiRefNetMattingParityTests(ITestOutputHelper output)
     [RealWeightsFact("BIREFNET_V2LITE_PATH", "BIREFNET_V2LITE_REF")]
     public void V2Lite_MatchesUpstream() => Run("V2LITE", V2Stages);
 
-    private void Run(string name, int stages = V1Stages)
+    /// <summary>The lite checkpoint at 1120×800: no decoder map is a multiple of the 16-cell attention window there, so every window gate pads.</summary>
+    [RealWeightsFact("BIREFNET_V2LITE_PATH", "BIREFNET_V2LITE_PADDED_REF")]
+    public void V2Lite_WithPaddedWindows_MatchesUpstream() => Run("V2LITE", V2Stages, "V2LITE_PADDED");
+
+    private void Run(string name, int stages = V1Stages, string? reference = null)
     {
         using CpuBackend backend = new();
         BiRefNetStageParity.Report report = BiRefNetStageParity.Run(backend,
-            Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!);
+            Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{reference ?? name}_REF")!);
 
         foreach (BiRefNetStageParity.StageError stage in report.Stages)
             output.WriteLine($"{name} {stage.Stage,-18} relRMS {stage.RelativeRms:E2} maxAbs {stage.MaxAbs:E2}");

@@ -68,6 +68,7 @@ def main() -> None:
     parser.add_argument("--backbone", default="dino_v3_l", choices=["dino_v3_l", "dino_v3_s_plus"])
     parser.add_argument("--image", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--size", default="1024x1024", help="network input as WIDTHxHEIGHT, both multiples of 32; upstream resizes to its configured size, 1024x1024")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     args = parser.parse_args()
 
@@ -76,7 +77,8 @@ def main() -> None:
     from birefnet_v2_pkg.modeling_birefnet_v2 import BiRefNetV2
 
     torch.set_grad_enabled(False)
-    model = BiRefNetV2(BiRefNetV2Config(bb=args.backbone)).float().eval()
+    size = tuple(int(side) for side in args.size.split("x"))
+    model = BiRefNetV2(BiRefNetV2Config(bb=args.backbone, size=size, ir_size=size)).float().eval()
     weights = {name: value.float() for name, value in load_file(args.weights).items()}
     state, used = backbone_state(weights, args.backbone == "dino_v3_s_plus"), {name for name in weights if name.startswith("bb.")}
     for key in model.state_dict():
@@ -91,7 +93,7 @@ def main() -> None:
 
     rgb = np.asarray(Image.open(args.image).convert("RGB"), dtype=np.uint8)
     transform = transforms.Compose([
-        transforms.Resize((1024, 1024)), transforms.ToTensor(), transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
+        transforms.Resize(size[::-1]), transforms.ToTensor(), transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
     pixels = transform(Image.fromarray(rgb)).unsqueeze(0)
 
     def forward() -> torch.Tensor:

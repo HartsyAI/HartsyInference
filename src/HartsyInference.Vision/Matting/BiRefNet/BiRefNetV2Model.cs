@@ -20,9 +20,6 @@ internal sealed class BiRefNetV2Model : IBiRefNetNetwork
     private int[] _taps = [];
     private int _disposed;
 
-    /// <summary>Whether <paramref name="weights"/> is a BiRefNet-v2 checkpoint.</summary>
-    public static bool Matches(IReadOnlyDictionary<string, Tensor> weights) => weights.ContainsKey("decoder.pyramid_necks.0.weight");
-
     /// <inheritdoc/>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> converted)
     {
@@ -86,7 +83,7 @@ internal sealed class BiRefNetV2Model : IBiRefNetNetwork
             (384, true) => (Dinov2Preset.V3Small16 with { Name = "vit_small_plus_patch16_dinov3", GatedMlp = true }, new[] { 3, 5, 7, 11 }),
             _ => throw new NotSupportedException($"No BiRefNet-v2 backbone is {width} wide with a {(gated ? "gated" : "plain")} MLP; known: ViT-L/16 (1024) and ViT-S+/16 (384, gated)."),
         };
-        return (preset with { AttentionQkvBias = false, HasFinalNorm = false, RopeNormalizesByLongSide = true, RoundRopePeriodsToBf16 = false }, taps);
+        return (preset with { AttentionQkvBias = false, HasFinalNorm = false, RoundRopePeriodsToBf16 = false }, taps);
     }
 
     /// <summary>The patch tokens of <c>[1, prefix + h·w, C]</c> as <c>[1, C, h, w]</c>; the CLS and storage tokens are dropped.</summary>

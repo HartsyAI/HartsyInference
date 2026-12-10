@@ -40,33 +40,43 @@ internal sealed class BiRefNetV2Decoder
     {
         int h = (int)image.Shape[2], w = (int)image.Shape[3];
         Tensor? previous = null;
-        for (int stage = 0; stage < Stages; stage++)
+        try
         {
-            int cell = DeepestCell >> stage;
-            Tensor feature = Lateral(backend, features[Stages - 1 - stage], stage, h / cell, w / cell);
-            if (previous is not null)
+            for (int stage = 0; stage < Stages; stage++)
             {
-                using Tensor up = BiRefNetOps.Resize(backend, previous, h / cell, w / cell);
-                Tensor sum = BiRefNetOps.Add(backend, up, feature);
-                feature.Dispose();
-                previous.Dispose();
-                feature = sum;
+                int cell = DeepestCell >> stage;
+                using Tensor joined = WithReference(backend, image, Feature(backend, features[Stages - 1 - stage], previous, stage, h / cell, w / cell), stage, tap);
+                previous?.Dispose();
+                previous = null;
+                previous = _blocks[stage].Forward(backend, joined);
+                tap?.Invoke($"decoder_block{stage}_out", previous);
+                if (stage < _edges.Length)
+                {
+                    Tensor gated = ScaleByEdges(backend, previous, stage);
+                    previous.Dispose();
+                    previous = gated;
+                    tap?.Invoke($"or_stage{stage}_out", previous);
+                }
             }
-            using Tensor joined = WithReference(backend, image, feature, stage, tap);
-            previous = _blocks[stage].Forward(backend, joined);
-            tap?.Invoke($"decoder_block{stage}_out", previous);
-            if (stage < _edges.Length)
-            {
-                Tensor gated = ScaleByEdges(backend, previous, stage);
-                previous.Dispose();
-                previous = gated;
-                tap?.Invoke($"or_stage{stage}_out", previous);
-            }
+            using Tensor last = WithReference(backend, image, BiRefNetOps.Resize(backend, previous!, h, w), Stages, tap);
+            return _logits.Forward(backend, last);
         }
-        Tensor full = BiRefNetOps.Resize(backend, previous!, h, w);
-        previous!.Dispose();
-        using Tensor last = WithReference(backend, image, full, Stages, tap);
-        return _logits.Forward(backend, last);
+        finally
+        {
+            previous?.Dispose();
+        }
+    }
+
+    /// <summary>The backbone map resized to the stage and projected, plus the stage before (if any) resized to it.</summary>
+    private Tensor Feature(IBackend backend, Tensor map, Tensor? previous, int stage, int h, int w)
+    {
+        Tensor lateral = Lateral(backend, map, stage, h, w);
+        if (previous is null) return lateral;
+        using (lateral)
+        {
+            using Tensor up = BiRefNetOps.Resize(backend, previous, h, w);
+            return BiRefNetOps.Add(backend, up, lateral);
+        }
     }
 
     private Tensor Lateral(IBackend backend, Tensor feature, int stage, int h, int w)

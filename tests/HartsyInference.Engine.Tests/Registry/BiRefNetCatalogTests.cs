@@ -12,6 +12,9 @@ public sealed class BiRefNetCatalogTests
     [InlineData("birefnet", "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", "Vision/BiRefNet", "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154")]
     [InlineData("birefnet-lucida", "Comfy-Org/BiRefNet", "background_removal/lucida.safetensors", "Vision/BiRefNet-lucida", "a43e3dd84cbe84db76bd2015ef8f7034c9503c50d9b56fa2155803b69bd2f408")]
     [InlineData("birefnet-v2-dis5k", "Comfy-Org/BiRefNet-v2", "background_removal/birefnet_v2_dis5k_bf16.safetensors", "Vision/BiRefNet-v2", "173c6334faa6e6622a08fbc7ecc69187ccf797323006be9cd51aae31d85a18e1")]
+    [InlineData("birefnet-v2-lite-dis5k", "Comfy-Org/BiRefNet-v2", "background_removal/birefnet_v2_lite_dis5k_bf16.safetensors", "Vision/BiRefNet-v2", "a48ac78f2032585406560961102e9a217d424c80649ebc737a42d5c09dbc212a")]
+    [InlineData("birefnet-v2-cod", "Comfy-Org/BiRefNet-v2", "background_removal/birefnet_v2_cod_bf16.safetensors", "Vision/BiRefNet-v2", "ed154cac39f6b67e54da65934902d79d15c414bdd056cb57e03cae8bbc256842")]
+    [InlineData("birefnet-v2-hrsod", "Comfy-Org/BiRefNet-v2", "background_removal/birefnet_v2_hrsod_bf16.safetensors", "Vision/BiRefNet-v2", "4381665909516655f8c9c12b0182e044f0f24824a6a2ef0ec70ce34c8c6e0ee0")]
     public void EachRowListsItsOwnCheckpointOnlyWithItsPin(string id, string repo, string file, string folder, string sha256)
     {
         CatalogEntry entry = ModelCatalog.Find(id)!;

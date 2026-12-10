@@ -21,6 +21,9 @@ public static class BiRefNetCheckpointConverter
         @"^(bb\.(embeddings|layer)\.|squeeze_module\.(conv_in|norm_in|aspp|conv_out|norm_out)\.|decoder\.(pyramid_necks|inward_refs|decoder_blocks|or_module|conv_out1)\.)",
         RegexOptions.CultureInvariant);
 
+    /// <summary>Whether <paramref name="weights"/> is a BiRefNet-v2 checkpoint, as published or converted.</summary>
+    public static bool IsV2(IReadOnlyDictionary<string, Tensor> weights) => weights.ContainsKey("decoder.pyramid_necks.0.weight");
+
     /// <summary>True for a checkpoint key that inference never reads: the BatchNorm step counter, the Swin relative
     /// position index (a deterministic buffer rebuilt from the window size), and the decoder's multi-scale and
     /// gradient-label heads, which only run when the upstream module is in training mode.</summary>
@@ -34,7 +37,7 @@ public static class BiRefNetCheckpointConverter
     public static Dictionary<string, Tensor> Convert(IReadOnlyDictionary<string, Tensor> all)
     {
         ArgumentNullException.ThrowIfNull(all);
-        if (all.ContainsKey("decoder.pyramid_necks.0.weight"))
+        if (IsV2(all))
         {
             foreach (string key in all.Keys)
                 if (!RoutedV2Module.IsMatch(key)) throw new InvalidOperationException($"BiRefNet-v2 checkpoint key '{key}' is not one the network reads.");
