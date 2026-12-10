@@ -375,6 +375,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> Qwen4StepGraph =
         Bool("numerics.qwen4StepGraph", false, KnobScope.Runtime, KnobDomain.Numerics, "=1 replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it (a stage with an expert offload, a layer past the attention budget and the n-gram layer run eagerly). The replay runs the eager step's kernels, so the results are the same. Off by default until verified on real weights: a capture is process-wide (global mode), so another thread's device allocation during it fails.");
 
+    /// <summary>Runs the Qwen4 n-gram layer of a one-token text step on its device stage (see <c>Qwen4Model.DeviceNgram</c>).</summary>
+    public static readonly Knob<bool> Qwen4DeviceNgram =
+        Bool("numerics.qwen4DeviceNgram", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the gate and dilated conv of the Qwen4 n-gram layer of a one-token text step on the device (the host still hashes the ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode (numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
+
     /// <summary>Optional expert-offload admission mode: a missed expert admitted after this many misses, displacing the least recently used
     /// resident; 0 keeps the default (decayed-frequency score admission and eviction).</summary>
     public static readonly Knob<int> MoeAdmitAfterMisses =

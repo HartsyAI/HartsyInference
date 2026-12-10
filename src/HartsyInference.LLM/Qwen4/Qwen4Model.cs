@@ -663,6 +663,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false, _outBackend);
         BuildSelectionWeights();
+        AddNgramTensors();
         // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
         foreach (int layer in _ple.Keys)
         {
@@ -868,18 +869,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             st.Ids.AddRange(ids);
             ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
+            _ngramDeviceStep = T == 1 && positions is null && streams is null && imageRows is null && PrepareNgramOnDevice(st);
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
                 x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
             Tensor embedded = x;
             x = null;
             x = RunLayers(st, embedded, T, all, start, streams, positions);
+            if (_ngramDeviceStep) CommitNgramStep(st);
 
             if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
             Tensor finalRows;
             using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
                 (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
             if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
-            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+            using (finalRows) return FinalOutput(finalRows);
         }
         catch
         {
@@ -889,6 +892,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         finally
         {
+            _ngramDeviceStep = false;
             x?.Dispose();
             ReleaseRopeTables();
         }
@@ -907,8 +911,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
-                if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                if (!(pleDone && i == from) && _ple.ContainsKey(i) && _ngramDeviceStep)
                 {
+                    if (boundary) x = MoveStream(x, T);
+                    NgramStepOnDevice(st, i, x);
+                }
+                else if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                {
+                    CatchUpNgramHost(st, i);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();
                     float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be, PleDeviceFor(i, be));
@@ -967,6 +977,42 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach (int p in positions) max = Math.Max(max, p);
         return max + 1;
     }
+
+    /// <summary>Runs <paramref name="ids"/> on top of <paramref name="st"/> as <see cref="Advance"/> does and returns the next-token logits of
+    /// the last row, <c>[vocab]</c>. A one-token step multiplies lm_head on the device rows it ends with, so only the logits are read
+    /// back; the values are those of <see cref="Project"/> over the hidden row.</summary>
+    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        if (ids.Length == 1)
+        {
+            _logitsOut = true;
+            try
+            {
+                return Advance(st, ids, null);
+            }
+            finally
+            {
+                _logitsOut = false;
+            }
+        }
+        float[] hidden = Advance(st, ids, null);
+        return Project(hidden.AsSpan((ids.Length - 1) * _d, _d).ToArray(), 1);
+    }
+
+    /// <summary>The step's result from its final rows on the output stage: the rows read back, or with <see cref="AdvanceLastLogits"/> the
+    /// logits of its one row. <paramref name="rows"/> is read, not consumed.</summary>
+    private float[] FinalOutput(Tensor rows)
+    {
+        if (!_logitsOut) return rows.AsReadOnlySpan<float>().ToArray();
+        using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
+        using Tensor logits = new(new TensorShape(1, _V), DType.F32);
+        _outBackend.Linear(logits, rows, _m["lm_head.weight"], null);
+        return logits.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>The running one-token call returns logits (<see cref="AdvanceLastLogits"/>) instead of hidden rows.</summary>
+    private bool _logitsOut;
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
     public float[] Project(float[] hidden, int rows)

@@ -19,12 +19,17 @@ public sealed class Qwen4StepGraphCudaTests
     [CudaFact]
     public void GraphSteps_AcrossTheBudget_MatchEagerSteps() => AssertGraphMatchesEager(budget: 16, prompt: 10, steps: 16, expectReplays: true);
 
-    private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays)
+    // The n-gram layer at layer 1, as in the real model: on the device it joins the captured step, so one graph covers every layer.
+    [CudaFact]
+    public void GraphSteps_WithTheNgramLayerOnTheDevice_MatchEagerSteps_BitForBit() =>
+        AssertGraphMatchesEager(budget: 0, prompt: 12, steps: 10, expectReplays: true, pleLayer: 1);
+
+    private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays, int pleLayer = -1)
     {
         bool[] layers = [true, true, true, false];
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
-        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true, pleLayer: pleLayer);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true, pleLayer: pleLayer);
         eager.UseStepGraph = false;
         graphed.UseStepGraph = true;
         Random rng = new(4);
@@ -38,5 +43,10 @@ public sealed class Qwen4StepGraphCudaTests
             Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
         }
         if (expectReplays) Assert.True(graphed.StepGraphReplays > 0, "no step replayed from a graph");
+        if (pleLayer >= 0)
+        {
+            Assert.True(graphed.DeviceNgramSteps > 0 && eager.DeviceNgramSteps > 0, "the n-gram layer did not run on the device");
+            Assert.True(graphed.StepGraphStats.GraphSteps > 0, "no step ran wholly from graphs");
+        }
     }
 }

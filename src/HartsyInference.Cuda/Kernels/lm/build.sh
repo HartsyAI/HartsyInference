@@ -40,6 +40,7 @@ KERNELS=(
     "mul_mat_vec_q3k_q8_1"
     "ssm_prefill_f32"
     "ssm_decode_step_f32"
+    "ngram_step_f32"
     "ssm_channel_decay_prefill_f32"
     "ssm_selective_scan_f32"
     "mxfp4_linear_f32"

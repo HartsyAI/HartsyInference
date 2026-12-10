@@ -117,10 +117,9 @@ public sealed class Qwen4SsmModel : ISsmModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
-        float[] hidden;
         try
         {
-            hidden = _model.Advance(_state, ids.ToArray(), null);
+            return _model.AdvanceLastLogits(_state, ids.ToArray());
         }
         catch
         {
@@ -131,8 +130,6 @@ public sealed class Qwen4SsmModel : ISsmModel
             _state = fresh;
             throw;
         }
-        int d = _model.Config.HiddenSize;
-        return _model.Project(hidden.AsSpan((ids.Count - 1) * d, d).ToArray(), 1);
     }
 
     /// <summary>Starts a new sequence with an image prompt and returns the next-token logits. The placeholder rows take

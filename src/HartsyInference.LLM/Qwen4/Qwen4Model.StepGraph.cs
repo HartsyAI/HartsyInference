@@ -21,6 +21,7 @@ public sealed partial class Qwen4Model
     private readonly Dictionary<int, StepSegment> _segments = [];
     private readonly HashSet<int> _warmSegments = [];
     private Qwen4DecodeState? _segmentState;
+    private bool _segmentNgramDevice;
     private int _ropeGeneration;
     private readonly StepGraphFailureBudget _captureFailures = new();
     private bool _stepGraphFailed;
@@ -179,9 +180,20 @@ public sealed partial class Qwen4Model
     /// captured and launched the first time), and the host parts between segments run as in the eager step.</summary>
     private float[] AdvanceGraphed(Qwen4DecodeState st, int id)
     {
+        int segments;
         long eagerBefore = StepGraphStats.EagerSegments, launchesBefore = _outBackend.KernelLaunches;
         long capturesBefore = StepGraphStats.Captures + StepGraphStats.Recaptures;
-        float[] rows = AdvanceGraphedCore(st, id, out int segments);
+        float[] rows;
+        try
+        {
+            rows = AdvanceGraphedCore(st, id, out int segmentCount);
+            segments = segmentCount;
+            if (_ngramDeviceStep) CommitNgramStep(st);
+        }
+        finally
+        {
+            _ngramDeviceStep = false;
+        }
         if (StepGraphStats.EagerSegments != eagerBefore)
         {
             StepGraphStats.PartialSteps++;
@@ -210,10 +222,13 @@ public sealed partial class Qwen4Model
         {
             st.Ids.Add(id);
             ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
-            if (!ReferenceEquals(_segmentState, st)) ReleaseStepGraphs();
+            _ngramDeviceStep = PrepareNgramOnDevice(st);
+            // A segment captured with the n-gram layer on the other side of the host is not this step's work.
+            if (!ReferenceEquals(_segmentState, st) || _segmentNgramDevice != _ngramDeviceStep) ReleaseStepGraphs();
             _segmentState = st;
-            // The first stage gathers the row on the device when it holds the table and no n-gram layer needs the stream first.
-            bool deviceEmbed = DeviceEmbedFor(_layerBackends[0]) && !_ple.ContainsKey(0);
+            _segmentNgramDevice = _ngramDeviceStep;
+            // The first stage gathers the row on the device when it holds the table and no host n-gram layer needs the stream first.
+            bool deviceEmbed = DeviceEmbedFor(_layerBackends[0]) && (_ngramDeviceStep || !_ple.ContainsKey(0));
             if (deviceEmbed) _embedBackend!.WriteDeviceTokenId(_embedToken, id);
             float[]? host = deviceEmbed ? null : Embed([id], 1);
             Tensor? output = null;
@@ -221,20 +236,21 @@ public sealed partial class Qwen4Model
             while (from < _cfg.NumLayers)
             {
                 IBackend be = _layerBackends[from];
-                if (_ple.TryGetValue(from, out Qwen4PleLayer? ple))
+                if (!_ngramDeviceStep && _ple.TryGetValue(from, out Qwen4PleLayer? ple))
                 {
+                    CatchUpNgramHost(st, from);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] delta = ple.Forward(host!, all, start, st.Layers[from].PleGated!, be, PleDeviceFor(from, be));
                     for (int e = 0; e < host!.Length; e++) host[e] += delta[e];
                 }
                 int to = from + 1;
-                while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to)) to++;
+                while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && (_ngramDeviceStep || !_ple.ContainsKey(to))) to++;
                 bool last = to == _cfg.NumLayers && ReferenceEquals(be, _outBackend);
                 output = RunSegment(st, be, from, to, last, host, out bool owned);
                 segments++;
                 if (!last || owned)
                 {
-                    float[] rows = ReadSegmentOutput(be, output);
+                    float[] rows = last ? FinalOutput(output) : ReadSegmentOutput(be, output);
                     if (owned) output.Dispose();
                     output = null;
                     if (last) return rows;
@@ -247,10 +263,10 @@ public sealed partial class Qwen4Model
                 // The last layer's stage is not the output stage: the final read runs eagerly there.
                 using Tensor x = HostMath.Tensor(host!, 1, _n, _d);
                 (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
-                using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+                using (finalRows) return FinalOutput(finalRows);
             }
             // The output belongs to the captured segment: read it, never dispose it.
-            return ReadSegmentOutput(_outBackend, output);
+            return _logitsOut ? FinalOutput(output) : ReadSegmentOutput(_outBackend, output);
         }
         catch
         {
@@ -358,7 +374,7 @@ public sealed partial class Qwen4Model
     private Tensor SegmentEagerly(Qwen4DecodeState st, int from, int to, bool last, float[]? input)
     {
         Tensor x = input is null ? EmbedGatheredOnDevice() : HostMath.Tensor(input, 1, _n, _d);
-        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
+        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: !_ngramDeviceStep && _ple.ContainsKey(from));
         if (!last) return x;
         using (x)
         {
@@ -380,7 +396,7 @@ public sealed partial class Qwen4Model
             x = new(new TensorShape(1, _n, _d), DType.F32);
             be.CopyStrided(x, input, StridedCopySpec.Gather(StridedView.Of(input.Shape).Slice(0, 0, 1)));
         }
-        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
+        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: !_ngramDeviceStep && _ple.ContainsKey(from));
         if (!last) return x;
         using (x)
         {
