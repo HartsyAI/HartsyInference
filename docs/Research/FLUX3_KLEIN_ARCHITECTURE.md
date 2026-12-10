@@ -179,4 +179,4 @@ Family id `flux3`; variants `base` and `distilled` (structural on `ref_time_in`)
 One from the original port is still unchecked: the nvfp4 128-row tile alignment of a fused `qkv`.
 
 The engine column above describes the state before this series; the plan column says what has changed since. An edit that names
-no size now takes its first reference's (`IArchitectureRecipe.OutputSizeFrom`).
+neither side now takes its first reference's size (`IRecipePipeline.DefaultSize`).

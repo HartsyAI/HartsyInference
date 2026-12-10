@@ -576,7 +576,8 @@ Architecture and sources: [FLUX3_KLEIN_ARCHITECTURE.md](../Research/FLUX3_KLEIN_
   init image reference 0.
 - **Layout.** `<region:x,y,w,h> text` prompt regions become ComfyUI's `Flux3LayoutPrompt` JSON table on the 0–1000 grid.
   A table written at the end of the prompt, edit rows with `from` / `src_bbox` / `tgt_bbox` included, is passed on as typed.
-- **References.** Prepared as BFL's code does. An edit that names no size returns its first reference's size.
+- **References.** Prepared as BFL's code does. An edit that names neither side returns its first reference's size; one that names a
+  single side gets 1024 for the other, where BFL's code would take it from the reference.
 - **LoRA.** `Flux3LoraMapper` reads diffusers/PEFT names under `transformer.` (SimpleTuner), BFL names under
   `diffusion_model.` or bare (ComfyUI), and kohya `lora_unet_`. An adapter on a fused `qkv` is split over
   `q_proj`/`k_proj`/`v_proj`, and diffusers' `norm_out.linear` is reordered from `[scale | shift]`.
