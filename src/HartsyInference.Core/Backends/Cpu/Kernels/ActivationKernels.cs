@@ -12,6 +12,7 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Gelu(Tensor output, Tensor input)
     {
+        CpuF32Operands.Require(nameof(Gelu), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -30,6 +31,7 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Silu(Tensor output, Tensor input)
     {
+        CpuF32Operands.Require(nameof(Silu), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -46,6 +48,7 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Sigmoid(Tensor output, Tensor input)
     {
+        CpuF32Operands.Require(nameof(Sigmoid), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -70,6 +73,7 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Tanh(Tensor output, Tensor input)
     {
+        CpuF32Operands.Require(nameof(Tanh), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -83,6 +87,7 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void LeakyRelu(Tensor output, Tensor input, float slope)
     {
+        CpuF32Operands.Require(nameof(LeakyRelu), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -97,6 +102,7 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Elu(Tensor output, Tensor input, float alpha)
     {
+        CpuF32Operands.Require(nameof(Elu), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -115,6 +121,9 @@ public static class ActivationKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Snake(Tensor output, Tensor input, Tensor alpha, Tensor? beta)
     {
+        alpha = CpuF32Weights.Of(alpha);
+        beta = CpuF32Weights.OfOptional(beta);
+        CpuF32Operands.Require(nameof(Snake), output, input, alpha, beta);
         if (input.Shape.Rank != 3) throw new ArgumentException($"Snake expects rank-3 input, got {input.Shape}.");
         int batch = (int)input.Shape[0];
         int channels = (int)input.Shape[1];

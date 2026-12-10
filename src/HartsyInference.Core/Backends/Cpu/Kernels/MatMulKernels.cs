@@ -13,24 +13,11 @@ public static class MatMulKernels
     // VoiceFrontendAllocationTests is what checks the whole path allocates nothing.
     private static readonly unsafe Action<int, LinearTiles> LinearTileBody = LinearTile;
 
-    /// <summary>These kernels read tensor data as <c>float*</c>. A non-F32 tensor (e.g. bf16/f16 weights loaded
-    /// straight from a checkpoint) has half the bytes per element, so casting its pointer to <c>float*</c> reads
-    /// off the end of the allocation and corrupts the heap. Fail loudly instead: the CPU backend is F32-only, so
-    /// callers must cast weights to F32 (e.g. <see cref="Tensor.CastTo"/>) before dispatching here.</summary>
-    private static void RequireF32(Tensor output, Tensor a, Tensor b, Tensor? bias, string op)
-    {
-        if (output.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 ||
-            (bias is not null && bias.DType != DType.F32))
-            throw new ArgumentException(
-                $"{op}: the CPU backend is F32-only (got output={output.DType}, a={a.DType}, b={b.DType}" +
-                $"{(bias is not null ? $", bias={bias.DType}" : "")}). Cast non-F32 weights to F32 first.");
-    }
-
     /// <summary>Performs 2D general matrix multiplication: output[M,N] = a[M,K] @ b[K,N]. Uses a tiled approach with AVX2 vectorization for the inner accumulation loop. Both input matrices are expected in row-major layout.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void MatMul(Tensor output, Tensor a, Tensor b)
     {
-        RequireF32(output, a, b, null, nameof(MatMul));
+        CpuF32Operands.Require(nameof(MatMul), output, a, b, null);
         int M = (int)a.Shape[0];
         int K = (int)a.Shape[1];
         int N = (int)b.Shape[1];
@@ -143,7 +130,7 @@ public static class MatMulKernels
         Tensor? b = biasF32 ?? bias;
         try
         {
-            RequireF32(output, input, w, b, nameof(LinearTransB));
+            CpuF32Operands.Require(nameof(LinearTransB), output, input, w, b);
             int N = (int)w.Shape[0]; // outDim
             int K = (int)w.Shape[1]; // inDim
             int M = (int)(input.ElementCount / K); // batch*seqLen
@@ -317,6 +304,7 @@ public static class MatMulKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void BatchedMatMul(Tensor output, Tensor a, Tensor b)
     {
+        CpuF32Operands.Require(nameof(BatchedMatMul), output, a, b);
         long batchSize = a.Shape[0];
         long M = a.Shape[1];
         long K = a.Shape[2];

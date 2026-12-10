@@ -19,6 +19,8 @@ public static class FlashAttentionKernels
         if (output.DType != DType.F32 || query.DType != DType.F32 || key.DType != DType.F32 || value.DType != DType.F32)
             throw new NotSupportedException(
                 $"The CPU flash kernel computes F32 operands; got Q={query.DType}, K={key.DType}, V={value.DType}, output={output.DType}.");
+        if ((sink is not null && sink.DType != DType.F32) || (alibiSlopes is not null && alibiSlopes.DType != DType.F32))
+            throw new NotSupportedException($"The CPU flash kernel reads F32 sinks and ALiBi slopes; got {sink?.DType} and {alibiSlopes?.DType}.");
         if (query.Shape.Rank != 4 || key.Shape.Rank != 4 || !value.Shape.Equals(key.Shape) || !output.Shape.Equals(query.Shape)
             || key.Shape[0] != query.Shape[0] || key.Shape[3] != query.Shape[3] || key.Shape[1] <= 0 || query.Shape[1] % key.Shape[1] != 0)
             throw new ArgumentException(

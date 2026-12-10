@@ -239,6 +239,7 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void Transpose2D(Tensor output, Tensor input, int d1, int d2)
     {
         ThrowIfDisposed();
+        CpuF32Operands.RequireFourBytes(nameof(Transpose2D), output, input);
         float* inPtr = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
         long plane = (long)d1 * d2, batch = input.ElementCount / plane;
@@ -262,6 +263,7 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void Permute0213(Tensor output, Tensor input, int s, int h, int d)
     {
         ThrowIfDisposed();
+        CpuF32Operands.RequireFourBytes(nameof(Permute0213), output, input);
         float* inPtr = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
         long batch = input.ElementCount / ((long)s * h * d);
@@ -287,6 +289,7 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void BroadcastAdd(Tensor hidden, Tensor bias, int channels, int spatial)
     {
         ThrowIfDisposed();
+        CpuF32Operands.Require(nameof(BroadcastAdd), hidden, bias);
         float* hPtr = (float*)hidden.DataPointer;
         float* bPtr = (float*)bias.DataPointer;
         long batch = hidden.ElementCount / ((long)channels * spatial);
@@ -338,6 +341,7 @@ public sealed partial class CpuBackend : IBackend
     public void Fill(Tensor tensor, float value)
     {
         ThrowIfDisposed();
+        CpuF32Operands.Require(nameof(Fill), tensor, tensor);
         Span<float> span = tensor.AsSpan<float>();
         span.Fill(value);
     }
