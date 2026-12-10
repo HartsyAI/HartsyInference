@@ -523,9 +523,9 @@ public sealed partial class TextService : ITextService, IDisposable
             try
             {
                 ImageData? image = LastImage(request);
-                // The Qwen4 trunk has no image path yet; the text route would drop the image silently, so the request is refused by name.
-                if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture)
-                    throw new NotSupportedException("Qwen4 (qwen4exp) image input is not built yet; the text path refuses images by name.");
+                // Without its tower the text route would drop the image silently, so the request is refused by name.
+                if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.SpliceVision is not Qwen3VlEncoder)
+                    throw new NotSupportedException(Qwen4NoVisionMessage);
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
@@ -1047,6 +1047,16 @@ public sealed partial class TextService : ITextService, IDisposable
                 slot.MllamaVision.ImageSize, MllamaMean, MllamaStd);
             gen = new MllamaGenerator(slot.Model!, slot.MllamaVision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
         }
+        else if (slot.SsmModel?.Model is Qwen4SsmModel qwen4)
+        {
+            // RunPipeline refuses a Qwen4 image without a Qwen3-VL tower, so the cast holds here.
+            Qwen3VlEncoder vision = (Qwen3VlEncoder)slot.SpliceVision!;
+            bool thinking = request.EnableThinking ?? false;
+            using Tensor px = vision.PreprocessImage(image.Rgb, image.Width, image.Height);
+            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, vision, vision.PatchSize, vision.Merge, slot.Backend!)
+                .Generate(px, Qwen4VisionMessages(request), thinking, maxTokens, sampling, cancel);
+            reasoningOpen = thinking;
+        }
         else if (slot.SsmModel is not null)
         {
             // Qwen3.5-VL rides the SSM Qwen35Model backbone (slot.SsmModel), which MultimodalGenerator (typed to
@@ -1321,24 +1331,30 @@ public sealed partial class TextService : ITextService, IDisposable
         long[] perLayerTotal = new long[layers];
         for (int i = 0; i < layers; i++) perLayerTotal[i] = perLayerDense[i] + perLayerExpert[i];
         IReadOnlyList<long> budgets = BudgetsFor(shardDevices);
+        // The image tower encodes on the last stage, so its bytes are charged there with lm_head; the planners read the sum.
+        string? mmproj = FindMmproj(path);
+        long visionReserve = mmproj is not null && IsQwen3Vl(mmproj) ? Qwen4VisionReserveBytes(mmproj) : 0;
+        if (visionReserve > 0)
+            Logs.Info($"[TextService] Qwen4 split charges {visionReserve >> 20} MB for the image tower to the last stage.");
+        long lastStageBytes = headBytes + visionReserve;
 
         // Every weight resident first; only when a stage would not fit do the routed experts spill to the expert caches.
         IReadOnlyList<LlmStagePlan> plan;
         bool expertsOffloaded = false;
         try
         {
-            plan = PlanQwen4Split(shardDevices, budgets, perLayerTotal, headBytes);
+            plan = PlanQwen4Split(shardDevices, budgets, perLayerTotal, lastStageBytes);
         }
         catch (NotSupportedException)
         {
             // The dense weights alone decide the layer ranges then; each stage's expert bytes are what its leftover room cannot hold.
-            plan = PlanQwen4Split(shardDevices, budgets, perLayerDense, headBytes);
+            plan = PlanQwen4Split(shardDevices, budgets, perLayerDense, lastStageBytes);
             expertsOffloaded = true;
         }
 
         // A stage offloads when its routed experts exceed the room its budget leaves after the dense weights and lm_head.
         (bool[] offloaded, long[] expertBudgets) = expertsOffloaded
-            ? PlanQwen4ExpertOffload(plan, budgets, perLayerDense, perLayerExpert, headBytes)
+            ? PlanQwen4ExpertOffload(plan, budgets, perLayerDense, perLayerExpert, lastStageBytes)
             : (new bool[plan.Count], new long[plan.Count]);
         expertsOffloaded = expertsOffloaded && offloaded.Any(static b => b);
 
@@ -1400,7 +1416,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            // No LoadVisionInto: the text route refuses qwen4exp images by name, so an mmproj sidecar would only sit resident.
+            LoadVisionInto(slot, path, ssmBackbone: true);
         }
         catch
         {
@@ -1862,8 +1878,8 @@ public sealed partial class TextService : ITextService, IDisposable
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
-            if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
+            // qwen35 and qwen4exp ship a Qwen3-VL mmproj sidecar; the tower loads on the host before the expert cache takes the device.
+            LoadVisionInto(slot, path, ssmBackbone: true);
             if (qwen4) AttachQwen4ExpertOffload(slot, backend, placement);
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
@@ -2056,11 +2072,22 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
     /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
     /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
+    /// <summary>Device bytes the qwen4exp image tower at <paramref name="mmprojPath"/> takes where it encodes
+    /// (<see cref="Qwen3VlEncoder.EstimateDeviceBytes"/>); 0 when the model has no tower.</summary>
+    internal static long Qwen4VisionReserveBytes(string? mmprojPath) => mmprojPath is null ? 0 : Qwen3VlEncoder.EstimateDeviceBytes(mmprojPath);
+
     private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
         Qwen4Model trunk = qwen4Model.Trunk;
         long budget = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
+        // The image tower encodes on this device, so its bytes stay out of the expert cache.
+        long visionReserve = Qwen4VisionReserveBytes(slot.VisionPath);
+        if (visionReserve > 0)
+        {
+            Logs.Info($"[TextService] Qwen4 expert cache leaves {visionReserve >> 20} MB for the image tower.");
+            budget -= visionReserve;
+        }
         if (budget <= 0)
         {
             // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an
@@ -2713,9 +2740,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 return TextInputCapabilities.None;
             if (PeekArchitecture(localPath) == LLM.Models.MossVl.MossVlConfig.ModelType)
                 return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
-            // A qwen4exp sidecar loads, but the trunk's text route has no image path yet (refused by name at generation), so it takes no images.
-            string architecture = PeekArchitecture(localPath);
-            return new TextInputCapabilities(Images: architecture != Qwen4GgufArchitecture && FindMmproj(localPath) is not null, Video: false, RealtimeSession: false);
+            return new TextInputCapabilities(Images: FindMmproj(localPath) is not null, Video: false, RealtimeSession: false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -3010,6 +3035,32 @@ public sealed partial class TextService : ITextService, IDisposable
                 return m.Images[^1];
         }
         return null;
+    }
+
+    /// <summary>The refusal of a Qwen4 image request on a slot that holds no Qwen3-VL tower.</summary>
+    internal const string Qwen4NoVisionMessage = "Qwen4 (qwen4exp) image input needs its Qwen3-VL mmproj sidecar (an mmproj-*.gguf in the "
+        + "model's folder, as the catalog places it); none is loaded, so the image is refused rather than dropped. See the load log for why.";
+
+    /// <summary>The conversation of a Qwen4 image request: the system prompt, every turn, and the one image as an <see cref="ImageBlock"/>
+    /// ahead of its turn's text. Tools and a second image are refused by name rather than dropped.</summary>
+    internal static IReadOnlyList<ChatMessage> Qwen4VisionMessages(TextRequest request)
+    {
+        int images = request.Messages.Sum(static m => m.Images?.Count ?? 0);
+        if (images != 1)
+            throw new NotSupportedException($"Qwen4 image input takes one image per request; this request carries {images}.");
+        if (request.Tools is { Count: > 0 })
+            throw new NotSupportedException("Qwen4 tool calls are not built on the image path; a request with an image and tools is refused by name.");
+        List<ChatMessage> messages = [];
+        if (!string.IsNullOrEmpty(request.SystemPrompt) && (request.Messages.Count == 0 || request.Messages[0].Role != TextRole.System))
+            messages.Add(ChatMessage.System(request.SystemPrompt));
+        foreach (TextMessage m in request.Messages)
+        {
+            ChatMessage message = ToChatMessage(m);
+            if (m.Images is { Count: > 0 })
+                message = message with { Blocks = string.IsNullOrEmpty(m.Content) ? [new ImageBlock(0)] : [new ImageBlock(0), new TextBlock(m.Content)] };
+            messages.Add(message);
+        }
+        return messages;
     }
 
     private static string VisionQuestion(TextRequest request)
