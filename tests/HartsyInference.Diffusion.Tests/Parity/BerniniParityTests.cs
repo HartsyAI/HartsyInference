@@ -136,7 +136,7 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         using Tensor streamed = Denoise(fixture, backend, BerniniTask.VideoEditWithReferences, 1, 1, pair: true, LowVramMode.ForceOn);
 
         // CUDA attention scores in F16 and the linear layers read BF16 weights, so this only bounds gross errors.
-        AssertClose("rv2v_pair on CUDA", expected, resident, 0.2);
+        AssertClose("rv2v_pair on CUDA", expected, resident, 5e-2);
         Assert.True(resident.AsReadOnlySpan<float>().SequenceEqual(streamed.AsReadOnlySpan<float>()));
     }
 

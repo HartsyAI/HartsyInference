@@ -34,7 +34,7 @@ public sealed class BerniniRealWeightTests(ITestOutputHelper output)
     public void EveryBlockMatchesTheReferenceOnCuda()
     {
         using CudaBackend backend = GpuDevices.OpenCuda();
-        Compare(backend, 2e-2);
+        Compare(backend, 1e-2);
     }
 
     private void Compare(IBackend backend, double tolerance)
