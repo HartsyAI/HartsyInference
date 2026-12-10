@@ -179,7 +179,7 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         Tensor noise = fixture.Noise.To(fixture.Noise.Device);
 
         Assert.ThrowsAny<ArgumentException>(() => pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, noise,
-            new VideoGenerationRequest { Prompt = "", Width = 48, Height = 32, Steps = 0 }, guidance));
+            new VideoGenerationRequest { Prompt = "", CfgScale = 4f, Width = 48, Height = 32, Steps = 0 }, guidance));
 
         Assert.Throws<ObjectDisposedException>(() => noise.AsSpan<float>().Length);
     }
