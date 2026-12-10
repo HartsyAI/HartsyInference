@@ -11,6 +11,7 @@ using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Requests;
+using HartsyInference.LLM.Tests;
 using HartsyInference.Tests.Shared;
 using Xunit;
 
@@ -60,7 +61,7 @@ public sealed class Flux3StreamingTests
     {
         foreach ((bool flowMap, bool reference) in new[] { (false, false), (false, true), (true, false), (true, true) })
         {
-            using CudaBackend cuda = new(deviceOrdinal: 0);
+            using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
             using Fixture fixture = new(flowMap, cuda);
             byte[] resident = fixture.Generate(LowVramMode.ForceOff, reference);
             Assert.Equal(0, fixture.Pipeline.LastStreamedBlocks);
