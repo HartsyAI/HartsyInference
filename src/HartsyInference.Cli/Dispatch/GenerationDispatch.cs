@@ -188,6 +188,14 @@ public static class GenerationDispatch
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 images.Add(LoadImage(path));
         }
+        IReadOnlyList<TextMessage>? conversation = null;
+        IReadOnlyList<ToolDefinition>? conversationTools = null;
+        if (parameters.GetStringOrNull("messages-file") is { Length: > 0 } messagesFile)
+        {
+            (conversation, conversationTools) = MessagesFile.Load(messagesFile, prompt);
+            if (parameters.GetStringOrNull("system") is { Length: > 0 } && conversation[0].Role == TextRole.System)
+                throw new ArgumentException("--system cannot be combined with a conversation that opens with its own system message.");
+        }
         string? scoresOut = parameters.GetStringOrNull("scores-out");
         IReadOnlyList<int>? forced = parameters.GetStringOrNull("teacher-force") is { Length: > 0 } forcePath ? ReadScoredTokenIds(forcePath) : null;
         TextRequest request = new TextRequest
@@ -195,7 +203,8 @@ public static class GenerationDispatch
             // "cuda:0" pins an ordinal; the composite "cuda:0+cuda:1" form requests the LLM layer split
             // (TextService.LoadSharded) — layers pooled across both cards by free VRAM.
             Device = parameters.GetStringOrNull("device"),
-            Messages =
+            Tools = conversationTools,
+            Messages = conversation ??
             [
                 new TextMessage
                 {
@@ -219,6 +228,9 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             MinP = parameters.GetDoubleOrNull("min-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            PresencePenalty = parameters.GetDoubleOrNull("presence-penalty"),
+            FrequencyPenalty = parameters.GetDoubleOrNull("frequency-penalty"),
+            PenaltyLastN = parameters.GetIntOrNull("repeat-last-n"),
             Seed = parameters.GetInt("seed", -1),
             Greedy = temperature is <= 0,
             GraphDecode = parameters.GetBool("graph-decode", false) ? true : null,
@@ -228,9 +240,6 @@ public static class GenerationDispatch
             // TextService.LoadInto only checks LowVramQuant for non-empty (a bool-shaped toggle, not an actual
             // target quant selector), so any non-empty sentinel works here — see its doc comment.
             LowVramQuant = parameters.GetBool("low-vram-quant", false) ? "on" : null,
-            PresencePenalty = parameters.GetDoubleOrNull("presence-penalty"),
-            FrequencyPenalty = parameters.GetDoubleOrNull("frequency-penalty"),
-            PenaltyLastN = parameters.GetIntOrNull("repeat-last-n"),
             WeightPrecision = parameters.GetStringOrNull("precision"),
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
@@ -300,6 +309,7 @@ public static class GenerationDispatch
             Text = text.ToString(),
             Extension = "txt",
             Streamed = !quiet,
+            SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
         if (pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)

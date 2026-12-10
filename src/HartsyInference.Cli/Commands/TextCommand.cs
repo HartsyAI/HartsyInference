@@ -12,9 +12,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
     /// <summary>Options for <c>hartsy text</c>.</summary>
     public sealed class Settings : CommandSettings
     {
-        /// <summary>The prompt to complete.</summary>
-        [CommandArgument(0, "<prompt>")]
-        [Description("The prompt to complete.")]
+        /// <summary>The prompt to complete; with <see cref="MessagesFile"/> it is the next user turn, and may be left out.</summary>
+        [CommandArgument(0, "[prompt]")]
+        [Description("The prompt to complete. With --messages-file it is the next user turn, and may be left out.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
@@ -61,6 +61,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--system")]
         [Description("System prompt applied ahead of the user turn.")]
         public string? System { get; init; }
+
+        /// <summary>A JSON conversation to continue: OpenAI-style messages, with tool calls and image parts.</summary>
+        [CommandOption("--messages-file")]
+        [Description("Continue a conversation from a JSON file of OpenAI-style messages (an array, or {\"messages\": [[...]], \"tools\": [[...]]}); text, image_url (data: URI or a path beside the file) and tool_calls parts are read. The prompt, if given, is added as a last user turn.")]
+        public string? MessagesFile { get; init; }
 
         /// <summary>Image(s) to attach to the prompt, for vision-language models. Repeat the flag for more than one.</summary>
         [CommandOption("-i|--image")]
@@ -128,11 +133,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [Description("Repetition penalty; unset uses the model default.")]
         public float? RepetitionPenalty { get; init; }
 
-        /// <summary>Enable the model's reasoning/"thinking" mode (Qwen3-family); unset lets the model/template default apply.</summary>
-        [CommandOption("--thinking")]
-        [Description("Enable chat-template reasoning/\"thinking\" mode (Qwen3-family). Unset lets the model/template decide.")]
-        public bool? Thinking { get; init; }
-
         /// <summary>Presence penalty (llama.cpp semantics); unset is off.</summary>
         [CommandOption("--presence-penalty")]
         [Description("Presence penalty: subtracted once from the logit of every token already generated (see --repeat-last-n). Unset is off.")]
@@ -147,6 +147,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--repeat-last-n")]
         [Description("How many of the latest generated tokens the repetition, presence and frequency penalties see; negative (the default) is all, 0 turns them off.")]
         public int? RepeatLastN { get; init; }
+
+        /// <summary>Enable the model's reasoning/"thinking" mode (Qwen3-family); unset lets the model/template default apply.</summary>
+        [CommandOption("--thinking")]
+        [Description("Enable chat-template reasoning/\"thinking\" mode (Qwen3-family). Unset lets the model/template decide.")]
+        public bool? Thinking { get; init; }
 
         /// <summary>Disable the model's reasoning/"thinking" mode. Mutually exclusive with <see cref="Thinking"/>.</summary>
         [CommandOption("--no-thinking")]
@@ -220,6 +225,22 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         public bool GraphDecode { get; init; }
     }
 
+    /// <summary>Why <c>--messages-file</c> cannot be combined with the other options given, or null when it can: media flags attach to a single prompt, not to a conversation's own turns.</summary>
+    internal static string? MessagesFileConflict(Settings settings)
+    {
+        if (settings.MessagesFile is not { Length: > 0 })
+            return null;
+        if (settings.Realtime)
+            return "--messages-file cannot be combined with --realtime: a live session takes its prompts from stdin.";
+        if (settings.Image.Length > 0 || settings.Video is not null || settings.FramesDir is not null)
+            return "--messages-file cannot be combined with --image, --video or --frames-dir: put images in the file's image_url parts.";
+        if (settings.TeacherForce is { Length: > 0 })
+            return "--messages-file cannot be combined with --teacher-force.";
+        if (!File.Exists(settings.MessagesFile))
+            return $"Messages file not found: {settings.MessagesFile}";
+        return null;
+    }
+
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
@@ -234,8 +255,13 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             prompt = File.ReadAllText(promptFile);
         }
         int exitCode;
-        // A live session may open with an empty prompt (the reference's default) and take its questions from stdin.
-        if (!settings.Realtime && !CommandRunner.RequireNonEmpty(prompt, "A prompt is required.", out exitCode))
+        if (MessagesFileConflict(settings) is { } conflict)
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(conflict)}[/]");
+            return 1;
+        }
+        // A live session may open with an empty prompt (the reference's default) and take its questions from stdin; a conversation file carries its own turns.
+        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && !CommandRunner.RequireNonEmpty(prompt, "A prompt is required.", out exitCode))
             return exitCode;
         if (settings.Realtime && settings.Video is null && settings.FramesDir is null)
         {
@@ -300,6 +326,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         }
 
         ParamState parameters = new ParamState(Modality.Text) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
+        if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
         parameters.Put("max-tokens", settings.MaxTokens.ToString(CultureInfo.InvariantCulture));
         // Unset stays unset so the engine applies the model recommendation; a live run is greedy unless a temperature is asked for.
@@ -330,6 +357,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         parameters.PutIfSet("top-k", settings.TopK);
         parameters.PutIfSet("min-p", settings.MinP);
         parameters.PutIfSet("repetition-penalty", settings.RepetitionPenalty);
+        parameters.PutIfSet("presence-penalty", settings.PresencePenalty);
+        parameters.PutIfSet("frequency-penalty", settings.FrequencyPenalty);
+        parameters.PutIfSet("repeat-last-n", settings.RepeatLastN);
         if (settings.Thinking is { } thinking)
             parameters.Put("thinking", thinking ? "true" : "false");
         else if (settings.NoThinking)
@@ -357,9 +387,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         {
             if (!File.Exists(teacherForce))
             {
-        parameters.PutIfSet("presence-penalty", settings.PresencePenalty);
-        parameters.PutIfSet("frequency-penalty", settings.FrequencyPenalty);
-        parameters.PutIfSet("repeat-last-n", settings.RepeatLastN);
                 AnsiConsole.MarkupLine($"[red]Teacher-force file not found:[/] {Markup.Escape(teacherForce)}");
                 return 1;
             }
