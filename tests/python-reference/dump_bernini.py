@@ -6,6 +6,7 @@ planner's dependencies. torch and diffusers are the host's; meta.json records th
 
     python -I tests/python-reference/dump_bernini.py tiny --source <clone> --out tests/HartsyInference.Diffusion.Tests/Fixtures/bernini_tiny
     python -I tests/python-reference/dump_bernini.py real --source <clone> --weights <wan2.1_bernini_1.3B_fp16.safetensors> --out <folder>
+    python -I tests/python-reference/dump_bernini.py bench --source <clone> --weights <wan2.1_bernini_1.3B_fp16.safetensors> --device cuda
 
 `tiny` writes random two-layer experts (BF16, as the engine rounds DiT weights) and, per guidance mode, the noise, the conditions
 and the latent after a few steps. `real` writes one forward of the released 1.3B weights with the hidden state after every block.
@@ -16,6 +17,7 @@ import argparse
 import importlib
 import json
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -150,9 +152,7 @@ def dump_tiny(args) -> None:
     (args.out / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8", newline="\n")
 
 
-def dump_real(args) -> None:
-    transformer, diffusion, _, _ = upstream(args.source)
-    args.out.mkdir(parents=True, exist_ok=True)
+def load_small(args, transformer, dtype):
     weights = {}
     for key, value in load_file(str(args.weights)).items():
         for old, new in RENAMES:
@@ -163,7 +163,33 @@ def dump_real(args) -> None:
     model.rope = transformer.WanRotaryPosEmbed(128, (1, 2, 2), 1024, use_src_id_rotary_emb=True)
     model.load_state_dict(weights, strict=True, assign=True)
     model.condition_embedder.timesteps_proj = transformer.Timesteps(256, flip_sin_to_cos=True, downscale_freq_shift=0)
-    model = model.eval().requires_grad_(False).to(args.device)
+    return model.eval().requires_grad_(False).to(device=args.device, dtype=dtype)
+
+
+def bench(args) -> None:
+    """Seconds per forward and peak memory of the reference at the released 1.3B size, in the BF16 its pipeline runs."""
+    transformer, _, _, _ = upstream(args.source)
+    model = load_small(args, transformer, torch.bfloat16)
+    text = torch.randn(1, 512, 4096, device=args.device, dtype=torch.bfloat16)
+    for frames, height, width, videos in ((21, 60, 106, 0), (21, 60, 106, 1), (13, 60, 106, 1)):
+        streams = [model.patch_vae_latent(torch.randn(1, 16, frames, height, width, device=args.device, dtype=torch.bfloat16), i) for i in range(videos + 1)]
+        hidden, rope = torch.cat([s[0] for s in streams], dim=1), torch.cat([s[1] for s in streams], dim=2)
+        torch.cuda.reset_peak_memory_stats()
+        times = []
+        for _ in range(4):
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            model(hidden, torch.tensor([694], device=args.device), text, rope, [hidden.shape[1]], [512])
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - start)
+        print(f"{frames}x{height}x{width} latent, {videos} source video(s), {hidden.shape[1]} tokens: {min(times[1:]):.3f} s per forward, "
+              f"peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB allocated", flush=True)
+
+
+def dump_real(args) -> None:
+    transformer, diffusion, _, _ = upstream(args.source)
+    args.out.mkdir(parents=True, exist_ok=True)
+    model = load_small(args, transformer, torch.float32)
 
     torch.manual_seed(7)
     tensors = {"noise": torch.randn(1, 16, 3, 16, 24), "video": torch.randn(1, 16, 3, 16, 24), "image": torch.randn(1, 16, 1, 20, 12),
@@ -184,16 +210,16 @@ def dump_real(args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("tiny", "real"))
+    parser.add_argument("mode", choices=("tiny", "real", "bench"))
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--out", type=Path, help="tiny, real: the folder to write")
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--weight-dtype", type=lambda name: getattr(torch, name), default=torch.float32,
                         help="real: round the weights to this dtype first (the engine keeps an fp16 file as stored)")
     args = parser.parse_args()
     torch.set_grad_enabled(False)
-    (dump_tiny if args.mode == "tiny" else dump_real)(args)
+    {"tiny": dump_tiny, "real": dump_real, "bench": bench}[args.mode](args)
 
 
 if __name__ == "__main__":
