@@ -7,7 +7,7 @@ namespace HartsyInference.Engine.Features;
 public static class RegionalPromptResolver
 {
     /// <summary>Builds the plan from the RAW (un-stripped) prompt, or null when it has no region/object parts. <paramref name="encodeRegion"/> encodes one region's text into a <c>[1, L, featDim]</c> caption embedding using the same encoder path as the global prompt; the plan holds it host-resident, and the caller owns disposal via <see cref="DisposeRegions"/>.</summary>
-    public static unsafe RegionalPlan? Resolve(
+    public static RegionalPlan? Resolve(
         string? rawPrompt, Tensor baseCond, int width, int height, int steps,
         Func<string, Tensor> encodeRegion)
     {
@@ -33,7 +33,10 @@ public static class RegionalPromptResolver
             Tensor cond = encodeRegion(part.Prompt);
             // Read back here, for every family: the recipe encodes its base prompt next, and on a cache miss that sweeps the device's
             // activations, which drops a tensor whose only copy is there. The region would then condition on zeros.
-            _ = cond.DataPointer;
+            unsafe
+            {
+                _ = cond.DataPointer;
+            }
             regions.Add(new RegionConditioning(cond, mask, (float)part.Strength, 0, steps));
         }
         if (regions.Count == 0)

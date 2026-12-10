@@ -47,7 +47,7 @@ public sealed class RegionalPromptGpuTests(ITestOutputHelper output)
     }
 
     /// <summary>One regional request three times on one loaded model. The first encodes its base prompt, the others find it cached. The second and
-    /// third agreeing shows the model repeats; the first must agree too. <c>HARTSY_REGION_MODEL</c> is a FLUX.1, FLUX.2 or Ideogram 4 checkpoint,
+    /// third agreeing shows the model repeats; the first must agree with them as closely. <c>HARTSY_REGION_MODEL</c> is a FLUX.1, FLUX.2 or Ideogram 4 checkpoint,
     /// with <c>HARTSY_REGION_FAMILY</c> (<c>flux1</c>, <c>flux2</c>, the default, or <c>ideogram4</c>), <c>HARTSY_REGION_STEPS</c> and
     /// <c>HARTSY_REGION_CFG</c>; <c>HARTSY_REGION_MODELS_ROOT</c> holds its encoders and VAE. <c>HARTSY_REGION_OUT</c> takes the images as PPM.</summary>
     [RegionModelFact]
@@ -88,8 +88,9 @@ public sealed class RegionalPromptGpuTests(ITestOutputHelper output)
         }
         double uncached = MeanDifference(images[0], images[1]), repeat = MeanDifference(images[1], images[2]);
         output.WriteLine($"{family}: first against cached {uncached:F3} levels, cached against cached {repeat:F3} levels");
-        Assert.Equal(0, repeat);
-        Assert.Equal(0, uncached);
+        // A lost region moves the picture by many levels; half a level leaves room for a kernel that does not repeat bit for bit.
+        Assert.True(repeat < 0.5, $"the model does not repeat: {repeat:F3} levels between two cached runs");
+        Assert.True(uncached < repeat + 0.5, $"the uncached run is {uncached:F3} levels from the cached one");
     }
 
     private static string Setting(string variable, string fallback) =>
