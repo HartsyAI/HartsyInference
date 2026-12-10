@@ -112,7 +112,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 if (step == 0 && profileFrom == 0 && StageProfiler.Enabled)
                 {
-                    prefillStages = StageReport();
+                    prefillStages = StageTable();
                     StageProfiler.Reset();
                 }
                 SampleUsed(stageBackends, peakUsed);
@@ -171,7 +171,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         if (StageProfiler.Enabled && steps > decodeFrom)
         {
             string stages = $"stage profile over the {steps - decodeFrom} step(s) from step {decodeFrom} (the scopes sync, so totals run slower than unprofiled):"
-                + Environment.NewLine + StageReport();
+                + Environment.NewLine + StageTable();
             output.WriteLine(stages);
             if (outPath is not null) File.WriteAllText(Path.ChangeExtension(outPath, ".stages.tsv"), stages);
         }
@@ -410,7 +410,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     }
 
     /// <summary>The stage table with each stage's kernel launches, uploads, readbacks and stream waits when the driver counters ran.</summary>
-    private static string StageReport()
+    private static string StageTable()
     {
         Dictionary<string, (long, long, long, long)> counts = StageProfiler.CountSnapshot().ToDictionary(c => c.Label, c => (c.A, c.B, c.C, c.D));
         StringBuilder text = new("stage\tcalls\ttotal_ms\tlaunches\tuploads\treadbacks\twaits\n");
