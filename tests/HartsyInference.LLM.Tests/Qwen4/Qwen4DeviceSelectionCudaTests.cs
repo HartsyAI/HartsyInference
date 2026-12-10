@@ -52,7 +52,9 @@ public sealed class Qwen4DeviceSelectionCudaTests
             using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
             using Qwen4Model device = Qwen4RealShapeModel.Build(backend, Layers, budget: 64);
             using Qwen4Model host = Qwen4RealShapeModel.Build(backend, Layers, budget: 64);
-            host.HostSelection = true;
+            // The exact knobs make the reference route the default; the device route is asked for by name.
+            Assert.True(host.HostSelection);
+            device.HostSelection = false;
             int[] ids = Ids(device, chunks.Sum());
             float[] want = Run(host, ids, chunks), got = Run(device, ids, chunks);
             float worst = MaxRelative(want, got);
@@ -64,6 +66,7 @@ public sealed class Qwen4DeviceSelectionCudaTests
 
             // The control: no selection.
             using Qwen4Model dense = Qwen4RealShapeModel.Build(backend, Layers, budget: 4096);
+            dense.HostSelection = false;
             float control = MaxRelative(Run(dense, ids, chunks), got);
             Assert.True(control > 4 * Tolerance, $"the selection changed nothing: {control}");
         }

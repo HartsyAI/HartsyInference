@@ -61,6 +61,27 @@ internal static class BiRefNetOps
         return o;
     }
 
+    /// <summary>The mean of every channel of <paramref name="x"/> <c>[1,C,H,W]</c>: <c>[1,C]</c>.</summary>
+    public static Tensor GlobalMean(IBackend backend, Tensor x)
+    {
+        long channels = x.Shape[1], positions = x.Shape[2] * x.Shape[3];
+        using Tensor average = new(new TensorShape(1, positions), DType.F32);
+        average.AsSpan<float>().Fill(1f / positions);
+        using Tensor planes = new(new TensorShape(channels, positions), DType.F32);
+        backend.CopyStrided(planes, x, StridedCopySpec.Gather(StridedView.Of(planes.Shape)));
+        Tensor mean = new(new TensorShape(channels, 1), DType.F32);
+        backend.Linear(mean, planes, average, null);
+        return mean.IntoShape(new TensorShape(1, channels));
+    }
+
+    /// <summary>One value per channel, <paramref name="values"/> of C elements, at every position of <c>[1,C,h,w]</c>: the align-corners resize of a 1×1 map.</summary>
+    public static Tensor Spread(IBackend backend, Tensor values, int h, int w)
+    {
+        Tensor o = new(new TensorShape(1, values.ElementCount, h, w), DType.F32);
+        backend.CopyStrided(o, values, StridedCopySpec.Gather(StridedView.VectorAlong([values.ElementCount, h, w], 0)));
+        return o;
+    }
+
     /// <summary>Multiplies every channel of <paramref name="x"/> <c>[1,C,H,W]</c> by the single-channel map <paramref name="gate"/> <c>[1,1,H,W]</c>.</summary>
     public static Tensor MulBroadcastGate(IBackend backend, Tensor x, Tensor gate)
     {

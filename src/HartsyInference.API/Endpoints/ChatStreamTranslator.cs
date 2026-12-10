@@ -91,10 +91,12 @@ internal sealed class ChatStreamTranslator
         }
     }
 
-    /// <summary>The frames that close the reply: the finish reason, then the usage frame when the client asked for it.</summary>
+    /// <summary>The frames that close the reply: the finish reason, then the usage frame when the client asked for it. The finish frame carries
+    /// the llama.cpp-style <c>timings</c> (prompt tokens, <c>prompt_ms</c> = time to first token, prompt and decode tokens/s) whether or not the
+    /// client asked for usage, as llama.cpp's server sends them; the usage frame carries them too.</summary>
     public IEnumerable<ChatCompletionChunk> End()
     {
-        yield return Frame(new ChatCompletionDelta(), _finishReason);
+        yield return Frame(new ChatCompletionDelta(), _finishReason, _timings);
         if (_includeUsage && _usage is { } usage)
         {
             yield return new ChatCompletionChunk { Id = _id, Created = _created, Model = _model, Choices = [], Usage = usage, Timings = _timings };
@@ -113,11 +115,12 @@ internal sealed class ChatStreamTranslator
 
     private ChatCompletionChunk ToolFrame(ChatToolCallDeltaDto call) => Frame(new ChatCompletionDelta { ToolCalls = [call] });
 
-    private ChatCompletionChunk Frame(ChatCompletionDelta delta, string? finishReason = null) => new()
+    private ChatCompletionChunk Frame(ChatCompletionDelta delta, string? finishReason = null, ChatTimings? timings = null) => new()
     {
         Id = _id,
         Created = _created,
         Model = _model,
         Choices = [new ChatCompletionChunkChoice { Delta = delta, FinishReason = finishReason }],
+        Timings = timings,
     };
 }
