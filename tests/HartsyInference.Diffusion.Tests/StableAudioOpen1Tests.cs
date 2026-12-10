@@ -178,7 +178,7 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         {
             (Tensor cross, Tensor global) = pipeline.BuildConditioning(text, 0, 30);
             using Tensor ownedCross = cross, ownedGlobal = global;
-            using Tensor wantCross = new(cross.Shape, DType.F32), wantGlobal = new(global.Shape, DType.F32), zeros = new(cross.Shape, DType.F32);
+            using Tensor wantCross = new(cross.Shape, DType.F32), wantGlobal = new(global.Shape, DType.F32);
             using CpuBackend host = new();
             host.Concat(wantCross, [want["t5"], want["start"], want["total"]], dim: 1);
             host.Concat(wantGlobal, [want["start"], want["total"]], dim: 2);
@@ -189,7 +189,7 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
             backend.PreloadWeights(dit.EnumerateWeights());
             using (Tensor cond = dit.Forward(backend, want["full.x"], wantCross, wantGlobal, 0.75f))
                 Check("DiT forward, 1024 frames, conditional", cond, want["full.cond"], ditTolerance);
-            using (Tensor uncond = dit.Forward(backend, want["full.x"], zeros, wantGlobal, 0.75f))
+            using (Tensor uncond = dit.Forward(backend, want["full.x"], null, wantGlobal, 0.75f))
                 Check("DiT forward, 1024 frames, unconditional", uncond, want["full.uncond"], ditTolerance);
 
             using Tensor z = Copy(want["noise"]);

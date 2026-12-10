@@ -137,8 +137,8 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
     }
 
     /// <summary>The Open 1.0 trajectory: scales the unit noise <paramref name="z"/> by the first sigma and denoises it in
-    /// place. <paramref name="z"/> may be shorter than the trained window. The unconditional branch reads zeros of the
-    /// conditioning's length with the same global token.</summary>
+    /// place. <paramref name="z"/> may be shorter than the trained window. The unconditional branch reads null
+    /// tokens (zeros) with the same global token.</summary>
     /// <param name="samplerOptions">Test seam: replays a reference run's noise draws.</param>
     internal void DenoiseVPrediction(Tensor z, Tensor textEmbeds, double start, double duration, float[] sigmas, float cfgScale,
         int seed, SamplerOptions? samplerOptions = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
@@ -148,7 +148,6 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         bool useCfg = cfgScale != 1.0f;
         (Tensor condTokens, Tensor globalCond) = BuildConditioning(textEmbeds, start, duration);
         using Tensor ownedCond = condTokens, ownedGlobal = globalCond;
-        using Tensor? nullTokens = useCfg ? new Tensor(condTokens.Shape, DType.F32) : null;
 
         DpmPlusPlus3MSdeSampler sampler = new(sigmas, seed, options: samplerOptions);
         DelegateDenoisePredictor predictor = new(PredictionType.VPrediction, (x, sigma, _) =>
@@ -159,7 +158,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
             Tensor cond = _dit.Forward(Backend, scaled, condTokens, globalCond, t);
             if (!useCfg)
                 return new DenoisePrediction(cond, cond);
-            Tensor uncond = _dit.Forward(Backend, scaled, nullTokens!, globalCond, t);
+            Tensor uncond = _dit.Forward(Backend, scaled, null, globalCond, t);
             return new DenoisePrediction(cond, uncond, cfgScale);
         });
 
@@ -176,6 +175,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
                 onProgress?.Invoke(new GenerationProgress(i + 1, steps, sw.Elapsed.TotalMilliseconds));
             }
             Backend.Sync();
+            Logs.Info($"Stable Audio Open 1.0: {steps} steps in {sw.Elapsed.TotalSeconds:0.00}s ({sw.Elapsed.TotalMilliseconds / steps:0} ms each), weights loaded.");
         }
         finally
         {

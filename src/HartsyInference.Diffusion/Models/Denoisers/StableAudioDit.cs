@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Layers.Attention;
@@ -25,7 +26,7 @@ public sealed unsafe class StableAudioDit : IDisposable
     private Tensor? _preprocessConvW, _postprocessConvW, _timestepFeaturesW, _projInW, _projOutW;
     private Tensor? _condEmbed0W, _condEmbed2W, _globalEmbed0W, _globalEmbed2W;
     private Tensor? _timestepEmbed0W, _timestepEmbed0B, _timestepEmbed2W, _timestepEmbed2B;
-    private float[]? _invFreq;
+    private StableAudioRope? _rope;
 
     public StableAudioDit(StableAudioDitConfig config) => _config = config;
 
@@ -52,8 +53,8 @@ public sealed unsafe class StableAudioDit : IDisposable
         _projOutW = Pick(w, "transformer.project_out.weight");
 
         Tensor invFreqT = PickF32(w, "transformer.rotary_pos_emb.inv_freq");
-        _invFreq = new float[invFreqT.Shape.ElementCount];
-        new ReadOnlySpan<float>((float*)invFreqT.DataPointer, _invFreq.Length).CopyTo(_invFreq);
+        _rope?.Dispose();
+        _rope = new StableAudioRope(invFreqT.AsReadOnlySpan<float>().ToArray(), _config.HeadDim);
 
         _blocks = new Block[_config.NumLayers];
         for (int i = 0; i < _config.NumLayers; i++)
@@ -82,7 +83,9 @@ public sealed unsafe class StableAudioDit : IDisposable
     /// for Open Small), summed internally with the projected timestep embedding to form the single prepended
     /// global token. <paramref name="timestep"/> is the rectified-flow time in <c>[0,1]</c> (Open Small's sampler
     /// passes <c>sigma = t</c> directly — no v-prediction alpha/sigma transform).</summary>
-    public Tensor Forward(IBackend backend, Tensor latent, Tensor condTokens, Tensor globalCond, float timestep)
+    /// <remarks>A null <paramref name="condTokens"/> is the null conditioning, all zeros. Every layer those zeros pass through is
+    /// free of bias, so each cross-attention would add exactly zero, and it is skipped.</remarks>
+    public Tensor Forward(IBackend backend, Tensor latent, Tensor? condTokens, Tensor globalCond, float timestep)
     {
         int t = (int)latent.Shape[2];
         int io = _config.IoChannels, dim = _config.HiddenSize;
@@ -98,9 +101,9 @@ public sealed unsafe class StableAudioDit : IDisposable
         backend.Linear(tokens, chLast, _projInW!, null);
         chLast.Dispose();
 
-        int lc = (int)condTokens.Shape[1];
-        bool projectCond = _condEmbed0W is not null;
-        Tensor cond = projectCond ? MlpProj(backend, condTokens, _condEmbed0W!, _condEmbed2W!, lc) : condTokens;
+        int lc = condTokens is null ? 0 : (int)condTokens.Shape[1];
+        bool projectCond = condTokens is not null && _condEmbed0W is not null;
+        Tensor? cond = projectCond ? MlpProj(backend, condTokens!, _condEmbed0W!, _condEmbed2W!, lc) : condTokens;
         Tensor globalProj = MlpProj(backend, globalCond, _globalEmbed0W!, _globalEmbed2W!, 1);
         Tensor timeEmb = TimestepEmbed(backend, timestep, dim);
         backend.Add(globalProj, globalProj, timeEmb);
@@ -112,16 +115,15 @@ public sealed unsafe class StableAudioDit : IDisposable
         globalProj.Dispose();
         tokens.Dispose();
 
-        int headDim = _config.HeadDim;
-        Tensor cosTable = StableAudioRope.BuildCosTable(_invFreq!, rows, headDim);
-        Tensor sinTable = StableAudioRope.BuildSinTable(_invFreq!, rows, headDim);
+        using RopeTableLease rope = _rope!.Acquire(backend, rows);
+        Tensor cosTable = rope.DeviceCos!, sinTable = rope.DeviceSin!;
 
         // The blocks run in F16 where the config and the backend allow it; everything before and after them stays F32.
         DType act = _config.AllowF16Blocks && backend.SupportsF16Activations ? DitDtype.Act : DType.F32;
-        Tensor cur = hidden, blockCond = cond;
-        if (act == DType.F16)
+        Tensor cur = act == DType.F16 ? DitDtype.CastStreamToAct(backend, hidden) : hidden;
+        Tensor? blockCond = cond;
+        if (act == DType.F16 && cond is not null)
         {
-            cur = DitDtype.CastStreamToAct(backend, hidden);
             blockCond = new Tensor(cond.Shape, act);
             backend.CastToF16(blockCond, cond);
         }
@@ -132,9 +134,9 @@ public sealed unsafe class StableAudioDit : IDisposable
             cur = next;
         }
         if (!ReferenceEquals(blockCond, cond))
-            blockCond.Dispose();
+            blockCond!.Dispose();
         if (projectCond)
-            cond.Dispose();
+            cond!.Dispose();
         if (act == DType.F16)
         {
             Tensor widened = new(cur.Shape, DType.F32);
@@ -142,9 +144,6 @@ public sealed unsafe class StableAudioDit : IDisposable
             cur.Dispose();
             cur = widened;
         }
-        cosTable.Dispose();
-        sinTable.Dispose();
-
         Tensor projected = new Tensor(new TensorShape(1, rows, io), DType.F32);
         backend.Linear(projected, cur, _projOutW!, null);
         cur.Dispose();
@@ -229,7 +228,11 @@ public sealed unsafe class StableAudioDit : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0) _blocks = [];
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _blocks = [];
+            _rope?.Dispose();
+        }
         GC.SuppressFinalize(this);
     }
 
@@ -295,7 +298,7 @@ public sealed unsafe class StableAudioDit : IDisposable
                 if (t is not null) yield return t;
         }
 
-        public Tensor Forward(IBackend backend, Tensor x, Tensor cond, int rows, int condLen, Tensor cosTable, Tensor sinTable)
+        public Tensor Forward(IBackend backend, Tensor x, Tensor? cond, int rows, int condLen, Tensor cosTable, Tensor sinTable)
         {
             int dim = _c.HiddenSize, heads = _c.NumHeads, hd = _c.HeadDim, rotDim = _c.RopeDim;
 
@@ -307,12 +310,15 @@ public sealed unsafe class StableAudioDit : IDisposable
             backend.Add(cur, x, selfOut);
             selfOut.Dispose();
 
-            Tensor n2 = new Tensor(cur.Shape, x.DType);
-            backend.LayerNorm(n2, cur, _crossNormW!, _crossNormB!, _c.LayerNormEps);
-            Tensor crossOut = CrossAttention(backend, n2, cond, rows, condLen, heads, hd, dim);
-            n2.Dispose();
-            backend.Add(cur, cur, crossOut);
-            crossOut.Dispose();
+            if (cond is not null)
+            {
+                Tensor n2 = new Tensor(cur.Shape, x.DType);
+                backend.LayerNorm(n2, cur, _crossNormW!, _crossNormB!, _c.LayerNormEps);
+                Tensor crossOut = CrossAttention(backend, n2, cond, rows, condLen, heads, hd, dim);
+                n2.Dispose();
+                backend.Add(cur, cur, crossOut);
+                crossOut.Dispose();
+            }
 
             Tensor n3 = new Tensor(cur.Shape, x.DType);
             backend.LayerNorm(n3, cur, _ffNormW!, _ffNormB!, _c.LayerNormEps);
@@ -433,14 +439,8 @@ public sealed unsafe class StableAudioDit : IDisposable
             backend.Linear(proj, n, _ff0W!, _ff0B);
 
             Tensor val = new Tensor(new TensorShape(1, rows, ffInner), n.DType);
-            Tensor gate = new Tensor(new TensorShape(1, rows, ffInner), n.DType);
-            backend.SliceLastDim(val, proj, 0);
-            backend.SliceLastDim(gate, proj, ffInner);
+            backend.Glu(val, proj, new GluSpec(GluActivation.Silu, GluGateHalf.Second));
             proj.Dispose();
-
-            backend.Silu(gate, gate);
-            backend.Mul(val, val, gate);
-            gate.Dispose();
 
             Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Linear(outT, val, _ff2W!, _ff2B);
