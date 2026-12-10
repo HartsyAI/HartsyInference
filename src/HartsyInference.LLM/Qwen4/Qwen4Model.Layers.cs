@@ -68,7 +68,11 @@ public sealed partial class Qwen4Model
         be.Rotary(RotaryCall.TokenMajor(kNorm, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, R));
 
         // The selection needs the host indexer from the first call past the budget on; it takes every earlier row then, once.
-        if (!allVisible) cache.MakeIndexerLive();
+        if (!allVisible)
+        {
+            using StageProfiler.Scope live = StageProfiler.Begin(be, StageName, "attn.indexer_live");
+            cache.MakeIndexerLive();
+        }
         cache.Append(be, kNorm, vT, T, allVisible ? xT : null, positions);
 
         using Tensor qT = new(new TensorShape(1, Hq, T, hd), DType.F32);
@@ -82,7 +86,7 @@ public sealed partial class Qwen4Model
             AttentionCall decode = AttentionCall.FromDecodeWithLengths(ctx, qT, cache.Keys, cache.Values, [total], causal: true, scale);
             if (be.Device.IsCpu || be.PlanAttention(in decode).Row is not null)
             {
-                be.Attention(in decode);
+                using (StageProfiler.Begin(be, StageName, "attn.decode")) be.Attention(in decode);
                 return GateAndProject(be, ctx.IntoShape(new TensorShape(T, Hq * hd)), gateRows, T, Hq * hd, sa);
             }
         }
@@ -91,11 +95,13 @@ public sealed partial class Qwen4Model
         float[] bias = new float[T * total];
         if (allVisible)
         {
+            using StageProfiler.Scope maskScope = StageProfiler.Begin(be, StageName, "attn.mask");
             for (int t = 0; t < T; t++)
                 for (int j = P + t + 1; j < total; j++) bias[t * total + j] = float.NegativeInfinity;
         }
         else
         {
+            using StageProfiler.Scope indexerScope = StageProfiler.Begin(be, StageName, "attn.indexer");
             // The last use of h: reading it gives up its device copy.
             ReadOnlySpan<float> hHost = xT.AsReadOnlySpan<float>();
             bool[] visible = new bool[total];
@@ -107,12 +113,14 @@ public sealed partial class Qwen4Model
             }
         }
         Tensor ctxTok = new(new TensorShape(T, Hq * hd), DType.F32);
-        (Tensor kHead, Tensor vHead) = cache.Compact(be, total);
+        Tensor kHead, vHead;
+        using (StageProfiler.Begin(be, StageName, "attn.compact")) (kHead, vHead) = cache.Compact(be, total);
         using (kHead)
         using (vHead)
         using (Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total))
         using (Tensor ctxHead = new(new TensorShape(1, Hq, T, hd), DType.F32))
         {
+            using StageProfiler.Scope sdpaScope = StageProfiler.Begin(be, StageName, "attn.sdpa");
             be.ScaledDotProductAttention(ctxHead, qT, kHead, vHead, maskT, scale);
             be.Permute0213(ctxTok, ctxHead, Hq, T, hd);
         }
