@@ -150,6 +150,12 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] One VRAM reserve for a streamed model on Windows: `BlockStreamingScope` plans with the model's own activation reserve, and the CUDA preload
   separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
   upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
+- [ ] FLUX.3 Klein on real weights: Vulkan, LoRA, layout boxes and inpainting have not run.
+- [ ] Tiled VAE decoding shifts the colours. FLUX.2 Klein 4B at 768², RTX 3060, 2026-12-10: the same latent decoded whole and in tiles
+  (`vram.vaeFullres` true and false) differs by 6.98 levels on average, mean RGB 104.3/164.4/133.3 against 110.6/164.0/127.9. `VaeDecoder` picks
+  by free memory, so a loaded model can change colour from one run to the next: the third of three identical requests did. GroupNorm and
+  the mid-block attention see one tile instead of the picture. First step: free a kept denoiser and decode whole when that makes room. Then, for pictures
+  that cannot be decoded whole, share the GroupNorm statistics and the attention between tiles.
 
 TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
 Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).
@@ -189,6 +195,11 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
 - [ ] /metrics and multi-hour soak: memory plateaus, cancellations, OOM recovery, repeated model swaps.
 - [ ] Model-level readiness: /ready currently checks BackendDescription, not loaded-model worker health.
 - [ ] Verify decode faults and native-process recovery under load through the real Engine/API path.
+- [ ] `FreeActivations` drops device buffers without a read-back, so a tensor whose only copy was there later reads as zeros or stale host
+  bytes, silently (Iris-Z, FLUX.3 edits, regional prompts and Wan S2V, December 2026). Leave a "swept" marker in the tensor's device
+  binding instead: the next op that writes the tensor clears it; a host read or a re-upload reports the tensor and the sweep. A knob throws in
+  tests and debug builds and logs once in release; throwing becomes the default after a clean full GPU run. The same gap exists one level up:
+  nothing tells a cached pipeline that `FreeAllDeviceMemory` swept its weights, so after an out-of-memory failure it may skip its upload.
 - [ ] Complete applicable real-weight release gates; use missing-weight-fails campaigns when claiming completion.
 
 ## 11. NuGet publication

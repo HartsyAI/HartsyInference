@@ -1,7 +1,9 @@
 using System.Text.Json;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Sampling;
@@ -64,6 +66,21 @@ public sealed class Flux3PromptUpsamplerTests
 
         // Edits use no penalty: a written token keeps its lead.
         Assert.Equal(0, SamplerChain.FromSteps([new PresencePenaltyStep(0f)], greedy: true, seed: 0).Next((float[])logits.Clone(), history));
+    }
+
+    /// <summary><c>hartsy pull</c> puts the upsampler where <see cref="PromptUpsamplingStage.DefaultName"/> reads it.</summary>
+    [Fact]
+    public void TheCatalogEntry_LandsInTheDefaultFolder()
+    {
+        string repo = new Flux3Recipe().PromptUpsamplerRepo!;
+        CatalogEntry entry = Assert.Single(ModelCatalog.All, e => e.HuggingFaceRepo == repo);
+        Assert.All(entry.Assets, asset =>
+        {
+            Assert.Equal((repo, "LLM/" + repo.Split('/')[1]), (asset.Repo, asset.TargetSubdir));
+            Assert.Equal(64, asset.Sha256?.Length);
+        });
+        HashSet<string> read = ["model.safetensors", "config.json", "system_prompts.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"];
+        Assert.Subset(entry.Assets.Select(asset => asset.RepoPath).ToHashSet(), read);
     }
 
     [Fact]
