@@ -1,0 +1,13 @@
+HEAD 27163b2f77dbd5c771b4bc7df53ba3fee81524f6
+bf16_1 exit 0 wall 113s
+bf16_2 exit 0 wall 22s
+bf16_3 exit 0 wall 22s
+int8_1 exit 0 wall 50s
+int8_2 exit 0 wall 14s
+int8_3 exit 0 wall 15s
+int8_wide_1 exit 0 wall 14s
+int8_wide_2 exit 0 wall 14s
+bf16_f32 exit 0 wall 22s
+int8_f32 exit 0 wall 16s
+TIMING DONE 11:13:08
+TIMING END 11:13:08

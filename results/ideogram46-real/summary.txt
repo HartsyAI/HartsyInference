@@ -1,0 +1,22 @@
+A0 exit 0 wall 48s idle 1149 peak 11914 MiB
+A1 exit 0 wall 16s idle 1159 peak 12306 MiB
+A2 exit 0 wall 15s idle 1165 peak 13814 MiB
+A3 exit 0 wall 15s idle 1223 peak 11793 MiB
+A4 exit 0 wall 16s idle 1188 peak 11923 MiB
+A5 exit 0 wall 16s idle 1154 peak 11828 MiB
+A6 exit 0 wall 16s idle 1155 peak 13680 MiB
+A7 exit 0 wall 19s idle 1155 peak 12584 MiB
+A8 exit 0 wall 17s idle 1160 peak 14035 MiB
+A9 exit 0 wall 40s idle 1155 peak 21481 MiB
+B1 exit 0 wall 15s idle 1156 peak 11823 MiB
+B2 exit 0 wall 16s idle 1152 peak 11922 MiB
+C1 exit 0 wall 15s idle 1155 peak 11764 MiB
+C2 exit 0 wall 60s idle 1152 peak 21810 MiB
+C3 exit 0 wall 16s idle 1149 peak 11788 MiB
+C4 exit 0 wall 35s idle 1149 peak 21979 MiB
+B-rerun START head af87e3444 10:39:33
+bf16 file present 18563372656 bytes 10:39:33
+B1r exit 0 wall 116s idle 1146 peak 22755 MiB 10:41:29
+B2r exit 0 wall 116s idle 1148 peak 21284 MiB 10:43:25
+B-rerun DONE 10:43:25
+B-rerun END 10:43:25

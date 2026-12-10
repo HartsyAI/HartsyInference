@@ -1,0 +1,16 @@
+amain_p0_on exit 0 wall 84s peak 21200 MiB
+01e574bf7a692edc32c1c8f33b57efc3 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/amain_p0_on/high-level-descriptiona-photor-0001.png
+amain_p0_off exit 0 wall 35s peak 21701 MiB
+d182b7075a3a9f8cbb0e8b681c9d16d0 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/amain_p0_off/high-level-descriptiona-photor-0001.png
+amain_p1_on exit 0 wall 29s peak 22739 MiB
+6be85c9a9e04ff96028ae04bc32d5f57 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/amain_p1_on/high-level-descriptiona-vintag-0001.png
+amain_p1_off exit 0 wall 34s peak 21649 MiB
+5e91953b760f4c543fb8525ad31a75e7 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/amain_p1_off/high-level-descriptiona-vintag-0001.png
+bpr_p0_on exit 0 wall 28s peak 21026 MiB
+3d2d457fcf9ed9f7adac82f677b6ccc9 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/bpr_p0_on/high-level-descriptiona-photor-0001.png
+bpr_p0_off exit 0 wall 35s peak 21473 MiB
+d3934c2ef63fd9817bbd162347b56b1b 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/bpr_p0_off/high-level-descriptiona-photor-0001.png
+bpr_p1_on exit 0 wall 28s peak 21040 MiB
+975573a2373b2cfdbe938ec51d811695 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/bpr_p1_on/high-level-descriptiona-vintag-0001.png
+bpr_p1_off exit 0 wall 34s peak 23088 MiB
+6b81a8a66ec5e81b992c6f296ed097f7 1024x1024 /mnt/model-storage/outputs/ideogram46-ab2/bpr_p1_off/high-level-descriptiona-vintag-0001.png
