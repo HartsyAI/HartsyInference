@@ -1312,8 +1312,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     private readonly HighWaterWorkspace _dp4aWorkspace = new(static bytes => GpuTransferHelper.AllocateDevice((nuint)bytes),
         GpuTransferHelper.FreeDevice);
     private ulong _argmaxScratch;
-    private ulong _ssmDeltaScratch;
-    private nuint _ssmDeltaScratchBytes;
+    // Leased like the dp4a scratch: a captured SSM delta step bakes this buffer's address, so a later larger call retires it.
+    private readonly HighWaterWorkspace _ssmDeltaWorkspace = new(static bytes => GpuTransferHelper.AllocateDevice((nuint)bytes),
+        GpuTransferHelper.FreeDevice);
     // Recorded fences come back here for reuse, so a fence per layer costs one record instead of an event create/destroy.
     private readonly Stack<nint> _fencePool = new();
 
@@ -1330,6 +1331,19 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         ulong scratch = _dp4aWorkspace.Use((long)bytes, CapturingGraph);
         if (scratch != 0 || StreamIsCapturing()) return scratch;
         return _dp4aWorkspace.Grow((long)bytes);
+    }
+
+    /// <summary>Bytes the SSM delta scratch holds now.</summary>
+    internal long SsmDeltaScratchBytes => _ssmDeltaWorkspace.Bytes;
+
+    /// <summary>Bytes of earlier SSM delta scratch buffers kept alive because a captured graph still replays into them.</summary>
+    internal long SsmDeltaScratchRetainedBytes
+    {
+        get
+        {
+            using OpScope _op = EnterOp();
+            return _ssmDeltaWorkspace.RetainedBytes;
+        }
     }
 
     /// <summary>Bytes the dp4a scratch holds now.</summary>
@@ -4273,9 +4287,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Every persistent leased workspace of this backend: the one place a new one is added, so graph release,
     /// the activations-freeing release and teardown cover it.</summary>
-    private HighWaterWorkspace[] Workspaces => [.. ActivationWorkspaces, _dp4aWorkspace];
+    private HighWaterWorkspace[] Workspaces => [.. ActivationWorkspaces, _dp4aWorkspace, _ssmDeltaWorkspace];
 
-    /// <summary>The workspaces an activation free gives back; the dp4a scratch outlives it, as it always has.</summary>
+    /// <summary>The workspaces an activation free gives back; the dp4a and SSM delta scratches outlive it, as they always have.</summary>
     private HighWaterWorkspace[] ActivationWorkspaces => [_int8V2Workspace, _decodePartials];
 
     /// <summary>Drops the workspace leases of a graph that was disposed, reset or never finished capturing. While the
@@ -4731,14 +4745,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // first use (the pre-capture warmup step), NEVER grown during capture — a graph would
             // bake a dead pointer. hv*sv is model-constant, so a capture-time miss means the
             // warmup was skipped; the launcher then falls back to the legacy single kernel.
-            nuint scratchBytes = (nuint)((hv * sv + 2 * hv) * sizeof(float));   // readout + per-head gate scalars
-            if (_ssmDeltaScratchBytes < scratchBytes && !StreamIsCapturing())
-            {
-                if (_ssmDeltaScratch != 0) GpuTransferHelper.FreeDevice(_ssmDeltaScratch);
-                _ssmDeltaScratch = GpuTransferHelper.AllocateDevice(scratchBytes);
-                _ssmDeltaScratchBytes = scratchBytes;
-            }
-            ulong oScratch = _ssmDeltaScratchBytes >= scratchBytes ? _ssmDeltaScratch : 0;
+            long scratchBytes = (long)(hv * sv + 2 * hv) * sizeof(float);   // readout + per-head gate scalars
+            ulong oScratch = _ssmDeltaWorkspace.Use(scratchBytes, CapturingGraph);
+            if (oScratch == 0 && !StreamIsCapturing()) oScratch = _ssmDeltaWorkspace.Grow(scratchBytes);
             _kernels!.LaunchSsmDeltaStep(pO, pSt, pQ, pK, pV, pZ, pAl, pBe, pDt, pSa, pNw,
                 hv, sv, sk, repeat, eps, _stream.Handle, oScratch);
             GpuTransferHelper.CacheActivation(output, pO, outBytes);
@@ -10090,16 +10099,12 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
             ulong argmaxScratch = _argmaxScratch;
             _argmaxScratch = 0;
-            ulong ssmScratch = _ssmDeltaScratch;
-            _ssmDeltaScratch = 0;
-            _ssmDeltaScratchBytes = 0;
             ulong[] workspaceBuffers = [.. Workspaces.SelectMany(static workspace => workspace.Detach())];
             if (state is not null)
             {
                 foreach (ulong workspaceBuffer in workspaceBuffers)
                     Attempt("persistent workspace", () => GpuTransferHelper.FreeDevice(state, workspaceBuffer));
                 if (argmaxScratch != 0) Attempt("argmax scratch", () => GpuTransferHelper.FreeDevice(state, argmaxScratch));
-                if (ssmScratch != 0) Attempt("SSM delta scratch", () => GpuTransferHelper.FreeDevice(state, ssmScratch));
                 Attempt("W8A8 caches", () => FreeW8A8Cache(state));
             }
             Attempt("FP8 input-scale cache", FreeAllFp8InputScales);
