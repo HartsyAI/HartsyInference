@@ -1725,71 +1725,105 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// Equal selection scores go to the lower expert index: the scan keeps the first strict maximum.</summary>
     internal void Route(float[] logits, int n, int e, int topK, List<int>[] expertTokens, List<float>[] expertWeights)
     {
-        float[] selection = new float[e];
-        float[] weight = new float[e];
         int[] pick = new int[topK];
-        for (int t = 0; t < n; t++)
+        float[] picked = new float[topK];
+        if (n < ParallelRouteRows)
         {
-            long baseOff = (long)t * e;
-            if (_moe.Scoring == MoeScoring.Softmax)
+            float[] selection = new float[e];
+            float[] weight = new float[e];
+            for (int t = 0; t < n; t++)
             {
-                float max = float.NegativeInfinity;
-                for (int i = 0; i < e; i++) max = MathF.Max(max, logits[baseOff + i]);
-                float sum = 0f;
-                for (int i = 0; i < e; i++) { float v = MathF.Exp(logits[baseOff + i] - max); weight[i] = v; sum += v; }
-                for (int i = 0; i < e; i++) selection[i] = (weight[i] /= sum) + (_correctionBias?[i] ?? 0f);
-            }
-            else if (_moe.SplitFeatureRouting)
-            {
-                // The router already summed the two sigmoids, so the input holds the scores themselves.
-                for (int i = 0; i < e; i++)
+                RouteRow(logits, t, e, topK, selection, weight, pick, picked);
+                for (int kk = 0; kk < topK; kk++)
                 {
-                    weight[i] = logits[baseOff + i];
-                    selection[i] = weight[i] + (_correctionBias?[i] ?? 0f);
+                    expertTokens[pick[kk]].Add(t);
+                    expertWeights[pick[kk]].Add(picked[kk]);
                 }
             }
-            else
-            {
-                for (int i = 0; i < e; i++)
-                {
-                    float logit = logits[baseOff + i];
-                    weight[i] = 1f / (1f + MathF.Exp(-logit));
-                    // A selection-only bias moves which experts win, never their weights (HF noaux_tc, llama.cpp exp_probs_b).
-                    selection[i] = _moe.Scoring == MoeScoring.SigmoidLogitAdd
-                        ? logit + _correctionBias![i]
-                        : weight[i] + (_correctionBias?[i] ?? 0f);
-                }
-            }
+            return;
+        }
+        // A prefill's rows route independently; their picks join the expert lists in row order, as the loop above appends them.
+        int[] picks = new int[n * topK];
+        float[] weights = new float[n * topK];
+        Parallel.For(0, n, () => (new float[e], new float[e], new int[topK], new float[topK]), (t, _, scratch) =>
+        {
+            RouteRow(logits, t, e, topK, scratch.Item1, scratch.Item2, scratch.Item3, scratch.Item4);
+            scratch.Item3.CopyTo(picks, t * topK);
+            scratch.Item4.CopyTo(weights, t * topK);
+            return scratch;
+        }, static _ => { });
+        for (int i = 0; i < picks.Length; i++)
+        {
+            expertTokens[picks[i]].Add(i / topK);
+            expertWeights[picks[i]].Add(weights[i]);
+        }
+    }
 
-            // Top-k by score (k is small; a partial selection scan is fine).
-            float wsum = 0f;
-            for (int kk = 0; kk < topK; kk++)
+    /// <summary>Rows from which <see cref="Route"/> scores the rows in parallel.</summary>
+    private const int ParallelRouteRows = 64;
+
+    /// <summary>Row <paramref name="t"/>'s top-k experts into <paramref name="pick"/> and their routing weights into <paramref name="picked"/>;
+    /// <paramref name="selection"/> and <paramref name="weight"/> are scratch of <paramref name="e"/> values.</summary>
+    private void RouteRow(float[] logits, int t, int e, int topK, float[] selection, float[] weight, int[] pick, float[] picked)
+    {
+        long baseOff = (long)t * e;
+        if (_moe.Scoring == MoeScoring.Softmax)
+        {
+            float max = float.NegativeInfinity;
+            for (int i = 0; i < e; i++) max = MathF.Max(max, logits[baseOff + i]);
+            float sum = 0f;
+            for (int i = 0; i < e; i++) { float v = MathF.Exp(logits[baseOff + i] - max); weight[i] = v; sum += v; }
+            for (int i = 0; i < e; i++) selection[i] = (weight[i] /= sum) + (_correctionBias?[i] ?? 0f);
+        }
+        else if (_moe.SplitFeatureRouting)
+        {
+            // The router already summed the two sigmoids, so the input holds the scores themselves.
+            for (int i = 0; i < e; i++)
             {
-                int best = -1;
-                float bestVal = float.NegativeInfinity;
-                for (int i = 0; i < e; i++)
-                {
-                    bool already = false;
-                    for (int j = 0; j < kk; j++) if (pick[j] == i) { already = true; break; }
-                    if (already) continue;
-                    if (selection[i] > bestVal) { bestVal = selection[i]; best = i; }
-                }
-                pick[kk] = best;
-                wsum += weight[best];
+                weight[i] = logits[baseOff + i];
+                selection[i] = weight[i] + (_correctionBias?[i] ?? 0f);
             }
-            // MaxClamp: the clamp only matters when every picked score underflows; above it the divisor is wsum itself. AddEpsilon (Ergo) always adds it.
-            float denom = _moe.RenormConvention == RenormConvention.AddEpsilon ? wsum + _moe.RenormEpsilon : MathF.Max(wsum, 1e-20f);
-            for (int kk = 0; kk < topK; kk++)
+        }
+        else
+        {
+            for (int i = 0; i < e; i++)
             {
-                int ex = pick[kk];
-                float wt = weight[ex];
-                if (_moe.NormTopKProb) wt /= denom;
-                // llama.cpp scales the routed weights by w_scale unconditionally (1.0 is a no-op for Qwen/Mixtral);
-                // a learned per-expert scale replaces it.
-                wt *= _routedScale is null ? _moe.RoutedScalingFactor : _routedScale[ex];
-                expertTokens[ex].Add(t);
-                expertWeights[ex].Add(wt);
+                float logit = logits[baseOff + i];
+                weight[i] = 1f / (1f + MathF.Exp(-logit));
+                // A selection-only bias moves which experts win, never their weights (HF noaux_tc, llama.cpp exp_probs_b).
+                selection[i] = _moe.Scoring == MoeScoring.SigmoidLogitAdd
+                    ? logit + _correctionBias![i]
+                    : weight[i] + (_correctionBias?[i] ?? 0f);
             }
+        }
+
+        // Top-k by score (k is small; a partial selection scan is fine).
+        float wsum = 0f;
+        for (int kk = 0; kk < topK; kk++)
+        {
+            int best = -1;
+            float bestVal = float.NegativeInfinity;
+            for (int i = 0; i < e; i++)
+            {
+                bool already = false;
+                for (int j = 0; j < kk; j++) if (pick[j] == i) { already = true; break; }
+                if (already) continue;
+                if (selection[i] > bestVal) { bestVal = selection[i]; best = i; }
+            }
+            pick[kk] = best;
+            wsum += weight[best];
+        }
+        // MaxClamp: the clamp only matters when every picked score underflows; above it the divisor is wsum itself. AddEpsilon (Ergo) always adds it.
+        float denom = _moe.RenormConvention == RenormConvention.AddEpsilon ? wsum + _moe.RenormEpsilon : MathF.Max(wsum, 1e-20f);
+        for (int kk = 0; kk < topK; kk++)
+        {
+            int ex = pick[kk];
+            float wt = weight[ex];
+            if (_moe.NormTopKProb) wt /= denom;
+            // llama.cpp scales the routed weights by w_scale unconditionally (1.0 is a no-op for Qwen/Mixtral);
+            // a learned per-expert scale replaces it.
+            wt *= _routedScale is null ? _moe.RoutedScalingFactor : _routedScale[ex];
+            picked[kk] = wt;
         }
     }
 
