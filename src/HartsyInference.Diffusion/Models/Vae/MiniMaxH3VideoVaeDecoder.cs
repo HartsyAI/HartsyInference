@@ -123,8 +123,16 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
             using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor, cancel);
             pixels = SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
         }
-        // Clamped once, after the tile and frame blends, as upstream reverts and clamps the assembled decode.
-        ClampAssembled(pixels);
+        try
+        {
+            // Clamped once, after the tile and frame blends, as upstream reverts and clamps the assembled decode.
+            ClampAssembled(pixels);
+        }
+        catch
+        {
+            pixels.Dispose();
+            throw;
+        }
         return pixels;
     }
 
@@ -379,14 +387,18 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
         int planes = _config.OutChannels * zt * _config.TemporalPatch;
         int latentPlanes = _config.LatentChannels * zt;
-        Tensor canvas = new Tensor(new TensorShape(1, planes, height, width), DType.F32);
         using Tensor zView = new Tensor((void*)z.DataPointer, new TensorShape(1, latentPlanes, zh, zw), DType.F32);
+        // Every tensor a fault can strand is held here, so the cleanup below releases it wherever the fault lands.
+        Tensor? canvas = null;
         Tensor?[] rowTails = new Tensor?[xs.Length];
+        Tensor?[]? newTails = null;
+        Tensor? leftTail = null, nextLeft = null;
         TileState?[,]? states = null;
         int outY = 0;
 
         try
         {
+            canvas = new Tensor(new TensorShape(1, planes, height, width), DType.F32);
             if (blockMajor)
             {
                 states = EmbedAllTiles(backend, zView, zt, latentPlanes, ratio, ys, yLen, xs, xLen);
@@ -395,10 +407,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
             for (int i = 0; i < ys.Length; i++)
             {
-                // At a row boundary only: within a row the carried tails are not yet owned by the cleanup below.
                 cancel.ThrowIfCancellationRequested();
-                Tensor?[] newTails = new Tensor?[xs.Length];
-                Tensor? leftTail = null;
+                newTails = new Tensor?[xs.Length];
                 int outX = 0, cropH = 0;
                 for (int j = 0; j < xs.Length; j++)
                 {
@@ -412,23 +422,32 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
                     {
                         newTails[j] = VaeTiling.ExtractTile(tile, 1, planes, tileH - yOverlap[i], 0, yOverlap[i], tileW);
                     }
-                    Tensor? nextLeft = j < xs.Length - 1
+                    nextLeft = j < xs.Length - 1
                         ? VaeTiling.ExtractTile(tile, 1, planes, 0, tileW - xOverlap[j], tileH, xOverlap[j]) : null;
                     if (i > 0) VaeTiling.BlendVertical(rowTails[j]!, tile, yOverlap[i - 1]);
                     if (j > 0) VaeTiling.BlendHorizontal(leftTail!, tile, xOverlap[j - 1]);
                     leftTail?.Dispose();
                     leftTail = nextLeft;
+                    nextLeft = null;
 
                     cropH = i < ys.Length - 1 ? tileH - yOverlap[i] : tileH;
                     int cropW = j < xs.Length - 1 ? tileW - xOverlap[j] : tileW;
                     Tensor cropped = cropH == tileH && cropW == tileW ? tile : VaeTiling.CropTile(tile, 1, planes, cropH, cropW);
-                    WriteInto(canvas, cropped, planes, height, width, outY, outX, cropH, cropW);
-                    if (!ReferenceEquals(cropped, tile)) cropped.Dispose();
+                    try
+                    {
+                        WriteInto(canvas, cropped, planes, height, width, outY, outX, cropH, cropW);
+                    }
+                    finally
+                    {
+                        if (!ReferenceEquals(cropped, tile)) cropped.Dispose();
+                    }
                     outX += cropW;
                 }
                 leftTail?.Dispose();
+                leftTail = null;
                 foreach (Tensor? t in rowTails) t?.Dispose();
                 rowTails = newTails;
+                newTails = null;
                 outY += cropH;
                 // A short row would leave an unwritten band in the canvas rather than throwing.
                 if (outX != width)
@@ -439,18 +458,24 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         }
         catch
         {
-            canvas.Dispose();
+            canvas?.Dispose();
             throw;
         }
         finally
         {
             foreach (Tensor? t in rowTails) t?.Dispose();
+            if (newTails is not null)
+            {
+                foreach (Tensor? t in newTails) t?.Dispose();
+            }
+            leftTail?.Dispose();
+            nextLeft?.Dispose();
             if (states is not null)
             {
                 foreach (TileState? state in states) state?.Dispose();
             }
         }
-        return canvas;
+        return canvas!;
     }
 
     /// <summary>Block-major tiles: every tile's embedding and RoPE tables are built before any block runs.</summary>
@@ -648,8 +673,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     {
         int c = _config.OutChannels, pt = _config.TemporalPatch, p = _config.VaeRatio, patchDim = _config.PatchDim;
         int frames = zt * pt, height = zh * p, width = zw * p;
-        Tensor outT = new Tensor(new TensorShape(1, (long)c * frames, height, width), DType.F32);
         float* src = (float*)patches.DataPointer;
+        Tensor outT = new Tensor(new TensorShape(1, (long)c * frames, height, width), DType.F32);
         float* dst = HostPointerOrDispose(outT);
         long plane = (long)height * width;
         long rowBytes = (long)p * sizeof(float);
@@ -686,8 +711,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int c = _config.LatentChannels;
         long cell = (long)zh * zw;
         int total = (int)(z.ElementCount / (c * cell));
-        Tensor outT = new Tensor(new TensorShape([1L, c, count, zh, zw]), DType.F32);
         float* src = (float*)z.DataPointer;
+        Tensor outT = new Tensor(new TensorShape([1L, c, count, zh, zw]), DType.F32);
         float* dst = HostPointerOrDispose(outT);
         long bytes = count * cell * sizeof(float);
         for (int ci = 0; ci < c; ci++)
@@ -702,8 +727,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int c = _config.LatentChannels;
         long cell = (long)zh * zw;
         int total = zt + padTokens;
-        Tensor outT = new Tensor(new TensorShape([1L, c, total, zh, zw]), DType.F32);
         float* src = (float*)z.DataPointer;
+        Tensor outT = new Tensor(new TensorShape([1L, c, total, zh, zw]), DType.F32);
         float* dst = HostPointerOrDispose(outT);
         for (int ci = 0; ci < c; ci++)
         {
@@ -719,8 +744,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     }
 
     /// <summary>A new output's host buffer. The tensor is disposed when the buffer cannot be had, so a failed slice or
-    /// scatter never hands its caller a tensor it does not know it owns. The source is read first, as before: its own
-    /// failure leaves nothing to release.</summary>
+    /// scatter never hands its caller a tensor it does not know it owns. Callers read the source before allocating the
+    /// output, so the source's own failure leaves nothing to release.</summary>
     private static float* HostPointerOrDispose(Tensor tensor)
     {
         try
@@ -742,8 +767,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         long plane = (long)height * width;
         TensorShape shape = asRank5 ? new TensorShape([1L, c, count, height, width])
             : new TensorShape(1, (long)c * count, height, width);
-        Tensor outT = new Tensor(shape, DType.F32);
         float* src = (float*)tile.DataPointer;
+        Tensor outT = new Tensor(shape, DType.F32);
         float* dst = HostPointerOrDispose(outT);
         long bytes = count * plane * sizeof(float);
         for (int ci = 0; ci < c; ci++)

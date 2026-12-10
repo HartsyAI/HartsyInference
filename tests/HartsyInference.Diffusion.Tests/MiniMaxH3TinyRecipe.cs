@@ -63,11 +63,13 @@ internal sealed class MiniMaxH3TinyRecipe(string family, bool chainReady = false
     public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend) => BuildPipeline(backend, videoEncoder: null);
 
     /// <summary>As <see cref="BuildPipeline(IBackend)"/>, with a video VAE encoder (which a chain's carried tail needs; the
-    /// caller keeps and disposes it unless it hands it over as <paramref name="owned"/>) and the stage-timing and text-preload
-    /// seams set. <paramref name="withVision"/> loads a runnable vision tower, which a start or end image needs.</summary>
+    /// caller keeps and disposes it unless it hands it over as <paramref name="owned"/>) and the stage-timing, text-preload,
+    /// latent-carry and mask-source seams set. <paramref name="withVision"/> loads a runnable vision tower, which a start or
+    /// end image needs.</summary>
     public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend, MiniMaxH3VideoVaeEncoder? videoEncoder,
         bool? stageTiming = null, Action<string>? stageSink = null, bool legacyTextEncoderPreload = false,
-        bool withVision = false, IDisposable? owned = null, bool chainPromptLookahead = true)
+        bool? chainCarryLatents = null, Action<Tensor>? videoSourceSink = null, bool withVision = false,
+        IDisposable? owned = null, bool chainPromptLookahead = true)
     {
         SafeTensorsLoader vaeWeights = new();
         vaeWeights.Load(Path.Combine("Fixtures/Duo", "duo_l3b_codec_stream.safetensors"));
@@ -86,6 +88,8 @@ internal sealed class MiniMaxH3TinyRecipe(string family, bool chainReady = false
             StageTiming = stageTiming,
             StageSink = stageSink,
             LegacyTextEncoderPreload = legacyTextEncoderPreload,
+            ChainCarryLatents = chainCarryLatents,
+            VideoSourceSink = videoSourceSink,
             ChainPromptLookahead = chainPromptLookahead,
         };
     }

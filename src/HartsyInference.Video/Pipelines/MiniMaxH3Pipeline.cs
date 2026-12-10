@@ -66,6 +66,34 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// reaches the decoder with no device association to carry across.</summary>
     private bool VaeIsWarmPlaced => !ReferenceEquals(VaeBackend, Backend);
 
+    /// <summary>Streams the DiT per call for the generations that follow, although it could stay resident. The recipe
+    /// pipeline sets it per request, before its VRAM pre-flight, from the request's own activation floor and the VRAM
+    /// policy; it has no effect when sharded or when the checkpoint cannot stay resident at all.</summary>
+    public bool StreamTransformer { get; set; }
+
+    /// <summary>Whether this checkpoint may stay device-resident at all (false for the bf16 build).</summary>
+    public bool CanPreloadTransformer => _preloadTransformer;
+
+    /// <summary>Bytes of the whole DiT, wherever it lives.</summary>
+    public long TransformerWeightBytes => SumBytes(_transformer.EnumerateWeights());
+
+    /// <summary>Bytes one streamed call holds beside the activations: the largest DiT weight's upload plus an F32 cast of it
+    /// (the widest the GEMM takes), which is not cached while the weights stream.</summary>
+    public long StreamedUploadBytes
+    {
+        get
+        {
+            long largest = 0;
+            foreach (Tensor weight in _transformer.EnumerateWeights())
+            {
+                largest = Math.Max(largest, weight.DType.ComputeByteCount(weight.ElementCount) + weight.ElementCount * DType.F32.SizeInBytes);
+            }
+            return largest;
+        }
+    }
+
+    private bool PreloadsTransformer => _preloadTransformer && !StreamTransformer;
+
     /// <summary>Decoded output: RGB frames plus the jointly generated stereo soundtrack.</summary>
     public readonly record struct Result(byte[][] Frames, int Width, int Height, int Seed,
         float[][]? Audio, int AudioSampleRate);
@@ -74,9 +102,11 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// unsharded, or only the shared weights plus its own <c>[0, DitShardSplitBlock)</c> block range when
     /// <see cref="DiffusionPipelineBase.DitShardBackend"/> is set — the shard backend holds the remaining blocks (see
     /// <see cref="EstimateShardResidentWeightBytes"/>), so counting the whole set here would double-charge it. Zero
-    /// when unsharded and this checkpoint doesn't fit resident (the bf16 build), since it then streams per op
-    /// instead. A pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current
-    /// free VRAM the DiT is about to claim, on top of the activation floor it also needs.</summary>
+    /// when unsharded and the DiT streams per op instead (the bf16 build, or a request whose activations do not fit
+    /// beside it, <see cref="StreamTransformer"/>). A request-streamed DiT is charged the one weight in flight,
+    /// <see cref="StreamedUploadBytes"/>; the bf16 build, which has always streamed, is charged nothing, as before. A
+    /// pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current free VRAM the DiT
+    /// is about to claim, on top of the activation floor it also needs.</summary>
     public long EstimateResidentWeightBytes()
     {
         if (DitShardBackend is not null)
@@ -84,7 +114,10 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             return SumBytes(_transformer.EnumerateSharedWeights())
                 + SumBytes(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
         }
-        return _preloadTransformer ? SumBytes(_transformer.EnumerateWeights()) : 0;
+        // The bf16 build has always streamed and is charged as before; only a DiT that could stay resident but streams for
+        // this request is charged the weight in flight.
+        return PreloadsTransformer ? SumBytes(_transformer.EnumerateWeights())
+            : _preloadTransformer ? StreamedUploadBytes : 0;
     }
 
     /// <summary>Bytes the shard backend will hold resident — its own <c>[DitShardSplitBlock, NumLayers)</c> block
@@ -168,7 +201,17 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns = null, Action<GenerationProgress>? onProgress = null,
         Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null,
         MiniMaxH3ChainResidency? chainResidency = null, CancellationToken cancel = default,
-        MiniMaxH3StageClock? stages = null)
+        MiniMaxH3StageClock? stages = null) =>
+        Generate(textStates, request, textTagRuns, onProgress, negativeTextStates, negativeTextTagRuns, chainResidency,
+            cancel, stages, latentCarry: null);
+
+    /// <summary>As the public overload; a non-null <paramref name="latentCarry"/> also receives the final video latent's
+    /// carried tail once the generation has finished.</summary>
+    internal Result Generate(Tensor textStates, MiniMaxH3GenerationRequest request,
+        IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns, Action<GenerationProgress>? onProgress,
+        Tensor? negativeTextStates, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns,
+        MiniMaxH3ChainResidency? chainResidency, CancellationToken cancel, MiniMaxH3StageClock? stages,
+        MiniMaxH3ChainLatentCarry? latentCarry)
     {
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();
@@ -649,6 +692,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 // The audio decode does not observe the token, so a cancel during it must not come back as a result.
                 cancel.ThrowIfCancellationRequested();
             }
+            latentCarry?.Capture(videoLat, latentT, frameRows);
             return new Result(frames, outW, outH, seed, audio, sampleRate);
         }
         finally
@@ -1065,9 +1109,12 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// and the VAE decode. When it does not fit (the 66 GB bf16 build) the per-call streaming path stands.</summary>
     private bool TryPreloadTransformer()
     {
-        if (!_preloadTransformer && DitShardBackend is null)
+        if (!PreloadsTransformer && DitShardBackend is null)
         {
-            Logs.Info("[MiniMaxH3] DiT too large to stay resident — streaming per call.");
+            Logs.Info(_preloadTransformer
+                ? "[MiniMaxH3] DiT streams per call for this generation: its activations do not fit beside the resident "
+                    + "weights, or the VRAM policy forces streaming."
+                : "[MiniMaxH3] DiT too large to stay resident — streaming per call.");
             return false;
         }
         try
