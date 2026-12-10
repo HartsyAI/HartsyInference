@@ -116,6 +116,15 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// included, as before the device set existed, so a test can compare the two.</summary>
     internal bool LegacyTextEncoderPreload { get; init; }
 
+    /// <summary>Test seam: false restores the per-segment text encode, where a chain's later segments encode their own
+    /// presentations, so a test can compare the two. On by default (<see cref="GenerateChain"/>).</summary>
+    internal bool ChainPromptLookahead { get; init; } = true;
+
+    private int _textEncodes;
+
+    /// <summary>Text-encoder runs this pipeline has made (cache misses, including encodes run ahead), for tests.</summary>
+    internal int TextEncodes => Volatile.Read(ref _textEncodes);
+
     /// <summary>Tier 3.8's <c>&lt;refcrop:&gt;</c> backend — a pipeline-owned cache (mirrors <c>ImagesService</c>'s own <c>ClipSegSegmenter</c> instance) so a prompt with no <c>&lt;refcrop:&gt;</c> tags never loads it.</summary>
     private readonly ClipSegSegmenter _clipSeg = new();
 
@@ -416,10 +425,14 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <param name="handsCarryOn">Whether a later segment follows, so this one's final latents go into
     /// <paramref name="latentCarry"/>.</param>
     /// <param name="nextEncodesVideo">Whether the next segment VAE-encodes video, so a kept DiT's reserve counts that encode.</param>
+    /// <param name="laterSegments">On a chain's first segment, the later segments' requests as far as their text
+    /// presentation goes (<see cref="SegmentBaseRequest"/>): their positives are encoded here, in this segment's encoder
+    /// residency, so they hit the prompt cache. Null everywhere else.</param>
     private VideoGenerationResult GenerateOnce(VideoRequest request, VideoEffectiveSettings settings,
         IProgress<StepPreview>? progress, CancellationToken cancel, int stepOffset = 0, int? totalSteps = null,
         MiniMaxH3ChainResidency? residency = null, bool keepAfter = false, string stageLabel = "generation",
-        MiniMaxH3ChainLatentCarry? latentCarry = null, bool handsCarryOn = false, bool nextEncodesVideo = true)
+        MiniMaxH3ChainLatentCarry? latentCarry = null, bool handsCarryOn = false, bool nextEncodesVideo = true,
+        IReadOnlyList<VideoRequest>? laterSegments = null)
     {
         MiniMaxH3StageClock? stages = StageTimingOn
             ? new MiniMaxH3StageClock(stageLabel, [_backend, _pipeline.DitShardBackend, _vaeBackend, _textEncoderBackend],
@@ -565,9 +578,19 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     // Keyframes are presented to the vision tower exactly as reference images are — the reference
                     // labels them <Picture 1>/<Picture 2> ahead of the prompt — so the two conditioning paths agree.
                     // Guidance's unconditional branch: the negative prompt is plain text, no reference conditions.
-                    (encoded, negative) = EncodePrompts(request.Prompt, conditions, visionInputs,
-                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel,
-                        stages);
+                    // A later segment's negative is that same plain text, so only the positives are encoded ahead.
+                    IReadOnlyList<LaterPresentation>? ahead = laterSegments is { Count: > 0 }
+                        ? LaterSegmentPresentations(laterSegments, width, height, cancel) : null;
+                    try
+                    {
+                        (encoded, negative) = EncodePrompts(request.Prompt, conditions, visionInputs,
+                            inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel,
+                            stages, ahead);
+                    }
+                    finally
+                    {
+                        DisposeLaterPresentations(ahead);
+                    }
                     stages?.Lap("prompt cache");
 
                     int textLength = (int)encoded!.HiddenStates.Shape[0];
@@ -958,32 +981,42 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <summary>The positive states and, when <paramref name="negativeText"/> is set, the unconditional ones. Each comes
     /// from <see cref="_promptCache"/> when the same presentation, vision inputs and knob profile were encoded before;
     /// the encoder is made resident only around the misses, and not at all on a full hit.</summary>
+    /// <param name="ahead">A chain's later segments' positive presentations (<see cref="LaterSegmentPresentations"/>),
+    /// encoded in the same encoder residency and cached so those segments hit; null or empty for anything else.</param>
     private (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) EncodePrompts(string prompt,
         IReadOnlyList<MiniMaxH3TextEncoding.Condition> conditions, IReadOnlyList<Tensor> visionInputs, string? negativeText,
-        MiniMaxH3ChainResidency? residency, CancellationToken cancel, MiniMaxH3StageClock? stages = null)
+        MiniMaxH3ChainResidency? residency, CancellationToken cancel, MiniMaxH3StageClock? stages = null,
+        IReadOnlyList<LaterPresentation>? ahead = null)
     {
         // A cache miss makes the encoder resident; a DiT a chain kept on that device goes first, as it would have been
         // freed after the previous denoise without the chain residency. A full hit keeps it.
         bool sharesDitDevice = ReferenceEquals(_textEncoderBackend, _backend)
             || ReferenceEquals(_textEncoderBackend, _pipeline.DitShardBackend);
+        HartsyInference.Core.Configuration.KnobProfile? knobs = HartsyInference.Core.Configuration.KnobProfileScope.Current;
+        long knobGeneration = HartsyInference.Core.Configuration.KnobStore.Generation;
         (MiniMaxH3PromptEncodes.Presented positive, MiniMaxH3PromptEncodes.Presented? negative) =
             MiniMaxH3PromptEncodes.Present(_tokenizer.EncodeRawByteLevel, prompt, conditions, visionInputs, negativeText,
-                HartsyInference.Core.Configuration.KnobProfileScope.Current,
-                HartsyInference.Core.Configuration.KnobStore.Generation);
+                knobs, knobGeneration);
+        // The same Present call each later segment makes for its own positive, so the keys cannot drift apart.
+        List<MiniMaxH3PromptEncodes.Presented> later = [.. (ahead ?? []).Select(p => MiniMaxH3PromptEncodes.Present(
+            _tokenizer.EncodeRawByteLevel, prompt, p.Conditions, p.Vision, null, knobs, knobGeneration).Positive)];
         bool positiveMissed = false, negativeMissed = false, encoded = false;
-        bool vision = PreloadsVision(positive, negative);
+        int aheadEncoded = 0;
+        bool vision = PreloadsVision(positive, negative) || later.Exists(static p => p.Vision is not null);
         (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) resolved =
             MiniMaxH3PromptEncodes.Resolve(_promptCache,
             new MiniMaxH3PromptEncodes.Encode(positive.Key,
                 () =>
                 {
                     positiveMissed = true;
+                    Interlocked.Increment(ref _textEncodes);
                     return _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision, cancel);
                 }),
             negative is null ? null : new MiniMaxH3PromptEncodes.Encode(negative.Key,
                 () =>
                 {
                     negativeMissed = true;
+                    Interlocked.Increment(ref _textEncodes);
                     return _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision, cancel);
                 }),
             preload: () =>
@@ -1023,10 +1056,68 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 {
                     stages?.Lap("text encoder release");
                 }
-            });
+            },
+            [.. later.Select(p => new MiniMaxH3PromptEncodes.Encode(p.Key, () =>
+            {
+                aheadEncoded++;
+                Interlocked.Increment(ref _textEncodes);
+                return _textEncoder.Encode(_textEncoderBackend, p.Presentation, p.Vision, cancel);
+            }))]);
         stages?.Note("prompt cache: positive " + (positiveMissed ? "miss" : "hit")
-            + (negative is null ? "" : ", negative " + (negativeMissed ? "miss" : "hit")));
+            + (negative is null ? "" : ", negative " + (negativeMissed ? "miss" : "hit"))
+            + (aheadEncoded == 0 ? "" : $", {aheadEncoded} later segment prompt(s) encoded ahead"));
         return resolved;
+    }
+
+    /// <summary>One later chain segment's positive conditions and vision inputs, which segment 0 encodes ahead.</summary>
+    internal sealed record LaterPresentation(IReadOnlyList<MiniMaxH3TextEncoding.Condition> Conditions,
+        IReadOnlyList<Tensor> Vision);
+
+    /// <summary>The positive presentation inputs each of <paramref name="laterSegments"/> will build in its own
+    /// <see cref="GenerateOnce"/>: the guides it presents to the vision encoder (a final segment's end frame; the start
+    /// image and guides belong to segment 0 only, <see cref="SegmentBaseRequest"/>), fitted and converted as
+    /// <see cref="EncodeGuides"/> does. The caller disposes every vision tensor. Only for chains without reference
+    /// inputs, whose conditions are encoded per segment at that segment's length.</summary>
+    internal IReadOnlyList<LaterPresentation> LaterSegmentPresentations(IReadOnlyList<VideoRequest> laterSegments,
+        int width, int height, CancellationToken cancel)
+    {
+        List<LaterPresentation> presentations = new List<LaterPresentation>(laterSegments.Count);
+        try
+        {
+            foreach (VideoRequest segmentRequest in laterSegments)
+            {
+                // SegmentBaseRequest always sets the segment's length, which GenerateOnce aligns the same way.
+                int frames = MiniMaxH3Geometry.AlignFrameCount(segmentRequest.Frames!.Value);
+                List<MiniMaxH3TextEncoding.Condition> conditions = [];
+                List<Tensor> vision = [];
+                presentations.Add(new LaterPresentation(conditions, vision));
+                foreach (PreparedGuide guide in PrepareGuides(segmentRequest, width, height, frames, cancel))
+                {
+                    if (guide.PresentToVisionEncoder && guide.VisualFrames is { Count: > 0 } visual)
+                    {
+                        vision.Add(RgbToTensor(visual[0], width, height));
+                        conditions.Add(ImageCondition(_textEncoder.VisionTokenCount(height, width)));
+                    }
+                }
+            }
+            return presentations;
+        }
+        catch
+        {
+            DisposeLaterPresentations(presentations);
+            throw;
+        }
+    }
+
+    private static void DisposeLaterPresentations(IReadOnlyList<LaterPresentation>? presentations)
+    {
+        foreach (LaterPresentation presentation in presentations ?? [])
+        {
+            foreach (Tensor tensor in presentation.Vision)
+            {
+                tensor.Dispose();
+            }
+        }
     }
 
     /// <summary>Whether a miss uploads the vision tower: when either presentation carries vision inputs (an FL2VA or
@@ -1415,6 +1506,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 + $"segment's {plan[1].ContextFrames}-frame head is the previous segment's last "
                 + $"{latentCarry.LatentFrames} latent frames, not a VAE encode of its decoded tail.");
         }
+        IReadOnlyList<VideoRequest>? laterSegments = ChainPromptLookahead
+            ? LaterSegmentRequests(request, plan, baseSeed) : null;
         return RunChainWithResidency(request, plan, baseSeed, drivingSampleRate, _pipeline.BeginChainResidency,
             phaseUnload,
             (segmentRequest, segment, residency, keepAfter) => GenerateOnce(segmentRequest,
@@ -1424,7 +1517,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 stageLabel: $"segment {segment.Index + 1}/{plan.Count}",
                 latentCarry: latentCarry, handsCarryOn: segment.Index < plan.Count - 1,
                 nextEncodesVideo: SegmentEncodesVideo(request, latentCarry is not null,
-                    isFinal: segment.Index + 1 == plan.Count - 1)),
+                    isFinal: segment.Index + 1 == plan.Count - 1),
+                laterSegments: segment.Index == 0 ? laterSegments : null),
             residency => ReleaseBetweenSegments(residency),
             cancel, stageLine);
     }
@@ -1436,6 +1530,22 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         !latentCarry || (isFinal && request.VideoEndFrame is not null)
         || request.ReferenceImages is { Count: > 0 } || request.ReferenceVideos is { Count: > 0 }
         || request.Controls is { Count: > 0 };
+
+    /// <summary>What segment 0 encodes ahead for the rest of <paramref name="plan"/>: each later segment's request as far
+    /// as its text presentation goes, which a chain's carry never changes (the carried tail is a denoise source, not a
+    /// vision input). Null when the request has reference inputs: those are encoded per segment at that segment's own
+    /// length, so their presentation is only known once the segment runs, and such a chain keeps encoding per segment.</summary>
+    internal static IReadOnlyList<VideoRequest>? LaterSegmentRequests(VideoRequest request,
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed)
+    {
+        if (plan.Count < 2 || request.ReferenceImages is { Count: > 0 } || request.ReferenceVideos is { Count: > 0 }
+            || request.ReferenceAudios is { Count: > 0 })
+        {
+            return null;
+        }
+        return [.. plan.Skip(1).Select(segment => SegmentBaseRequest(request, segment, segment.Index == plan.Count - 1,
+            baseSeed))];
+    }
 
     /// <summary>The chain's residency wiring around <see cref="RunChain"/>: opens one residency and disposes it on every
     /// exit (a fault, a cancellation or a refusal in any segment releases what the chain held), lets a segment keep the
@@ -1616,15 +1726,14 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// non-negative 31-bit range so a wrap past <see cref="int.MaxValue"/> still gives distinct seeds.</summary>
     internal static long SegmentSeed(int baseSeed, int index) => ((long)baseSeed + index) & 0x7FFFFFFF;
 
-    /// <summary>Derives one segment's request: its own length and seed, the previous tail as preserved source, and
-    /// the masks that pin it. Trim and boomerang are cleared so they apply once, to the assembly. The end frame is
-    /// pinned on the final segment only, whose last frame is the assembly's last.</summary>
-    internal static VideoRequest BuildSegmentRequest(VideoRequest request,
-        in MiniMaxH3ChainPlanner.Segment segment, bool isFinal, int baseSeed, int drivingSampleRate,
-        IReadOnlyList<byte[]> assembled, int width, int height, int sampleRate, IReadOnlyList<float[]> assembledAudio)
-    {
+    /// <summary>One segment's request before the carry: its own length and seed, the end frame on the final segment only,
+    /// the start image and guides on segment 0 only, and no trim or boomerang. Everything a segment presents to the text
+    /// encoder is fixed here (<see cref="LaterSegmentRequests"/> relies on it).</summary>
+    internal static VideoRequest SegmentBaseRequest(VideoRequest request, in MiniMaxH3ChainPlanner.Segment segment,
+        bool isFinal, int baseSeed) =>
         // Upstream draws fresh noise per segment; offsetting by the index keeps that independence deterministic.
-        VideoRequest segmentRequest = request with
+        // A start image or guide belongs to the opening shot; re-applying it would fight the carried tail.
+        request with
         {
             Frames = segment.FrameCount,
             ChainTotalFrames = null,
@@ -1633,7 +1742,18 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             TrimVideoStartFrames = 0,
             TrimVideoEndFrames = 0,
             VideoBoomerang = false,
+            InitImage = segment.Index == 0 ? request.InitImage : null,
+            Guides = segment.Index == 0 ? request.Guides : null,
         };
+
+    /// <summary>Derives one segment's request: its own length and seed, the previous tail as preserved source, and
+    /// the masks that pin it. Trim and boomerang are cleared so they apply once, to the assembly. The end frame is
+    /// pinned on the final segment only, whose last frame is the assembly's last.</summary>
+    internal static VideoRequest BuildSegmentRequest(VideoRequest request,
+        in MiniMaxH3ChainPlanner.Segment segment, bool isFinal, int baseSeed, int drivingSampleRate,
+        IReadOnlyList<byte[]> assembled, int width, int height, int sampleRate, IReadOnlyList<float[]> assembledAudio)
+    {
+        VideoRequest segmentRequest = SegmentBaseRequest(request, segment, isFinal, baseSeed);
         // A driven chain locks the WHOLE segment, context head included: that head is the track's own earlier
         // stretch, so there is no preserved/denoised audio boundary to feather and no phase to carry — the carry
         // is doing its job for video alone. The slice starts where this segment sits in the assembled timeline.
@@ -1653,12 +1773,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             return drivingMask is null ? segmentRequest : segmentRequest with { AudioDenoiseMask = drivingMask };
         }
 
-        // A start image or guide belongs to the opening shot; re-applying it would fight the carried tail.
         IReadOnlyList<ImageData> tail = TailFrames(assembled, segment.ContextFrames, width, height);
         return segmentRequest with
         {
-            InitImage = null,
-            Guides = null,
             VideoDenoiseMask = new VideoDenoiseMask
             {
                 MaskFrameValues = MiniMaxH3ChainPlanner.VideoMaskFrameValues(segment),
@@ -2614,16 +2731,25 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private static unsafe Tensor RgbToTensor(byte[] rgb, int width, int height)
     {
         Tensor outT = new Tensor(new TensorShape(3, height, width), DType.F32);
-        float* p = (float*)outT.DataPointer;
-        long plane = (long)width * height;
-        for (long pix = 0; pix < plane; pix++)
+        try
         {
-            for (int c = 0; c < 3; c++)
+            float* p = (float*)outT.DataPointer;
+            long plane = (long)width * height;
+            for (long pix = 0; pix < plane; pix++)
             {
-                p[c * plane + pix] = rgb[pix * 3 + c] / 255f;
+                for (int c = 0; c < 3; c++)
+                {
+                    p[c * plane + pix] = rgb[pix * 3 + c] / 255f;
+                }
             }
+            return outT;
         }
-        return outT;
+        catch
+        {
+            // A fault while the output materializes or fills must not leave it behind.
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Two interleaved-RGB24 frames as the <c>[2, 3, H, W]</c> stack in [0, 1] that fills one temporal patch.</summary>
