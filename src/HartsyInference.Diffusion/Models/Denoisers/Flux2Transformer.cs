@@ -190,6 +190,14 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
     /// (double blocks first, then single). A <see cref="BlockStreamingController"/> sets it to bring each block in; null = all resident.</summary>
     public Action<int>? BeforeBlockForward { get; set; }
 
+    /// <summary>Sees the streams after the embedders (<c>embed.img</c>, <c>embed.txt</c>) and after each block (<c>double.i.img</c>,
+    /// <c>double.i.txt</c>, <c>single.i</c>), for a real-weight layer diff. The tensors are borrowed and, in the F16 loop, damped by
+    /// <see cref="StageScale"/>. Null outside parity tests.</summary>
+    internal Action<string, Tensor>? StageTap { get; set; }
+
+    /// <summary>The factor the block loop's streams carry: divide a <see cref="StageTap"/> tensor by it to compare with the reference.</summary>
+    internal float StageScale => _f16Mode ? ChromaF16.ResidualDamp : 1.0f;
+
     /// <summary>Streamable blocks: <see cref="GetBlock"/> indexes <c>[0, BlockCount)</c>, double blocks then single.</summary>
     public int BlockCount => _doubleBlocks.Length + _singleBlocks.Length;
 
@@ -358,6 +366,8 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
             txtTokens = txtF16;
         }
         DType act = imgTokens.DType;
+        StageTap?.Invoke("embed.img", imgTokens);
+        StageTap?.Invoke("embed.txt", txtTokens);
 
         // ── 3. Shared modulation projections — computed once, reused across all blocks ──
         Tensor[] imgMod = _doubleModImg.Forward(backend, temb);   // 6 tensors [B, hidden]
@@ -418,6 +428,8 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
                 if (!ReferenceEquals(currentTxt, txtTokens)) currentTxt.Dispose();
                 currentImg = newImg;
                 currentTxt = newTxt;
+                StageTap?.Invoke($"double.{i}.img", currentImg);
+                StageTap?.Invoke($"double.{i}.txt", currentTxt);
             }
 
             // ── 6. Concatenate [text, image] for single-stream processing (device op — the old host copy was a
@@ -437,6 +449,7 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
                 Tensor newX = _singleBlocks[i].Forward(backend, x, sgMod, _rope, attnBias);
                 x.Dispose();
                 x = newX;
+                StageTap?.Invoke($"single.{i}", x);
             }
 
             // ── 8. Strip text prefix → image-only tokens (B=1: contiguous row-block → device SliceRows;

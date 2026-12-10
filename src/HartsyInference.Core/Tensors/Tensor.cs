@@ -760,10 +760,18 @@ public sealed unsafe class Tensor : IDisposable
         if (targetDevice == Device)
         {
             Tensor copy = new Tensor(Shape, DType, Device);
-            long byteSize = DType.ComputeByteCount(Shape.ElementCount);
-            Buffer.MemoryCopy(ptr, copy.DataPointer, byteSize, byteSize);
-            CopyQuantMetadataTo(copy, rowsPreserved: true);
-            return copy;
+            try
+            {
+                long byteSize = DType.ComputeByteCount(Shape.ElementCount);
+                Buffer.MemoryCopy(ptr, copy.DataPointer, byteSize, byteSize);
+                CopyQuantMetadataTo(copy, rowsPreserved: true);
+                return copy;
+            }
+            catch
+            {
+                copy.Dispose();
+                throw;
+            }
         }
 
         throw new HartsyInferenceException(
