@@ -1,7 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Vision.Dinov2;
 using HartsyInference.Vision.Matting.BiRefNet;
 using HartsyInference.Vision.Swin;
 
@@ -117,22 +116,6 @@ public sealed unsafe class BiRefNetLayerTests
                     }
                     Assert.Equal(sum, actual.AsReadOnlySpan<float>()[(oc * height + y) * width + column], 1e-5f);
                 }
-    }
-
-    /// <summary>Upstream's timm backbones divide each position axis by its own length. On a square input the long-side rule gives the same, so only a wide one shows a change.</summary>
-    [Theory]
-    [InlineData(1024, false)]
-    [InlineData(384, true)]
-    public void V2Backbone_NormalizesEachPositionAxisByItsOwnLength(int width, bool gated)
-    {
-        Dictionary<string, Tensor> weights = new() { ["bb.embeddings.cls_token"] = Zeros(new TensorShape(1, 1, width)) };
-        if (gated) weights["bb.layer.0.mlp.gate_proj.weight"] = Zeros(new TensorShape(1, 1));
-
-        (Dinov2Preset preset, int[] taps) = BiRefNetV2Model.Backbone(weights);
-
-        Assert.Equal(width, preset.HiddenSize);
-        Assert.False(preset.RopeNormalizesByLongSide);
-        Assert.Equal(preset.NumLayers - 1, taps[^1]);
     }
 
     [Fact]

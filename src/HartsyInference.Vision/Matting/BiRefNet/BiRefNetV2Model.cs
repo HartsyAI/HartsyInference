@@ -73,7 +73,7 @@ internal sealed class BiRefNetV2Model : IBiRefNetNetwork
     }
 
     /// <summary>The backbone a checkpoint was built on, as upstream takes it from timm: no q, k or v bias and no final norm, and the four tapped blocks.</summary>
-    internal static (Dinov2Preset Preset, int[] Taps) Backbone(IReadOnlyDictionary<string, Tensor> weights)
+    private static (Dinov2Preset Preset, int[] Taps) Backbone(IReadOnlyDictionary<string, Tensor> weights)
     {
         long width = weights[$"{BackbonePrefix}.embeddings.cls_token"].Shape[2];
         bool gated = weights.ContainsKey($"{BackbonePrefix}.layer.0.mlp.gate_proj.weight");
