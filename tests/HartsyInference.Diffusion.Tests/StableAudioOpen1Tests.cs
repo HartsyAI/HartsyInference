@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.Codecs.Oobleck;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -84,10 +85,20 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
 
     [CudaRealWeightsFact(Checkpoint, T5, Reference)]
     [Trait("Category", "GpuIntegration")]
-    public void Cuda_EveryStageMatchesStableAudioTools()
+    public void CudaExactF32_EveryStageMatchesStableAudioTools()
     {
-        using IBackend backend = GpuDevices.OpenCuda();
+        using IBackend backend = OpenCuda(exactF32: true);
         CheckStages(backend);
+    }
+
+    /// <summary>The shipped settings: F32 GEMM and attention run as TF32, whose operands keep 10 mantissa bits (5e-4 each). The bounds
+    /// were set from that before the run: four roundings on one DiT forward, and ten times that after 8 guided steps.</summary>
+    [CudaRealWeightsFact(Checkpoint, T5, Reference)]
+    [Trait("Category", "GpuIntegration")]
+    public void CudaDefault_EveryStageStaysWithinTf32Rounding()
+    {
+        using IBackend backend = OpenCuda(exactF32: false);
+        CheckStages(backend, ditTolerance: 2e-3, latentTolerance: 2e-2);
     }
 
     [VulkanRealWeightsFact(Checkpoint, T5, Reference)]
@@ -98,8 +109,36 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         CheckStages(backend);
     }
 
-    private void CheckStages(IBackend backend)
+    /// <summary>Both knobs are read when the backend is built, so they are restored straight after.</summary>
+    private static IBackend OpenCuda(bool exactF32)
     {
+        Knob<bool>[] knobs = [EngineKnobs.NoTf32, EngineKnobs.SdpaNoTf32];
+        bool?[] previous = [.. knobs.Select(k => KnobStore.HasOverride(k) ? k.Value : (bool?)null)];
+        foreach (Knob<bool> knob in knobs)
+            KnobStore.Set(knob, exactF32);
+        try
+        {
+            return GpuDevices.OpenCuda();
+        }
+        finally
+        {
+            for (int i = 0; i < knobs.Length; i++)
+            {
+                if (previous[i] is { } value) KnobStore.Set(knobs[i], value);
+                else KnobStore.Clear(knobs[i]);
+            }
+        }
+    }
+
+    /// <summary>Measures every stage before failing, so one run on a shared card shows where an error starts.</summary>
+    private void CheckStages(IBackend backend, double ditTolerance = 1e-4, double latentTolerance = 1e-3)
+    {
+        List<string> failures = [];
+        void Check(string stage, Tensor actual, Tensor expected, double tolerance)
+        {
+            if (Measure(stage, actual, expected, tolerance) is { } failure) failures.Add(failure);
+        }
+
         using SafeTensorsLoader reference = new(), checkpoint = new(), t5File = new();
         reference.Load(Environment.GetEnvironmentVariable(Reference)!);
         checkpoint.Load(Environment.GetEnvironmentVariable(Checkpoint)!);
@@ -125,22 +164,23 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
             using CpuBackend host = new();
             host.Concat(wantCross, [want["t5"], want["start"], want["total"]], dim: 1);
             host.Concat(wantGlobal, [want["start"], want["total"]], dim: 2);
-            AssertClose("T5 rows, zero rows and timing tokens", cross, wantCross, 2e-5);
-            AssertClose("global token", global, wantGlobal, 1e-6);
+            Check("T5 rows, zero rows and timing tokens", cross, wantCross, 2e-5);
+            Check("global token", global, wantGlobal, 1e-6);
 
             // From the reference's own conditioning, so a later stage's error is its own.
             backend.PreloadWeights(dit.EnumerateWeights());
             using (Tensor cond = dit.Forward(backend, want["full.x"], wantCross, wantGlobal, 0.75f))
-                AssertClose("DiT forward, 1024 frames, conditional", cond, want["full.cond"], 1e-4);
+                Check("DiT forward, 1024 frames, conditional", cond, want["full.cond"], ditTolerance);
             using (Tensor uncond = dit.Forward(backend, want["full.x"], zeros, wantGlobal, 0.75f))
-                AssertClose("DiT forward, 1024 frames, unconditional", uncond, want["full.uncond"], 1e-4);
+                Check("DiT forward, 1024 frames, unconditional", uncond, want["full.uncond"], ditTolerance);
 
             using Tensor z = Copy(want["noise"]);
             pipeline.DenoiseVPrediction(z, text, 0, 30, StableAudioEdm.Sigmas(8), 7f, seed: 0, Replay(want));
-            AssertClose("latent after 8 guided steps", z, want["latent"], 1e-3);
+            Check("latent after 8 guided steps", z, want["latent"], latentTolerance);
             using Tensor pcm = vae.Decode(backend, want["latent"]);
-            AssertClose("decoded audio", pcm, want["pcm"], 1e-4);
+            Check("decoded audio", pcm, want["pcm"], 1e-4);
         }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
     private static SamplerOptions Replay(Dictionary<string, Tensor> recorded) => new() { NoiseFactory = (_, _) => new RecordedNoise(recorded) };
@@ -154,6 +194,13 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
 
     private void AssertClose(string stage, Tensor actual, Tensor expected, double tolerance)
     {
+        string? failure = Measure(stage, actual, expected, tolerance);
+        Assert.True(failure is null, failure);
+    }
+
+    /// <summary>Writes the stage's error to the test output; the failure text when it exceeds <paramref name="tolerance"/>.</summary>
+    private string? Measure(string stage, Tensor actual, Tensor expected, double tolerance)
+    {
         ReadOnlySpan<float> a = actual.AsReadOnlySpan<float>(), b = expected.AsReadOnlySpan<float>();
         Assert.Equal(b.Length, a.Length);
         double err = 0, norm = 0, max = 0;
@@ -166,7 +213,7 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         }
         double relative = Math.Sqrt(err / norm);
         output.WriteLine($"{stage}: relative L2 {relative:E2}, max abs {max:E2}");
-        Assert.True(relative <= tolerance, $"{stage}: relative L2 {relative:E2} exceeds {tolerance:E0}");
+        return relative <= tolerance ? null : $"{stage}: relative L2 {relative:E2} exceeds {tolerance:E0}";
     }
 
     private static Dictionary<string, TensorShape> Shapes(int width, int layers, int invFreq, int ffInner, int crossKv, int global, bool qkNorm)
