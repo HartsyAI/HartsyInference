@@ -129,6 +129,9 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Wan 2.2 TI2V-5B to ComfyUI parity (warm 6.6 s vs 4.5 s at 512×320, 25 f, 20 steps on a 4090). The gap is the
   denoise: GEMMs already run near the card's F16 rate, and ~1.5 s per generation is per-op glue across ~330 ops per
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
+- [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
+  camera solve, a splat rasteriser, 3DGS training, guided rings 2 to 4 and the Stage 2 polish are not ported
+  ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)).
 - [ ] Pixel-space tiled VAE encode: reproduce the documented BF16 CUDA crash at 1536² SDXL img2img.
   VaeTiledEncoder exists but production wiring was reverted; a source-only dtype fix is not a working feature.
 

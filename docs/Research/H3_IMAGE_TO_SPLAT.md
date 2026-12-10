@@ -100,5 +100,12 @@ Only what ran is recorded here.
   took 1079 s on the CPU; foreground coverage was 0.272. The alpha was inspected by eye: one clean silhouette, with the
   hair, fingers and coat hem kept. The H3 generation was not run: a stand-in returned the still and its mirror image as
   frames. The CPU was used because the shared GPU was taken.
-- The H3 orbit itself has not run. It needs the FL2VA DiT, the Qwen3-VL 32B text encoder and the video VAE (none are on
-  the dev PC) and a 24 GB card. The job text is in the PR.
+- The full preset on the GPU box's RTX 4090, 2026-12-09 (PR #1720 merged with #1722 at `a05e673f8`, CUDA, seed 42):
+  `minimax_h3_fl2va_pruned_fp8_scaled.safetensors`, `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, the fp16 video VAE
+  and BiRefNet-matting, on a generated full-body character (`portraits/fullbody-character.png`, square, so 992 x 992).
+  124 frames, 20 steps: the DiT streamed per call (6.8 GB short of resident), 241.5 s per step (steps 2 to 20), peak
+  15.6 GB, 123 frame mattes at 16.9 s each, wall 1:56:10. Smaller runs: 39 frames at 10 steps, 27.8 s per step, wall
+  17:43; 22 frames at 512 x 512, 4 steps, resident 1.40 s per step and streamed 6.7 s per step. The GPU Agent looked at
+  frames 1, 31, 62, 93 and 124: the camera goes front, side, back, other side and front again, the character stays the
+  same, the last frame matches the first, and the mattes are clean on grey. Not checked: the frames in between, motion
+  smoothness, matte edges at full resolution. No parity or quality claim.

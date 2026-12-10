@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.471
+
+- `hartsy video --preset h3-splat-orbit` runs ring 1 of H3-Image-to-Splat: the subject matted onto grey, a 124-frame MiniMax-H3 FL2VA orbit that starts and ends on it, and a BiRefNet matte per frame (no splat yet); the H3 DiT now stays resident or streams per request from that request's own memory need and honours `--vram-mode`, so the full orbit runs on a 24 GB RTX 4090 (992x992, 20 steps, about 2 hours with the DiT streamed).
+
 ## alpha.470
 
 - LongCat-Image (Meituan, Apache-2.0) runs text-to-image and instruction editing (`hartsy image -m longcat-image`, `longcat-image-edit`, `longcat-image-edit-turbo`) on the engine's Flux blocks, Qwen2.5-VL encoder and Flux VAE, block-streamed on a 12 GB card (1024², 20 steps in about 4.7 minutes on an RTX 3060); the text-encoder path is not yet compared with the Python reference.
