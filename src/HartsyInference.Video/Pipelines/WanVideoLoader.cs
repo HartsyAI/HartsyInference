@@ -86,10 +86,8 @@ public sealed class WanVideoLoader : IDisposable
         Config = cfg;
         Logs.Info($"WanVideoLoader: {WanConfigDetector.Describe(cfg)}");
 
-        (Dictionary<string, Tensor> vaeFile, CheckpointSource vaeSource) = LanceCheckpointConverter.LoadVae(vaePath);
+        (Dictionary<string, Tensor> vaeW, CheckpointSource vaeSource) = LanceCheckpointConverter.LoadVae(vaePath);
         _loaders.Add(vaeSource);
-        // The released Wan VAEs are BF16 files; this family's VAE is validated in F32, the dtype the engine's recipes load it in.
-        Dictionary<string, Tensor> vaeW = TensorCasts.EnsureF32(vaeFile, _loaders);
         IWanVaeDecoder vaeDecoder;
         IWanVaeEncoder vaeEncoder;
         if (cfg.VaeLatentChannels >= 48)

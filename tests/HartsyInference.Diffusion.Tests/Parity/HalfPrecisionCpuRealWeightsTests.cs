@@ -15,7 +15,7 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 
 /// <summary>Models whose published weights are 16-bit and reach the CPU kernels as stored, against diffusers in F32 on the same values
 /// (<c>dump_half_precision_cpu.py</c>). Environment: <c>HALF_SD15</c> the fp16 SD 1.5 checkpoint, <c>HALF_FLUX2_VAE</c> a BF16 FLUX.2 VAE
-/// in diffusers layout, <c>HALF_REF</c> the dump. Skipped when one is unset.</summary>
+/// in diffusers layout, <c>HALF_REF</c> the dump, <c>HALF_WAN21_VAE</c> the BF16 Wan 2.1 VAE. Skipped when one is unset.</summary>
 public sealed class HalfPrecisionCpuRealWeightsTests(ITestOutputHelper output)
 {
     // Fixed before the first run: both sides compute in F32 from the same values, so only the order of the sums differs.
@@ -52,6 +52,35 @@ public sealed class HalfPrecisionCpuRealWeightsTests(ITestOutputHelper output)
         VaeDecoder decoder = new(VaeConfig.Flux2);
         decoder.LoadWeights(source.GetAllTensors());
         Compare("FLUX.2 VAE", reference, "flux2", backend => decoder.DecodeTiled(backend, reference.GetTensor("flux2.latent")));
+    }
+
+    /// <summary>The released Wan 2.1 VAE is a BF16 file and the VAE classes bind it as stored. Both halves must give what its F32 copy gives.</summary>
+    [RealWeightsFact("HALF_WAN21_VAE")]
+    public void TheWan21VaeTakesItsStoredWeights()
+    {
+        (Dictionary<string, Tensor> stored, CheckpointSource source) = LanceCheckpointConverter.LoadVae(Environment.GetEnvironmentVariable("HALF_WAN21_VAE")!);
+        List<IDisposable> owned = [source];
+        Dictionary<string, Tensor> widened = TensorCasts.EnsureF32(stored, owned);
+        Assert.NotEmpty(owned.OfType<Tensor>());
+        using CpuBackend backend = new();
+        using Tensor clip = new(new TensorShape([1L, 3, 1, 64, 64]), DType.F32);
+        Span<float> pixels = clip.AsSpan<float>();
+        for (int i = 0; i < pixels.Length; i++) pixels[i] = MathF.Sin(i * 0.013f) * 0.8f;
+
+        Assert.Equal(RoundTrip(widened), RoundTrip(stored));
+        owned.Reverse();
+        foreach (IDisposable item in owned) item.Dispose();
+
+        float[] RoundTrip(Dictionary<string, Tensor> weights)
+        {
+            Wan21VaeEncoder encoder = new();
+            encoder.LoadWeights(weights);
+            Wan21VaeDecoder decoder = new();
+            decoder.LoadWeights(weights);
+            using Tensor latent = encoder.Encode(backend, clip);
+            using Tensor decoded = decoder.Decode(backend, latent);
+            return [.. latent.AsReadOnlySpan<float>(), .. decoded.AsReadOnlySpan<float>()];
+        }
     }
 
     private static SafeTensorsLoader Reference()

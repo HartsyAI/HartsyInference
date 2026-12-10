@@ -12,7 +12,7 @@ namespace HartsyInference.Core.Tests.Conv;
 public sealed class CpuWeightDtypeTests
 {
     private static readonly string[] Ops =
-        ["Conv2D 1x1", "Conv2D 3x3", "Conv1d", "ConvTranspose1d", "ConvTranspose2d", "Conv3d", "Conv2dDepthwise", "GroupNorm", "LayerNorm", "RmsNorm"];
+        ["Conv2D 1x1", "Conv2D 3x3", "Conv1d", "ConvTranspose1d", "ConvTranspose2d", "Conv3d", "Conv2dDepthwise", "GroupNorm", "LayerNorm", "RmsNorm", "Snake", "Prelu"];
 
     public static TheoryData<string, string, string> WeightCases() => Cases("weight", "bias");
 
@@ -25,7 +25,7 @@ public sealed class CpuWeightDtypeTests
             foreach (string operand in operands)
                 foreach (string dtype in new[] { "BF16", "F16" })
                 {
-                    if (op == "RmsNorm" && operand == "bias") continue;                                        // it has none
+                    if ((op is "RmsNorm" or "Prelu") && operand == "bias") continue;                             // they have none
                     if (op == "Conv2dDepthwise" && operand == "output" && dtype == "BF16") continue;          // the host kernel writes BF16
                     cases.Add(op, operand, dtype);
                 }
@@ -125,6 +125,7 @@ public sealed class CpuWeightDtypeTests
     [InlineData("ChwF32ToHwcU8")]
     [InlineData("QkvSplitNorm")]
     [InlineData("QkvSplitNormHeadMajor")]
+    [InlineData("ReadResidentInto")]
     public void TheOtherHostKernelsRefuse16BitOperands(string op)
     {
         using CpuBackend cpu = new();
@@ -143,6 +144,7 @@ public sealed class CpuWeightDtypeTests
                 case "Attention": backend.ScaledDotProductAttention(x, y, narrow, y, null, 1); break;
                 case "AdaInstanceNorm1d": backend.AdaInstanceNorm1d(seqOut, narrowSeq, gamma, gamma, 1e-5f); break;
                 case "Stft": backend.Stft(x, narrowSeq, 4, 4, weight); break;
+                case "ReadResidentInto": backend.ReadResidentInto(narrow, new float[32]); break;
                 case "Prelu": backend.Prelu(seqOut, narrowSeq, weight); break;
                 case "Fill": backend.Fill(narrow, 1); break;
                 case "CastToF16": backend.CastToF16(x, narrow); break;
@@ -215,6 +217,7 @@ public sealed class CpuWeightDtypeTests
         "ConvTranspose2d" => (Random(1, 1, 4, 5, 5), Random(2, 4, 5, 2, 2), Random(3, 5), new TensorShape([1L, 5, 10, 10])),
         "Conv3d" => (Random(1, 1, 4, 3, 5, 5), Random(2, 5, 4, 3, 3, 3), Random(3, 5), new TensorShape([1L, 5, 3, 5, 5])),
         "GroupNorm" => (Random(1, 1, 4, 6, 6), Random(2, 4), Random(3, 4), new TensorShape([1L, 4, 6, 6])),
+        "Snake" or "Prelu" => (Random(1, 1, 4, 12), Random(2, 4), Random(3, 4), new TensorShape([1L, 4, 12])),
         "LayerNorm" or "RmsNorm" => (Random(1, 1, 3, 11), Random(2, 11), Random(3, 11), new TensorShape([1L, 3, 11])),
         "Conv2dDepthwise" => (Random(1, 1, 4, 6, 6), Random(2, 4, 1, 3, 3), Random(3, 4), new TensorShape([1L, 4, 6, 6])),
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
@@ -233,6 +236,8 @@ public sealed class CpuWeightDtypeTests
             case "GroupNorm": backend.GroupNorm(output, input, weight, bias, 2, 1e-5f); break;
             case "LayerNorm": backend.LayerNorm(output, input, weight, bias, 1e-5f); break;
             case "RmsNorm": backend.RmsNorm(output, input, weight, 1e-5f); break;
+            case "Snake": backend.Snake(output, input, weight, bias); break;
+            case "Prelu": backend.Prelu(output, input, weight); break;
             case "Conv2dDepthwise": backend.Conv2dDepthwise(output, input, weight, bias, 1, 1, 1, 1); break;
         }
     }

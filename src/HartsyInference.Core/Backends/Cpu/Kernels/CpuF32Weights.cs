@@ -24,7 +24,11 @@ internal static class CpuF32Weights
     private static Tensor Widened(Tensor weight)
     {
         if (weight.DType != DType.F16 && weight.DType != DType.BF16) return weight;
-        return Copies.GetValue(weight, static stored => stored.CastTo(DType.F32));
+        if (Copies.TryGetValue(weight, out Tensor? copy)) return copy;
+        Tensor converted = weight.CastTo(DType.F32);
+        if (Copies.TryAdd(weight, converted)) return converted;
+        converted.Dispose();   // another thread converted it first
+        return Copies.TryGetValue(weight, out copy) ? copy : throw new ObjectDisposedException(nameof(Tensor));
     }
 
     /// <summary>Frees the copy of a 16-bit weight that is being disposed.</summary>
