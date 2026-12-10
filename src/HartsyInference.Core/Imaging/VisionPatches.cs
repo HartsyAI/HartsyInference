@@ -159,29 +159,38 @@ public sealed class VisionPatchPreprocessor
         int featDim = spec.FeatureDim;
         long plane = (long)height * width;
         Tensor rows = new(new TensorShape(gridH * gridW, featDim), DType.F32);
-        float* dst = (float*)rows.DataPointer;
-        long token = 0;
-        for (int hb = 0; hb < gridH / merge; hb++)
-            for (int wb = 0; wb < gridW / merge; wb++)
-                for (int mh = 0; mh < merge; mh++)
-                    for (int mw = 0; mw < merge; mw++)
-                    {
-                        int row0 = (hb * merge + mh) * patch;
-                        int col0 = (wb * merge + mw) * patch;
-                        float* tokenDst = dst + token * featDim;
-                        int idx = 0;
-                        for (int c = 0; c < channels; c++)
-                            for (int tp = 0; tp < spec.TemporalPatchSize; tp++)
-                            {
-                                float[] img = temporal[tp];
-                                for (int ph = 0; ph < patch; ph++)
+        try
+        {
+            float* dst = (float*)rows.DataPointer;
+            long token = 0;
+            for (int hb = 0; hb < gridH / merge; hb++)
+                for (int wb = 0; wb < gridW / merge; wb++)
+                    for (int mh = 0; mh < merge; mh++)
+                        for (int mw = 0; mw < merge; mw++)
+                        {
+                            int row0 = (hb * merge + mh) * patch;
+                            int col0 = (wb * merge + mw) * patch;
+                            float* tokenDst = dst + token * featDim;
+                            int idx = 0;
+                            for (int c = 0; c < channels; c++)
+                                for (int tp = 0; tp < spec.TemporalPatchSize; tp++)
                                 {
-                                    long rowStart = c * plane + (long)(row0 + ph) * width + col0;
-                                    for (int pw = 0; pw < patch; pw++) tokenDst[idx++] = img[rowStart + pw];
+                                    float[] img = temporal[tp];
+                                    for (int ph = 0; ph < patch; ph++)
+                                    {
+                                        long rowStart = c * plane + (long)(row0 + ph) * width + col0;
+                                        for (int pw = 0; pw < patch; pw++) tokenDst[idx++] = img[rowStart + pw];
+                                    }
                                 }
-                            }
-                        token++;
-                    }
-        return rows;
+                            token++;
+                        }
+            return rows;
+        }
+        catch
+        {
+            // A fault while the rows materialize or fill must not leave them behind.
+            rows.Dispose();
+            throw;
+        }
     }
 }
