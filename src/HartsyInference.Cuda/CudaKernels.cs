@@ -2066,7 +2066,7 @@ public sealed partial class CudaKernels : IDisposable
         ulong bias, int m, int n, int k, uint actMode, nint stream)
         => LaunchInt8MmaGemmDequant(d, a, b, actScale, wScale, bias, m, n, k, actMode, stream, Int8MmaSwizzle);
 
-    /// <param name="swizzle">Layout arm. Exposed so a benchmark can time both entry points against the same cold buffers in ONE process without flipping the process-wide <c>numerics.int8MmaSwizzle</c> knob between calls, which would also move every other caller's launches.</param>
+    /// <param name="swizzle">Layout arm. Exposed so a benchmark can time both entry points against the same cold buffers in ONE process, back to back, without changing <c>numerics.int8MmaSwizzle</c> knob state between calls.</param>
     /// <inheritdoc cref="LaunchInt8MmaGemmDequant(ulong,ulong,ulong,ulong,ulong,ulong,int,int,int,uint,nint)"/>
     public unsafe void LaunchInt8MmaGemmDequant(ulong d, ulong a, ulong b, ulong actScale, ulong wScale,
         ulong bias, int m, int n, int k, uint actMode, nint stream, bool swizzle)

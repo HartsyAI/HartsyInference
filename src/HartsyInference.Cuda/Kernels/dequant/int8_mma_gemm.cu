@@ -395,7 +395,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void int8_mma_gemm_dequant_f16(
 }
 
 // ══ CONTROL KERNEL: the BK+16 padded layout, kept verbatim as the A/B baseline ══════════════════════════
-// Reached only via numerics.int8MmaSwizzle=false. Do not "clean this up" against the kernel above — its value is
+// Reached via numerics.int8MmaSwizzle=false, or the explicit swizzle=false LaunchInt8MmaGemmDequant overload.
+// Do not "clean this up" against the kernel above — its value is
 // that it is byte-for-byte the code the -19.7 ms/step measurement was taken on.
 //
 // The pad exists because at the natural 64-byte stride the 8 rows a warp reads for one A fragment land on only
