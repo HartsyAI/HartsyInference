@@ -136,7 +136,7 @@ public sealed unsafe class ChromaRadianceNerfHead : IDisposable
     {
         for (int i = 0; i < _depth; i++)
             if (_paramGenWeight[i] is not null)
-                _paramGenWeight[i]!.Fp8ScaleFactor *= factor;
+                _paramGenWeight[i]!.DampOutput(factor);
     }
 
     /// <summary>Enumerates weight tensors for GPU preloading.</summary>

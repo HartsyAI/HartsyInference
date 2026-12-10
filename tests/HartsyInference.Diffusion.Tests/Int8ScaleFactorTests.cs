@@ -59,6 +59,87 @@ public sealed class Int8ScaleFactorTests
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
+    /// <summary>A LoRA that rides beside its base weight is damped with it, on an int8 and on a dense weight, and at a decode-sized batch,
+    /// which takes another kernel. A scale that undoes a quantization is not a damp: the delta keeps its full strength.</summary>
+    [Fact]
+    public void TheCpuBackendDampsTheAdjunctWithItsBase()
+    {
+        using CpuBackend backend = new();
+        // Int8 only: the CPU kernel applies no factor to a dense weight (docs/Checklists/ROADMAP.md).
+        Assert.Empty(AdjunctFailures(backend, [DType.F32], [0], dense: false));
+    }
+
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void CudaDampsTheAdjunctWithItsBase()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        Assert.Empty(AdjunctFailures(backend, [DType.F32, DType.F16], [0, 64], dense: true));
+    }
+
+    private static List<string> AdjunctFailures(IBackend backend, DType[] ios, int[] groups, bool dense)
+    {
+        List<string> failures = [];
+        foreach (DType io in ios)
+        {
+            foreach (int tokens in new[] { 1, Tokens })
+            {
+                foreach (int group in groups) Check($"int8 group {group}", () => Int8Weight(group));
+                if (dense) Check("dense BF16", DenseWeight);
+
+                void Check(string name, Func<(Tensor, Tensor?)> make)
+                {
+                    float[] whole = WithAdjunct(backend, make, tokens, io, _ => { });
+                    float[] damped = WithAdjunct(backend, make, tokens, io, weight => weight.DampOutput(Factor));
+                    for (int i = 0; i < damped.Length; i++) damped[i] /= Factor;
+                    double rel = LongCatTestData.RelRms(damped, whole);
+                    if (rel > 2e-2) failures.Add($"{name}, {tokens} tokens, {io.Name}: relative RMS {rel:E2} after undoing the damp");
+                    // Half the bytes' scale is half the base product and the whole delta.
+                    float[] baseOnly = WithAdjunct(backend, make, tokens, io, _ => { }, strength: 0f);
+                    float[] rescaled = WithAdjunct(backend, make, tokens, io, weight => weight.Fp8ScaleFactor = 0.5f);
+                    float[] expected = new float[whole.Length];
+                    for (int i = 0; i < expected.Length; i++) expected[i] = whole[i] - 0.5f * baseOnly[i];
+                    rel = LongCatTestData.RelRms(rescaled, expected);
+                    if (rel > 2e-2) failures.Add($"{name}, {tokens} tokens, {io.Name}: relative RMS {rel:E2} with a quantization scale of 0.5");
+                }
+            }
+        }
+        return failures;
+    }
+
+    private static (Tensor Weight, Tensor? Scale) Int8Weight(int group)
+    {
+        using Tensor values = LongCatTestData.Random(new TensorShape(Rows, Columns), 3, 0.05f);
+        (Tensor weight, Tensor scale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
+        weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
+        return (weight, scale);
+    }
+
+    private static (Tensor Weight, Tensor? Scale) DenseWeight()
+    {
+        using Tensor values = LongCatTestData.Random(new TensorShape(Rows, Columns), 3, 0.05f);
+        return (values.CastTo(DType.BF16), null);
+    }
+
+    /// <summary>One product with a rank-4 adjunct about as large as the base product, so either part at a wrong scale shows.</summary>
+    private static float[] WithAdjunct(IBackend backend, Func<(Tensor, Tensor?)> make, int tokens, DType io, Action<Tensor> scaleWeight, float strength = 1f)
+    {
+        (Tensor bare, Tensor? scale) = make();
+        using Tensor down = LongCatTestData.Random(new TensorShape(4, Columns), 6, 0.05f);
+        using Tensor up = LongCatTestData.Random(new TensorShape(Rows, 4), 7, 0.5f);
+        using (bare) using (scale)
+        using (Tensor weight = bare.WithLowRankAdjunct(new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = strength }] }))
+        {
+            scaleWeight(weight);
+            using Tensor input = Random(new TensorShape(tokens, Columns), 4, io);
+            using Tensor result = new(new TensorShape(tokens, Rows), io);
+            backend.Linear(result, input, weight, null);
+            float[] values = Values(result);
+            if (backend is CudaBackend) backend.FreeWeights([weight, down, up]);
+            return values;
+        }
+    }
+
     /// <summary>Runs <paramref name="run"/> on one weight without and with the factor and compares <c>(damped − bias) / factor</c> with
     /// <c>undamped − bias</c>. A power-of-two factor moves no mantissa bits, so only the bias addition rounds.</summary>
     private static void AssertFactorApplied(IBackend backend, int group, DType io, bool withBias,
