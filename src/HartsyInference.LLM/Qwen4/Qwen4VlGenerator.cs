@@ -20,31 +20,24 @@ public sealed class Qwen4VlGenerator
 
     private readonly Qwen4SsmModel _model;
     private readonly ILlmTokenizer _tok;
-    private readonly IVlmImageEncoder _vision;
-    private readonly int _patch, _merge;
+    private readonly Qwen3VlEncoder _vision;
     private readonly IBackend _visionBackend;
     private readonly Qwen4ChatEncoder.VisionLayout _layout;
 
     /// <param name="model">The loaded trunk.</param>
     /// <param name="tokenizer">The GGUF's tokenizer; it must hold the three image control tokens.</param>
-    /// <param name="vision">The image tower; its merged rows must be the trunk's hidden width.</param>
-    /// <param name="patchSize">The tower's patch size in pixels.</param>
-    /// <param name="merge">The tower's spatial merge factor.</param>
+    /// <param name="vision">The mmproj tower; its merged rows must be the trunk's hidden width.</param>
     /// <param name="visionBackend">The backend the tower runs on.</param>
     /// <exception cref="NotSupportedException">The tokenizer lacks an image control token, or the GGUF names a different placeholder.</exception>
-    public Qwen4VlGenerator(Qwen4SsmModel model, ILlmTokenizer tokenizer, IVlmImageEncoder vision, int patchSize, int merge, IBackend visionBackend)
+    public Qwen4VlGenerator(Qwen4SsmModel model, ILlmTokenizer tokenizer, Qwen3VlEncoder vision, IBackend visionBackend)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(vision);
         ArgumentNullException.ThrowIfNull(visionBackend);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(patchSize);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(merge);
         _model = model;
         _tok = tokenizer;
         _vision = vision;
-        _patch = patchSize;
-        _merge = merge;
         _visionBackend = visionBackend;
         _layout = ResolveLayout(tokenizer, model.Metadata);
     }
@@ -69,10 +62,11 @@ public sealed class Qwen4VlGenerator
     /// <param name="thinking">Reasoning on (effort high) or off.</param>
     /// <param name="maxTokens">The most tokens to generate.</param>
     /// <param name="sampling">The sampler settings.</param>
+    /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
     public VisionGeneration Generate(Tensor pixelValues, IReadOnlyList<ChatMessage> messages, bool thinking, int maxTokens, SamplingOptions sampling,
-        CancellationToken cancel = default)
+        out bool reasoningOpen, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(pixelValues);
         ArgumentNullException.ThrowIfNull(messages);
@@ -80,7 +74,7 @@ public sealed class Qwen4VlGenerator
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTokens);
         int hidden = _model.Trunk.Config.HiddenSize;
 
-        Qwen4ImageFeatures features = Qwen4VisionInput.Encode(_visionBackend, _vision, pixelValues, _patch, _merge);
+        Qwen4ImageFeatures features = Qwen4VisionInput.Encode(_visionBackend, _vision, pixelValues, _vision.PatchSize, _vision.Merge);
         if (features.Hidden != hidden)
             throw new NotSupportedException($"The vision tower emits {features.Hidden}-wide rows; the Qwen4 trunk is {hidden} wide, so this mmproj is not its tower.");
         EncodeOptions options = new() { Thinking = thinking, AddGenerationPrompt = true, Images = [new ImageGrid(features.Grid.W, features.Grid.H)] };
@@ -88,6 +82,7 @@ public sealed class Qwen4VlGenerator
         if (prompt.ImageSpans.Count != 1)
             throw new ArgumentException($"The conversation renders {prompt.ImageSpans.Count} images; the Qwen4 image path takes one.", nameof(messages));
         int[] positions = MRopePositions.Build(prompt.Ids, _layout.ImagePad, [features.Grid], out _);
+        reasoningOpen = prompt.InitialParserState.ReasoningOpen;
         Logs.Info($"[Qwen4VlGenerator] image grid {features.Grid.H}x{features.Grid.W} ({features.Tokens} tokens); prompt {prompt.Ids.Length} tokens; "
             + $"max new tokens {maxTokens}; reasoning open {prompt.InitialParserState.ReasoningOpen}.");
 

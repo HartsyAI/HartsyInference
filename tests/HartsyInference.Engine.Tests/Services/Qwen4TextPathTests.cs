@@ -1,16 +1,24 @@
 using System.Collections.Concurrent;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
+using HartsyInference.Engine.Tests.Qwen4;
+using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -213,6 +221,22 @@ public sealed class Qwen4TextPathTests : IDisposable
 
         Assert.Equal([true, true], offloaded);
         Assert.Equal(4 * Gib - 512 * Mib - Gib, cache[0]);
+    }
+
+    /// <summary>The image tower rides with lm_head as last-stage bytes (what <c>LoadQwen4Split</c> passes): the last stage's expert cache shrinks
+    /// by exactly the tower, once, and the first stage's does not move.</summary>
+    [Fact]
+    public void Residency_TheTowerBytesComeOutOfTheLastStageCacheOnce()
+    {
+        long[] dense = [Gib, Gib];
+        long[] expert = [3 * Gib, 3 * Gib];
+        const long Tower = 512 * Mib;
+
+        (_, _, long[] bare) = TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [4 * Gib, 4 * Gib], dense, expert, headBytes: 0);
+        (_, _, long[] withTower) = TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [4 * Gib, 4 * Gib], dense, expert, headBytes: Tower);
+
+        Assert.Equal(bare[0], withTower[0]);
+        Assert.Equal(bare[1] - Tower, withTower[1]);
     }
 
     [Fact]
@@ -612,6 +636,75 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Contains(log, m => m.Contains("[Qwen4VlGenerator] image grid 8x8 (64 tokens)", StringComparison.Ordinal));
     }
 
+    /// <summary>The GGUF mmproj tower and the image prefill on CUDA against the CPU (F32 both sides; tolerance 1e-3, stated before the run): the
+    /// synthetic Qwen3-VL tower's rows, then <see cref="Qwen4SsmModel.PrefillWithImages"/> logits on the tokenized tiny trunk. Then an image
+    /// request runs through the text service on cuda:0. Control: blank image rows move the logits.</summary>
+    [Qwen4TinyCudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public async Task Cuda_GgufTowerAndImagePrefill_MatchTheCpu_AndRunThroughTextService()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        string mmproj = Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf");
+        WriteTinyMmproj(mmproj, TinyHidden);
+        byte[] rgb = BlankImage().Rgb;
+        float[] cpuRows, cpuLogits;
+        using (IBackend cpu = new CpuBackend()) (cpuRows, cpuLogits, _) = ImagePrefill(cpu, path, mmproj, rgb);
+        float[] rows, logits, blank;
+        using (CudaBackend cuda = GpuDevices.OpenCuda()) (rows, logits, blank) = ImagePrefill(cuda, path, mmproj, rgb);
+        Qwen4VisionParityTests.AssertClose("GGUF tower rows, CUDA vs CPU", cpuRows, rows, 1e-3f);
+        Qwen4VisionParityTests.AssertClose("image prefill logits, CUDA vs CPU", cpuLogits, logits, 1e-3f);
+        float moved = 0;
+        for (int i = 0; i < blank.Length; i++) moved = Math.Max(moved, MathF.Abs(blank[i] - logits[i]));
+        Assert.True(moved > 1e-3f, $"blank image rows moved the logits by only {moved:E3}; the image control has no power");
+
+        using InferenceEngine engine = new("cuda:0");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        ConcurrentQueue<string> log = new();
+        Logs.SetLogger((_, message) => log.Enqueue(message));
+        try
+        {
+            TextResult result = await engine.Text.GenerateAsync(spec, ImageRequest("cuda:0"));
+            Assert.True(result.CompletionTokens >= 1, "the CUDA image route produced no reply token");
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+        Assert.Contains(log, m => m.Contains("[Qwen4VlGenerator] image grid 8x8 (64 tokens)", StringComparison.Ordinal));
+    }
+
+    /// <summary>The GGUF tower's rows for <paramref name="rgb"/> (8x8) on <paramref name="backend"/>, and the tokenized tiny trunk's next-token
+    /// logits for a prompt that holds them, then for the same prompt with blank rows.</summary>
+    private static (float[] Rows, float[] Logits, float[] Blank) ImagePrefill(IBackend backend, string path, string mmproj, byte[] rgb)
+    {
+        const int ImagePad = 248056;
+        using Qwen3VlEncoder tower = Qwen3VlEncoder.Load(mmproj);
+        using Tensor px = tower.PreprocessImage(rgb, 8, 8);
+        Qwen4ImageFeatures features = Qwen4VisionInput.Encode(backend, tower, px, tower.PatchSize, tower.Merge);
+        int[] ids = [248053, .. Enumerable.Repeat(ImagePad, features.Tokens), 248054, 104, 105];
+        int[] positions = MRopePositions.Build(ids, ImagePad, [features.Grid], out _);
+        bool device = !backend.Device.IsCpu;
+        using SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ResidentWeights = device, PreloadExperts = device });
+        Qwen4SsmModel model = (Qwen4SsmModel)ssm.Model;
+        float[] logits = model.PrefillWithImages(ids, ImagePad, features.Rows, positions);
+        float[] blank = model.PrefillWithImages(ids, ImagePad, new float[features.Rows.Length], positions);
+        return (features.Rows, logits, blank);
+    }
+
+    /// <summary>The SSM backbone loads only a Qwen3-VL tower, so a sidecar of another projector type reports no image input; the same
+    /// sidecar as Qwen3-VL does.</summary>
+    [Qwen4TinyFact]
+    public void Capabilities_ASidecarThatIsNotQwen3Vl_ReportsNoImages()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        string mmproj = Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf");
+        WriteTinyMmproj(mmproj, TinyHidden, projectorType: "qwen2vl_merger");
+        Assert.False(TextService.InputCapabilities(path).Images);
+
+        WriteTinyMmproj(mmproj, TinyHidden);
+        Assert.True(TextService.InputCapabilities(path).Images);
+    }
+
     /// <summary>A second image is refused by name: the Qwen4 image path takes one per request.</summary>
     [Fact]
     public void VisionMessages_TwoImages_AreRefusedByName()
@@ -663,6 +756,18 @@ public sealed class Qwen4TextPathTests : IDisposable
         {
             if (!File.Exists(TinyGgufPath()))
                 Skip = "SKIPPED: tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is not in the repository.";
+        }
+    }
+
+    /// <summary>As <see cref="Qwen4TinyFactAttribute"/>, and also skipped, never passed, without a usable CUDA device.</summary>
+    private sealed class Qwen4TinyCudaFactAttribute : FactAttribute
+    {
+        public Qwen4TinyCudaFactAttribute()
+        {
+            if (!File.Exists(TinyGgufPath()))
+                Skip = "SKIPPED: tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is not in the repository.";
+            else if (GpuDevices.CudaFailure is { } failure)
+                Skip = $"SKIPPED: no usable CUDA device ({failure}).";
         }
     }
 
@@ -767,14 +872,14 @@ public sealed class Qwen4TextPathTests : IDisposable
 
     /// <summary>Writes a one-block Qwen3-VL mmproj (<c>qwen3vl_merger</c>, hidden 32, patch 16, merge 2) projecting to <paramref name="projection"/>,
     /// with small deterministic weights. Shapes are the real mmproj's in row-major order (the writer reverses them into the ggml header).</summary>
-    internal static void WriteTinyMmproj(string path, int projection)
+    internal static void WriteTinyMmproj(string path, int projection, string projectorType = "qwen3vl_merger")
     {
         const int H = 32, Inter = 64, Patch = 16, Merge = 2, Grid = 8;
         int mergeDim = H * Merge * Merge;
         Random rng = new(11);
         using GgufWriter writer = new(path);
         writer.SetMetadata("general.architecture", "clip");
-        writer.SetMetadata("clip.projector_type", "qwen3vl_merger");
+        writer.SetMetadata("clip.projector_type", projectorType);
         writer.SetMetadata("clip.has_vision_encoder", true);
         writer.SetMetadata("clip.vision.embedding_length", (uint)H);
         writer.SetMetadata("clip.vision.block_count", 1u);

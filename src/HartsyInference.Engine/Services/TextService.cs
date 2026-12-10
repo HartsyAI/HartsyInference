@@ -1133,9 +1133,8 @@ public sealed partial class TextService : ITextService, IDisposable
             Qwen3VlEncoder vision = (Qwen3VlEncoder)slot.SpliceVision!;
             bool thinking = request.EnableThinking ?? false;
             using Tensor px = vision.PreprocessImage(image.Rgb, image.Width, image.Height);
-            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, vision, vision.PatchSize, vision.Merge, slot.Backend!)
-                .Generate(px, Qwen4VisionMessages(request), thinking, maxTokens, sampling, cancel);
-            reasoningOpen = thinking;
+            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, vision, slot.Backend!)
+                .Generate(px, Qwen4VisionMessages(request), thinking, maxTokens, sampling, out reasoningOpen, cancel);
         }
         else if (slot.SsmModel is not null)
         {
@@ -2855,7 +2854,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>What the model at <paramref name="localPath"/> takes besides text, from its file or folder alone (nothing is loaded and
     /// no device is touched). A GGUF is read by its header; a Hugging Face checkpoint folder by its <c>config.json</c>. A MOSS-VL
     /// model (<c>moss_vl</c>) takes images, video and live sessions with no sidecar; any other GGUF takes images when a sidecar
-    /// <c>mmproj</c> sits beside it (<see cref="FindMmproj"/>). A Kimi K3.1 folder takes images when its vision tower checks out from its files
+    /// <c>mmproj</c> sits beside it (<see cref="FindMmproj"/>), a Qwen3-VL one for an SSM backbone. A Kimi K3.1 folder takes images when its vision tower checks out from its files
     /// (<see cref="KimiVisionInput.RefusalFromFiles"/>). A missing, unreadable or unknown path is
     /// <see cref="TextInputCapabilities.None"/>; this never throws.</summary>
     public static TextInputCapabilities InputCapabilities(string? localPath)
@@ -2876,9 +2875,13 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             if (!File.Exists(localPath) || !localPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
                 return TextInputCapabilities.None;
-            if (PeekArchitecture(localPath) == LLM.Models.MossVl.MossVlConfig.ModelType)
+            string architecture = PeekArchitecture(localPath);
+            if (architecture == LLM.Models.MossVl.MossVlConfig.ModelType)
                 return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
-            return new TextInputCapabilities(Images: FindMmproj(localPath) is not null, Video: false, RealtimeSession: false);
+            // The SSM backbones load only a Qwen3-VL tower (LoadVisionInto), so another projector leaves them text-only.
+            string? mmproj = FindMmproj(localPath);
+            bool images = mmproj is not null && (!SsmLanguageModel.IsSsmArchitecture(architecture) || IsQwen3Vl(mmproj));
+            return new TextInputCapabilities(Images: images, Video: false, RealtimeSession: false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
