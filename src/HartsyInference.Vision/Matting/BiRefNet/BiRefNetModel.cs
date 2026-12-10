@@ -25,7 +25,8 @@ internal sealed class BiRefNetModel : IDisposable
     }
 
     /// <summary>Maps a normalized <c>[1,3,H,W]</c> image (H and W multiples of 32) to logits <c>[1,1,H,W]</c>.</summary>
-    public Tensor Forward(IBackend backend, Tensor image)
+    /// <param name="tap">Receives each stage's output by the reference dump's name; the tensor is only valid during the call.</param>
+    public Tensor Forward(IBackend backend, Tensor image, Action<string, Tensor>? tap = null)
     {
         int h = (int)image.Shape[2], w = (int)image.Shape[3];
         if (h % 32 != 0 || w % 32 != 0)
@@ -35,6 +36,11 @@ internal sealed class BiRefNetModel : IDisposable
         Tensor half = BiRefNetOps.Resize(backend, image, h / 2, w / 2);
         Tensor[] small = _backbone.Forward(backend, half);
         half.Dispose();
+        for (int s = 0; tap is not null && s < 4; s++)
+        {
+            tap($"bb_full_{s}", full[s]);
+            tap($"bb_half_{s}", small[s]);
+        }
 
         Tensor[] stages = new Tensor[4];
         for (int s = 0; s < 4; s++)
@@ -54,8 +60,9 @@ internal sealed class BiRefNetModel : IDisposable
 
         Tensor squeezed = _squeeze.Forward(backend, context);
         context.Dispose();
+        tap?.Invoke("squeeze_out", squeezed);
 
-        Tensor logits = _decoder.Forward(backend, image, stages[0], stages[1], stages[2], squeezed);
+        Tensor logits = _decoder.Forward(backend, image, stages[0], stages[1], stages[2], squeezed, tap);
         squeezed.Dispose();
         stages[0].Dispose(); stages[1].Dispose(); stages[2].Dispose();
         return logits;

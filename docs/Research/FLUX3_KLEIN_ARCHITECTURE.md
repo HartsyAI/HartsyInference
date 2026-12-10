@@ -1,0 +1,180 @@
+# FLUX.3 Image Klein
+
+Black Forest Labs' open-weights FLUX.3 image model (released 2026-10-15), about 5.6B parameters: text-to-image,
+instruction editing with up to 10 reference images, and native layout boxes, in one set of weights.
+
+**State on 2026-12-09.** The port landed in PRs #424 and #441. It has never run on real weights. Its tests, parity
+fixture and this document were deleted in `e9474bb06` ("clean house") and are restored here. BFL's reference code,
+diffusers' pipeline and the released repositories appeared after the port, so the next section compares the engine with them.
+
+## Gap analysis (2026-12-09)
+
+Read from BFL's code (`black-forest-labs/flux-3-image-klein` on GitHub, bfc8889, Apache-2.0), ComfyUI 9d1abc0, diffusers
+7db8167 and the model cards. Nothing in this section has been run on real weights.
+
+### What matches
+
+BFL's own `dit.py`, loaded with the tiny fixture's weights, gives the fixture's velocities: max |Δ| 7.9e-6 guided, 7.6e-6
+with two references, 9.5e-6 flow map (`tests/python-reference/dump_flux3_bfl_reference.py`, CPU F32). By reading, the position
+ids, the flow-map target, the eight encoder taps, the prompt template, the padding to 80 and the padding rows' rotary position
+agree too.
+
+### What differs
+
+| # | Subject | BFL | Engine | Plan |
+|---|---|---|---|---|
+| 1 | Schedule shift | 16.0 since 2026-10-17 (62e90b9, "minor inference param change"); 6.93 at release | 6.93, as ComfyUI and diffusers still have | Real-weight A/B, then pick the default; a request's sigma shift already overrides it |
+| 2 | Base defaults | 50 steps; CFG 4 in the code and README, 3.5 on the card | 25 steps, CFG 3.5 (ComfyUI template) | Decide with the A/B in row 1 |
+| 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | Port `reference_canvas` and `prepare_reference` |
+| 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | Port `prepare_multi_reference` |
+| 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | Extend `LayoutPromptBuilder` |
+| 6 | Prompt upsampler | On by default; BFL says not to use the model without it | None; prompts go in as typed | Own phase, below |
+| 7 | VAE BatchNorm epsilon | 1e-4 (also ComfyUI and diffusers) | 1e-5 | One-line fix. About 1.5e-5 relative with the real statistics, so not visible |
+| 8 | Low VRAM | n/a | The DiT is all-resident; it is not an `IStreamableDenoiser` | Block streaming through `BlockStreamingScope` |
+| 9 | Weight layouts | Root single file, `transformer/` diffusers shards, `variants/fp8r`, `variants/nvfp4` | Diffusers names are refused by the converter; `fp8r` is refused because its `weight_scale` has one value per row | Map diffusers names through `Flux3KeyNames`; fold per-row FP8 scales |
+| 10 | Catalog and names | "Klein" is the distilled build and "Klein Base" the undistilled one; files are `flux3-image-klein[-base]-*` | "FLUX.3 Klein" is the undistilled build; no transformer asset; comments name `_sd_` files | Rename, add catalog entries |
+| 11 | Timestep dtype | Times are held and embedded in BF16 | F32 | Keep. It explains part of any real-weight difference |
+| 12 | Noise | Drawn as `[tokens, 128]`, rounded to BF16 | Drawn as `[1, 128, H, W]` | Parity runs feed saved noise; equal seeds do not mean equal noise |
+| 13 | Prompt guide | n/a | The recipe points at `docs/prompting/flux-3.md`; the repo has no `docs/prompting` folder | Affects every recipe; reported, not fixed here |
+
+### Difference from the Flux.2 Klein route
+
+Only the VAE and its latent packing are shared. FLUX.3 has its own parallel attention and SwiGLU block with one gate, separate
+early stacks for image, references and text, per-span modulation in the joint stack, a Qwen3-VL-4B encoder with eight taps,
+references told apart on the `l` axis (Flux.2 uses the `t` axis) and a flow-map distilled build. It is therefore the `flux3`
+family and not a `Flux2Variants` entry.
+
+### Licence and gating
+
+FLUX Kommunity License v1.0. Non-commercial use is free. A "Qualifying User" (under US$5M gross annualized revenue, affiliates
+included) may also use outputs commercially and run the model in production to make them, with content filters or output review
+and the AI disclosure the law requires (2.a, 2.e). The text does not plainly grant offering the model itself as a paid service;
+check with BFL before hosting it commercially. Copies may be redistributed under the same licence with the attribution notice
+(3.a, 3.b).
+
+`flux-3-image-klein`, `-base` and `-comfy` are gated (automatic approval after agreeing). There is no Comfy-Org repack. The
+upsampler `flux-3-image-klein-pup` is ungated and Apache-2.0.
+
+### Files and the RTX 3060
+
+| File (`flux-3-image-klein-comfy`) | Size |
+|---|---|
+| `diffusion_models/flux3-image-klein[-base]-bf16.safetensors` | 11.1 GB |
+| `diffusion_models/flux3-image-klein[-base]-int8-convrot.safetensors` | 5.8 GB |
+| `diffusion_models/flux3-image-klein[-base]-nvfp4.safetensors` | 5.3 GB |
+| `text_encoders/qwen3vl_4b_bf16.safetensors`, `_int8_convrot` | 8.9, 4.9 GB |
+| `text_encoders/qwen3.5_9b_flux3_prompt_upsampler_bf16`, `_int8_convrot`, `_w4a8` | 18.8, 9.7, 6.7 GB |
+| `vae/flux2-vae.safetensors` | 0.3 GB |
+
+Expected on 12 GB, from file sizes only: the int8 and NVFP4 transformers fit resident, and the BF16 one needs the block
+streaming of row 8. The encoder is freed before the transformer loads. BFL says the int8 files run on 8 GB cards in ComfyUI.
+
+### Prompt upsampler
+
+A Qwen3.5-9B vision-language fine-tune. It turns the request, with the references when editing, into the full caption the model
+was trained on. Greedy, thinking off, at most 3584 tokens, presence penalty 1.5 for text-to-image and 0 for editing. Four
+system prompts (`t2i`, `i2i`, `t2i_bbox`, `i2i_bbox`) ship as `system_prompts.json`. Boxes are locked: `bbox.reconcile` puts the
+caller's rows back over the answer. The engine already has the Qwen3.5 trunk and vision tower (`Qwen35Model`,
+`Qwen35VlGenerator`). BFL's `examples/*/*.json` hold finished captions with seeds and images, so generations can be checked
+before the upsampler exists.
+
+### Other FLUX 3 open weights
+
+On 2026-12-09 BFL's Hugging Face page lists no FLUX 3 Dev or other larger FLUX 3 image model. Its other FLUX 3 releases are the
+`flux-3-action-*` robot models; `flung-8b` (2026-12-04) is a language model.
+
+### Plan
+
+| PR | Content | Rough lines |
+|---|---|---|
+| 1 | Restore the tests, fixture and this document; BFL cross-check | 1,700, nearly all restored |
+| 2 | Rows 3, 4, 5, 7, 9 and 10 | 700 |
+| 3 | Row 8, block streaming | 300 |
+| 4 | Prompt upsampler in the service, CLI and API | 900 |
+| 5 | Real weights: layer diff, shift A/B, 1024 px text-to-image and edits with speed and peak VRAM; docs, lists, changelog | 200 |
+
+## Sources of the original port (snapshot 2026-10-15)
+
+- Model code: ComfyUI `comfy/ldm/flux3/model.py`, detection `comfy/model_detection.py` (FLUX.3 block),
+  `supported_models.py` `Flux3` (shift), `text_encoders/flux.py` `Flux3Tokenizer`/`Flux3Qwen3VL`, `nodes_flux.py`
+  `Flux3LayoutPrompt`, `nodes_edit_model.py` `ReferenceMultiLatent` — ComfyUI a5e95e6.
+- Diffusers port: `transformer_flux3.py` and `convert_flux3_transformer_checkpoint_to_diffusers` in
+  `loaders/single_file_utils.py` (diffusers 7ecb1e1, "Flux3 image", 2026-10-15). Used for the diffusers module names
+  LoRA trainers emit; the parity reference stays ComfyUI's module, which loads the released files as they are.
+- LoRA: SimpleTuner `scripts/extract_peft_lora.py` (a0e7ffa), which wrote
+  `terminusresearch/flux-3-klein-image-distilled-lora-extract`; ComfyUI `comfy/lora.py` `Flux3` key map.
+- Usage and files: ComfyUI docs `tutorials/flux/flux-3-klein.mdx` (Comfy-Org/docs b800c73) and the
+  `image_flux3_klein_*` workflow templates (Comfy-Org/workflow_templates).
+- SwarmUI 967f005: class `flux.3-klein` (compat `flux-3-klein`), Flux.2 VAE, `qwen3vl_4b.safetensors` text encoder,
+  sigma shift sent to `ModelSamplingFlux` as both `max_shift` and `base_shift`.
+- Weights: gated `black-forest-labs/flux-3-image-klein-comfy` (FLUX Kommunity License). Files named in the docs:
+  `flux3_image_klein_int8_convrot.safetensors` (full), `flux3_image_klein_sd_int8_convrot.safetensors`
+  (step-distilled), bf16 and nvfp4 versions of both, `qwen3vl_4b_int8_convrot.safetensors`, `flux2-vae.safetensors`,
+  and an optional `qwen3.5_9b_flux3_prompt_upsampler_int8_convrot.safetensors`. Repository layout and hashes are
+  unread (gated).
+
+## Architecture
+
+- Latent: Flux.2 VAE (32 channels, BatchNorm stats on the 2×2-patchified 128 channels), /16 per token.
+- Text: Qwen3-VL-4B text tower, hidden states `[4, 8, 12, 16, 20, 24, 28, 32]` in HF `hidden_states` indexing
+  (ComfyUI captures before layer i), no final norm, concatenated tap-major to 20480. Template
+  `<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n` with no think block and no system turn, right-padded
+  with 151643 to a multiple of 80.
+- DiT: hidden from `attn_out` rows, heads = hidden / 128, every Linear bias-free. One block type everywhere: no-affine
+  LayerNorm under a single adaLN `(shift, scale, gate)`, then Q/K/V (or fused `qkv`) and `mlp_in` off the same input,
+  Q/K RMSNorm + RoPE, `x += gate·(attn_out(attn) + mlp_out(silu(gate_half)·up_half))`, `mlp_in` = `[gate | up]`,
+  MLP ratio 3.0.
+- Streams: `content_mode_blocks.{image,image_cond}` and `txt_mode_blocks` (depth each, own modulation from
+  `early_stream_modulations`), then `single_blocks` over `[image, references, text]` where each span takes its own
+  `single_stream_modulations` row. Image rows use t; references and text use t = 0, so their early stacks depend on
+  the conditioning alone.
+- RoPE: 4 axes × 32, θ 10000, Flux pairwise rotation. Ids `(t, row, col, l)`: image `(0, 0.5·r, 0.5·c, 0)`,
+  reference k `(0, 0.5·r, 0.5·c, −1−k)`, text i `(0, 0, 0, i)`.
+- Time: `time_in` MLPEmbedder over the 256-wide sinusoid of 1000·σ (cos first). Final layer: Flux `LastLayer`,
+  `[shift, scale]` order.
+- Step-distilled build = flow map: `ref_time_in` embeds the sigma the step jumps to and adds it to every time vector,
+  so the conditioning streams are per step. The target is the entry after the one nearest the current sigma in
+  `sample_sigmas`, the schedule the sampler actually runs (re-spaced or not), for sub-step evaluations too.
+
+## Sampling
+
+- Static flow-match shift mu = ln(6.93) (`shift 1.93586`), no resolution dependence.
+- Templates: full 25 steps, CFG 3.5, euler/simple (try 50 for quality); distilled 15–16 steps (4–16), CFG 1,
+  euler or er_sde with simple.
+- CFG runs cond and uncond separately: prompts are not padded to a common length.
+- References: `ReferenceMultiLatent` rescales each image to about 1 MP (Lanczos, aspect kept), VAE-encodes (centre
+  crop to /16), BN-normalizes, and appends the latents to BOTH conditionings. Prompts address them as
+  `<ref_image_0>`, `<ref_image_1>`, …. BFL's own pipeline keeps references at native size up to about 16 MP.
+- Layout: `Flux3LayoutPrompt` appends `prompt.rstrip() + " " + json.dumps(rows, ensure_ascii=False)` with rows
+  `{"id": "obj_N", "bbox": [ymin, xmin, ymax, xmax], "desc"}` on a 0–1000 grid (Python `round`), cited as `<obj_N>`.
+
+## Traps
+
+- Padding is masked as keys in the text encoder, and padding rows take rotary position 1 (transformers 4.57's
+  `cumsum(mask) − 1` masked to 1). The DiT attends to those padding rows, so their values matter.
+- ComfyUI's attention mask ends at the first 151643 in the sequence, real or padding.
+- The inference branches of `QKNorm` and `modulated_norm` are comfy_kitchen fusions (`rms_rope`, `adaln`) of the
+  plain-torch training branches; the reference dump uses the plain branches.
+
+## LoRA
+
+- Spellings in circulation: diffusers/PEFT under `transformer.` (`transformer.mode_blocks.image.0.attn.to_q.lora_A.weight`,
+  SimpleTuner), BFL names under `diffusion_model.` (ComfyUI's generic map), and kohya `lora_unet_` with underscores.
+  `Flux3KeyNames` holds the diffusers↔BFL table: `x_embedders`→`emb_in`, `context_embedder`→`txt_in`,
+  `mode_blocks`→`content_mode_blocks`, `single_transformer_blocks`→`single_blocks`, `attn.to_{q,k,v}`→`{q,k,v}_proj`,
+  `attn.to_out.0`→`attn_out`, `ff.linear_{in,out}`→`mlp_{in,out}`, modulation `.linear`→`.lin`,
+  `timestep_embedder`/`target_timestep_embedder`→`time_in`/`ref_time_in`, `proj_out`→`final_layer.image.linear`.
+- Diffusers' `norm_out.linear` holds `[scale | shift]` rows; the BFL `final_layer.image.adaLN_modulation.1` holds
+  `[shift | scale]`. A LoRA up matrix on it is reordered before merging.
+- ComfyUI addresses the halves of a fused `qkv` as `q_proj`/`k_proj`/`v_proj`. The engine always loads them split, so
+  an adapter on `qkv` itself is cut into row thirds instead.
+- The SimpleTuner extract is SVD over the weights both checkpoints share, so `ref_time_in` is not in it (default
+  targets `to_q`, `to_k`, `to_v`, `to_out.0`). Applied to the full build it approximates the distilled weights on the
+  guided path; the steps and CFG are the user's to set. ComfyUI a5e95e6 does not map that extract's diffusers names
+  for FLUX.3.
+
+## Engine mapping
+
+Family id `flux3`; variants `base` and `distilled` (structural on `ref_time_in`). Open items are in the gap analysis above.
+Two from the original port are still unchecked: the nvfp4 128-row tile alignment of a fused `qkv`, and Lanczos against the
+engine's antialiased bicubic for reference resizing.
