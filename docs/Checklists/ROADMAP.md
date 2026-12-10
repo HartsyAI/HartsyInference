@@ -131,7 +131,8 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
 - [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
   camera solve, a splat rasteriser, 3DGS training, guided rings 2 to 4 and the Stage 2 polish are not ported
-  ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)).
+  ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)). On hold: the DA3 camera-pose check failed on 2026-12-09
+  ([plan and result](../Research/H3_SPLAT_HALF_PLAN.md)).
 - [ ] Pixel-space tiled VAE encode: reproduce the documented BF16 CUDA crash at 1536² SDXL img2img.
   VaeTiledEncoder exists but production wiring was reverted; a source-only dtype fix is not a working feature.
 
