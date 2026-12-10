@@ -1,11 +1,20 @@
+using HartsyInference.Core.Configuration;
+
 namespace HartsyInference.Cuda;
 
 // Gated-DeltaNet prefill kernels (Kernels/lm/ssm_prefill_f32.cu): conv + split, per-head L2 norm, carry update,
 // the row-parallel delta-rule scan and the gated norm, for a whole token sequence.
 public sealed partial class CudaKernels
 {
-    /// <summary>State rows (warps) per block of the delta scan.</summary>
+    /// <summary>State rows (warps) per block of the row-per-warp delta scan (<c>numerics.ssmScanStaged=false</c>).</summary>
     private const uint SsmScanRowsPerBlock = 4;
+
+    /// <summary>State rows (half-warps) per 256-thread block of the staged delta scan, and the tokens it stages at a time
+    /// (SSM_SCAN_ROWS and SSM_SCAN_CHUNK in ssm_prefill_f32.cu).</summary>
+    private const uint SsmScanStagedRows = 16, SsmScanChunk = 16;
+
+    /// <summary>Shared bytes of the staged scan: the chunk's k and q rows, its v and readout per row, and three per-token values.</summary>
+    private static uint SsmScanSharedBytes(int sk) => (uint)((2 * SsmScanChunk * sk + 2 * SsmScanChunk * SsmScanStagedRows + 3 * SsmScanChunk) * sizeof(float));
 
     /// <summary>Rows (warps) per block of the row-wise L2 and gated norms.</summary>
     private const uint SsmRowsPerBlock = 8;
@@ -14,7 +23,7 @@ public sealed partial class CudaKernels
     public const int SsmPrefillMaxKeyDim = 256;
 
     private CudaModule? _ssmPrefillModule;
-    private nint _ssmConvSplitPrefill, _ssmL2NormRows, _ssmConvHistoryUpdate, _ssmDeltaPrefill, _ssmGatedNormPrefill;
+    private nint _ssmConvSplitPrefill, _ssmL2NormRows, _ssmConvHistoryUpdate, _ssmDeltaPrefill, _ssmDeltaPrefillRowWarp, _ssmGatedNormPrefill;
 
     /// <summary>True when ssm_prefill_f32.ptx loaded.</summary>
     public bool HasSsmPrefillKernels => _ssmDeltaPrefill != 0;
@@ -30,6 +39,7 @@ public sealed partial class CudaKernels
         _ssmL2NormRows = _ssmPrefillModule.GetFunction("ssm_l2norm_rows_f32");
         _ssmConvHistoryUpdate = _ssmPrefillModule.GetFunction("ssm_conv_history_update_f32");
         _ssmDeltaPrefill = _ssmPrefillModule.GetFunction("ssm_delta_prefill_f32");
+        _ssmDeltaPrefillRowWarp = _ssmPrefillModule.GetFunction("ssm_delta_prefill_rowwarp_f32");
         _ssmGatedNormPrefill = _ssmPrefillModule.GetFunction("ssm_gated_norm_prefill_f32");
     }
 
@@ -69,9 +79,18 @@ public sealed partial class CudaKernels
         void** scan = stackalloc void*[14];
         scan[0] = &oA; scan[1] = &stA; scan[2] = &qA; scan[3] = &kA; scan[4] = &vA; scan[5] = &alA; scan[6] = &beA;
         scan[7] = &dtA; scan[8] = &saA; scan[9] = &seqA; scan[10] = &hvA; scan[11] = &svA; scan[12] = &skA; scan[13] = &repA;
-        uint gridX = (uint)((sv + SsmScanRowsPerBlock - 1) / SsmScanRowsPerBlock);
-        CudaDriverApi.cuLaunchKernel(_ssmDeltaPrefill, gridX, (uint)hv, 1, 32 * SsmScanRowsPerBlock, 1, 1, 0, stream,
-            (nint)scan, 0).ThrowOnError();
+        if (_ssmDeltaPrefillRowWarp != 0 && !EngineKnobs.SsmScanStaged.Value)
+        {
+            uint gridX = (uint)((sv + SsmScanRowsPerBlock - 1) / SsmScanRowsPerBlock);
+            CudaDriverApi.cuLaunchKernel(_ssmDeltaPrefillRowWarp, gridX, (uint)hv, 1, 32 * SsmScanRowsPerBlock, 1, 1, 0, stream,
+                (nint)scan, 0).ThrowOnError();
+        }
+        else
+        {
+            uint gridX = (uint)((sv + SsmScanStagedRows - 1) / SsmScanStagedRows);
+            CudaDriverApi.cuLaunchKernel(_ssmDeltaPrefill, gridX, (uint)hv, 1, 256, 1, 1, SsmScanSharedBytes(sk), stream,
+                (nint)scan, 0).ThrowOnError();
+        }
         ulong zA = z, nwA = normW;
         uint rowsA = (uint)(seq * hv);
         float epsA = eps;
