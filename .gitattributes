@@ -10,3 +10,6 @@ benchmarks/attention/cases/*.json -text
 src/**/NOTICE text eol=lf
 src/**/*LICENSE*.txt text eol=lf
 src/**/*-HEADER-*.txt text eol=lf
+
+# Compiled kernel PTX is generated from Kernels/; GitHub collapses it in diffs.
+src/HartsyInference.Cuda/Ptx/*.ptx linguist-generated=true

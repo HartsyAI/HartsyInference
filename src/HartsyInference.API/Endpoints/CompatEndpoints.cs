@@ -364,8 +364,8 @@ public static class CompatEndpoints
         return new TextRequest
         {
             Messages = [.. req.Messages.Select(m => ToTextMessage(m, imageBudget))],
-            Temperature = req.Temperature ?? 0.7,
-            TopP = req.TopP ?? 0.95,
+            Temperature = req.Temperature,
+            TopP = req.TopP,
             TopK = req.TopK,
             MinP = req.MinP,
             RepetitionPenalty = req.RepetitionPenalty,

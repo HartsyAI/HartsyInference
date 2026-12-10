@@ -31,6 +31,9 @@
 #                 long context, soak), then /admin/memory/free must give the model's memory back
 #   collect       summary.txt (every stage, gate and speed line) and a tarball of the run folder without the logits files
 # Optional, not in `all`:
+#   speed         one GPU: three commits (QWEN4_SPEED_A/B/C) timed on one prompt, B and C teacher-forced on A and compared with it, a stage
+#                 table for C and A, then llama-bench on the same card. The steps are the stages speed-A, speed-B, speed-C, speed-profC,
+#                 speed-profA and speed-llama; speed/summary.txt holds the numbers. QWEN4_SPEED_TOKENS (160), QWEN4_SPEED_PROFILE_FROM (96)
 #   fetch         CPU only (curl, sha256sum): the Q4_K_M files at the pinned revision straight into the models root, then sha256; with
 #                 QWEN4_FETCH_Q8=1 the Q8_0 shards too. Run it on a cheap pod with QWEN4_MODELS_DIR on the volume
 #   hf-reference  QWEN4_HF=bf16|fp8: the Hugging Face release through the pinned transformers, teacher-forced on the same contexts;
@@ -44,7 +47,7 @@
 # set, runs the stages, copies the results to QWEN4_RESULTS_DIR/<run id> when set, then deletes the pod through the pod's own key
 # (Runpod: RUNPOD_POD_ID, runpodctl). After QWEN4_DEADLINE_MIN (360) minutes it does the same whatever is still running. On a Runpod pod
 # it never returns, because a container whose command exits is restarted and would run everything again; it keeps retrying the
-# delete instead. QWEN4_DELETE_POD=0 keeps the pod.
+# delete instead. QWEN4_DELETE_POD=0 keeps the pod. QWEN4_LINGER_MIN (0) waits that long before the delete, so the status port can be read.
 #
 # Work stays on local disk: the work root QWEN4_WORK_DIR (default ~/qwen4-work) holds the run folder, the models root, llama.cpp and
 # the virtual environment. A Runpod global volume is object storage (no permission bits, no atomic rename, a charge per request), so
@@ -251,7 +254,7 @@ compare() {   # compare <output base> <reference> <candidate> [compare_probe.py 
     local base="$1" ref="$2" cand="$3" status=0
     shift 3
     [[ -f "$ref" && -f "$cand" ]] || { echo "  missing input for $(basename "$base"): ${ref} or ${cand}"; return 1; }
-    python3 "${PYREF}/compare_probe.py" "$ref" "$cand" "$@" --out "${base}.json" > "${base}.txt" 2>&1 || status=$?
+    python3 "${PYREF_COMPARE:-${PYREF}/compare_probe.py}" "$ref" "$cand" "$@" --out "${base}.json" > "${base}.txt" 2>&1 || status=$?
     [[ -f "${base}.json" ]] || { echo "  $(basename "$base"): compare_probe.py wrote nothing; see ${base}.txt"; return 1; }
     local line
     line="$(json_get "${base}.json" '"\t".join(str(x) for x in (d["steps_compared"], d["top1_agreement_excluding_ties"], d["flips"], d["near_ties"], d["mean_kl"], d["max_kl"], d["kl_kind"], d["first_argmax_difference"], "; ".join(d["gate_failures"]) or "ok"))')"
@@ -514,11 +517,10 @@ stage_gpu_lane() {
     echo "gpu lane ok on ${count} GPU(s)"
 }
 
-stage_llama() {
-    require_cmd git cmake nvcc curl python3
-    require_gguf
-    local dir
-    dir="$(stage_dir llama)"
+# Clones llama.cpp, checks out QWEN4_LLAMA_REF and builds the given targets; the logs go to <dir>.
+llama_build() {   # llama_build <dir> <target> [target ...]
+    local dir="$1"
+    shift
     if [[ ! -d "${LLAMA_DIR}/.git" ]]; then git clone https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"; fi
     # The ref as the remote has it now, so a rerun on any branch builds its latest commit; an abbreviated commit id cannot be
     # fetched by name, so it falls back to a full fetch.
@@ -531,8 +533,16 @@ stage_llama() {
     git -C "$LLAMA_DIR" log -1 --format='%H %cs %s' | tee "${dir}/llama_commit.txt"
     cmake -S "$LLAMA_DIR" -B "${LLAMA_DIR}/build" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native \
         -DLLAMA_CURL=OFF > "${dir}/cmake.log" 2>&1 || fail "llama.cpp configure failed; see ${dir}/cmake.log"
-    cmake --build "${LLAMA_DIR}/build" -j "$(nproc)" --target llama-server llama-bench > "${dir}/build.log" 2>&1 \
+    cmake --build "${LLAMA_DIR}/build" -j "$(nproc)" --target "$@" > "${dir}/build.log" 2>&1 \
         || fail "llama.cpp build failed; see ${dir}/build.log"
+}
+
+stage_llama() {
+    require_cmd git cmake nvcc curl python3
+    require_gguf
+    local dir
+    dir="$(stage_dir llama)"
+    llama_build "$dir" llama-server llama-bench
     llama_placement "$(manifest_bytes "$Q4_FILES")"
     llama_references "$GGUF" "$dir" "q4"
     echo "llama-bench (${LLAMA_WHERE}):"
@@ -872,6 +882,147 @@ stage_q8() {
     [[ "$failed" -eq 0 ]] || fail "${failed} Q8_0 check(s) failed; see ${dir}"
 }
 
+# ----------------------------------------------------------------------------------------------- speed: three commits
+# Times three commits of the engine (QWEN4_SPEED_A/B/C) on one GPU with the same prompt, then llama.cpp's llama-bench on the same card.
+# Each commit is its own git worktree, so the running script file is never replaced under bash. Runs B and C are teacher-forced on A's
+# tokens and compared with it; two profiled runs give the stage tables. Every step rewrites speed/summary.txt, which collect includes.
+SPEED_SHA_A="${QWEN4_SPEED_A:-5e765da65}"
+SPEED_SHA_B="${QWEN4_SPEED_B:-c401d46a3}"
+SPEED_SHA_C="${QWEN4_SPEED_C:-HEAD}"   # the checked-out branch head; its hash is in speed/C_*.commit.txt
+SPEED_STEPS="${QWEN4_SPEED_TOKENS:-160}"
+SPEED_PROFILE_FROM="${QWEN4_SPEED_PROFILE_FROM:-96}"
+SPEED_IDS="248045,8678,198,24342,286,4879,369,716,310,1496,13,248046,198,248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,361,26003,29,248046,198,248045,74455,198,248068"
+
+speed_summarize() {   # speed_summarize: rewrites speed/summary.txt from every probe JSON, stage table and comparison there
+    local dir
+    dir="$(stage_dir speed)"
+    python3 - "$dir" "$SPEED_PROFILE_FROM" > "${dir}/summary.txt" <<'PY'
+import glob, json, os, re, sys
+d, profile_from = sys.argv[1], int(sys.argv[2])
+def mean(xs): return sum(xs) / len(xs) if xs else float("nan")
+def text(name):
+    path = os.path.join(d, name)
+    return open(path, encoding="utf-8").read().strip() if os.path.exists(path) else ""
+for path in sorted(glob.glob(os.path.join(d, "*.json"))):
+    tag = os.path.basename(path)[:-5]
+    try:
+        r = json.load(open(path, encoding="utf-8"))
+    except ValueError:
+        continue
+    if "load_ms" not in r:
+        continue
+    ms = [s["ms"] for s in r["steps"]]
+    placement = r.get("placement") or {}
+    print(f"== {tag}: {r['new_tokens']} steps, forced from {r.get('forced_from')}, knobs {r.get('knobs')}")
+    print(f"   ms/token steps 1-31 {mean(ms[1:32]):.1f}, steps 96-159 {mean(ms[96:160]):.1f}, all decode {r.get('ms_per_token') or float('nan'):.1f}; "
+          f"prefill {r['prefill_ms']:.0f} ms ({r['prompt_tokens']} tokens); load {r['load_ms'] / 1000:.1f} s")
+    print(f"   placement {placement.get('mode')}, expert budget {placement.get('expert_budget_bytes', 0) / 1048576:.0f} MiB, "
+          f"offload rows {len(r.get('offload') or [])}; {text(tag + '.peak.txt')}; stage peak MiB {r.get('stage_peak_used_mib')}")
+    for o in r.get("offload") or []:
+        print(f"   offload: {o['description']} (resident {o['resident_rows']}, streamed {o['streamed_rows']}, host {o['host_rows']})")
+    print(f"   first decoded ids {r['decoded_ids'][:16]}")
+for path in sorted(glob.glob(os.path.join(d, "*.stages.tsv"))):
+    body = open(path, encoding="utf-8").read()
+    m = re.search(r"over the (\d+) step", body)
+    n = int(m.group(1)) if m else 0
+    print(f"== stage table {os.path.basename(path)[:-11]} ({n} steps from step {profile_from}; the scopes sync, so slower than unprofiled)")
+    print("   stage\tcalls\ttotal_ms\tms_per_token")
+    for line in body.splitlines():
+        f = line.split("\t")
+        if len(f) == 3 and re.fullmatch(r"\d+", f[1]) and re.fullmatch(r"[\d.]+", f[2]):
+            print(f"   {f[0]}\t{f[1]}\t{f[2]}\t{float(f[2]) / n:.2f}" if n else f"   {line}")
+if text("results.tsv"):
+    print("== comparisons (name, steps, top-1 excl. ties, flips, near-ties, mean KL, max KL, KL kind, first argmax split, gates)")
+    print(text("results.tsv"))
+for name in ("llama_flags.txt", "llama_bench.md"):
+    if text(name):
+        print(f"== {name}")
+        print(text(name))
+PY
+}
+
+speed_tree() {   # speed_tree <A|B|C>: the commit as its own worktree with the engine tests built; prints the folder
+    local var="SPEED_SHA_$1" tree
+    tree="${DEFAULT_ROOT}/speed-$1"
+    [[ -d "$tree" ]] || git -C "$REPO_ROOT" worktree add --detach "$tree" "${!var}" >&2 || return 1
+    if [[ ! -f "${tree}/.speed_built" ]]; then
+        dotnet build "${tree}/tests/HartsyInference.Engine.Tests" -c Release -f net10.0 -nologo -v q > "${RUN_DIR}/speed/build_$1.log" 2>&1 || return 1
+        touch "${tree}/.speed_built"
+    fi
+    echo "$tree"
+}
+
+speed_probe() {   # speed_probe <tag> <A|B|C> [VAR=value ...]: one cached greedy probe of that commit; the logits stay beside the JSON
+    local tag="$1" key="$2" dir tree status=0
+    shift 2
+    require_gguf
+    dir="$(stage_dir speed)"
+    tree="$(speed_tree "$key")" || fail "building commit ${key} failed; see ${dir}/build_${key}.log"
+    echo "commit ${key}: $(git -C "$tree" log -1 --format='%h %s')" | tee "${dir}/${tag}.commit.txt"
+    # A container's memory cgroup counts the page cache of the model file the last run read, and the engine's host-RAM check reads the
+    # cgroup's headroom, so the cached pages of the model files are dropped before each load.
+    python3 -c 'import os, sys
+for n in os.listdir(sys.argv[1]):
+    fd = os.open(os.path.join(sys.argv[1], n), os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$(dirname "$GGUF")"
+    start_vram "${dir}/${tag}.vram.csv"
+    ( REPO_ROOT="$tree"; probe_run "${dir}/${tag}" QWEN4_TOKENS="$SPEED_STEPS" QWEN4_DECODE=cached "$@" ) || status=$?
+    echo "peak VRAM $(peak_vram "${dir}/${tag}.vram.csv")" > "${dir}/${tag}.peak.txt"
+    speed_summarize
+    [[ "$status" -eq 0 ]] || fail "the probe ${tag} failed; see ${dir}/${tag}.log"
+}
+
+speed_tokens() {   # speed_tokens: the variable that gives a run A's tokens, or the fixed prompt when A did not finish
+    if [[ -f "${RUN_DIR}/speed/A_greedy.json" ]]; then echo "QWEN4_FORCE_FROM=${RUN_DIR}/speed/A_greedy.json"; else echo "QWEN4_IDS=${SPEED_IDS}"; fi
+}
+
+speed_compare() {   # speed_compare <B|C>: the run against A, full-vocabulary KL
+    local dir="${RUN_DIR}/speed" key="$1"
+    [[ -f "${dir}/A_greedy.f32" ]] || fail "no run A to compare ${key} with"
+    # Without numpy (not installed on this pod on purpose), the stdlib script gives the same full-vocabulary result.
+    if ! python3 -c 'import numpy' 2>/dev/null; then PYREF_COMPARE="${PYREF}/compare_logits_stdlib.py"; else PYREF_COMPARE="${PYREF}/compare_probe.py"; fi
+    PYREF_COMPARE="$PYREF_COMPARE" compare "${dir}/${key}_vs_A" "${dir}/A_greedy.json" "${dir}/${key}_forced.json" \
+        --ref-logits "${dir}/A_greedy.f32" --cand-logits "${dir}/${key}_forced.f32" || fail "the comparison ${key} vs A failed; see ${dir}/${key}_vs_A.txt"
+    speed_summarize
+}
+
+stage_speed_a() { speed_probe A_greedy A QWEN4_IDS="$SPEED_IDS"; }
+stage_speed_b() { speed_probe B_forced B "$(speed_tokens)"; speed_compare B; }
+stage_speed_c() { speed_probe C_forced C "$(speed_tokens)"; speed_compare C; }
+stage_speed_prof_c() { speed_probe C_profile C "$(speed_tokens)" QWEN4_PROFILE_FROM="$SPEED_PROFILE_FROM" HARTSY_GPU_TEST_KNOBS="diagnostics.stageProfile=true"; }
+stage_speed_prof_a() { speed_probe A_profile A "$(speed_tokens)" QWEN4_PROFILE_FROM="$SPEED_PROFILE_FROM" HARTSY_GPU_TEST_KNOBS="diagnostics.stageProfile=true"; }
+
+# llama.cpp's llama-bench on the one visible card. The model is larger than a 24 GB card, so the experts of some layers stay on the CPU:
+# QWEN4_LLAMA_N_CPU_MOE (a list is tried in order), else 22, then 30 and 38 when the card runs out of memory. The flags used are recorded
+# in llama_flags.txt.
+stage_speed_llama() {
+    require_cmd git cmake nvcc
+    require_gguf
+    local dir n status=1
+    dir="$(stage_dir speed)"
+    llama_build "$dir" llama-bench
+    git -C "$LLAMA_DIR" log -1 --format='llama.cpp %H %cs' > "${dir}/llama_flags.txt"
+    for n in ${QWEN4_LLAMA_N_CPU_MOE:-22 30 38}; do
+        echo "llama-bench -m <Q4_K_M shard 1> -ngl 999 --n-cpu-moe ${n} -p 512 -n 128 -o md (GPU 0 only)" >> "${dir}/llama_flags.txt"
+        if CUDA_VISIBLE_DEVICES=0 timeout 600 "${LLAMA_DIR}/build/bin/llama-bench" -m "$GGUF" -ngl 999 --n-cpu-moe "$n" -p 512 -n 128 -o md \
+            > "${dir}/llama_bench.md" 2> "${dir}/llama_bench.err"; then status=0; break; fi
+        echo "  n-cpu-moe ${n} failed: $(tail -n 2 "${dir}/llama_bench.err" | tr '\n' ' ')" >> "${dir}/llama_flags.txt"
+    done
+    speed_summarize
+    [[ "$status" -eq 0 ]] || fail "llama-bench did not run; see ${dir}/llama_flags.txt"
+}
+
+# The driver: every step in its own process with its own time limit, then collect, whatever failed.
+stage_speed() {
+    mkdir -p "$RUN_DIR"
+    local stage failed=()
+    for stage in ${QWEN4_SPEED_STEPS:-speed-A speed-C speed-profC speed-profA speed-llama speed-B}; do   # QWEN4_SPEED_STEPS: a rerun of some steps
+        run_stage "$stage" || failed+=("$stage")
+    done
+    bash "$SCRIPT" collect || true
+    [[ "${#failed[@]}" -eq 0 ]] || fail "speed step(s) failed: ${failed[*]}"
+    echo "speed run ok"
+}
+
 show_file() {   # show_file <file> [grep pattern]: prints the file under its run-relative name, when it exists
     [[ -f "$1" ]] || return 0
     echo "-- ${1#"${RUN_DIR}"/}"
@@ -903,6 +1054,9 @@ stage_collect() {
         for f in "${RUN_DIR}"/*/peak.txt; do show_file "$f"; done
         show_file "${RUN_DIR}/llama/llama_bench_q4.md" '\|'
         show_file "${RUN_DIR}/q8/llama_bench_q8.md" '\|'
+        echo
+        echo "== speed (three commits)"
+        show_file "${RUN_DIR}/speed/summary.txt"
     } > "$summary" 2>&1
     cat "$summary"
     tar -C "$(dirname "$RUN_DIR")" --exclude='*.f32' -czf "${RUN_DIR}.tar.gz" "$(basename "$RUN_DIR")"
@@ -974,8 +1128,8 @@ delete_pod() {
         runpodctl remove pod "$RUNPOD_POD_ID" > /dev/null 2>&1 && return 0
     fi
     if [[ -n "${RUNPOD_API_KEY:-}" ]]; then
-        curl -fsS -X DELETE -H @<(printf 'Authorization: Bearer %s\n' "$RUNPOD_API_KEY") "https://rest.runpod.io/v1/pods/${RUNPOD_POD_ID}" \
-            > /dev/null 2>&1 && return 0
+        curl -fsS -X POST -H 'Content-Type: application/json' -d '{"action":"terminate"}' -H @<(printf 'Authorization: Bearer %s\n' "$RUNPOD_API_KEY") \
+            "https://api.runpod.io/v2/pods/${RUNPOD_POD_ID}/action" > /dev/null 2>&1 && return 0
     fi
     return 1
 }
@@ -986,6 +1140,11 @@ finish_pod() {
     if [[ -z "${RUNPOD_POD_ID:-}" || "${QWEN4_DELETE_POD:-1}" != 1 ]]; then
         write_status "pod kept (not a Runpod pod, or QWEN4_DELETE_POD=0)"
         return 0
+    fi
+    # A pause before the delete, so an outside reader can fetch the last files from the status port.
+    if [[ "${QWEN4_LINGER_MIN:-0}" -gt 0 ]]; then
+        write_status "pod ${RUNPOD_POD_ID} is deleted in ${QWEN4_LINGER_MIN} min (QWEN4_LINGER_MIN)"
+        sleep $(( QWEN4_LINGER_MIN * 60 ))
     fi
     while true; do
         if delete_pod; then write_status "pod ${RUNPOD_POD_ID} delete requested"; else write_status "pod delete FAILED; retrying in 5 min"; fi
@@ -1046,6 +1205,13 @@ case "${1:-}" in
     offload)      stage_offload ;;
     cli)          stage_cli ;;
     api)          stage_api ;;
+    speed)        stage_speed ;;
+    speed-A)      stage_speed_a ;;
+    speed-B)      stage_speed_b ;;
+    speed-C)      stage_speed_c ;;
+    speed-profC)  stage_speed_prof_c ;;
+    speed-profA)  stage_speed_prof_a ;;
+    speed-llama)  stage_speed_llama ;;
     hf-reference) stage_hf_reference ;;
     q8)           stage_q8 ;;
     collect)      stage_collect ;;
