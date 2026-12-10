@@ -77,6 +77,9 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// <see cref="LowVramMode.ForceOff"/> keeps them all resident. Null (the default) follows the policy.</summary>
     public LowVramMode? StreamingMode { get; set; }
 
+    /// <summary>The DiT, for a parity test that taps its stages.</summary>
+    internal Flux2Transformer Transformer => _transformer;
+
     /// <summary>The blocks the last denoise loop streamed; 0 when it ran fully resident.</summary>
     public int LastStreamedBlocks { get; private set; }
 
