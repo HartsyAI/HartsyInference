@@ -84,6 +84,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
         // 0 profiles the prefill on its own table, then the steps after it.
         int profileFrom = ReadPositive("QWEN4_PROFILE_FROM", 1, allowZero: true);
+        // Rows each step after the prefill feeds (a speculative verify pass is several); the extra rows repeat the step's token, so only the
+        // timing of such a pass is meaningful, not its logits.
+        int stepRows = ReadPositive("QWEN4_STEP_ROWS", 1);
         string? prefillStages = null;
         if (StageProfiler.Enabled) StageProfiler.Counters = HartsyInference.Cuda.DriverCounters.Snapshot;
         List<ProbeStep> records = new(steps);
@@ -95,7 +98,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         {
             model.ResetState();
             // As the generation pipeline does: the sequence's caches are sized for its prompt and steps before the prefill.
-            if (!recompute) model.ReserveContext(input.Prompt.Length, steps, backend);
+            if (!recompute) model.ReserveContext(input.Prompt.Length, steps * stepRows, backend);
             int[] next = input.Prompt;
             for (int step = 0; step < steps; step++)
             {
@@ -131,7 +134,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 decoded.Add(argmax);
                 fed.Add(append);
                 context.Add(append);
-                next = [append];
+                next = [.. Enumerable.Repeat(append, stepRows)];
+                for (int extra = 1; extra < stepRows; extra++) context.Add(append);
             }
         }
         finally
