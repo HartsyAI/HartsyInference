@@ -171,7 +171,7 @@ def bench(args) -> None:
     transformer, _, _, _ = upstream(args.source)
     model = load_small(args, transformer, torch.bfloat16)
     text = torch.randn(1, 512, 4096, device=args.device, dtype=torch.bfloat16)
-    for frames, height, width, videos in ((21, 60, 106, 0), (21, 60, 106, 1), (13, 60, 106, 1)):
+    for frames, height, width, videos in ((5, 34, 60, 0), (9, 44, 80, 1), (21, 60, 106, 0)):
         streams = [model.patch_vae_latent(torch.randn(1, 16, frames, height, width, device=args.device, dtype=torch.bfloat16), i) for i in range(videos + 1)]
         hidden, rope = torch.cat([s[0] for s in streams], dim=1), torch.cat([s[1] for s in streams], dim=2)
         torch.cuda.reset_peak_memory_stats()
