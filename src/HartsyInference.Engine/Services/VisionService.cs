@@ -36,8 +36,8 @@ public sealed class VisionService : IVisionService, IDisposable
     /// <summary>Aux key a caller may set on <see cref="ModelSpec"/> to point at a specific SAM 2 checkpoint.</summary>
     public const string Sam2AuxKey = "sam2-path";
 
-    /// <summary>Catalog id of the BiRefNet matting checkpoint, the only model <see cref="VisionMode.Matting"/> runs.</summary>
-    public const string BiRefNetMattingId = "birefnet-matting";
+    /// <summary>Catalog id of the BiRefNet matting checkpoint.</summary>
+    public const string BiRefNetMattingId = BiRefNetCatalog.MattingId;
 
     /// <summary>Aux key a caller may set on <see cref="ModelSpec"/> to point at a specific Depth Pro 2 focal estimator checkpoint.</summary>
     public const string DepthPro2FocalAuxKey = "focal-path";
@@ -686,14 +686,14 @@ public sealed class VisionService : IVisionService, IDisposable
         };
     }
 
-    /// <summary>RMBG-1.4: foreground cutout composited onto neutral gray-0.5 in <see cref="ImageData.Rgb"/> (what the
+    /// <summary>RMBG-1.4, or BiRefNet when its row is named: foreground cutout composited onto neutral gray-0.5 in <see cref="ImageData.Rgb"/> (what the
     /// image→3D pipelines — TripoSR / Hunyuan3D — expect from their background-removal step) plus the same matte as an
     /// 8-bit <see cref="ImageData.Alpha"/> plane, so a caller that wants a real cutout composites it against whatever
     /// it likes. One forward pass feeds both.</summary>
     private VisionResult BackgroundRemoval(ModelSpec spec, VisionRequest request)
     {
         ImageData image = request.Image;
-        float[] alpha = RmbgAlpha(spec, image);
+        float[] alpha = IsBiRefNet(spec) ? BiRefNetAlpha(spec, image) : RmbgAlpha(spec, image);
         byte[] cutout = RmbgBackgroundRemover.CompositeOnGray(alpha, image.Rgb, image.Width, image.Height);
         return new VisionResult
         {
@@ -733,25 +733,14 @@ public sealed class VisionService : IVisionService, IDisposable
         return new RmbgBackgroundRemover(model).Alpha(Backend, image.Rgb, image.Width, image.Height);
     }
 
-    /// <summary>BiRefNet-matting: the foreground in <see cref="VisionResult.Image"/> with straight alpha (the source RGB
-    /// untouched) and the soft matte as a float map in <see cref="VisionResult.Matte"/>. Wired for the
-    /// <c>birefnet-matting</c> catalog id only; any other matting checkpoint is refused by name.</summary>
+    /// <summary>BiRefNet: the foreground in <see cref="VisionResult.Image"/> with straight alpha (the source RGB untouched) and the
+    /// soft matte as a float map in <see cref="VisionResult.Matte"/>. Any model outside <see cref="BiRefNetCatalog"/> is refused by name.</summary>
     private VisionResult Matting(ModelSpec spec, VisionRequest request)
     {
-        if (spec.Catalog?.Id != BiRefNetMattingId)
+        if (!IsBiRefNet(spec))
             throw NoModelFor(request.Mode, spec);
-        string path = RequirePath(spec, BiRefNetMattingId);
-        BiRefNetMatter matter = GetOrLoad(_birefnetCache, path, () =>
-        {
-            SafeTensorsLoader loader = new SafeTensorsLoader();
-            loader.Load(path);
-            _embedLoaders.Add(loader);
-            BiRefNetMatter m = new BiRefNetMatter();
-            m.LoadWeights(BiRefNetCheckpointConverter.Convert(loader.GetAllTensors()));
-            return m;
-        });
         ImageData image = request.Image;
-        float[] matte = matter.Matte(Backend, image.Rgb, image.Width, image.Height);
+        float[] matte = BiRefNetAlpha(spec, image);
         return new VisionResult
         {
             Image = new ImageData
@@ -763,6 +752,26 @@ public sealed class VisionService : IVisionService, IDisposable
             },
             Matte = new VisionArray(matte, image.Height, image.Width),
         };
+    }
+
+    /// <summary>True when <paramref name="spec"/> names a BiRefNet catalog row.</summary>
+    private static bool IsBiRefNet(ModelSpec spec) =>
+        spec.Catalog?.Id is { } id && BiRefNetCatalog.Ids.Contains(id, StringComparer.Ordinal);
+
+    /// <summary>Loads (or reuses) the BiRefNet checkpoint of <paramref name="spec"/> and runs it: the [0,1] foreground matte at the image's own resolution.</summary>
+    private float[] BiRefNetAlpha(ModelSpec spec, ImageData image)
+    {
+        string path = RequirePath(spec, spec.Catalog?.Id ?? BiRefNetMattingId);
+        BiRefNetMatter matter = GetOrLoad(_birefnetCache, path, () =>
+        {
+            SafeTensorsLoader loader = new SafeTensorsLoader();
+            loader.Load(path);
+            _embedLoaders.Add(loader);
+            BiRefNetMatter m = new BiRefNetMatter();
+            m.LoadWeights(BiRefNetCheckpointConverter.Convert(loader.GetAllTensors()));
+            return m;
+        });
+        return matter.Matte(Backend, image.Rgb, image.Width, image.Height);
     }
 
     /// <summary>Real-ESRGAN: pixel-space super-resolution by the checkpoint's own factor (4 for x4plus / anime6b,
