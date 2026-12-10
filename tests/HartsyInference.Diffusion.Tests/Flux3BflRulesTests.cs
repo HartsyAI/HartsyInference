@@ -103,10 +103,22 @@ public sealed class Flux3BflRulesTests
         Assert.Null(recipe.OutputSizeFrom(denoised));
         Assert.Null(recipe.OutputSizeFrom(new ImageRequest { Prompt = "a cat" }));
 
+        // The service fills each unnamed side from that size, then from the family's.
+        Assert.Equal((1000, 700), Filled(one));
+        Assert.Equal((640, 700), Filled(one with { Width = 640 }));
+        Assert.Equal((640, 480), Filled(one with { Width = 640, Height = 480 }));
+        Assert.Equal((1024, 1024), Filled(denoised));
+
         Assert.Equal((1008, 704, (4, 2, 1000, 700)), CanvasOf(one, 1000, 700));
         Assert.Equal((640, 480, null), CanvasOf(one, 640, 490));
         Assert.Equal((992, 688, null), CanvasOf(two, 992, 688));
         Assert.Equal((992, 688, null), CanvasOf(denoised, 1000, 700));
+
+        (int?, int?) Filled(ImageRequest request)
+        {
+            ImageRequest resolved = recipe.Defaults.Apply(request, recipe.OutputSizeFrom(request));
+            return (resolved.Width, resolved.Height);
+        }
 
         static (int, int, (int, int, int, int)?) CanvasOf(ImageRequest request, int width, int height) =>
             Flux3References.Prepare(Flux3References.Collect(request)).Canvas(request, width, height);
