@@ -201,7 +201,17 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns = null, Action<GenerationProgress>? onProgress = null,
         Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null,
         MiniMaxH3ChainResidency? chainResidency = null, CancellationToken cancel = default,
-        MiniMaxH3StageClock? stages = null)
+        MiniMaxH3StageClock? stages = null) =>
+        Generate(textStates, request, textTagRuns, onProgress, negativeTextStates, negativeTextTagRuns, chainResidency,
+            cancel, stages, latentCarry: null);
+
+    /// <summary>As the public overload; a non-null <paramref name="latentCarry"/> also receives the final video latent's
+    /// carried tail once the generation has finished.</summary>
+    internal Result Generate(Tensor textStates, MiniMaxH3GenerationRequest request,
+        IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns, Action<GenerationProgress>? onProgress,
+        Tensor? negativeTextStates, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns,
+        MiniMaxH3ChainResidency? chainResidency, CancellationToken cancel, MiniMaxH3StageClock? stages,
+        MiniMaxH3ChainLatentCarry? latentCarry)
     {
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();
@@ -682,6 +692,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 // The audio decode does not observe the token, so a cancel during it must not come back as a result.
                 cancel.ThrowIfCancellationRequested();
             }
+            latentCarry?.Capture(videoLat, latentT, frameRows);
             return new Result(frames, outW, outH, seed, audio, sampleRate);
         }
         finally
