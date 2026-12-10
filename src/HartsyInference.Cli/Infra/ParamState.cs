@@ -116,6 +116,7 @@ public sealed class ParamState
                 _values["min-p"] = "";
                 _values["repetition-penalty"] = "";
                 _values["thinking"] = "";
+                _values["hide-thinking"] = "false";
                 _values["low-vram-quant"] = "false";
                 _values["always-free-memory"] = "false";
                 break;

@@ -110,7 +110,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Prints the model's silence markers in a live run.</summary>
         [CommandOption("--show-silence")]
-        [Description("With --realtime: print [silence] when the model stays quiet, and its other control markers (e.g. [response]).")]
+        [Description("With --realtime: print [[silence]] when the model stays quiet, and its other control markers (e.g. [[response]]).")]
         public bool ShowSilence { get; init; }
 
         /// <summary>Top-K sampling cutoff; unset uses the model default.</summary>
@@ -137,6 +137,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--no-thinking")]
         [Description("Disable chat-template reasoning/\"thinking\" mode.")]
         public bool NoThinking { get; init; }
+
+        /// <summary>Streams the answer without the model's reasoning; the reasoning still runs.</summary>
+        [CommandOption("--hide-thinking")]
+        [Description("Print only the answer of a reasoning model; its thinking still runs but is not shown (streamed runs show it dimmed by default).")]
+        public bool HideThinking { get; init; }
 
         /// <summary>Reasoning effort for models that take one (DeepSeek-V4.1 thinking mode): <c>low</c>, <c>high</c>, <c>max</c>, or an integer in [1, 100]. Unset uses the template default.</summary>
         [CommandOption("--reasoning-effort")]
@@ -316,6 +321,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             parameters.Put("thinking", "false");
         if (settings.ReasoningEffort is { Length: > 0 } effort)
             parameters.Put("reasoning-effort", effort);
+        parameters.Put("hide-thinking", settings.HideThinking ? "true" : "false");
         if (settings.Loops is { } loops)
         {
             if (loops < 1)
