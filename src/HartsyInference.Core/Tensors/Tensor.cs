@@ -445,8 +445,27 @@ public sealed unsafe class Tensor : IDisposable
     /// <summary>Per-tensor scale for ComfyUI-style <c>fp8_scaled</c> quantization: real value = <c>fp8_byte_decoded * Fp8ScaleFactor</c>.</summary>
     /// <remarks>Default 1.0 means no extra scaling. Non-1 values are folded into cuBLAS' <c>alpha</c> at GEMM
     /// call sites so scaling happens for free during matmul. The F16 block loops also set it on weights of any dtype
-    /// to carry their residual damp, so a GPU product path applies it whatever the operand's dtype.</remarks>
+    /// to carry their residual damp, so a GPU product path applies it whatever the operand's dtype.
+    /// Set such a damp with <see cref="DampOutput"/>, which a LoRA adjunct follows; a value set here is taken for a quantization scale.</remarks>
     public float Fp8ScaleFactor { get; set; } = 1.0f;
+
+    /// <summary>The part of <see cref="Fp8ScaleFactor"/> that scales this weight's output on purpose (<see cref="DampOutput"/>) rather than undoing a quantization. A LoRA adjunct is scaled by it, so the delta keeps its strength relative to the base product.</summary>
+    public float OutputDamp { get; private set; } = 1.0f;
+
+    /// <summary>Scales every product against this weight by <paramref name="factor"/>, its LoRA adjunct included. The bytes and the bias stay as they are.</summary>
+    public void DampOutput(float factor)
+    {
+        Fp8ScaleFactor *= factor;
+        OutputDamp *= factor;
+    }
+
+    /// <summary>Takes over <paramref name="source"/>'s scale, its damp included, for a tensor that holds part of the same weight's bytes.</summary>
+    public void CopyScaleFrom(Tensor source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Fp8ScaleFactor = source.Fp8ScaleFactor;
+        OutputDamp = source.OutputDamp;
+    }
 
     /// <summary>Static activation dequant scale shipped alongside an fp8 weight (<c>.input_scale</c>); 0 = absent.</summary>
     /// <remarks>When present the backend quantizes this Linear's activation with a constant instead of computing a
@@ -683,6 +702,7 @@ public sealed unsafe class Tensor : IDisposable
         // Per-row companions are indexed by the rows this narrows, so they cannot ride along unchanged; the caller
         // narrows QuantInfo itself (QuantWeightInfo.SliceRows) because only it knows the weight's key for the error.
         view.Fp8ScaleFactor = Fp8ScaleFactor;
+        view.OutputDamp = OutputDamp;
         view.Fp8InputScaleFactor = Fp8InputScaleFactor;
         // A window of a weight kept off the native fp8 GEMM is that weight: its activations are the same ones.
         view.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
@@ -705,6 +725,7 @@ public sealed unsafe class Tensor : IDisposable
     private void CopyQuantMetadataTo(Tensor target, bool rowsPreserved)
     {
         target.Fp8ScaleFactor = Fp8ScaleFactor;
+        target.OutputDamp = OutputDamp;
         target.Fp8InputScaleFactor = Fp8InputScaleFactor;
         // The GEMM routes are per weight, not per tensor object: a view or copy that dropped them would take the BF16 GEMM
         // for a float32-input layer, or the native fp8 GEMM for a weight kept off it.

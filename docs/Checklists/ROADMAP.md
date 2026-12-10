@@ -84,10 +84,12 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
   images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
-- [ ] A LoRA adjunct ignores its base weight's `Tensor.Fp8ScaleFactor`: `LowRankAdjunctGemm.Accumulate` adds the
-  delta unscaled, so on a weight an F16 loop damps (`numerics.ditF16`, a LoRA that cannot merge into the base) the
-  delta would be too strong by the inverse of the damp (32 times at 1/32) relative to the base product, on CUDA and
-  Vulkan. Inferred from the code, not run.
+- [ ] The CPU Linear kernel applies `Tensor.Fp8ScaleFactor` to fp8 and int8 weights but not to dense or GGUF ones, and the
+  fused CUDA GEMVs for GGUF weights (8 rows or fewer, F32 in and out) ignore it too. Only an F16 loop sets it on such a
+  weight, and none is known to reach these routes. A LoRA beside a dense weight does follow the damp, so on the CPU such a layer's delta would be
+  32 to 64 times too weak. Read from the code, not run.
+- [ ] Ideogram 4 INT8 in F16 is still far from F32 after the damp fix (#1764): mean pixel difference 2.9 and 7.3 of 255 on two prompts, up to 243 on
+  single pixels ([numbers](PARITY_VERIFICATION.md)). The cause is not bisected. Start with a per-step latent comparison of F16 against F32.
 - [ ] Quantized KV beyond existing F16 storage; distinguish storage precision from paged-cache integration.
 - [ ] MMQ-style quantized prefill and missing fused dequant/GEMV variants; several common variants already ship.
 - [ ] IQ1/IQ2/IQ3 codec coverage: inspect the registry for the exact missing formats.

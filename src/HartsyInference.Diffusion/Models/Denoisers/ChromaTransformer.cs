@@ -132,10 +132,10 @@ public sealed unsafe class ChromaTransformer : IDisposable, IStreamableDenoiser
             // instead; the txt embedder (context_embedder) is present in both and damped here.
             if (_xEmbedWeight is not null)
             {
-                _xEmbedWeight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
+                _xEmbedWeight.DampOutput(ChromaF16.ResidualDamp);
                 _xEmbedBias = ChromaF16.DampBias(_xEmbedBias!, ChromaF16.ResidualDamp);
             }
-            _contextEmbedWeight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
+            _contextEmbedWeight.DampOutput(ChromaF16.ResidualDamp);
             _contextEmbedBias = ChromaF16.DampBias(_contextEmbedBias!, ChromaF16.ResidualDamp);
             Logs.Info($"[Chroma] F16 block loop active (residual damp 1/{1.0f / ChromaF16.ResidualDamp:F0}, radiance={_isRadiance})");
         }

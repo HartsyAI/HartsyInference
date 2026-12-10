@@ -131,13 +131,13 @@ public sealed unsafe class QwenImageBlock : IStreamingBlock
             // Weight damp rides the GEMM alpha (honored on the dequantized-GGUF cuBLAS path too — every
             // damped weight sees token-count-sized GEMMs, never the alpha-less M=1 mat-vec kernels);
             // biases get value-scaled F32 copies (the epilogue adds bias after alpha). Once per load.
-            _toOutWeight!.Fp8ScaleFactor *= branchDamp;
+            _toOutWeight!.DampOutput(branchDamp);
             _toOutBias = ChromaF16.DampBias(_toOutBias!, branchDamp);
-            _toAddOutWeight!.Fp8ScaleFactor *= branchDamp;
+            _toAddOutWeight!.DampOutput(branchDamp);
             _toAddOutBias = ChromaF16.DampBias(_toAddOutBias!, branchDamp);
-            imgFfnOutWeight.Fp8ScaleFactor *= branchDamp;
+            imgFfnOutWeight.DampOutput(branchDamp);
             imgFfnOutBias = ChromaF16.DampBias(imgFfnOutBias, branchDamp);
-            txtFfnOutWeight.Fp8ScaleFactor *= branchDamp;
+            txtFfnOutWeight.DampOutput(branchDamp);
             txtFfnOutBias = ChromaF16.DampBias(txtFfnOutBias, branchDamp);
         }
 
