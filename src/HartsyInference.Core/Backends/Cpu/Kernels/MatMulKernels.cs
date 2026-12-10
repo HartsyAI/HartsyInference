@@ -171,10 +171,10 @@ public static class MatMulKernels
                 float* bPtr = (float*)b.DataPointer;
                 for (int m = 0; m < M; m++)
                 {
-                    int rowOffset = m * N;
+                    float* row = pOut + (long)m * N;
                     for (int n = 0; n < N; n++)
                     {
-                        pOut[rowOffset + n] += bPtr[n];
+                        row[n] += bPtr[n];
                     }
                 }
             }

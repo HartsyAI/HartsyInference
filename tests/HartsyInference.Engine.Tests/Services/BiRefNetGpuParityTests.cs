@@ -19,6 +19,10 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     // TF32 rounds every GEMM and the attention to 10 mantissa bits; the bound is a ceiling, and the measured numbers are in the status document.
     private const double Tf32Tolerance = 5e-3;
 
+    // BiRefNet-v2's default also runs the backbone attention in F16. Upstream's own bf16 autocast, the way it runs on CUDA, is up to 1.9e-2 off its F32 path in the
+    // same stages (tests/python-reference/dump_birefnet_v2.py --device cuda), so this stays well inside what upstream accepts.
+    private const double V2DefaultTolerance = 8e-3;
+
     private static readonly Lazy<string?> CudaFailure = new(() => Probe(() => Open(fp32: true))), VulkanFailure = new(() => Probe(() => new VulkanBackend()));
 
     [BiRefNetGpuFact("MATTING")]
@@ -88,7 +92,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
         output.WriteLine($"{lane} {name} matte max {report.MatteMaxLevels} levels, {report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one; "
             + $"whole-image seconds {string.Join(", ", report.MatteSeconds.Select(s => s.ToString("0.00")))}");
 
-        double tolerance = fp32 ? Fp32Tolerance : Tf32Tolerance;
+        double tolerance = fp32 ? Fp32Tolerance : name.StartsWith("V2", StringComparison.Ordinal) ? V2DefaultTolerance : Tf32Tolerance;
         Assert.Equal(stages, report.Stages.Count);
         Assert.All(report.Stages, stage => Assert.True(stage.RelativeRms < tolerance, $"{stage.Stage}: relRMS {stage.RelativeRms:E2}"));
         Assert.True(report.PixelsOffByMoreThanOneLevel <= report.Pixels / 1000, $"{report.PixelsOffByMoreThanOneLevel} pixels off by more than one level");

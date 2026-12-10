@@ -23,6 +23,25 @@ public sealed class BiRefNetCatalogTests
         Assert.Equal((repo, file, folder, sha256), (asset.Repo, asset.RepoPath, asset.TargetSubdir, asset.Sha256));
     }
 
+    /// <summary>A row is Verified only when its own file was compared with upstream on real weights; docs/Checklists/PARITY_VERIFICATION.md holds the figures.</summary>
+    [Fact]
+    public void OnlyTheRowsComparedWithUpstreamAreVerified()
+    {
+        string[] compared = ["birefnet", "birefnet-512", "birefnet-dynamic", "birefnet-hr", "birefnet-lite", "birefnet-lite-2k", "birefnet-lucida", "birefnet-matting",
+            "birefnet-v2-dis5k", "birefnet-v2-lite-dis5k"];
+        string[] headerOnly =
+        [
+            "birefnet-cod", "birefnet-dis5k", "birefnet-dynamic-matting", "birefnet-hr-matting", "birefnet-hrsod", "birefnet-legacy", "birefnet-lite-matting", "birefnet-portrait",
+            "birefnet-v2-cod", "birefnet-v2-hrsod",
+        ];
+
+        Assert.Equal(compared, WithStatus(ModelStatus.Verified));
+        Assert.Equal(headerOnly, WithStatus(ModelStatus.ValidationPending));
+
+        static IEnumerable<string> WithStatus(ModelStatus status) =>
+            BiRefNetCatalog.Ids.Where(id => ModelCatalog.Find(id)!.Status == status).Order(StringComparer.Ordinal);
+    }
+
     [Theory]
     [InlineData("birefnet", 1024, 1024)]
     [InlineData("birefnet-512", 512, 512)]
