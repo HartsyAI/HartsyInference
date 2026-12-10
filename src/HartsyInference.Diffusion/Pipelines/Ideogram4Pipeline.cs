@@ -254,12 +254,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // Weighting lands on a per-request copy, after the cache store, for the reason on the parameter.
         Tensor? weightedText = promptWeights is null
             ? null : Prompting.CondTokenWeights.Apply(Backend, textFeatures, null, promptWeights).Cond;
-        if (weightedText is not null)
-        {
-            // Encoding the references frees the device's activations without a read-back, as above.
-            _ = weightedText.DataPointer;
-            textFeatures = weightedText;
-        }
+        if (weightedText is not null) textFeatures = weightedText;
 
         using Tensor? referenceTokens = EncodeReferences(references, referenceGrids, numReference);
 

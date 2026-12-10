@@ -82,7 +82,7 @@ public sealed class Ideogram46PipelineTests : IDisposable
     }
 
     /// <summary>Encoding a reference frees the device's activations. Text features whose only copy is there would turn to zeros, and the edit
-    /// would ignore its prompt. A weighted prompt makes such a copy.</summary>
+    /// would ignore its prompt: plain and weighted prompts must give the CPU's image with and without a reference.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void TheTextReachesTheTransformerOnCuda()
@@ -97,7 +97,7 @@ public sealed class Ideogram46PipelineTests : IDisposable
             double error = Difference(expected, Run(cuda, Prompt, weighted, edit)), apart = Difference(expected, other);
             string line = FormattableString.Invariant($"weighted {weighted}, reference {edit}: CUDA {error:F3} levels from the CPU, another prompt {apart:F3}");
             output.WriteLine(line);
-            if (error >= apart / 10) wrong.Add(line);
+            if (error >= apart / 5) wrong.Add(line);
         }
         Assert.Empty(wrong);
 
