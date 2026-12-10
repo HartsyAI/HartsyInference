@@ -49,6 +49,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
+    <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
   </ItemGroup>
 
   <ItemGroup>
