@@ -172,6 +172,7 @@ public sealed class AukVaeEncoder(AukVaeConfig config, AukVaeStats stats) : IDis
 
     private Tensor Borrow(Tensor t)
     {
+        if (t.DType != DType.F32) return AukVae.F32(t, Own);
         _borrowed.Add(t);
         return t;
     }

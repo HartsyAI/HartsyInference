@@ -53,7 +53,7 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
     private void LoadAll(IReadOnlyDictionary<string, Tensor> weights, string prefix)
     {
         _preWeight = Own(WeightNormFusion.LoadFused(weights, $"{prefix}conv_pre"));
-        _preBias = weights[$"{prefix}conv_pre.bias"];
+        _preBias = F32(weights[$"{prefix}conv_pre.bias"], Own);
         int n = _config.UpsampleRates.Length;
         _upWeights = new Tensor[n];
         _upBiases = new Tensor[n];
@@ -61,7 +61,7 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
         for (int i = 0; i < n; i++)
         {
             _upWeights[i] = Own(WeightNormFusion.LoadFused(weights, $"{prefix}ups.{i}.0"));
-            _upBiases[i] = weights[$"{prefix}ups.{i}.0.bias"];
+            _upBiases[i] = F32(weights[$"{prefix}ups.{i}.0.bias"], Own);
             int ch = _config.InitialChannels >> (i + 1);
             _blocks[i] = new AmpBlock[_config.ResblockKernelSizes.Length];
             for (int j = 0; j < _blocks[i].Length; j++)
@@ -162,6 +162,9 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
         return t;
     }
 
+    // The fused weights are F32 and the CPU convolutions take no other dtype, so a half-precision bias is widened.
+    internal static Tensor F32(Tensor stored, Func<Tensor, Tensor> own) => stored.DType == DType.F32 ? stored : own(stored.CastTo(DType.F32));
+
     /// <summary>One AMPBlock1: three (snake, dilated conv, snake, conv) residual pairs.</summary>
     private sealed class AmpBlock(AukVaeConfig config, int channels, int kernel) : IDisposable
     {
@@ -179,7 +182,7 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
                     int idx = p * 2 + h;
                     string conv = $"{prefix}.convs{h + 1}.{p}";
                     _convWeights[idx] = own(WeightNormFusion.LoadFused(w, conv));
-                    _convBiases[idx] = w[$"{conv}.bias"];
+                    _convBiases[idx] = F32(w[$"{conv}.bias"], own);
                     _acts[idx] = new AntiAliasedSnake(channels, 2, config.AntiAliasKernel, config.ActCausal);
                     _acts[idx].LoadWeights(w, $"{prefix}.activations.{idx}");
                 }
