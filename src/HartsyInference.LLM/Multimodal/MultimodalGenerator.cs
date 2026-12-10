@@ -150,7 +150,7 @@ public sealed class MultimodalGenerator
             pos++;
             token = SampleLast(model, h, 1, sampler, history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { Tokens = history.Count };
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
     }
 
     /// <summary>The hidden-state forward for one step: staged across the placement (plain embeds handoff, no cross-stage copy beyond the existing host-staged boundary) when sharded, else the plain single-backend path.</summary>

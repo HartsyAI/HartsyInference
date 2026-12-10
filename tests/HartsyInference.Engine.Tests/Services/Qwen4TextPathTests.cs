@@ -604,10 +604,14 @@ public sealed class Qwen4TextPathTests : IDisposable
         ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
         ConcurrentQueue<string> log = new();
         Logs.SetLogger((_, message) => log.Enqueue(message));
-        TextResult result;
+        TextResult result, textOnly;
+        TextUsage streamed = default;
         try
         {
             result = await engine.Text.GenerateAsync(spec, ImageRequest("cpu"));
+            await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, ImageRequest("cpu")))
+                if (chunk.Kind == TextChunkKind.Usage) streamed = chunk.Usage!.Value;
+            textOnly = await engine.Text.GenerateAsync(spec, ImageRequest("cpu") with { Messages = [new TextMessage { Role = TextRole.User, Content = "what is this?" }] });
         }
         finally
         {
@@ -622,6 +626,14 @@ public sealed class Qwen4TextPathTests : IDisposable
         if (result.Stop == StopReason.Length) Assert.Equal(ImageRequest("cpu").MaxTokens, result.CompletionTokens);
         Assert.Contains(log, m => m.Contains("vision 'mmproj-tiny-qwen4exp-f32.gguf'", StringComparison.Ordinal));
         Assert.Contains(log, m => m.Contains("[Qwen4VlGenerator] image grid 8x8 (64 tokens)", StringComparison.Ordinal));
+
+        // The reported prompt length is the row count the prefill consumed (the generator logs it): the text tokens plus the 64 image rows.
+        int prefilled = int.Parse(System.Text.RegularExpressions.Regex.Match(
+            log.First(m => m.Contains("[Qwen4VlGenerator] image grid", StringComparison.Ordinal)), @"prompt (\d+) tokens").Groups[1].Value);
+        Assert.Equal(prefilled, result.PromptTokens);
+        Assert.True(result.PromptTokens > textOnly.PromptTokens + 60, $"image prompt {result.PromptTokens} vs text-only {textOnly.PromptTokens}");
+        Assert.Equal(result.PromptTokens, streamed.PromptTokens);
+        Assert.Equal(result.CompletionTokens, streamed.CompletionTokens);
     }
 
     /// <summary>The GGUF mmproj tower and the image prefill on CUDA against the CPU (F32 both sides; tolerance 1e-3, stated before the run): the
