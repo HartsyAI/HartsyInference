@@ -3,9 +3,14 @@
 The tiny fixture (dump_longcat_image_tiny.py) checks the DiT, the position ids, the CFG renorm and the sigma schedule against
 diffusers' Flux blocks. This script covers what that cannot: the Qwen2.5-VL prompt path (per-character quoted text, 512-token
 padding, mid-sequence padding rows, the post-norm last hidden state) and the released weights, through diffusers' own
-`LongCatImagePipeline` (diffusers main, `pip install git+https://github.com/huggingface/diffusers transformers accelerate`).
+`LongCatImagePipeline`.
 
-It needs the original `meituan-longcat/LongCat-Image` repo (about 29 GB: the 12.5 GB bf16 transformer and the 16.6 GB Qwen2.5-VL), torch, transformers >= 5, accelerate and diffusers from git main (a venv with --system-site-packages is enough), and
+Pinned versions: the numbers in the docs come from diffusers 0.39.0 with transformers 4.57.1 and torch 2.6.0
+(`pip install "transformers==4.57.1" "huggingface_hub<1.0" diffusers accelerate sentencepiece`). transformers 5.x is a different
+convention for the padding rows (padding tokens get sequential rotary positions where 4.57 puts them at position 1), so its rows
+are not comparable with the engine's; do not use it for this comparison.
+
+It needs the original `meituan-longcat/LongCat-Image` repo (about 29 GB: the 12.5 GB bf16 transformer and the 16.6 GB Qwen2.5-VL), torch, the pinned transformers and diffusers above and accelerate (a venv with --system-site-packages is enough), and
 either about 40 GB of free RAM (--device cpu, the default) or a 24 GB GPU (--device cuda, model CPU offload):
 
     python -I tests/python-reference/dump_longcat_image_reference.py --repo meituan-longcat/LongCat-Image --out <folder>
