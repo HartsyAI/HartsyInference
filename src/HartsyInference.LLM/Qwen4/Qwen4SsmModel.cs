@@ -132,6 +132,33 @@ public sealed class Qwen4SsmModel : ISsmModel
         return _model.Project(hidden.AsSpan((ids.Count - 1) * d, d).ToArray(), 1);
     }
 
+    /// <summary>Starts a new sequence with an image prompt and returns the next-token logits. The placeholder rows take
+    /// <paramref name="imageRows"/> and the prompt rotates by <paramref name="positions"/>; later <see cref="ForwardLastLogits"/> calls
+    /// continue at the text position the image run left.</summary>
+    /// <param name="ids">The prompt ids, one <paramref name="imageTokenId"/> per image row.</param>
+    /// <param name="imageTokenId">The placeholder id.</param>
+    /// <param name="imageRows">The feature rows, <c>[placeholders, hidden]</c> host F32.</param>
+    /// <param name="positions">Axis-major M-RoPE positions, <c>[3 · ids.Count]</c>.</param>
+    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(ids);
+        if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
+        ResetState();
+        float[] hidden;
+        try
+        {
+            hidden = _model.AdvanceWithImages(_state, ids.ToArray(), imageTokenId, imageRows, positions);
+        }
+        catch
+        {
+            ResetState();
+            throw;
+        }
+        int d = _model.Config.HiddenSize;
+        return _model.Project(hidden.AsSpan((ids.Count - 1) * d, d).ToArray(), 1);
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {

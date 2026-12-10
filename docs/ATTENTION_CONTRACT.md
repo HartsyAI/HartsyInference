@@ -288,7 +288,9 @@ The planner reproduces these until the row that owns each is rewritten.
   whatever the knob says later. No model sets the knob.
 - CUDA runs F32 attention GEMMs in TF32 unless `numerics.sdpaNoTf32` is set (read when the backend is constructed; the
   `reference` profile sets it; `numerics.noTf32` does not reach them), and `FlashAttention`'s F32 prefill narrows to F16
-  without a permission.
+  without a permission. The exception is a query tile of 256 rows or more, whose GEMMs run strided-batched over every head in plain FP32
+  (cuBLAS takes TF32 for a batched call where the per-head one ran FP32); the diagnostic `numerics.sdpaTiledGemmForm` (`perhead`,
+  `batched`) forces one form for every tile.
 - CUDA's materialized F32→F16 cast does not saturate; cuDNN's does.
 - CUDA chooses between the materialized and tiled paths, the tile height, and cuDNN or FA2 prefill from free VRAM. The tile holds about a
   quarter of free VRAM in F32 scores and never fewer than 128 MB (unless `numerics.sdpaTile` or the query length asks for less, or the 128 MB

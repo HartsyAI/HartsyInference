@@ -119,11 +119,20 @@ internal static class DuoCodecFixture
     {
         Random random = new(seed);
         Tensor tensor = new(shape, DType.F32);
-        Span<float> values = tensor.AsSpan<float>();
-        for (int i = 0; i < values.Length; i++)
+        try
         {
-            values[i] = ((float)random.NextDouble() - 0.5f) * scale;
+            Span<float> values = tensor.AsSpan<float>();
+            for (int i = 0; i < values.Length; i++)
+            {
+                values[i] = ((float)random.NextDouble() - 0.5f) * scale;
+            }
+            return tensor;
         }
-        return tensor;
+        catch
+        {
+            // A fault sweep fails this buffer too; the half-made tensor is not the caller's yet.
+            tensor.Dispose();
+            throw;
+        }
     }
 }
