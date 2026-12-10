@@ -32,9 +32,6 @@ public sealed unsafe partial class MmapHandle : IDisposable
     /// <summary>Total byte length of the memory-mapped region.</summary>
     public long ByteLength { get; }
 
-    /// <summary>Whether the mapping has been released.</summary>
-    public bool IsDisposed => Volatile.Read(ref _basePointer) == 0;
-
     /// <summary>File path that was mapped.</summary>
     public string FilePath { get; }
 

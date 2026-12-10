@@ -27,9 +27,6 @@ public static unsafe class MappedTensorReads
         Buffer.MemoryCopy(src, destination, count, count);
     }
 
-    /// <summary>Whether the tensor was a view of a mapping that has since been released.</summary>
-    public static bool IsMappingClosed(Tensor tensor) => FindMapping(tensor) is { IsDisposed: true };
-
     private static void AdviseWillNeed(Tensor source, byte* src, long count)
     {
         MmapHandle? mapping = FindMapping(source);

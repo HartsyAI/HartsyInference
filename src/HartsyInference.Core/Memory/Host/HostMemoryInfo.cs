@@ -32,24 +32,6 @@ public static partial class HostMemoryInfo
         return null;
     }
 
-    /// <summary>Commit the system can still grant (Windows <c>ullAvailPageFile</c>), in bytes, or <c>null</c> elsewhere.</summary>
-    public static long? AvailableCommitBytes()
-    {
-        try
-        {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                MEMORYSTATUSEX status = new() { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
-                return GlobalMemoryStatusEx(ref status) ? (long)status.ullAvailPageFile : null;
-            }
-        }
-        catch
-        {
-            // Best-effort, as AvailableBytes.
-        }
-        return null;
-    }
-
     private static long? AvailableBytesLinux()
     {
         // Each read stands alone: a sandboxed /proc that refuses one file must not throw away a figure another file gave.
