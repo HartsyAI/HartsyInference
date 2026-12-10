@@ -52,6 +52,8 @@ if (selected.Count == 0)
 
 int failures = 0;
 int compared = 0;
+int skipped = 0;
+int recordedCases = 0;
 IBackend? host = null;
 try
 {
@@ -66,6 +68,7 @@ try
             {
                 Manifest(c, "unsupported", new()).Save(FixtureStore.ManifestPath(dir));
                 Console.WriteLine($"  {c.Family}/{c.Name}: unsupported on {kind} (recorded as such)");
+                skipped++;
                 continue;
             }
             using OpTensors t = c.Build(seed);
@@ -83,6 +86,7 @@ try
             m.MayBeNonFinite.AddRange(t.MayBeNonFinite);
             m.Save(FixtureStore.ManifestPath(dir));
             Console.WriteLine($"  {c.Family}/{c.Name}: recorded ({t.Outputs.Count} output(s))");
+            recordedCases++;
             continue;
         }
         // check
@@ -93,6 +97,7 @@ try
         {
             string status = required ? "FAIL (required backend does not serve this case)" : "skipped (unsupported)";
             if (required) failures++;
+            else skipped++;
             Console.WriteLine($"  {c.Family}/{c.Name}: {status}");
             continue;
         }
@@ -166,6 +171,8 @@ finally
 {
     host?.Dispose();
 }
+Console.WriteLine(command == "record" ? $"summary: {kind}: {recordedCases} case(s) recorded, {skipped} unsupported"
+    : $"summary: {kind}: {compared} case(s) compared, {skipped} skipped (unsupported), {failures} failure(s)");
 // A check that compared nothing (every selected case skipped as unsupported on this backend) verified nothing, so it cannot pass.
 if (command == "check" && compared == 0)
 {

@@ -35,6 +35,13 @@ hartsy-opparity check --op attention --backend cuda --fixtures /data/fixtures
   compiler output may change; `HostReference` for a case whose semantics the change corrects on purpose, which is
   compared against the CPU backend rather than the old output. Every output must be finite unless the case names it in
   `MayBeNonFinite` (masked logits, the LSE of a fully excluded row).
+- **What a pass means.** A `BitIdentical` or `Tolerance` case is compared with what the *same* backend gave in the recorded run, not with the CPU.
+  Recorded on an older commit, it shows that a change kept that backend's results. Recorded and checked with one build, it only shows that the case
+  runs and repeats. Neither shows that two backends agree; only the `HostReference` cases
+  do, and a case the recorded run could not serve. Of the 131 cases in `shuffle`, `rotary`, `qkvdecode`,
+  `normmod`, `gating`, `guidance`, `point` and `neighborhood`, which joined the list on 2026-12-10, 3 are `HostReference` (all in `gating`), and so far
+  the other 128 have only been recorded and checked with one build.
+- The last lines of a run count the cases compared or recorded and the ones skipped on that backend.
 - `check` also reports when a kernel artifact's hash differs from the one recorded, so a re-parameterized kernel is
   visible even when its numbers still pass.
 
