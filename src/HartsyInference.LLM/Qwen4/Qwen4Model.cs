@@ -131,17 +131,59 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd));
     }
 
+    /// <summary>Reply tokens a sequence's attention caches are sized for beyond its prompt when the caller names no reply budget.</summary>
+    internal const int ReplyAllowance = 2048;
+
+    /// <summary>Device memory left free beside a longer sequence's attention caches.</summary>
+    private const long ContextHeadroomBytes = 512L << 20;
+
+    /// <summary>The context a new sequence's attention caches are allocated for (<see cref="NewState(int)"/>): the load's reserve when the
+    /// prompt and the reply fit it, otherwise the prompt, the reply (at least <see cref="ReplyAllowance"/>) and a margin, to a multiple of
+    /// 1,024. A longer context is checked against each device stage's free memory, with <paramref name="reclaimableBytes"/> (the caches of
+    /// the sequence just released) counted as free, and refused by name with the numbers when it does not fit; nothing else on the device
+    /// shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling.</summary>
+    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the longer context.</exception>
+    internal int PlanSequenceContext(int promptTokens, int replyTokens, long reclaimableBytes = 0)
+    {
+        if (ReservedContextTokens == 0) return 0;
+        long wanted = (long)promptTokens + Math.Max(replyTokens, ReplyAllowance) + 8;
+        if (wanted <= ReservedContextTokens) return ReservedContextTokens;
+        int tokens = (int)Math.Min(MaxSequenceTokens, (wanted + 1023) / 1024 * 1024);
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            long extra = AttentionReserveBytes(start, end, tokens) - AttentionReserveBytes(start, end, ReservedContextTokens);
+            DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
+            long room = usage.FreeBytes + reclaimableBytes - ContextHeadroomBytes;
+            if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
+            {
+                throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
+                    + $"caches of layers [{start},{end}), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB "
+                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or reload the "
+                    + "model for the longer context.");
+            }
+            start = end;
+        }
+        return tokens;
+    }
+
     /// <summary>Device bytes the full-attention layers of [<paramref name="start"/>, <paramref name="end"/>) preallocate for
     /// <see cref="ReservedContextTokens"/>: one <see cref="Qwen4Config.AttentionLayerReserveBytes"/> each, as <see cref="NewState"/>
     /// builds them.</summary>
-    internal long AttentionReserveBytes(int start, int end)
+    internal long AttentionReserveBytes(int start, int end) => AttentionReserveBytes(start, end, ReservedContextTokens);
+
+    /// <summary><see cref="AttentionReserveBytes(int, int)"/> for a context of <paramref name="tokens"/>.</summary>
+    private long AttentionReserveBytes(int start, int end, int tokens)
     {
-        if (ReservedContextTokens == 0) return 0;
+        if (tokens == 0) return 0;
         int layers = 0;
         for (int i = start; i < end; i++)
             if (!_cfg.IsLinear(i)) layers++;
-        return layers * Qwen4Config.AttentionLayerReserveBytes(ReservedContextTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
-            _cfg.IndexerBudget, _cfg.IndexerCompressRatio);
+        return layers * Qwen4Config.AttentionLayerReserveBytes(tokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
+            _cfg.IndexerBudget, _cfg.IndexerCompressRatio, _cfg.IndexerHeadDim);
     }
 
     /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
@@ -635,9 +677,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>A sequence's carried state, empty: nothing processed, every layer's history at its initial value.</summary>
     /// <param name="reserve">Allocate the attention caches for <see cref="ReservedContextTokens"/>; a one-off recompute passes false,
     /// so it never holds a second reserve beside the sequence's own.</param>
-    internal Qwen4DecodeState NewState(bool reserve = true)
+    internal Qwen4DecodeState NewState(bool reserve = true) => NewState(reserve ? ReservedContextTokens : 0);
+
+    /// <summary>A sequence's carried state, empty, its attention caches allocated for <paramref name="reserveTokens"/> on their first
+    /// append (0 starts them small and grows by doubling).</summary>
+    internal Qwen4DecodeState NewState(int reserveTokens)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(reserveTokens);
         Qwen4DecodeState st = new(_cfg.NumLayers);
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
@@ -651,7 +698,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             else
             {
                 ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
-                    reserve ? ReservedContextTokens : 0);
+                    reserveTokens);
             }
             // The n-gram layer's dilated conv reads back (kernel - 1) x dilation positions; nothing older is kept.
             if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D, keepRows: (_cfg.PleConvKernel - 1) * _cfg.NgramSize);

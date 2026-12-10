@@ -93,6 +93,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         try
         {
             model.ResetState();
+            // As the generation pipeline does: the sequence's caches are sized for its prompt and steps before the prefill.
+            if (!recompute) model.ReserveContext(input.Prompt.Length, steps, backend);
             int[] next = input.Prompt;
             for (int step = 0; step < steps; step++)
             {

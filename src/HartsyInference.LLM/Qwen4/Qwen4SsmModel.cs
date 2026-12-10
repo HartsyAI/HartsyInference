@@ -12,6 +12,7 @@ public sealed class Qwen4SsmModel : ISsmModel
 {
     private readonly Qwen4Model _model;
     private Qwen4DecodeState _state;
+    private long _releasedBytes;   // the attention caches the sequence released by the last ResetState held
     private bool _disposed;
 
     private Qwen4SsmModel(Qwen4Model model, GgufMetadata metadata)
@@ -90,8 +91,24 @@ public sealed class Qwen4SsmModel : ISsmModel
     public void ResetState()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _releasedBytes = 0;
+        foreach (Qwen4LayerState layer in _state.Layers) _releasedBytes += layer.Attention?.AllocatedBytes ?? 0;
         _state.Dispose();
         _state = _model.NewState();
+    }
+
+    /// <summary>Sizes the new sequence's attention caches for the prompt and the reply (<see cref="Qwen4Model.PlanSequenceContext"/>): a
+    /// context past the load's reserve is allocated once at its own size, or refused by name when a device cannot hold it.</summary>
+    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the context.</exception>
+    public void ReserveContext(int promptTokens, int replyTokens, IBackend backend)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_state.Length != 0) throw new InvalidOperationException("The context is reserved on an empty state: call ResetState first.");
+        int tokens = _model.PlanSequenceContext(promptTokens, replyTokens, _releasedBytes);
+        if (tokens == _model.ReservedContextTokens) return;
+        Qwen4DecodeState sized = _model.NewState(tokens);
+        _state.Dispose();
+        _state = sized;
     }
 
     /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.</summary>

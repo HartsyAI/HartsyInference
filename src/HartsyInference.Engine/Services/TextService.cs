@@ -785,7 +785,7 @@ public sealed partial class TextService : ITextService, IDisposable
         string arch = Qwen4GgufArchitecture;
         return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"),
             m.GetInteger($"{arch}.attention.key_length"), m.GetInteger($"{arch}.embedding_length"),
-            m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m));
+            m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m), m.GetInteger($"{arch}.attention.indexer.key_length"));
     }
 
     /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
