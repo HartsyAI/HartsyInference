@@ -1611,6 +1611,10 @@ public static class GenerationDispatch
         {
             extra[HartsyInference.Engine.Features.RequestExtras.EditSnapback] = snapback;
         }
+        if (parameters.GetStringOrNull("magic-prompt") is { Length: > 0 } magicPrompt)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.MagicPromptAdapter] = Path.GetFullPath(magicPrompt);
+        }
         if (parameters.GetStringOrNull("reference-kv-cache") is { Length: > 0 } kvCache)
         {
             extra[HartsyInference.Engine.Features.RequestExtras.ReferenceKvCache] = kvCache;

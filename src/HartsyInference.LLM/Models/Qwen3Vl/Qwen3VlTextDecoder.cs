@@ -284,7 +284,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
     private static string RelativeKey(string key, string prefix) => key == LmHeadKey ? LmHeadKey : key[(prefix.Length + 1)..];
 
     /// <summary>The storage one tensor keeps. Block projections and <c>lm_head</c> follow <see cref="DenseWeightCasts"/> on a device, and a GGUF
-    /// block type stays packed where every stage has its kernel (F16 otherwise); on the CPU a packed weight is widened to F32. Everything else
+    /// block type or an int8_tensorwise weight stays packed where every stage has its kernel; on the CPU a packed weight is widened to F32. Everything else
     /// (embedding, norms) is F32.</summary>
     private static Tensor Store(string key, Tensor t, string prefix, IBackend? backend, IReadOnlyList<IBackend> stages, bool device)
     {
@@ -298,8 +298,13 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         }
         if (t.DType == DType.F8E4M3 || t.DType == DType.F8E5M2)
             throw new NotSupportedException($"'{key}' is {t.DType.Name}; an FP8 checkpoint's scales are not read here. Load a BF16 release.");
+        if (t.QuantInfo is { Format: "int8_tensorwise", RowScale: not null })
+        {
+            // ComfyUI's INT8 build: a projection stays packed where every stage runs it resident; the embedding is gathered on the host.
+            return projection && device && stages.All(b => b.SupportsResidentQuant(t)) ? t : ProjectionOps.EnsureF32(t);
+        }
         if (t.QuantInfo is not null)
-            throw new NotSupportedException($"'{key}' carries {t.QuantInfo.Format} scales; Qwen3-VL loads float or GGUF block weights only.");
+            throw new NotSupportedException($"'{key}' carries {t.QuantInfo.Format} scales; Qwen3-VL loads float, int8_tensorwise or GGUF block weights only.");
         return projection && device ? DenseWeightCasts.ForBackend(t, backend, key) : TensorCasts.EnsureF32(t);
     }
 }

@@ -3,6 +3,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Prompting;
+using HartsyInference.Diffusion.Prompting.Dialects;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Engine.Features;
@@ -17,6 +18,9 @@ public sealed partial class Ideogram4RecipePipeline
 {
     /// <summary>The template's closing <c>&lt;|im_start|&gt;assistant\n</c>, which 4.6 leaves out when there are references.</summary>
     private const int AssistantTurnTokens = 3;
+
+    /// <summary>Opens the magic prompt of an adapter folder over this pipeline's text encoder file; null on Ideogram 4.</summary>
+    internal Func<string, Ideogram46MagicPrompt>? OpenMagicPrompt { get; init; }
 
     /// <inheritdoc/>
     /// <remarks>An edit defaults to the exact size of the image it edits.</remarks>
@@ -39,6 +43,12 @@ public sealed partial class Ideogram4RecipePipeline
             Logs.Warning($"[Ideogram4] CFG {cfg} is ignored: Ideogram 4.6 dev runs without guidance.");
         if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
             Logs.Warning("[Ideogram4] Negative prompt is ignored: Ideogram 4.6 dev has no negative branch.");
+        string? caption = ExpandPrompt(request, width, height, images, cancel);
+        if (caption is not null) request = request with { Prompt = caption };
+        if (Ideogram46Captions.IsJson(request.Prompt))
+        {
+            foreach (string issue in Ideogram46Captions.Verify(request.Prompt)) Logs.Warning($"[Ideogram4] JSON caption: {issue}");
+        }
         Ideogram4SamplerPreset preset = Ideogram4SamplerPreset.V46Turbo12 with { NumSteps = settings.Steps };
 
         (WeightedTokenSequence prompt, RegionalPlan? regions) = EncodePrompt(request.Prompt, width, height, preset.NumSteps);
@@ -86,24 +96,43 @@ public sealed partial class Ideogram4RecipePipeline
             snapback = RequestExtras.Bool(request.Extra, RequestExtras.EditSnapback, true);
             if (snapback) output = EditSnapback.Apply(output, edited);
         }
+        Dictionary<string, string> meta = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["arch"] = "ideogram4",
+            ["variant"] = Ideogram4Variants.V46.Id,
+            ["size"] = $"{output.Width}x{output.Height}",
+            ["seed"] = usedSeed.ToString(CultureInfo.InvariantCulture),
+            ["steps"] = preset.NumSteps.ToString(CultureInfo.InvariantCulture),
+            ["preset"] = preset.Name,
+            ["references"] = images.Count.ToString(CultureInfo.InvariantCulture),
+            ["snapback"] = snapback ? "on" : "off",
+        };
+        if (caption is not null) meta["magic_prompt"] = caption;
         return new ImageResult
         {
             Rgb = output.Rgb,
             Width = output.Width,
             Height = output.Height,
             Seed = usedSeed,
-            Meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["arch"] = "ideogram4",
-                ["variant"] = Ideogram4Variants.V46.Id,
-                ["size"] = $"{output.Width}x{output.Height}",
-                ["seed"] = usedSeed.ToString(CultureInfo.InvariantCulture),
-                ["steps"] = preset.NumSteps.ToString(CultureInfo.InvariantCulture),
-                ["preset"] = preset.Name,
-                ["references"] = images.Count.ToString(CultureInfo.InvariantCulture),
-                ["snapback"] = snapback ? "on" : "off",
-            },
+            Meta = meta,
         };
+    }
+
+    /// <summary>The caption the magic prompt writes for the request, or null when the request names no adapter or is a caption already. The
+    /// language model and the transformer do not share the device, so the transformer is taken off first.</summary>
+    private string? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, CancellationToken cancel)
+    {
+        string? folder = RequestExtras.String(request.Extra, RequestExtras.MagicPromptAdapter);
+        if (string.IsNullOrWhiteSpace(folder) || Ideogram46Captions.IsJson(request.Prompt)) return null;
+        if (RegionalPromptResolver.HasRegionParts(request.Prompt))
+            throw new NotSupportedException("The magic prompt rewrites the whole prompt, so it cannot be combined with region tags.");
+        if (OpenMagicPrompt is null) throw new InvalidOperationException("This pipeline was built without a magic prompt.");
+        _pipeline.EvictResidentWeights();
+        using Ideogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
+        ulong seed = (ulong)(RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next());
+        string caption = magicPrompt.Expand(request.Prompt, width, height, references, seed, cancel);
+        Logs.Info($"[Ideogram4] Magic prompt caption: {caption}");
+        return caption;
     }
 
     /// <summary>Drops the template's assistant turn. The encoder is causal, so the remaining features are those of the shorter prompt.</summary>
