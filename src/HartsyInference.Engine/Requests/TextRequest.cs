@@ -25,19 +25,20 @@ public sealed record TextRequest
     /// <summary>System prompt applied ahead of <see cref="Messages"/>; null/empty for none.</summary>
     public string? SystemPrompt { get; init; }
 
-    /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>
-    public double Temperature { get; init; } = 0.7;
+    /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding. Null takes the model's recommended value for the request's thinking mode
+    /// (<see cref="Services.TextSamplingDefaults"/>), else 0.7.</summary>
+    public double? Temperature { get; init; }
 
-    /// <summary>Nucleus (top-P) cutoff.</summary>
-    public double TopP { get; init; } = 0.95;
+    /// <summary>Nucleus (top-P) cutoff. Null takes the model's recommended value for the request's thinking mode, else 0.95.</summary>
+    public double? TopP { get; init; }
 
-    /// <summary>Top-K cutoff; null uses the model default.</summary>
+    /// <summary>Top-K cutoff; null uses the model's recommended value, else the filter is off.</summary>
     public int? TopK { get; init; }
 
-    /// <summary>Min-P cutoff; null uses the model default.</summary>
+    /// <summary>Min-P cutoff; null uses the model's recommended value, else the filter is off.</summary>
     public double? MinP { get; init; }
 
-    /// <summary>Repetition penalty; null uses the model default.</summary>
+    /// <summary>Repetition penalty; null uses the model's recommended value, else no penalty.</summary>
     public double? RepetitionPenalty { get; init; }
 
     /// <summary>Maximum tokens to generate.</summary>

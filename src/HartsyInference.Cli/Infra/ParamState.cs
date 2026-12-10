@@ -106,8 +106,9 @@ public sealed class ParamState
                 break;
             case Modality.Text:
                 _values["max-tokens"] = "256";
-                _values["temperature"] = "0.7";
-                _values["top-p"] = "0.95";
+                // Empty = the model family recommendation, applied by the engine.
+                _values["temperature"] = "";
+                _values["top-p"] = "";
                 _values["seed"] = "-1";
                 _values["graph-decode"] = "false";
                 _values["system"] = "";

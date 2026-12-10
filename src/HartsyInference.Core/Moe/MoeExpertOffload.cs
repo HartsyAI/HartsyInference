@@ -43,20 +43,22 @@ public readonly record struct MoeOffloadStats(long ResidentRows, long StreamedRo
 /// </remarks>
 public sealed class MoeExpertOffload : IDisposable
 {
-    private readonly DecayedLfuHysteresisPolicy _scores;
+    private readonly DecayedLfuHysteresisPolicy? _scores;
     private readonly IDisposable? _owned;
     private readonly List<ExpertKey> _admit = [];
     private readonly Dictionary<int, Func<ExpertKey, ExpertWeights>> _layers = [];
     private readonly Dictionary<int, long> _expertBytes = [];
+    private readonly Dictionary<ExpertKey, int> _missCounts = [];
     private long _residentRows, _streamedRows, _hostRows, _admitted;
     private int _disposed;
 
     /// <summary>Creates the offload over <paramref name="cache"/>, which must not have been used yet.</summary>
     /// <param name="cache">The device expert cache; its budget is the offload's expert budget.</param>
     /// <param name="host">Runs experts on the CPU; null runs every miss on the device from a copy uploaded for that call.</param>
-    /// <param name="scores">Recent-use scores: attached to <paramref name="cache"/> to choose eviction victims, and read for admission.</param>
+    /// <param name="scores">The eviction policy, attached to <paramref name="cache"/>; a <see cref="DecayedLfuHysteresisPolicy"/>'s recent-use scores
+    /// are also what the default admission rule reads (another policy admits only by <see cref="AdmitAfterMisses"/>).</param>
     /// <param name="owned">Disposed with the offload after the cache, for whatever else the caller built for it.</param>
-    public MoeExpertOffload(ExpertCacheBase cache, IExpertHostRunner? host, DecayedLfuHysteresisPolicy scores, IDisposable? owned = null)
+    public MoeExpertOffload(ExpertCacheBase cache, IExpertHostRunner? host, IRankedResidencyPolicy scores, IDisposable? owned = null)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(scores);
@@ -66,7 +68,7 @@ public sealed class MoeExpertOffload : IDisposable
         CacheBase = cache;
         Cache = residency;
         Host = host;
-        _scores = scores;
+        _scores = scores as DecayedLfuHysteresisPolicy;
         _owned = owned;
     }
 
@@ -87,6 +89,10 @@ public sealed class MoeExpertOffload : IDisposable
 
     /// <summary>Decayed accesses a miss needs before it may displace a resident expert.</summary>
     public double AdmitMinScore { get; init; } = 8.0;
+
+    /// <summary>Optional admission by repeated misses: with a positive value, a miss may displace a resident expert once it has missed this
+    /// many times since it was last admitted, instead of by <see cref="AdmitMinScore"/>; 0 (the default) keeps the score rule.</summary>
+    public int AdmitAfterMisses { get; init; }
 
     /// <summary>Most misses one layer may queue for upload in one step once the cache is full.</summary>
     public int MaxSwapsPerLayer { get; init; } = 1;
@@ -136,6 +142,7 @@ public sealed class MoeExpertOffload : IDisposable
         if (_admit.Count == 0) return;
         int started = CacheBase.Prefetch(CollectionsMarshal.AsSpan(_admit));
         Interlocked.Add(ref _admitted, started);
+        ForgetAdmittedMisses(_admit);
     }
 
     /// <summary>Uploads the misses the admission rule admits into the cache now, before the layer runs them, so an admitted expert is read
@@ -153,6 +160,7 @@ public sealed class MoeExpertOffload : IDisposable
         if (admitted.Count == 0) return 0;
         int started = CacheBase.Prefetch(CollectionsMarshal.AsSpan(admitted));
         Interlocked.Add(ref _admitted, started);
+        ForgetAdmittedMisses(admitted);
         return started;
     }
 
@@ -160,10 +168,13 @@ public sealed class MoeExpertOffload : IDisposable
     private void SelectAdmissions(List<ExpertKey> misses, List<ExpertKey> into)
     {
         into.Clear();
-        ExpertCacheStats stats = CacheBase.Stats;
+        if (AdmitAfterMisses > 0)
+        {
+            foreach (ExpertKey key in misses) _missCounts[key] = _missCounts.GetValueOrDefault(key) + 1;
+        }
         // Free room is whole experts that fit without evicting anything; past that, only a hot miss may displace a resident one.
         long expertBytes = ExpertBytes(misses[0]);
-        long free = stats.BudgetBytes - stats.ResidentBytes;
+        long free = CacheBase.BudgetBytes - CacheBase.ResidentBytes;
         int fills = expertBytes > 0 ? (int)Math.Min(MaxFillsPerLayer, Math.Max(0, free / expertBytes)) : 0;
         int swaps = MaxSwapsPerLayer;
         foreach (ExpertKey key in misses)
@@ -173,13 +184,25 @@ public sealed class MoeExpertOffload : IDisposable
                 into.Add(key);
                 fills--;
             }
-            else if (swaps > 0 && _scores.ScoreOf(key) >= AdmitMinScore)
+            else if (swaps > 0 && (AdmitAfterMisses > 0 ? _missCounts.GetValueOrDefault(key) >= AdmitAfterMisses
+                : (_scores?.ScoreOf(key) ?? 0.0) >= AdmitMinScore))
             {
                 into.Add(key);
                 swaps--;
             }
             if (fills == 0 && swaps == 0) break;
         }
+    }
+
+    /// <summary>Restarts the miss count of every key in <paramref name="admitted"/> whose upload started (it is in the cache now, by the fill
+    /// or the swap rule); a key the cache found no room for keeps its count.</summary>
+    private void ForgetAdmittedMisses(List<ExpertKey> admitted)
+    {
+        if (AdmitAfterMisses <= 0) return;
+        Span<bool> present = admitted.Count <= 64 ? stackalloc bool[admitted.Count] : new bool[admitted.Count];
+        CacheBase.LookupResident(CollectionsMarshal.AsSpan(admitted), present);
+        for (int i = 0; i < admitted.Count; i++)
+            if (present[i]) _missCounts.Remove(admitted[i]);
     }
 
     /// <summary>Bytes one expert of <paramref name="key"/>'s layer occupies; every expert of a layer has the same shape.</summary>

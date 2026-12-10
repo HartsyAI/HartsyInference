@@ -112,6 +112,10 @@ public partial interface IBackend
     void EmbedGatherDecodeStep(Tensor output, Tensor embedTable, ulong tokenId) =>
         throw new NotSupportedException("EmbedGatherDecodeStep requires GraphDecodeSupported.");
 
+    /// <summary>True when <see cref="EmbedGatherDecodeStep"/> gathers a row of <paramref name="width"/> values from a table stored as
+    /// <paramref name="tableType"/>, so a model can decide at load time where its embedding lives. The default is false.</summary>
+    bool CanGatherEmbedRow(DType tableType, int width) => false;
+
     /// <summary>Argmax over the last dim, writing into a persistent buffer (e.g. <see cref="AllocDeviceTokenId"/>) to chain decode.</summary>
     void ArgMaxInto(ulong outputTokenId, Tensor input) =>
         throw new NotSupportedException("ArgMaxInto requires GraphDecodeSupported.");
