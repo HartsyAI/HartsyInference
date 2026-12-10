@@ -264,6 +264,9 @@ public sealed class MiniMaxH3EncodeStageTests(ITestOutputHelper output)
         /// <summary>Whether the embedding table was device-resident right after a preload that the recipe sent.</summary>
         public bool EmbeddingResidentAfterPreload { get; private set; }
 
+        /// <summary>Preloads that carried text-encoder weights: how many times the text encoder was made resident.</summary>
+        public int TextPreloads { get; private set; }
+
         /// <summary>Bytes of the preloads that carried text-encoder weights (the tiny tower's width-5 tensors).</summary>
         public long TextBytes { get; private set; }
 
@@ -293,6 +296,7 @@ public sealed class MiniMaxH3EncodeStageTests(ITestOutputHelper output)
             }
             if (weights.Exists(TextBlocks.Contains))
             {
+                TextPreloads++;
                 TextBytes += weights.Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
             }
             return null;

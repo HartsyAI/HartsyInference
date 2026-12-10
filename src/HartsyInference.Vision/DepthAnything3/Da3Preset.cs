@@ -19,9 +19,6 @@ public sealed record Da3Preset
     /// <c>qknorm_start</c> and <c>rope_start</c> are one number in every shipped config. -1 is a single-view model (<see cref="IsSingleView"/>).</summary>
     public required int AltStart { get; init; }
 
-    /// <summary>True for the mono and metric models: a plain DINOv2 (no camera token, Q/K norm, RoPE or all-view attention) feeding a single DPT head with a sky decoder.
-    /// They run each image on its own (<see cref="Da3SingleViewModel"/>).</summary>
-
     /// <summary>Zero-based blocks whose outputs the head reads.</summary>
     public required int[] OutLayers { get; init; }
 
@@ -37,6 +34,8 @@ public sealed record Da3Preset
     /// <summary>Channels of the head's tapped features.</summary>
     public int HeadWidth => Backbone.HiddenSize * (CatToken ? 2 : 1);
 
+    /// <summary>True for the mono and metric models: a plain DINOv2 (no camera token, Q/K norm, RoPE or all-view attention) feeding a single DPT head with a sky decoder.
+    /// They run each image on its own (<see cref="Da3SingleViewModel"/>).</summary>
     public bool IsSingleView => AltStart < 0;
 
     /// <summary>DA3-SMALL: ViT-S/14, 34.3M parameters.</summary>
@@ -58,7 +57,7 @@ public sealed record Da3Preset
     /// relative, the metric model's is canonical depth that <c>focal·depth/300</c> turns into metres.</summary>
     public static Da3Preset SingleViewLarge => new()
     {
-        Name = "depth-anything/DA3MONO-LARGE", Backbone = Dinov2Preset.Large with { FinalNormEps = 1e-5f }, AltStart = -1, OutLayers = [4, 11, 17, 23],
+        Name = "depth-anything/DA3-SINGLE-VIEW-LARGE", Backbone = Dinov2Preset.Large with { FinalNormEps = 1e-5f }, AltStart = -1, OutLayers = [4, 11, 17, 23],
         Features = 256, OutChannels = [256, 512, 1024, 1024], CatToken = false,
     };
 
