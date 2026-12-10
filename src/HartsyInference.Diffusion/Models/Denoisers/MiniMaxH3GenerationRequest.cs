@@ -33,6 +33,7 @@ public sealed record MiniMaxH3GenerationRequest
     public float CfgScale { get; init; } = 1f;
 
     /// <summary>Resolved PDD adapter strength. Ordinary dense generations leave this at one and ignore it.</summary>
+    [Obsolete("Nothing in the engine reads this value; it is scheduled for removal.")]
     public float PddAdapterStrength { get; init; } = 1f;
 
     /// <summary>Whether planning selected the Hybrid FL+reference packing contract.</summary>
@@ -87,6 +88,7 @@ public sealed record MiniMaxH3GenerationRequest
     /// <summary>Audio latent frames covering <paramref name="pixelFrames"/> at <paramref name="fps"/>. Pass the
     /// <see cref="MiniMaxH3Geometry.AlignFrameCount"/>ed count — sizing this from the caller's raw request generates
     /// audio past the end of the video, which then gets trimmed away.</summary>
+    [Obsolete("Unused by the engine; it is scheduled for removal.")]
     public static int AudioFramesFor(int pixelFrames, double fps, int audioLatentRate = 40) =>
         Math.Max(1, (int)Math.Round(pixelFrames / fps * audioLatentRate));
 }
