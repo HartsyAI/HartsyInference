@@ -82,7 +82,8 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
 - [ ] The CPU Linear kernel applies `Tensor.Fp8ScaleFactor` to fp8 and int8 weights but not to dense or GGUF ones, and the
   fused CUDA GEMVs for GGUF weights (8 rows or fewer, F32 in and out) ignore it too. Only an F16 loop sets it on such a
-  weight, and none is known to reach these routes. Read from the code, not run.
+  weight, and none is known to reach these routes. A LoRA beside a dense weight does follow the damp, so on the CPU such a layer's delta would be
+  32 to 64 times too weak. Read from the code, not run.
 - [ ] Quantized KV beyond existing F16 storage; distinguish storage precision from paged-cache integration.
 - [ ] MMQ-style quantized prefill and missing fused dequant/GEMV variants; several common variants already ship.
 - [ ] IQ1/IQ2/IQ3 codec coverage: inspect the registry for the exact missing formats.
