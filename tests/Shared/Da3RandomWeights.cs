@@ -63,6 +63,45 @@ internal static class Da3RandomWeights
         return w;
     }
 
+    /// <summary>The whole single-view model's tensors for <paramref name="preset"/> (a mono/metric-shaped file: no camera token, no Q/K norm, no head LayerNorm, no resConfUnit1 in
+    /// the coarsest fusion block, one depth channel and the sky decoder).</summary>
+    public static Dictionary<string, Tensor> SingleViewModel(Da3Preset preset, int seed)
+    {
+        Random r = new(seed);
+        Dictionary<string, Tensor> w = Backbone(r, preset.Backbone, int.MaxValue);
+        w.Remove("model.backbone.pretrained.camera_token");
+        int f = preset.Features, half = f / 2, width = preset.HeadWidth;
+        int[] oc = preset.OutChannels;
+        string h = "model.head.";
+        void Conv(string name, long outC, long inC, long k, bool bias = true)
+        {
+            w[h + name + ".weight"] = Make(r, 1.0 / Math.Sqrt(inC * k * k), outC, inC, k, k);
+            if (bias) w[h + name + ".bias"] = Make(r, 0.05, outC);
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            Conv($"projects.{i}", oc[i], width, 1);
+            Conv($"scratch.layer{i + 1}_rn", f, oc[i], 3, bias: false);
+        }
+        Conv("resize_layers.0", oc[0], oc[0], 4);
+        Conv("resize_layers.1", oc[1], oc[1], 2);
+        Conv("resize_layers.3", oc[3], oc[3], 3);
+        for (int i = 1; i <= 4; i++)
+        {
+            string block = $"scratch.refinenet{i}";
+            Conv(block + ".out_conv", f, f, 1);
+            for (int unit = i == 4 ? 2 : 1; unit <= 2; unit++)
+                for (int c = 1; c <= 2; c++) Conv($"{block}.resConfUnit{unit}.conv{c}", f, f, 3);
+        }
+        Conv("scratch.output_conv1", half, f, 3);
+        foreach (string decoder in new[] { "output_conv2", "sky_output_conv2" })
+        {
+            Conv($"scratch.{decoder}.0", 32, half, 3);
+            Conv($"scratch.{decoder}.2", 1, 32, 1);
+        }
+        return w;
+    }
+
     /// <summary>The torch.hub-named backbone of <paramref name="preset"/>; blocks from <paramref name="qkNormFrom"/> on carry the per-head Q/K LayerNorm.</summary>
     public static Dictionary<string, Tensor> Backbone(Random r, Dinov2Preset preset, int qkNormFrom)
     {

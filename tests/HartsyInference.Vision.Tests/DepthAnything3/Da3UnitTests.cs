@@ -161,7 +161,7 @@ public sealed class Da3UnitTests
             ["model.backbone.pretrained.cls_token"] = new Tensor(new TensorShape(1, 1, 1024), DType.F32),
         };
         NotSupportedException error = Assert.Throws<NotSupportedException>(() => Da3Preset.FromWeights(weights));
-        Assert.Contains("mono or metric", error.Message);
+        Assert.Contains("mono/metric", error.Message);
     }
 
     [Fact]
