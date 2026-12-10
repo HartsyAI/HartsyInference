@@ -40,6 +40,8 @@ Benchmark infrastructure already exists in [benchmarks](../../benchmarks/README.
 - [ ] Winograd conv only if VAE/UNet 3×3 stride-1 convolution is a measured bottleneck.
 - [ ] Backfill source for legacy handwritten PTX opportunistically; preserve intentional handwritten MMA kernels.
 - [ ] GPU marching cubes and DINO fusion. Video-specific primitives belong in the video status checklist.
+- [ ] CPU-referenced OpParity checks for `shuffle`, `rotary`, `qkvdecode`, `normmod`, `gating`, `guidance`, `point` and `neighborhood`. 128 of their 131
+  cases compare a backend only with its own recorded run ([VERIFICATION.md](../VERIFICATION.md#op-parity-hartsy-opparity)), so they do not show that two backends agree.
 
 ## 3. AMD / ROCm + cross-vendor (Vulkan) support
 
