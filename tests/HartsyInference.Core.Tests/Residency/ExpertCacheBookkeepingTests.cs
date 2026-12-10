@@ -24,7 +24,7 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
     [Fact]
     public void Decisions_MatchTheReferenceDigest()
     {
-        (ulong digest, _) = Run(tokens: 60);
+        (ulong digest, _, _) = Run(tokens: 60);
         output.WriteLine($"digest {digest:X16}");
         Assert.Equal(ExpectedDigest, digest);
     }
@@ -34,11 +34,26 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
     public void Bookkeeping_MicrosecondsPerLayerCall()
     {
         Run(tokens: 30);
-        (ulong digest, double microseconds) = Run(tokens: 200);
+        (ulong digest, double microseconds, _) = Run(tokens: 200);
         output.WriteLine($"digest {digest:X16}; plan + release + admission: {microseconds:F1} us per layer call, {microseconds * Layers / 1000:F2} ms per token");
     }
 
-    private static (ulong Digest, double MicrosecondsPerLayer) Run(int tokens)
+    /// <summary>Past the clock where a long-unrouted expert's score could underflow (<see cref="IRankedResidencyPolicy.ZeroScoreRank"/> at or
+    /// above zero; a steep decay gets there in about 70k accesses instead of 17.5M), the rank index must keep picking from its fast path and
+    /// still decide exactly as the sorted candidate list does.</summary>
+    [Fact]
+    public void RankIndex_PastTheUnderflowClock_StaysOn_AndMatchesTheSortedList()
+    {
+        (ulong indexed, _, (long indexAfter, long scans)) = Run(tokens: 260, decayPerStep: 0.99);
+        (ulong sorted, _, _) = Run(tokens: 260, decayPerStep: 0.99, sortedVictims: true);
+        output.WriteLine($"index picks past the clock {indexAfter}, scan picks {scans}");
+
+        Assert.Equal(sorted, indexed);
+        Assert.True(indexAfter > 0, "the rank index turned itself off once the clock passed the underflow rank");
+    }
+
+    private static (ulong Digest, double MicrosecondsPerLayer, (long IndexPicksPastClock, long ScanPicks) Picks) Run(int tokens,
+        double decayPerStep = 0.99996, bool sortedVictims = false)
     {
         List<Tensor> tensors = [];
         Dictionary<ExpertKey, ExpertWeights> weights = [];
@@ -53,7 +68,10 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
         }
         long expertBytes = Resolve(new ExpertKey(0, 0)).Bytes;
         FakeDeviceCache cache = new(expertBytes * Layers * Experts * 3 / 4);
-        MoeExpertOffload offload = new(cache, new NullRunner(), new DecayedLfuHysteresisPolicy(0.99996, 0.25));
+        cache.SortedPolicyVictims = sortedVictims;
+        DecayedLfuHysteresisPolicy policy = new(decayPerStep, 0.25);
+        MoeExpertOffload offload = new(cache, new NullRunner(), policy);
+        long indexPicksAtClock = -1;
         try
         {
             for (int l = 0; l < Layers; l++) offload.RegisterLayer(l, Experts, Resolve);
@@ -88,6 +106,7 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
                     foreach (ExpertKey miss in misses) digest = (digest ^ (ulong)(miss.Layer * Experts + miss.Expert)) * 1099511628211UL;
                     offload.AfterLayer(misses);
                     ticks += Stopwatch.GetTimestamp() - start;
+                    if (indexPicksAtClock < 0 && policy.ZeroScoreRank >= 0) indexPicksAtClock = cache.RankedIndexPicks;
                 }
             }
             bool[] present = new bool[Layers * Experts];
@@ -97,39 +116,5 @@ public sealed class ExpertCacheBookkeepingTests(ITestOutputHelper output)
             ExpertCacheStats stats = cache.Stats;
             digest = (digest ^ (ulong)stats.Evictions) * 1099511628211UL;
             digest = (digest ^ (ulong)stats.Prefetches) * 1099511628211UL;
-            return (digest, ticks * 1e6 / Stopwatch.Frequency / ((double)tokens * Layers));
-        }
-        finally
-        {
-            offload.Dispose();
-            foreach (Tensor t in tensors) t.Dispose();
-        }
-    }
-
-    /// <summary>A device whose uploads complete at once and whose fences complete three releases after they are recorded.</summary>
-    private sealed class FakeDeviceCache(long budgetBytes) : ExpertCacheBase(budgetBytes)
-    {
-        private long _fences;
-
-        protected override object? BeginUpload(ExpertWeights weights) => null;
-
-        protected override void AwaitUpload(object pending) { }
-
-        protected override void Evict(ExpertWeights weights) { }
-
-        protected override object RecordFence() => ++_fences;
-
-        protected override bool IsFenceDone(object fence) => (long)fence <= _fences - 3;
-
-        protected override void WaitFence(object fence) { }
-
-        protected override void DestroyFence(object fence) { }
-
-        protected override void Drain() { }
-    }
-
-    private sealed class NullRunner : IExpertHostRunner
-    {
-        public void Run(ExpertProgram program, ExpertKey key, ReadOnlySpan<float> x, int rows, Span<float> y) => y.Clear();
-    }
-}
+            long pastClock = indexPicksAtClock < 0 ? 0 : cache.RankedIndexPicks - indexPicksAtClock;
+ 

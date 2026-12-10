@@ -36,6 +36,15 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     }));
     private readonly Dictionary<ExpertLayerKey, SortedSet<ExpertCacheEntry>> _neverRouted = [];
     private IRankedResidencyPolicy? _rankedPolicy;
+
+    /// <summary>Victim picks a ranked policy took from the rank index, and from the full scan; tests read them.</summary>
+    internal long RankedIndexPicks { get; private set; }
+
+    /// <inheritdoc cref="RankedIndexPicks"/>
+    internal long RankedScanPicks { get; private set; }
+
+    /// <summary>Test hook: a ranked policy chooses its victims from the sorted candidate list, the reference the rank index must match.</summary>
+    internal bool SortedPolicyVictims { get; set; }
     private readonly Dictionary<ExpertLayerKey, ExpertBank> _banks = [];
     private readonly Dictionary<ExpertKey, ExpertCacheEntry> _entries = [];
     private readonly Dictionary<ExpertLayerKey, long> _layerFrequency = [];
@@ -541,7 +550,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         }
         else
         {
-            freed = _residencyPolicy is IRankedResidencyPolicy ranked
+            freed = _residencyPolicy is IRankedResidencyPolicy ranked && !SortedPolicyVictims
                 ? ChooseRankedVictims(over, requested, protectedLayers, victims, ranked)
                 : ChoosePolicyVictims(over, requested, protectedLayers, victims);
         }
@@ -634,11 +643,18 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     /// <summary>One pick of <see cref="ChooseRankedVictims"/> from the rank index. While no routed expert can score exactly zero
     /// (<see cref="IRankedResidencyPolicy.ZeroScoreRank"/> below every rank), the experts never routed score zero and tie, and among them the
     /// built-in order is colder layer, then older use (they hold no fence and are not protected); otherwise the candidates within the rank
-    /// slack of the least are compared exactly. Falls back to the scan when ranks could underflow to zero.</summary>
+    /// slack of the least are compared exactly. Falls back to the scan only while the least routed rank is at or under that rank, where a
+    /// routed expert's score could underflow to zero and tie with the never-routed ones; such an expert is the next victim, so the index
+    /// is used again once it leaves.</summary>
     private ExpertCacheEntry? PickRankedVictim(HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen,
         IRankedResidencyPolicy ranked)
     {
-        if (ranked.ZeroScoreRank >= 0) return PickRankedVictimByScan(requested, protectedLayers, chosen, ranked);
+        if (_byRank.Min is { } leastRouted && leastRouted.Rank <= ranked.ZeroScoreRank)
+        {
+            RankedScanPicks++;
+            return PickRankedVictimByScan(requested, protectedLayers, chosen, ranked);
+        }
+        RankedIndexPicks++;
         ExpertCacheEntry? weakest = null;
         long weakestFrequency = 0;
         foreach (KeyValuePair<ExpertLayerKey, SortedSet<ExpertCacheEntry>> layer in _neverRouted)

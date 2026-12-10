@@ -773,7 +773,16 @@ public sealed partial class TextService : ITextService, IDisposable
         return (dense, expert, head);
     }
 
-    /// <summary>Each trunk layer's device K/V cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
+    /// <summary>Device bytes one qwen4exp full-attention layer preallocates for <paramref name="contextTokens"/>
+    /// (<see cref="Qwen4Config.AttentionLayerReserveBytes"/>), read from the GGUF header.</summary>
+    internal static long Qwen4AttentionReserveBytes(GgufMetadata m, int contextTokens)
+    {
+        string arch = Qwen4GgufArchitecture;
+        return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"), m.GetInteger($"{arch}.attention.key_length"),
+            m.GetInteger($"{arch}.embedding_length"), m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m));
+    }
+
+    /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
     /// projection), zero for a Gated DeltaNet layer, whose state stays on the host.</summary>
     internal static long[] Qwen4KvSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers, long kvBytesPerLayer)
     {
@@ -1357,7 +1366,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// routed experts grouped per projection, during the load and keeps them for the model's lifetime. A stage whose experts do not fit keeps its dense
     /// weights resident and attaches one <see cref="MoeExpertOffload"/> sized from its budget: the experts fill the VRAM the dense weights leave, the rest
     /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
-    /// keeps room for its full-attention layers' device K/V cache at <paramref name="contextTokens"/>.</summary>
+    /// keeps room for its full-attention layers' caches, which every new sequence preallocates for <paramref name="contextTokens"/>.</summary>
     private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens)
     {
         DisposeStageBackends(slot);
@@ -1368,8 +1377,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
         (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
-        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, contextTokens * Qwen4Config.AttentionCacheBytesPerToken(
-            header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.attention.head_count_kv"), header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.attention.key_length")));
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens));
         long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
 
         // The budgets come from live backends, so a context's own memory is already out of the free figure the plan reads.
@@ -1419,6 +1427,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, placement, options);
             slot.SsmModel = ssm;
+            ((Qwen4SsmModel)ssm.Model).Trunk.ReservedContextTokens = contextTokens;
             slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
 
             if (expertsOffloaded)
@@ -1924,6 +1933,7 @@ public sealed partial class TextService : ITextService, IDisposable
             slot.LoadedPath = path;
             // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
             if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
+            if (qwen4 && !backend.Device.IsCpu && slot.SsmModel.Model is Qwen4SsmModel qwen4Model) qwen4Model.Trunk.ReservedContextTokens = PlannedContextTokens(request);
             if (qwen4 && !qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.

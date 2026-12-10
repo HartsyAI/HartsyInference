@@ -79,6 +79,14 @@ internal static class Qwen4GgufConfig
         return checked((int)(pleTableWidth * pleHeads));
     }
 
+    /// <summary>The indexer's pooling group size <paramref name="m"/> declares for its trunk layers (<see cref="CompressRatio"/>).</summary>
+    internal static int CompressRatio(GgufMetadata m)
+    {
+        int trunk = Qwen4MtpLayout.TrunkLayers(m);
+        bool[] linear = (m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers")).Take(trunk).ToArray();
+        return CompressRatio([.. (m.GetIntArray($"{Arch}.attention.compress_ratios") ?? []).Take(trunk)], linear);
+    }
+
     /// <summary>The indexer's pooling group size. The GGUF stores one ratio per layer (0 on the linear-attention layers, the group size on the
     /// full-attention ones); the trunk reads one value, so every full-attention layer must agree. No array means the config default.</summary>
     internal static int CompressRatio(int[] compress, bool[] linear)

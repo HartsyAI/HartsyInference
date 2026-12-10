@@ -36,6 +36,14 @@ public sealed class Qwen4AttentionDeviceCacheCudaTests
     public void Decode_BelowTheBudget_FromStepGraphs_MatchesTheFullPrefill() =>
         AssertDecodeMatchesPrefill(budget: 4096, prefill: 12, total: 24, stepGraph: true);
 
+    /// <summary>A prefill that crosses the budget in one call: the indexer goes live on an empty cache and selects for every row.</summary>
+    [CudaFact]
+    public void Decode_AfterAPrefillThatCrossesTheBudget_MatchesTheFullPrefill() => AssertDecodeMatchesPrefill(budget: 8, prefill: 20, total: 28);
+
+    /// <summary>A cache preallocated for the context (<see cref="Qwen4Model.ReservedContextTokens"/>) gives the same rows as one grown by doubling.</summary>
+    [CudaFact]
+    public void Decode_WithAReservedContext_MatchesTheFullPrefill() => AssertDecodeMatchesPrefill(budget: 16, prefill: 10, total: 30, reserved: 32);
+
     [CudaFact]
     public void FreshState_ReproducesTheRun()
     {
@@ -56,11 +64,12 @@ public sealed class Qwen4AttentionDeviceCacheCudaTests
         Assert.Equal(first, again);
     }
 
-    private static void AssertDecodeMatchesPrefill(int budget, int prefill, int total, bool stepGraph = false)
+    private static void AssertDecodeMatchesPrefill(int budget, int prefill, int total, bool stepGraph = false, int reserved = 0)
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         using Qwen4Model model = Qwen4RealShapeModel.Build(backend, [false], budget: budget, fileTypes: stepGraph);
         model.UseStepGraph = stepGraph;
+        model.ReservedContextTokens = reserved;
         int[] ids = Ids(model, total);
         int d = model.Config.HiddenSize;
         float[] full = model.Hidden(ids);

@@ -354,8 +354,9 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(demand.PrefillBytesPerToken > 0);
     }
 
-    /// <summary>The 35B-A3B shape: 40 trunk blocks, 10 of them full attention, 2 KV heads of 256, plus one draft block that is never run.
-    /// Its device K/V cache costs 40 KiB a token, 320 MiB at the planner's 8,192-token floor, and an offload plan's expert cache gives up
+    /// <summary>The 35B-A3B shape: 40 trunk blocks, 10 of them full attention, 2 KV heads of 256, hidden 2048, indexer top-k 2048 in groups
+    /// of 4, plus one draft block that is never run. Each attention layer preallocates K/V for the context (40 KiB a token over the ten) and
+    /// at most 2,051 waiting hidden rows: 320 MiB + 160.2 MiB at the planner's 8,192-token floor, and an offload plan's expert cache gives up
     /// exactly that.</summary>
     [Fact]
     public void DemandReader_Qwen4_RealShape_ReservesTheAttentionKvCache_FromTheExpertCache()
@@ -373,6 +374,8 @@ public sealed class Qwen4TextPathTests : IDisposable
             "expert_used_count" => 8,
             "expert_feed_forward_length" => 512,
             "hyper_connection.count" => 4,
+            "attention.indexer.top_k" => 2048,
+            TextPlacementDemandReader.Qwen4CompressRatioKey => 4,
             _ => null,
         };
         List<TextTensorInfo> tensors = [new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 60L << 30), new("blk.0.attn_qkv_gate.weight", DType.Q8_0, 2L << 30)];
@@ -381,17 +384,22 @@ public sealed class Qwen4TextPathTests : IDisposable
 
         TextPlacementDemand demand = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: TextPlacementPlanner.MinContextTokens,
             includeRedundantSplits: false, kvF16: false);
-        TextPlacementDemand hostKv = demand with { KvBytesPerToken = 0 };
+        TextPlacementDemand hostKv = demand with { KvBytesPerToken = 0, KvFixedBytes = 0 };
         TextPlacementDevice card = new("cuda:0", 24 * Gib);
         TextPlacement withKv = TextPlacementPlanner.Plan(demand, [card], hostFreeBytes: 64 * Gib, TextPlacementMode.Offload);
         TextPlacement withoutKv = TextPlacementPlanner.Plan(hostKv, [card], hostFreeBytes: 64 * Gib, TextPlacementMode.Offload);
 
+        long pending = 10L * 2051 * 2048 * 4;
         Assert.Equal(10 * 2 * 2 * 256 * 4, demand.KvBytesPerToken);
-        Assert.Equal(335_544_320L, demand.KvBytes);
+        Assert.Equal(pending, demand.KvFixedBytes);
+        Assert.Equal(335_544_320L + 168_017_920L, demand.KvBytes);
+        Assert.Equal(10 * Qwen4Config.AttentionLayerReserveBytes(8192, 2, 256, 2048, 2048, 4), demand.KvBytes);
         Assert.True(withKv.Feasible, withKv.Reason);
         Assert.Equal(demand.KvBytes, withoutKv.ExpertBudgetBytes - withKv.ExpertBudgetBytes);
-        // A longer request reserves proportionally more.
-        Assert.Equal(4 * demand.KvBytes, (demand with { ContextTokens = 4 * TextPlacementPlanner.MinContextTokens }).KvBytes);
+        // A longer request reserves more K/V; the waiting rows stay capped.
+        TextPlacementDemand longer = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 4 * TextPlacementPlanner.MinContextTokens,
+            includeRedundantSplits: false, kvF16: false);
+        Assert.Equal(4 * 335_544_320L + pending, longer.KvBytes);
     }
 
     [Fact]
