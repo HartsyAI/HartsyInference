@@ -89,20 +89,6 @@ def main() -> None:
         sys.exit(f"missing={missing[:8]} unexpected={unexpected[:8]} unused={sorted(set(weights) - used)[:8]}")
     model = model.to(args.device)
 
-    taps = {}
-
-    def tap(name):
-        return lambda module, inputs, output: taps.__setitem__(name, output.detach().float().cpu().clone())
-
-    model.bb.register_forward_hook(lambda m, i, o: taps.update({f"bb_{n}": t.detach().float().cpu().clone() for n, t in enumerate(o)}))
-    model.squeeze_module.register_forward_hook(tap("squeeze_out"))
-    for stage in range(5):
-        model.decoder.inward_refs[str(stage)].register_forward_hook(tap(f"inward_ref{stage}_out"))
-    for stage in range(4):
-        model.decoder.decoder_blocks[stage].register_forward_hook(tap(f"decoder_block{stage}_out"))
-    for stage in range(3):
-        model.decoder.or_module.stages[stage].register_forward_hook(tap(f"or_stage{stage}_out"))
-
     rgb = np.asarray(Image.open(args.image).convert("RGB"), dtype=np.uint8)
     transform = transforms.Compose([
         transforms.Resize((1024, 1024)), transforms.ToTensor(), transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
@@ -118,13 +104,32 @@ def main() -> None:
             return model.decoder([x, x1, x2, x3, model.squeeze_module(x4)])[-1].float().cpu()
 
     if args.device == "cuda":
-        for label, run in (("f32", forward), ("bf16 autocast", lambda: model(pixels.cuda())[-1].cpu())):
+        # Timed before the taps are attached: they copy every stage to the host. cuDNN convolutions use TF32 unless told not to.
+        for label, run, tf32 in (("exact f32", forward, False), ("f32 with TF32", forward, True), ("bf16 autocast", lambda: model(pixels.cuda())[-1].cpu(), True)):
+            torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = tf32
             torch.cuda.reset_peak_memory_stats()
             for attempt in range(4):
                 started = time.perf_counter()
                 run()
                 print(f"{label} forward {attempt}: {time.perf_counter() - started:.3f} s")
             print(f"{label} peak allocated {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB, reserved {torch.cuda.max_memory_reserved() / 2**20:.0f} MiB")
+
+    taps = {}
+
+    def tap(name):
+        return lambda module, inputs, output: taps.__setitem__(name, output.detach().float().cpu().clone())
+
+    model.bb.register_forward_hook(lambda m, i, o: taps.update({f"bb_{n}": t.detach().float().cpu().clone() for n, t in enumerate(o)}))
+    model.squeeze_module.register_forward_hook(tap("squeeze_out"))
+    for stage in range(5):
+        model.decoder.inward_refs[str(stage)].register_forward_hook(tap(f"inward_ref{stage}_out"))
+    for stage in range(4):
+        model.decoder.decoder_blocks[stage].register_forward_hook(tap(f"decoder_block{stage}_out"))
+    for stage in range(3):
+        model.decoder.or_module.stages[stage].register_forward_hook(tap(f"or_stage{stage}_out"))
+
+    if args.device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
         # What the model's own bf16 autocast costs against its F32 path, stage by stage: the yardstick for the engine's default knobs.
         taps.clear()
         half_logits = model(pixels.cuda())[-1].float().cpu()
@@ -137,7 +142,7 @@ def main() -> None:
         levels = [np.asarray(transforms.functional.to_pil_image(value.sigmoid()[0]).resize((rgb.shape[1], rgb.shape[0])), dtype=np.int32)
                   for value in (half["logits"], exact["logits"])]
         print(f"bf16 autocast matte: max {np.abs(levels[0] - levels[1]).max()} levels, {(np.abs(levels[0] - levels[1]) > 1).sum()} pixels off by more than one")
-        taps.clear()
+    taps.clear()
     logits = forward()
     matte = transforms.functional.to_pil_image(logits.sigmoid()[0]).resize((rgb.shape[1], rgb.shape[0]))
 
