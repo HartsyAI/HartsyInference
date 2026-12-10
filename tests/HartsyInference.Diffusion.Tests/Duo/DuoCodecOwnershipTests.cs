@@ -63,8 +63,6 @@ public sealed class DuoCodecOwnershipTests : IDisposable
 
     /// <summary>The audio VAE load fails while the reference encoder exists and only <c>LoadCodecs</c>'s loaders hold it: either before it
     /// reads anything (a missing or unreadable file) or at its first tensor allocation.</summary>
-    /// <remarks>A fault later inside the audio decoder's <c>LoadWeights</c>, or inside the video decoder's or encoder's, is not injected
-    /// here: each of those leaks the copies it made before the fault (a separate defect of those loaders, outside this fix).</remarks>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -92,6 +90,49 @@ public sealed class DuoCodecOwnershipTests : IDisposable
 
         List<string> leaks = probe.Leaks();
         Assert.True(leaks.Count == 0, $"{leaks.Count} of {probe.Created.Count} tensors:{Environment.NewLine}{string.Join(Environment.NewLine, leaks)}");
+    }
+
+    /// <summary>A fault at every allocation of the whole codec load, inside the three VAE weight loads included, leaves nothing behind
+    /// once the loaders gathered so far are disposed as <see cref="DuoRecipe"/>'s failed build disposes them.</summary>
+    [Fact]
+    public void EveryAllocationFaultDuringTheCodecLoadReleasesEveryTensorCreatedBeforeIt()
+    {
+        int events;
+        using (TensorFaultProbe counter = new())
+        {
+            List<IDisposable> clean = [];
+            DuoRecipe.LoadCodecs(Assets, clean, LoadVideoVae, LoadAudioVae);
+            new CompositeDisposable([.. clean]).Dispose();
+            events = counter.Events;
+        }
+
+        List<string> failures = [];
+        for (int n = 1; n <= events; n++)
+        {
+            List<IDisposable> loaders = [];
+            using TensorFaultProbe probe = new() { FailAtEvent = n };
+            try
+            {
+                DuoRecipe.LoadCodecs(Assets, loaders, LoadVideoVae, LoadAudioVae);
+                failures.Add($"event {n}: the load finished; the fault was not raised.");
+            }
+            catch (InjectedTensorFault)
+            {
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"event {n}: {ex.GetType().Name} instead of the injected fault: {ex.Message}");
+            }
+            new CompositeDisposable([.. loaders]).Dispose();
+            foreach (string leak in probe.Leaks())
+            {
+                failures.Add($"event {n} ({probe.FaultSite}): {leak}");
+            }
+        }
+
+        Assert.True(events > 100, $"the sweep saw only {events} events.");
+        Assert.True(failures.Count == 0,
+            $"{failures.Count} problems over {events} fault points:{Environment.NewLine}{string.Join(Environment.NewLine, failures.Take(20))}");
     }
 
     [Fact]
