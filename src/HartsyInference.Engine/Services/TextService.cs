@@ -406,8 +406,10 @@ public sealed partial class TextService : ITextService, IDisposable
                     new TextChunk
                     {
                         Kind = TextChunkKind.Usage,
-                        Usage = new TextUsage(outcome.PromptTokens, outcome.CompletionTokens, PrefillMilliseconds: outcome.PrefillMilliseconds,
-                            DecodeMilliseconds: outcome.DecodeMilliseconds),
+                        Usage = new TextUsage(outcome.PromptTokens, outcome.CompletionTokens)
+                        {
+                            PrefillMilliseconds = outcome.PrefillMilliseconds, DecodeMilliseconds = outcome.DecodeMilliseconds,
+                        },
                     },
                 ];
             },

@@ -1,12 +1,16 @@
 namespace HartsyInference.Engine.Requests;
 
-/// <summary>Token accounting of a finished text request; the draft counts are zero when speculative decoding was off. The timings are
-/// the request's prefill (the prompt up to the first sampled token, so also its time to first token) and decode (the tokens after it)
-/// wall times; zero when the path did not time them.</summary>
+/// <summary>Token accounting of a finished text request; the draft counts are zero when speculative decoding was off.</summary>
 public readonly record struct TextUsage(
-    int PromptTokens, int CompletionTokens, int CachedPromptTokens = 0, int DraftAccepted = 0, int DraftProposed = 0,
-    double PrefillMilliseconds = 0, double DecodeMilliseconds = 0)
+    int PromptTokens, int CompletionTokens, int CachedPromptTokens = 0, int DraftAccepted = 0, int DraftProposed = 0)
 {
+    /// <summary>Prefill wall time in milliseconds: the prompt up to the first sampled token, so also the time to first token; 0 when the
+    /// path did not time it.</summary>
+    public double PrefillMilliseconds { get; init; }
+
+    /// <summary>Decode wall time in milliseconds (the tokens after the first); 0 when the path did not time it.</summary>
+    public double DecodeMilliseconds { get; init; }
+
     /// <summary>Prompt tokens processed per second of prefill; zero when the prefill was not timed.</summary>
     public double PromptTokensPerSecond => PerSecond(PromptTokens - CachedPromptTokens, PrefillMilliseconds);
 
