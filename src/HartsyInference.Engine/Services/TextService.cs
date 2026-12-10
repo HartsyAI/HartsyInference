@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -470,7 +471,7 @@ public sealed partial class TextService : ITextService, IDisposable
             if (scheduler is null)
             {
                 // The pipeline route generates under the lock, as it always has.
-                return await Task.Run(() => RunPipeline(slot, deviceKey, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false);
+                return LogStats(await Task.Run(() => RunPipeline(slot, deviceKey, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false));
             }
         }
         finally
@@ -480,12 +481,27 @@ public sealed partial class TextService : ITextService, IDisposable
         // The scheduled route runs without the slot lock, so concurrent requests join the same batch.
         try
         {
-            return await RunScheduledAsync(scheduler, slot, request, sink, diagnosticId, cancel).ConfigureAwait(false);
+            return LogStats(await RunScheduledAsync(scheduler, slot, request, sink, diagnosticId, cancel).ConfigureAwait(false));
         }
         finally
         {
             slot.ExitLease();
         }
+    }
+
+    /// <summary>Logs one line per finished request: its prompt tokens, time to first token and prompt and decode rates (the figures the
+    /// usage frame and the non-streamed reply carry), or only the token counts on a route that does not time them.</summary>
+    private static GenOutcome LogStats(GenOutcome outcome)
+    {
+        TextUsage usage = new(outcome.PromptTokens, outcome.CompletionTokens)
+        {
+            PrefillMilliseconds = outcome.PrefillMilliseconds, DecodeMilliseconds = outcome.DecodeMilliseconds,
+        };
+        Logs.Info(usage.PrefillMilliseconds > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens}, ttft_ms {usage.PrefillMilliseconds:F0}, "
+                + $"prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, decode_tok_s {usage.DecodeTokensPerSecond:F1}.")
+            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} (this route does not time its prefill).");
+        return outcome;
     }
 
     /// <summary>Loads the request's model onto <paramref name="slot"/>. Returns the scheduler when the request takes the scheduled route, with a lease on it already taken; null when it takes the pipeline route. Caller holds <see cref="TextDeviceSlot.Lock"/>.</summary>
