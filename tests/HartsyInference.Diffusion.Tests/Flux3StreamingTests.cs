@@ -7,6 +7,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Requests;
 using HartsyInference.LLM.Tests;
 using HartsyInference.Tests.Shared;
 using Xunit;
