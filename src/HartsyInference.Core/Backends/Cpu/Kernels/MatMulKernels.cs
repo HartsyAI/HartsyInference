@@ -105,7 +105,12 @@ public static class MatMulKernels
                 $"The CPU linear kernel takes int8 weights only as int8_tensorwise with per-row scales; this weight {weight.Shape} has none.");
         if (info.ConvRotGroupSize != 0)
             throw new NotSupportedException($"The CPU linear kernel does not undo the ConvRot rotation (group {info.ConvRotGroupSize}); dequantise the weight first.");
-        return HartsyInference.Core.Tensors.Int8ConvRotCodec.DequantToF32Exact(weight, info.RowScale);
+        Tensor dense = HartsyInference.Core.Tensors.Int8ConvRotCodec.DequantToF32Exact(weight, info.RowScale);
+        if (weight.Fp8ScaleFactor != 1f)
+        {
+            foreach (ref float value in dense.AsSpan<float>()) value *= weight.Fp8ScaleFactor;
+        }
+        return dense;
     }
 
     /// <summary>Linear layer: output[M,N] = input[M,K] × weight^T[K,N] + bias[N]. Weight is [N, K] row-major (PyTorch convention). Uses tiled GEMM with AVX2 for the matmul, then adds bias.</summary>

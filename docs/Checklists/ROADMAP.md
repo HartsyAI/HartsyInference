@@ -84,10 +84,12 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
   images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
-- [ ] A LoRA adjunct ignores its base weight's `Tensor.Fp8ScaleFactor`: `LowRankAdjunctGemm.Accumulate` adds the
-  delta unscaled, so on a weight an F16 loop damps (`numerics.ditF16`, a LoRA that cannot merge into the base) the
-  delta would be too strong by the inverse of the damp (32 times at 1/32) relative to the base product, on CUDA and
-  Vulkan. Inferred from the code, not run.
+- [ ] The CPU Linear kernel applies `Tensor.Fp8ScaleFactor` to fp8 and int8 weights but not to dense or GGUF ones, and the
+  fused CUDA GEMVs for GGUF weights (8 rows or fewer, F32 in and out) ignore it too. Only an F16 loop sets it on such a
+  weight, and none is known to reach these routes. A LoRA beside a dense weight does follow the damp, so on the CPU such a layer's delta would be
+  32 to 64 times too weak. Read from the code, not run.
+- [ ] Ideogram 4 INT8 in F16 is still far from F32 after the damp fix (#1764): mean pixel difference 2.9 and 7.3 of 255 on two prompts, up to 243 on
+  single pixels ([numbers](PARITY_VERIFICATION.md)). The cause is not bisected. Start with a per-step latent comparison of F16 against F32.
 - [ ] Quantized KV beyond existing F16 storage; distinguish storage precision from paged-cache integration.
 - [ ] MMQ-style quantized prefill and missing fused dequant/GEMV variants; several common variants already ship.
 - [ ] IQ1/IQ2/IQ3 codec coverage: inspect the registry for the exact missing formats.
@@ -141,6 +143,12 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Wan 2.2 TI2V-5B to ComfyUI parity (warm 6.6 s vs 4.5 s at 512×320, 25 f, 20 steps on a 4090). The gap is the
   denoise: GEMMs already run near the card's F16 rate, and ~1.5 s per generation is per-op glue across ~330 ops per
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
+- [ ] Bernini-R: the live memory peak of the A14B pair at 848x480 on 24 GB (it fills the card and retries allocations), a block comparison of the released pair,
+  a SwarmUI class, and the reference's motion-edit sentence ([status](MODEL_STATUS_VIDEO.md#bernini-r)).
+- [ ] Bernini-R's memory estimate (`BerniniRecipe.DescribeMemory`) counts the target's tokens only, because the planner's request carries no
+  reference media. A video edit about doubles them. The denoise loop reserves for the real count, so only the planner's own choices are low.
+- [ ] Plain Wan 2.1 decodes its VAE in F32, which takes 11.0 GB at 848x480 and spills on a 12 GB card, and
+  `WanVideoPipeline.WanDecodeReserveBytes` expects 5.0 GB. Bernini-R already decodes in BF16 (`Wan21VaeDecoder` `computeDtype`).
 - [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
   camera solve, a splat rasteriser, 3DGS training, guided rings 2 to 4 and the Stage 2 polish are not ported
   ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)). On hold: the DA3 camera-pose check failed on 2026-12-09

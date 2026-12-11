@@ -88,11 +88,28 @@ features remain subject to their individual
 `hartsy video --preset h3-splat-orbit --init-image subject.png -m minimax-h3` runs ring 1 of H3-Image-to-Splat: a matted
 360-degree orbit of the subject (frames, `rgba/` mattes, nominal `cameras.json`), not a splat.
 
+## Bernini-R: video and picture editing
+
+Bernini-R (ByteDance, Apache-2.0) generates and edits clips on Wan weights, conditioned by source videos and reference pictures.
+`-m bernini-r-1.3b` is the small build; `-m bernini-r-a14b` is the Wan 2.2 expert pair, which
+fills a 24 GB card at the default size and has not been compared with ByteDance's code. What you pass picks the task:
+
+```
+hartsy video "add a snowman beside the dog" -m bernini-r-1.3b --ref-video dog.mp4
+hartsy video "put the shirt from the picture on the person" -m bernini-r-1.3b --ref-video person.mp4 --ref-image shirt.png
+hartsy video "the statue from image0 sits on the bench from image1" -m bernini-r-1.3b --ref-image statue.png --ref-image bench.png
+hartsy video "delete the bicycle" -m bernini-r-1.3b --init-image street.png --frames 1
+```
+
+An edit takes the size of its source, and its length up to `--frames`. A second `--ref-video` is put into the first. The API takes
+the same fields (`referenceVideos`, `referenceImages`, `initImage`) at `POST /v1/native/video/stream`. Reading a source video needs
+ffmpeg. Status and evidence: [video models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#bernini-r).
+
 ## HairDeck: hair cards from one image
 
 HairDeck (`hairdeck`) turns one character image into a GLB of hair cards, with per-card colours and optional spring-bone
-chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck
-(its BiRefNet-matting preprocessing needs `LeakyRelu`, which the Vulkan backend does not implement). Weights are from
+chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck,
+because none of it has been checked there. Weights are from
 [`hyz317/HairDeck`](https://huggingface.co/hyz317/HairDeck) (Apache-2.0). Output is static (hair cards and chain tubes) or
 rigged (the cards skinned to the spring chains, with head-motion clips). VRM packaging is not implemented.
 

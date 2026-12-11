@@ -83,7 +83,7 @@ public sealed unsafe class Flux2SingleBlock
         if (branchDamp != 1.0f)
         {
             // Weight damp rides the GEMM alpha; bias (qkvBias variants only) gets a value-scaled copy.
-            _toOutWeight!.Fp8ScaleFactor *= branchDamp;
+            _toOutWeight!.DampOutput(branchDamp);
             if (_toOutBias is not null) _toOutBias = ChromaF16.DampBias(_toOutBias, branchDamp);
         }
     }
