@@ -328,11 +328,12 @@ public sealed partial class Qwen4Model
     {
         owned = false;
         // A capture bakes in the kernels the settings chose then (numerics.ssmScanStaged picks the fused step's scan, for one). After a
-        // settings change, host-wide or a request's own knob profile, the segment is dropped and warms up on the kernels chosen now before
-        // it captures again, as a new sequence's does.
+        // settings change, host-wide or a request's own knob profile (compared by its values: a recipe builds an equal one per call), the
+        // segment is dropped and warms up on the kernels chosen now before it captures again, as a new sequence's does. Any host-wide change
+        // counts, even to a knob these kernels never read: one warm-up step and one capture per segment, once per change.
         long settings = KnobStore.Generation;
         KnobProfile? profile = KnobProfileScope.Current;
-        if (_segments.TryGetValue(from, out StepSegment? stale) && (stale.Settings != settings || !ReferenceEquals(stale.Profile, profile)))
+        if (_segments.TryGetValue(from, out StepSegment? stale) && (stale.Settings != settings || !KnobProfile.SameSettings(stale.Profile, profile)))
         {
             Logs.Info($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} capture again after a settings change.");
             stale.Dispose();
