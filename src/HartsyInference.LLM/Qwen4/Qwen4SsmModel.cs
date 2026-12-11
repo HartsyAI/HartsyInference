@@ -112,7 +112,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <summary>The length at which <see cref="ForwardLastLogits"/> takes the next mark; -1 for none.</summary>
     private int _markAt = -1;
 
-    /// <summary>The state began with an image prompt; its rows are not text ids, so it is not reused.</summary>
+    /// <summary>The state began with an image prompt; its rows are not text ids, so it is not reused. A second guard: the image prompt resets
+    /// the state, which clears <see cref="_stateKey"/>, so the key check already refuses it.</summary>
     private bool _imageState;
 
     /// <summary>The context the state's attention caches were sized for (0: they grow).</summary>
@@ -123,6 +124,15 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
 
     /// <summary>The marks the state holds now.</summary>
     internal int MarkCount => _marks.Count;
+
+    /// <summary>The lengths of the marks the state holds, oldest first; tests read them.</summary>
+    internal int[] MarkLengths => [.. _marks.Select(m => m.Length)];
+
+    /// <summary>Marks dropped because taking them failed (<see cref="TakeMark"/>); tests read it.</summary>
+    internal int DroppedMarks { get; private set; }
+
+    /// <summary>Test hook: the next mark fails as a device allocation would.</summary>
+    internal bool FailNextMarkForTest { get; set; }
 
     private void ForgetConversation()
     {
@@ -144,6 +154,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         ArgumentNullException.ThrowIfNull(promptIds);
         ArgumentNullException.ThrowIfNull(key);
         int kept = 0;
+        bool whole = false;
         int need = _model.ContextFor(promptIds.Count, replyTokens);
         if (key == _stateKey && !_imageState && !_state.Faulted && _state.Length > 0 && (need == 0 ? _stateContext == 0 : need <= _stateContext))
         {
@@ -151,6 +162,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             if (held < promptIds.Count && StartsWith(promptIds, _state.Ids, held))
             {
                 kept = held;
+                whole = true;
             }
             else
             {
@@ -176,7 +188,12 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             SizeForConversation(promptIds.Count, replyTokens);
         }
         _stateKey = key;
-        _markAt = promptIds.Count - MarkLead > kept ? promptIds.Count - MarkLead : -1;
+        // MarkLead tokens before the end; when a follow-up adds fewer than that to the state it kept whole (a short tool result), its first
+        // new token, so regenerating its reply comes back to this turn. A mark must leave a token to feed, and one at or before the point
+        // kept (a mark already holds it, or it is the start) saves nothing.
+        int markAt = promptIds.Count - MarkLead;
+        if (whole && markAt <= kept) markAt = kept + 1;
+        _markAt = markAt > kept && markAt < promptIds.Count ? markAt : -1;
         return kept;
     }
 
@@ -267,16 +284,33 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         return logits;
     }
 
-    /// <summary>Takes a mark of the state at its length now, dropping the oldest past <see cref="MaxMarks"/>.</summary>
+    /// <summary>Takes a mark of the state at its length now, dropping the oldest past <see cref="MaxMarks"/>. A mark only saves a later turn's
+    /// prefill, so one that cannot be taken (its copies' allocation fails) is dropped and the request goes on: taking it reads the state and
+    /// changes nothing the next pass depends on.</summary>
     private void TakeMark()
     {
         _markAt = -1;
+        Qwen4Model.StateMark mark;
+        try
+        {
+            if (FailNextMarkForTest)
+            {
+                FailNextMarkForTest = false;
+                throw new InvalidOperationException("A mark failed for the test.");
+            }
+            mark = _model.Mark(_state);
+        }
+        catch (Exception e) when (e is InvalidOperationException or OutOfMemoryException or HartsyInference.Core.Exceptions.HartsyInferenceException)
+        {
+            DroppedMarks++;
+            return;
+        }
         if (_marks.Count == MaxMarks)
         {
             _marks[0].Dispose();
             _marks.RemoveAt(0);
         }
-        _marks.Add(_model.Mark(_state));
+        _marks.Add(mark);
     }
 
     /// <summary>Starts a new sequence with an image prompt and returns the next-token logits. The placeholder rows take
