@@ -24,7 +24,7 @@ check against a real file.
 
 | | Ideogram 4 (in the engine) | Ideogram 4.6 dev |
 |---|---|---|
-| Transformers per step | 2 (asymmetric CFG) | 1 (no CFG, no negative prompt) |
+| Transformers per step | 2 (asymmetric CFG) | 1 (no CFG, no negative prompt; the engine ignores both with a warning) |
 | Steps | 12 / 20 / 48 presets | 12 (`V4_6_TURBO_12`) |
 | Schedule mean, std, resolution alpha | 0.0 or 0.5, 1.5 or 1.75, 0.5 | 1.25, 2.25, **0.25** |
 | Reference images | none | any number, up to 20480 tokens in all |
@@ -125,6 +125,10 @@ A separate, optional stage: a LoRA and an `lm_head` on the same Qwen3-VL-8B turn
 text-to-image path runs it twice (brief, then caption), the edit path once with the reference images through the vision tower.
 The transformer accepts natural language without it, so it is the last phase here.
 
+The LoRA also changes the vision tower (blocks, merger and deepstack mergers), which matters for edits. ComfyUI's release of it is one BF16 file with the
+text encoder's names. Neither release has a factor for `lm_head`: Ideogram's adapter file is the size of the same 736 factors in F32 plus a header; the system prompts, sampling settings and tokenizer are only in the `magic_prompt_lora` folder of Ideogram's
+repositories.
+
 ## Reuse map
 
 | Stage | Owner | Change |
@@ -148,21 +152,42 @@ The transformer accepts natural language without it, so it is the last phase her
 
 | Layout | Files | Can the engine read it? |
 |---|---|---|
-| Comfy int8 (`int8_convrot`) | 9.59 GB single file | Yes, resident on the CUDA INT8 cores. One gap, below. |
+| Comfy int8 (`int8_convrot`) | 9.59 GB single file | Yes, resident on the CUDA INT8 cores. It needs the damp fix below. |
 | Comfy bf16 | 18.56 GB single file | Yes. |
-| Diffusers bf16 | 2 shards | Needs a remap: the loader accepts split `attention.to_q`, `to_k`, `to_v` and `to_out.0`, to be fused in the order q, k, v into `attention.qkv` and `attention.o`. |
-| fp8 | 2 shards, 9.3 GB | No. Each weight carries an F32 scale **per row** (`.weight_scale`, shape `[out]`), and `ApplyFp8ScaledDequant` refuses a non-scalar scale. No backend has an fp8 GEMM with row scales, so the weight is widened to BF16 at load, as the reference does on each call. |
+| Diffusers bf16 | 2 shards | Yes: `FuseSplitAttention` joins `attention.to_q`, `to_k` and `to_v` in that order into `attention.qkv`, and `to_out.0` becomes `attention.o`. Tested on synthetic files only. |
+| fp8 | 2 shards, 9.3 GB | Yes, widened to BF16 at load (`DequantFp8RowScaledToBf16`), as the reference does on each call. Each weight carries an F32 scale **per row** (`.weight_scale`, shape `[out]`), and no backend has an fp8 GEMM with row scales. Tested on synthetic files only. |
 | nf4 (bitsandbytes, double quant) | 2 shards, 5.7 GB | Yes, through `Nf4CompanionFold`, but it decodes to BF16 at load. There is no NF4 GEMM, so it saves download size, not memory. `nf4_keep_bf16.json` lists layers left in bf16, which the fold passes through. |
 
 **INT8 and the F16 damp.** `Ideogram4Block` scales two projections by 1/64 through `Tensor.Fp8ScaleFactor` and gives the norm after
-each a matching epsilon, so their raw outputs fit F16. The resident INT8 route does not read that factor
-(`CudaBackend.EnsureInt8RowScaleDev` uploads the row scales as stored), so on an INT8 checkpoint the epsilon changes and the damp
-does not happen. The factor has to be folded into the row scales. This also affects Z-Image INT8, which uses the same damp.
+each a matching epsilon, so their raw outputs fit F16. The INT8 routes did not read that factor, so on an INT8 checkpoint the epsilon
+changed and the damp did not happen. Z-Image INT8 made no image because of it. #1764 fixes the routes.
+
+**The real INT8 file** (`diffusion_models/ideogram_4.6_int8_convrot.safetensors`, sha256 `065b12b2...42d5af`): 903 tensors. 866 of them have the
+names, shapes and dtypes of Ideogram 4's INT8 file; 37 are new.
+
+- `ref_latent_proj.weight`, `ref_latent_proj.bias` and `reference_latent_indicator.weight`, in BF16.
+- `layers.N.attention.comfy_attention.config`, one per block. 27 name `comfy_kitchen_int8`, ComfyUI's INT8 attention; 7 hold an
+  empty list. They are not weights. The loader drops them and logs the count, and the engine runs its own attention.
+- In each of the 34 blocks, `adaln_modulation`, `attention.qkv`, `attention.o` and `feed_forward.w1` to `w3` are INT8 with ConvRot groups of 256
+  and a scale per row. Everything else is BF16. None of the 204 descriptors sets
+  `full_precision_matrix_mult`.
+
+Against the official bf16 file, the 257 unquantized tensors are identical and each INT8 weight is within 1.3 % relative RMS (0.8 % to 1.3 % for the
+worst layer of each kind), with the rotation undone by code written from the format's definition (`ideogram46_real_weights.py weights`, all
+204 weights, 2026-12-10).
+
+**Where the test files came from.** The official repository is gated. The INT8 file used here is from the ungated copy
+`visualbruno/Ideogram-4.6-dev-Comfy` @9428166, and is used because its sha256 equals the one the official repository publishes for the same file
+(@d93b247, read through the model API with `blobs=true`). The bf16 file
+(`33efa103...7b30d29`) is from `prithivMLmods/Ideogram-4.6-dev-GGUF` @dd10609, under the same rule. The catalog keeps pointing at the official repository. Repacks that were quantized
+again or have another hash are not used.
 
 ### Side models
 
 The ComfyUI repository's `qwen3vl_8b_int8_convrot.safetensors` has the same sha256 as the engine's `SideModels.Qwen3VL_8B_QwenImage21`,
-which is ungated, and its VAE has the same sha256 as `SideModels.Fibo2Vae`. Only the transformer is gated.
+which is ungated, and its VAE has the same sha256 as `SideModels.Fibo2Vae`. Only the transformer is gated. The recipe uses `SideModels.Flux2Vae`,
+which Ideogram 4 already fetches: 250 of its 251 tensors are the official file's byte for byte under diffusers names, and the last is the
+unused `bn.num_batches_tracked` counter.
 
 ## Licence
 
@@ -221,6 +246,34 @@ stand-in modules in their place and then runs the pipeline's own packing, refere
 6. Real weights: layer taps against the reference at the same saved noise and features, then images, speed and peak memory on the
    RTX 3060, then a 24 GB run.
 
+## Comparison with Ideogram's code on the real weights
+
+2026-12-10, `tests/python-reference/ideogram46_real_weights.py` with the inputs `Ideogram46RealWeightsTests` saves, reference commit `8d4685de`. Ours ran on the
+RTX 3060 through CUDA; the reference transformer ran unmodified in float32.
+
+**Whole edits.** 512 x 512, 12 steps, the engine's noise, prompt features and reference tokens on both sides, no snapback. The reference side used its own
+schedule, transformer and autoencoder.
+
+| Edit | Reference weights | PSNR of our INT8, F16 image | Mean change from the source, theirs and ours |
+|---|---|---|---|
+| "Change the horse from brown to white." (one reference) | the same INT8 file, dequantized | 49.4 dB (mean difference 0.30 of 255, max 31) | 20.54 and 20.53 |
+| the same | official bf16 | 38.9 dB | |
+| The rider in front of a poster's lake (two references) | the same INT8 file, dequantized | 45.4 dB | 11.57 and 11.48 |
+
+The reference itself moves by 41.2 dB between the INT8 and the bf16 file, so most of the 38.9 dB is the quantization. On the two-reference edit both sides show a
+calm lake and leave out the poster's mountains.
+
+**The parts.**
+
+| Part | Relative RMS |
+|---|---|
+| Reference tokens against the reference's autoencoder | 4.1e-3 (one image), 3.1e-3 (two) |
+| Text features (13 layers) against a float32 Qwen3 decoder written from the model's definition, on the same INT8 encoder file | 1.5e-2 to 1.6e-2 over all; at most 9.2e-3 for every layer but the last, where it is 9 to 10 %, most of it in the first, prompt-independent token |
+| One velocity at t = 0.3, two references, real prompt: bf16 in F16 and F32, INT8 in F16 and F32 | 6.2e-3, 7.2e-3, 2.8e-2, 2.7e-2 |
+
+The reference's own text encoder code needs a newer `transformers` than is installed, so the text features have no run of the reference behind them. The prompt
+tokens equal the released tokenizer's.
+
 ## Plan
 
 1. Core: this note, transformer, schedule, reference tokens, tiny parity.
@@ -228,13 +281,10 @@ stand-in modules in their place and then runs the pipeline's own packing, refere
 3. Instruction captions and magic prompt.
 4. Real weights, evidence, model lists, version.
 
-Phases 1 to 3 need no weights. Phase 4 needs the gate on `ideogram-ai/Ideogram-4.6-dev-Comfy`; the `-dev`, `-fp8` and `-nf4`
-repositories have a gate each and are needed only to test those layouts on real files. Community repacks exist without a gate, but
-none is official, so they are not used.
+Phases 1 to 3 need no weights. The `-dev`, `-fp8` and `-nf4` repositories have a gate each and are needed only to test those layouts on real
+files, and `-dev` also for the magic prompt, whose system prompts are only there.
 
 ## Open questions
 
-- Key names, dtypes and the list of unquantized layers in the real INT8 file.
-- Which projections the INT8 descriptor marks `full_precision_matrix_mult`.
 - SwarmUI has no separate class for 4.6. Its sorter matches a 4.6 file as `ideogram-4`, because the keys are a superset, so the
   engine has to pick the variant from the weights and not from the class id.

@@ -37,6 +37,7 @@ public sealed partial class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, 
         cancel.ThrowIfCancellationRequested();
         if (_conditional.Config.SupportsReferences) return GenerateV46(request, settings, progress, cancel);
         string prompt = request.Prompt;
+        if (IgnoredMagicPrompt(request) is string ignored) Logs.Warning($"[Ideogram4] {ignored}");
 
         // Width/height must be multiples of 16 (2x2 patchify x 8x VAE), range 256-2048.
         (int reqWidth, int reqHeight) = (settings.Width, settings.Height);
@@ -135,9 +136,15 @@ public sealed partial class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, 
                 ["seed"] = usedSeed.ToString(CultureInfo.InvariantCulture),
                 ["steps"] = preset.NumSteps.ToString(CultureInfo.InvariantCulture),
                 ["preset"] = preset.Name,
+                ["transformer"] = CheckpointName,
             },
         };
     }
+
+    /// <summary>The note for a magic prompt adapter on Ideogram 4, which runs the prompt as written; null when the request names none.</summary>
+    internal static string? IgnoredMagicPrompt(ImageRequest request) =>
+        string.IsNullOrWhiteSpace(RequestExtras.String(request.Extra, RequestExtras.MagicPromptAdapter)) ? null
+            : "The magic prompt is ignored: its adapter was trained for Ideogram 4.6, and this is Ideogram 4.";
 
     /// <summary>The base prompt's tokens and, when the prompt has region tags, the regional plan. The caller disposes the plan's regions.</summary>
     private (WeightedTokenSequence Prompt, RegionalPlan? Regions) EncodePrompt(string prompt, int width, int height, int steps)

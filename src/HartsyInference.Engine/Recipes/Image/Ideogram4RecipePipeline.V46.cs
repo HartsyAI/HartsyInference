@@ -22,7 +22,10 @@ public sealed partial class Ideogram4RecipePipeline
     private const int AssistantTurnTokens = 3;
 
     /// <summary>Opens the magic prompt of an adapter folder over this pipeline's text encoder file; null on Ideogram 4.</summary>
-    internal Func<string, Ideogram46MagicPrompt>? OpenMagicPrompt { get; init; }
+    internal Func<string, IIdeogram46MagicPrompt>? OpenMagicPrompt { get; init; }
+
+    /// <summary>The transformer's file name, reported with every image: a model has several builds, and which one ran decides speed and memory.</summary>
+    internal string CheckpointName { get; init; } = "";
 
     /// <inheritdoc/>
     /// <remarks>An edit defaults to the exact size of the image it edits.</remarks>
@@ -45,8 +48,8 @@ public sealed partial class Ideogram4RecipePipeline
         Ideogram46Request.RequireNoRegionsWithReferences(request.Prompt, images.Count);
         // One seed for the magic prompt and the image, so the seed an image reports makes both again.
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? SeedGenerator.RandomSeed();
-        string? caption = ExpandPrompt(request, width, height, images, seed, cancel);
-        if (caption is not null) request = request with { Prompt = caption };
+        (string Text, int TokensIn, int TokensOut)? caption = ExpandPrompt(request, width, height, images, seed, cancel);
+        if (caption is not null) request = request with { Prompt = caption.Value.Text };
         if (Ideogram46Captions.IsJson(request.Prompt))
         {
             foreach (string issue in Ideogram46Captions.Verify(request.Prompt)) Logs.Warning($"[Ideogram4] JSON caption: {issue}");
@@ -99,11 +102,12 @@ public sealed partial class Ideogram4RecipePipeline
             // As the reference: the first reference image is the one restored, also when the request calls it a reference and not an init image.
             if (snapback)
             {
-                Stopwatch time = Stopwatch.StartNew();
+                Stopwatch watch = Stopwatch.StartNew();
                 output = EditSnapback.Apply(output, edited);
-                Logs.Info($"[Ideogram4] Snapback in {time.ElapsedMilliseconds}ms");
+                Logs.Info($"[Ideogram4] Snapback in {watch.ElapsedMilliseconds}ms");
             }
         }
+        (double Text, double Upload, double Denoise, double Decode) time = _pipeline.LastTimings;
         Dictionary<string, string> meta = new(StringComparer.OrdinalIgnoreCase)
         {
             ["arch"] = "ideogram4",
@@ -114,8 +118,15 @@ public sealed partial class Ideogram4RecipePipeline
             ["preset"] = preset.Name,
             ["references"] = images.Count.ToString(CultureInfo.InvariantCulture),
             ["snapback"] = snapback ? "on" : "off",
+            ["transformer"] = CheckpointName,
+            ["weights"] = _pipeline.LastDenoiseStreamed ? "streamed" : "resident",
+            ["seconds"] = string.Create(CultureInfo.InvariantCulture, $"text {time.Text / 1000:F1}, upload {time.Upload / 1000:F1}, denoise {time.Denoise / 1000:F1}, decode {time.Decode / 1000:F1}"),
         };
-        if (caption is not null) meta["magic_prompt"] = caption;
+        if (caption is not null)
+        {
+            meta["magic_prompt"] = caption.Value.Text;
+            meta["magic_prompt_tokens"] = $"{caption.Value.TokensIn} in, {caption.Value.TokensOut} out";
+        }
         return new ImageResult
         {
             Rgb = output.Rgb,
@@ -128,7 +139,7 @@ public sealed partial class Ideogram4RecipePipeline
 
     /// <summary>The caption the magic prompt writes for the request, or null when the request names no adapter or is a caption already. The
     /// language model and the transformer do not share the device, so the transformer is taken off first.</summary>
-    private string? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, int seed, CancellationToken cancel)
+    private (string Text, int TokensIn, int TokensOut)? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, int seed, CancellationToken cancel)
     {
         string? folder = RequestExtras.String(request.Extra, RequestExtras.MagicPromptAdapter);
         if (string.IsNullOrWhiteSpace(folder) || Ideogram46Captions.IsJson(request.Prompt)) return null;
@@ -136,10 +147,10 @@ public sealed partial class Ideogram4RecipePipeline
             throw new NotSupportedException("The magic prompt rewrites the whole prompt, so it cannot be combined with region tags.");
         if (OpenMagicPrompt is null) throw new InvalidOperationException("This pipeline was built without a magic prompt.");
         _pipeline.EvictResidentWeights();
-        using Ideogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
+        using IIdeogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
         string caption = magicPrompt.Expand(request.Prompt, width, height, references, (ulong)seed, cancel);
         Logs.Info($"[Ideogram4] Magic prompt caption: {caption}");
-        return caption;
+        return (caption, magicPrompt.TokensIn, magicPrompt.TokensOut);
     }
 
     /// <summary>Drops the template's assistant turn. The encoder is causal, so the remaining features are those of the shorter prompt.</summary>
