@@ -484,14 +484,10 @@ public sealed partial class CudaBackend
         return TryCudnnSdpa(in c);
     }
 
-    /// <summary>The masks the permuting token-major row has always taken: F32, one block per head or shared, one row per query.</summary>
-    private static bool TokenMajorMaskFits(Tensor mask, long heads, long sq, long skv) => mask.DType == DType.F32 && mask.Shape.Rank switch
-    {
-        2 => mask.Shape[0] == sq && mask.Shape[1] == skv,
-        3 => (mask.Shape[0] == 1 || mask.Shape[0] == heads) && mask.Shape[1] == sq && mask.Shape[2] == skv,
-        4 => mask.Shape[0] == 1 && (mask.Shape[1] == 1 || mask.Shape[1] == heads) && mask.Shape[2] == sq && mask.Shape[3] == skv,
-        _ => false,
-    };
+    /// <summary>The masks the permuting token-major row takes: the head-major dense planner's own predicate at batch 1, since the row
+    /// runs that planner on the permuted operands. A key-padding bias is <c>[1, 1, 1, keys]</c> and broadcasts over the query rows;
+    /// the former exact <c>[.., sq, skv]</c> match refused it, so a padded token-major call found no row.</summary>
+    private static bool TokenMajorMaskFits(Tensor mask, long heads, long sq, long skv) => HeadMajorMaskFits(mask, 1, heads, sq, skv);
 
     /// <summary>What <see cref="AttentionMaskLayout.Of"/> accepts, without throwing.</summary>
     private static bool HeadMajorMaskFits(Tensor mask, long batch, long heads, long sq, long skv) =>
