@@ -37,6 +37,8 @@ public static class BailingMoeV2CheckpointMapper
     }
 
     /// <summary>Maps the checkpoint's text decoder to the engine's names, with the experts split and the quantised layers decoded.</summary>
+    /// <remarks><paramref name="source"/> must be the checkpoint as stored, opened without folding its quantisation companions (<c>MingTextEncoder.OpenOptions</c>):
+    /// a folded source has already been refused for its rank-3 expert stacks.</remarks>
     /// <exception cref="InvalidDataException">A key is unknown, or a layer lacks the tensors the engine reads (a missing norm weight is an error).</exception>
     public static Dictionary<string, Tensor> Map(IReadOnlyDictionary<string, Tensor> source, TransformerConfig config, List<Tensor> allocated)
     {
