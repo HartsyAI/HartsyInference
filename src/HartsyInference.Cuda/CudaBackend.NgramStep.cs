@@ -38,6 +38,7 @@ public sealed partial class CudaBackend
         if (!_kernels!.HasNgramStepKernel) throw new NotSupportedException("NgramGateConvStep needs ngram_step_f32.ptx, which is not in the Ptx folder.");
         using OpScope _op = EnterOp();
         ulong pS = 0, pK = 0, pV = 0, pNk = 0, pNq = 0, pNc = 0, pT = 0, pR = 0;
+        bool cached = false;
         try
         {
             pS = GpuTransferHelper.CopyToDevice(stream);
@@ -53,11 +54,17 @@ public sealed partial class CudaBackend
             // The stream and the ring were written in place: keep them resident.
             GpuTransferHelper.CacheActivation(stream, pS, GpuTransferHelper.ByteSize(stream));
             GpuTransferHelper.CacheActivation(ring, pR, GpuTransferHelper.ByteSize(ring));
+            cached = true;
         }
         finally
         {
             GpuTransferHelper.FreeDevice(pK); GpuTransferHelper.FreeDevice(pV); GpuTransferHelper.FreeDevice(pNk);
             GpuTransferHelper.FreeDevice(pNq); GpuTransferHelper.FreeDevice(pNc); GpuTransferHelper.FreeDevice(pT);
+            if (!cached)
+            {
+                GpuTransferHelper.FreeDevice(pS);
+                GpuTransferHelper.FreeDevice(pR);
+            }
         }
     }
 }

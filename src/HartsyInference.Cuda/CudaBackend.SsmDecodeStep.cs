@@ -75,7 +75,12 @@ public sealed partial class CudaBackend
             GpuTransferHelper.FreeDevice(pQk); GpuTransferHelper.FreeDevice(pV); GpuTransferHelper.FreeDevice(pZ);
             GpuTransferHelper.FreeDevice(pAl); GpuTransferHelper.FreeDevice(pBe); GpuTransferHelper.FreeDevice(pW);
             GpuTransferHelper.FreeDevice(pDt); GpuTransferHelper.FreeDevice(pA); GpuTransferHelper.FreeDevice(pN);
-            if (!cached) GpuTransferHelper.FreeDevice(pO);
+            if (!cached)
+            {
+                GpuTransferHelper.FreeDevice(pO);
+                GpuTransferHelper.FreeDevice(pSt);
+                GpuTransferHelper.FreeDevice(pH);
+            }
         }
     }
 }
