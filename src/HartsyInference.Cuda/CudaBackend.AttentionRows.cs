@@ -11,11 +11,8 @@ namespace HartsyInference.Cuda;
 public sealed partial class CudaBackend
 {
     private AttentionKernelRow[]? _denseRows, _tokenMajorRows, _tokenMajorGqaRows, _flashRows, _flashDeviceRows;
-    private AttentionKernelRow? _pagedFlashRow;
 
     /// <summary>The flash row that reads paged keys and values, found by its capability and not by its place in the list.</summary>
-    private AttentionKernelRow PagedFlashRow => _pagedFlashRow ??= FlashAttentionRows.First(static row => row.Capability.PagedKv);
-
     private AttentionKernelRow[] DenseAttentionRows => _denseRows ??= BuildDenseRows();
     private AttentionKernelRow[] TokenMajorAttentionRows => _tokenMajorRows ??= BuildTokenMajorRows();
     private AttentionKernelRow[] TokenMajorGqaAttentionRows => _tokenMajorGqaRows ??= BuildTokenMajorGqaRows();
@@ -58,15 +55,16 @@ public sealed partial class CudaBackend
     public bool AdmitsPagedAttention(in AttentionCall call)
     {
         if (call.KvPages is null || call.Route != AttentionRoute.Flash) return false;
-        AttentionKernelRow row = PagedFlashRow;
-        return row.Capability.Excludes(in call) == AttentionExclusion.None && row.Admits(in call);
+        foreach (AttentionKernelRow row in FlashAttentionRows)
+            if (row.Capability.PagedKv && row.Capability.Excludes(in call) == AttentionExclusion.None && row.Admits(in call)) return true;
+        return false;
     }
 
     /// <inheritdoc/>
     public void Attention(in AttentionCall call)
     {
         // Paged keys and values go to the flash rows, where only the paged decode row covers them.
-        if (call.KvPages is not null && call.Route == AttentionRoute.Flash)
+        if (call.KvPages is not null && call.Route == AttentionRoute.Flash && !call.PlansFlashRowsDirectly)
         {
             ExecuteFlashAttention(in call);
             return;
@@ -569,6 +567,22 @@ public sealed partial class CudaBackend
                     return true;
                 },
                 // The kernel reads the page buffers in place through the table: nothing is gathered, cast or repeated.
+                static (in AttentionCall _) => AttentionPreparationCost.None),
+            // F.9 over one shared page buffer: each sequence reads its rows through its own line of the page table. The only
+            // row that takes paged keys with sequence lengths, so it follows F.8: a paged call without lengths is F.8's,
+            // and a row that takes lengths does not exclude a call without them.
+            new DelegateAttentionRow(Cap("flash.decode.lengths.paged", E, AttentionDTypes.F32,
+                    AttentionDTypes.F32 | AttentionDTypes.F16 | AttentionDTypes.BF16, HM | AttentionLayouts.TokenMajor) with
+                {
+                    MinHeadDim = 64, MaxHeadDim = 256, Gqa = true, Masks = AttentionMaskSupport.Causal, SequenceLengths = true, Lse = true,
+                    PagedKv = true,
+                }, "F.10",
+                (in AttentionCall c) => DecodeLengthsPagedAdmits(in c),
+                (in AttentionCall c) =>
+                {
+                    FlashAttentionDecodeLengths(in c);
+                    return true;
+                },
                 static (in AttentionCall _) => AttentionPreparationCost.None),
             // Causal prefill keeps 64: LLM prefill below that head dim has not been measured on cuDNN.
             new DelegateAttentionRow(Cap("cudnn.causal", E, AttentionDTypes.F32, AttentionDTypes.F32, HM) with

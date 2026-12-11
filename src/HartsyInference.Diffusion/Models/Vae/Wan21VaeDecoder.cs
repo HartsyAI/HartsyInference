@@ -21,6 +21,7 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
     private readonly int[] _dimMult;
     private readonly int _numResBlocks;
     private readonly bool[] _temperalUpsample;
+    private readonly DType _computeDtype;
 
     private CausalConv3d? _conv2;       // top-level post-quant conv (16→16, 1×1×1)
     private CausalConv3d? _conv1;       // decoder.conv1 (16→dims[0], 3)
@@ -38,14 +39,24 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
 
     /// <summary>Creates the Wan2.1 decoder (defaults match <c>WanVAE(dim=96, z_dim=16, dim_mult=[1,2,4,4],
     /// num_res_blocks=2, temperal_downsample=[F,T,T])</c> — decoder temporal upsample is the reverse, [T,T,F]).</summary>
-    public Wan21VaeDecoder(int dim = 96, int zDim = 16, int[]? dimMult = null, int numResBlocks = 2, bool[]? temperalUpsample = null)
+    /// <param name="computeDtype">Activation and conv-weight dtype (F32 or BF16, which halves the decode's memory). The latent goes
+    /// in and the RGB comes out as F32 either way.</param>
+    public Wan21VaeDecoder(int dim = 96, int zDim = 16, int[]? dimMult = null, int numResBlocks = 2, bool[]? temperalUpsample = null,
+        DType? computeDtype = null)
     {
+        _computeDtype = computeDtype ?? DType.F32;
+        if (_computeDtype != DType.F32 && _computeDtype != DType.BF16)
+            throw new ArgumentOutOfRangeException(nameof(computeDtype), computeDtype, "The Wan 2.1 VAE decodes in F32 or BF16.");
         _dim = dim;
         _zDim = zDim;
         _dimMult = dimMult ?? [1, 2, 4, 4];
         _numResBlocks = numResBlocks;
         _temperalUpsample = temperalUpsample ?? [true, true, false];
     }
+
+    /// <summary>Device memory one decode takes beside the transformer, weights included, from a measured 848x480 clip. A clip
+    /// decodes one latent frame at a time, so its length does not matter.</summary>
+    public long DecodePeakBytes(int width, int height) => (long)width * height * (_computeDtype == DType.BF16 ? 13_500 : 28_500);
 
     /// <summary>Output RGB frames for a latent frame count (causal temporal 4×).</summary>
     public int OutputFrames(int latentFrames) => latentFrames == 1 ? 1 : (latentFrames - 1) * 4 + 1;
@@ -64,15 +75,15 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
     /// <c>decoder.upsamples.{idx}</c> indexing (3 residuals per stage, then a resample for non-final stages).</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        _conv2 = new CausalConv3d(w["conv2.weight"], VaeOps.Bias(w, "conv2.bias"), padT: 0, padH: 0, padW: 0);
+        _conv2 = new CausalConv3d(w["conv2.weight"], VaeOps.Bias(w, "conv2.bias"), padT: 0, padH: 0, padW: 0, computeDtype: _computeDtype);
 
         int[] dims = BuildDims();
-        _conv1 = new CausalConv3d(w["decoder.conv1.weight"], VaeOps.Bias(w, "decoder.conv1.bias"), padT: 1, padH: 1, padW: 1);
-        _midRes0 = new Wan22ResidualBlock(dims[0], dims[0]);
+        _conv1 = new CausalConv3d(w["decoder.conv1.weight"], VaeOps.Bias(w, "decoder.conv1.bias"), padT: 1, padH: 1, padW: 1, computeDtype: _computeDtype);
+        _midRes0 = new Wan22ResidualBlock(dims[0], dims[0], computeDtype: _computeDtype);
         _midRes0.LoadWeights(w, "decoder.middle.0");
         _midAttn = new Wan22AttentionBlock(dims[0]);
         _midAttn.LoadWeights(w, "decoder.middle.1");
-        _midRes2 = new Wan22ResidualBlock(dims[0], dims[0]);
+        _midRes2 = new Wan22ResidualBlock(dims[0], dims[0], computeDtype: _computeDtype);
         _midRes2.LoadWeights(w, "decoder.middle.2");
 
         int numStages = _dimMult.Length;
@@ -88,7 +99,7 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
             int cur = inDim;
             for (int j = 0; j < res.Length; j++)
             {
-                res[j] = new Wan22ResidualBlock(cur, outDim);
+                res[j] = new Wan22ResidualBlock(cur, outDim, computeDtype: _computeDtype);
                 res[j].LoadWeights(w, $"decoder.upsamples.{flat++}");
                 cur = outDim;
             }
@@ -96,7 +107,7 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
             if (i != numStages - 1)
             {
                 bool tUp = i < _temperalUpsample.Length && _temperalUpsample[i];
-                resample = new Wan22Resample(outDim, tUp ? Wan22ResampleMode.Upsample3d : Wan22ResampleMode.Upsample2d);
+                resample = new Wan22Resample(outDim, tUp ? Wan22ResampleMode.Upsample3d : Wan22ResampleMode.Upsample2d, computeDtype: _computeDtype);
                 resample.LoadWeights(w, $"decoder.upsamples.{flat++}");
             }
             _stages[i] = new UpStage { Res = res, Resample = resample };
@@ -105,7 +116,7 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
         int headDim = dims[^1];
         _headNorm = new WanRmsNorm(headDim);
         _headNorm.LoadWeights(w["decoder.head.0.gamma"]);
-        _headConv = new CausalConv3d(w["decoder.head.2.weight"], VaeOps.Bias(w, "decoder.head.2.bias"), padT: 1, padH: 1, padW: 1);
+        _headConv = new CausalConv3d(w["decoder.head.2.weight"], VaeOps.Bias(w, "decoder.head.2.bias"), padT: 1, padH: 1, padW: 1, computeDtype: _computeDtype);
     }
 
     /// <summary>Enumerates all weights for GPU preloading.</summary>
@@ -134,6 +145,13 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
 
         Tensor z = VaeOps.Clone(latent);
         Wan21VaeLatentNorm.Denormalize(z);
+        if (_computeDtype != DType.F32)
+        {
+            Tensor cast = new Tensor(z.Shape, _computeDtype);
+            backend.CastToBf16(cast, z);
+            z.Dispose();
+            z = cast;
+        }
         Tensor x = _conv2!.Forward(backend, z);
         z.Dispose();
 
@@ -141,7 +159,7 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
         List<Tensor> groups = new();
         if (t == 1)
         {
-            groups.Add(DecodeFrame(backend, x, cache: null));
+            groups.Add(Wan22VaeDecoder.ToF32(backend, DecodeFrame(backend, x, cache: null)));
         }
         else
         {
@@ -149,8 +167,8 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
             for (int i = 0; i < t; i++)
             {
                 cache.NewFrame();
-                Tensor frame = Vae3dLayout.SliceFrames(x, i, 1);
-                groups.Add(DecodeFrame(backend, frame, cache));
+                Tensor frame = _computeDtype == DType.F32 ? Vae3dLayout.SliceFrames(x, i, 1) : Vae3dLayout.SliceFrames(backend, x, i, 1);
+                groups.Add(Wan22VaeDecoder.ToF32(backend, DecodeFrame(backend, frame, cache)));
                 frame.Dispose();
             }
         }

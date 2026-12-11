@@ -30,8 +30,17 @@ public sealed record TextResult
     /// <summary>Prefill wall time in milliseconds (prompt processing up to the first token); 0 when the path did not time it.</summary>
     public double PrefillMilliseconds { get; init; }
 
-    /// <summary>Decode wall time in milliseconds (first token onward); 0 when the path did not time it.</summary>
+    /// <summary>Decode wall time in milliseconds (the tokens after the first); 0 when the path did not time it.</summary>
     public double DecodeMilliseconds { get; init; }
+
+    /// <summary>Prompt tokens a reused prefix (the prompt cache) supplied, so the prefill did not run them; 0 when nothing was reused.</summary>
+    public int CachedPromptTokens { get; init; }
+
+    /// <summary>The token counts and timings as a <see cref="TextUsage"/>, which defines the rates.</summary>
+    public TextUsage Usage => new(PromptTokens, CompletionTokens, CachedPromptTokens)
+    {
+        PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds,
+    };
 
     /// <summary>One entry per completion token when <see cref="TextRequest.ReturnTokenScores"/> or <see cref="TextRequest.ForcedTokenIds"/>
     /// asked for them; null otherwise.</summary>

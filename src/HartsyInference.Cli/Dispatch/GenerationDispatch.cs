@@ -235,7 +235,8 @@ public static class GenerationDispatch
 
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
-        // Decode rate over the streamed pieces after the first (the first carries prefill), for the regression gate.
+        TextUsage? usage = null;
+        // A path that does not time its decode still gets a rate: streamed pieces after the first (the first carries the prefill).
         System.Diagnostics.Stopwatch decodeClock = new();
         int pieces = 0;
         if (quiet || scoresOut is not null)
@@ -244,6 +245,7 @@ public static class GenerationDispatch
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             stop = result.Stop;
+            usage = result.Usage;
             if (scoresOut is not null)
                 WriteTokenScores(scoresOut, result.TokenScores ?? []);
         }
@@ -283,6 +285,9 @@ public static class GenerationDispatch
                         ThrowIfFailed(reason, chunk.Text);
                         stop = reason;
                         break;
+                    case TextChunkKind.Usage when chunk.Usage is { } counted:
+                        usage = counted;
+                        break;
                     default:
                         break;
                 }
@@ -299,7 +304,20 @@ public static class GenerationDispatch
             Streamed = !quiet,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
-        if (pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
+        if (usage is { } u)
+        {
+            artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.CachedPromptTokens > 0) artifact.Meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.PrefillMilliseconds > 0)
+            {
+                // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
+                artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
+                artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+            }
+            if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        }
+        if (!artifact.Meta.ContainsKey("decode_tok_s") && pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
             artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
         return artifact;
     }

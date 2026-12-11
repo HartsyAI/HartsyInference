@@ -81,7 +81,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _V = _cfg.VocabSize;
         _moe = new MoeFeedForward?[loaded.Config.NumLayers];
         ReservedContextTokens = options.ReservedContextTokens;
+        ContextSetByUser = options.ContextSetByUser;
     }
+
+    /// <summary>The reserve is the user's (<see cref="Qwen4LoadOptions.ContextSetByUser"/>).</summary>
+    public bool ContextSetByUser { get; }
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
@@ -131,17 +135,92 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd));
     }
 
+    /// <summary>Reply tokens a sequence's attention caches are sized for beyond its prompt when the caller names no reply budget.</summary>
+    internal const int ReplyAllowance = 2048;
+
+    /// <summary>Device memory left free beside a longer sequence's attention caches.</summary>
+    private const long ContextHeadroomBytes = 512L << 20;
+
+    /// <summary>The context a new sequence's attention caches are allocated for (<see cref="NewState(int)"/>): the load's reserve when the
+    /// prompt and the reply fit it, otherwise the prompt, the reply (at least <see cref="ReplyAllowance"/>) and a margin, to a multiple of
+    /// 1,024. A longer context is checked against each device stage's free memory (the driver's free bytes and the stream-ordered pool's
+    /// idle bytes, where the released sequence's caches went) and refused by name with the numbers when it does not fit; nothing else on
+    /// the device shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling. The reply is the request's
+    /// <paramref name="replyTokens"/> (its <c>max_tokens</c>), or <see cref="ReplyAllowance"/> when the caller names none (0), so a request
+    /// whose prompt and reply limit fit the reserve runs in it and its caches never grow.</summary>
+    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the longer context.</exception>
+    internal int PlanSequenceContext(int promptTokens, int replyTokens)
+    {
+        int tokens = ContextFor(promptTokens, replyTokens);
+        if (tokens == ReservedContextTokens) return tokens;
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            long extra = AttentionReserveBytes(start, end, tokens) - AttentionReserveBytes(start, end, ReservedContextTokens);
+            DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
+            long room = usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - Math.Max(0, usage.PoolUsedBytes)) - ContextHeadroomBytes;
+            if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
+            {
+                throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
+                    + $"caches of layers [{start},{end}), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB "
+                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or reload the "
+                    + "model for the longer context.");
+            }
+            start = end;
+        }
+        return tokens;
+    }
+
+    /// <summary>The context <see cref="PlanSequenceContext"/> plans for a prompt and reply limit, without its memory check: the reserve when
+    /// they fit it, else their own size to a multiple of 1,024; 0 without a reserve.</summary>
+    internal int ContextFor(int promptTokens, int replyTokens)
+    {
+        if (ReservedContextTokens == 0) return 0;
+        long wanted = (long)promptTokens + (replyTokens > 0 ? replyTokens : ReplyAllowance) + 8;
+        if (wanted <= ReservedContextTokens) return ReservedContextTokens;
+        return (int)Math.Min(MaxSequenceTokens, (wanted + 1023) / 1024 * 1024);
+    }
+
+    /// <summary>One line for the load log: the context the attention caches are reserved for, what each device stage holds for it, and what
+    /// a longer request does.</summary>
+    public string DescribeContextReserve()
+    {
+        if (ReservedContextTokens == 0)
+            return "Qwen4 attention caches: no context reserved; each sequence's caches start small and grow by doubling.";
+        List<string> stages = [];
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            stages.Add($"{be.Device} layers [{start},{end}) {AttentionReserveBytes(start, end) / (1024.0 * 1024.0):N0} MB");
+            start = end;
+        }
+        string source = ContextSetByUser ? "set by vram.textContextTokens" : "planned from the loading request; vram.textContextTokens sets it";
+        return $"Qwen4 attention caches reserved for {ReservedContextTokens:N0} tokens ({source}): {string.Join("; ", stages)} "
+            + $"({Qwen4Config.AttentionCacheBytesPerToken(_cfg.NumKvHeads, _cfg.HeadDim) / 1024.0:N0} KiB of F32 K/V per token per attention layer). "
+            + "A request whose prompt and max_tokens fit it runs in them; a longer one gets caches of its own size when every stage has the room, "
+            + "or is refused by name.";
+    }
+
     /// <summary>Device bytes the full-attention layers of [<paramref name="start"/>, <paramref name="end"/>) preallocate for
     /// <see cref="ReservedContextTokens"/>: one <see cref="Qwen4Config.AttentionLayerReserveBytes"/> each, as <see cref="NewState"/>
     /// builds them.</summary>
-    internal long AttentionReserveBytes(int start, int end)
+    internal long AttentionReserveBytes(int start, int end) => AttentionReserveBytes(start, end, ReservedContextTokens);
+
+    /// <summary><see cref="AttentionReserveBytes(int, int)"/> for a context of <paramref name="tokens"/>.</summary>
+    private long AttentionReserveBytes(int start, int end, int tokens)
     {
-        if (ReservedContextTokens == 0) return 0;
+        if (tokens == 0) return 0;
         int layers = 0;
         for (int i = start; i < end; i++)
             if (!_cfg.IsLinear(i)) layers++;
-        return layers * Qwen4Config.AttentionLayerReserveBytes(ReservedContextTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
-            _cfg.IndexerBudget, _cfg.IndexerCompressRatio);
+        return layers * Qwen4Config.AttentionLayerReserveBytes(tokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
+            _cfg.IndexerBudget, _cfg.IndexerCompressRatio, _cfg.IndexerHeadDim);
     }
 
     /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
@@ -579,6 +658,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
         }
         AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        BuildSelectionWeights();
         // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
         foreach (int layer in _ple.Keys)
         {
@@ -614,7 +694,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public float[] Hidden(int[] ids) => Hidden(ids, null);
 
     /// <summary>Bytes the carried state of a <paramref name="tokens"/>-long sequence holds: per token, the attention keys and values, the
-    /// indexer's raw and pooled keys and the PLE gated values; and for each Gated DeltaNet layer its fixed conv history and recurrent state.</summary>
+    /// indexer's raw and pooled keys; and, fixed, each Gated DeltaNet layer's conv history and recurrent state and the n-gram layer's conv window.</summary>
     internal long EstimateStateBytes(int tokens)
     {
         long perToken = 4;   // the id
@@ -626,7 +706,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 fixedBytes += ((long)(_cfg.LinearConvKernel - 1) * ConvDim() + (long)_cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim * _cfg.LinearKeyHeadDim) * sizeof(float);
             else
                 perToken += (2L * kvWidth + Di + Di / G) * sizeof(float);
-            if (_ple.ContainsKey(i)) perToken += (long)_D * sizeof(float);
+            if (_ple.ContainsKey(i)) fixedBytes += (long)(_cfg.PleConvKernel - 1) * _cfg.NgramSize * _D * sizeof(float);
         }
         return fixedBytes + tokens * perToken;
     }
@@ -634,9 +714,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>A sequence's carried state, empty: nothing processed, every layer's history at its initial value.</summary>
     /// <param name="reserve">Allocate the attention caches for <see cref="ReservedContextTokens"/>; a one-off recompute passes false,
     /// so it never holds a second reserve beside the sequence's own.</param>
-    internal Qwen4DecodeState NewState(bool reserve = true)
+    internal Qwen4DecodeState NewState(bool reserve = true) => NewState(reserve ? ReservedContextTokens : 0);
+
+    /// <summary>A sequence's carried state, empty, its attention caches allocated for <paramref name="reserveTokens"/> on their first
+    /// append (0 starts them small and grows by doubling).</summary>
+    internal Qwen4DecodeState NewState(int reserveTokens)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(reserveTokens);
         Qwen4DecodeState st = new(_cfg.NumLayers);
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
@@ -650,9 +735,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             else
             {
                 ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
-                    reserve ? ReservedContextTokens : 0);
+                    reserveTokens);
             }
-            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
+            // The n-gram layer's dilated conv reads back (kernel - 1) x dilation positions; nothing older is kept.
+            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D, keepRows: (_cfg.PleConvKernel - 1) * _cfg.NgramSize);
         }
         return st;
     }
@@ -688,7 +774,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 : $"past the {MaxSequenceTokens:N0} tokens the engine's per-token state holds for this model";
             throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, {limit}. Shorten the prompt or the reply limit (max tokens).");
         }
-        int rows = PassRows(st.Length, ids.Length, MaxPassRows);
+        // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
+        int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
         if (imageRows is not null || positions is not null)
         {
@@ -731,6 +818,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>The context length the checkpoint declares; <see cref="int.MaxValue"/> when it declares none.</summary>
     internal int ContextLimit { get; set; } = int.MaxValue;
+
+    /// <summary>Rows one pass runs on the device selection route: the stream (32 KiB a row on the 35B), the MoE's grouped rows and the
+    /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
+    public const int DevicePassRows = 2048;
 
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
     public const long PassMaskElements = 16L << 20;

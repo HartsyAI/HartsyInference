@@ -333,6 +333,8 @@ public sealed class Flux2CheckpointConverter(int hiddenSize, int mlpInner)
         Tensor up = new Tensor(halfShape, fused.DType);
         gate.Fp8ScaleFactor = fused.Fp8ScaleFactor;
         up.Fp8ScaleFactor = fused.Fp8ScaleFactor;
+        gate.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
+        up.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
 
         byte* src = (byte*)fused.DataPointer;
         Buffer.MemoryCopy(src, (void*)gate.DataPointer, halfBytes, halfBytes);
@@ -362,6 +364,8 @@ public sealed class Flux2CheckpointConverter(int hiddenSize, int mlpInner)
         v.Fp8ScaleFactor = fused.Fp8ScaleFactor;
         gate.Fp8ScaleFactor = fused.Fp8ScaleFactor;
         up.Fp8ScaleFactor = fused.Fp8ScaleFactor;
+        foreach (Tensor part in (Tensor[])[q, k, v, gate, up])
+            part.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
 
         byte* src = (byte*)fused.DataPointer;
         long qkvChunkBytes = CheckpointConvertUtils.SliceByteCount(fused, (long)_hiddenSize * inDim);

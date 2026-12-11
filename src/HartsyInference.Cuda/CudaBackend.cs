@@ -2662,7 +2662,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // three launches go away, and with them a full extra read of the activation AND a grid-wide
                     // reduction the quantize kernel had to wait on before it could start. Measured on MiniMax-H3 at
                     // ~188 ms/step of quantization tax across 200 Linears. Falls back per-weight, so a Linear whose
-                    // file ships no `.input_scale` (H3's mlp.fc2) still quantizes dynamically.
+                    // file ships no `.input_scale` still quantizes dynamically. (H3's mlp.fc2 ships none because it is a
+                    // full_precision_matrix_mult layer, which the gate keeps off this path altogether.)
                     ulong staticScaleDev = EnableStaticFp8InputScale ? EnsureFp8InputScaleDev(weight) : 0;
                     if (staticScaleDev != 0)
                     {

@@ -6,6 +6,9 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 ## alpha.478
 
 - Ideogram 4.6 dev (gated weights, Ideogram 4.6 Non-Commercial licence: serving the model to others needs an agreement with Ideogram) runs text-to-image and editing with reference images through `hartsy image -m ideogram4.6-dev` (`--reference-image`, optional `--magic-prompt`), with edits that match Ideogram's own code at 45 to 49 dB; a 1024x1024 image takes about 15 s on an RTX 4090 once the files are in memory, and it streams on a 12 GB card.
+## alpha.477
+
+- Bernini-R 1.3B (ByteDance, Apache-2.0) generates and edits video and pictures on Wan 2.1 weights through `hartsy video -m bernini-r-1.3b` and `/v1/native/video/stream`: text to video, video edits (`--ref-video`), picture edits (`--init-image --frames 1`) and reference pictures (`--ref-image`). It matches ByteDance's transformer on real weights, and an 848x480, 81-frame clip takes about 21 minutes on an RTX 3060. The Wan 2.2 expert pair (`-m bernini-r-a14b`) takes about 22 minutes for the same clip on an RTX 4090; it has not been compared with ByteDance's code.
 
 ## alpha.476
 
