@@ -41,6 +41,39 @@ public sealed class Qwen4LinearMultiCudaTests
         }
     }
 
+    /// <summary>A host input and weights that are not resident come up for each call only: repeated calls give the stream-ordered pool back
+    /// what they took. Fresh weights under the 1 MiB residency floor are uploaded on every call (about 1.7 MB a call; twenty leaked calls would
+    /// hold about 33 MB).</summary>
+    [CudaFact]
+    public void GroupedQ8_0Projections_OfHostTensors_FreeTheirUploads()
+    {
+        const int K = 2048, Rows = 256, Calls = 20;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        IBackend be = backend;
+        Random rng = new(17);
+        void Call()
+        {
+            Tensor[] weights = [Q8(Rows, K, rng), Q8(Rows, K, rng), Q8(Rows, K, rng)];
+            Tensor[] outs = [.. weights.Select(static w => new Tensor(new TensorShape(1, w.Shape[0]), DType.F32))];
+            try
+            {
+                using Tensor x = HartsyInference.LLM.Transformer.HostMath.Tensor([.. Enumerable.Range(0, K).Select(_ => (float)rng.NextDouble())], 1, K);
+                be.LinearMulti(x, [.. weights.Select((w, i) => new LinearOp(outs[i], w, null))]);
+            }
+            finally
+            {
+                foreach (Tensor t in outs.Concat(weights)) t.Dispose();
+            }
+        }
+        Call();
+        be.Sync();
+        long before = be.GetDeviceMemoryUsage().PoolUsedBytes;
+        for (int i = 0; i < Calls; i++) Call();
+        be.Sync();
+        long grown = be.GetDeviceMemoryUsage().PoolUsedBytes - before;
+        Assert.True(grown < 2L << 20, $"the pool holds {grown >> 10} KiB more after {Calls} calls");
+    }
+
     private static unsafe Tensor Q8(int n, int k, Random rng)
     {
         float[] values = new float[(long)n * k];

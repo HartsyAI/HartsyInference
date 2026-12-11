@@ -2112,10 +2112,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Kill switch for grouped resident-int8 Linears (<c>numerics.groupedLinear=false</c>). Also the seam the bit-identity test flips to run the grouped and per-op routes against one another on one backend.</summary>
     internal static bool GroupedLinear => EngineKnobs.GroupedLinear.Value;
 
-    /// <summary>Projections sharing one input, sharing one activation rotate+quant pass. Ops the resident int8 chain cannot serve — or that disagree on k or on the ConvRot group, since those decide the quantized bytes — fall out to an ordinary <see cref="Linear"/> each, so a mixed group is served, not refused.</summary>
     /// <summary>The decode-row Q8_0 projections of one input in one quantize and one launch (mul_mat_vec_q8_0_q8_1_mb_multi), when every op
     /// is a plain packed Q8_0 weight of the input's width with an F32 output and no bias, and each would take the warp-per-row GEMV: the
-    /// outputs are the bits of one <see cref="Linear"/> per op. False leaves every op to the caller.</summary>
+    /// outputs are the bits of one <see cref="Linear"/> per op. False leaves every op to the caller. The gate is <see cref="LinearImpl"/>'s
+    /// dp4a decode branch for a Q8_0 weight (m up to 8, F32 in and out, no row range, warp-per-row GEMV): keep the two in step.</summary>
     private unsafe bool TryLinearMultiQ8_0(Tensor input, ReadOnlySpan<LinearOp> ops)
     {
         if (ops.Length < 2 || ops.Length > CudaKernels.MulMatVecQ8_0MultiMax || !EnableDp4aGemv || input.DType != DType.F32
@@ -2137,13 +2137,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
         Span<ulong> outputs = stackalloc ulong[ops.Length];
         Span<ulong> weights = stackalloc ulong[ops.Length];
-        int launched = 0;
+        int launched = 0, uploaded = 0;
+        ulong pInput = 0;
         try
         {
-            ulong pInput = GpuTransferHelper.CopyToDevice(input);
+            pInput = GpuTransferHelper.CopyToDevice(input);
             for (int i = 0; i < ops.Length; i++)
             {
                 weights[i] = GpuTransferHelper.CopyToDevice(ops[i].Weight);
+                uploaded = i + 1;
                 outputs[i] = GpuTransferHelper.AllocateDevice(GpuTransferHelper.ByteSize(ops[i].Output));
                 launched = i + 1;
             }
@@ -2183,10 +2185,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
+            // A host input or a weight that is not resident came up for this call only, as in Linear; a cached pointer is not freed.
             for (int i = 0; i < launched; i++) GpuTransferHelper.FreeDevice(outputs[i]);
+            for (int i = 0; i < uploaded; i++) GpuTransferHelper.FreeDevice(weights[i]);
+            GpuTransferHelper.FreeDevice(pInput);
         }
     }
 
+    /// <summary>Projections sharing one input, sharing one activation rotate+quant pass. Ops the resident int8 chain cannot serve — or that disagree on k or on the ConvRot group, since those decide the quantized bytes — fall out to an ordinary <see cref="Linear"/> each, so a mixed group is served, not refused.</summary>
     public unsafe void LinearMulti(Tensor input, ReadOnlySpan<LinearOp> ops)
     {
         if (ops.Length == 0) return;
