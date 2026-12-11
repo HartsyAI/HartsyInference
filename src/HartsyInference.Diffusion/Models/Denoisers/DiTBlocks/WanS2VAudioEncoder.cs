@@ -58,7 +58,7 @@ public sealed unsafe class WanS2VAudioEncoder
     }
 
     /// <summary>Encodes stacked per-video-frame Wav2Vec2 features <c>[T, numLayers, audioDim]</c> (T = 4 × latent
-    /// frames) → (<c>Global [T/4, 1, dim]</c> AdaIN tokens, <c>Local [T/4, numTokens+1, dim]</c> attention tokens).</summary>
+    /// frames) → (<c>Global [T/4, 1, dim]</c> AdaIN tokens, <c>Local [T/4, numTokens+1, dim]</c> attention tokens). Both are returned host-resident, so they outlive the caller's activation sweeps.</summary>
     public (Tensor Global, Tensor Local) Forward(IBackend backend, Tensor features)
     {
         int t = (int)features.Shape[0];
@@ -109,6 +109,8 @@ public sealed unsafe class WanS2VAudioEncoder
         Tensor global = new Tensor(new TensorShape(tOut, 1, _dim), DType.F32);
         backend.Linear(global, gChain, _finalLinearW!, _finalLinearB);
         gChain.Dispose();
+        // Read back once: the pipeline sweeps the device's activations after every step, which would drop the only copy.
+        backend.OffloadActivation(global);
 
         return (global, local);
     }

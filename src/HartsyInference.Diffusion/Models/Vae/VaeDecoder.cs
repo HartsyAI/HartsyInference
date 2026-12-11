@@ -376,9 +376,11 @@ public sealed class VaeDecoder
                     Logs.Warning($"[vae-phase] full-res decode failed after {fullSw.ElapsedMilliseconds}ms — " +
                         $"falling back to tiled for {latentH}x{latentW} latents and larger this session: {ex.Message}");
                     if (single is not null && !ReferenceEquals(single, latent)) single.Dispose();
-                    // FreeActivations drops device copies without a sync-back and the tiles slice the latent on
-                    // the host, so a device-resident latent would otherwise decode as zeros (a flat gray image).
+                    // FreeActivations drops device copies without a sync-back, and the tiles slice the latent on the host, so a
+                    // device-resident latent would otherwise decode as zeros (a flat gray image). Whatever the caller still holds is
+                    // not this method's to drop either, so everything is read back first. That costs transfers, on a failure path only.
                     backend.OffloadActivation(latent);
+                    backend.OffloadActivations(long.MaxValue);
                     backend.FreeActivations();
                 }
             }
