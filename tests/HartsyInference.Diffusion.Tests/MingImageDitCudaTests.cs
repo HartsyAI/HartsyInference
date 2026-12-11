@@ -122,12 +122,15 @@ public sealed class MingImageDitCudaTests
         if (evidence is not null) AssertF16RowsRan(evidence, l);
         Assert.True(onCuda.AsSpan<float>().ToArray().All(float.IsFinite), $"L={l}: the CUDA output holds a non-finite value.");
         (float maxAbs, double relL2) = Compare(onCuda, expected);
+        // Printed on pass as well as fail, so a green run records its numbers (visible with the console logger).
+        Console.WriteLine($"[MingImageDitCudaTests] L={l} isBase={isBase} CUDA vs fixture: relL2 {relL2:E3}, maxAbs {maxAbs:E3}");
         Assert.True(relL2 <= relBound && maxAbs <= maxBound, $"L={l} isBase={isBase} CUDA vs fixture: relL2 {relL2:E3}, maxAbs {maxAbs:E3}");
 
         if (isBase)
         {
             Tensor onCpu = transformer.Forward(cpu, latent, caption, sigma, captionExtra: extra);
             (float cpuMax, double cpuRel) = Compare(onCuda, onCpu);
+            Console.WriteLine($"[MingImageDitCudaTests] L={l} CUDA vs CPU: relL2 {cpuRel:E3}, maxAbs {cpuMax:E3}");
             Assert.True(cpuRel <= relBound && cpuMax <= maxBound, $"L={l} CUDA vs CPU: relL2 {cpuRel:E3}, maxAbs {cpuMax:E3}");
         }
     }
