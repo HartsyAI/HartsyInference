@@ -13,8 +13,8 @@ public partial interface IBackend
             throw new NotSupportedException($"The host CastToF16 takes F32 to F16; got {input.DType} to {output.DType}.");
         float* src = (float*)input.DataPointer;
         Half* dst = (Half*)output.DataPointer;
-        int count = (int)input.Shape.ElementCount;
-        for (int i = 0; i < count; i++)
+        long count = input.Shape.ElementCount;
+        for (long i = 0; i < count; i++)
             dst[i] = (Half)src[i];
     }
 
@@ -27,15 +27,15 @@ public partial interface IBackend
         {
             ushort* bits = (ushort*)input.DataPointer;
             float* values = (float*)output.DataPointer;
-            int n = (int)input.Shape.ElementCount;
-            for (int i = 0; i < n; i++)
+            long n = input.Shape.ElementCount;
+            for (long i = 0; i < n; i++)
                 values[i] = BFloat16Bits.ToFloat(bits[i]);
             return;
         }
         Half* src = (Half*)input.DataPointer;
         float* dst = (float*)output.DataPointer;
-        int count = (int)input.Shape.ElementCount;
-        for (int i = 0; i < count; i++)
+        long count = input.Shape.ElementCount;
+        for (long i = 0; i < count; i++)
             dst[i] = (float)src[i];
     }
 
@@ -53,8 +53,8 @@ public partial interface IBackend
         {
             float* src = (float*)input.DataPointer;
             ushort* dst = (ushort*)output.DataPointer;
-            int n = (int)input.Shape.ElementCount;
-            for (int i = 0; i < n; i++)
+            long n = input.Shape.ElementCount;
+            for (long i = 0; i < n; i++)
                 dst[i] = BFloat16Bits.FromFloat(src[i]);
             return;
         }

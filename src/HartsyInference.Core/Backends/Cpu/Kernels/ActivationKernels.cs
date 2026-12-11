@@ -13,11 +13,11 @@ public static class ActivationKernels
     public static unsafe void Gelu(Tensor output, Tensor input)
     {
         CpuF32Operands.Require(nameof(Gelu), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
 
-        for (int i = 0; i < count; i++)
+        for (long i = 0; i < count; i++)
         {
             float x = pIn[i];
             float x3 = x * x * x;
@@ -32,11 +32,11 @@ public static class ActivationKernels
     public static unsafe void Silu(Tensor output, Tensor input)
     {
         CpuF32Operands.Require(nameof(Silu), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
 
-        for (int i = 0; i < count; i++)
+        for (long i = 0; i < count; i++)
         {
             float x = pIn[i];
             float sigmoid = 1.0f / (1.0f + MathF.Exp(-x));
@@ -49,11 +49,11 @@ public static class ActivationKernels
     public static unsafe void Sigmoid(Tensor output, Tensor input)
     {
         CpuF32Operands.Require(nameof(Sigmoid), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
 
-        for (int i = 0; i < count; i++)
+        for (long i = 0; i < count; i++)
         {
             float x = pIn[i];
             if (x >= 0f)
@@ -74,11 +74,11 @@ public static class ActivationKernels
     public static unsafe void Tanh(Tensor output, Tensor input)
     {
         CpuF32Operands.Require(nameof(Tanh), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
 
-        for (int i = 0; i < count; i++) pOut[i] = MathF.Tanh(pIn[i]);
+        for (long i = 0; i < count; i++) pOut[i] = MathF.Tanh(pIn[i]);
     }
 
     /// <summary>Leaky ReLU: <c>x if x &gt;= 0 else slope * x</c>.</summary>
@@ -88,10 +88,10 @@ public static class ActivationKernels
     public static unsafe void LeakyRelu(Tensor output, Tensor input, float slope)
     {
         CpuF32Operands.Require(nameof(LeakyRelu), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
-        for (int i = 0; i < count; i++)
+        for (long i = 0; i < count; i++)
         {
             float x = pIn[i];
             pOut[i] = x >= 0f ? x : slope * x;
@@ -103,10 +103,10 @@ public static class ActivationKernels
     public static unsafe void Elu(Tensor output, Tensor input, float alpha)
     {
         CpuF32Operands.Require(nameof(Elu), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
-        for (int i = 0; i < count; i++)
+        for (long i = 0; i < count; i++)
         {
             float x = pIn[i];
             pOut[i] = x >= 0f ? x : alpha * (MathF.Exp(x) - 1f);
@@ -145,12 +145,13 @@ public static class ActivationKernels
                 float aV = ap[c];
                 float divisor = bp is null ? aV : bp[c] + 1e-8f;
                 float invDiv = 1f / divisor;
-                int row = (b * channels + c) * t;
+                long row = ((long)b * channels + c) * t;
+                float* source = ip + row, target = op + row;
                 for (int j = 0; j < t; j++)
                 {
-                    float x = ip[row + j];
+                    float x = source[j];
                     float s = MathF.Sin(aV * x);
-                    op[row + j] = x + s * s * invDiv;
+                    target[j] = x + s * s * invDiv;
                 }
             }
         }
