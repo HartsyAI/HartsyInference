@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
@@ -285,8 +287,9 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     }
 
     /// <summary>Takes a mark of the state at its length now, dropping the oldest past <see cref="MaxMarks"/>. A mark only saves a later turn's
-    /// prefill, so one that cannot be taken (its copies' allocation fails) is dropped and the request goes on: taking it reads the state and
-    /// changes nothing the next pass depends on.</summary>
+    /// prefill, so one whose copies cannot be allocated (the device or the host is out of memory) is dropped, with a debug line, and the
+    /// request goes on: taking it reads the state and changes nothing the next pass depends on. Any other failure (a disposed state, a
+    /// device error, a stalled stage) propagates.</summary>
     private void TakeMark()
     {
         _markAt = -1;
@@ -296,13 +299,14 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             if (FailNextMarkForTest)
             {
                 FailNextMarkForTest = false;
-                throw new InvalidOperationException("A mark failed for the test.");
+                throw new OutOfVramException("A mark failed for the test.");
             }
             mark = _model.Mark(_state);
         }
-        catch (Exception e) when (e is InvalidOperationException or OutOfMemoryException or HartsyInference.Core.Exceptions.HartsyInferenceException)
+        catch (Exception e) when (e is OutOfVramException or OutOfHostMemoryException or OutOfMemoryException)
         {
             DroppedMarks++;
+            Logs.Debug($"Qwen4: no mark at {_state.Length} tokens ({e.Message}); a later turn that goes back here prefills from an older mark.");
             return;
         }
         if (_marks.Count == MaxMarks)
