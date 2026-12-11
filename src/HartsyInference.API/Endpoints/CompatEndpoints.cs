@@ -139,7 +139,7 @@ public static class CompatEndpoints
                         started = true;
                     }
                 }
-                using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(Math.Max(0, options.ChatStreamCommitSeconds)));
+                using CancellationTokenSource deadline = new(options.ChatStreamCommitDelay);
                 using CancellationTokenRegistration commitAtDeadline = deadline.Token.Register(Start);
                 await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, textRequest, ct))
                 {
