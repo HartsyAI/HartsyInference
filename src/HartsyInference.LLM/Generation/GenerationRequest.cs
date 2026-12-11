@@ -56,6 +56,13 @@ public sealed record GenerationRequest
     /// <summary>Extra stop token ids beyond the model's end-of-turn / end-of-text tokens.</summary>
     public IReadOnlyList<int>? StopTokenIds { get; init; }
 
+    /// <summary>Asked after each completion token is reported: true once the caller has ended the reply (a stop string matched, a stream filter
+    /// stopped), and generation then ends there as at a stop token, with that token kept and the full result returned.</summary>
+    public Func<bool>? Halted { get; init; }
+
+    /// <summary>True once <see cref="Halted"/> says the caller has ended the reply.</summary>
+    internal bool IsHalted => Halted?.Invoke() == true;
+
     /// <summary>Overrides whether CUDA-graph decode is attempted (null defers to <c>numerics.graphDecode</c>); still requires <see cref="Sampling"/> to be greedy and the model/backend to report eligibility via <c>SupportsGraphDecode</c> — this only controls the opt-in gate itself.</summary>
     public bool? GraphDecode { get; init; }
 
