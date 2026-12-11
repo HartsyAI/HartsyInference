@@ -64,7 +64,8 @@ public sealed class CudaExpertCache : ExpertCacheBase
     protected override void AbandonUpload(object pending) => _streaming.SynchronizeUploads();
 
     /// <inheritdoc/>
-    protected override void Evict(ExpertWeights weights) => _streaming.EvictAsync(weights.Tensors);
+    /// <remarks>No free fence: <c>RemoveEntry</c> has already waited on the host for every compute fence of the expert, and a fence would stall prefetch behind compute.</remarks>
+    protected override void Evict(ExpertWeights weights) => _streaming.EvictAsync(weights.Tensors, fenceReuse: false);
 
     /// <inheritdoc/>
     protected override object RecordFence() => _streaming.RecordComputeFence();

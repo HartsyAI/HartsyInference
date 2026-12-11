@@ -5,7 +5,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Cuda;
 
-/// <summary>CUDA implementation of <see cref="IStreamingWeightCache"/>. Uploads weights on a dedicated upload stream so the copy engine runs in parallel with compute SMs, gates the compute stream on completion via CUDA events, and frees on the compute stream so reclamation is naturally ordered after any prior reads.</summary>
+/// <summary>CUDA implementation of <see cref="IStreamingWeightCache"/>. Uploads weights on a dedicated upload stream so the copy engine runs in parallel with compute SMs, gates the compute stream on completion via CUDA events, and frees on the compute stream so the free is ordered after any prior reads; the next upload waits on a fence recorded after those frees before it allocates.</summary>
 /// <remarks>Uploaded weights register in <see cref="GpuTransferHelper"/>'s shared cache so the existing
 /// <see cref="CudaBackend"/> fast path reuses the cached dptr; <see cref="EvictAsync"/> removes them.</remarks>
 public sealed class CudaStreamingWeightCache : IStreamingWeightCache
@@ -13,6 +13,9 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     private readonly CudaContext _context;
     private readonly nint _computeStream;
     private readonly nint _uploadStream;
+    // One event re-recorded on the compute stream after each eviction's frees; the compute stream runs in order, so the latest record covers all earlier ones.
+    private nint _freeFence;
+    private bool _freeFencePending;
 
     // Pinned staging ring for PinUploadSource: weights are memcpy'd into a page-locked staging buffer and uploaded
     // async from there. Registering the mmap'd weight pages directly (cuMemHostRegister) is a trap: it needs
@@ -129,6 +132,13 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
         if (pending.Count == 0)
         {
             return StreamingUploadToken.Empty;
+        }
+
+        // Allocations below reuse memory the compute stream may still read until its frees (see EvictAsync): wait for those first.
+        if (_freeFencePending)
+        {
+            CudaDriverApi.cuStreamWaitEvent(_uploadStream, _freeFence, CudaDriverApi.CU_EVENT_WAIT_DEFAULT).ThrowOnError();
+            _freeFencePending = false;
         }
 
         nint staging = PinUploadSource && !_stagingDead ? AcquireStagingSlot(totalBytes) : 0;
@@ -320,10 +330,15 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     }
 
     /// <inheritdoc/>
-    public void EvictAsync(IEnumerable<Tensor> weights)
+    public void EvictAsync(IEnumerable<Tensor> weights) => EvictAsync(weights, fenceReuse: true);
+
+    /// <summary>Frees <paramref name="weights"/> on the compute stream; with <paramref name="fenceReuse"/> the next upload also waits for the compute queued so far.</summary>
+    /// <remarks>Pass <c>false</c> only when the caller has already waited on the host for every read of these weights (the expert cache does), so a fence would only stall prefetch.</remarks>
+    internal void EvictAsync(IEnumerable<Tensor> weights, bool fenceReuse)
     {
         if (weights is null) throw new ArgumentNullException(nameof(weights));
         Enter();
+        bool freed = false;
         foreach (Tensor weight in weights)
         {
             if (GpuTransferHelper.TryUnregisterCachedWeight(weight, out ulong dptr))
@@ -333,7 +348,15 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
                 // the memory to the stream-ordered allocator pool; the dptr is
                 // not safe to reuse until the stream reaches that point.
                 CudaDriverApi.cuMemFreeAsync(dptr, _computeStream).ThrowOnError();
+                freed = true;
             }
+        }
+        // The free is ordered on the compute stream only: the next upload waits on this fence before it allocates, so a reused block follows the reads.
+        if (freed && fenceReuse)
+        {
+            if (_freeFence == 0) CudaDriverApi.cuEventCreate(out _freeFence, CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
+            CudaDriverApi.cuEventRecord(_freeFence, _computeStream).ThrowOnError();
+            _freeFencePending = true;
         }
     }
 
@@ -407,11 +430,27 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     public void UnregisterPinnedSources()
     {
         Enter();
-        ReleaseStaging();
-        // Teardown frees the streamed-weight host copies too: a denoise that throws before its scope's EvictAll would otherwise keep them.
-        if (_hostCopies is not null) SynchronizeUploads();
-        _hostCopies?.Dispose();
-        _hostCopies = null;
+        try { ReleaseStaging(); }
+        finally
+        {
+            try { DestroyFreeFence(); }
+            finally
+            {
+                // Teardown frees the streamed-weight host copies too: a denoise that throws before its scope's EvictAll would otherwise keep them.
+                if (_hostCopies is not null) SynchronizeUploads();
+                _hostCopies?.Dispose();
+                _hostCopies = null;
+            }
+        }
+    }
+
+    /// <summary>Destroys the free fence; the driver keeps an event alive until a stream wait already issued on it is satisfied, so this is safe with a wait pending.</summary>
+    private void DestroyFreeFence()
+    {
+        nint fence = _freeFence;
+        _freeFence = 0;
+        _freeFencePending = false;
+        if (fence != 0) CudaDriverApi.cuEventDestroy(fence).ThrowOnError();
     }
 
     /// <inheritdoc/>
