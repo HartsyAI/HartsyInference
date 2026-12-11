@@ -37,8 +37,17 @@ public sealed record CheckpointOpenOptions
     /// <summary>Whether a layer's <c>full_precision_matrix_mult</c> mark (its <c>.comfy_quant</c> blob, else the file-level
     /// config) sends it to the dense GEMM instead of the native block-scaled one. On by default, as ComfyUI does; a
     /// recipe may turn it off for a model whose marked layers should run native regardless.</summary>
-    /// <remarks>Only affects <see cref="ResidentNvfp4"/> weights. Off, every resident group is eligible for the native GEMM.</remarks>
+    /// <remarks>Only affects <see cref="ResidentNvfp4"/> weights. Off, every resident group is eligible for the native GEMM.
+    /// Per-tensor fp8 layers follow <see cref="HonourFp8FullPrecision"/> instead.</remarks>
     public bool HonourFullPrecisionPolicy { get; init; } = true;
+
+    /// <summary>Whether a per-tensor fp8 layer whose <c>full_precision_matrix_mult</c> mark (the same policy as
+    /// <see cref="HonourFullPrecisionPolicy"/>) is set is kept off the native fp8 GEMM, which would quantize its input to
+    /// e4m3: the weight is marked <see cref="Tensor.SkipNativeFp8Gemm"/>. Off by default, so a model runs its fp8 layers as it
+    /// always has until its recipe opts in (MiniMax-H3 does; Qwen-Image does under <c>numerics.qwenImageFullPrecision</c>).</summary>
+    /// <remarks>Only cards with a native fp8 GEMM (SM 8.9+, fp8 Vulkan cooperative matrices) route differently; elsewhere every fp8
+    /// layer already takes the 16-bit cast route.</remarks>
+    public bool HonourFp8FullPrecision { get; init; }
 
     /// <summary>The options for a checkpoint whose nvfp4 groups <paramref name="backend"/> will consume: kept packed where it multiplies them natively, folded to fp8 (half the F16 footprint, the same fp8 GEMM path) everywhere else. One decision, so the native path is reachable on exactly the hardware it targets and nothing else changes.</summary>
     public static CheckpointOpenOptions ForNvfp4Consumer(IBackend backend)

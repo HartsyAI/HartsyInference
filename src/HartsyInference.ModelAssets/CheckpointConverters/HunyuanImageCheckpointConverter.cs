@@ -152,6 +152,7 @@ public sealed class HunyuanImageCheckpointConverter
                         : new TensorShape(t.Shape[0], t.Shape[1]);
                     Tensor copy = new Tensor(flat, t.DType);
                     copy.Fp8ScaleFactor = t.Fp8ScaleFactor;
+                    copy.SkipNativeFp8Gemm = t.SkipNativeFp8Gemm;
                     unsafe
                     {
                         long bytes = t.DType.ComputeByteCount(t.ElementCount);
@@ -306,6 +307,7 @@ public sealed class HunyuanImageCheckpointConverter
         {
             Tensor part = new Tensor(shape, fused.DType);
             part.Fp8ScaleFactor = fused.Fp8ScaleFactor;
+            part.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
             Buffer.MemoryCopy(src + p * chunkBytes, (void*)part.DataPointer, chunkBytes, chunkBytes);
             output[$"{names[p]}.{suffix}"] = part;
         }
@@ -329,12 +331,14 @@ public sealed class HunyuanImageCheckpointConverter
         {
             Tensor part = new Tensor(qkvShape, fused.DType);
             part.Fp8ScaleFactor = fused.Fp8ScaleFactor;
+            part.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
             Buffer.MemoryCopy(src + offset, (void*)part.DataPointer, qkvChunk, qkvChunk);
             output[$"{names[p]}.{suffix}"] = part;
             offset += qkvChunk;
         }
         Tensor mlp = new Tensor(mlpShape, fused.DType);
         mlp.Fp8ScaleFactor = fused.Fp8ScaleFactor;
+        mlp.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
         Buffer.MemoryCopy(src + offset, (void*)mlp.DataPointer, mlpChunk, mlpChunk);
         output[$"{mlpName}.{suffix}"] = mlp;
     }

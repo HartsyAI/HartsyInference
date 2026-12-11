@@ -100,12 +100,12 @@ public sealed unsafe class Flux2DoubleBlock
         {
             // Weight damp rides the GEMM alpha (any dtype); Flux.2 linears are bias-less except the
             // _qkvBias variants, whose out-proj biases get value-scaled copies. Once per load.
-            _toOutWeight.Fp8ScaleFactor *= branchDamp;
+            _toOutWeight.DampOutput(branchDamp);
             if (_toOutBias is not null) _toOutBias = ChromaF16.DampBias(_toOutBias, branchDamp);
-            _toAddOutWeight.Fp8ScaleFactor *= branchDamp;
+            _toAddOutWeight.DampOutput(branchDamp);
             if (_toAddOutBias is not null) _toAddOutBias = ChromaF16.DampBias(_toAddOutBias, branchDamp);
-            imgFfnOutWeight.Fp8ScaleFactor *= branchDamp;
-            txtFfnOutWeight.Fp8ScaleFactor *= branchDamp;
+            imgFfnOutWeight.DampOutput(branchDamp);
+            txtFfnOutWeight.DampOutput(branchDamp);
         }
 
         // Image SwiGLU MLP (gate, up, out — no biases for Flux.2)

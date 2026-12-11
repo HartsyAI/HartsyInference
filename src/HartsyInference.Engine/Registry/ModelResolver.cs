@@ -29,6 +29,7 @@ public static class ModelResolver
     };
 
     /// <summary>Resolves a model selection for <paramref name="modality"/>. <paramref name="modelArg"/> may be a catalog id, a local path, or an HF repo id; <paramref name="modelPathArg"/> is an explicit override that wins.</summary>
+    /// <exception cref="ModelPathNotFoundException"><paramref name="modelPathArg"/> names nothing on disk. The catalog's file is not used in its place.</exception>
     public static ModelSpec Resolve(string modelArg, string? modelPathArg, Modality modality)
     {
         CatalogEntry? catalog = ModelCatalog.Find(modelArg);
@@ -64,8 +65,12 @@ public static class ModelResolver
 
     private static string? LocateLocal(string modelArg, string? modelPathArg, CatalogEntry? catalog, Modality modality)
     {
-        if (!string.IsNullOrWhiteSpace(modelPathArg) && (File.Exists(modelPathArg) || Directory.Exists(modelPathArg)))
-            return ResolveExistingLocalPath(modelPathArg, modality);
+        if (!string.IsNullOrWhiteSpace(modelPathArg))
+        {
+            // Falling through here would run another checkpoint than the one the caller named.
+            return File.Exists(modelPathArg) || Directory.Exists(modelPathArg) ? ResolveExistingLocalPath(modelPathArg, modality)
+                : throw new ModelPathNotFoundException(modelPathArg);
+        }
 
         if (File.Exists(modelArg) || Directory.Exists(modelArg))
             return ResolveExistingLocalPath(modelArg, modality);
