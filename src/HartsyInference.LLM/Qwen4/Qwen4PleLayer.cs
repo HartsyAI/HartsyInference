@@ -281,8 +281,8 @@ internal sealed class Qwen4PleLayer
         }
         using Tensor key = keyRows.IntoShape(rows3);
         StageProfiler.Scope gateScope = StageProfiler.Begin(be, "qwen4", "ple_gate");
-        using Tensor keyN = GroupRms(be, key, w.NormKey, T);
-        using Tensor query = GroupRms(be, stream, w.NormQuery, T);
+        using Tensor keyN = GroupRms(be, key, w.NormKey, w.Ones, T);
+        using Tensor query = GroupRms(be, stream, w.NormQuery, w.Ones, T);
 
         // The gate per row and stream: sign(g) * sqrt(max(|g|, 1e-6)) of the scaled dot, through a sigmoid, on the host (T x n values).
         float[] gates = new float[T * _n];
@@ -314,7 +314,7 @@ internal sealed class Qwen4PleLayer
         int reach = (_K - 1) * _dil;
         TensorShape flat = new(T, _D);
         using Tensor window = new(new TensorShape(reach + T, _D), DType.F32);
-        using (Tensor gvn = GroupRms(be, gv, w.NormConv, T).IntoShape(flat))
+        using (Tensor gvn = GroupRms(be, gv, w.NormConv, w.Ones, T).IntoShape(flat))
         using (Tensor past = Transformer.HostMath.Tensor(PastWindow(gated, start, reach), reach, _D))
             be.Concat(window, [past, gvn], 0);
         // The oldest tap starts the sum (0 + w x is w x); each later one adds its product.
@@ -367,7 +367,7 @@ internal sealed class Qwen4PleLayer
         Tensor[] taps = new Tensor[_K];
         for (int j = 0; j < _K; j++) taps[j] = Transformer.HostMath.Tensor(_convTaps.AsSpan(j * _D, _D), _D);
         return new Qwen4PleTensors(key ?? Transformer.HostMath.Tensor(_keyProj, _D, _E), value ?? Transformer.HostMath.Tensor(_valueProj, _d, _E),
-            Folded(_normKey), Folded(_normQuery), Folded(_normConv), taps);
+            Folded(_normKey), Folded(_normQuery), Folded(_normConv), Transformer.HostMath.Tensor(Enumerable.Repeat(1f, _d).ToArray(), _d), taps);
     }
 
     private Tensor Folded(float[] w)
@@ -378,11 +378,10 @@ internal sealed class Qwen4PleLayer
     }
 
     /// <summary>RMSNorm over each <c>d</c>-group of the <c>[T, n, d]</c> rows of <paramref name="x"/> (borrowed), then the folded <c>(1 + w)</c>
-    /// over the full <c>D</c> vector, as <see cref="RmsGroup"/>; the result is <c>[1, T, D]</c>.</summary>
-    private Tensor GroupRms(IBackend be, Tensor x, Tensor folded, int T)
+    /// over the full <c>D</c> vector, as <see cref="RmsGroup"/>; the result is <c>[1, T, D]</c>. <paramref name="ones"/> is the <c>[d]</c> unit
+    /// gain of the per-group norm.</summary>
+    private Tensor GroupRms(IBackend be, Tensor x, Tensor folded, Tensor ones, int T)
     {
-        using Tensor ones = new(new TensorShape(_d), DType.F32);
-        ones.AsSpan<float>().Fill(1f);
         Tensor normed = new(new TensorShape(T, _n, _d), DType.F32);
         be.RmsNorm(normed, x, ones, _eps);
         using Tensor wide = normed.IntoShape(new TensorShape(1, T, _D));
