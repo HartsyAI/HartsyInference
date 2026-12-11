@@ -218,10 +218,15 @@ extern "C" __global__ void mul_mat_vec_q8_0_q8_1_mb_multi(
     const float* __restrict__ xd,
     int count, int K, int M)
 {
-    int s = 0;
-    while (s + 1 < count && (int)blockIdx.x >= w.start[s + 1]) ++s;
-    q8_0_q8_1_mb_rows((float*)w.output[s], xq, xd, (const unsigned char*)w.weight[s], nullptr, w.rows[s], K, M,
-        (int)blockIdx.x - w.start[s]);
+    // Constant indices only: a dynamic index into the parameter struct would copy it to local memory in every thread.
+    const int bx = (int)blockIdx.x;
+    unsigned long long out = w.output[0], wt = w.weight[0];
+    int rows = w.rows[0], first = 0;
+    #pragma unroll
+    for (int s = 1; s < Q8_MULTI_MAX; ++s) {
+        if (s < count && bx >= w.start[s]) { out = w.output[s]; wt = w.weight[s]; rows = w.rows[s]; first = w.start[s]; }
+    }
+    q8_0_q8_1_mb_rows((float*)out, xq, xd, (const unsigned char*)wt, nullptr, rows, K, M, bx - first);
 }
 
 // Block per output row with a K-split across the block's warps; grid = (N, ceil(M / Q8_MB)).
