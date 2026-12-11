@@ -1269,7 +1269,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private void AddGatedResidualTensors(string hc, bool withInject, IBackend backend)
     {
         _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
-        if (!backend.Device.IsCpu && _m.ContainsKey(hc + "input_mix_weight_down" + PackedSuffix)) return;
+        // A stage whose backend reads the packed Q8_0 projections takes them as the file stores them; any other (the host, or a device
+        // without the Q8_0 read) gets the F32 copies.
+        if (backend.HcGatedReadsQ8_0 && _m.ContainsKey(hc + "input_mix_weight_down" + PackedSuffix)) return;
         _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
         _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
         if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);

@@ -15,6 +15,17 @@ public sealed partial class CudaBackend
     }
 
     /// <inheritdoc />
+    /// <remarks>True when hc_gated_q8_0.ptx loaded (it loads only beside hc_gated.ptx).</remarks>
+    public bool HcGatedReadsQ8_0
+    {
+        get
+        {
+            EnsureKernels();
+            return _kernels!.HasHcGatedQ8Kernels;
+        }
+    }
+
+    /// <inheritdoc />
     /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows, a group or rank
     /// width that is not a multiple of 4, a low-rank row block past the shared-memory budget, or a missing module take the composed ops.</remarks>
     /// <remarks>Q8_0 down, up and inject projections (as a GGUF stores them) are read packed: the fused kernels decode each weight as they
