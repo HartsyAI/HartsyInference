@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
@@ -712,6 +713,27 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(TextService.Qwen4ResidentLoadOptions(Context), new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = Context });
         Assert.Equal(3L << 30, TextService.Qwen4ExpertCacheBudget((3L << 30) + Mib, -1));
         Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
+    }
+
+    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply
+    /// limit decide it, at least 8,192 tokens, as before the setting existed.</summary>
+    [Fact]
+    public void PlannedContext_IsTheSettingWhenSet()
+    {
+        TextRequest request = new() { Messages = [new TextMessage { Role = TextRole.User, Content = new string('a', 30_000) }], MaxTokens = 300 };
+        KnobStore.Set(EngineKnobs.TextContextTokens, 0);
+        try
+        {
+            Assert.Equal(10_364, TextService.PlannedContextTokens(request));
+            Assert.Equal(8192, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));
+            KnobStore.Set(EngineKnobs.TextContextTokens, 32768);
+            Assert.Equal(32768, TextService.PlannedContextTokens(request));
+            Assert.Equal(32768, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextContextTokens);
+        }
     }
 
     /// <summary>Everything a load plans from the model's file: the split over two devices at a roomy and a tight budget, the planner's demand, and

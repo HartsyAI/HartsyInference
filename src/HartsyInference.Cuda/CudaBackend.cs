@@ -836,6 +836,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             ReadOnlySpan<float> source = rowScale.AsReadOnlySpan<float>();
             if (source.Length == 1) scales.AsSpan().Fill(source[0]);
             else source[..n].CopyTo(scales);
+            // The GEMM is integer, so this row scale is where the weight's alpha has to go.
+            if (weight.Fp8ScaleFactor != 1f)
+                for (int i = 0; i < n; i++) scales[i] *= weight.Fp8ScaleFactor;
 
             ulong dev = GpuTransferHelper.AllocateDevice((nuint)(n * sizeof(float)));
             try
@@ -874,6 +877,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (_kernels is not { HasInt8DequantKernels: true }) return Int8UnpackRefusal.NoKernel;
         if (weight.Shape.Rank != 2) return Int8UnpackRefusal.Rank;
         if (fuseGelu || preGate is not null) return Int8UnpackRefusal.Fused;
+        // The unpack multiplies by the row scales, which already hold the factor (EnsureInt8RowScaleDev), and its GEMM by alpha, so it would count twice.
         return weight.Fp8ScaleFactor == 1f ? Int8UnpackRefusal.None : Int8UnpackRefusal.Fp8Scale;
     }
 
@@ -2256,7 +2260,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 + "projection only. LinearFused must un-fuse when the weight carries one.");
         }
         LowRankAdjunctGemm.Accumulate(this, output, input,
-            weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct);
+            weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct, weight.OutputDamp);
     }
 
     private unsafe void LinearCore(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
@@ -2283,6 +2287,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             using Tensor dequantized = Int8RoundingMode(weight) == 2
                 ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
                 : Int8ConvRotCodec.DequantToBf16(weight, int8Info.RowScale, int8Info.ConvRotGroupSize, int8Info.ReferenceRounding);
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
@@ -2310,6 +2315,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 : packedInfo.DenseDType is { } dense
                     ? Nvfp4ResidentCodec.DequantToDense(weight, packedInfo.BlockScale, packedInfo.GlobalScale!, dense)
                     : Nvfp4ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale, packedInfo.GlobalScale!);
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
@@ -2590,7 +2596,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 DType gemvDtype = int8Unpack ? DType.BF16 : blockScaled is null ? UnpackedWeightDType(weight) : weight.DType;
                 // A float32-input INT8 layer (mode 2) keeps its exact float32 product: the GEMV reads a BF16 unpack, so it takes the float32 GEMM instead.
                 bool exactF32Int8 = int8Unpack && Int8RoundingMode(weight) == 2;
-                if (EnableBf16Gemv && !exactF32Int8 && _kernels!.HasFloatGemv && (gemvDtype == DType.BF16 || gemvDtype == DType.F16))
+                // These kernels have no alpha, so a scaled weight takes the GEMM.
+                if (EnableBf16Gemv && !exactF32Int8 && weight.Fp8ScaleFactor == 1f && _kernels!.HasFloatGemv
+                    && (gemvDtype == DType.BF16 || gemvDtype == DType.F16))
                 {
                     // The fused GEMV kernels take an F32 bias pointer. Checkpoints that keep their small
                     // linears in 16-bit float ship the bias in the SAME dtype (Krea2 fp8_scaled: BF16
@@ -2654,7 +2662,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // three launches go away, and with them a full extra read of the activation AND a grid-wide
                     // reduction the quantize kernel had to wait on before it could start. Measured on MiniMax-H3 at
                     // ~188 ms/step of quantization tax across 200 Linears. Falls back per-weight, so a Linear whose
-                    // file ships no `.input_scale` (H3's mlp.fc2) still quantizes dynamically.
+                    // file ships no `.input_scale` still quantizes dynamically. (H3's mlp.fc2 ships none because it is a
+                    // full_precision_matrix_mult layer, which the gate keeps off this path altogether.)
                     ulong staticScaleDev = EnableStaticFp8InputScale ? EnsureFp8InputScaleDev(weight) : 0;
                     if (staticScaleDev != 0)
                     {

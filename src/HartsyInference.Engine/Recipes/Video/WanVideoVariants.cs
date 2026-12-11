@@ -70,8 +70,21 @@ public static class WanVideoVariants
         MetadataMatch = probe => WanVideoCheckpointConverter.IsAnimate2Metadata(probe.Metadata),
     };
 
+    /// <summary>Bernini-R, a fine-tune of T2V-1.3B and of the T2V-A14B pair with the same tensors. The published files name
+    /// themselves in <c>model_type</c> (<c>bernini_1.3b</c>, <c>bernini_high</c>, <c>bernini_low</c>); a repack that drops the metadata
+    /// is recognised by its file name.</summary>
+    public static ModelVariant Bernini { get; } = new ModelVariant
+    {
+        Id = BerniniRecipe.FamilyId,
+        DisplayName = "Bernini-R",
+        RoutesToFamily = BerniniRecipe.FamilyId,
+        HintAliases = [BerniniRecipe.Small13BId, BerniniRecipe.A14BId],
+        MetadataMatch = probe => probe.GetMetadata("model_type")?.StartsWith("bernini", StringComparison.OrdinalIgnoreCase) == true,
+        FilenameTokenSets = [["bernini"]],
+    };
+
     /// <summary>The catalog every <see cref="WanVideoRecipe"/> instance declares.</summary>
-    public static ModelVariantCatalog Catalog { get; } = new ModelVariantCatalog("wan", Base, [Vace, Animate, S2V, Ti2V5B, I2V22_14B, Animate2, Base]);
+    public static ModelVariantCatalog Catalog { get; } = new ModelVariantCatalog("wan", Base, [Vace, Animate, S2V, Ti2V5B, I2V22_14B, Animate2, Bernini, Base]);
 
     /// <summary>The 14B backbone's hidden size, the patch embedding's output dimension.</summary>
     private const long I2V14BHiddenSize = 5120;

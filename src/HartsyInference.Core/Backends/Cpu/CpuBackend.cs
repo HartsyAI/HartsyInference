@@ -53,7 +53,7 @@ public sealed partial class CpuBackend : IBackend
         MatMulKernels.LinearTransB(output, input, weight, bias);
         if (weight.LowRankAdjunct is { IsActive: true } adjunct)
         {
-            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct);
+            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, weight.OutputDamp);
         }
     }
 

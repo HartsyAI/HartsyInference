@@ -22,10 +22,21 @@ public sealed record Qwen4Config
     public static int PendingRowsBound(int indexerBudget, int compressRatio) => (indexerBudget / compressRatio + 1) * compressRatio - 1;
 
     /// <summary>Device bytes one full-attention layer's cache holds when preallocated for <paramref name="contextTokens"/>
-    /// (<c>Qwen4Model.ReservedContextTokens</c>): the K/V rows for the whole context, and the F32 hidden rows waiting for the indexer, at
-    /// most <see cref="PendingRowsBound"/> of them.</summary>
+    /// (<c>Qwen4Model.ReservedContextTokens</c>): the K/V rows for the whole context, the F32 hidden rows waiting for the indexer, at
+    /// most <see cref="PendingRowsBound"/> of them; no device indexer keys.</summary>
     public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio) =>
-        contextTokens * AttentionCacheBytesPerToken(kvHeads, headDim) + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio);
+        AttentionLayerReserveBytes(contextTokens, kvHeads, headDim, hidden, indexerBudget, compressRatio, indexerHeadDim: 0);
+
+    /// <summary><see cref="AttentionLayerReserveBytes(long, int, int, int, int, int)"/> with the device indexer's keys of the whole context,
+    /// <paramref name="indexerHeadDim"/> wide (the waiting rows and the keys are both held at the moment the indexer goes live).</summary>
+    public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio,
+        int indexerHeadDim) =>
+        contextTokens * AttentionCacheBytesPerToken(kvHeads, headDim) + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio)
+        + IndexerReserveBytes(contextTokens, indexerHeadDim, compressRatio);
+
+    /// <summary>The device indexer's share of <see cref="AttentionLayerReserveBytes"/>: an F32 raw key per token and a pooled key per group.</summary>
+    public static long IndexerReserveBytes(long contextTokens, int indexerHeadDim, int compressRatio) =>
+        (contextTokens + contextTokens / Math.Max(1, compressRatio)) * indexerHeadDim * sizeof(float);
 
     /// <summary>The waiting hidden rows' share of <see cref="AttentionLayerReserveBytes"/>: F32 rows for the context, at most
     /// <see cref="PendingRowsBound"/>.</summary>

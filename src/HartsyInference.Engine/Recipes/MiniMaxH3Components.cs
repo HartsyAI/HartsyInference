@@ -21,8 +21,10 @@ internal static class MiniMaxH3Components
     {
         // An NVFP4 build stays packed: its F16 unpack (66 GB) fits neither a card nor most hosts, so there is no eager
         // twin to stand in for, and the unpack picks BF16 for the F32 stream as the fp8 build's GEMMs do.
+        // Each fp8 layer that declares full_precision_matrix_mult (the fp8 build's mlp.fc2) stays off the native fp8
+        // GEMM, as the file asks.
         CheckpointSource source = CheckpointSource.Open(file,
-            CheckpointOpenOptions.ForResidentNvfp4(backends) with { ResidentNvfp4DenseDType = null });
+            CheckpointOpenOptions.ForResidentNvfp4(backends) with { ResidentNvfp4DenseDType = null, HonourFp8FullPrecision = true });
         loaders.Add(source);
         return BuildTransformer(source, bodyDType, out config, out transformerWeights);
     }

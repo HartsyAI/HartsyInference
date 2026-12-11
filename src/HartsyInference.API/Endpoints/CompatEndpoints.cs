@@ -111,8 +111,8 @@ public static class CompatEndpoints
                             Message = ToAssistantMessage(result),
                             FinishReason = ToFinishReason(result.Stop),
                         }],
-                        Usage = new ChatUsage { PromptTokens = result.PromptTokens, CompletionTokens = result.CompletionTokens },
-                        Timings = ChatTimings.From(result.PromptTokens, result.PrefillMilliseconds, result.CompletionTokens, result.DecodeMilliseconds),
+                        Usage = ChatUsage.From(result.Usage),
+                        Timings = ChatTimings.From(result.Usage),
                     });
                 }
                 catch (Exception ex)

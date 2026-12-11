@@ -14,7 +14,8 @@ public static class LowRankAdjunctGemm
 {
     /// <summary>Accumulates every term of <paramref name="adjunct"/> into <paramref name="output"/>, which must already hold <c>x·Wᵀ (+ bias)</c>.</summary>
     /// <param name="input">The same activation the base GEMM consumed, <c>[M, inFeatures]</c> (leading batch dims fold into M).</param>
-    public static void Accumulate(IBackend backend, Tensor output, Tensor input, LowRankAdjunct adjunct)
+    /// <param name="outputDamp">The base weight's <see cref="Tensor.OutputDamp"/>, which its product already carries.</param>
+    public static void Accumulate(IBackend backend, Tensor output, Tensor input, LowRankAdjunct adjunct, float outputDamp)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(adjunct);
@@ -44,7 +45,7 @@ public static class LowRankAdjunctGemm
             {
                 using Tensor fullDelta = new(deltaShape, output.DType);
                 backend.Linear(fullDelta, input, term.Down, null);
-                backend.Scale(fullDelta, fullDelta, term.EffectiveScale);
+                backend.Scale(fullDelta, fullDelta, term.EffectiveScale * outputDamp);
                 backend.Add(output, output, fullDelta);
                 continue;
             }
@@ -52,7 +53,7 @@ public static class LowRankAdjunctGemm
             // at LoRA ranks that is two orders of magnitude less traffic.
             using Tensor projected = new(new TensorShape(rows, term.Down.Shape[0]), output.DType);
             backend.Linear(projected, input, term.Down, null);
-            backend.Scale(projected, projected, term.EffectiveScale);
+            backend.Scale(projected, projected, term.EffectiveScale * outputDamp);
             using Tensor delta = new(deltaShape, output.DType);
             backend.Linear(delta, projected, term.Up, null);
             backend.Add(output, output, delta);

@@ -87,7 +87,7 @@ public sealed class Qwen4VlGenerator
 
         cancel.ThrowIfCancellationRequested();
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
-        float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions);
+        float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens);
         IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
         return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel, halted);
     }

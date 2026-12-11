@@ -82,7 +82,10 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         int steps = input.Forced is null ? input.Tokens : Math.Min(input.Tokens, input.Forced.Count);
         long[] peakUsed = new long[stageBackends.Length];
 
-        int profileFrom = ReadPositive("QWEN4_PROFILE_FROM", 1);
+        // 0 profiles the prefill on its own table, then the steps after it.
+        int profileFrom = ReadPositive("QWEN4_PROFILE_FROM", 1, allowZero: true);
+        string? prefillStages = null;
+        if (StageProfiler.Enabled) StageProfiler.Counters = HartsyInference.Cuda.DriverCounters.Snapshot;
         List<ProbeStep> records = new(steps);
         List<int> decoded = new(steps);
         List<int> fed = new(steps);
@@ -91,6 +94,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         try
         {
             model.ResetState();
+            // As the generation pipeline does: the sequence's caches are sized for its prompt and steps before the prefill.
+            if (!recompute) model.ReserveContext(input.Prompt.Length, steps, backend);
             int[] next = input.Prompt;
             for (int step = 0; step < steps; step++)
             {
@@ -108,6 +113,11 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                     logits = model.ForwardLastLogits(backend, next);
                 }
                 double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                if (step == 0 && profileFrom == 0 && StageProfiler.Enabled)
+                {
+                    prefillStages = StageTable();
+                    StageProfiler.Reset();
+                }
                 SampleUsed(stageBackends, peakUsed);
                 for (int i = 0; i < logits.Length; i++)
                 {
@@ -128,6 +138,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         {
             // The chat fact shares this model; it starts from a clean sequence either way.
             model.ResetState();
+            StageProfiler.Counters = null;
         }
 
         double prefillMs = records[0].Ms;
@@ -152,10 +163,18 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             + $"{(msPerToken is double t ? $"{t:F1} ms/token" : "one step")}; decoded {string.Join(',', decoded)}");
         foreach (OffloadReport offload in record.Offload) output.WriteLine($"offload: {offload.Description}");
         output.WriteLine($"step graphs: {model.Trunk.StepGraphStats}");
-        if (StageProfiler.Enabled && steps > profileFrom)
+        if (prefillStages is not null)
         {
-            string stages = $"stage profile over the {steps - profileFrom} step(s) from step {profileFrom} (the scopes sync, so totals run slower than unprofiled):"
-                + Environment.NewLine + StageProfiler.Report();
+            string stages = $"stage profile of the {input.Prompt.Length}-token prefill (the scopes sync, so totals run slower than unprofiled):"
+                + Environment.NewLine + prefillStages;
+            output.WriteLine(stages);
+            if (outPath is not null) File.WriteAllText(Path.ChangeExtension(outPath, ".prefill.stages.tsv"), stages);
+        }
+        int decodeFrom = Math.Max(1, profileFrom);
+        if (StageProfiler.Enabled && steps > decodeFrom)
+        {
+            string stages = $"stage profile over the {steps - decodeFrom} step(s) from step {decodeFrom} (the scopes sync, so totals run slower than unprofiled):"
+                + Environment.NewLine + StageTable();
             output.WriteLine(stages);
             if (outPath is not null) File.WriteAllText(Path.ChangeExtension(outPath, ".stages.tsv"), stages);
         }
@@ -419,13 +438,26 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         public void Dispose() => _trunk.MaxPassRows = _previous;
     }
 
-    private static int ReadPositive(string variable, int fallback)
+    private static int ReadPositive(string variable, int fallback, bool allowZero = false)
     {
         string? raw = Environment.GetEnvironmentVariable(variable);
         if (string.IsNullOrWhiteSpace(raw)) return fallback;
-        if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) || n < 1)
-            throw new InvalidOperationException($"{variable} must be a positive integer, got '{raw}'.");
+        if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) || n < (allowZero ? 0 : 1))
+            throw new InvalidOperationException($"{variable} must be a {(allowZero ? "non-negative" : "positive")} integer, got '{raw}'.");
         return n;
+    }
+
+    /// <summary>The stage table with each stage's kernel launches, uploads, readbacks and stream waits when the driver counters ran.</summary>
+    private static string StageTable()
+    {
+        Dictionary<string, (long, long, long, long)> counts = StageProfiler.CountSnapshot().ToDictionary(c => c.Label, c => (c.A, c.B, c.C, c.D));
+        StringBuilder text = new("stage\tcalls\ttotal_ms\tlaunches\tuploads\treadbacks\twaits\n");
+        foreach ((string label, long calls, double totalMs) in StageProfiler.Snapshot())
+        {
+            (long a, long b, long c, long d) = counts.GetValueOrDefault(label);
+            text.Append(CultureInfo.InvariantCulture, $"{label}\t{calls}\t{totalMs:F2}\t{a}\t{b}\t{c}\t{d}\n");
+        }
+        return text.ToString();
     }
 
     /// <summary>An output path from <paramref name="variable"/>: absolute as given, relative under the repository root; null when unset.

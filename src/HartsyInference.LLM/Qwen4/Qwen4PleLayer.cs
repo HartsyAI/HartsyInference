@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using HartsyInference.Core.Backends;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -14,10 +15,13 @@ internal sealed class Qwen4PleLayer
     private static readonly ParallelOptions ReadOptions = new() { MaxDegreeOfParallelism = 16 };
     private static readonly long SlowPassTicks = Stopwatch.Frequency / 1000;
 
+    /// <summary>Rows from which the per-row host work of a call runs in parallel.</summary>
+    private const int ParallelRows = 16;
+
     private readonly int _d, _n, _D, _E, _K, _dil, _ngram, _headsPerNgram, _eos, _heads, _width;
     private readonly float _eps;
     private readonly long[] _mult, _headSize, _headOffset;
-    private readonly float[] _keyProj, _valueProj, _normKey, _normQuery, _normConv, _conv;
+    private readonly float[] _keyProj, _valueProj, _normKey, _normQuery, _normConv, _conv, _convTaps;   // taps [K, D]: the conv weight transposed
     private readonly IRowTable[] _shardFile;
     private readonly string[] _shardKey;
     private readonly long[] _shardStart;
@@ -49,6 +53,9 @@ internal sealed class Qwen4PleLayer
         _normQuery = w[prefix + "norm_query.weight"];
         _normConv = w[prefix + "norm_conv.weight"];
         _conv = w[prefix + "conv1d.weight"];
+        _convTaps = new float[_conv.Length];
+        for (int c = 0; c < _D && _conv.Length == _K * _D; c++)
+            for (int j = 0; j < _K; j++) _convTaps[j * _D + c] = _conv[c * _K + j];
         _shardFile = shardFile;
         _shardKey = shardKey;
         _shardStart = shardStart;
@@ -172,7 +179,7 @@ internal sealed class Qwen4PleLayer
         }
         using (StageProfiler.Scope gateStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_gate"))
         {
-            for (int t = 0; t < T; t++)
+            ForRows(T, t =>
             {
                 float[] query = new float[_D];
                 RmsGroup(x.AsSpan(t * _D, _D), query, _normQuery);
@@ -186,7 +193,7 @@ internal sealed class Qwen4PleLayer
                     float sig = 1f / (1f + MathF.Exp(-gate));
                     for (int c = 0; c < _d; c++) gv[t * _D + g * _d + c] = sig * value[t * _d + c];
                 }
-            }
+            });
         }
 
         float[] output = new float[T * _D];
@@ -194,25 +201,44 @@ internal sealed class Qwen4PleLayer
         {
             // The normalized gated values join the history; the dilated causal conv reads back over it, SiLU, added to the gated values.
             float[] gvn = new float[T * _D];
-            for (int t = 0; t < T; t++) RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv);
+            ForRows(T, t => RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv));
             gated.AddRows(gvn);
-            for (int t = 0; t < T; t++)
-            {
-                int position = start + t;
-                for (int c = 0; c < _D; c++)
-                {
-                    float s = 0;
-                    for (int j = 0; j < _K; j++)
-                    {
-                        int src = position - (_K - 1 - j) * _dil;
-                        if (src >= 0) s += _conv[c * _K + j] * gated.Row(src)[c];
-                    }
-                    float silu = s / (1f + MathF.Exp(-s));
-                    output[t * _D + c] = gv[t * _D + c] + silu;
-                }
-            }
+            ForRows(T, t => ConvRow(gated, start + t, gv.AsSpan(t * _D, _D), output.AsSpan(t * _D, _D)));
         }
         return output;
+    }
+
+    /// <summary>Runs <paramref name="row"/> for each of <paramref name="rows"/> rows: in parallel for a prefill, inline for a decode step.
+    /// Every row writes only its own output, so the result does not depend on the split.</summary>
+    private static void ForRows(int rows, Action<int> row)
+    {
+        if (rows < ParallelRows)
+        {
+            for (int t = 0; t < rows; t++) row(t);
+            return;
+        }
+        Parallel.For(0, rows, ReadOptions, row);
+    }
+
+    /// <summary>The dilated causal conv at <paramref name="position"/> over the normalized gated history, SiLU, added to the position's
+    /// gated values <paramref name="gv"/>. Each channel sums its taps oldest first, as the scalar loop it replaces did, so the result is the same
+    /// to the bit; the taps run as vectors over the channels.</summary>
+    private void ConvRow(Qwen4Rows gated, int position, ReadOnlySpan<float> gv, Span<float> output)
+    {
+        Span<float> s = output;
+        s.Clear();
+        int lanes = Vector<float>.Count;
+        for (int j = 0; j < _K; j++)
+        {
+            int src = position - (_K - 1 - j) * _dil;
+            if (src < 0) continue;
+            ReadOnlySpan<float> row = gated.Row(src), w = _convTaps.AsSpan(j * _D, _D);
+            int c = 0;
+            for (; c <= _D - lanes; c += lanes)
+                (new Vector<float>(s[c..]) + new Vector<float>(w[c..]) * new Vector<float>(row[c..])).CopyTo(s[c..]);
+            for (; c < _D; c++) s[c] += w[c] * row[c];
+        }
+        for (int c = 0; c < _D; c++) s[c] = gv[c] + s[c] / (1f + MathF.Exp(-s[c]));
     }
 
     /// <summary>The token history shifted right by <paramref name="shift"/>, EOS where the source is before the segment start

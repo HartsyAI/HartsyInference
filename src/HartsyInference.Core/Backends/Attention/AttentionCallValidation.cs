@@ -30,7 +30,7 @@ internal static class AttentionCallValidation
         if (q.Heads % k.Heads != 0)
             throw new ArgumentException($"Query heads ({q.Heads}) must be a multiple of key/value heads ({k.Heads}).");
         if (k.HeadDim != q.HeadDim || v.Heads != k.Heads || v.Tokens != k.Tokens || o.HeadDim != v.HeadDim
-            || o.Heads != q.Heads || o.Tokens != q.Tokens || k.Batch != q.Batch || v.Batch != q.Batch || o.Batch != q.Batch)
+            || o.Heads != q.Heads || o.Tokens != q.Tokens || !KvBatchMatches(in call) || v.Batch != k.Batch || o.Batch != q.Batch)
             throw new ArgumentException(
                 $"Attention operands disagree: Q={Describe(q)}, K={Describe(k)}, V={Describe(v)}, O={Describe(o)}.");
         if (call.ValidKvLength < 0 || call.ValidKvLength > k.Tokens)
@@ -66,8 +66,13 @@ internal static class AttentionCallValidation
             && (rank < 4 || s[0] == 1 || s[0] == query.Batch);
     }
 
-    /// <summary>A paged call names one sequence's pages inside plain head-major page buffers, states its valid key length on
-    /// the host, and lists only pages the buffers hold.</summary>
+    /// <summary>Keys and values have the query's batch, except a paged call with sequence lengths: its sequences share one page buffer.</summary>
+    private static bool KvBatchMatches(in AttentionCall call) =>
+        call.KvPages is not null && call.SequenceLengths is not null ? call.Key.Batch == 1 : call.Key.Batch == call.Query.Batch;
+
+    /// <summary>A paged call names its sequences' pages inside plain head-major page buffers and lists only pages the buffers
+    /// hold. One sequence states its valid key length on the host; with sequence lengths the table has one line per sequence,
+    /// each long enough for that sequence's length.</summary>
     private static void ValidatePages(in AttentionCall call, AttentionKvPages pages)
     {
         AttentionOperand k = call.Key, v = call.Value;
@@ -75,12 +80,30 @@ internal static class AttentionCallValidation
             throw new ArgumentException($"A page table is I32 with a positive page size; got {pages.Table.DType}, page size {pages.PageSize}.");
         if (k.Layout != AttentionLayout.HeadMajor || v.Layout != AttentionLayout.HeadMajor || !k.IsPlain || !v.IsPlain || k.Batch != 1)
             throw new ArgumentException($"Paged keys and values are one sequence's plain head-major page buffers; got K={Describe(k)}, V={Describe(v)}.");
-        if (call.Positions.OnDevice || !call.Positions.Bounded)
-            throw new ArgumentException("A paged call states its valid key length on the host.");
-        int kvLen = call.Positions.KvLength;
-        int used = (kvLen + pages.PageSize - 1) / pages.PageSize;
-        if (used > pages.Pages)
-            throw new ArgumentException($"{kvLen} valid keys need {used} pages of {pages.PageSize} rows; the page table lists {pages.Pages}.");
+        if (call.SequenceLengths is { } lengths)
+        {
+            if (pages.Pages % lengths.Length != 0)
+                throw new ArgumentException($"A page table of {pages.Pages} entries has no whole line for each of {lengths.Length} sequences.");
+            int line = pages.Pages / lengths.Length;
+            foreach (int length in lengths)
+            {
+                int rows = Math.Max(0, length);
+                if ((rows + pages.PageSize - 1) / pages.PageSize > line)
+                    throw new ArgumentException($"A sequence of {rows} keys needs more than the {line} pages of {pages.PageSize} rows its table line lists.");
+                // The CUDA row clamps a length to the buffer's rows and the host reference to the line's: a call where they differ is refused.
+                if (rows > k.Tokens)
+                    throw new ArgumentException($"A sequence of {rows} keys is longer than the {k.Tokens} rows its page buffers hold.");
+            }
+        }
+        else
+        {
+            if (call.Positions.OnDevice || !call.Positions.Bounded)
+                throw new ArgumentException("A paged call states its valid key length on the host.");
+            int kvLen = call.Positions.KvLength;
+            int used = (kvLen + pages.PageSize - 1) / pages.PageSize;
+            if (used > pages.Pages)
+                throw new ArgumentException($"{kvLen} valid keys need {used} pages of {pages.PageSize} rows; the page table lists {pages.Pages}.");
+        }
         if (k.Tokens % pages.PageSize != 0)
             throw new ArgumentException($"Page buffers of {k.Tokens} rows do not hold whole pages of {pages.PageSize}.");
         // The value operand has the key operand's rows (checked above), so one bound covers both.
@@ -91,14 +114,13 @@ internal static class AttentionCallValidation
 
     /// <summary>A call with a length per sequence gives one per batch item and leaves the shared positions unset. Each
     /// sequence takes its position from its own length, so the only position rule it carries is the causal one: a window, a
-    /// block size, a bias, a softcap, sinks and ALiBi are refused, as are paged keys and values.</summary>
+    /// block size, a bias, a softcap, sinks and ALiBi are refused.</summary>
     private static void ValidateSequenceLengths(in AttentionCall call, int[] lengths)
     {
         if (lengths.Length != call.Batch)
             throw new ArgumentException($"There are {lengths.Length} sequence lengths for a batch of {call.Batch}.");
         if (call.Positions.Bounded || call.Positions.OnDevice || call.Positions.QueryOffset != 0)
             throw new ArgumentException("A call with sequence lengths leaves its shared positions unset, the query offset included.");
-        if (call.KvPages is not null) throw new AttentionUnsupportedException("Sequence lengths over paged keys and values are not defined.");
         AttentionMask mask = call.Mask;
         if (mask.WindowLeft is not null || mask.WindowRight is not null || mask.BlockSize > 0 || mask.Bias is not null || call.Logits.Any)
             throw new AttentionUnsupportedException(

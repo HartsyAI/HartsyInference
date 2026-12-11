@@ -694,6 +694,9 @@ public sealed class LoraStack : IDisposable
             finalTensor = CheckpointConvertUtils.QuantizeF32ToFp8Scaled(accumF32, canonicalKey);
             // A weight-side LoRA must not change activation scaling: the input scale is carried, not recomputed.
             finalTensor.Fp8InputScaleFactor = baseW.Fp8InputScaleFactor;
+            // Nor its route: a weight kept off the native fp8 GEMM (a full_precision_matrix_mult layer, a text encoder's)
+            // stays off it once merged.
+            finalTensor.SkipNativeFp8Gemm = baseW.SkipNativeFp8Gemm;
         }
         else
         {

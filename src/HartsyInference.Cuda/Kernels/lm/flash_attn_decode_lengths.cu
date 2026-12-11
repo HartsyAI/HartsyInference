@@ -17,6 +17,10 @@
 // The cache is F32, F16 or BF16 (keys and values of one type); Q, the partial states and the output are F32. A half-type
 // row is widened as it is read, so the arithmetic is the F32 kernel's over the exact stored values.
 //
+// Paged (table != nullptr): the B sequences share one layer's page buffers [1, Hkv, Lk, D], and row j of sequence b is
+// buffer row (table[b * tableStride + (j >> pageShift)] << pageShift) + (j & pageSize - 1). Only rows below the sequence's
+// length are read, so table entries past it are never looked at.
+//
 // No device lengths: they are the host's and are uploaded for each call, so this kernel is not replayed from a captured graph.
 //
 // Head dim 64, 128 or 256. At 256 a block's shared memory (the query heads, a K tile and a V tile) is past the 48 KB a
@@ -78,7 +82,7 @@ __device__ __forceinline__ void fa_decode_gqa(
     float* __restrict__ partialM, float* __restrict__ partialL, float* __restrict__ partialAcc,
     const float* __restrict__ Q, const KvT* __restrict__ K, const KvT* __restrict__ V,
     int Hq, int Hkv, int Lk, const int* __restrict__ lengths, int S, int kvGroup, int causal, float scale,
-    int G, int chunk)
+    int G, int chunk, const int* __restrict__ table, int tableStride, int pageShift)
 {
     constexpr int KS = D + 4;   // K row stride in elements: 8-16 byte reads of consecutive rows hit distinct banks
     constexpr int DL = D / 32;  // output dimensions per lane
@@ -120,7 +124,9 @@ __device__ __forceinline__ void fa_decode_gqa(
         for (int e = 0; e < DL; ++e) acc[j][e] = 0.0f;
     }
 
-    const size_t kvBase = ((size_t)b * Hkv + hk) * (size_t)Lk * D;
+    const size_t kvBase = ((size_t)(table != nullptr ? 0 : b) * Hkv + hk) * (size_t)Lk * D;
+    const int* pages = table != nullptr ? table + (size_t)b * tableStride : nullptr;
+    const int pageMask = (1 << pageShift) - 1;
 
     // The next tile is fetched into registers while the current one is computed, so the key/value stream is never idle behind the math.
     constexpr int LOADS = DEC_BK * (D / 4) / DEC_THREADS;
@@ -133,7 +139,9 @@ __device__ __forceinline__ void fa_decode_gqa(
             rk[q] = Raw{};
             rv[q] = Raw{};
             if (k0 + row <= kEnd) {
-                const size_t at = kvBase + (size_t)(k0 + row) * D + c4 * 4;
+                const int j = k0 + row;
+                const int slot = pages != nullptr ? (pages[j >> pageShift] << pageShift) + (j & pageMask) : j;
+                const size_t at = kvBase + (size_t)slot * D + c4 * 4;
                 rk[q] = *reinterpret_cast<const Raw*>(K + at);
                 rv[q] = *reinterpret_cast<const Raw*>(V + at);
             }
@@ -224,11 +232,13 @@ __device__ __forceinline__ void fa_decode_gqa(
 
 #define DEC_LENGTHS_ARGS(KvT) float* __restrict__ partialM, float* __restrict__ partialL, float* __restrict__ partialAcc, \
     const float* __restrict__ Q, int Hq, int Hkv, int Lk, const int* __restrict__ lengths, int S, int kvGroup, int causal, \
-    float scale, int G, int chunk, const KvT* __restrict__ K, const KvT* __restrict__ V
+    float scale, int G, int chunk, const KvT* __restrict__ K, const KvT* __restrict__ V, const int* __restrict__ table, \
+    int tableStride, int pageShift
 
 #define DEC_LENGTHS_ENTRY(name, KvT, D) \
     extern "C" __global__ void __launch_bounds__(DEC_THREADS) name(DEC_LENGTHS_ARGS(KvT)) \
-    { fa_decode_gqa<KvT, D>(partialM, partialL, partialAcc, Q, K, V, Hq, Hkv, Lk, lengths, S, kvGroup, causal, scale, G, chunk); }
+    { fa_decode_gqa<KvT, D>(partialM, partialL, partialAcc, Q, K, V, Hq, Hkv, Lk, lengths, S, kvGroup, causal, scale, G, chunk, \
+        table, tableStride, pageShift); }
 
 DEC_LENGTHS_ENTRY(lm_fa_decode_lengths_f32_d128, float, 128)
 DEC_LENGTHS_ENTRY(lm_fa_decode_lengths_f32_d64, float, 64)
