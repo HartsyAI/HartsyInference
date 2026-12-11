@@ -256,6 +256,83 @@ public sealed partial class CudaBackend
         }
     }
 
+    /// <summary>Fewest one-row sequences the block row (F.11) takes: below a block's 16 rows the per-row decode (F.10) is as fast.</summary>
+    private const int PagedPrefillMinRows = 16;
+
+    /// <summary>The paged block row's admission (F.11): one query row per sequence, F32 query, cache and output, lines of distinct
+    /// pages (<see cref="AttentionKvPages.DistinctPages"/>) of a power-of-two page size that divides the 32-key tile, a group of at
+    /// most 8 query heads, head dim 128 or 256, and <c>numerics.pagedPrefillF16</c> on.</summary>
+    private bool PagedPrefillAdmits(in AttentionCall c)
+    {
+        if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null) return false;
+        int group = c.KvGroup <= 0 ? 1 : c.KvGroup, size = pages.PageSize;
+        return EngineKnobs.PagedPrefillF16.Value && _kernels is { } k && k.PagedPrefillSupports(c.QkHeadDim, group)
+            && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0
+            && pages.Table.ElementCount % c.Batch == 0 && c.Heads == c.KvHeads * group && c.ValueHeadDim == c.QkHeadDim
+            && c.Query.DType == DType.F32 && c.Output.DType == DType.F32 && c.Key.DType == DType.F32 && c.Value.DType == DType.F32
+            && c.Query.Layout == AttentionLayout.HeadMajor && c.Key.Layout == AttentionLayout.HeadMajor && c.Value.Layout == AttentionLayout.HeadMajor
+            && c.Output.Layout == AttentionLayout.TokenMajor && CudaKernels.GridYzFits(c.KvHeads, 1)
+            && (pages.HighestPage + 1L) * size <= c.KeyTokens && (long)c.Batch * c.Heads <= int.MaxValue;
+    }
+
+    /// <summary>Test hook: whether this device and PTX file serve the paged block row at this head dim and group.</summary>
+    internal bool PagedPrefillServedForTest(int headDim, int group) => _kernels is { } k && k.PagedPrefillSupports(headDim, group);
+
+    /// <summary>Many one-row sequences over shared pages (F.11): <see cref="CudaKernels.LaunchPagedUnion"/> lists each 16-row block's
+    /// pages, then <see cref="CudaKernels.LaunchPagedPrefill"/> attends each block against them.</summary>
+    private unsafe void FlashAttentionPagedPrefill(in AttentionCall c)
+    {
+        Tensor output = c.Output.Storage, query = c.Query.Storage, key = c.Key.Storage, value = c.Value.Storage;
+        AttentionKvPages pages = c.KvPages!.Value;
+        int batch = c.Batch, hq = c.Heads, hkv = c.KvHeads, d = c.QkHeadDim, capacity = c.KeyTokens;
+        int group = c.KvGroup <= 0 ? 1 : c.KvGroup, line = (int)(pages.Table.ElementCount / batch);
+        int blocks = (batch + 15) / 16, maxUnion = 16 * line, pagesHeld = capacity / pages.PageSize;
+        using OpScope _op = EnterOp(nameof(FlashAttention));
+        EnsureKernels();
+        using Tensor lengths = new(new TensorShape(batch), DType.I32);
+        c.SequenceLengths!.CopyTo(lengths.AsSpan<int>());
+        ulong pQ = 0, pK = 0, pV = 0, pLengths = 0, pOut = 0, pTable = 0, pPages = 0, pMasks = 0, pSlots = 0, pCount = 0, pLast = 0, pLastCount = 0;
+        bool cachedOutput = false;
+        try
+        {
+            pQ = GpuTransferHelper.CopyToDevice(query);
+            pK = GpuTransferHelper.CopyToDevice(key);
+            pV = GpuTransferHelper.CopyToDevice(value);
+            pTable = GpuTransferHelper.CopyToDevice(pages.Table);
+            pLengths = GpuTransferHelper.CopyToDevice(lengths);
+            AttentionEvidence.Observed(AttentionEvidenceKind.StagingCopy, "cuda.flash.prefill.lengths.paged", batch * sizeof(int));
+            nuint outBytes = GpuTransferHelper.ByteSize(output);
+            pOut = GpuTransferHelper.AllocateDevice(outBytes);
+            pPages = GpuTransferHelper.AllocateDevice((nuint)((long)blocks * maxUnion * sizeof(int)));
+            pMasks = GpuTransferHelper.AllocateDevice((nuint)((long)blocks * maxUnion * sizeof(uint)));
+            pSlots = GpuTransferHelper.AllocateDevice((nuint)((long)blocks * maxUnion * sizeof(int)));
+            pCount = GpuTransferHelper.AllocateDevice((nuint)(blocks * sizeof(int)));
+            pLast = GpuTransferHelper.AllocateDevice((nuint)(batch * sizeof(int)));
+            pLastCount = GpuTransferHelper.AllocateDevice((nuint)(batch * sizeof(int)));
+            _kernels!.LaunchPagedUnion(pPages, pMasks, pSlots, pCount, pLast, pLastCount, pTable, pLengths, batch, line, pages.PageSize, pagesHeld,
+                maxUnion, _stream.Handle);
+            _kernels.LaunchPagedPrefill(pOut, pQ, pK, pV, pPages, pMasks, pSlots, pCount, pLast, pLastCount, batch, hq, hkv, capacity, group,
+                pages.PageSize, maxUnion, c.Scale, d, _stream.Handle);
+            GpuTransferHelper.CacheActivation(output, pOut, outBytes);
+            cachedOutput = true;
+        }
+        finally
+        {
+            if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
+            GpuTransferHelper.FreeDevice(pQ);
+            GpuTransferHelper.FreeDevice(pK);
+            GpuTransferHelper.FreeDevice(pV);
+            GpuTransferHelper.FreeDevice(pTable);
+            GpuTransferHelper.FreeDevice(pLengths);
+            GpuTransferHelper.FreeDevice(pPages);
+            GpuTransferHelper.FreeDevice(pMasks);
+            GpuTransferHelper.FreeDevice(pSlots);
+            GpuTransferHelper.FreeDevice(pCount);
+            GpuTransferHelper.FreeDevice(pLast);
+            GpuTransferHelper.FreeDevice(pLastCount);
+        }
+    }
+
     /// <summary>True for a key/value cache pair the fused graph-decode scatter kernels can write: both F32, or both F16 with the F16 twins loaded.</summary>
     private bool KvScatterCacheOk(Tensor kCache, Tensor vCache) =>
         kCache.DType == vCache.DType && (kCache.DType == DType.F32 || (kCache.DType == DType.F16 && _kernels is { HasKvScatterF16: true }));

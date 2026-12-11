@@ -70,7 +70,11 @@ pageSize`; a line must reach its sequence's length, entries past it are never re
 buffers' `Skv` rows is refused (so the line's reach and `Skv` never clamp it differently). The stated highest page bounds the entries that are read. This is how a
 sparse selection reads only its chosen keys: each query row is a sequence of one row whose line lists the pages it
 selected (Qwen4's indexer groups, its own incomplete group last). The host reference gathers each sequence's rows through
-its line and runs the contiguous call; CUDA's `flash.decode.lengths.paged` (F.10) reads them in place. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
+its line and runs the contiguous call; CUDA's `flash.decode.lengths.paged` (F.10) reads them in place. An owner may state
+`AttentionKvPages.DistinctPages`: no line lists a page twice among the pages its length reads, so each key counts once per
+sequence in any reading order. Only then may a backend attend several sequences against the union of their pages; CUDA's
+`flash.prefill.lengths.paged` (F.11, F16 tensor cores) takes 16 one-row sequences at a time that way and declines a call
+that does not state it. The flag changes no result the contract defines; it only admits that row. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
 `[B, Hq, Sq]`, §3). Only a row that declares `SequenceLengths`, or `Lse`, takes a call that uses it; every other row
 excludes the call, and a GPU backend without such a row refuses it. The host reference runs both, and the CPU backend
 takes such a call through it. On CUDA and on Vulkan one row declares both, `flash.decode.lengths`: F32 head-major Q and

@@ -88,7 +88,8 @@ public sealed partial class Qwen4Model
             try
             {
                 using Tensor q = qRot.IntoShape(new TensorShape(T, Hq, 1, hd));
-                AttentionKvPages pages = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1);
+                // Distinct pages: the top-k groups are distinct complete groups, and the row's own group is past every complete one.
+                AttentionKvPages pages = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1) { DistinctPages = true };
                 AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pages, lengths, causal: true, scale);
                 using StageProfiler.Scope sparse = StageProfiler.Begin(be, StageName, "attn.sparse");
                 if (be.Device.IsCpu || be.PlanAttention(in call).Row is not null)
