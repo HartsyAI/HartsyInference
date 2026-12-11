@@ -11,7 +11,7 @@ using Xunit;
 namespace HartsyInference.LLM.Tests;
 
 /// <summary>Adapter, KV checkpoint/rollback and hoisted-helper gate for the generation contract.</summary>
-public sealed unsafe class GenericTransformerModelTests
+public sealed unsafe partial class GenericTransformerModelTests
 {
     private const float LogitTolerance = 1e-4f;
 
@@ -198,6 +198,31 @@ public sealed unsafe class GenericTransformerModelTests
         Assert.Equal(expected, string.Join(",", viaAdapter.TokenIds));
         Assert.Equal(expected, string.Join(",", viaLegacyCtor.TokenIds));
         Assert.Equal(expected, string.Join(",", speculative.TokenIds));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AHaltedReplyEndsAtTheHaltingTokenAndKeepsItsTimingsAndScores(bool speculative)
+    {
+        using Fixture f = new(0xA5A5u);
+        int[] prompt = Prompt(3, 0xA5A5u, f.Cfg.VocabSize);
+        StubTokenizer tokenizer = new();
+        GenerationResult full = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(Req(prompt, 16, speculative));
+        Assert.True(full.TokenIds.Count >= 10, "the fixture's reply must run past every halt point");
+
+        for (int haltAfter = 1; haltAfter <= 10; haltAfter++)
+        {
+            int seen = 0;
+            // Scores turn speculation off, so only the eager run records them.
+            GenerationRequest request = Req(prompt, 16, speculative) with { RecordTokenScores = !speculative, Halted = () => seen >= haltAfter };
+            GenerationResult halted = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(request, _ => seen++);
+
+            Assert.Equal(full.TokenIds.Take(haltAfter), halted.TokenIds);
+            Assert.True(halted.StoppedOnStopToken);
+            Assert.True(halted.PrefillMilliseconds > 0);
+            if (!speculative) Assert.Equal(halted.TokenIds, halted.TokenScores!.Select(score => score.TokenId));
+        }
     }
 
     [Fact]

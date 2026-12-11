@@ -29,7 +29,7 @@ public sealed class SamplerChain
         _rngState = state == 0 ? DefaultSeed : state;
     }
 
-    /// <summary>Builds the ordered chain (JSON grammar, repetition penalty, temperature, top-k, top-p, min-p), including only the steps active for the given options; the grammar step goes FIRST as a hard structural constraint (though order doesn't actually affect correctness here). <paramref name="tokenizer"/>/<paramref name="vocabSize"/> are required only when <see cref="SamplingOptions.JsonMode"/> or <see cref="SamplingOptions.JsonModeSentinel"/> is set.</summary>
+    /// <summary>Builds the ordered chain (JSON grammar, repetition penalty, presence and frequency penalties, temperature, top-k, top-p, min-p), including only the steps active for the given options; the grammar step goes FIRST as a hard structural constraint (though order doesn't actually affect correctness here). <paramref name="tokenizer"/>/<paramref name="vocabSize"/> are required only when <see cref="SamplingOptions.JsonMode"/> or <see cref="SamplingOptions.JsonModeSentinel"/> is set.</summary>
     /// <remarks>Every caller in this repo builds a fresh chain per generation (<c>TextGenerationPipeline.Generate</c>
     /// calls this once per request) and drives it from one thread only. <see cref="TopPStep"/>/<see cref="TopKStep"/>/
     /// <see cref="MinPStep"/> and this chain's own final-draw scratch buffer rely on that: each is sized once and
@@ -57,7 +57,11 @@ public sealed class SamplerChain
         }
         if (options.RepetitionPenalty != 1.0f)
         {
-            steps.Add(new RepetitionPenaltyStep(options.RepetitionPenalty));
+            steps.Add(new RepetitionPenaltyStep(options.RepetitionPenalty, options.PenaltyLastN));
+        }
+        if (options.PresencePenalty != 0.0f || options.FrequencyPenalty != 0.0f)
+        {
+            steps.Add(new CountPenaltyStep(options.PresencePenalty, options.FrequencyPenalty, options.PenaltyLastN));
         }
         if (options.Temperature != 1.0f && options.Temperature > 0.0f)
         {

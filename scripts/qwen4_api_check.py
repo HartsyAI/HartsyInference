@@ -183,12 +183,16 @@ def check_concurrent(c, server, model):
 
 
 def check_image(c, server, model):
-    body = {"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": [
-        {"type": "text", "text": "What is in this image?"},
+    # A text-only model refuses the image part (4xx, or the 501 for a feature not built). A model with a vision tower answers about it:
+    # the image is one grey pixel, so the answer names the colour.
+    body = {"model": model, "max_tokens": 32, "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "What colour is this image? Answer in one word."},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + pixel_png()}}]}]}
     status, reply, secs = request(server, "/v1/chat/completions", body)
-    refused = 400 <= status < 500 or status == 501   # the engine's NotSupportedException maps to 501
-    c.record("image", refused and "image" in str(reply).lower(), status=status, seconds=round(secs, 2), reply=str(reply)[:400])
+    text = (message(reply).get("content") or "").lower()
+    refused = (400 <= status < 500 or status == 501) and "image" in str(reply).lower()
+    sees = status == 200 and ("gray" in text or "grey" in text)
+    c.record("image", refused or sees, status=status, seconds=round(secs, 2), content=text[:120], reply=str(reply)[:200])
 
 
 def check_long(c, server, model, tokens):

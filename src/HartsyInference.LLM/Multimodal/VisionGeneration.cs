@@ -9,4 +9,7 @@ public readonly record struct VisionGeneration(string Text, bool StoppedOnToken)
     /// <summary>The tokens decoding emitted, the stop token excluded. A token can decode to no text (a control id) or to a literal that
     /// re-encodes as several tokens, so the text does not give this count back.</summary>
     public int Tokens { get; init; }
+
+    /// <summary>The reasoning the reply's parser split from <see cref="Text"/>, which is then only the answer. Null when the generator did not parse, and the caller splits the raw text.</summary>
+    public string? Reasoning { get; init; }
 }

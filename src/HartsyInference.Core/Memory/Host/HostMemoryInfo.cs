@@ -66,13 +66,33 @@ public static partial class HostMemoryInfo
 
     private static long? AnonymousRoomBytesLinux()
     {
-        long? machine = null, cgroup = null;
-        string? mountInfo = null;
-        try { machine = MemAvailableBytes(File.ReadAllText("/proc/meminfo")); }
+        string? meminfo = null, mountInfo = null, selfCgroup = null;
+        try { meminfo = File.ReadAllText("/proc/meminfo"); }
         catch (Exception) { /* the cgroup figure, if any, stands alone */ }
         try { mountInfo = File.ReadAllText("/proc/self/mountinfo"); }
         catch (Exception) { /* each mount is then taken as its tree's root at the usual place */ }
-        try { cgroup = CgroupAnonymousRoomBytes("/sys/fs/cgroup", File.ReadAllText("/proc/self/cgroup"), mountInfo); }
+        try { selfCgroup = File.ReadAllText("/proc/self/cgroup"); }
+        catch (Exception) { /* the machine figure stands alone */ }
+        return LoadRoomOf(meminfo, "/sys/fs/cgroup", selfCgroup, mountInfo);
+    }
+
+    /// <summary>The room to check a model load against: on Linux <see cref="AnonymousRoomBytes"/>, where the model file's own page cache counts as free, since the kernel
+    /// drops it before it OOM-kills and a mapped checkpoint is re-read from disk (the working-set figure of <see cref="AvailableBytes"/> charged the previous load's
+    /// active file pages against the next load of the same file); elsewhere <see cref="AvailableBytes"/>.</summary>
+    public static long? LoadRoomBytes() => AnonymousRoomBytes() ?? AvailableBytes();
+
+    /// <summary>What <see cref="LoadRoomBytes"/> reads, for a refusal message.</summary>
+    public static string LoadRoomSource => RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
+        ? "the smaller of /proc/meminfo MemAvailable and the memory cgroup's limit less its anonymous and shared memory (memory.stat anon + shmem; file cache is not counted)"
+        : "the system's available physical memory";
+
+    /// <summary>The smaller of <c>MemAvailable</c> in <paramref name="meminfo"/> and the cgroup's limit less the group's anonymous and shared memory; either may be null.</summary>
+    internal static long? LoadRoomOf(string? meminfo, string root, string? selfCgroup, string? mountInfo)
+    {
+        long? machine = null, cgroup = null;
+        try { machine = meminfo is null ? null : MemAvailableBytes(meminfo); }
+        catch (Exception) { /* the cgroup figure, if any, stands alone */ }
+        try { cgroup = selfCgroup is null ? null : CgroupAnonymousRoomBytes(root, selfCgroup, mountInfo); }
         catch (Exception) { /* the machine figure stands alone */ }
         return Smaller(machine, cgroup);
     }
