@@ -1,6 +1,8 @@
+using System.Runtime.CompilerServices;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -13,7 +15,8 @@ public sealed class HostMemoryCountersCollection
 }
 
 /// <summary>A text unload gives back every host allocation the Qwen4 trunk owned: after load, answer and unload through the text service, the
-/// live native-buffer bytes, the mapped checkpoint bytes and the streamed host copies are where they were before the load. The first cycle
+/// live native-buffer bytes, the mapped checkpoint bytes and the streamed host copies are where they were before the load, and the trunk's managed
+/// objects are already collected when the unload returns. The first cycle
 /// warms what a process keeps once (static tables), so the second is compared against the state after the first.</summary>
 [Collection(HostMemoryCountersCollection.Name)]
 public sealed class Qwen4UnloadReleaseTests : IDisposable
@@ -43,16 +46,24 @@ public sealed class Qwen4UnloadReleaseTests : IDisposable
         Counters warm = Counters.Read();
 
         await Answer(engine, spec);
+        WeakReference model = ModelOf(engine);
         Counters loaded = Counters.Read();
         Assert.True(loaded.Mapped > warm.Mapped, "the loaded checkpoint is not counted as mapped, so the check below has no power");
         Assert.True(loaded.Native > warm.Native, "the loaded trunk holds no counted native buffers, so the check below has no power");
         Assert.True(engine.Text.Unload(), "the second unload freed nothing");
         Counters unloaded = Counters.Read();
+        // Checked before this test collects anything: the unload's own collection must already have found the model unreachable.
+        Assert.False(model.IsAlive, "the unloaded model's managed objects survived the unload's own collection");
 
         Assert.Equal(warm.Mapped, unloaded.Mapped);
         Assert.Equal(warm.Native, unloaded.Native);
         Assert.Equal(warm.HostCopies, unloaded.HostCopies);
     }
+
+    /// <summary>A weak reference to the loaded trunk, taken in its own frame so this test holds no strong one.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference ModelOf(InferenceEngine engine) =>
+        new(((TextService)engine.Text).SlotFor("cpu")?.SsmModel?.Model ?? throw new InvalidOperationException("no model is loaded on the cpu slot"));
 
     private static async Task Answer(InferenceEngine engine, ModelSpec spec)
     {

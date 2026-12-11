@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
@@ -2689,6 +2690,25 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds <c>slot.Lock</c>. Returns whether a model was actually resident.</summary>
     private bool UnloadSlot(TextDeviceSlot slot)
     {
+        bool hadModel = ReleaseSlotModel(slot);
+        // A GGUF load leaves multi-GB host buffers reachable only via finalizers, so the unload collects, here, after the frame that released
+        // the model has returned: a temporary there can still hold it, and a collection inside that frame keeps every weight array alive.
+        // The last collection is aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions, and the trim returns the arena
+        // pages glibc keeps once the native buffers are freed. Without both, the process holds GBs after an unload and the next load's RAM check refuses it.
+        if (hadModel)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            HostMemory.TrimAndLog("text model unload");
+        }
+        return hadModel;
+    }
+
+    /// <summary>The release half of <see cref="UnloadSlot"/>: disposes what the slot holds and records the deployments it served.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool ReleaseSlotModel(TextDeviceSlot slot)
+    {
         // A scheduled request runs on the scheduler without the slot lock. Every caller that frees a model drains those first
         // (see PrepareSlot, UnloadDeviceSlot and RunPipeline), so one still running here is a bug, not a wait.
         if (slot.HasLeases)
@@ -2769,16 +2789,6 @@ public sealed partial class TextService : ITextService, IDisposable
         // Every path that frees a model comes here (an unload, a reload, AlwaysFreeMemory), so the deployments it served are recorded once, here.
         if (hadModel)
             RetireDeploymentsOn(slot);
-        // A GGUF load leaves multi-GB host buffers reachable only via finalizers, so the unload collects. The last collection is aggressive:
-        // a server GC (an ASP.NET Core host) otherwise keeps the freed regions committed. The trim returns the arena pages glibc keeps once the
-        // native buffers are freed. Without both, the process holds GBs after an unload and the next load's RAM check refuses it.
-        if (hadModel)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            HostMemory.TrimAndLog("text model unload");
-        }
         return hadModel;
     }
 
