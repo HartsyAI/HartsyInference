@@ -2574,6 +2574,8 @@ public sealed partial class TextService : ITextService, IDisposable
             slot.Backend = null;
             freed = true;
         }
+        // The backends' own host allocations (the driver's context state among them) go back to glibc's arenas only now.
+        if (freed) HostMemory.TrimAndLog("text backend release");
         return true;
     }
 
@@ -2767,14 +2769,15 @@ public sealed partial class TextService : ITextService, IDisposable
         // Every path that frees a model comes here (an unload, a reload, AlwaysFreeMemory), so the deployments it served are recorded once, here.
         if (hadModel)
             RetireDeploymentsOn(slot);
-        // A GGUF load leaves multi-GB dequantized host buffers (and the closed mmap's pages) reachable only via
-        // finalizers; without forcing a collection here, free host RAM shrinks monotonically across sequential
-        // model loads until the process restarts. Ported verbatim from the provider — measured, not defensive.
+        // A GGUF load leaves multi-GB host buffers reachable only via finalizers, so the unload collects. The last collection is aggressive:
+        // a server GC (an ASP.NET Core host) otherwise keeps the freed regions committed. The trim returns the arena pages glibc keeps once the
+        // native buffers are freed. Without both, the process holds GBs after an unload and the next load's RAM check refuses it.
         if (hadModel)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            GC.Collect();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            HostMemory.TrimAndLog("text model unload");
         }
         return hadModel;
     }
