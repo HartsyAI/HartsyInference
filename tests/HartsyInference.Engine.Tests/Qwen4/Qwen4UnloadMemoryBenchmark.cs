@@ -46,34 +46,47 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         log.AppendLine(CultureInfo.InvariantCulture, $"model {Path.GetFileName(path)} device {device} placement {placement ?? "(auto)"} cycles {cycles} "
             + $"tokens {tokens} followUp {followUp} serverGC {GCSettings.IsServerGC} knobs '{Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")}'");
         records.Add(Snapshot.Take("start"));
+        Exception? failure = null;
         using (InferenceEngine engine = new(device))
         {
             records.Add(Snapshot.Take("engine"));
             ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
-            for (int cycle = 1; cycle <= cycles; cycle++)
+            for (int cycle = 1; cycle <= cycles && failure is null; cycle++)
             {
                 Stopwatch clock = Stopwatch.StartNew();
                 string key = $"unload-bench-{cycle}";
-                TextResult first = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key,
-                    [new TextMessage { Role = TextRole.User, Content = "Name three rivers in Europe and one fact about each." }]));
-                Assert.True(first.CompletionTokens > 0, $"Cycle {cycle}: the first answer is empty.");
-                if (followUp)
+                try
                 {
-                    TextResult second = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key,
-                    [
-                        new TextMessage { Role = TextRole.User, Content = "Name three rivers in Europe and one fact about each." },
-                        new TextMessage { Role = TextRole.Assistant, Content = first.Text },
-                        new TextMessage { Role = TextRole.User, Content = "Which of them is the longest?" },
-                    ]));
-                    Assert.True(second.CompletionTokens > 0, $"Cycle {cycle}: the follow-up answer is empty.");
+                    TextResult first = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key,
+                        [new TextMessage { Role = TextRole.User, Content = "Name three rivers in Europe and one fact about each." }]));
+                    Assert.True(first.CompletionTokens > 0, $"Cycle {cycle}: the first answer is empty.");
+                    if (followUp)
+                    {
+                        TextResult second = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key,
+                        [
+                            new TextMessage { Role = TextRole.User, Content = "Name three rivers in Europe and one fact about each." },
+                            new TextMessage { Role = TextRole.Assistant, Content = first.Text },
+                            new TextMessage { Role = TextRole.User, Content = "Which of them is the longest?" },
+                        ]));
+                        Assert.True(second.CompletionTokens > 0, $"Cycle {cycle}: the follow-up answer is empty.");
+                    }
+                    log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: loaded and answered in {clock.Elapsed.TotalSeconds:F1} s ({first.CompletionTokens} tokens)");
                 }
-                log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: loaded and answered in {clock.Elapsed.TotalSeconds:F1} s ({first.CompletionTokens} tokens)");
+                catch (Exception ex)
+                {
+                    // A refused or failed load is the finding: record what the process held when it happened, then report it.
+                    failure = ex;
+                    log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: FAILED: {ex.Message}");
+                    records.Add(Snapshot.Take($"c{cycle} failed"));
+                    break;
+                }
                 records.Add(Snapshot.Take($"c{cycle} loaded"));
                 Assert.True(engine.Text.Unload(), $"Cycle {cycle}: Unload freed nothing.");
                 records.Add(Snapshot.Take($"c{cycle} unloaded"));
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
                 GC.WaitForPendingFinalizers();
                 records.Add(Snapshot.Take($"c{cycle} +gc"));
+                Console.Error.WriteLine($"[unload-bench] {records[^3].Brief()} | {records[^2].Brief()} | {records[^1].Brief()}");
             }
             // Diagnostic only, after the last cycle: what the native allocator keeps of memory already freed.
             if (MallInfo.TrimAvailable)
@@ -86,6 +99,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         string report = Report(log.ToString(), records);
         output.WriteLine(report);
         if (Environment.GetEnvironmentVariable("QWEN4_UNLOAD_OUT") is { Length: > 0 } outPath) File.WriteAllText(outPath, report);
+        if (failure is not null) throw new InvalidOperationException($"A cycle failed: {failure.Message}", failure);
         if (Environment.GetEnvironmentVariable("QWEN4_UNLOAD_MAX_GROWTH_MB") is { Length: > 0 } limitText)
         {
             long limitKb = long.Parse(limitText, CultureInfo.InvariantCulture) * 1024;
@@ -115,13 +129,13 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
     {
         StringBuilder sb = new(header);
         sb.AppendLine();
-        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | pinned(eng) | MemAvail | cg anon | cg file | threads");
+        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads");
         foreach (Snapshot r in records)
         {
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"{r.Label,-15}| {r.RssKb >> 10,7} | {r.RssAnonKb >> 10,8} | {r.RssFileKb >> 10,8} | {r.RssShmemKb >> 10,8} | {r.VmLckKb >> 10,7} | "
                 + $"{r.GcHeapBytes >> 20,8} | {r.GcCommittedBytes >> 20,9} | {r.MallocUsedBytes >> 20,11} | {r.MallocFreeBytes >> 20,11} | {r.MallocMappedBytes >> 20,7} | "
-                + $"{r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,8} | {r.CgroupAnonBytes >> 20,7} | {r.CgroupFileBytes >> 20,7} | {r.Threads}");
+                + $"{r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,11} | {r.CgroupAnonBytes >> 20,7} | {r.CgroupFileBytes >> 20,7} | {r.Threads}");
         }
         foreach (Snapshot r in records)
         {
@@ -140,10 +154,12 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         long GcCommittedBytes, long MallocUsedBytes, long MallocFreeBytes, long MallocMappedBytes, long EnginePinnedBytes, long MemAvailableKb,
         long CgroupAnonBytes, long CgroupFileBytes, int Threads, IReadOnlyList<Mapping> Top, string Kinds, string ThreadNames)
     {
+        /// <summary>One line for the progress log.</summary>
+        public string Brief() => $"{Label}: rss {RssKb >> 10} anon {RssAnonKb >> 10} file {RssFileKb >> 10} MB";
+
         public static Snapshot Take(string label)
         {
             Dictionary<string, long> status = ReadKeyed("/proc/self/status");
-            Dictionary<string, long> meminfo = ReadKeyed("/proc/meminfo");
             Dictionary<string, long> cgroup = ReadPairs("/sys/fs/cgroup/memory.stat");
             (long used, long free, long mapped) = MallInfo.Read();
             (List<Mapping> top, string kinds) = Mappings();
@@ -151,7 +167,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             long rssKb = status.TryGetValue("VmRSS", out long rss) ? rss : self.WorkingSet64 >> 10;
             return new Snapshot(label, rssKb, status.GetValueOrDefault("RssAnon"), status.GetValueOrDefault("RssFile"), status.GetValueOrDefault("RssShmem"),
                 status.GetValueOrDefault("VmLck"), GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes, used, free, mapped,
-                PinnedHostMemory.Bytes, meminfo.GetValueOrDefault("MemAvailable", -1), cgroup.GetValueOrDefault("anon"), cgroup.GetValueOrDefault("file"),
+                PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"), cgroup.GetValueOrDefault("file"),
                 self.Threads.Count, top, kinds, ReadThreadNames());
         }
 
