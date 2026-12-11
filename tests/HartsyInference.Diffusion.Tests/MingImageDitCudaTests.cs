@@ -32,9 +32,9 @@ public sealed class MingImageDitCudaTests
 
     /// <summary>The only rows the F16 route may execute at head dim 16. The token-major call (<c>ForwardPacked</c>, non-base) has
     /// <c>permute.dense</c> as its only admitting row: INT8 v2, flash and cuDNN gate head dim 128, 256 and 32 and refuse it. That row
-    /// runs the head-major dense planner on the permuted operands, which with an F16 operand and a key-padding bias admits
-    /// <c>materialized</c> alone (<c>tiled.cast</c> refuses a bias; <c>materialized.f16</c> needs a per-call F16 assertion).</summary>
-    private static readonly string[] F16Rows = ["permute.dense", "materialized"];
+    /// runs the head-major dense planner on the permuted operands, which admits the F16 narrowing row <c>materialized.f16</c>
+    /// (observed on GPU, 4090, commit 157bf9fed: executed [materialized.f16, permute.dense]).</summary>
+    private static readonly string[] F16Rows = ["permute.dense", "materialized.f16"];
 
     [CudaDeviceFact]
     public void F32_L20_MatchesFixtureAndCpu() => AssertFixture(20, true, F32RelL2, F32MaxAbs);
@@ -149,7 +149,7 @@ public sealed class MingImageDitCudaTests
     }
 
     /// <summary>Asserts the executed CUDA rows of an F16 route forward are exactly <see cref="F16Rows"/>: <c>permute.dense</c> (the token-major
-    /// row) and <c>materialized</c> (the head-major row it runs). A row outside that set, or a dropped event, fails with the rows
+    /// row) and <c>materialized.f16</c> (the head-major row it runs). A row outside that set, or a dropped event, fails with the rows
     /// that ran in the message.</summary>
     private static void AssertF16RowsRan(AttentionEvidenceSession evidence, int l)
     {
