@@ -102,6 +102,8 @@ public sealed partial class Qwen4Model
             cache.EnsureRoomForOne(be);
             EnsureRopeTable(be, p + 1);
         }
+        // The n-gram layer's stage reads the position too, though it may hold no attention layer.
+        foreach (int layer in _ple.Keys) DevicePosFor(_layerBackends[layer]);
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.WriteDevicePos(handle, p + 1, p);
     }
