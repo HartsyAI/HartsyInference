@@ -94,6 +94,23 @@ public sealed class Qwen4SsmModel : ISsmModel
         _state = _model.NewState();
     }
 
+    /// <summary>Sizes the new sequence's attention caches for the prompt and the reply (<see cref="Qwen4Model.PlanSequenceContext"/>): a
+    /// context past the load's reserve is allocated once at its own size, or refused by name when a device cannot hold it.</summary>
+    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the context.</exception>
+    public void ReserveContext(int promptTokens, int replyTokens, IBackend backend) => SizeState(promptTokens, replyTokens);
+
+    /// <summary><see cref="ReserveContext"/>: the trunk sizes each stage's caches on that stage's own backend.</summary>
+    private void SizeState(int promptTokens, int replyTokens)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_state.Length != 0) throw new InvalidOperationException("The context is reserved on an empty state: call ResetState first.");
+        int tokens = _model.PlanSequenceContext(promptTokens, replyTokens);
+        if (tokens == _model.ReservedContextTokens) return;
+        Qwen4DecodeState sized = _model.NewState(tokens);
+        _state.Dispose();
+        _state = sized;
+    }
+
     /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.</summary>
     public float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids)
     {
@@ -125,12 +142,14 @@ public sealed class Qwen4SsmModel : ISsmModel
     /// <param name="imageTokenId">The placeholder id.</param>
     /// <param name="imageRows">The feature rows, <c>[placeholders, hidden]</c> host F32.</param>
     /// <param name="positions">Axis-major M-RoPE positions, <c>[3 · ids.Count]</c>.</param>
-    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions)
+    /// <param name="replyTokens">The reply limit the attention caches are sized for beside the prompt (<see cref="ReserveContext"/>).</param>
+    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
         ResetState();
+        SizeState(ids.Count, replyTokens);
         float[] hidden;
         try
         {

@@ -250,20 +250,24 @@ public sealed partial class CudaKernels
     /// cache, or under the causal rule the rows up to position <c>length − rows + r</c>.</summary>
     /// <param name="lengths">Device pointer to one I32 length per sequence.</param>
     /// <param name="cache">The type of the keys and values: F32, F16 or BF16.</param>
+    /// <param name="pageTable">0 for in-place rows; else a device I32 table <c>[batch, tableStride]</c> through which every sequence
+    /// reads the one shared page buffer (<c>k</c>, <c>v</c> of batch 1) in pages of <c>1 &lt;&lt; pageShift</c> rows.</param>
     public unsafe void LaunchFlashDecodeLengths(ulong partialM, ulong partialL, ulong partialAcc, ulong q, ulong k, ulong v, ulong lengths,
         int batch, int rows, int hq, int d, int hkv, int capacity, int kvGroup, bool causal, float scale, int splits, int chunk,
-        HartsyInference.Core.Tensors.DType cache, nint stream)
+        HartsyInference.Core.Tensors.DType cache, nint stream, ulong pageTable = 0, int tableStride = 0, int pageShift = 0)
     {
         int type = DecodeLengthsCacheIndex(cache);
         nint fn = type < 0 ? 0 : d == 256 ? _decLengths256[type] : _decLengths[type * 2 + (d == 128 ? 0 : 1)];
         if (fn == 0 || !DecodeLengthsSupports(d, kvGroup, cache))
             throw new InvalidOperationException($"flash_attn_decode_lengths has no kernel for head dim {d}, group {kvGroup}, a {cache} cache.");
-        ulong mA = partialM, lA = partialL, accA = partialAcc, qA = q, lenA = lengths, kA = k, vA = v;
+        ulong mA = partialM, lA = partialL, accA = partialAcc, qA = q, lenA = lengths, kA = k, vA = v, tableA = pageTable;
         int hqA = hq, hkvA = hkv, lkA = capacity, sA = rows, groupA = kvGroup, causalA = causal ? 1 : 0, gA = splits, chunkA = chunk;
+        int strideA = tableStride, shiftA = pageShift;
         float scaleA = scale;
-        void** a = stackalloc void*[16];
+        void** a = stackalloc void*[19];
         a[0] = &mA; a[1] = &lA; a[2] = &accA; a[3] = &qA; a[4] = &hqA; a[5] = &hkvA; a[6] = &lkA; a[7] = &lenA; a[8] = &sA;
-        a[9] = &groupA; a[10] = &causalA; a[11] = &scaleA; a[12] = &gA; a[13] = &chunkA; a[14] = &kA; a[15] = &vA;
+        a[9] = &groupA; a[10] = &causalA; a[11] = &scaleA; a[12] = &gA; a[13] = &chunkA; a[14] = &kA; a[15] = &vA; a[16] = &tableA;
+        a[17] = &strideA; a[18] = &shiftA;
         CudaDriverApi.cuLaunchKernel(fn, (uint)splits, (uint)hkv, (uint)(batch * rows), 256, 1, 1,
             (uint)DecodeSharedBytes(d, kvGroup, f16Kv: type != 0), stream, (nint)a, 0).ThrowOnError();
     }

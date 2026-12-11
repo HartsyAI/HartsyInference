@@ -182,6 +182,15 @@ public sealed partial class CudaBackend
         return outputRows * DecodeLengthsSplits(in c).Splits * (c.QkHeadDim + 2) * sizeof(float) <= DecodeLengthsWorkspaceLimit;
     }
 
+    /// <summary>The paged lengths row's admission (F.10): the lengths row's call over one shared page buffer, read through a
+    /// <c>[B, pages]</c> table of a power-of-two page size.</summary>
+    private bool DecodeLengthsPagedAdmits(in AttentionCall c)
+    {
+        if (c.KvPages is not { } pages || c.SequenceLengths is null) return false;
+        int size = pages.PageSize;
+        return size > 0 && (size & (size - 1)) == 0 && pages.Table.ElementCount % c.Batch == 0 && DecodeLengthsAdmits(in c);
+    }
+
     /// <summary>Test hook: whether this device and PTX file serve a decode with sequence lengths at this head dim, group
     /// and cache type. Head dim 256 is left out where a block cannot have the shared memory it needs.</summary>
     internal bool DecodeLengthsServedForTest(int headDim, int group, DType cache) =>
@@ -199,7 +208,7 @@ public sealed partial class CudaBackend
         EnsureKernels();
         using Tensor lengths = new(new TensorShape(batch), DType.I32);
         c.SequenceLengths.CopyTo(lengths.AsSpan<int>());
-        ulong pQ = 0, pK = 0, pV = 0, pLengths = 0, pOut = 0, pLse = 0;
+        ulong pQ = 0, pK = 0, pV = 0, pLengths = 0, pOut = 0, pLse = 0, pTable = 0;
         bool cachedOutput = false, cachedLse = false;
         DecodePartials partials = default;
         try
@@ -212,12 +221,19 @@ public sealed partial class CudaBackend
             // tensor its owner replaces, as the page table does.
             pLengths = GpuTransferHelper.CopyToDevice(lengths);
             AttentionEvidence.Observed(AttentionEvidenceKind.StagingCopy, "cuda.flash.decode.lengths", batch * sizeof(int));
+            int tableStride = 0, pageShift = 0;
+            if (c.KvPages is { } pages)
+            {
+                pTable = GpuTransferHelper.CopyToDevice(pages.Table);
+                tableStride = (int)(pages.Table.ElementCount / batch);
+                pageShift = System.Numerics.BitOperations.Log2((uint)pages.PageSize);
+            }
             nuint outBytes = GpuTransferHelper.ByteSize(output), lseBytes = lse is null ? 0 : GpuTransferHelper.ByteSize(lse);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             if (lse is not null) pLse = GpuTransferHelper.AllocateDevice(lseBytes);
             partials = RentDecodePartials((long)batch * rows * hq, splits, d, "cuda.flash.decode.lengths.partials");
             _kernels!.LaunchFlashDecodeLengths(partials.M, partials.L, partials.Acc, pQ, pK, pV, pLengths, batch, rows, hq, d, hkv, capacity, group,
-                c.Mask.Causal, c.Scale, splits, chunk, key.DType, _stream.Handle);
+                c.Mask.Causal, c.Scale, splits, chunk, key.DType, _stream.Handle, pTable, tableStride, pageShift);
             _kernels.LaunchFlashDecodeLengthsCombine(pOut, pLse, partials.M, partials.L, partials.Acc, batch, rows, hq, d, splits, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
@@ -236,6 +252,7 @@ public sealed partial class CudaBackend
             GpuTransferHelper.FreeDevice(pK);
             GpuTransferHelper.FreeDevice(pV);
             GpuTransferHelper.FreeDevice(pLengths);
+            GpuTransferHelper.FreeDevice(pTable);
         }
     }
 

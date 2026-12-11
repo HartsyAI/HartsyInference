@@ -22,7 +22,7 @@ public sealed class Qwen4AttentionReserveBudgetTests
         const int context = 100_000;
         Qwen4Config cfg = TinyConfig();
         long perLayer = Qwen4Config.AttentionLayerReserveBytes(context, cfg.NumKvHeads, cfg.HeadDim, cfg.HiddenSize, cfg.IndexerBudget,
-            cfg.IndexerCompressRatio);
+            cfg.IndexerCompressRatio, cfg.IndexerHeadDim);
         using IBackend cpu = new CpuBackend();
         using Qwen4Model model = Qwen4Model.Load(TinyModel, LlmPlacement.Single(cpu, cfg.NumLayers),
             new Qwen4LoadOptions { ReservedContextTokens = context });
@@ -117,7 +117,7 @@ public sealed class Qwen4AttentionReserveBudgetTests
         Qwen4Config cfg = TinyConfig();
         int attention = Enumerable.Range(0, cfg.NumLayers).Count(i => !cfg.IsLinear(i));
         reserve = attention * Qwen4Config.AttentionLayerReserveBytes(context, cfg.NumKvHeads, cfg.HeadDim, cfg.HiddenSize, cfg.IndexerBudget,
-            cfg.IndexerCompressRatio);
+            cfg.IndexerCompressRatio, cfg.IndexerHeadDim);
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(TinyModel, null);
         using IBackend target = new CpuBackend();
         IBackend device = Qwen4ShardedTrunkTests.StageGuard.Create(target, loaded.Matrices, DeviceKind.Cuda(0), memory);

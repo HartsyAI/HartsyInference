@@ -72,14 +72,21 @@ internal sealed class Qwen4LayerState : IDisposable
     }
 }
 
-/// <summary>A growable table of fixed-width F32 rows, appended in order and read back by row.</summary>
+/// <summary>A growable table of fixed-width F32 rows, appended in order and read back by row. With a retention it keeps only the last rows
+/// a reader can still ask for (every row of the latest append and that many before it), so a history read over a fixed window stays a
+/// fixed size whatever the sequence's length.</summary>
 internal sealed class Qwen4Rows
 {
+    private readonly int _keep;
     private float[] _data;
+    private int _first;   // the absolute index of the first row held
 
-    internal Qwen4Rows(int width, int capacityRows = 16)
+    /// <param name="keepRows">Rows kept before each append; 0 keeps every row.</param>
+    internal Qwen4Rows(int width, int capacityRows = 16, int keepRows = 0)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(keepRows);
         Width = width;
+        _keep = keepRows;
         _data = new float[(long)width * Math.Max(1, capacityRows)];
     }
 
@@ -89,15 +96,19 @@ internal sealed class Qwen4Rows
     /// <summary>Rows appended so far.</summary>
     internal int Count { get; private set; }
 
-    /// <summary>Row <paramref name="r"/>; only rows already appended may be read.</summary>
+    /// <summary>Row <paramref name="r"/>; only rows already appended, and still held, may be read.</summary>
     internal ReadOnlySpan<float> Row(int r)
     {
-        if (r < 0 || r >= Count) throw new ArgumentOutOfRangeException(nameof(r), $"Row {r} of {Count} appended rows.");
-        return _data.AsSpan(checked(r * Width), Width);
+        if (r < _first || r >= Count) throw new ArgumentOutOfRangeException(nameof(r), $"Row {r} of {Count} appended rows; rows from {_first} are held.");
+        return _data.AsSpan(checked((r - _first) * Width), Width);
     }
 
-    /// <summary>The first <paramref name="rows"/> rows, contiguous.</summary>
-    internal ReadOnlySpan<float> Data(int rows) => _data.AsSpan(0, checked(rows * Width));
+    /// <summary>The first <paramref name="rows"/> rows, contiguous; a table that dropped rows has no such span.</summary>
+    internal ReadOnlySpan<float> Data(int rows)
+    {
+        if (_first != 0) throw new InvalidOperationException("The table no longer holds its first rows.");
+        return _data.AsSpan(0, checked(rows * Width));
+    }
 
     /// <summary>Appends one row of <see cref="Width"/> values.</summary>
     internal void Add(ReadOnlySpan<float> row)
@@ -110,15 +121,23 @@ internal sealed class Qwen4Rows
     internal void AddRows(ReadOnlySpan<float> rows)
     {
         if (rows.Length % Width != 0) throw new ArgumentException($"The rows hold {rows.Length} values, not a multiple of {Width}.", nameof(rows));
-        long need = (long)(Count + rows.Length / Width) * Width;
+        int held = Count - _first;
+        if (_keep > 0 && held > _keep)
+        {
+            int drop = held - _keep;
+            Array.Copy(_data, (long)drop * Width, _data, 0, (long)_keep * Width);
+            _first += drop;
+            held = _keep;
+        }
+        long need = (long)(held + rows.Length / Width) * Width;
         if (need > _data.Length)
         {
             // Doubling, but never past the array limit: a table near it grows to the limit, not to twice its size.
             float[] grown = new float[Math.Max(need, Math.Min(_data.Length * 2L, Array.MaxLength))];
-            Array.Copy(_data, grown, (long)Count * Width);
+            Array.Copy(_data, grown, (long)held * Width);
             _data = grown;
         }
-        rows.CopyTo(_data.AsSpan(checked(Count * Width)));
+        rows.CopyTo(_data.AsSpan(checked(held * Width)));
         Count += rows.Length / Width;
     }
 }

@@ -208,6 +208,23 @@ public sealed class ChatUsage
     [JsonPropertyName("prompt_tokens")] public required int PromptTokens { get; init; }
     [JsonPropertyName("completion_tokens")] public required int CompletionTokens { get; init; }
     [JsonPropertyName("total_tokens")] public int TotalTokens => PromptTokens + CompletionTokens;
+
+    /// <summary>OpenAI's <c>prompt_tokens_details.cached_tokens</c>: prompt tokens a reused prefix supplied.</summary>
+    [JsonPropertyName("prompt_tokens_details")] public ChatPromptTokensDetails? PromptTokensDetails { get; init; }
+
+    /// <summary>The usage of <paramref name="usage"/>, its cached prompt tokens included.</summary>
+    internal static ChatUsage From(Engine.Requests.TextUsage usage) => new()
+    {
+        PromptTokens = usage.PromptTokens,
+        CompletionTokens = usage.CompletionTokens,
+        PromptTokensDetails = new ChatPromptTokensDetails { CachedTokens = usage.CachedPromptTokens },
+    };
+}
+
+/// <summary>OpenAI's breakdown of the prompt tokens.</summary>
+public sealed class ChatPromptTokensDetails
+{
+    [JsonPropertyName("cached_tokens")] public int CachedTokens { get; init; }
 }
 
 /// <summary>Per-request timings in the llama.cpp names. Prefill covers the prompt up to the first token and decode covers
@@ -221,18 +238,17 @@ public sealed class ChatTimings
     [JsonPropertyName("predicted_ms")] public required double PredictedMs { get; init; }
     [JsonPropertyName("predicted_per_second")] public required double PredictedPerSecond { get; init; }
 
-    /// <summary>Builds the timings from the prefill and decode wall times.</summary>
-    public static ChatTimings From(int promptTokens, double prefillMs, int completionTokens, double decodeMs) => new()
+    /// <summary>The timings of <paramref name="usage"/>, whose rates are the ones the CLI and the log print: <c>prompt_n</c> is the prompt tokens
+    /// the prefill ran (a reused prefix left out, as llama.cpp counts it), <c>prompt_ms</c> the time to first token on the model.</summary>
+    public static ChatTimings From(Engine.Requests.TextUsage usage) => new()
     {
-        PromptN = promptTokens,
-        PromptMs = prefillMs,
-        PromptPerSecond = PerSecond(promptTokens, prefillMs),
-        PredictedN = completionTokens,
-        PredictedMs = decodeMs,
-        PredictedPerSecond = PerSecond(completionTokens, decodeMs),
+        PromptN = usage.EvaluatedPromptTokens,
+        PromptMs = usage.PrefillMilliseconds,
+        PromptPerSecond = usage.PromptTokensPerSecond,
+        PredictedN = usage.CompletionTokens,
+        PredictedMs = usage.DecodeMilliseconds,
+        PredictedPerSecond = usage.DecodeTokensPerSecond,
     };
-
-    internal static double PerSecond(int tokens, double ms) => ms > 0 ? tokens * 1000.0 / ms : 0;
 }
 
 /// <summary>The chat-template switches a llama.cpp-style client sends. Only <c>enable_thinking</c> is read; it applies when <c>thinking</c> is absent.</summary>
@@ -252,6 +268,9 @@ public sealed class ChatCompletionChunk
 
     /// <summary>Set only on the final usage frame of a stream that asked for <c>stream_options.include_usage</c>; that frame's <c>choices</c> is empty.</summary>
     [JsonPropertyName("usage")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatUsage? Usage { get; init; }
+
+    /// <summary>llama.cpp-style timings (<c>prompt_ms</c> is the time to first token): on the finish frame of every stream, and on the usage frame.</summary>
+    [JsonPropertyName("timings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatTimings? Timings { get; init; }
 }
 
 public sealed class ChatCompletionChunkChoice
