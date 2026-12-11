@@ -29,6 +29,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private readonly string _ditPath;
     private readonly string? _variantName;
     private readonly string? _textEncoderOverride;
+    private readonly string? _vaeOverride;
     private readonly IBackend _backend;
     private readonly IBackend _textBackend;
     private readonly IBackend[] _transformerBackends;
@@ -43,13 +44,15 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private bool _denoiserResident;
     private int _disposed;
 
-    /// <summary>Holds the DiT path, the variant, the Ling override and the backends. Nothing is fetched or loaded here.</summary>
+    /// <summary>Holds the DiT path, the variant, the Ling and VAE overrides and the backends. Nothing is fetched or loaded here.</summary>
+    /// <param name="vaeOverride">The caller's VAE file, already refused unless it is the pinned build; null takes the pinned VAE from the models root.</param>
     public MingImageRecipePipeline(string ditPath, string? variantName, string? textEncoderOverride, IBackend backend, IBackend textBackend,
-        IBackend[] transformerBackends)
+        IBackend[] transformerBackends, string? vaeOverride = null)
     {
         _ditPath = ditPath ?? throw new ArgumentNullException(nameof(ditPath));
         _variantName = variantName;
         _textEncoderOverride = textEncoderOverride;
+        _vaeOverride = vaeOverride;
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _textBackend = textBackend ?? throw new ArgumentNullException(nameof(textBackend));
         _transformerBackends = transformerBackends ?? throw new ArgumentNullException(nameof(transformerBackends));
@@ -134,8 +137,11 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         string textEncoderPath = _textEncoderOverride
             ?? ModelDownloader.EnsureSideModelAsync(SideModels.MingImageTextEncoder02Int8ConvRot, onProgress: null, cancel)
                 .GetAwaiter().GetResult();
-        string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.MingImageVae, onProgress: null, cancel)
-            .GetAwaiter().GetResult();
+        // The pinned VAE comes from the models root (fetched when absent, hash-checked when present); a caller's VAE is accepted
+        // only when it is that same pinned build (MingImageRecipe.PinnedVaeOverride).
+        string vaePath = _vaeOverride is null
+            ? ModelFileLocator.RequireOrEnsure(null, SideModels.MingImageVae, "Ming-Image VAE", cancel, "VAE")
+            : MingImageRecipe.PinnedVaeOverride(_vaeOverride, MingImageManifest.Vae, cancel);
         MingImagePackage package = MingImagePackageResolver.ResolveAsync(
             new MingImageRequest(_ditPath, _variantName, textEncoderPath, vaePath), cancel).GetAwaiter().GetResult();
         MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage);
