@@ -55,6 +55,11 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     /// <summary>Width of the directvlm stream (<c>proj_directvlm</c>'s output, 3840 for Ming-Image).</summary>
     public int DirectVlmStreamWidth => _encoder.DirectVlmWidth;
 
+    /// <summary>How the Ling encoder file opens. Quantised companions are NOT folded by the generic pass: <see cref="BailingMoeV2CheckpointMapper"/>
+    /// flattens each 3-D expert stack, decodes its W4A8 layers and attaches its int8 scales, and it needs them as stored. The generic fold runs
+    /// first on a plain <c>Open</c> and refuses those stacks before the mapper sees them.</summary>
+    public static CheckpointOpenOptions OpenOptions { get; } = new() { FoldQuantCompanions = false };
+
     /// <summary>Opens the Ming-Image text encoder file at <paramref name="path"/> (a Comfy-Org <c>text_encoders/ming_image_0.2_ling_mini_2.0_*.safetensors</c>).</summary>
     /// <exception cref="FileNotFoundException">The file is missing.</exception>
     /// <exception cref="InvalidDataException">A required tensor is missing.</exception>
@@ -62,7 +67,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (!File.Exists(path)) throw new FileNotFoundException("The Ming-Image text encoder file is missing.", path);
-        CheckpointSource source = CheckpointSource.Open(path);
+        CheckpointSource source = CheckpointSource.Open(path, OpenOptions);
         List<Tensor> owned = [];
         GenericTransformer? textModel = null, connector = null;
         try
