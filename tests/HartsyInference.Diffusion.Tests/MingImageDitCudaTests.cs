@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -12,20 +13,28 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The tiny Ming-Image DiT on CUDA: ZeroMasked padding with the −∞ key bias, against the fixture reference and against the
 /// CPU backend. Runs only on a device; reported as skipped otherwise.
-/// <para>Coverage limits: the fixture head dim is 16, below cuDNN's minimum of 32, so these tests do not reach cuDNN, and no test asserts
-/// which attention row ran. Vulkan has no coverage in this file. The F16 cases run through <c>ForwardPacked</c>, where the non-base
-/// activation dtype (<c>DitDtype.Act</c>) applies; the F32 classic <c>Forward</c> is only the F32 route.</para></summary>
+/// <para>Coverage limits: the fixture head dim is 16, below cuDNN's minimum of 32, so these tests do not reach cuDNN. The F16 route
+/// tests assert the attention rows that ran (<see cref="AssertF16RowsRan"/>); the F32 tests do not. Vulkan has no coverage in this file.
+/// The F16 cases run through <c>ForwardPacked</c>, where the non-base activation dtype (<c>DitDtype.Act</c>) applies; the F32 classic
+/// <c>Forward</c> is only the F32 route.</para></summary>
 /// <remarks>Acceptance, written before the first CUDA run. F32 token stream: relative L2 ≤ 1e-2 and max abs ≤ 2e-2 against the
 /// fixture (CUDA GEMMs round through TF32/BF16 operands, so the bound is looser than the CPU test's 1e-3). F16 stream (the non-base
 /// activation dtype): relative L2 ≤ 5e-2 and max abs ≤ 1e-1. Every output must be finite; a −∞ key bias that leaked into a softmax
 /// as NaN would fail here before any bound is read.</remarks>
 [Trait("Category", "GpuIntegration")]
+[Collection("AttentionEvidence")]
 public sealed class MingImageDitCudaTests
 {
     private const double F32RelL2 = 1e-2;
     private const float F32MaxAbs = 2e-2f;
     private const double F16RelL2 = 5e-2;
     private const float F16MaxAbs = 1e-1f;
+
+    /// <summary>The only rows the F16 route may execute at head dim 16. The token-major call (<c>ForwardPacked</c>, non-base) has
+    /// <c>permute.dense</c> as its only admitting row: INT8 v2, flash and cuDNN gate head dim 128, 256 and 32 and refuse it. That row
+    /// runs the head-major dense planner on the permuted operands, which with an F16 operand and a key-padding bias admits
+    /// <c>materialized</c> alone (<c>tiled.cast</c> refuses a bias; <c>materialized.f16</c> needs a per-call F16 assertion).</summary>
+    private static readonly string[] F16Rows = ["permute.dense", "materialized"];
 
     [CudaDeviceFact]
     public void F32_L20_MatchesFixtureAndCpu() => AssertFixture(20, true, F32RelL2, F32MaxAbs);
@@ -103,11 +112,14 @@ public sealed class MingImageDitCudaTests
         float sigma = Npy("dit_t.npy").AsSpan<float>()[0];
         Tensor latent = Latent(l), caption = Caption(l), extra = Extra(l);
 
-        // The F16 stream exists only in ForwardPacked (non-base); the F32 route runs the classic Forward.
+        // The F16 stream exists only in ForwardPacked (non-base); the F32 route runs the classic Forward. The F16 route records the
+        // attention rows it executes, so the row is asserted rather than inferred.
+        using AttentionEvidenceSession? evidence = isBase ? null : AttentionEvidence.Begin();
         Tensor onCuda = isBase
             ? transformer.Forward(cuda, latent, caption, sigma, captionExtra: extra)
             : transformer.UnpatchifyPacked(transformer.ForwardPacked(cuda, transformer.PatchifyLatent(cuda, latent), caption, sigma,
                 hPacked: 4, wPacked: 6, captionExtra: extra), 16, 4, 6);
+        if (evidence is not null) AssertF16RowsRan(evidence, l);
         Assert.True(onCuda.AsSpan<float>().ToArray().All(float.IsFinite), $"L={l}: the CUDA output holds a non-finite value.");
         (float maxAbs, double relL2) = Compare(onCuda, expected);
         Assert.True(relL2 <= relBound && maxAbs <= maxBound, $"L={l} isBase={isBase} CUDA vs fixture: relL2 {relL2:E3}, maxAbs {maxAbs:E3}");
@@ -134,6 +146,23 @@ public sealed class MingImageDitCudaTests
         Tensor caption = new(new TensorShape(1, 256, 48), DType.F32);
         cap.AsSpan<float>().CopyTo(caption.AsSpan<float>());
         return caption;
+    }
+
+    /// <summary>Asserts the executed CUDA rows of an F16 route forward are exactly <see cref="F16Rows"/>: <c>permute.dense</c> (the token-major
+    /// row) and <c>materialized</c> (the head-major row it runs). A row outside that set, or a dropped event, fails with the rows
+    /// that ran in the message.</summary>
+    private static void AssertF16RowsRan(AttentionEvidenceSession evidence, int l)
+    {
+        string[] ran = evidence.Snapshot()
+            .Where(e => e.Kind == AttentionEvidenceKind.Execution && e.Site == "cuda")
+            .Select(e => e.Implementation ?? "(unnamed)")
+            .Distinct()
+            .OrderBy(r => r, StringComparer.Ordinal)
+            .ToArray();
+        string executed = string.Join(", ", ran);
+        Assert.Equal(0L, evidence.Dropped);
+        Assert.True(ran.Length > 0 && ran.All(r => F16Rows.Contains(r)) && F16Rows.All(r => ran.Contains(r)),
+            $"L={l}: the F16 route must execute exactly [{string.Join(", ", F16Rows.OrderBy(r => r, StringComparer.Ordinal))}]; executed: [{executed}].");
     }
 
     private static float MaxAbs(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
