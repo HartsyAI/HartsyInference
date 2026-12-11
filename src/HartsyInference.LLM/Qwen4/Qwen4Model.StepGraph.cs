@@ -320,6 +320,18 @@ public sealed partial class Qwen4Model
     private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[]? input, out bool owned)
     {
         owned = false;
+        // A capture bakes in the kernels the settings chose then (numerics.ssmScanStaged picks the fused step's scan, for one). After a
+        // settings change, host-wide or a request's own knob profile, the segment is dropped and warms up on the kernels chosen now before
+        // it captures again, as a new sequence's does.
+        long settings = KnobStore.Generation;
+        KnobProfile? profile = KnobProfileScope.Current;
+        if (_segments.TryGetValue(from, out StepSegment? stale) && (stale.Settings != settings || !ReferenceEquals(stale.Profile, profile)))
+        {
+            Logs.Info($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} capture again after a settings change.");
+            stale.Dispose();
+            _segments.Remove(from);
+            _warmSegments.Remove(from);
+        }
         string? notCapturable = SegmentNotCapturable(st, from, to);
         if (notCapturable is not null || _warmSegments.Add(from))
         {
@@ -348,7 +360,7 @@ public sealed partial class Qwen4Model
         bool captured = segment is null;
         if (segment is null)
         {
-            segment = new StepSegment(be, new Tensor(new TensorShape(2, _n, _d), DType.F32), key, rope);
+            segment = new StepSegment(be, new Tensor(new TensorShape(2, _n, _d), DType.F32), key, rope, settings, profile);
             be.ResidentAllocateKv(segment.Input);
         }
         // The row is written in place (row 0 of two), so the captured read of it sees each step's row at the same address; without a host row
@@ -500,14 +512,19 @@ public sealed partial class Qwen4Model
         _embedBackend = null;
     }
 
-    /// <summary>One captured stretch of layers on one backend: its input rows, its graph and the output tensor the graph writes.</summary>
-    private sealed class StepSegment(IBackend backend, Tensor input, int key, int rope) : IDisposable
+    /// <summary>One captured stretch of layers on one backend: its input rows, its graph and the output tensor the graph writes, with what
+    /// it was captured under: the generations (<see cref="Generations"/>), <see cref="KnobStore.Generation"/> and the request's profile.</summary>
+    private sealed class StepSegment(IBackend backend, Tensor input, int key, int rope, long settings, KnobProfile? profile) : IDisposable
     {
         internal Tensor Input { get; } = input;
 
         internal int Key { get; } = key;
 
         internal int Rope { get; } = rope;
+
+        internal long Settings { get; } = settings;
+
+        internal KnobProfile? Profile { get; } = profile;
 
         internal object? Graph { get; set; }
 

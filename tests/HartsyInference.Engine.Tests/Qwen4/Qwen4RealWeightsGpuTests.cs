@@ -448,7 +448,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     /// <summary>The same prompt twice in one conversation (a regenerated reply) on real weights: the second request goes back to the mark
     /// <see cref="Qwen4SsmModel.MarkLead"/> tokens before the prompt's end, prefills only those tokens and gives the first reply again, token
     /// for token (the same passes, so the same bits). Under the attention budget its steps replay the step graph the first request captured,
-    /// which must read the state the roll-back restored. Prints both replies' starts; with <c>QWEN4_REUSE_OUT</c> the lines go to that file.</summary>
+    /// which must read the state the roll-back restored. Past the 2,048-token selection budget every step runs eagerly and the graph is not
+    /// tested, so the graph needs a prompt file under it (a few hundred tokens). Prints both replies' starts; with <c>QWEN4_REUSE_OUT</c> the
+    /// lines go to that file.</summary>
     [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_REUSE_PROMPT_FILE")]
     public async Task Chat_TheSamePromptAgain_GoesBackToItsMarkAndRepliesTheSame()
     {
