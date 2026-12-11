@@ -379,7 +379,7 @@ public static partial class EngineKnobs
 
     /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
     public static readonly Knob<bool> Qwen4StepGraph =
-        Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics, "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A stage with an expert offload, a step past the attention budget and a step after an image run eagerly (StepGraphCounters counts them). The replay runs the eager step's kernels, so the results are the same. A capture is process-wide (global mode): a failed capture runs that step eagerly, and repeated failures turn the graphs off for the model.");
+        Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics, "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A stage with an expert offload, a step past the attention budget and a step after an image run eagerly (StepGraphCounters counts them). The replay runs the eager step's kernels, so the results are the same. The capture is thread-local (CaptureGraph): another thread's or another model's allocations during it are not refused; a failed capture runs that step eagerly, and repeated failures turn the graphs off for the model.");
 
     /// <summary>Runs the Qwen4 n-gram layer of a one-token text step on its device stage (see <c>Qwen4Model.DeviceNgram</c>).</summary>
     public static readonly Knob<bool> Qwen4DeviceNgram =
