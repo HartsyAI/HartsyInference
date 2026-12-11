@@ -28,7 +28,7 @@ public sealed class Qwen4StepGraphCudaTests
     // The captured steps must give the eager steps' bits, and the device route must agree with the host-position route those steps took
     // before (a step whose caller spells out its positions still takes it); only the decode attention kernel differs between the two.
     [CudaFact]
-    public void GraphSteps_AfterAnImageOffset_MatchEagerSteps_AndTheRecompute()
+    public void GraphSteps_AfterAnImageOffset_MatchEagerSteps_AndTheHostPositionRoute()
     {
         bool[] layers = [true, true, true, false];
         const int prompt = 12, steps = 8;
