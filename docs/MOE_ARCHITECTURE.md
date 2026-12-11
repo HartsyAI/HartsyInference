@@ -78,6 +78,19 @@ temporaries, three passes and 4x the memory, which cost about a fifth of a Mixtr
 384 rows or more (Mixtral: about 1000), each expert takes a dense `cublasGemmEx` instead of the grouped call, which reached about a
 third of the tensor-core rate on those shapes. Many small experts (Qwen3-30B-A3B: about 60 rows each) stay on the grouped call.
 
+Below the dense regime, resident Q4_K, Q5_K, Q6_K and Q8_0 stacks skip the BF16 stack entirely (`moe_grouped_mma`,
+`numerics.moeGroupedMma`): the expert-major rows are cut into tiles of at most 64 rows of one expert, and each block dequantizes
+its 64 x 64 weight tile into shared memory as BF16 and runs `mma.sync` with F32 accumulation. Gate and up share a launch and fuse
+the activation; down writes the F32 rows. No stack is expanded in global memory (for a 256-expert Qwen4 layer the BF16 stacks are
+1.6 GB per call), and the gate and up products stay F32 until the activation.
+
+Under an attached expert offload a batch of more than 16 rows takes the same route (`numerics.moeGroupedOffload`): the router and
+dispatch run on the device, the dispatch offsets give the expert-major ids the offload plans from (the same plan, pins, admissions and
+stats as the host-routed loop), the cache's misses are uploaded in one batch for the call and released after it, and one grouped call
+reads every expert through a device table of its gate, up and down addresses (`moe_grouped_gateup_ptr_*`, `moe_grouped_down_ptr_*`), the
+cached ones from the cache's copies. Nothing runs on the host. A layer whose uncached experts would not fit the free device memory
+keeps the host-routed loop.
+
 **Attention** is not part of the MoE contract but decides the end-to-end result for these models. Prefill of 16 or more query
 rows runs `flash_attn_causal_f16` (mma.sync FlashAttention-2, grouped-query, window and offset aware); one decode row per
 sequence runs `flash_attn_decode_gqa`, which reads each KV head's cache once for all of its query heads and writes the split-K
@@ -102,7 +115,7 @@ Q8_1 copy the next GEMV reads) are one kernel; a dense layer's residual add fold
 QK-norm, RoPE and KV scatter are one kernel, and the attention combine writes the o-projection's Q8_1 input. All of them are
 bit-identical to the launches they replace. On an RTX 3060 OLMoE-1B-7B Q4_K_M runs 205 kernels per token instead of 326.
 
-Knobs (all default on): `numerics.moeIndexed`, `numerics.moeGroupedGemm`, `numerics.fa2Prefill`, `numerics.flashDecodeGqa`,
+Knobs (all default on): `numerics.moeIndexed`, `numerics.moeGroupedGemm`, `numerics.moeGroupedMma`, `numerics.moeGroupedOffload`, `numerics.fa2Prefill`, `numerics.flashDecodeGqa`,
 `numerics.lmNormFast`, `numerics.lmNormWide`, `numerics.decodeResidualFold`, `numerics.qkvDecodeFused`,
 `numerics.attnCombineQ8`. `vram.kvF16` works with graph decode and is F16 by default for text models on CUDA (`vram.textKvF16`, unset = automatic; `false` keeps F32); cache writes saturate at the F16 maximum.
 

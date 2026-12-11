@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
@@ -49,6 +50,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private readonly Dictionary<string, Tensor> _m;
 
     private readonly Dictionary<int, Qwen4PleLayer> _ple;
+
+    /// <summary>Each PLE layer's many-row weights (<see cref="Qwen4PleLayer.ForwardRows"/>), held in <see cref="_tensors"/>.</summary>
+    private readonly Dictionary<int, Qwen4PleTensors> _pleRows = [];
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
     private readonly int _d, _n, _D, _r, _V;
@@ -668,6 +672,19 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             _tensors[pp + "key_proj.weight"] = HostMath.Tensor(_w[pp + "key_proj.weight"], _D, _cfg.PleEmbedDim);
             _tensors[pp + "value_proj.weight"] = HostMath.Tensor(_w[pp + "value_proj.weight"], _d, _cfg.PleEmbedDim);
         }
+        // The many-row PLE path's weights on every stage; a host stage gets its own projection tensors.
+        foreach ((int layer, Qwen4PleLayer ple) in _ple)
+        {
+            string pp = Prefix + $"layers.{layer}.ple.";
+            Qwen4PleTensors rows = ple.CreateTensors(_tensors.GetValueOrDefault(pp + "key_proj.weight"),
+                _tensors.GetValueOrDefault(pp + "value_proj.weight"));
+            int k = 0;
+            foreach (Tensor t in rows.All())
+            {
+                if (!_tensors.ContainsValue(t)) _tensors[pp + $"rows.{k++}"] = t;
+            }
+            _pleRows[layer] = rows;
+        }
     }
 
     /// <summary>Layer <paramref name="layer"/>'s PLE projections on <paramref name="backend"/>, or null on a host stage.</summary>
@@ -791,6 +808,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
         // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
+        if (streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary) return AdvancePipelined(st, ids, size, boundary);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -807,6 +825,89 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         if (layerStreams is not null) streams!.AddRange(layerStreams);
         return hidden;
+    }
+
+    /// <summary>The first layer of the second stage when a many-pass prefill can run as a two-stage pipeline: the layers sit on exactly two
+    /// backends, one run each, the output backend is the second stage's, the device selection route is in use and <c>numerics.qwen4StagePipeline</c>
+    /// is on; null otherwise. Profiling keeps the passes serial (its scopes sync and count per stage).</summary>
+    private int? PipelineBoundary()
+    {
+        if (!HartsyInference.Core.Configuration.EngineKnobs.Qwen4StagePipeline.Value || HostSelection || StageProfiler.Enabled) return null;
+        int boundary = -1;
+        for (int i = 1; i < _layerBackends.Length; i++)
+        {
+            if (ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) continue;
+            if (boundary >= 0) return null;
+            boundary = i;
+        }
+        // The second stage's thread also reads the output on the output backend, so that must be its own, never the first stage's.
+        return boundary > 0 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]) && ReferenceEquals(_outBackend, _layerBackends[^1])
+            ? boundary : null;
+    }
+
+    /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
+    internal long PipelinedPasses { get; private set; }
+
+    /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
+    /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
+    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit. The hand-off is the
+    /// stream read back from the first stage, as at any stage boundary.</summary>
+    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary)
+    {
+        float[] hidden = new float[checked(ids.Length * _d)];
+        IBackend head = _layerBackends[0], tail = _layerBackends[^1];
+        Task? second = null;
+        try
+        {
+            for (int at = 0; at < ids.Length; at += size)
+            {
+                int count = Math.Min(size, ids.Length - at), offset = at, start = st.Length;
+                int[] part = ids[at..(at + count)];
+                st.Ids.AddRange(part);
+                int[] all = st.Ids.ToArray();
+                float[] handoff;
+                try
+                {
+                    Tensor x;
+                    using (StageProfiler.Begin(head, StageName, "embed")) x = EmbedStream(part, count, -1, null);
+                    x = RunLayers(st, x, count, all, start, null, null, 0, boundary);
+                    using (x) handoff = x.AsReadOnlySpan<float>().ToArray();
+                }
+                finally
+                {
+                    ReleaseRopeTables(head);
+                }
+                // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
+                second?.GetAwaiter().GetResult();
+                second = Task.Run(() =>
+                {
+                    try
+                    {
+                        Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
+                        if (!ReferenceEquals(tail, _outBackend)) y = MoveStream(y, count);
+                        using (y)
+                        {
+                            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, y, count, Prefix + "hyper_connection_mixer.");
+                            using (finalRows) finalRows.AsReadOnlySpan<float>().CopyTo(hidden.AsSpan(offset * _d, count * _d));
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseRopeTables(tail);
+                    }
+                });
+                PipelinedPasses++;
+            }
+            second?.GetAwaiter().GetResult();
+            return hidden;
+        }
+        catch
+        {
+            // Let a running second stage finish before the state is given up; the sequence cannot be continued either way.
+            try { second?.Wait(); } catch (AggregateException) { }
+            st.Faulted = true;
+            throw;
+        }
     }
 
     /// <summary>A cap on the rows of one pass, on top of the mask budget. Unlimited by default, so a prompt of up to 4,096 tokens is one
@@ -866,7 +967,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
-                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
+                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0])
+                    ? EmbedOnDevice(ids[0]) : EmbedStream(ids, T, imageTokenId, imageRows);
             Tensor embedded = x;
             x = null;
             x = RunLayers(st, embedded, T, all, start, streams, positions);
@@ -904,7 +1006,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
-                if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
+                // A device stage takes this path for a decode row too, so the first decode step does not pay the host path's first use.
+                if (ple is not null && (T > 1 || !be.Device.IsCpu))
+                {
+                    // The table reads on the host, everything after them on the stage's backend; the stream stays there.
+                    using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
+                    if (boundary) x = MoveStream(x, T);
+                    float[] emb = ple.Embeddings(all, start, T, be);
+                    x = ple.ForwardRows(be, x, emb, T, start, st.Layers[i].PleGated!, _pleRows[i]);
+                }
+                else if (ple is not null)
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();
@@ -996,21 +1108,49 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return Advance(fresh, ids, streams);
     }
 
-    /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
-    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened. Image rows, when given, are written
-    /// over the placeholders by <see cref="VisionTokenSplice.Apply"/> (the reference's masked scatter) before the replication.</summary>
-    private float[] Embed(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
+    /// <summary>The residual stream <c>[T, n, d]</c> of every token on the first stage's backend: the embedding rows (<see cref="EmbedRows"/>)
+    /// go up once and each is replicated into the <c>n</c> groups there.</summary>
+    private Tensor EmbedStream(int[] ids, int T, int imageTokenId, float[]? imageRows)
+    {
+        using Tensor rows = HostMath.Tensor(EmbedRows(ids, T, imageTokenId, imageRows), T, 1, _d);
+        Tensor x = new(new TensorShape(T, _n, _d), DType.F32);
+        try
+        {
+            // Every group reads the token's one row: a stride-0 group axis.
+            _layerBackends[0].CopyStrided(x, rows, new StridedCopySpec(StridedView.Of(x.Shape), new StridedView([T, _n, _d], [_d, 0, 1])));
+            return x;
+        }
+        catch
+        {
+            x.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The residual stream of every token on the host, <c>[T, n, d]</c>: <see cref="EmbedRows"/> replicated into each group.</summary>
+    private float[] Embed(int[] ids, int T)
+    {
+        float[] rows = EmbedRows(ids, T);
+        float[] x = new float[T * _D];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
+        return x;
+    }
+
+    /// <summary>The embedding row of every token, <c>[T, d]</c>. A quantized table is decoded one row at a time by its codec (rows are whole
+    /// blocks), so the table is never widened. Image rows, when given, are written over the placeholders by <see cref="VisionTokenSplice.Apply"/>
+    /// (the reference's masked scatter).</summary>
+    private float[] EmbedRows(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
     {
         Tensor table = _m[Prefix + "embed_tokens.weight"];
-        float[] rows = new float[T * _d];
-        float[] row = new float[_d];
-        for (int t = 0; t < T; t++)
+        foreach (int id in ids)
         {
-            int id = ids[t];
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
-            EmbedRow(table, id, row);
-            Array.Copy(row, 0, rows, t * _d, _d);
         }
+        float[] rows = new float[T * _d];
+        // Each row decodes into its own slice, so the split does not change the result.
+        if (T >= EmbedParallelRows) Parallel.For(0, T, t => EmbedRow(table, ids[t], rows.AsSpan(t * _d, _d)));
+        else for (int t = 0; t < T; t++) EmbedRow(table, ids[t], rows.AsSpan(t * _d, _d));
         if (imageRows is not null)
         {
             using Tensor embeds = HostMath.Tensor(rows, T, _d);
@@ -1018,15 +1158,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             VisionTokenSplice.Apply(embeds, ids, imageTokenId, [features]);
             rows = embeds.AsReadOnlySpan<float>().ToArray();
         }
-        float[] x = new float[T * _D];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
-        return x;
+        return rows;
     }
+
+    /// <summary>Rows from which <see cref="EmbedRows"/> decodes in parallel.</summary>
+    private const int EmbedParallelRows = 64;
 
     /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, the half-precision decode of a BF16 or F16
     /// row (a mapped safetensors view keeps its stored dtype), or the codec's decode of a packed block row.</summary>
-    private static unsafe void EmbedRow(Tensor table, int id, float[] dst)
+    private static unsafe void EmbedRow(Tensor table, int id, Span<float> dst)
     {
         if (table.DType == DType.F32)
         {

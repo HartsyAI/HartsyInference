@@ -147,8 +147,11 @@ public sealed partial class Qwen4Model
     /// <see cref="ReleaseRopeTables"/> at the end of the step.</summary>
     private (Tensor Cos, Tensor Sin) RopeTables(IBackend be, int P, int T, int[]? positions)
     {
-        foreach ((IBackend backend, Tensor cos, Tensor sin) in _stepRope)
-            if (ReferenceEquals(backend, be)) return (cos, sin);
+        lock (_stepRope)
+        {
+            foreach ((IBackend backend, Tensor cos, Tensor sin) in _stepRope)
+                if (ReferenceEquals(backend, be)) return (cos, sin);
+        }
         int hd = _cfg.HeadDim, R = _cfg.RotaryDim, half = R / 2;
         float[] invFreq = new float[half];
         for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
@@ -165,19 +168,25 @@ public sealed partial class Qwen4Model
         Tensor cosT = new(new TensorShape(1, T, hd), DType.F32), sinT = new(new TensorShape(1, T, hd), DType.F32);
         using (Tensor cosHost = HostMath.Tensor(cosTable, 1, T, hd)) be.Scale(cosT, cosHost, 1f);
         using (Tensor sinHost = HostMath.Tensor(sinTable, 1, T, hd)) be.Scale(sinT, sinHost, 1f);
-        _stepRope.Add((be, cosT, sinT));
+        lock (_stepRope) _stepRope.Add((be, cosT, sinT));
         return (cosT, sinT);
     }
 
-    /// <summary>Frees the step's rotary tables.</summary>
-    private void ReleaseRopeTables()
+    /// <summary>Frees the step's rotary tables: every backend's, or only <paramref name="only"/>'s (a pipelined pass releases its stage's
+    /// while the other stage runs another pass).</summary>
+    private void ReleaseRopeTables(IBackend? only = null)
     {
-        foreach ((IBackend _, Tensor cos, Tensor sin) in _stepRope)
+        lock (_stepRope)
         {
-            cos.Dispose();
-            sin.Dispose();
+            for (int i = _stepRope.Count - 1; i >= 0; i--)
+            {
+                (IBackend backend, Tensor cos, Tensor sin) = _stepRope[i];
+                if (only is not null && !ReferenceEquals(backend, only)) continue;
+                cos.Dispose();
+                sin.Dispose();
+                _stepRope.RemoveAt(i);
+            }
         }
-        _stepRope.Clear();
     }
 
     /// <summary>Gated DeltaNet over the <paramref name="T"/> new rows: projections, the causal conv and SiLU and the L2 norms (backend conv op),
@@ -193,21 +202,26 @@ public sealed partial class Qwen4Model
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
         using Tensor xT = h;
+        StageProfiler.Scope proj = StageProfiler.Begin(be, StageName, "dn.proj");
         using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
         using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
         using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
         using Tensor alphaT = Project(be, xT, T, Hv, la + "in_proj_a.weight");
         using Tensor betaT = Project(be, xT, T, Hv, la + "in_proj_b.weight");
+        proj.Dispose();
         using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
-        be.Concat(mixedT, [qkRaw, vRaw], 1);
-
         using Tensor qT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor kT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor vT = new(new TensorShape(T, valueDim), DType.F32);
-        be.SsmConvSplitPrefill(qT, kT, vT, mixedT, history, _tensors[la + "conv1d.weight"], K, Hk, dk, Hv, dv, 1e-6f,
-            1f / MathF.Sqrt(dk));
+        using (StageProfiler.Begin(be, StageName, "dn.conv"))
+        {
+            be.Concat(mixedT, [qkRaw, vRaw], 1);
+            be.SsmConvSplitPrefill(qT, kT, vT, mixedT, history, _tensors[la + "conv1d.weight"], K, Hk, dk, Hv, dv, 1e-6f,
+                1f / MathF.Sqrt(dk));
+        }
 
         using Tensor outT = new(new TensorShape(T, valueDim), DType.F32);
+        StageProfiler.Scope scan = StageProfiler.Begin(be, StageName, "dn.scan");
         if (_cfg.OutputGateSilu)
         {
             be.SsmDeltaPrefill(outT, state, qT, kT, vT, zT, alphaT, betaT, _tensors[la + "dt_bias"], _tensors[la + "neg_exp_A"],
@@ -218,6 +232,8 @@ public sealed partial class Qwen4Model
             be.SsmDeltaPrefillSigmoidGate(outT, state, qT, kT, vT, zT, alphaT, betaT, _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], Hv, dv, dk, Hv / Hk, _cfg.RmsNormEps);
         }
+        scan.Dispose();
+        using StageProfiler.Scope outScope = StageProfiler.Begin(be, StageName, "dn.out");
         return Project(be, outT, T, d, la + "out_proj.weight");
     }
 

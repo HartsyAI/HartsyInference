@@ -25,6 +25,7 @@ public sealed partial class CudaKernels
         _hcGatedDown = _hcGatedModule.GetFunction("hc_gated_down_f32");
         _hcGatedUp = _hcGatedModule.GetFunction("hc_gated_up_f32");
         _hcGatedWrite = _hcGatedModule.GetFunction("hc_gated_write_f32");
+        LoadHcGatedRowsKernels();
     }
 
     // Dynamic shared memory the up kernel may take for the low-rank rows and the group scales.
