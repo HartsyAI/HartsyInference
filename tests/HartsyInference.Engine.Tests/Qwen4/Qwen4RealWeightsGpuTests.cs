@@ -85,6 +85,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
         // 0 profiles the prefill on its own table, then the steps after it.
         int profileFrom = ReadPositive("QWEN4_PROFILE_FROM", 1, allowZero: true);
+        // Rows each step after the prefill feeds (a speculative verify pass is several); the extra rows are prompt tokens, so only the timing
+        // of such a pass is meaningful, not its logits.
+        int stepRows = ReadPositive("QWEN4_STEP_ROWS", 1);
         string? prefillStages = null;
         if (StageProfiler.Enabled) StageProfiler.Counters = HartsyInference.Cuda.DriverCounters.Snapshot;
         List<ProbeStep> records = new(steps);
@@ -104,7 +107,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 if (StageProfiler.Enabled) StageProfiler.Reset();
             }
             // As the generation pipeline does: the sequence's caches are sized for its prompt and steps before the prefill.
-            if (!recompute) model.ReserveContext(input.Prompt.Length, steps, backend);
+            if (!recompute) model.ReserveContext(input.Prompt.Length, steps * stepRows, backend);
             int[] next = input.Prompt;
             for (int step = 0; step < steps; step++)
             {
@@ -140,7 +143,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 decoded.Add(argmax);
                 fed.Add(append);
                 context.Add(append);
-                next = [append];
+                // The extra rows take prompt tokens, so they route to experts of their own as a real draft would.
+                next = [append, .. Enumerable.Range(1, stepRows - 1).Select(extra => input.Prompt[(step * stepRows + extra) % input.Prompt.Length])];
+                for (int extra = 1; extra < stepRows; extra++) context.Add(next[extra]);
             }
         }
         finally
@@ -438,6 +443,40 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         if (ResolveOutput("QWEN4_REUSE_OUT") is { } outPath) File.WriteAllLines(outPath, lines);
         Assert.True(two.CachedPromptTokens >= one.PromptTokens - Qwen4SsmModel.MarkLead, $"turn 2 reused {two.CachedPromptTokens} of {one.PromptTokens}");
         Assert.Equal(0, full.CachedPromptTokens);
+    }
+
+    /// <summary>The same prompt twice in one conversation (a regenerated reply) on real weights: the second request goes back to the mark
+    /// <see cref="Qwen4SsmModel.MarkLead"/> tokens before the prompt's end, prefills only those tokens and gives the first reply again, token
+    /// for token (the same passes, so the same bits). Under the attention budget its steps replay the step graph the first request captured,
+    /// which must read the state the roll-back restored. Past the 2,048-token selection budget every step runs eagerly and the graph is not
+    /// tested, so the graph needs a prompt file under it (a few hundred tokens). Prints both replies' starts; with <c>QWEN4_REUSE_OUT</c> the
+    /// lines go to that file.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_REUSE_PROMPT_FILE")]
+    public async Task Chat_TheSamePromptAgain_GoesBackToItsMarkAndRepliesTheSame()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        string text = File.ReadAllText(Environment.GetEnvironmentVariable("QWEN4_REUSE_PROMPT_FILE")!);
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = text + "\n\nExplain in detail, step by step, what the code above does." }],
+            Device = load.Device, Placement = load.PlacementRequested, Temperature = 0, Greedy = true, MaxTokens = 64, EnableThinking = false,
+            TenantId = "qwen4-same-prompt",
+        };
+        TextResult one = await loaded.Engine.Text.GenerateAsync(load.Spec, request);
+        TextResult two = await loaded.Engine.Text.GenerateAsync(load.Spec, request);
+        string[] lines =
+        [
+            $"request 1: prompt {one.PromptTokens}, cached {one.CachedPromptTokens}, completion {one.CompletionTokens}: {Start(one.Text)}",
+            $"request 2: prompt {two.PromptTokens}, cached {two.CachedPromptTokens}, completion {two.CompletionTokens}: {Start(two.Text)}",
+            $"replies equal: {one.Text == two.Text}",
+        ];
+        foreach (string line in lines) output.WriteLine(line);
+        if (ResolveOutput("QWEN4_REUSE_OUT") is { } outPath) File.AppendAllLines(outPath, lines);
+        Assert.Equal(0, one.CachedPromptTokens);
+        Assert.Equal(one.PromptTokens - Qwen4SsmModel.MarkLead, two.CachedPromptTokens);
+        Assert.Equal(one.Text, two.Text);
+
+        static string Start(string reply) => reply.Length <= 80 ? reply.ReplaceLineEndings(" ") : reply[..80].ReplaceLineEndings(" ") + "...";
     }
 
     private static IBackend[] StageBackends(TextDeviceSlot slot) =>

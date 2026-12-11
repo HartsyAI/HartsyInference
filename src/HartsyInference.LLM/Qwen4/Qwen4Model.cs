@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Logging;
@@ -319,7 +320,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
         {
-            if (!kv.Value.DType.IsQuantized) continue;
+            // A packed gated residual projection is read only by a device stage; a CPU stage reads its F32 decode.
+            if (!kv.Value.DType.IsQuantized || kv.Key.EndsWith(PackedSuffix, StringComparison.Ordinal)) continue;
             int layer = LayerOf(kv.Key);
             bool mine = kv.Key == "lm_head.weight" ? last : layer >= stage.StartLayer && layer < stage.EndLayer;
             if (mine)
@@ -570,7 +572,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach (KeyValuePair<string, Tensor> kv in _m)
         {
             int layer = LayerOf(kv.Key);
-            bool mine = kv.Key == "lm_head.weight" ? last : layer >= start && layer < end;
+            // lm_head and the final mixer's packed projections run on the last stage.
+            bool outputStage = kv.Key == "lm_head.weight" || kv.Key.StartsWith(Prefix + "hyper_connection_mixer.", StringComparison.Ordinal);
+            bool mine = outputStage ? last : layer >= start && layer < end;
             if (!mine || (!includeExperts && IsExpertWeight(kv.Key))) continue;
             matrices.Add(kv);
         }
@@ -642,8 +646,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             string p = Prefix + $"layers.{i}.";
-            AddGatedResidualTensors(p + "attn_hyper_connection.", true);
-            AddGatedResidualTensors(p + "mlp_hyper_connection.", true);
+            AddGatedResidualTensors(p + "attn_hyper_connection.", true, _layerBackends[i]);
+            AddGatedResidualTensors(p + "mlp_hyper_connection.", true, _layerBackends[i]);
             if (_cfg.IsLinear(i))
             {
                 string la = p + "linear_attn.";
@@ -662,8 +666,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 _tensors[sa + "k_norm.weight"] = Folded(_w[sa + "k_norm.weight"], _cfg.HeadDim);
             }
         }
-        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false, _outBackend);
         BuildSelectionWeights();
+        AddNgramTensors();
         // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
         foreach (int layer in _ple.Keys)
         {
@@ -945,40 +950,43 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        _ropeDelta = 0;
+        // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
+        bool textAfterImage = positions is null && st.PositionDelta != 0;
         // After an image the text positions run behind the row index, so they are spelled out on all three axes.
-        if (positions is null && st.PositionDelta != 0) positions = TextPositions(start + st.PositionDelta, T);
+        if (textAfterImage) positions = TextPositions(start + st.PositionDelta, T);
+        bool deviceStep = T == 1 && streams is null && imageRows is null && (positions is null || textAfterImage);
         if (T == 1 && streams is null && imageRows is null)
         {
-            // The step graph and the device position place the row at st.Length; a step an image moved off it runs eagerly at its positions.
-            if (positions is null)
+            // The step graph and the device position place the row at st.Length and rotate it at st.Length plus the image's offset.
+            if (deviceStep)
             {
                 PrepareDecodeStep(st);
                 if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
             }
-            else
-            {
-                StepGraphStats.PositionOffsetSteps++;
-            }
+            if (textAfterImage) StepGraphStats.PositionOffsetSteps++;
             StepGraphStats.EagerSteps++;
         }
         Tensor? x = null;
         try
         {
             st.Ids.AddRange(ids);
-            int[] all = st.Ids.ToArray();
+            ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
+            _ngramDeviceStep = deviceStep && PrepareNgramOnDevice(st);
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
                 x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0])
                     ? EmbedOnDevice(ids[0]) : EmbedStream(ids, T, imageTokenId, imageRows);
             Tensor embedded = x;
             x = null;
             x = RunLayers(st, embedded, T, all, start, streams, positions);
+            if (_ngramDeviceStep) CommitNgramStep(st);
 
             if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
             Tensor finalRows;
             using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
                 (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
             if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
-            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+            using (finalRows) return FinalOutput(finalRows);
         }
         catch
         {
@@ -988,6 +996,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         finally
         {
+            _ngramDeviceStep = false;
             x?.Dispose();
             ReleaseRopeTables();
         }
@@ -996,7 +1005,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The decoder layers <paramref name="from"/>..<paramref name="to"/>-1 over the stream <paramref name="x"/> (<c>[T, n, d]</c>,
     /// consumed); returns the stream after the last of them. With <paramref name="pleDone"/> the first layer's PLE delta is already in
     /// <paramref name="x"/> (a captured segment starts after it).</summary>
-    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions, int from = 0,
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, ReadOnlySpan<int> all, int start, List<float[]>? streams, int[]? positions, int from = 0,
         int to = -1, bool pleDone = false)
     {
         if (to < 0) to = _cfg.NumLayers;
@@ -1007,10 +1016,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
+                if (ple is not null && _ngramDeviceStep)
+                {
+                    // A one-token text step whose n-gram layers run on their device stages, against the device ring.
+                    if (boundary) x = MoveStream(x, T);
+                    NgramStepOnDevice(st, i, x);
+                }
                 // A device stage takes this path for a decode row too, so the first decode step does not pay the host path's first use.
-                if (ple is not null && (T > 1 || !be.Device.IsCpu))
+                else if (ple is not null && (T > 1 || !be.Device.IsCpu))
                 {
                     // The table reads on the host, everything after them on the stage's backend; the stream stays there.
+                    CatchUpNgramHost(st, i);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     if (boundary) x = MoveStream(x, T);
                     float[] emb = ple.Embeddings(all, start, T, be);
@@ -1018,6 +1034,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 }
                 else if (ple is not null)
                 {
+                    CatchUpNgramHost(st, i);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();
                     float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be, PleDeviceFor(i, be));
@@ -1076,6 +1093,42 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach (int p in positions) max = Math.Max(max, p);
         return max + 1;
     }
+
+    /// <summary>Runs <paramref name="ids"/> on top of <paramref name="st"/> as <see cref="Advance"/> does and returns the next-token logits of
+    /// the last row, <c>[vocab]</c>. A one-token step multiplies lm_head on the device rows it ends with, so only the logits are read
+    /// back; the values are those of <see cref="Project"/> over the hidden row.</summary>
+    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        if (ids.Length == 1)
+        {
+            _logitsOut = true;
+            try
+            {
+                return Advance(st, ids, null);
+            }
+            finally
+            {
+                _logitsOut = false;
+            }
+        }
+        float[] hidden = Advance(st, ids, null);
+        return Project(hidden.AsSpan((ids.Length - 1) * _d, _d).ToArray(), 1);
+    }
+
+    /// <summary>The step's result from its final rows on the output stage: the rows read back, or with <see cref="AdvanceLastLogits"/> the
+    /// logits of its one row. <paramref name="rows"/> is read, not consumed.</summary>
+    private float[] FinalOutput(Tensor rows)
+    {
+        if (!_logitsOut) return rows.AsReadOnlySpan<float>().ToArray();
+        using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
+        using Tensor logits = new(new TensorShape(1, _V), DType.F32);
+        _outBackend.Linear(logits, rows, _m["lm_head.weight"], null);
+        return logits.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>The running one-token call returns logits (<see cref="AdvanceLastLogits"/>) instead of hidden rows.</summary>
+    private bool _logitsOut;
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
     public float[] Project(float[] hidden, int rows)
@@ -1199,18 +1252,27 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// and, except for the final mixer, the write weights <c>[T, n]</c>. <paramref name="x"/> is read, not consumed.</summary>
     private (Tensor Mixed, Tensor? Inject) ReadGatedResidual(IBackend backend, Tensor x, int T, string hc)
     {
-        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight");
+        // A device stage of a GGUF load reads the projections packed (Q8_0), the others their F32 decode; one of the two sets exists.
+        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight") ?? _m.GetValueOrDefault(hc + "block_inject_weight" + PackedSuffix);
         return Qwen4GatedRead.Read(backend, x, T, _n, _d, _cfg.RmsNormEps, _tensors[hc + HcFoldedNormKey],
-            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight);
+            _tensors.GetValueOrDefault(hc + "input_mix_weight_down.weight") ?? _m[hc + "input_mix_weight_down" + PackedSuffix],
+            _tensors.GetValueOrDefault(hc + "input_mix_weight_up.weight") ?? _m[hc + "input_mix_weight_up" + PackedSuffix], injectWeight);
     }
 
-    /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
-    private void AddGatedResidualTensors(string hc, bool withInject)
+    /// <summary>The suffix of a gated residual projection the checkpoint stores packed (Q8_0) under its matrix key without <c>.weight</c>:
+    /// a device stage reads it in place of the F32 decode (<see cref="IBackend.HcGatedRead"/> takes Q8_0 projections on CUDA), with the same
+    /// values from a quarter of the bytes.</summary>
+    internal const string PackedSuffix = ".packed";
+
+    /// <summary>The backend tensors of one gated residual: its folded norm, and its projections as F32 unless <paramref name="backend"/> is a
+    /// device that reads the packed ones the checkpoint keeps; the final mixer has no inject weight.</summary>
+    private void AddGatedResidualTensors(string hc, bool withInject, IBackend backend)
     {
+        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
+        if (!backend.Device.IsCpu && _m.ContainsKey(hc + "input_mix_weight_down" + PackedSuffix)) return;
         _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
         _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
         if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
-        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
     }
 
     /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's <see cref="IBackend.HcGatedWrite"/>.

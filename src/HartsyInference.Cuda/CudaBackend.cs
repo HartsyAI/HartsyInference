@@ -2112,12 +2112,93 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Kill switch for grouped resident-int8 Linears (<c>numerics.groupedLinear=false</c>). Also the seam the bit-identity test flips to run the grouped and per-op routes against one another on one backend.</summary>
     internal static bool GroupedLinear => EngineKnobs.GroupedLinear.Value;
 
+    /// <summary>The decode-row Q8_0 projections of one input in one quantize and one launch (mul_mat_vec_q8_0_q8_1_mb_multi), when every op
+    /// is a plain packed Q8_0 weight of the input's width with an F32 output and no bias, and each would take the warp-per-row GEMV: the
+    /// outputs are the bits of one <see cref="Linear"/> per op. False leaves every op to the caller. The gate is <see cref="LinearImpl"/>'s
+    /// dp4a decode branch for a Q8_0 weight (m up to 8, F32 in and out, no row range, warp-per-row GEMV): keep the two in step.</summary>
+    private unsafe bool TryLinearMultiQ8_0(Tensor input, ReadOnlySpan<LinearOp> ops)
+    {
+        if (ops.Length < 2 || ops.Length > CudaKernels.MulMatVecQ8_0MultiMax || !EnableDp4aGemv || input.DType != DType.F32
+            || !_kernels!.HasMulMatVecQ8_0Multi) return false;
+        int k = (int)ops[0].Weight.Shape[ops[0].Weight.Shape.Rank - 1];
+        if (k % 32 != 0 || input.ElementCount % k != 0) return false;
+        int m = (int)(input.ElementCount / k);
+        if (m < 1 || m > 4) return false;
+        Span<int> rows = stackalloc int[ops.Length];
+        for (int i = 0; i < ops.Length; i++)
+        {
+            Tensor w = ops[i].Weight;
+            if (w.DType != DType.Q8_0 || w.Shape.Rank != 2 || w.Shape[1] != k || ops[i].Bias is not null || ops[i].Output.DType != DType.F32
+                || w.QuantInfo is not null || w.LowRankAdjunct is { IsActive: true } || ops[i].Output.ElementCount != (long)m * w.Shape[0])
+                return false;
+            rows[i] = (int)w.Shape[0];
+        }
+        if (!CudaKernels.MulMatVecQ8_0MultiServes(rows, k)) return false;
+
+        Span<ulong> outputs = stackalloc ulong[ops.Length];
+        Span<ulong> weights = stackalloc ulong[ops.Length];
+        int launched = 0, uploaded = 0;
+        ulong pInput = 0;
+        try
+        {
+            pInput = GpuTransferHelper.CopyToDevice(input);
+            for (int i = 0; i < ops.Length; i++)
+            {
+                weights[i] = GpuTransferHelper.CopyToDevice(ops[i].Weight);
+                uploaded = i + 1;
+                outputs[i] = GpuTransferHelper.AllocateDevice(GpuTransferHelper.ByteSize(ops[i].Output));
+                launched = i + 1;
+            }
+            if (m == 1 && GpuTransferHelper.TryGetSidecar(input, k, out ulong scXq, out ulong scXd, out _))
+            {
+                _kernels.LaunchMulMatVecQ8_0Q8_1Multi(outputs, weights, rows, scXq, scXd, k, m, _stream.Handle);
+            }
+            else
+            {
+                int kblocks = m * (k / 32);
+                nuint xqBytes = (nuint)(((long)m * k + 255) & ~255L);
+                nuint xdBytes = (nuint)(((long)kblocks * sizeof(float) + 255) & ~255L);
+                ulong scratch = EnsureDp4aScratch(xqBytes + 2 * xdBytes);
+                bool transient = scratch == 0;
+                ulong pXq = transient ? GpuTransferHelper.AllocateDevice((nuint)((long)m * k)) : scratch;
+                ulong pXd = transient ? GpuTransferHelper.AllocateDevice((nuint)((long)kblocks * sizeof(float))) : scratch + xqBytes;
+                ulong pXs = transient ? GpuTransferHelper.AllocateDevice((nuint)((long)kblocks * sizeof(float))) : scratch + xqBytes + xdBytes;
+                try
+                {
+                    _kernels.LaunchQuantizeActivationQ8_1(pXq, pXd, pXs, pInput, m, k, _stream.Handle);
+                    _kernels.LaunchMulMatVecQ8_0Q8_1Multi(outputs, weights, rows, pXq, pXd, k, m, _stream.Handle);
+                }
+                finally
+                {
+                    if (transient)
+                    {
+                        GpuTransferHelper.FreeDevice(pXq);
+                        GpuTransferHelper.FreeDevice(pXd);
+                        GpuTransferHelper.FreeDevice(pXs);
+                    }
+                }
+            }
+            for (int i = 0; i < ops.Length; i++)
+                GpuTransferHelper.CacheActivation(ops[i].Output, outputs[i], GpuTransferHelper.ByteSize(ops[i].Output));
+            launched = 0;
+            return true;
+        }
+        finally
+        {
+            // A host input or a weight that is not resident came up for this call only, as in Linear; a cached pointer is not freed.
+            for (int i = 0; i < launched; i++) GpuTransferHelper.FreeDevice(outputs[i]);
+            for (int i = 0; i < uploaded; i++) GpuTransferHelper.FreeDevice(weights[i]);
+            GpuTransferHelper.FreeDevice(pInput);
+        }
+    }
+
     /// <summary>Projections sharing one input, sharing one activation rotate+quant pass. Ops the resident int8 chain cannot serve — or that disagree on k or on the ConvRot group, since those decide the quantized bytes — fall out to an ordinary <see cref="Linear"/> each, so a mixed group is served, not refused.</summary>
     public unsafe void LinearMulti(Tensor input, ReadOnlySpan<LinearOp> ops)
     {
         if (ops.Length == 0) return;
         using OpScope _op = EnterOp();
         EnsureKernels();
+        if (TryLinearMultiQ8_0(input, ops)) return;
 
         int k = 0, group = 0, grouped = 0;
         Span<bool> eligible = ops.Length <= 16 ? stackalloc bool[ops.Length] : new bool[ops.Length];
@@ -8707,7 +8788,26 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         RunAttentionRows(FlashAttentionDeviceRows, in call);
     }
 
-    /// <summary>The device-position kernels (V.2-V.5) for an F32-query call with a device position buffer.</summary>
+    /// <summary>True when a device-position decode of one query row over a grouped F32 cache runs the decode-lengths kernel (V.6): one batch,
+    /// causal with the query at the last key (the step's own row, as the position buffer holds it), no soft-cap or window, a head dim and
+    /// group the kernel is built for, and not the exact mode (<c>numerics.sdpaNoTf32</c>: that kernel's fast exponential is not exact).</summary>
+    private bool GroupedDeviceDecodeServes(int b, int tq, int group, int d, bool causal, int kvLen, int qOffset, float softcap, int slidingWindow,
+        DType keyType, DType valueType) =>
+        !EngineKnobs.SdpaNoTf32.Value && b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0
+        && keyType == DType.F32
+        && valueType == DType.F32 && _kernels is { HasDecodeLengths: true } kernels && kernels.DecodeLengthsSupports(d, group, keyType);
+
+    /// <summary>The split geometry of <see cref="GroupedDeviceDecodeServes"/>'s route: the decode-lengths rule over the cache capacity, so it
+    /// does not change with the position (splits past the current length are empty).</summary>
+    private (int Splits, int Chunk) DeviceDecodeLengthSplits(int kvHeads, int capacity)
+    {
+        int target = 2 * _context.MultiprocessorCount;
+        int splits = Math.Clamp((target + kvHeads - 1) / kvHeads, 1, Math.Min(64, Math.Max(1, capacity / 64)));
+        int chunk = (capacity + splits - 1) / splits;
+        return ((capacity + chunk - 1) / chunk, chunk);
+    }
+
+    /// <summary>The device-position kernels (V.2-V.6) for an F32-query call with a device position buffer.</summary>
     private unsafe void FlashAttentionDeviceDecode(Tensor output, Tensor query, Tensor key, Tensor value, int kvLen, int kvGroup, bool causal,
         int qOffset, float scale, ulong devicePos, float softcap, int slidingWindow)
     {
@@ -8762,7 +8862,28 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             int grp = kvGroup <= 0 ? 1 : kvGroup;
-            if (DecodeGqaEligible(b, tq, causal, hq, hkv, grp, d))
+            bool gqaDecode = DecodeGqaEligible(b, tq, causal, hq, hkv, grp, d);
+            if (!gqaDecode && GroupedDeviceDecodeServes(b, tq, grp, d, causal, kvLen, qOffset, softcap, slidingWindow, key.DType, value.DType))
+            {
+                // One query row over a grouped cache the GQA decode kernel is not built for (head dim 256): the decode-lengths kernel reads
+                // each key once per group, where the split kernel below reads it once per query head. Its length is the position buffer's
+                // first value; the split geometry comes from the capacity, so the launch is the same at every step.
+                t_attentionRoute = "V.6";
+                (int lengthSplits, int lengthChunk) = DeviceDecodeLengthSplits(hkv, lk);
+                DecodePartials partials = default;
+                try
+                {
+                    partials = RentDecodePartials(hq, lengthSplits, d, "cuda.flash.device.lengths.partials");
+                    _kernels!.LaunchFlashDecodeLengths(partials.M, partials.L, partials.Acc, pQ, pK, pV, devicePos, 1, 1, hq, d, hkv, lk, grp,
+                        causal: true, scale, lengthSplits, lengthChunk, key.DType, _stream.Handle, 0, 0, 0);
+                    _kernels.LaunchFlashDecodeLengthsCombine(pOut, 0, partials.M, partials.L, partials.Acc, 1, 1, hq, d, lengthSplits, _stream.Handle);
+                }
+                finally
+                {
+                    ReturnDecodePartials(in partials);
+                }
+            }
+            else if (gqaDecode)
             {
                 t_attentionRoute = "V.2";
                 attnSidecar = TryAllocAttnCombineSidecar(b, tq, hq, d);

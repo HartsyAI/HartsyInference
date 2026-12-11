@@ -235,7 +235,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
-        float[] hidden;
+        float[] logits;
         try
         {
             int[] all = ids.ToArray();
@@ -245,11 +245,11 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                 // The prompt runs in two passes around the mark.
                 _model.Advance(_state, all[..split], null);
                 TakeMark();
-                hidden = _model.Advance(_state, all[split..], null);
+                logits = _model.AdvanceLastLogits(_state, all[split..]);
             }
             else
             {
-                hidden = _model.Advance(_state, all, null);
+                logits = _model.AdvanceLastLogits(_state, all);
                 if (_markAt == _state.Length) TakeMark();
             }
         }
@@ -264,8 +264,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             _stateContext = _model.ReservedContextTokens;
             throw;
         }
-        int d = _model.Config.HiddenSize;
-        return _model.Project(hidden.AsSpan(hidden.Length - d, d).ToArray(), 1);
+        return logits;
     }
 
     /// <summary>Takes a mark of the state at its length now, dropping the oldest past <see cref="MaxMarks"/>.</summary>

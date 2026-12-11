@@ -49,6 +49,39 @@ public sealed class Qwen4PleDeviceTests
         AssertClose(host, stepped.ToArray());
     }
 
+    /// <summary>A call reads only the ids its n-grams reach (the rows before it are a window, not the whole history): rows run one at a time,
+    /// or in uneven chunks, on the carried history give the whole-sequence run's bits, with EOS segment resets at the start, back to back and
+    /// at a chunk edge.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void ChunkedRuns_GiveTheWholeSequenceBits(int chunk)
+    {
+        Qwen4Config cfg = Qwen4PleRowReadTests.Config(DType.F32);
+        int rows = cfg.PleHeads * 7;
+        using Tensor table = Qwen4PleRowReadTests.Table(DType.F32, rows, cfg.PleEmbedDim / cfg.PleHeads);
+        Qwen4PleLayer layer = Qwen4PleLayer.Create(cfg, cfg.PleLayers[0], Qwen4PleRowReadTests.Weights(cfg),
+            Qwen4GgufWeights.PleRows(Qwen4PleRowReadTests.Metadata(cfg), table, cfg));
+        int D = cfg.HcCount * cfg.HiddenSize, eos = cfg.EosTokenId;
+        int[] ids = [eos, 5, 9, eos, eos, 12, 40, 7, eos, 3, 3, 8, 21, eos, 6];
+        Random random = new(11);
+        float[] x = new float[ids.Length * D];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() - 0.5);
+
+        float[] whole = layer.Forward(x, ids);
+        Qwen4Rows gated = new(D);
+        List<float> chunked = [];
+        for (int t = 0; t < ids.Length; t += chunk)
+        {
+            int n = Math.Min(chunk, ids.Length - t);
+            chunked.AddRange(layer.Forward(x.AsSpan(t * D, n * D).ToArray(), ids.AsSpan(0, t + n), t, gated));
+        }
+        Assert.Equal(whole.Length, chunked.Count);
+        for (int i = 0; i < whole.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(whole[i]) == BitConverter.SingleToInt32Bits(chunked[i]), $"element {i}: {whole[i]} vs {chunked[i]}");
+    }
+
     /// <summary>The many-row path (<see cref="Qwen4PleLayer.ForwardRows"/>: backend ops after the table reads, a history that keeps only the
     /// conv window) against the host layer over the whole sequence, in passes shorter and longer than the conv's reach, EOS resets
     /// included.</summary>

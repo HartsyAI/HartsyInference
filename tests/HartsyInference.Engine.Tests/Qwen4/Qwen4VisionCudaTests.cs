@@ -67,10 +67,10 @@ public sealed class Qwen4VisionCudaTests
         Check(cpu, cuda1, model, [cuda0, cuda1]);
     }
 
-    /// <summary>With the step graph on, the decode after an image never takes the graph (it would place each row at the row index) and still
-    /// gives the reference ids. Control: a text-only sequence on the same model does take the graph path.</summary>
+    /// <summary>With the step graph on, the decode after an image takes the graph: each row rotates at its M-RoPE
+    /// position, and the ids are the reference ids. Control: a text-only sequence takes the graph path too.</summary>
     [CudaDeviceFact]
-    public void Cuda_StepGraphOn_DecodeAfterTheImage_RunsEagerly_AndGivesTheReferenceIds()
+    public void Cuda_StepGraphOn_DecodeAfterTheImage_TakesTheGraph_AndGivesTheReferenceIds()
     {
         Expected cpu = CpuRun();
         using CudaBackend cuda = GpuDevices.OpenCuda();
@@ -87,8 +87,8 @@ public sealed class Qwen4VisionCudaTests
         Assert.True(graphPath > 0, $"a text-only decode never took the graph path ({model.StepGraphStats}); the control has no power");
 
         Assert.Equal(want, Qwen4VisionDecode.Greedy(model, cpu.Prompt, ImageToken, cpu.Features.Rows, [cpu.Features.Grid], want.Length));
-        Assert.Equal(graphPath, model.StepGraphStats.GraphSteps + model.StepGraphStats.PartialSteps);
-        Assert.Equal(want.Length - 1, model.StepGraphStats.PositionOffsetSteps);
+        Assert.Equal(graphPath + want.Length - 1, model.StepGraphStats.GraphSteps + model.StepGraphStats.PartialSteps);
+        Assert.Equal(0, model.StepGraphStats.PositionOffsetSteps);
     }
 
     /// <summary>The CPU side: the tower's rows, the image prompt's positions and prefill logits.</summary>

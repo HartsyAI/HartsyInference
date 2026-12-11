@@ -65,6 +65,30 @@ internal sealed class Qwen4PleLayer
         _concurrentReads = shardFile.All(static f => f.ConcurrentReads);
     }
 
+    /// <summary>The embedding width <c>E</c> the key and value projections read.</summary>
+    internal int EmbedDim => _E;
+
+    /// <summary>The conv's taps and its dilation (the n-gram size).</summary>
+    internal int ConvKernel => _K;
+
+    /// <inheritdoc cref="ConvKernel"/>
+    internal int Dilation => _dil;
+
+    /// <summary>The <c>w</c> of the key, query and conv norms' <c>1 + w</c> gains, <c>[D]</c> each.</summary>
+    internal float[] NormKey => _normKey;
+
+    /// <inheritdoc cref="NormKey"/>
+    internal float[] NormQuery => _normQuery;
+
+    /// <inheritdoc cref="NormKey"/>
+    internal float[] NormConv => _normConv;
+
+    /// <summary>The conv weight tap-major, <c>[kernel, D]</c>.</summary>
+    internal float[] ConvTaps => _convTaps;
+
+    /// <summary>Positions the conv reads back over, its own included: <c>(kernel - 1) · dilation + 1</c>.</summary>
+    internal int HistoryRows => (_K - 1) * _dil + 1;
+
     /// <summary>Reads one PLE block's buffers, norms, projections and table layout. The table rows stay in their shard files.</summary>
     /// <param name="fileOf">The open file that holds each tensor key.</param>
     public static Qwen4PleLayer Create(Qwen4Config cfg, int layer, Dictionary<string, float[]> w, Dictionary<string, IRowTable> fileOf)
@@ -117,17 +141,73 @@ internal sealed class Qwen4PleLayer
     /// <summary>The PLE output for a whole sequence: <c>x</c> is <c>[ids.Length, D]</c> and nothing is carried in.</summary>
     public float[] Forward(float[] x, int[] ids) => Forward(x, ids, 0, new Qwen4Rows(_D));
 
+    /// <summary>The EOS-prefixed token history over the window the new rows read, <c>[ngram - 1 + T]</c>: history positions
+    /// <paramref name="start"/>..<paramref name="start"/> + <c>ngram - 1 + T</c> - 1 of the whole <c>[ngram - 1 + ids.Length]</c> history. Row
+    /// <c>t</c> reads its own id and the <c>ngram - 1</c> before it, and <see cref="Shift"/> at a position depends only on those (an EOS among
+    /// the ids its shift skips over), so the window gives the values the whole history gives, at a cost that does not grow with the sequence.</summary>
+    private long[] HistoryWindow(ReadOnlySpan<int> ids, int start, int T)
+    {
+        int ctx = _ngram - 1;
+        long[] window = new long[ctx + T];
+        for (int i = 0; i < window.Length; i++)
+        {
+            int at = start + i;   // position in the whole history: ctx EOS, then the ids
+            window[i] = at < ctx ? _eos : ids[at - ctx];
+        }
+        return window;
+    }
+
+    /// <summary>The n-gram embeddings <c>[T, E]</c> of the new positions <paramref name="start"/>..<c>start + T - 1</c>: the head blocks of every
+    /// n-gram order, hashed from the ids and read from the flat table. <paramref name="ids"/> is every id so far, the new ones last. Host work
+    /// over the ids only, so it may run before the stream reaches the layer.</summary>
+    public float[] Embeddings(ReadOnlySpan<int> ids, int start, int T, IBackend? profile = null)
+    {
+        if (ids.Length != start + T)
+            throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
+        int ctx = _ngram - 1;
+        // Window position ctx + t is new row t (whole-history position ctx + start + t).
+        long[] history = HistoryWindow(ids, start, T);
+        float[] emb = new float[T * _E];
+        long[][] shifted = new long[_ngram][];
+        using (StageProfiler.Scope historyStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_history"))
+        {
+            for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
+        }
+        using (StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows"))
+        {
+            long[] flat = new long[T * _heads];
+            Array.Fill(flat, -1L);
+            for (int order = 2; order <= _ngram; order++)
+            {
+                int headStart = (order - 2) * _headsPerNgram;
+                for (int t = 0; t < T; t++)
+                {
+                    int p = ctx + t;
+                    long mixed = shifted[0][p] * _mult[0];
+                    for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
+                    for (int h = 0; h < _headsPerNgram; h++)
+                    {
+                        int j = headStart + h;
+                        // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
+                        flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
+                    }
+                }
+            }
+            ReadRows(flat, emb, profile);
+        }
+        return emb;
+    }
+
     /// <summary>The PLE output for the <paramref name="x"/> rows <c>[n, D]</c> of the new positions <paramref name="start"/>..<c>start + n - 1</c>:
     /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
     /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
     /// <param name="device">When given, the key and value projections run on this device instead of the host.</param>
     /// <param name="profile">When given, the layer's parts are timed under <c>diagnostics.stageProfile</c>: <c>qwen4.ple_rows</c> (index hash, hint and decode, with <c>ple_hint</c> and <c>ple_decode</c> inside), <c>ple_history</c> (the shifted id history), <c>ple_proj</c>, <c>ple_gate</c> and <c>ple_conv</c>.</param>
-    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null, Qwen4PleDevice? device = null)
+    public float[] Forward(float[] x, ReadOnlySpan<int> ids, int start, Qwen4Rows gated, IBackend? profile = null, Qwen4PleDevice? device = null)
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
-        if (ids.Length != start + T)
-            throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
+        if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
         float[] emb = Embeddings(ids, start, T, profile);
 
         // Key and value from the embedding; query from the stream; gate per stream.
@@ -178,52 +258,9 @@ internal sealed class Qwen4PleLayer
         return output;
     }
 
-    /// <summary>The n-gram embeddings <c>[T, E]</c> of the new positions <paramref name="start"/>..<c>start + T - 1</c> of <paramref name="ids"/>
-    /// (every id so far): the head blocks of every n-gram order, looked up in the flat table. Host work over the ids only, so it may run
-    /// before the stream reaches the layer.</summary>
-    public float[] Embeddings(int[] ids, int start, int T, IBackend? profile = null)
-    {
-        if (ids.Length != start + T)
-            throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
-        int ctx = _ngram - 1;
-        long[] history = new long[ctx + ids.Length];
-        for (int i = 0; i < ctx; i++) history[i] = _eos;
-        for (int t = 0; t < ids.Length; t++) history[ctx + t] = ids[t];
-
-        float[] emb = new float[T * _E];
-        long[][] shifted = new long[_ngram][];
-        using (StageProfiler.Scope historyStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_history"))
-        {
-            for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
-        }
-        using (StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows"))
-        {
-            long[] flat = new long[T * _heads];
-            Array.Fill(flat, -1L);
-            for (int order = 2; order <= _ngram; order++)
-            {
-                int headStart = (order - 2) * _headsPerNgram;
-                for (int t = 0; t < T; t++)
-                {
-                    int p = ctx + start + t;
-                    long mixed = shifted[0][p] * _mult[0];
-                    for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
-                    for (int h = 0; h < _headsPerNgram; h++)
-                    {
-                        int j = headStart + h;
-                        // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
-                        flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
-                    }
-                }
-            }
-            ReadRows(flat, emb, profile);
-        }
-        return emb;
-    }
-
     /// <summary>The layer over <paramref name="T"/> new rows with every step after the table reads on <paramref name="be"/>: the stream
     /// <paramref name="x"/> (<c>[T, n, d]</c>, consumed) comes back with the PLE delta added, as
-    /// <see cref="Forward(float[], int[], int, Qwen4Rows, IBackend?, Qwen4PleDevice?)"/> computes it. Only the <c>[T, n]</c> gate logits
+    /// <see cref="Forward(float[], ReadOnlySpan{int}, int, Qwen4Rows, IBackend?, Qwen4PleDevice?)"/> computes it. Only the <c>[T, n]</c> gate logits
     /// (for the signed square root) and the conv window the next call reads come to the host.</summary>
     /// <param name="emb">The rows' n-gram embeddings (<see cref="Embeddings"/>), <c>[T, E]</c>.</param>
     public Tensor ForwardRows(IBackend be, Tensor x, float[] emb, int T, int start, Qwen4Rows gated, Qwen4PleTensors w)
