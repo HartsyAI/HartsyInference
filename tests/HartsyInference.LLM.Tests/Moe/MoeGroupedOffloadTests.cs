@@ -42,7 +42,8 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
     public void OnePass_EqualsTheResidentPath_AndKeepsTheLoopsStats(string name, int first, int count, string gateUp, string down)
     {
         if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
-        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, Type(gateUp), Type(down), DType.Q8_0, patterns: Experts, seed: 31);
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, Type(gateUp), Type(down), DType.Q8_0,
+            patterns: Experts, seed: 31);
         using Tensor x = Qwen4MoeLayerFixture.Input(Tokens, Hidden, 7);
         SteerRouter(layer, x, first, count);
 
@@ -75,8 +76,10 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
     public void Sequence_AdmissionAndEviction_MatchTheLoop_AndRepeat(bool hostRunner)
     {
         if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
-        using Qwen4MoeLayerFixture firstLayer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q4_K, DType.Q5_K, DType.Q8_0, patterns: Experts, seed: 9);
-        using Qwen4MoeLayerFixture secondLayer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q5_K, DType.Q6_K, DType.Q8_0, patterns: Experts, seed: 10);
+        using Qwen4MoeLayerFixture firstLayer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q4_K, DType.Q5_K, DType.Q8_0,
+            patterns: Experts, seed: 9);
+        using Qwen4MoeLayerFixture secondLayer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q5_K, DType.Q6_K, DType.Q8_0,
+            patterns: Experts, seed: 10);
         Qwen4MoeLayerFixture[] layers = [firstLayer, secondLayer];
         // Both layers share one router steering per input: the inputs carry the steering column, each layer's router reads it the same way.
         int[] firsts = [0, 16, 8, 20, 0, 12];
@@ -98,7 +101,8 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
                 Assert.Equal(grouped[s].Output, again[s].Output);
                 Assert.Equal(grouped[s].Cache, again[s].Cache);
             }
-            output.WriteLine($"after {inputs.Length} passes: {grouped[^1].Stats}, {grouped[^1].Cache}, streamed experts {grouped[^1].StreamedExperts}");
+            output.WriteLine($"after {inputs.Length} passes: {grouped[^1].Stats}, {grouped[^1].Cache}, "
+                + $"streamed experts {grouped[^1].StreamedExperts}");
         }
         finally
         {
@@ -121,7 +125,8 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
     /// <summary>Runs each input in order through one fresh block per layer, all sharing a fresh offload (a cache of <see cref="Cached"/> experts
     /// seeded evenly across the layers, experts 0.. of each) on their own backend, on the grouped offload path or the loop; after each block
     /// call, the output, offload and cache stats, and the grouped calls and streamed experts so far.</summary>
-    /// <param name="hostRunner">The packed CPU runner (small misses run on the CPU in the loop), or none (every miss uploads, admissions before the run).</param>
+    /// <param name="hostRunner">The packed CPU runner (small misses run on the CPU in the loop), or none (every miss uploads, admissions
+    /// before the run).</param>
     /// <param name="admit">The default admission (hot misses need a decayed score of 8 to displace); false admits every miss's swap.</param>
     private static List<Result> Run(Qwen4MoeLayerFixture[] layers, Tensor[] inputs, bool grouped, bool hostRunner, bool admit)
     {
@@ -140,7 +145,8 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
         if (cuda.StreamingCache is CudaStreamingWeightCache streaming) streaming.ExcludeFromAutoPromotion(experts);
         MoeExpertOffload? offload = null;
         PackedExpertHostRunner? runner = hostRunner ? new(Hidden, Inter, key => offload!.Resolve(key)) : null;
-        offload = new MoeExpertOffload(cache, runner, new DecayedLfuHysteresisPolicy(CudaMoeOffload.ScoreDecayPerAccess, CudaMoeOffload.VictimHysteresis))
+        offload = new MoeExpertOffload(cache, runner,
+            new DecayedLfuHysteresisPolicy(CudaMoeOffload.ScoreDecayPerAccess, CudaMoeOffload.VictimHysteresis))
         {
             AdmitMinScore = admit ? 8.0 : 0.0,
         };
@@ -170,10 +176,12 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
         return steps;
     }
 
-    /// <summary>The loop's stats: the same cached rows, admissions and cache; its CPU and streamed rows are all streamed on the grouped path.</summary>
+    /// <summary>The loop's stats: the same cached rows, admissions and cache; its CPU and streamed rows are all streamed on the grouped
+    /// path.</summary>
     private static void AssertSameStats(string label, Result loop, Result grouped)
     {
-        Assert.True(loop.Stats.ResidentRows == grouped.Stats.ResidentRows, $"{label}: resident rows {grouped.Stats.ResidentRows}, loop {loop.Stats.ResidentRows}");
+        Assert.True(loop.Stats.ResidentRows == grouped.Stats.ResidentRows,
+            $"{label}: resident rows {grouped.Stats.ResidentRows}, loop {loop.Stats.ResidentRows}");
         Assert.Equal(loop.Stats.Admitted, grouped.Stats.Admitted);
         Assert.Equal(loop.Stats.HostRows + loop.Stats.StreamedRows, grouped.Stats.StreamedRows);
         Assert.Equal(0, grouped.Stats.HostRows);
@@ -187,7 +195,8 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
         for (int i = 0; i < want.Length; i++) worst = Math.Max(worst, Math.Abs(want[i] - got[i]));
         output.WriteLine($"{name}: max |grouped - loop| = {worst:E3}, max |loop| = {scale:E3}, relative {worst / scale:E3}");
         Assert.True(scale > 0, "The loop output is all zeros.");
-        Assert.True(worst <= LoopTolerance * scale, $"{name}: grouped differs from the loop by {worst / scale:E3} of the output scale (bound {LoopTolerance:E1}).");
+        Assert.True(worst <= LoopTolerance * scale,
+            $"{name}: grouped differs from the loop by {worst / scale:E3} of the output scale (bound {LoopTolerance:E1}).");
     }
 
     // Steering: input column 0 is set to 1 and the router reads it with +5 for the experts a pass may take and -5 for the rest, a logit gap of

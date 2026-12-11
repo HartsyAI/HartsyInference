@@ -675,7 +675,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach ((int layer, Qwen4PleLayer ple) in _ple)
         {
             string pp = Prefix + $"layers.{layer}.ple.";
-            Qwen4PleTensors rows = ple.CreateTensors(_tensors.GetValueOrDefault(pp + "key_proj.weight"), _tensors.GetValueOrDefault(pp + "value_proj.weight"));
+            Qwen4PleTensors rows = ple.CreateTensors(_tensors.GetValueOrDefault(pp + "key_proj.weight"),
+                _tensors.GetValueOrDefault(pp + "value_proj.weight"));
             int k = 0;
             foreach (Tensor t in rows.All())
             {
@@ -826,8 +827,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>The first layer of the second stage when a many-pass prefill can run as a two-stage pipeline: the layers sit on exactly two
-    /// backends, one run each, the device selection route is in use and <c>numerics.qwen4StagePipeline</c> is on; null otherwise. Profiling
-    /// keeps the passes serial (its scopes sync and count per stage).</summary>
+    /// backends, one run each, the output backend is the second stage's, the device selection route is in use and <c>numerics.qwen4StagePipeline</c>
+    /// is on; null otherwise. Profiling keeps the passes serial (its scopes sync and count per stage).</summary>
     private int? PipelineBoundary()
     {
         if (!HartsyInference.Core.Configuration.EngineKnobs.Qwen4StagePipeline.Value || HostSelection || StageProfiler.Enabled) return null;
@@ -838,7 +839,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             if (boundary >= 0) return null;
             boundary = i;
         }
-        return boundary > 0 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]) ? boundary : null;
+        // The second stage's thread also reads the output on the output backend, so that must be its own, never the first stage's.
+        return boundary > 0 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]) && ReferenceEquals(_outBackend, _layerBackends[^1])
+            ? boundary : null;
     }
 
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
@@ -963,7 +966,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
-                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : EmbedStream(ids, T, imageTokenId, imageRows);
+                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0])
+                    ? EmbedOnDevice(ids[0]) : EmbedStream(ids, T, imageTokenId, imageRows);
             Tensor embedded = x;
             x = null;
             x = RunLayers(st, embedded, T, all, start, streams, positions);
@@ -1002,8 +1006,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
-                // A device stage takes this path for a decode row too: the host path's first use after a prefill cost a step about 30 ms
-                // (step 1 at 8k: 50 ms against 16 here; later steps 15.5 either way).
+                // A device stage takes this path for a decode row too, so the first decode step does not pay the host path's first use.
                 if (ple is not null && (T > 1 || !be.Device.IsCpu))
                 {
                     // The table reads on the host, everything after them on the stage's backend; the stream stays there.

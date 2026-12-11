@@ -14,7 +14,8 @@ public sealed partial class CudaKernels
     private const uint SsmScanStagedRows = 16, SsmScanChunk = 16;
 
     /// <summary>Shared bytes of the staged scan: the chunk's k and q rows, its v and readout per row, and three per-token values.</summary>
-    private static uint SsmScanSharedBytes(int sk) => (uint)((2 * SsmScanChunk * sk + 2 * SsmScanChunk * SsmScanStagedRows + 3 * SsmScanChunk) * sizeof(float));
+    private static uint SsmScanSharedBytes(int sk) =>
+        (uint)((2 * SsmScanChunk * sk + 2 * SsmScanChunk * SsmScanStagedRows + 3 * SsmScanChunk) * sizeof(float));
 
     /// <summary>Rows (warps) per block of the row-wise L2 and gated norms.</summary>
     private const uint SsmRowsPerBlock = 8;

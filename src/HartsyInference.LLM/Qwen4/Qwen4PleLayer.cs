@@ -126,7 +126,8 @@ internal sealed class Qwen4PleLayer
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
-        if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
+        if (ids.Length != start + T)
+            throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
         float[] emb = Embeddings(ids, start, T, profile);
 
         // Key and value from the embedding; query from the stream; gate per stream.
@@ -182,7 +183,8 @@ internal sealed class Qwen4PleLayer
     /// before the stream reaches the layer.</summary>
     public float[] Embeddings(int[] ids, int start, int T, IBackend? profile = null)
     {
-        if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
+        if (ids.Length != start + T)
+            throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
         int ctx = _ngram - 1;
         long[] history = new long[ctx + ids.Length];
         for (int i = 0; i < ctx; i++) history[i] = _eos;
@@ -220,8 +222,9 @@ internal sealed class Qwen4PleLayer
     }
 
     /// <summary>The layer over <paramref name="T"/> new rows with every step after the table reads on <paramref name="be"/>: the stream
-    /// <paramref name="x"/> (<c>[T, n, d]</c>, consumed) comes back with the PLE delta added, as <see cref="Forward(float[], int[], int, Qwen4Rows, IBackend?, Qwen4PleDevice?)"/>
-    /// computes it. Only the <c>[T, n]</c> gate logits (for the signed square root) and the conv window the next call reads come to the host.</summary>
+    /// <paramref name="x"/> (<c>[T, n, d]</c>, consumed) comes back with the PLE delta added, as
+    /// <see cref="Forward(float[], int[], int, Qwen4Rows, IBackend?, Qwen4PleDevice?)"/> computes it. Only the <c>[T, n]</c> gate logits
+    /// (for the signed square root) and the conv window the next call reads come to the host.</summary>
     /// <param name="emb">The rows' n-gram embeddings (<see cref="Embeddings"/>), <c>[T, E]</c>.</param>
     public Tensor ForwardRows(IBackend be, Tensor x, float[] emb, int T, int start, Qwen4Rows gated, Qwen4PleTensors w)
     {
@@ -351,7 +354,8 @@ internal sealed class Qwen4PleLayer
         return y;
     }
 
-    /// <summary>The <paramref name="reach"/> normalized gated rows before <paramref name="start"/>, oldest first; zeros before the sequence.</summary>
+    /// <summary>The <paramref name="reach"/> normalized gated rows before <paramref name="start"/>, oldest first; zeros before the
+    /// sequence.</summary>
     private float[] PastWindow(Qwen4Rows gated, int start, int reach)
     {
         float[] past = new float[(long)reach * _D];

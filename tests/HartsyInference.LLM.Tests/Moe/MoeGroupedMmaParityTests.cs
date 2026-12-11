@@ -85,8 +85,11 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
         output.WriteLine($"{gateUp}/{down}, {rows} rows: max |direct - ref| = {worstDirect / scale:E3} of the scale {scale:E3}, "
             + $"max |stack - ref| = {worstStack / scale:E3}");
         Assert.True(scale > 0, "The reference output is all zeros.");
-        Assert.True(worstDirect <= ReferenceTolerance * scale, $"The direct route is {worstDirect / scale:E3} of the scale from the reference (bound {ReferenceTolerance:E1}).");
-        Assert.True(worstDirect <= RouteRatio * worstStack, $"The direct route ({worstDirect / scale:E3}) is further from the reference than {RouteRatio} x the stack route ({worstStack / scale:E3}).");
+        Assert.True(worstDirect <= ReferenceTolerance * scale,
+            $"The direct route is {worstDirect / scale:E3} of the scale from the reference (bound {ReferenceTolerance:E1}).");
+        Assert.True(worstDirect <= RouteRatio * worstStack,
+            $"The direct route ({worstDirect / scale:E3}) is further from the reference than {RouteRatio} x the stack route "
+            + $"({worstStack / scale:E3}).");
         Assert.Equal(direct, again);
     }
 
@@ -128,10 +131,13 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
             worstDirect = Math.Max(worstDirect, Math.Abs(direct[i] - host[i]));
             worstStack = Math.Max(worstStack, Math.Abs(stack[i] - host[i]));
         }
-        output.WriteLine($"block, {tokens} tokens: max |direct - host loop| = {worstDirect / scale:E3}, max |stack - host loop| = {worstStack / scale:E3} of the scale {scale:E3}");
+        output.WriteLine($"block, {tokens} tokens: max |direct - host loop| = {worstDirect / scale:E3}, "
+            + $"max |stack - host loop| = {worstStack / scale:E3} of the scale {scale:E3}");
         Assert.True(scale > 0, "The host-routed output is all zeros.");
-        Assert.True(worstDirect <= BlockTolerance * scale, $"The direct route is {worstDirect / scale:E3} of the scale from the host loop (bound {BlockTolerance:E1}).");
-        Assert.True(worstStack <= BlockTolerance * scale, $"The stack route is {worstStack / scale:E3} of the scale from the host loop (bound {BlockTolerance:E1}).");
+        Assert.True(worstDirect <= BlockTolerance * scale,
+            $"The direct route is {worstDirect / scale:E3} of the scale from the host loop (bound {BlockTolerance:E1}).");
+        Assert.True(worstStack <= BlockTolerance * scale,
+            $"The stack route is {worstStack / scale:E3} of the scale from the host loop (bound {BlockTolerance:E1}).");
     }
 
     private static float[] Forward(MoeFeedForward block, CudaBackend cuda, Tensor x, int tokens)

@@ -50,7 +50,8 @@ public sealed class Qwen4PleDeviceTests
     }
 
     /// <summary>The many-row path (<see cref="Qwen4PleLayer.ForwardRows"/>: backend ops after the table reads, a history that keeps only the
-    /// conv window) against the host layer over the whole sequence, in passes shorter and longer than the conv's reach, EOS resets included.</summary>
+    /// conv window) against the host layer over the whole sequence, in passes shorter and longer than the conv's reach, EOS resets
+    /// included.</summary>
     [Fact]
     public void ManyRowPath_MatchesTheHostPath_AcrossPasses()
     {

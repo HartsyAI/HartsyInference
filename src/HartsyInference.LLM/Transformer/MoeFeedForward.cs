@@ -1300,8 +1300,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 if (!backend.IsWeightResident(w)) missing += Tensor.ComputeByteSize(w.Shape, w.DType);
         }
         if (missing <= GroupedOffloadFreeUploadBytes) return true;
+        // A device that cannot report its free memory keeps the loop, which uploads a miss at a time.
         (long free, _) = backend.GetVramInfo();
-        return free <= 0 || missing + GroupedOffloadReserveBytes <= free;
+        return free > 0 && missing + GroupedOffloadReserveBytes <= free;
     }
 
     /// <summary>Miss bytes a grouped offload call uploads without asking the device for its free memory (a mostly warm cache).</summary>
@@ -1415,7 +1416,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         }
     }
 
-    private MoeRouteArgs RouteArgs =>_moe.SplitFeatureRouting || _moe.LearnedRoutedScale
+    private MoeRouteArgs RouteArgs => _moe.SplitFeatureRouting || _moe.LearnedRoutedScale
         ? throw new NotSupportedException("The device MoE router takes neither split-feature routing nor a learned per-expert routed scale.")
         : new(_moe.NumExperts, _moe.NumExpertsPerTok, _moe.Scoring == MoeScoring.Softmax ? MoeRouteScoring.Softmax : MoeRouteScoring.Sigmoid,
             Renormalize: _moe.NormTopKProb, RenormEpsilon: _moe.RenormConvention == RenormConvention.AddEpsilon ? _moe.RenormEpsilon : 0f,
@@ -1878,10 +1879,10 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// Equal selection scores go to the lower expert index: the scan keeps the first strict maximum.</summary>
     internal void Route(float[] logits, int n, int e, int topK, List<int>[] expertTokens, List<float>[] expertWeights)
     {
-        int[] pick = new int[topK];
-        float[] picked = new float[topK];
         if (n < ParallelRouteRows)
         {
+            int[] pick = new int[topK];
+            float[] picked = new float[topK];
             float[] selection = new float[e];
             float[] weight = new float[e];
             for (int t = 0; t < n; t++)

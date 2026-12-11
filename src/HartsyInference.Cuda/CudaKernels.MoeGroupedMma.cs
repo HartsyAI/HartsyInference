@@ -34,7 +34,8 @@ public sealed partial class CudaKernels
         _moeGroupedMmaModule = LoadOwnedModule(path);
         foreach ((DType type, string suffix) in new[] { (DType.Q4_K, "q4k"), (DType.Q5_K, "q5k"), (DType.Q6_K, "q6k"), (DType.Q8_0, "q8_0") })
         {
-            _moeGroupedMma[type] = (_moeGroupedMmaModule.GetFunction("moe_grouped_gateup_" + suffix), _moeGroupedMmaModule.GetFunction("moe_grouped_down_" + suffix));
+            _moeGroupedMma[type] = (_moeGroupedMmaModule.GetFunction("moe_grouped_gateup_" + suffix),
+                _moeGroupedMmaModule.GetFunction("moe_grouped_down_" + suffix));
             _moeGroupedMmaTable[type] = (_moeGroupedMmaModule.GetFunction("moe_grouped_gateup_ptr_" + suffix),
                 _moeGroupedMmaModule.GetFunction("moe_grouped_down_ptr_" + suffix));
         }

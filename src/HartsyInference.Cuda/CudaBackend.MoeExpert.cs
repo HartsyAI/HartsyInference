@@ -252,6 +252,15 @@ public sealed unsafe partial class CudaBackend
             if (rows > 0)
             {
                 permX = GpuTransferHelper.AllocateDevice((nuint)((long)rows * hidden * elem));
+                _kernels!.LaunchMoeGatherRows16(permX, pX, pPerm, rows, hidden, bf16, _stream.Handle);
+
+                // The direct route uses none of the cuBLAS routes' buffers, so it runs before they are allocated.
+                if (bf16 && TryExpertsGroupedMma(pOut, permX, rows, experts, offsets, hidden, inter, gateExperts, upExperts, downExperts, gelu))
+                {
+                    GpuTransferHelper.CacheActivation(expertOut, pOut, outBytes);
+                    cachedOut = true;
+                    return;
+                }
                 gateOut = GpuTransferHelper.AllocateDevice((nuint)((long)maxCount * inter * sizeof(float)));
                 upOut = GpuTransferHelper.AllocateDevice((nuint)((long)maxCount * inter * sizeof(float)));
                 act = GpuTransferHelper.AllocateDevice((nuint)((long)maxCount * inter * elem));
@@ -259,14 +268,6 @@ public sealed unsafe partial class CudaBackend
                 wsGate = GpuTransferHelper.AllocateDevice((nuint)wsBytes);
                 wsUp = GpuTransferHelper.AllocateDevice((nuint)wsBytes);
                 wsDown = GpuTransferHelper.AllocateDevice((nuint)wsBytes);
-                _kernels!.LaunchMoeGatherRows16(permX, pX, pPerm, rows, hidden, bf16, _stream.Handle);
-
-                if (bf16 && TryExpertsGroupedMma(pOut, permX, rows, experts, offsets, hidden, inter, gateExperts, upExperts, downExperts, gelu))
-                {
-                    GpuTransferHelper.CacheActivation(expertOut, pOut, outBytes);
-                    cachedOut = true;
-                    return;
-                }
 
                 if (TryExpertsGroupedBatched(pOut, permX, rows, experts, offsets, hidden, inter, gateExperts, upExperts, downExperts,
                         gemmDtype, gelu))
@@ -404,7 +405,17 @@ public sealed unsafe partial class CudaBackend
         DType gateType = gateExperts[0].DType, downType = downExperts[0].DType;
         if (upExperts[0].DType != gateType || !_kernels!.HasMoeGroupedMma(gateType) || !_kernels.HasMoeGroupedMma(downType)) return false;
         if (hidden % CudaKernels.MoeGroupedTileColumns != 0 || inter % CudaKernels.MoeGroupedTileColumns != 0
+            || hidden % CudaKernels.MoeGroupedTileDepth != 0 || inter % CudaKernels.MoeGroupedTileDepth != 0
             || hidden % gateType.BlockElementCount != 0 || inter % downType.BlockElementCount != 0) return false;
+        int tileRows = CudaKernels.MoeGroupedTileRows, tileCount = 0, active = 0;
+        for (int e = 0; e < experts; e++)
+        {
+            int count = offsets[e + 1] - offsets[e];
+            tileCount += (count + tileRows - 1) / tileRows;
+            if (count > 0) active++;
+        }
+        // Few experts with many rows each (Mixtral) stay on the dense per-expert GEMMs; the grid's second axis holds the tiles.
+        if (tileCount > 0 && (rows >= DenseExpertRows * (long)active || tileCount > ushort.MaxValue)) return false;
         long gateRowBytes = (long)hidden / gateType.BlockElementCount * gateType.BlockByteSize;
         long downRowBytes = (long)inter / downType.BlockElementCount * downType.BlockByteSize;
         ulong gBase = 0, uBase = 0, dBase = 0;
@@ -416,19 +427,10 @@ public sealed unsafe partial class CudaBackend
             || !MmaAligned(downType, dBase, dStride, downRowBytes))) return false;
         // Experts that are not one stack (an offload cache's copies and the misses uploaded for this call) are read through a device table of
         // each active expert's three addresses; every one must already be on the device, since this route never uploads.
-        ulong[]? table = stacked ? null : ExpertAddressTable(offsets, gateExperts, upExperts, downExperts, gateType, downType, gateRowBytes, downRowBytes);
+        ulong[]? table = stacked ? null
+            : ExpertAddressTable(offsets, gateExperts, upExperts, downExperts, gateType, downType, gateRowBytes, downRowBytes);
         if (!stacked && table is null) return false;
-
-        int tileRows = CudaKernels.MoeGroupedTileRows, tileCount = 0, active = 0;
-        for (int e = 0; e < experts; e++)
-        {
-            int count = offsets[e + 1] - offsets[e];
-            tileCount += (count + tileRows - 1) / tileRows;
-            if (count > 0) active++;
-        }
         if (tileCount == 0) return true;
-        // Few experts with many rows each (Mixtral) stay on the dense per-expert GEMMs; the grid's second axis holds the tiles.
-        if (rows >= DenseExpertRows * (long)active || tileCount > ushort.MaxValue) return false;
         int[] tiles = new int[4 * tileCount];
         int at = 0;
         for (int e = 0; e < experts; e++)
@@ -489,7 +491,8 @@ public sealed unsafe partial class CudaBackend
             if (g.DType != gateType || u.DType != gateType || d.DType != downType) return null;
             if (!GpuTransferHelper.IsWeightCached(g) || !GpuTransferHelper.IsWeightCached(u) || !GpuTransferHelper.IsWeightCached(d)) return null;
             ulong pg = GpuTransferHelper.CopyToDevice(g), pu = GpuTransferHelper.CopyToDevice(u), pd = GpuTransferHelper.CopyToDevice(d);
-            if (!MmaAligned(gateType, pg, 0, gateRowBytes) || !MmaAligned(gateType, pu, 0, gateRowBytes) || !MmaAligned(downType, pd, 0, downRowBytes))
+            if (!MmaAligned(gateType, pg, 0, gateRowBytes) || !MmaAligned(gateType, pu, 0, gateRowBytes)
+                || !MmaAligned(downType, pd, 0, downRowBytes))
                 return null;
             table[3 * e] = pg;
             table[3 * e + 1] = pu;
