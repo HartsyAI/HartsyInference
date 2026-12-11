@@ -192,6 +192,13 @@ public sealed partial class CudaKernels
     /// padded stride, whichever is larger.</summary>
     private static int PagedPrefillSharedBytes(int d, int group) => Math.Max(group * 16, 2 * 32) * (d + 8) * sizeof(ushort);
 
+    /// <summary>Dynamic shared memory of the union kernel for a cache of <paramref name="pagesHeld"/> pages: one bit per page, in words.</summary>
+    public static int PagedUnionSharedBytes(int pagesHeld) => 2 * ((pagesHeld + 31) / 32) * sizeof(uint);
+
+    /// <summary>Whether the union kernel's shared memory fits the default dynamic limit it launches under (no opt-in is set on it). A cache
+    /// past that is not admitted to the block row, and its calls stay on F.10.</summary>
+    public bool PagedUnionFits(int pagesHeld) => PagedUnionSharedBytes(pagesHeld) <= DefaultDynamicSharedBytes;
+
     /// <summary>Lists each 16-row block's pages (ascending, with one bit per row that reads each) and each row's last page and how
     /// many of its slots the row reads.</summary>
     public unsafe void LaunchPagedUnion(ulong unionPages, ulong unionMask, ulong unionSlots, ulong unionCount, ulong rowLast, ulong rowLastCount, ulong table,
@@ -203,8 +210,7 @@ public sealed partial class CudaKernels
         void** a = stackalloc void*[13];
         a[0] = &pA; a[1] = &mA; a[2] = &sA; a[3] = &cA; a[4] = &lA; a[5] = &lcA; a[6] = &tA; a[7] = &lenA; a[8] = &bA; a[9] = &lineA;
         a[10] = &sizeA; a[11] = &heldA; a[12] = &maxA;
-        int words = (pagesHeld + 31) / 32;
-        CudaDriverApi.cuLaunchKernel(_pagedUnion, (uint)((batch + 15) / 16), 1, 1, 256, 1, 1, (uint)(2 * words * sizeof(uint)), stream, (nint)a, 0)
+        CudaDriverApi.cuLaunchKernel(_pagedUnion, (uint)((batch + 15) / 16), 1, 1, 256, 1, 1, (uint)PagedUnionSharedBytes(pagesHeld), stream, (nint)a, 0)
             .ThrowOnError();
     }
 

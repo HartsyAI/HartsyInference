@@ -267,7 +267,7 @@ public sealed partial class CudaBackend
         if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null) return false;
         int group = c.KvGroup <= 0 ? 1 : c.KvGroup, size = pages.PageSize;
         return EngineKnobs.PagedPrefillF16.Value && _kernels is { } k && k.PagedPrefillSupports(c.QkHeadDim, group)
-            && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0
+            && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0 && k.PagedUnionFits(c.KeyTokens / size)
             && pages.Table.ElementCount % c.Batch == 0 && c.Heads == c.KvHeads * group && c.ValueHeadDim == c.QkHeadDim
             && c.Query.DType == DType.F32 && c.Output.DType == DType.F32 && c.Key.DType == DType.F32 && c.Value.DType == DType.F32
             && c.Query.Layout == AttentionLayout.HeadMajor && c.Key.Layout == AttentionLayout.HeadMajor && c.Value.Layout == AttentionLayout.HeadMajor
