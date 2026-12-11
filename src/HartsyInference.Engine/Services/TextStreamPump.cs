@@ -64,7 +64,7 @@ internal static class TextStreamPump
         catch (Exception ex)
         {
             Logs.Error($"Text stream failed: {ex.Message}", ex);
-            writer.TryWrite(new TextChunk { Kind = TextChunkKind.StopReason, Stop = StopReason.Error, Text = ex.Message });
+            writer.TryWrite(new TextChunk { Kind = TextChunkKind.StopReason, Stop = StopReason.Error, Text = ex.Message, Fault = ex });
         }
         finally
         {

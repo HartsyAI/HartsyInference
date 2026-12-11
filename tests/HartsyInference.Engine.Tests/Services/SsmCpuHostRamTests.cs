@@ -37,6 +37,7 @@ public sealed class SsmCpuHostRamTests
             TextService.RequireHostRam(availableBytes: 20 * gb, requiredBytes: 36 * gb, fileBytes: (long)(5.8 * gb), expandedBytes: 30 * gb,
                 path: "SenseNova-Loop-9B-Q4_K_M.gguf", dequantizesEverything: false, expandQuantizedToF32: true));
         Assert.Contains("expanded to F32 for the CPU", ex.Message);
+        Assert.Contains("Free RAM is read as", ex.Message);
     }
 
     [Fact]

@@ -46,17 +46,42 @@ public sealed class TextSamplingDefaultsTests
     [MemberData(nameof(Qwen4Keys))]
     public void Qwen4_NonThinking_TakesTheCardsNonThinkingSettings(string architecture)
     {
-        // An unset EnableThinking renders the "off" template, so it samples as non-thinking too.
-        foreach (bool? thinking in new bool?[] { false, null })
-        {
-            SamplingOptions s = TextService.BuildSampling(Request(thinking), architecture);
+        SamplingOptions s = TextService.BuildSampling(Request(thinking: false), architecture);
 
-            Assert.Equal(0.7f, s.Temperature);
-            Assert.Equal(0.8f, s.TopP);
-            Assert.Equal(20, s.TopK);
-            Assert.Equal(0f, s.MinP);
-            Assert.Equal(1.0f, s.RepetitionPenalty);
-        }
+        Assert.Equal(0.7f, s.Temperature);
+        Assert.Equal(0.8f, s.TopP);
+        Assert.Equal(20, s.TopK);
+        Assert.Equal(0f, s.MinP);
+        Assert.Equal(1.0f, s.RepetitionPenalty);
+    }
+
+    [Theory]
+    [MemberData(nameof(Qwen4Keys))]
+    public void Qwen4_UnsetThinking_ThinksByDefault_AsTheReferenceEncoderDoes(string architecture)
+    {
+        // encoding_qwen4.py maps (enable_thinking None, reasoning_effort None) to "high".
+        SamplingOptions s = TextService.BuildSampling(Request(thinking: null), architecture);
+        Assert.Equal((1.0f, 0.95f, 20), (s.Temperature, s.TopP, s.TopK));
+        Assert.True(TextSamplingDefaults.IsThinking(Request(), architecture));
+        Assert.True(TextSamplingDefaults.WithDefaultThinking(Request(), architecture).EnableThinking);
+    }
+
+    [Theory]
+    [MemberData(nameof(Qwen4Keys))]
+    public void Qwen4_ExplicitOff_StillWins_AndAnEffortKeepsItsOwnSwitchUnset(string architecture)
+    {
+        Assert.False(TextSamplingDefaults.WithDefaultThinking(Request(thinking: false), architecture).EnableThinking);
+        TextRequest effort = Request() with { ReasoningEffort = 50 };
+        Assert.Null(TextSamplingDefaults.WithDefaultThinking(effort, architecture).EnableThinking);
+        Assert.True(TextSamplingDefaults.IsThinking(effort, architecture));
+    }
+
+    [Fact]
+    public void OtherFamilies_KeepAnUnsetSwitchOff()
+    {
+        Assert.False(TextSamplingDefaults.IsThinking(Request(), "llama"));
+        Assert.False(TextSamplingDefaults.IsThinking(Request(), null));
+        Assert.Null(TextSamplingDefaults.WithDefaultThinking(Request(), "llama").EnableThinking);
     }
 
     [Theory]
