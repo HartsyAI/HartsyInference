@@ -3,10 +3,11 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Cuda;
 
 // Fused MoE decode kernels (Kernels/moe/moe_fused_*.cu): the routed experts and the shared expert of a small batch in two launches, the
-// activation quantized in shared memory, the expert ids read from device memory.
+// expert ids read from device memory. The backend passes the activation quantized once for the call (xq/actQ); with 0 there, each block
+// quantizes its rows in shared memory instead, which the kernels keep as an A/B seam.
 public sealed partial class CudaKernels
 {
-    /// <summary>Warps per block of both fused kernels: each block quantizes its token's activation once for this many output rows.</summary>
+    /// <summary>Warps per block of both fused kernels: each block reads its token's quantized activation once for this many output rows.</summary>
     internal const int MoeFusedWarps = 16;
 
     private CudaModule? _moeFusedQ4kModule, _moeFusedQ5kModule, _moeFusedQ6kModule, _moeFusedQ8_0Module;
@@ -54,7 +55,8 @@ public sealed partial class CudaKernels
     private nint FusedDown(DType dtype) =>
         dtype == DType.Q4_K ? _moeFusedDownQ4k : dtype == DType.Q5_K ? _moeFusedDownQ5k : dtype == DType.Q6_K ? _moeFusedDownQ6k : dtype == DType.Q8_0 ? _moeFusedDownQ8_0 : 0;
 
-    /// <summary>Dynamic shared memory of a fused kernel that quantizes <paramref name="length"/> activation values to Q8_1.</summary>
+    /// <summary>Dynamic shared memory of a fused kernel that quantizes <paramref name="length"/> activation values to Q8_1 itself (no
+    /// pre-quantized rows passed); 0 is taken when they are passed.</summary>
     internal static int MoeFusedSharedBytes(int length) => ((length + 15) & ~15) + 2 * (length / 32) * sizeof(float);
 
     /// <summary>Gate and up of every routed (token, slot) row and of each token's shared row, with the activation, plus each token's

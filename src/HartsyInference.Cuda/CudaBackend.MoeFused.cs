@@ -4,8 +4,9 @@ using HartsyInference.Cuda.Profiling;
 
 namespace HartsyInference.Cuda;
 
-// The fused MoE decode stage: the routed experts and the shared expert of a small batch in two launches after the router, each block
-// quantizing its activation rows in shared memory, so the stage needs no quantize, combine or shared-expert launches of its own.
+// The fused MoE decode stage: the routed experts and the shared expert of a small batch in two launches after the router, each reading
+// its activation quantized once for the call (the producer's sidecar or one quantize launch), so the stage needs no combine or
+// shared-expert launches of its own.
 public sealed unsafe partial class CudaBackend
 {
     /// <summary>Largest dynamic shared memory a fused kernel takes without an opt-in attribute.</summary>
@@ -36,6 +37,9 @@ public sealed unsafe partial class CudaBackend
                 || sd.Shape[1] != sharedInter || sharedInter % 32 != 0 || sharedInter % sd.DType.BlockElementCount != 0) return false;
             if (experts.SharedGateScore is { } score && (score.DType != DType.F32 || score.ElementCount != hidden)) return false;
         }
+        // RunFused always hands both kernels the activation already quantized, so they take no shared memory. The bound is that of the
+        // kernels' own per-block quantize, kept as the A/B seam a caller of the launch wrappers without the quantized rows takes; at the
+        // shapes the fused stage serves it is far from binding.
         return CudaKernels.MoeFusedSharedBytes((int)hidden) <= MoeFusedMaxSharedBytes
             && CudaKernels.MoeFusedSharedBytes((int)(topk * inter + sharedInter)) <= MoeFusedMaxSharedBytes;
     }

@@ -101,6 +101,13 @@ public sealed partial class Qwen4Model
         return handle;
     }
 
+    /// <summary>The rotary position buffer of a text step after an image on <paramref name="be"/>, as <see cref="PrepareDecodeStep"/> wrote it
+    /// for this step. A layer that reads it while every key is visible must find it: one that does not was skipped by the preparation (its
+    /// cache was not all visible then), and a buffer allocated now would never have been written.</summary>
+    private ulong WrittenRopePos(IBackend be) => _ropePos.TryGetValue(be, out ulong handle)
+        ? handle
+        : throw new InvalidOperationException("A text step after an image reached a layer whose rotary position the step did not write.");
+
     /// <summary>The text positions of the one-token step at row <c>st.Length - 1</c> after an image (all three axes), or null for a plain step.</summary>
     private int[]? StepPositions(Qwen4DecodeState st) => _ropeDelta == 0 ? null : TextPositions(st.Length - 1 + _ropeDelta, 1);
 
