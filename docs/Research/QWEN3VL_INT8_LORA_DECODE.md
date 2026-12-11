@@ -8,16 +8,16 @@ The packed INT8 decoder (ComfyUI `int8_tensorwise`, ConvRot group 256, a scale p
 
 | Case | Prefill relRMS against the CPU | Decode relRMS against the CPU |
 |---|---|---|
-| No adapter | 1.1e-2 | 1.0e-2 |
-| Adapter on one projection kind (all layers) | 1.2e-2 to 1.2e-2 | 1.1e-2 to 1.2e-2 |
-| Adapter on any three kinds | 1.1e-2 to 1.2e-2 | 1.1e-2 to 1.2e-2 |
-| Adapter on all four kinds, one layer | 1.1e-2 | 1.0e-2 to 1.1e-2 |
-| Adapter on all four kinds, three layers | 1.1e-2 | 1.2e-2 |
-| **Adapter on all four kinds, four layers** | 1.0e-2 | **1.35** |
+| No adapter | 1.12e-2 | 1.03e-2 |
+| Adapter on one projection kind, all layers (q, k, v or o) | 1.18e-2 to 1.22e-2 | 1.03e-2 to 1.16e-2 |
+| Adapter on two or three kinds, all layers (every subset tried) | 1.07e-2 to 1.24e-2 | 1.07e-2 to 1.24e-2 |
+| Adapter on all four kinds, one layer | 1.06e-2 to 1.12e-2 | 1.03e-2 to 1.13e-2 |
+| Adapter on all four kinds, three layers | 1.14e-2 | 1.18e-2 |
+| **Adapter on all four kinds, four layers** | 1.03e-2 | **1.35** |
 
 Preloading the factors makes no difference. A dense F32 adjunct agrees with the CPU at one and twelve rows (1e-7).
 
-## Trace of the failing decode step
+## Trace of the failing decode step (the k and v outputs of layer 0 share a device pointer)
 
 Each adjunct call's output device pointer, read just before its Accumulate (`CudaBackend.LinearImpl`, traced build, not committed). Decode step, layer 0 of the all-four case:
 
