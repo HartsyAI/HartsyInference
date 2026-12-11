@@ -1,3 +1,4 @@
+using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Tests.Parity;
@@ -108,6 +109,47 @@ public sealed class Qwen4StepGraphCudaTests
         }
         Assert.True(graphed.StepGraphReplays > replays, "no step after the roll-back replayed a graph");
         Assert.True(graphed.DeviceNgramSteps > 0, "the n-gram layer did not run on the device");
+    }
+
+    // A setting the captured kernels depend on changes between two steps: numerics.ssmScanStaged=false moves the fused Gated DeltaNet step
+    // to the composed ops on the row-per-warp scan, whose sums differ from the staged scan's (SsmGatedDeltaStepRowWarpGpuTests). The graph
+    // captured under the old value must not replay: the segment warms up on the new kernels and captures again, and every step gives the
+    // eager steps' bits under the new value.
+    // The collection runs alone, so the process-wide knob reaches no other test.
+    [CudaFact]
+    public void GraphSteps_AfterASettingChanges_CaptureAgain_AndMatchEagerSteps_BitForBit()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, steps = 6;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        Random rng = new(11);
+        int[] ids = new int[prompt + 2 * steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        for (int t = prompt; t < prompt + steps; t++)
+            Assert.True(eager.Advance(se, [ids[t]], null).AsSpan().SequenceEqual(graphed.Advance(sg, [ids[t]], null)), $"before the change, position {t}");
+        Assert.True(graphed.StepGraphReplays > 0, "no step replayed before the change; the case is not exercised");
+        long captures = graphed.StepGraphStats.Captures, replays = graphed.StepGraphReplays;
+        try
+        {
+            KnobStore.Set(EngineKnobs.SsmScanStaged, false);
+            for (int t = prompt + steps; t < ids.Length; t++)
+            {
+                float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+                Assert.True(want.AsSpan().SequenceEqual(got), $"after the change, the step at position {t} differs between the graph and the eager step");
+            }
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.SsmScanStaged);
+        }
+        Assert.True(graphed.StepGraphStats.Captures > captures, "the change did not capture the step again");
+        Assert.True(graphed.StepGraphReplays > replays, "no step after the change replayed a graph");
     }
 
     private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays, int pleLayer = -1)
