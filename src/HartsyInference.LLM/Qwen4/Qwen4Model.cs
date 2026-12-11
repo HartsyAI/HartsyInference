@@ -1002,9 +1002,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
-                if (ple is not null && T > 1)
+                // A device stage takes this path for a decode row too: the host path's first use after a prefill cost a step about 30 ms
+                // (step 1 at 8k: 50 ms against 16 here; later steps 15.5 either way).
+                if (ple is not null && (T > 1 || !be.Device.IsCpu))
                 {
-                    // Many rows: the table reads on the host, everything after them on the stage's backend; the stream stays there.
+                    // The table reads on the host, everything after them on the stage's backend; the stream stays there.
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     if (boundary) x = MoveStream(x, T);
                     float[] emb = ple.Embeddings(all, start, T, be);
