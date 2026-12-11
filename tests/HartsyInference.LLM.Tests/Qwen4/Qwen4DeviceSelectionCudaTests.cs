@@ -47,6 +47,8 @@ public sealed class Qwen4DeviceSelectionCudaTests
         _ = plan;
         KnobStore.Set(EngineKnobs.SdpaNoTf32, true);
         KnobStore.Set(EngineKnobs.NoTf32, true);
+        // The per-row F32 row (F.10): the F16 block row is compared with it in Cuda_TheBlockRow_MatchesThePerRowRow.
+        KnobStore.Set(EngineKnobs.PagedPrefillF16, false);
         try
         {
             using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
@@ -74,7 +76,38 @@ public sealed class Qwen4DeviceSelectionCudaTests
         {
             KnobStore.Set(EngineKnobs.SdpaNoTf32, false);
             KnobStore.Set(EngineKnobs.NoTf32, false);
+            KnobStore.Clear(EngineKnobs.PagedPrefillF16);
         }
+    }
+
+    /// <summary>The F16 block row (F.11) inside the model against the per-row F32 row (F.10), both on the device route, every hidden value
+    /// within 1e-2 of the largest (fixed before the run: F.11 rounds queries, keys, values and probabilities to F16). Plans: a prefill
+    /// that crosses the budget mid-pass, uneven passes whose rows are not a multiple of 16 (a short last block, a pass under 16 rows that
+    /// F.10 keeps), single steps after a long prefill, and a pass that starts just under the budget.</summary>
+    [CudaTheory]
+    [InlineData("crossing", new[] { 200 })]
+    [InlineData("uneven", new[] { 70, 37, 9, 1, 1, 51 })]
+    [InlineData("near-budget", new[] { 60, 5, 1, 1, 130 })]
+    public void Cuda_TheBlockRow_MatchesThePerRowRow(string plan, int[] chunks)
+    {
+        _ = plan;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        if (!backend.PagedPrefillServedForTest(256, 8)) return;
+        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, Layers, budget: 64);
+        model.HostSelection = false;
+        int[] ids = Ids(model, chunks.Sum());
+        float[] block = Run(model, ids, chunks), perRow;
+        KnobStore.Set(EngineKnobs.PagedPrefillF16, false);
+        try
+        {
+            perRow = Run(model, ids, chunks);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.PagedPrefillF16);
+        }
+        float worst = MaxRelative(perRow, block);
+        Assert.True(worst <= 1e-2f, $"block row against per-row row: {worst} of the largest value");
     }
 
     /// <summary>A context whose attention caches the card cannot hold beside the load is refused by name, with the numbers, before anything
