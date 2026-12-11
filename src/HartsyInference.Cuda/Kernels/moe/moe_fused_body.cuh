@@ -90,13 +90,10 @@ extern "C" __global__ void FUSED_NAME(moe_fused_gateup)(
     const unsigned char* __restrict__ sharedGateW,
     const unsigned char* __restrict__ sharedUpW,
     const float* __restrict__ sharedGateScoreW,
-    int sharedFmt, int N, int Ns, int K, int topk, int tokens, int numExperts, int gelu)
+    int sharedFmt, int N, int Ns, int K, int topk, int tokens, int numExperts, int gelu,
+    const signed char* __restrict__ xqIn, const float* __restrict__ xdIn, const float* __restrict__ xsIn)
 {
     extern __shared__ __align__(16) unsigned char smem[];
-    signed char* xq = (signed char*)smem;
-    float* xd = (float*)(smem + ((K + 15) & ~15));
-    float* xs = xd + K / 32;
-
     const int lane = threadIdx.x;
     const int row = blockIdx.y;
     const int routedRows = tokens * topk;
@@ -104,8 +101,22 @@ extern "C" __global__ void FUSED_NAME(moe_fused_gateup)(
     const int token = shared ? row - routedRows : row / topk;
     const float* xr = x + (size_t)token * K;
 
-    fused_quantize_q8_1(xr, K, xq, xd, xs);
-    __syncthreads();
+    // The activation quantized once for the call (xqIn: the quantize_activation_q8_1_f32 rows, the same bytes), else here per block.
+    const signed char* xq;
+    const float* xd;
+    const float* xs;
+    if (xqIn != nullptr) {
+        xq = xqIn + (size_t)token * K;
+        xd = xdIn + (size_t)token * (K / 32);
+        xs = xsIn + (size_t)token * (K / 32);
+    } else {
+        signed char* q = (signed char*)smem;
+        float* d = (float*)(smem + ((K + 15) & ~15));
+        float* m = d + K / 32;
+        fused_quantize_q8_1(xr, K, q, d, m);
+        __syncthreads();
+        xq = q; xd = d; xs = m;
+    }
 
     // The shared-gate logit, once per token, in F32 from the unquantized activation.
     if (shared && sharedGateScoreW != nullptr && blockIdx.x == 0 && threadIdx.y == 0) {
@@ -166,21 +177,36 @@ extern "C" __global__ void FUSED_NAME(moe_fused_down)(
     long long expertStride,
     const unsigned long long* __restrict__ rowPtrs,
     const unsigned char* __restrict__ sharedDownW,
-    int sharedFmt, int H, int N, int Ns, int topk, int tokens, int numExperts)
+    int sharedFmt, int H, int N, int Ns, int topk, int tokens, int numExperts,
+    const signed char* __restrict__ actQ, const float* __restrict__ actD, const float* __restrict__ actS)
 {
     extern __shared__ __align__(16) unsigned char smem[];
     const int t = blockIdx.y;
     const bool hasShared = sharedDownW != nullptr;
     const int len = topk * N + (hasShared ? Ns : 0);
-    signed char* xq = (signed char*)smem;
-    float* xd = (float*)(smem + ((len + 15) & ~15));
-    float* xs = xd + len / 32;
-
-    // The token's routed rows are contiguous in act, then its shared row; quantized into one Q8_1 run in that order.
-    fused_quantize_q8_1(act + (size_t)t * topk * N, topk * N, xq, xd, xs);
-    if (hasShared)
-        fused_quantize_q8_1(act + (size_t)tokens * topk * N + (size_t)t * Ns, Ns, xq + topk * N, xd + topk * N / 32, xs + topk * N / 32);
-    __syncthreads();
+    // The token's routed rows (q) and its shared row (sq), Q8_1: from the whole act quantized once for the call (actQ: the same bytes per
+    // 32-block), else quantized here per block into one run in that order.
+    const signed char* xq;
+    const float* xd;
+    const float* xs;
+    const signed char* sq;
+    const float* sd;
+    const float* ss;
+    if (actQ != nullptr) {
+        const size_t r = (size_t)t * topk * N, sh = (size_t)tokens * topk * N + (size_t)t * Ns;
+        xq = actQ + r; xd = actD + r / 32; xs = actS + r / 32;
+        sq = actQ + sh; sd = actD + sh / 32; ss = actS + sh / 32;
+    } else {
+        signed char* q = (signed char*)smem;
+        float* d = (float*)(smem + ((len + 15) & ~15));
+        float* m = d + len / 32;
+        fused_quantize_q8_1(act + (size_t)t * topk * N, topk * N, q, d, m);
+        if (hasShared)
+            fused_quantize_q8_1(act + (size_t)tokens * topk * N + (size_t)t * Ns, Ns, q + topk * N, d + topk * N / 32, m + topk * N / 32);
+        __syncthreads();
+        xq = q; xd = d; xs = m;
+        sq = q + topk * N; sd = d + topk * N / 32; ss = m + topk * N / 32;
+    }
 
     const int lane = threadIdx.x;
     const int h = blockIdx.x * blockDim.y + threadIdx.y;
@@ -189,9 +215,8 @@ extern "C" __global__ void FUSED_NAME(moe_fused_down)(
     float acc = 0.0f;
     if (hasShared) {
         const int q8 = sharedFmt;
-        const int o = topk * N;
         const long long off = (long long)h * (q8 ? fused_q8_0_row_bytes(Ns) : fused_row_bytes(Ns));
-        float s = fused_warp_sum(FUSED_NAME(fused_dot)(sharedDownW + off, xq + o, xd + o / 32, xs + o / 32, Ns, q8, lane));
+        float s = fused_warp_sum(FUSED_NAME(fused_dot)(sharedDownW + off, sq, sd, ss, Ns, q8, lane));
         if (gateLogit != nullptr) s *= 1.0f / (1.0f + expf(-gateLogit[t]));
         acc = s;
     }

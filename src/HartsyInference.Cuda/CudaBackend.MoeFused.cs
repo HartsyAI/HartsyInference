@@ -126,7 +126,7 @@ public sealed unsafe partial class CudaBackend
     {
         int inter = (int)experts.Gate[0].Shape[0], hidden = (int)experts.Gate[0].Shape[1];
         int sharedInter = experts.HasShared ? (int)experts.SharedUp!.Shape[0] : 0;
-        ulong pX = 0, pW = 0, pSg = 0, pSu = 0, pSd = 0, pScore = 0, pAct = 0, pLogit = 0, pOut = 0;
+        ulong pX = 0, pW = 0, pSg = 0, pSu = 0, pSd = 0, pScore = 0, pAct = 0, pLogit = 0, pOut = 0, pQuant = 0, pActQuant = 0;
         bool cached = false;
         try
         {
@@ -149,10 +149,28 @@ public sealed unsafe partial class CudaBackend
             DType gateType = experts.Gate[0].DType, downType = experts.Down[0].DType;
             bool sharedUpQ8 = experts.HasShared && experts.SharedUp!.DType != gateType;
             bool sharedDownQ8 = experts.HasShared && experts.SharedDown!.DType != downType;
+            // The activation quantized once (or its producer's Q8_1 sidecar), not by every block of the gate/up launch: the same bytes.
+            ulong pXq, pXd, pXs;
+            if (tokens != 1 || !GpuTransferHelper.TryGetSidecar(x, hidden, out pXq, out pXd, out pXs))
+            {
+                int kblocks = tokens * (hidden / 32);
+                nuint xqBytes = (nuint)(((long)tokens * hidden + 255) & ~255L);
+                nuint xdBytes = (nuint)(((long)kblocks * sizeof(float) + 255) & ~255L);
+                pQuant = GpuTransferHelper.AllocateDevice(xqBytes + 2 * xdBytes);
+                pXq = pQuant;
+                pXd = pQuant + xqBytes;
+                pXs = pQuant + xqBytes + xdBytes;
+                _kernels!.LaunchQuantizeActivationQ8_1(pXq, pXd, pXs, pX, tokens, hidden, _stream.Handle);
+            }
             _kernels!.LaunchMoeFusedGateUp(gateType, pAct, pLogit, pX, gateBase, upBase, ids, stride, rowPtrs, pSg, pSu, pScore, sharedUpQ8, inter,
-                sharedInter, hidden, topk, tokens, experts.Gate.Count, experts.Gelu, _stream.Handle);
+                sharedInter, hidden, topk, tokens, experts.Gate.Count, experts.Gelu, _stream.Handle, pXq, pXd, pXs);
+            // The whole act quantized once (one Q8_1 run over the routed rows, then the shared rows), not by every block of the down launch.
+            int actLength = tokens * (topk * inter + sharedInter);
+            nuint aqBytes = (nuint)((actLength + 255L) & ~255L), adBytes = (nuint)(((long)actLength / 32 * sizeof(float) + 255) & ~255L);
+            pActQuant = GpuTransferHelper.AllocateDevice(aqBytes + 2 * adBytes);
+            _kernels.LaunchQuantizeActivationQ8_1(pActQuant, pActQuant + aqBytes, pActQuant + aqBytes + adBytes, pAct, 1, actLength, _stream.Handle);
             _kernels.LaunchMoeFusedDown(downType, pOut, pAct, pLogit, pW, downBase, ids, downStride, rowPtrs, pSd, sharedDownQ8, hidden, inter,
-                sharedInter, topk, tokens, experts.Down.Count, _stream.Handle);
+                sharedInter, topk, tokens, experts.Down.Count, _stream.Handle, pActQuant, pActQuant + aqBytes, pActQuant + aqBytes + adBytes);
             GpuTransferHelper.CacheActivation(output, pOut, bytes);
             cached = true;
         }
@@ -160,6 +178,8 @@ public sealed unsafe partial class CudaBackend
         {
             if (!cached) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pAct);
+            GpuTransferHelper.FreeDevice(pQuant);
+            GpuTransferHelper.FreeDevice(pActQuant);
             GpuTransferHelper.FreeDevice(pLogit);
             GpuTransferHelper.FreeDevice(pScore);
             GpuTransferHelper.FreeDevice(pSd);
