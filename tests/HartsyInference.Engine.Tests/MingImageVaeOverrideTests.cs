@@ -5,6 +5,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests;
@@ -55,6 +56,17 @@ public sealed class MingImageVaeOverrideTests : IDisposable
         string flat = Write(Path.Combine("VAE", MingImageManifest.Vae.FileName), new byte[] { 1, 2, 3 });
 
         Assert.Equal(flat, ModelDownloader.TargetPath(SideModels.MingImageVae));
+    }
+
+    /// <summary>The Linux layout that failed on the GPU box: the store holds VAE/ (the other VAEs) and the Ming VAE flat in vae/. The
+    /// case-insensitive lookup keeps VAE/ and never reached vae/. Runs only where folders can differ in case.</summary>
+    [CaseSensitiveFact]
+    public void PinnedVae_FindsTheFlatFileInALowercaseFolderBesideAnUppercaseOne()
+    {
+        Write(Path.Combine("VAE", "QwenImage", "qwen_image_vae.safetensors"), new byte[] { 9 });
+        string lower = Write(Path.Combine("vae", MingImageManifest.Vae.FileName), new byte[] { 1, 2, 3 });
+
+        Assert.Equal(Path.GetFullPath(lower), Path.GetFullPath(ModelDownloader.TargetPath(SideModels.MingImageVae)));
     }
 
     [Fact]
