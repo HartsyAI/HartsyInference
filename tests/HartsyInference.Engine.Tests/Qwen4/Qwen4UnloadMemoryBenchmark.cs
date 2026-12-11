@@ -149,13 +149,14 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
     {
         StringBuilder sb = new(header);
         sb.AppendLine();
-        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads");
+        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies");
         foreach (Snapshot r in records)
         {
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"{r.Label,-15}| {r.RssKb >> 10,7} | {r.RssAnonKb >> 10,8} | {r.RssFileKb >> 10,8} | {r.RssShmemKb >> 10,8} | {r.VmLckKb >> 10,7} | "
                 + $"{r.GcHeapBytes >> 20,8} | {r.GcCommittedBytes >> 20,9} | {r.MallocUsedBytes >> 20,11} | {r.MallocFreeBytes >> 20,11} | {r.MallocMappedBytes >> 20,7} | "
-                + $"{r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,11} | {r.CgroupAnonBytes >> 20,7} | {r.CgroupFileBytes >> 20,7} | {r.Threads}");
+                + $"{r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,11} | {r.CgroupAnonBytes >> 20,7} | {r.CgroupFileBytes >> 20,7} | {r.Threads,7} | "
+                + $"{r.NativeBufferBytes >> 20,10} | {r.MappedBytes >> 20,4} | {r.HostCopyBytes >> 20,11}");
         }
         foreach (Snapshot r in records)
         {
@@ -172,10 +173,11 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
 
     private sealed record Snapshot(string Label, long RssKb, long RssAnonKb, long RssFileKb, long RssShmemKb, long VmLckKb, long GcHeapBytes,
         long GcCommittedBytes, long MallocUsedBytes, long MallocFreeBytes, long MallocMappedBytes, long EnginePinnedBytes, long MemAvailableKb,
-        long CgroupAnonBytes, long CgroupFileBytes, int Threads, IReadOnlyList<Mapping> Top, string Kinds, string ThreadNames)
+        long CgroupAnonBytes, long CgroupFileBytes, int Threads, long NativeBufferBytes, long MappedBytes, long HostCopyBytes, IReadOnlyList<Mapping> Top,
+        string Kinds, string ThreadNames)
     {
         /// <summary>One line for the progress log.</summary>
-        public string Brief() => $"{Label}: rss {RssKb >> 10} anon {RssAnonKb >> 10} file {RssFileKb >> 10} MB";
+        public string Brief() => $"{Label}: rss {RssKb >> 10} anon {RssAnonKb >> 10} file {RssFileKb >> 10} native {NativeBufferBytes >> 20} mmap {MappedBytes >> 20} MB";
 
         public static Snapshot Take(string label)
         {
@@ -188,7 +190,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             return new Snapshot(label, rssKb, status.TryGetValue("RssAnon", out long anon) ? anon : smapsAnonKb, status.TryGetValue("RssFile", out long file) ? file : smapsRssKb - smapsAnonKb, status.GetValueOrDefault("RssShmem"),
                 status.GetValueOrDefault("VmLck"), GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes, used, free, mapped,
                 PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"), cgroup.GetValueOrDefault("file"),
-                self.Threads.Count, top, kinds, ReadThreadNames());
+                self.Threads.Count, NativeBuffer.LiveBytes, MmapHandle.LiveMappedBytes, StreamedWeightHostCopies.ProcessBytesHeld, top, kinds, ReadThreadNames());
         }
 
         private static Dictionary<string, long> ReadKeyed(string file)

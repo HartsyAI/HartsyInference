@@ -17,7 +17,12 @@ public sealed unsafe class NativeBuffer : IDisposable
 
     private static readonly Action<nint, nuint> ClearRange = static (start, length) => NativeMemory.Clear((void*)start, length);
 
+    private static long _liveBytes;
+
     private nint _pointer;
+
+    /// <summary>Bytes held by every <see cref="NativeBuffer"/> not yet freed, process-wide; a model unload must bring it back to where it was.</summary>
+    public static long LiveBytes => Interlocked.Read(ref _liveBytes);
 
     /// <summary>Allocates an aligned block of unmanaged memory, zeroed.</summary>
     public NativeBuffer(nuint byteLength, nuint alignment = 64)
@@ -27,6 +32,7 @@ public sealed unsafe class NativeBuffer : IDisposable
         ByteLength = byteLength;
         Alignment = alignment;
         _pointer = (nint)NativeMemory.AlignedAlloc(byteLength, alignment);
+        Interlocked.Add(ref _liveBytes, (long)byteLength);
         Clear((void*)_pointer, byteLength, ClearRange);
         // This managed wrapper is a few dozen bytes — the GC sees no reason to collect it under
         // memory pressure even while it privately owns megabytes of unmanaged host RAM. Without this,
@@ -97,6 +103,7 @@ public sealed unsafe class NativeBuffer : IDisposable
         if (ptr != 0)
         {
             NativeMemory.AlignedFree((void*)ptr);
+            Interlocked.Add(ref _liveBytes, -(long)ByteLength);
             GC.RemoveMemoryPressure((long)ByteLength);
         }
         GC.SuppressFinalize(this);
@@ -108,6 +115,7 @@ public sealed unsafe class NativeBuffer : IDisposable
         if (ptr != 0)
         {
             NativeMemory.AlignedFree((void*)ptr);
+            Interlocked.Add(ref _liveBytes, -(long)ByteLength);
             GC.RemoveMemoryPressure((long)ByteLength);
         }
     }
