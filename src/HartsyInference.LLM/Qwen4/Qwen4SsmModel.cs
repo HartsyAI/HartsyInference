@@ -157,6 +157,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                 for (int i = _marks.Count - 1; i >= 0 && kept == 0; i--)
                 {
                     Qwen4Model.StateMark mark = _marks[i];
+                    // mark.Length <= held holds once the pruning below has run; it stays as a guard.
                     if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids, mark.Length) && _model.TryRollBack(_state, mark))
                         kept = mark.Length;
                 }
@@ -172,11 +173,35 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         if (kept == 0)
         {
             ResetState();
-            SizeState(promptIds.Count, replyTokens);
+            SizeForConversation(promptIds.Count, replyTokens);
         }
         _stateKey = key;
         _markAt = promptIds.Count - MarkLead > kept ? promptIds.Count - MarkLead : -1;
         return kept;
+    }
+
+    /// <summary>Tokens a conversation's caches are sized for beyond its prompt and reply once it is past the load's reserve, so the next
+    /// turns (a reply and a new message each) still fit them and keep reusing the state: 4,096, or a quarter of the prompt when longer.</summary>
+    internal static int GrowthHeadroom(int promptTokens) => Math.Max(4096, promptTokens / 4);
+
+    /// <summary>Sizes a new conversation's state: the load's reserve when the prompt and reply fit it; past it, the prompt and reply with
+    /// <see cref="GrowthHeadroom"/> on top when every stage has the room, else without it.</summary>
+    private void SizeForConversation(int promptTokens, int replyTokens)
+    {
+        if (_model.ContextFor(promptTokens, replyTokens) <= _model.ReservedContextTokens)
+        {
+            SizeState(promptTokens, replyTokens);
+            return;
+        }
+        int reply = Math.Max(replyTokens, Qwen4Model.ReplyAllowance);
+        try
+        {
+            SizeState(promptTokens, (int)Math.Min(int.MaxValue, (long)reply + GrowthHeadroom(promptTokens)));
+        }
+        catch (InvalidOperationException)
+        {
+            SizeState(promptTokens, replyTokens);
+        }
     }
 
     private static bool StartsWith(IReadOnlyList<int> ids, List<int> prefix, int length)

@@ -678,7 +678,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             ? null : new Qwen4PleDevice(backend, key, _tensors[pp + "value_proj.weight"]);
     }
 
-    private int ConvDim() => 2 * _cfg.LinearNumKeyHeads * _cfg.LinearKeyHeadDim + _cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim;
+    private int ConvDim() => Qwen4Config.DeltaNetConvDim(_cfg.LinearNumKeyHeads, _cfg.LinearKeyHeadDim, _cfg.LinearNumValueHeads, _cfg.LinearValueHeadDim);
 
     private static Tensor Folded(float[] w, int dim)
     {
@@ -704,7 +704,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (_cfg.IsLinear(i))
-                fixedBytes += ((long)(_cfg.LinearConvKernel - 1) * ConvDim() + (long)_cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim * _cfg.LinearKeyHeadDim) * sizeof(float);
+                fixedBytes += _cfg.DeltaNetStateBytes();
             else
                 perToken += (2L * kvWidth + Di + Di / G) * sizeof(float);
             if (_ple.ContainsKey(i)) fixedBytes += (long)(_cfg.PleConvKernel - 1) * _cfg.NgramSize * _D * sizeof(float);

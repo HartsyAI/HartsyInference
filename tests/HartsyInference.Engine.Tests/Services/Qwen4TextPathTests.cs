@@ -428,6 +428,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         ];
 
         Assert.Equal([0L, 100L, 0L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100));
+        // The Gated DeltaNet layers hold the conversation marks; the attention layers their caches, not both.
+        Assert.Equal([7L, 100L, 7L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100, 7));
     }
 
     /// <summary>A qwen4exp-shaped demand: dense and routed-expert bytes, a layer count, and the split-offload capability the reader sets.</summary>
@@ -688,6 +690,29 @@ public sealed class Qwen4TextPathTests : IDisposable
         // Unloading drops the state: AlwaysFreeMemory unloads after the request, and the next load starts over.
         await Ask(same with { AlwaysFreeMemory = true });
         Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+    }
+
+    /// <summary><c>vram.textPrefixReuse=false</c> prefills every prompt in full: the follow-up reuses nothing, and on again it reuses.</summary>
+    [Qwen4TinyFact]
+    public async Task PrefixReuseOff_PrefillsEveryPromptInFull()
+    {
+        string path = WriteTokenizedTiny();
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        using InferenceEngine engine = new("cpu");
+        const string Opening = "first question about apples, pears, plums, cherries and the other fruits of the orchard in the valley";
+        TextRequest first = Chat("cpu", Opening), second = Chat("cpu", Opening, "and then what?");
+        KnobStore.Set(EngineKnobs.TextPrefixReuse, false);
+        try
+        {
+            await engine.Text.GenerateAsync(spec, first);
+            Assert.Equal(0, (await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextPrefixReuse);
+        }
+        await engine.Text.GenerateAsync(spec, first);
+        Assert.True((await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens > 0);
     }
 
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>

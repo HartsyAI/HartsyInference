@@ -805,8 +805,8 @@ public sealed partial class TextService : ITextService, IDisposable
         string arch = Qwen4GgufArchitecture;
         int valueHeads = (int)m.GetInteger($"{arch}.ssm.time_step_rank"), inner = (int)m.GetInteger($"{arch}.ssm.inner_size");
         int keyDim = (int)m.GetInteger($"{arch}.ssm.state_size"), keyHeads = (int)m.GetInteger($"{arch}.ssm.group_count");
-        return Qwen4Model.MarksKept * Qwen4Config.DeltaNetStateBytes((int)m.GetInteger($"{arch}.ssm.conv_kernel"), 2 * keyHeads * keyDim + inner,
-            valueHeads, inner / Math.Max(1, valueHeads), keyDim);
+        return Qwen4Model.MarksKept * Qwen4Config.DeltaNetStateBytes((int)m.GetInteger($"{arch}.ssm.conv_kernel"), keyHeads, keyDim,
+            valueHeads, inner / Math.Max(1, valueHeads));
     }
 
     /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>

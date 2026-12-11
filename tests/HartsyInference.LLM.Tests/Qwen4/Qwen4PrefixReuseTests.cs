@@ -44,6 +44,23 @@ public sealed class Qwen4PrefixReuseTests
         Assert.Equal(want, got);
     }
 
+    /// <summary>A conversation that outgrows the load's reserve is sized with headroom, so its next turns (a 300-token reply and a 900-token
+    /// message each) still fit the caches it has and keep reusing the state, where an exact fit would be outgrown on the next turn.</summary>
+    [Fact]
+    public void Cpu_AConversationPastTheReserve_KeepsRoomForItsNextTurns()
+    {
+        using IBackend cpu = new CpuBackend();
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(ModelDir, "config.json"))).NumLayers;
+        using Qwen4Model model = Qwen4Model.Load(ModelDir, HartsyInference.LLM.Transformer.LlmPlacement.Single(cpu, layers),
+            new Qwen4LoadOptions { ReservedContextTokens = 8192 });
+        const int Prompt = 9000, Reply = 300;
+        int exact = model.ContextFor(Prompt, Reply);
+        int sized = model.ContextFor(Prompt, Math.Max(Reply, Qwen4Model.ReplyAllowance) + Qwen4SsmModel.GrowthHeadroom(Prompt));
+        Assert.True(model.ContextFor(Prompt + Reply + 900, Reply) > exact, "the exact fit already holds the next turn; the case is not exercised");
+        for (int turn = 1; turn <= 4; turn++)
+            Assert.True(model.ContextFor(Prompt + turn * (Reply + 900), Reply) <= sized, $"turn {turn + 1} outgrows the {sized}-token caches");
+    }
+
     /// <summary>The indexer went live during the reply: its waiting rows are gone, so the state cannot go back to the mark and is left as it was.</summary>
     [Fact]
     public void Cpu_AnIndexerThatWentLiveAfterTheMark_RefusesToGoBack()

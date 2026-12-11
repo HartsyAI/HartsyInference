@@ -35,8 +35,7 @@ public sealed partial class Qwen4Model
         int linear = 0;
         for (int i = start; i < end; i++)
             if (_cfg.IsLinear(i)) linear++;
-        return (long)MarksKept * linear * Qwen4Config.DeltaNetStateBytes(_cfg.LinearConvKernel, ConvDim(), _cfg.LinearNumValueHeads,
-            _cfg.LinearValueHeadDim, _cfg.LinearKeyHeadDim);
+        return (long)MarksKept * linear * _cfg.DeltaNetStateBytes();
     }
 
     /// <summary>Copies what <paramref name="st"/> cannot recompute from its rows (see <see cref="StateMark"/>) at its current length.</summary>
