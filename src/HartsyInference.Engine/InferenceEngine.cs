@@ -475,6 +475,29 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>As <see cref="GenerateWithVramCleanup"/>, for work that needs the card to itself: the cached image and video pipelines no request
+    /// holds are disposed first, and a later request builds them again. A pipeline a request still holds keeps its weights on the device, and its
+    /// activations are copied to the host, so a sweep inside <paramref name="generate"/> cannot lose them.</summary>
+    internal T GenerateWithIdlePipelinesReleased<T>(Func<T> generate, CancellationToken cancel)
+    {
+        // The turn comes before the device gate, as in a construction. It keeps a pipeline that is built but not cached yet out of the sweep.
+        using IDisposable turn = AcquireConstructionTurn(cancel);
+        return GenerateWithVramCleanup(() =>
+        {
+            EvictedPipelines idle;
+            lock (_pipelineCacheLock)
+            {
+                idle = RemoveVictims([.. _recipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))],
+                    [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
+            }
+            ReleaseEvicted(idle);
+            if (HasCachedPipelines())
+                _backend?.OffloadActivations(long.MaxValue);
+            turn.Dispose();
+            return generate();
+        });
+    }
+
     /// <summary>An out-of-VRAM failure, alone or as one branch of two concurrent ones (<c>CfgBranchRunner</c>).</summary>
     internal static bool IsOutOfVram(Exception error)
     {
@@ -592,6 +615,9 @@ public sealed class InferenceEngine : IInferenceEngine
         IArchitectureRecipe recipe = ResolveRecipe(spec);
         return recipe.DefaultsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec));
     }
+
+    /// <summary>The recipe registered for <paramref name="spec"/>.</summary>
+    internal IArchitectureRecipe RecipeFor(ModelSpec spec) => ResolveRecipe(spec);
 
     /// <summary>The family id (catalog slug) that <paramref name="spec"/> resolves to, for diagnostics.</summary>
     internal static string FamilyIdFor(ModelSpec spec) => ResolveFamilyId(spec);

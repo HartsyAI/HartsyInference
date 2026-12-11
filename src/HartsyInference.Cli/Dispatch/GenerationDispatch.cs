@@ -1669,6 +1669,14 @@ public static class GenerationDispatch
                 extra[key] = value;
             }
         }
+        if (parameters.GetStringOrNull("prompt-upsampler") is { Length: > 0 } upsampler)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsampler] = upsampler;
+        }
+        if (parameters.GetStringOrNull("prompt-upsampler-precision") is { Length: > 0 } upsamplerPrecision)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsamplerPrecision] = upsamplerPrecision;
+        }
         if (parameters.GetStringOrNull("snapback") is { Length: > 0 } snapback)
         {
             extra[HartsyInference.Engine.Features.RequestExtras.EditSnapback] = snapback;

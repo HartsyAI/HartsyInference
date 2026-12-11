@@ -16,6 +16,10 @@ public static class ImageEndpoints
     {
         app.MapPost("/v1/native/images", async (NativeImageRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
         {
+            if (PromptUpsamplerGate.Confine(req) is IResult refused)
+            {
+                return refused;
+            }
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Image);
             try
             {
@@ -30,6 +34,11 @@ public static class ImageEndpoints
 
         app.MapPost("/v1/native/images/stream", async (NativeImageRequest req, IInferenceEngine engine, InferenceQueue queue, HttpContext ctx, CancellationToken ct) =>
         {
+            if (PromptUpsamplerGate.Confine(req) is IResult refused)
+            {
+                await refused.ExecuteAsync(ctx);
+                return;
+            }
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Image);
             await SseHelpers.RunAsync(ctx, queue, async (writer, jsonOptions) =>
             {

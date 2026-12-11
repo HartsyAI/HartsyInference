@@ -33,7 +33,6 @@ public sealed class Qwen35VlGenerator
         {
             Temperature = 0.4f, TopP = 0.9f, RepetitionPenalty = 1.1f, Seed = 1,
         }, _tok, _model.VocabSize);
-        List<int> history = new();
         int hidden = _model.DModel;
 
         // 1. Encode the image → [1, imgTokens, hidden].
@@ -66,32 +65,63 @@ public sealed class Qwen35VlGenerator
         }
 
         // 4. Prefill on the spliced embeddings, then single-token decode (state carries in the model).
-        HashSet<int> stops = new(_tok.StopIds);
-        System.Text.StringBuilder sb = new();
+        int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
+        (List<int> tokens, bool stopped) = Decode(_model, _tok, _backend, embeds, positions, nextPosition, seqLen, maxTokens, sampler, CancellationToken.None);
+        int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
+        return new VisionGeneration(string.Concat(tokens.Select(token => PieceText(_tok, token, openId, closeId))), stopped)
+        {
+            PromptTokens = seqLen, Tokens = tokens.Count,
+        };
+    }
 
-        _model.ResetState();
-        _model.ReserveContext(seqLen, 0, _backend);
+    /// <summary>Answers a rendered prompt that holds any number of images. <paramref name="ids"/> carries one
+    /// <paramref name="imageTokenId"/> per vision token, filled in order from <paramref name="imageTokens"/> (host F32
+    /// <c>[n, hidden]</c> each, the caller's), whose merged grids are <paramref name="grids"/>. The model is reset first.</summary>
+    public static VisionGeneration Generate(Qwen35Model model, ILlmTokenizer tokenizer, IBackend backend, int[] ids, int imageTokenId,
+        IReadOnlyList<Tensor> imageTokens, ReadOnlySpan<MRopeImageGrid> grids, int maxTokens, SamplerChain sampler, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(tokenizer);
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(ids);
+        ArgumentNullException.ThrowIfNull(imageTokens);
+        ArgumentNullException.ThrowIfNull(sampler);
+        using Tensor embeds = new(new TensorShape(1, ids.Length, model.DModel), DType.F32);
+        model.EmbedLookup(embeds, ids);
+        VisionTokenSplice.Apply(embeds, ids, imageTokenId, imageTokens);
+        int[] positions = MRopePositions.Build(ids, imageTokenId, grids, out int nextPosition);
+        (List<int> tokens, bool stopped) = Decode(model, tokenizer, backend, embeds, positions, nextPosition, ids.Length, maxTokens, sampler, cancel);
+        // Decoded as one run: a character can be split over several tokens.
+        return new VisionGeneration(tokenizer.Decode(tokens), stopped) { PromptTokens = ids.Length, Tokens = tokens.Count };
+    }
+
+    private static (List<int> Tokens, bool StoppedOnToken) Decode(Qwen35Model model, ILlmTokenizer tok, IBackend backend, Tensor embeds, int[] positions,
+        int nextPosition, int seqLen, int maxTokens, SamplerChain sampler, CancellationToken cancel)
+    {
+        List<int> history = new();
+        HashSet<int> stops = new(tok.StopIds);
+
+        model.ResetState();
+        model.ReserveContext(seqLen, 0, backend);
         float[] logits;
         {
-            int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
-            (Tensor cos, Tensor sin) = _model.BuildMultimodalRope(positions, seqLen, 0, seqLen);
+            (Tensor cos, Tensor sin) = model.BuildMultimodalRope(positions, seqLen, 0, seqLen);
             using (cos)
             using (sin)
             {
-                logits = _model.ForwardEmbedsLastLogits(_backend, embeds, seqLen, cos, sin, nextPosition);
+                logits = model.ForwardEmbedsLastLogits(backend, embeds, seqLen, cos, sin, nextPosition);
             }
         }
         int token = sampler.Next(new Span<float>(logits), history);
 
-        int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
         {
-            sb.Append(PieceText(_tok, token, openId, closeId));
+            cancel.ThrowIfCancellationRequested();
             history.Add(token);
-            logits = _model.ForwardLastLogits(_backend, new[] { token });
+            logits = model.ForwardLastLogits(backend, new[] { token });
             token = sampler.Next(new Span<float>(logits), history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
+        return (history, stops.Contains(token));
     }
 
     /// <summary>The text of one generated token. The reasoning markers are control tokens in these templates, and <see cref="ILlmTokenizer.Decode"/> drops
