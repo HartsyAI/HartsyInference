@@ -11,6 +11,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// every weight's rows) against one <see cref="IBackend.Linear"/> per weight, at the Qwen4 Gated DeltaNet and attention widths: the same
 /// bits, for one decode row and for a short verify-shaped block of rows.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection("ProcessPool")]
 public sealed class Qwen4LinearMultiCudaTests
 {
     [CudaTheory]
@@ -83,3 +84,7 @@ public sealed class Qwen4LinearMultiCudaTests
         return q;
     }
 }
+
+// The device pool is one per process: the pool-growth check runs alone, so other classes' allocations cannot count against it.
+[CollectionDefinition("ProcessPool", DisableParallelization = true)]
+public sealed class ProcessPoolCollection;
