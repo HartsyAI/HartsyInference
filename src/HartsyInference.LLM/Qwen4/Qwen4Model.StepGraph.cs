@@ -17,11 +17,18 @@ public sealed partial class Qwen4Model
     private const int InitialRopeRows = 4096;
 
     private readonly Dictionary<IBackend, ulong> _devicePos = new(ReferenceEqualityComparer.Instance);
+    // The rotary position of a text step after an image ({position + 1, position}), which runs ahead of the row index by the image's offset.
+    private readonly Dictionary<IBackend, ulong> _ropePos = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>The running one-token step's rotary offset from its row index (<c>PositionDelta</c>): nonzero only for a text step after an
+    /// image, whose rotation reads <see cref="RopePosFor"/>.</summary>
+    private int _ropeDelta;
     private readonly Dictionary<IBackend, (Tensor Cos, Tensor Sin)> _ropeFull = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<int, StepSegment> _segments = [];
     private readonly HashSet<int> _warmSegments = [];
     private Qwen4DecodeState? _segmentState;
     private bool _segmentNgramDevice;
+    private int _segmentRopeDelta;
     private int _ropeGeneration;
     private readonly StepGraphFailureBudget _captureFailures = new();
     private bool _stepGraphFailed;
@@ -86,11 +93,24 @@ public sealed partial class Qwen4Model
         return handle;
     }
 
-    /// <summary>Before a one-token text step at position <c>st.Length</c>: the position buffers say it, the rotary tables cover it and every
-    /// attention cache that still sees every key has room for the row, so nothing moves while the step runs.</summary>
+    /// <summary>The device buffer holding the rotary position of a text step after an image on <paramref name="be"/>, or 0 when the backend
+    /// keeps positions on the host.</summary>
+    private ulong RopePosFor(IBackend be)
+    {
+        if (!_ropePos.TryGetValue(be, out ulong handle)) _ropePos[be] = handle = be.AllocDevicePos();
+        return handle;
+    }
+
+    /// <summary>The text positions of the one-token step at row <c>st.Length - 1</c> after an image (all three axes), or null for a plain step.</summary>
+    private int[]? StepPositions(Qwen4DecodeState st) => _ropeDelta == 0 ? null : TextPositions(st.Length - 1 + _ropeDelta, 1);
+
+    /// <summary>Before a one-token text step at position <c>st.Length</c>: the position buffers say it (and, after an image, the rotary
+    /// position buffers say it plus the image's offset), the rotary tables cover it and every attention cache that still sees every key has
+    /// room for the row, so nothing moves while the step runs.</summary>
     private void PrepareDecodeStep(Qwen4DecodeState st)
     {
         int p = st.Length;
+        _ropeDelta = st.PositionDelta;
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (_cfg.IsLinear(i)) continue;
@@ -100,12 +120,15 @@ public sealed partial class Qwen4Model
             Qwen4AttentionCache cache = st.Layers[i].Attention!;
             if (!cache.AllVisible(p)) continue;
             cache.EnsureRoomForOne(be);
-            EnsureRopeTable(be, p + 1);
+            EnsureRopeTable(be, p + _ropeDelta + 1);
+            if (_ropeDelta != 0) RopePosFor(be);
         }
         // The n-gram layer's stage reads the position too, though it may hold no attention layer.
         foreach (int layer in _ple.Keys) DevicePosFor(_layerBackends[layer]);
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.WriteDevicePos(handle, p + 1, p);
+        foreach ((IBackend be, ulong handle) in _ropePos)
+            if (handle != 0 && _ropeDelta != 0) be.WriteDevicePos(handle, p + _ropeDelta + 1, p + _ropeDelta);
     }
 
     /// <summary>The resident <c>[rows, head dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
@@ -226,9 +249,11 @@ public sealed partial class Qwen4Model
             ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
             _ngramDeviceStep = PrepareNgramOnDevice(st);
             // A segment captured with the n-gram layer on the other side of the host is not this step's work.
-            if (!ReferenceEquals(_segmentState, st) || _segmentNgramDevice != _ngramDeviceStep) ReleaseStepGraphs();
+            // So is one captured with another rotary offset (an image moved the text positions): it rotates from another buffer.
+            if (!ReferenceEquals(_segmentState, st) || _segmentNgramDevice != _ngramDeviceStep || _segmentRopeDelta != _ropeDelta) ReleaseStepGraphs();
             _segmentState = st;
             _segmentNgramDevice = _ngramDeviceStep;
+            _segmentRopeDelta = _ropeDelta;
             // The first stage gathers the row on the device when it holds the table and no host n-gram layer needs the stream first.
             bool deviceEmbed = DeviceEmbedFor(_layerBackends[0]) && (_ngramDeviceStep || !_ple.ContainsKey(0));
             if (deviceEmbed) _embedBackend!.WriteDeviceTokenId(_embedToken, id);
@@ -368,7 +393,7 @@ public sealed partial class Qwen4Model
         be.LaunchGraph(segment.Graph!);
         StepGraphReplays++;
         for (int i = from; i < to; i++)
-            if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow();
+            if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow(StepPositions(st));
         return segment.Output!;
     }
 
@@ -376,7 +401,7 @@ public sealed partial class Qwen4Model
     private Tensor SegmentEagerly(Qwen4DecodeState st, int from, int to, bool last, float[]? input)
     {
         Tensor x = input is null ? EmbedGatheredOnDevice() : HostMath.Tensor(input, 1, _n, _d);
-        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: !_ngramDeviceStep && _ple.ContainsKey(from));
+        x = RunLayers(st, x, 1, [], st.Length - 1, null, StepPositions(st), from, to, pleDone: !_ngramDeviceStep && _ple.ContainsKey(from));
         if (!last) return x;
         using (x)
         {
@@ -398,7 +423,7 @@ public sealed partial class Qwen4Model
             x = new(new TensorShape(1, _n, _d), DType.F32);
             be.CopyStrided(x, input, StridedCopySpec.Gather(StridedView.Of(input.Shape).Slice(0, 0, 1)));
         }
-        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: !_ngramDeviceStep && _ple.ContainsKey(from));
+        x = RunLayers(st, x, 1, [], st.Length - 1, null, StepPositions(st), from, to, pleDone: !_ngramDeviceStep && _ple.ContainsKey(from));
         if (!last) return x;
         using (x)
         {
@@ -460,6 +485,9 @@ public sealed partial class Qwen4Model
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.FreeDevicePos(handle);
         _devicePos.Clear();
+        foreach ((IBackend be, ulong handle) in _ropePos)
+            if (handle != 0) be.FreeDevicePos(handle);
+        _ropePos.Clear();
         if (_embedToken != 0) _embedBackend!.FreeDeviceTokenId(_embedToken);
         _embedToken = 0;
         _embedBackend = null;

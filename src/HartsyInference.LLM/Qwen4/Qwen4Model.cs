@@ -848,20 +848,21 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        _ropeDelta = 0;
+        // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
+        bool textAfterImage = positions is null && st.PositionDelta != 0;
         // After an image the text positions run behind the row index, so they are spelled out on all three axes.
-        if (positions is null && st.PositionDelta != 0) positions = TextPositions(start + st.PositionDelta, T);
+        if (textAfterImage) positions = TextPositions(start + st.PositionDelta, T);
+        bool deviceStep = T == 1 && streams is null && imageRows is null && (positions is null || textAfterImage);
         if (T == 1 && streams is null && imageRows is null)
         {
-            // The step graph and the device position place the row at st.Length; a step an image moved off it runs eagerly at its positions.
-            if (positions is null)
+            // The step graph and the device position place the row at st.Length and rotate it at st.Length plus the image's offset.
+            if (deviceStep)
             {
                 PrepareDecodeStep(st);
                 if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
             }
-            else
-            {
-                StepGraphStats.PositionOffsetSteps++;
-            }
+            if (textAfterImage) StepGraphStats.PositionOffsetSteps++;
             StepGraphStats.EagerSteps++;
         }
         Tensor? x = null;
@@ -869,7 +870,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             st.Ids.AddRange(ids);
             ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
-            _ngramDeviceStep = T == 1 && positions is null && streams is null && imageRows is null && PrepareNgramOnDevice(st);
+            _ngramDeviceStep = deviceStep && PrepareNgramOnDevice(st);
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
                 x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
             Tensor embedded = x;

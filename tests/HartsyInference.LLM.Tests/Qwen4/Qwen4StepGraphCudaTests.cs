@@ -24,6 +24,54 @@ public sealed class Qwen4StepGraphCudaTests
     public void GraphSteps_WithTheNgramLayerOnTheDevice_MatchEagerSteps_BitForBit() =>
         AssertGraphMatchesEager(budget: 0, prompt: 12, steps: 10, expectReplays: true, pleLayer: 1);
 
+    // A prompt whose middle rows share positions, as an image's do: its text steps then rotate behind their row index (PositionDelta).
+    // The captured steps must give the eager steps' bits, and the device route must agree with the host-position route those steps took
+    // before (a step whose caller spells out its positions still takes it); only the decode attention kernel differs between the two.
+    [CudaFact]
+    public void GraphSteps_AfterAnImageOffset_MatchEagerSteps_AndTheRecompute()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, steps = 8;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model host = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        Random rng = new(6);
+        int[] ids = new int[prompt + steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        // Rows 3..8 take one position (a 6-patch image collapsed to one step), so the text after it runs 5 positions behind its row.
+        int[] Positions(int count)
+        {
+            int[] p = new int[3 * count];
+            for (int t = 0; t < count; t++)
+            {
+                int pos = t < 3 ? t : t <= 8 ? 3 : t - 5;
+                p[t] = p[count + t] = p[2 * count + t] = pos;
+            }
+            return p;
+        }
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState(), sh = host.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null, positions: Positions(prompt)),
+            graphed.Advance(sg, ids[..prompt], null, positions: Positions(prompt)));
+        host.Advance(sh, ids[..prompt], null, positions: Positions(prompt));
+        int d = eager.Config.HiddenSize;
+        float worst = 0;
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+            float[] reference = host.Advance(sh, [ids[t]], null, positions: [t - 5, t - 5, t - 5]);
+            for (int c = 0; c < d; c++) worst = MathF.Max(worst, MathF.Abs(want[c] - reference[c]));
+        }
+        Assert.True(graphed.StepGraphReplays > 0, "no step replayed from a graph");
+        Assert.Equal(0, graphed.StepGraphStats.PositionOffsetSteps);
+        Assert.True(host.StepGraphStats.PositionOffsetSteps == 0 && eager.StepGraphStats.EagerSteps >= steps, "the routes were not the ones compared");
+        // The attention kernels agree within 2e-5 per output (Qwen4DeviceDecodeAttentionCudaTests); four layers deep, 1e-4.
+        Assert.True(worst <= 1e-4f, $"the device route differs from the host-position route by {worst}");
+    }
+
     private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays, int pleLayer = -1)
     {
         bool[] layers = [true, true, true, false];

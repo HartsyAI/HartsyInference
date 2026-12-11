@@ -53,15 +53,19 @@ public sealed partial class Qwen4Model
 
         // A one-token text step while every key is visible reads its position from the device: the rotation, the append and the attention
         // are then the same device work at every position (a captured step replays it).
-        ulong devicePos = T == 1 && positions is null && allVisible ? DevicePosFor(be) : 0;
-        if (devicePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table) && table.Cos.Shape[0] > P)
+        // A text row after an image rotates at its position (the row index plus the image's offset, from its own device buffer).
+        bool textStep = positions is not null && _ropeDelta != 0 && T == 1 && positions[0] == P + _ropeDelta;
+        ulong devicePos = T == 1 && (positions is null || textStep) && allVisible ? DevicePosFor(be) : 0;
+        ulong ropePos = textStep ? RopePosFor(be) : devicePos;
+        if (devicePos != 0 && ropePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table)
+            && table.Cos.Shape[0] > P + (textStep ? _ropeDelta : 0))
         {
             using Tensor qRot1 = qNorm.IntoShape(new TensorShape(1, 1, Hq, hd));
             using (StageProfiler.Begin(be, StageName, "attn.rope_append"))
             {
-                be.Rotary(RotaryCall.DecodeStep(qRot1, table.Cos, table.Sin, R, interleaved: false, devicePos));
-                be.Rotary(RotaryCall.DecodeStep(kNorm, table.Cos, table.Sin, R, interleaved: false, devicePos));
-                cache.AppendAtDevicePosition(be, kNorm, vT, xT, devicePos);
+                be.Rotary(RotaryCall.DecodeStep(qRot1, table.Cos, table.Sin, R, interleaved: false, ropePos));
+                be.Rotary(RotaryCall.DecodeStep(kNorm, table.Cos, table.Sin, R, interleaved: false, ropePos));
+                cache.AppendAtDevicePosition(be, kNorm, vT, xT, devicePos, textStep ? positions : null);
             }
             using Tensor q1 = qRot1.IntoShape(new TensorShape(1, Hq, 1, hd));
             using Tensor ctx1 = new(new TensorShape(1, Hq, 1, hd), DType.F32);
