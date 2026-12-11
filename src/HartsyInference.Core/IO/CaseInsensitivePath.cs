@@ -34,6 +34,61 @@ public static class CaseInsensitivePath
     public static string ResolveDirectory(string root, string relativePath) =>
         Resolve(root, relativePath, EntryKind.Directory);
 
+    /// <summary>Every directory <paramref name="relativeDirectory"/> names under <paramref name="root"/>, each segment matched ignoring
+    /// case: the spelling as given first when it exists, then each sibling that differs only in case. Unlike <see cref="ResolveDirectory"/>,
+    /// every spelling is returned, even when the first exists, so a caller can look in each folder a case-sensitive store may hold
+    /// (a Linux install can hold both <c>VAE/</c> and <c>vae/</c>). Empty when nothing matches.</summary>
+    public static IReadOnlyList<string> DirectoryCandidates(string root, string relativeDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(relativeDirectory);
+        List<string> current = [root];
+        foreach (string segment in relativeDirectory.Split(_separators, StringSplitOptions.RemoveEmptyEntries))
+        {
+            List<string> next = [];
+            foreach (string directory in current)
+            {
+                foreach (string match in SpellingsOf(directory, segment))
+                {
+                    if (!next.Contains(match, StringComparer.Ordinal))
+                    {
+                        next.Add(match);
+                    }
+                }
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    /// <summary>The directories of <paramref name="directory"/> named <paramref name="name"/> ignoring case, the exact spelling first.</summary>
+    private static List<string> SpellingsOf(string directory, string name)
+    {
+        List<string> spellings = [];
+        if (!Directory.Exists(directory))
+        {
+            return spellings;
+        }
+        try
+        {
+            foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
+            {
+                string entryName = Path.GetFileName(entry);
+                if (string.Equals(entryName, name, StringComparison.OrdinalIgnoreCase) && Directory.Exists(entry))
+                {
+                    spellings.Add(Path.Combine(directory, entryName));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logs.Debug($"[Paths] Could not list '{directory}' to match '{name}' ignoring case: {ex.Message}");
+        }
+        spellings.Sort((a, b) => string.Equals(Path.GetFileName(a), name, StringComparison.Ordinal) ? -1
+            : string.Equals(Path.GetFileName(b), name, StringComparison.Ordinal) ? 1 : StringComparer.Ordinal.Compare(a, b));
+        return spellings;
+    }
+
     /// <summary>The file or directory at <paramref name="relativePath"/> under <paramref name="root"/>, for a caller
     /// that accepts either; the path as spelled when neither matches.</summary>
     public static string ResolveEntry(string root, string relativePath) => Resolve(root, relativePath, EntryKind.Any);
