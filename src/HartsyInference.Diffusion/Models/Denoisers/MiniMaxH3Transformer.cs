@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
@@ -748,14 +749,11 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // The intermediates in flight. Each is disposed at the same point of the op order as before and set to null there,
         // so the catch disposes only what is still owned. h is the caller's: a gated result is handed to Swap (which
         // disposes the h it replaces) only after the local is cleared, so a throw never disposes the stream twice.
-        Tensor? normed = null, modulated = null, branch = null, gated = null;
+        Tensor? modulated = null, branch = null, gated = null;
         try
         {
-            normed = Norm(backend, h, $"{p}.norm1.weight", _config.NormEps, BodyDType);
-            modulated = Modulate(backend, normed, mod[0], mod[1], modIndex,
+            modulated = NormModulate(backend, h, $"{p}.norm1.weight", mod[0], mod[1], modIndex,
                 Optional($"{p}.attn.qkv_proj.weight"));
-            normed.Dispose();
-            normed = null;
             // An override is the whole attention step (the cached Duo path); the route checks above do not apply to it.
             branch = attention.Run is not null ? attention.Run(modulated)
                 : attention.SparseSession is not null
@@ -771,11 +769,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             gated = null;
             Swap(ref h, gatedAttn);
 
-            normed = Norm(backend, h, $"{p}.norm2.weight", _config.NormEps, BodyDType);
-            modulated = Modulate(backend, normed, mod[3], mod[4], modIndex,
+            modulated = NormModulate(backend, h, $"{p}.norm2.weight", mod[3], mod[4], modIndex,
                 Optional($"{p}.mlp.fc1.weight"));
-            normed.Dispose();
-            normed = null;
             branch = seq > chunkRows ? MlpChunked(backend, modulated, $"{p}.mlp", chunkRows)
                 : Mlp(backend, modulated, $"{p}.mlp");
             modulated.Dispose();
@@ -789,7 +784,6 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         catch
         {
-            normed?.Dispose();
             modulated?.Dispose();
             branch?.Dispose();
             gated?.Dispose();
@@ -1369,6 +1363,51 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
     }
 
+    /// <summary>A block's pre-branch <c>rmsnorm(h)·w</c> then <c>·(1+scale) + shift</c>, in the body dtype; see <see cref="NormThenModulate"/>.</summary>
+    private Tensor NormModulate(IBackend backend, Tensor h, string normWeightKey, Tensor shift, Tensor scale, Tensor modIndex,
+        Tensor? consumerWeight) =>
+        NormThenModulate(backend, h, Require(normWeightKey), _config.NormEps, BodyDType, shift, scale, modIndex, consumerWeight,
+            EngineKnobs.H3NormModulateFusion.Value);
+
+    /// <summary>The RMS norm and adaLN modulate in front of a block branch. With <paramref name="fuse"/> on an F32 stream, one
+    /// <see cref="IBackend.NormModulate"/> launch computes both and the normed tensor never exists. The pair stays two launches
+    /// when the consumer takes the fp8 emit (<see cref="TakesFp8Emit"/>), which has no norm variant, or off the F32 stream, or
+    /// with <paramref name="fuse"/> off (<c>numerics.h3NormModulateFusion=false</c>, the A/B control).</summary>
+    internal static Tensor NormThenModulate(IBackend backend, Tensor h, Tensor normWeight, float eps, DType bodyDType,
+        Tensor shift, Tensor scale, Tensor modIndex, Tensor? consumerWeight, bool fuse)
+    {
+        if (!fuse || h.DType != DType.F32 || bodyDType != DType.F32 || TakesFp8Emit(consumerWeight, bodyDType))
+        {
+            Tensor normed = new Tensor(h.Shape, bodyDType);
+            try
+            {
+                backend.RmsNorm(normed, h, normWeight, eps);
+                return Modulate(backend, normed, shift, scale, modIndex, consumerWeight);
+            }
+            finally
+            {
+                normed.Dispose();
+            }
+        }
+        Tensor outT = new Tensor(h.Shape, bodyDType);
+        try
+        {
+            backend.NormModulate(NormModulateCall.Rows(outT, h, NormKind.RmsNorm, eps).WithAffine(normWeight, null)
+                .WithModulation(ModulationSpec.RowIndexed(h, scale, shift, modIndex, ScaleMode.OnePlus)));
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>True when <see cref="Modulate"/> tries the e4m3 emit: the consumer is an fp8 Linear with a static activation
+    /// scale and the activation is F32.</summary>
+    private static bool TakesFp8Emit([NotNullWhen(true)] Tensor? consumerWeight, DType activation) =>
+        consumerWeight is not null && consumerWeight.DType.IsFp8 && consumerWeight.Fp8InputScaleFactor > 0f && activation == DType.F32;
+
     /// <summary>Per-token <c>out = h*(1+scale) + shift</c>. The modulation table is indexed per token inside the
     /// kernel, so nothing is materialized at <c>[seq, hidden]</c> and the table stays F32 whatever the stream's dtype.</summary>
     private static Tensor Modulate(IBackend backend, Tensor h, Tensor shift, Tensor scale, Tensor modIndex,
@@ -1377,8 +1416,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // The modulated tensor's only reader is the fp8 Linear right after it, so when that Linear carries a
         // static activation scale the producer can write e4m3 directly and the F32 form never exists. Saves a
         // full-width write plus the quantize kernel's full-width read at each site.
-        if (consumerWeight is not null && consumerWeight.DType.IsFp8 && consumerWeight.Fp8InputScaleFactor > 0f
-            && h.DType == DType.F32)
+        if (TakesFp8Emit(consumerWeight, h.DType))
         {
             Tensor fp8 = new Tensor(h.Shape, DType.F8E4M3) { Fp8ScaleFactor = consumerWeight.Fp8InputScaleFactor };
             bool written;
