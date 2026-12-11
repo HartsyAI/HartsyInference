@@ -1,0 +1,73 @@
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Requests;
+using Xunit;
+
+namespace HartsyInference.Engine.Tests.Services;
+
+/// <summary>The process-wide host-memory counters this class reads; its tests run alone so no other test moves them.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class HostMemoryCountersCollection
+{
+    public const string Name = "HostMemoryCounters";
+}
+
+/// <summary>A text unload gives back every host allocation the Qwen4 trunk owned: after load, answer and unload through the text service, the
+/// live native-buffer bytes, the mapped checkpoint bytes and the streamed host copies are where they were before the load. The first cycle
+/// warms what a process keeps once (static tables), so the second is compared against the state after the first.</summary>
+[Collection(HostMemoryCountersCollection.Name)]
+public sealed class Qwen4UnloadReleaseTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "hartsy-qwen4-unload-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Fact]
+    public async Task LoadAnswerUnload_OnTheCpu_ReturnsHostCountersToBaseline()
+    {
+        if (!File.Exists(Qwen4TextPathTests.TinyGgufPath()))
+        {
+            Assert.Fail("tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is missing; it is part of the repository.");
+        }
+        string path = Qwen4TextPathTests.WriteTokenizedTiny(_root);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        long mappedBefore = MmapHandle.LiveMappedBytes;
+
+        await Answer(engine, spec);
+        Assert.True(engine.Text.Unload(), "the first unload freed nothing");
+        Assert.Equal(mappedBefore, MmapHandle.LiveMappedBytes);
+        Counters warm = Counters.Read();
+
+        await Answer(engine, spec);
+        Counters loaded = Counters.Read();
+        Assert.True(loaded.Mapped > warm.Mapped, "the loaded checkpoint is not counted as mapped, so the check below has no power");
+        Assert.True(loaded.Native > warm.Native, "the loaded trunk holds no counted native buffers, so the check below has no power");
+        Assert.True(engine.Text.Unload(), "the second unload freed nothing");
+        Counters unloaded = Counters.Read();
+
+        Assert.Equal(warm.Mapped, unloaded.Mapped);
+        Assert.Equal(warm.Native, unloaded.Native);
+        Assert.Equal(warm.HostCopies, unloaded.HostCopies);
+    }
+
+    private static async Task Answer(InferenceEngine engine, ModelSpec spec)
+    {
+        TextResult result = await engine.Text.GenerateAsync(spec, new TextRequest
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 2,
+        });
+        Assert.True(result.CompletionTokens >= 1, "the trunk produced no reply token");
+    }
+
+    private readonly record struct Counters(long Native, long Mapped, long HostCopies)
+    {
+        public static Counters Read() => new(NativeBuffer.LiveBytes, MmapHandle.LiveMappedBytes, StreamedWeightHostCopies.ProcessBytesHeld);
+    }
+}

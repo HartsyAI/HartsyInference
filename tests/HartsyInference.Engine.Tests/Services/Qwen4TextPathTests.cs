@@ -899,7 +899,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     /// <summary>The tiny F32 qwen4exp GGUF the LLM tests use. It has no tokenizer, so the test writes a copy with one (<see cref="WriteTokenizedTiny"/>).</summary>
-    private static string TinyGgufPath()
+    internal static string TinyGgufPath()
     {
         string? dir = AppContext.BaseDirectory;
         while (dir is not null)
@@ -915,10 +915,13 @@ public sealed class Qwen4TextPathTests : IDisposable
     /// are the real Qwen4 ones. The token embedding and lm_head are widened to <see cref="Vocab"/> rows with small deterministic values, so the chat
     /// template's ids index real rows. The reply is not checked for content, only that the path runs.</summary>
     /// <param name="withMrope">Adds <c>rope.dimension_sections</c> over the tiny trunk's two rotary pairs, which an image prompt needs.</param>
-    private string WriteTokenizedTiny(bool withMrope = false)
+    private string WriteTokenizedTiny(bool withMrope = false) => WriteTokenizedTiny(_root, withMrope);
+
+    /// <summary>As <see cref="WriteTokenizedTiny(bool)"/>, into <paramref name="root"/>, for other test classes.</summary>
+    internal static string WriteTokenizedTiny(string root, bool withMrope = false)
     {
-        Directory.CreateDirectory(_root);
-        string path = Path.Combine(_root, "tiny_qwen4exp_tokenized_f32.gguf");
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "tiny_qwen4exp_tokenized_f32.gguf");
         // The raw loader, not GgufModelLoader: that one relabels every matrix's shape to [out, in], and writing the relabelled shape back would
         // break the file's own layout.
         using GgufLoader source = new();
