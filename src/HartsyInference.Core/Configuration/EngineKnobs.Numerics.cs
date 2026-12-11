@@ -207,6 +207,12 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> GraphDecode =
         Bool("numerics.graphDecode", false, KnobScope.Runtime, KnobDomain.Numerics, "Opts LLM decode into the captured CUDA-graph step (greedy, non-JSON, dense GQA only) over the eager loop.");
 
+    /// <summary>A/B control for the MiniMax-H3 output heads, which run the final RMS norm and the head's modulate as one NormModulate
+    /// launch per head; 0 runs the shared final norm and the separate modulate ops as before. The fused form differs only in the
+    /// norm's reduction order (F32 rounding level).</summary>
+    public static readonly Knob<bool> H3HeadNormModulate =
+        Bool("numerics.h3HeadNormModulate", true, KnobScope.Runtime, KnobDomain.Numerics, "A/B control: 0 runs the MiniMax-H3 output heads' final RMS norm and modulate as separate launches, as before the fusion.");
+
     /// <summary>Experimental, off by default: a MiniMax-H3 chain conditions each later segment's carried head on the previous
     /// segment's own final video latents instead of VAE-encoding the decoded tail again, which skips that encode and its encoder
     /// upload. A numerics change (the head skips a decode and encode round trip); the soundtrack carry is unchanged.</summary>
