@@ -69,8 +69,10 @@ public sealed partial class Qwen4Model
         return new StateMark { Length = st.Length, PositionDelta = st.PositionDelta, Conv = conv, Recurrent = recurrent, Ple = ple, IndexerLive = live };
     }
 
-    /// <summary>Takes <paramref name="st"/> back to <paramref name="mark"/>, taken on the same state: the copied state goes back in place (so
-    /// a captured step's buffers stay the same), the attention caches drop their rows past the mark, and the ids are cut to its length. False,
+    /// <summary>Takes <paramref name="st"/> back to <paramref name="mark"/>, taken on the same state: the copied state goes back into the
+    /// state's own buffers (<see cref="IBackend.CopyInto"/>, which keeps each buffer's address, so a captured step reads the restored state;
+    /// a whole-tensor <see cref="IBackend.CopyStrided"/> would bind a fresh buffer on CUDA and leave the graph on the freed one), the
+    /// attention caches drop their rows past the mark, and the ids are cut to its length. False,
     /// with nothing changed, when it cannot: the state is shorter than the mark, faulted, or an attention layer's indexer went live after the
     /// mark (its waiting rows are gone) or runs on the host.</summary>
     internal bool TryRollBack(Qwen4DecodeState st, StateMark mark)
@@ -86,8 +88,8 @@ public sealed partial class Qwen4Model
         {
             Qwen4LayerState layer = st.Layers[i];
             IBackend be = _layerBackends[i];
-            if (layer.ConvHistory is { } history && mark.Conv[i] is { } conv) CopyInto(be, history, conv);
-            if (layer.Recurrent is { } state && mark.Recurrent[i] is { } recurrent) CopyInto(be, state, recurrent);
+            if (layer.ConvHistory is { } history && mark.Conv[i] is { } conv) be.CopyInto(history, conv);
+            if (layer.Recurrent is { } state && mark.Recurrent[i] is { } recurrent) be.CopyInto(state, recurrent);
             if (mark.Ple[i] is { } ple)
             {
                 layer.PleGated = ple.Clone();
@@ -100,13 +102,13 @@ public sealed partial class Qwen4Model
         return true;
     }
 
-    /// <summary>A copy of <paramref name="source"/> made on <paramref name="be"/>.</summary>
+    /// <summary>A copy of <paramref name="source"/> made on <paramref name="be"/>, in a buffer of its own.</summary>
     private static Tensor CopyOf(IBackend be, Tensor source)
     {
         Tensor copy = new(source.Shape, source.DType);
         try
         {
-            CopyInto(be, copy, source);
+            be.CopyStrided(copy, source, new StridedCopySpec(StridedView.Of(copy.Shape), StridedView.Of(source.Shape)));
         }
         catch
         {
@@ -115,8 +117,4 @@ public sealed partial class Qwen4Model
         }
         return copy;
     }
-
-    /// <summary>Copies <paramref name="source"/> into <paramref name="destination"/> (same shape) on <paramref name="be"/>, bit for bit.</summary>
-    private static void CopyInto(IBackend be, Tensor destination, Tensor source) =>
-        be.CopyStrided(destination, source, new StridedCopySpec(StridedView.Of(destination.Shape), StridedView.Of(source.Shape)));
 }
