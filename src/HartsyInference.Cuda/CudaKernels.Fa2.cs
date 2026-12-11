@@ -195,9 +195,13 @@ public sealed partial class CudaKernels
     /// <summary>Dynamic shared memory of the union kernel for a cache of <paramref name="pagesHeld"/> pages: one bit per page, in words.</summary>
     public static int PagedUnionSharedBytes(int pagesHeld) => 2 * ((pagesHeld + 31) / 32) * sizeof(uint);
 
-    /// <summary>Whether the union kernel's shared memory fits the default dynamic limit it launches under (no opt-in is set on it). A cache
-    /// past that is not admitted to the block row, and its calls stay on F.10.</summary>
-    public bool PagedUnionFits(int pagesHeld) => PagedUnionSharedBytes(pagesHeld) <= DefaultDynamicSharedBytes;
+    /// <summary>Static shared memory lm_paged_union declares in flash_attn_paged_prefill_f16.cu: <c>int total</c> and <c>int chunk[256]</c>.
+    /// The per-block limit counts it together with the dynamic bytes.</summary>
+    private const int PagedUnionStaticSharedBytes = (1 + 256) * sizeof(int);
+
+    /// <summary>Whether the union kernel fits the default per-block shared memory it launches under (no opt-in is set on it), static and
+    /// dynamic together. A cache past that is not admitted to the block row, and its calls stay on F.10.</summary>
+    public bool PagedUnionFits(int pagesHeld) => PagedUnionSharedBytes(pagesHeld) <= DefaultDynamicSharedBytes - PagedUnionStaticSharedBytes;
 
     /// <summary>Lists each 16-row block's pages (ascending, with one bit per row that reads each) and each row's last page and how
     /// many of its slots the row reads.</summary>
