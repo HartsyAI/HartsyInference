@@ -936,6 +936,34 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Contains("one image per request", ex.Message);
     }
 
+    /// <summary>Tools no longer refuse an image request: the conversation keeps its tool turns, and a forced tool is named in the system turn as on the text route.</summary>
+    [Fact]
+    public void VisionMessages_TakeToolsAndToolTurns_AndForceTheNamedTool()
+    {
+        ToolDefinition weather = new() { Name = "get_weather", Description = "Weather", JsonSchema = "{}" };
+        TextRequest request = ImageRequest("cpu") with
+        {
+            SystemPrompt = "be brief",
+            Tools = [weather],
+            ForceToolId = "get_weather",
+            Messages =
+            [
+                .. ImageRequest("cpu").Messages,
+                new TextMessage { Role = TextRole.Assistant, Content = "", ToolCalls = [new NativeToolCall { Id = "call_1", Name = "get_weather" }] },
+                new TextMessage { Role = TextRole.Tool, Content = "sunny", ToolCallId = "call_1" },
+            ],
+        };
+        IReadOnlyList<LLM.ChatTemplates.ChatMessage> messages = TextService.Qwen4VisionMessages(request);
+
+        Assert.Equal(["system", "user", "assistant", "tool"], messages.Select(m => m.Role));
+        Assert.Contains("be brief", messages[0].Content, StringComparison.Ordinal);
+        Assert.Contains("get_weather", messages[0].Content, StringComparison.Ordinal);
+        Assert.Equal("call_1", Assert.Single(messages[2].ToolCalls!).Id);
+        Assert.Equal("call_1", messages[3].ToolCallId);
+
+        Assert.Throws<HartsyInference.Core.Exceptions.HartsyInferenceException>(() => TextService.Qwen4VisionMessages(request with { ForceToolId = "missing" }));
+    }
+
     /// <summary>The image becomes block 0 ahead of its turn's text, and the system prompt leads the conversation.</summary>
     [Fact]
     public void VisionMessages_PutTheImageAheadOfItsText()
@@ -986,7 +1014,9 @@ public sealed class Qwen4TextPathTests : IDisposable
 
             Assert.Contains("reasoning open True", await Run(null, 100));
             Assert.Contains("reasoning open False", await Run(false, 100));
-            Assert.Contains("reasoning open False", await Run(null, null));
+            // Unset switch and effort think by default, as the reference encoder does; an explicit off still wins.
+            Assert.Contains("reasoning open True", await Run(null, null));
+            Assert.Contains("reasoning open False", await Run(false, null));
             Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => Run(null, 60));
             Assert.Contains("Qwen4 reasoning effort 60 is refused by name", ex.ToString());
         }

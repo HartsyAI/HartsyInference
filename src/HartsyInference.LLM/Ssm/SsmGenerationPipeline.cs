@@ -90,7 +90,7 @@ public sealed class SsmGenerationPipeline
         ISsmPrefixReuse? reuse = reuseKey is null ? null : _model as ISsmPrefixReuse;
         int reused = reuse?.ReusePrefix(promptIds, request.MaxTokens, reuseKey!) ?? 0;
         if (reuse is null) _model.ResetState();
-        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
+        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
             && GraphDecodeFits(_model, promptIds.Length, request.MaxTokens);
@@ -131,28 +131,34 @@ public sealed class SsmGenerationPipeline
                 _backend.WriteDevicePos(devicePos, pos + 1, pos);
 
                 // Warmup = the first decode step, executed eagerly (also promotes states/caches).
-                generated.Add(next); onToken?.Invoke(next); consumed++;
-                g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId);
-                next = _backend.ReadDeviceTokenId(deviceTokenId);
-                pos++;
-                _backend.WriteDevicePos(devicePos, pos + 1, pos);
-
-                graph = _backend.CaptureGraph(() =>
-                    g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId));
-
-                for (int step = consumed; step < request.MaxTokens; step++)
+                generated.Add(next); onToken?.Invoke(next);
+                stopped = request.IsHalted;
+                if (!stopped)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    if (stops.Contains(next)) { stopped = true; break; }
-                    generated.Add(next);
-                    onToken?.Invoke(next);
                     consumed++;
-                    _backend.LaunchGraph(graph!);
+                    g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId);
                     next = _backend.ReadDeviceTokenId(deviceTokenId);
                     pos++;
                     _backend.WriteDevicePos(devicePos, pos + 1, pos);
+
+                    graph = _backend.CaptureGraph(() =>
+                        g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId));
+
+                    for (int step = consumed; step < request.MaxTokens; step++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (stops.Contains(next)) { stopped = true; break; }
+                        generated.Add(next);
+                        onToken?.Invoke(next);
+                        if (request.IsHalted) { stopped = true; break; }
+                        consumed++;
+                        _backend.LaunchGraph(graph!);
+                        next = _backend.ReadDeviceTokenId(deviceTokenId);
+                        pos++;
+                        _backend.WriteDevicePos(devicePos, pos + 1, pos);
+                    }
+                    if (!stopped && stops.Contains(next)) stopped = true;
                 }
-                if (!stopped && stops.Contains(next)) stopped = true;
             }
             finally
             {
@@ -170,6 +176,7 @@ public sealed class SsmGenerationPipeline
                 if (stops.Contains(next)) { stopped = true; break; }
                 generated.Add(next);
                 onToken?.Invoke(next);
+                if (request.IsHalted) { stopped = true; break; }
                 next = sampler.Next(_model.ForwardLastLogits(_backend, [next]), generated);
             }
         }

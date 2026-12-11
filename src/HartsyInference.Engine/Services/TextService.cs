@@ -451,6 +451,7 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         RequireValidRawTokenIds(request);
         ValidateForcedTool(request);
+        ValidatePenalties(request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
         request = request with { TenantId = TenantContext.Resolve(request.TenantId) };
         long diagnosticId = _engine.StartDiagnostics();
@@ -462,6 +463,8 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // Loads the model under the lock and, for a request the scheduler takes, leases the scheduler before the lock is released.
             scheduler = await Task.Run(() => PrepareSlot(slot, deviceKey, spec, request, diagnosticId, cancel), cancel).ConfigureAwait(false);
+            // The loaded model decides what an unset thinking switch means; the text and image routes both render the request filled in here.
+            request = TextSamplingDefaults.WithDefaultThinking(request, TextSamplingDefaults.ArchitectureOf(slot));
             if (scheduler is null)
             {
                 // The pipeline route generates under the lock, as it always has.
@@ -909,9 +912,9 @@ public sealed partial class TextService : ITextService, IDisposable
             result = slot.SsmPipeline is not null ? slot.SsmPipeline.Generate(run.Request, ssmKey, run.OnToken, run.Generation)
                 : slot.Pipeline!.Generate(run.Request, reuse, run.OnToken, run.Generation);
         }
-        catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
-            return run.FilterStopOutcome();
+            return run.HaltedOutcome(null);
         }
         finally
         {
@@ -934,9 +937,9 @@ public sealed partial class TextService : ITextService, IDisposable
             GenerationResult result = await scheduler.SubmitAsync(run.Request, run.OnToken, run.Generation).ConfigureAwait(false);
             outcome = run.Finish(result);
         }
-        catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
-            outcome = run.FilterStopOutcome();
+            outcome = run.HaltedOutcome(null);
         }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
@@ -975,9 +978,11 @@ public sealed partial class TextService : ITextService, IDisposable
         });
         IReadOnlySet<int>? literalIds = ResolveLiteralIds(filter, tokenizer);
         // A filter stops generation through its own linked source so the stop maps to ToolCall, not Cancelled.
-        CancellationTokenSource? stopSource = filter is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        // A stop string uses the same source: its match ends decoding before the next token.
+        IReadOnlyList<string> stopStrings = StopStrings(request);
+        CancellationTokenSource? stopSource = filter is null && stopStrings.Count == 0 ? null : CancellationTokenSource.CreateLinkedTokenSource(cancel);
         GenerationRequestWiring run = new() { Request = genRequest, Generation = stopSource?.Token ?? cancel, StopSource = stopSource, ForcedToolName = request.ForceToolId };
-        if (diagnosticId != 0 || filter is not null)
+        if (diagnosticId != 0 || filter is not null || stopStrings.Count > 0)
         {
             run.Request = genRequest with { OnPrefillCompleted = count =>
             {
@@ -985,12 +990,17 @@ public sealed partial class TextService : ITextService, IDisposable
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.PrefillCompleted, count);
             } };
         }
+        if (filter is not null || stopStrings.Count > 0)
+        {
+            // The route ends a halted reply as at a stop token, so its outcome keeps the timings, cached tokens and scores (see Finish).
+            run.Request = run.Request with { Halted = () => run.Halted };
+        }
         if (scheduled && sink is { } emitStatus)
         {
             // A request that waits behind others says where it stands, as a status chunk.
             run.Request = run.Request with { OnQueued = position => emitStatus(new TextChunk { Kind = TextChunkKind.Status, Status = new TextStatus("queued", position) }) };
         }
-        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null, literalIds);
+        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null || stopStrings.Count > 0, literalIds);
         if (parser is not null)
         {
             run.Parser = parser;
@@ -1002,6 +1012,11 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             run.Translator = new ParsedEventTranslator(chunkSink, requestId);
             run.Emit = run.Translator.Handle;
+            if (stopStrings.Count > 0)
+            {
+                run.Stops = new StopSequenceGate(stopStrings, run.Translator.Handle, stopSource!.Cancel);
+                run.Emit = run.Stops.Handle;
+            }
             run.OnToken = id =>
             {
                 if (run.Generation.IsCancellationRequested)
@@ -1012,8 +1027,6 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.TokenGenerated, ++run.Count);
                 run.Parser!.Push(id, run.Emit!);
-                // A filter stop takes effect on this token, before the next decode step runs.
-                if (!scheduled && run.FilterSink is { Stopped: true }) run.Generation.ThrowIfCancellationRequested();
             };
         }
         else if (diagnosticId != 0)
@@ -1023,6 +1036,17 @@ public sealed partial class TextService : ITextService, IDisposable
         return run;
     }
 
+    /// <summary>The request's non-empty stop strings.</summary>
+    internal static IReadOnlyList<string> StopStrings(TextRequest request) => request.StopSequences is { Count: > 0 } stops ? [.. stops.Where(static s => s.Length > 0)] : [];
+
+    /// <summary>Refuses stop strings on a route that does not search for them, by name, instead of generating past them.</summary>
+    /// <exception cref="NotSupportedException">The request has stop strings.</exception>
+    internal static void RequireNoStopStrings(TextRequest request, string route)
+    {
+        if (StopStrings(request).Count > 0)
+            throw new NotSupportedException($"Stop strings are not supported on {route} yet; remove 'stop'.");
+    }
+
     /// <summary>One text request's wiring, shared by the pipeline and scheduler routes (see <see cref="BeginText"/>). Disposes its filter's linked cancellation source.</summary>
     private sealed class GenerationRequestWiring : IDisposable
     {
@@ -1030,7 +1054,11 @@ public sealed partial class TextService : ITextService, IDisposable
         public CancellationToken Generation { get; init; }
         public CancellationTokenSource? StopSource { get; init; }
         public TextFilterSink? FilterSink { get; set; }
+        public StopSequenceGate? Stops { get; set; }
         public ParsedEventTranslator? Translator { get; set; }
+
+        /// <summary>True once the filter or a stop string has ended the reply.</summary>
+        public bool Halted => FilterSink is { Stopped: true } || Stops is { Matched: true };
         public IOutputParser? Parser { get; set; }
         public Action<ParsedEvent>? Emit { get; set; }
         public Action<int>? OnToken { get; set; }
@@ -1043,8 +1071,10 @@ public sealed partial class TextService : ITextService, IDisposable
         /// <summary>The outcome of a completed request: the parser is flushed, then the filter's text and any tool call replace the raw decode when a filter is present.</summary>
         public GenOutcome Finish(GenerationResult result)
         {
+            if (Halted) return HaltedOutcome(result);
             if (Parser is not null) Parser.Finish(Emit!);
-            StopReason stop = result.StoppedOnStopToken ? StopReason.Stop : StopReason.Length;
+            Stops?.Flush();
+            StopReason stop = result.StoppedOnStopToken || Stops is { Matched: true } ? StopReason.Stop : StopReason.Length;
             // End drains calls the filter still queues, so the call list is read after it.
             FilterSink?.End();
             // Calls from the filter, else from a structured parser (DeepSeek-V4.1): either one ends the turn as a tool call.
@@ -1054,7 +1084,7 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
             if (FilterSink is null)
             {
-                return new GenOutcome(FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
+                return new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
                     { CachedPromptTokens = result.ReusedPromptTokens };
             }
@@ -1063,12 +1093,17 @@ public sealed partial class TextService : ITextService, IDisposable
                 { CachedPromptTokens = result.ReusedPromptTokens };
         }
 
-        /// <summary>The outcome of a request the filter stopped: ToolCall only when a call was completed; a bare filter stop is a natural end of the turn.</summary>
-        public GenOutcome FilterStopOutcome()
+        /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
+        /// The parser is not flushed, so nothing after the stop is reported. <paramref name="result"/> is the route's own result, whose timings, cached tokens
+        /// and scores it keeps; null from a route that ended the reply by cancelling it, which reports none of them.</summary>
+        public GenOutcome HaltedOutcome(GenerationResult? result)
         {
-            IReadOnlyList<NativeToolCall> calls = FilterSink!.ToolCalls;
+            IReadOnlyList<NativeToolCall> calls = FilterSink?.ToolCalls ?? Translator?.Calls ?? Array.Empty<NativeToolCall>();
+            if (ForcedToolName is { Length: > 0 } forced) calls = calls.Where(c => c.Name == forced).ToList();
             StopReason stop = calls.Count == 0 ? StopReason.Stop : StopReason.ToolCall;
-            return new GenOutcome(FilterSink.Text, stop, PromptTokens, Count, calls, Reasoning: Parser?.Result.Reasoning ?? "");
+            return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, result?.PromptTokens ?? PromptTokens, result?.TokenIds.Count ?? Count, calls,
+                result?.PrefillMilliseconds ?? 0, result?.DecodeMilliseconds ?? 0, Parser?.Result.Reasoning ?? "", ToLogProbs(result?.TokenScores))
+                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0 };
         }
 
         public void Dispose() => StopSource?.Dispose();
@@ -1178,6 +1213,8 @@ public sealed partial class TextService : ITextService, IDisposable
     private static GenOutcome RunVision(TextDeviceSlot slot, TextRequest request, ImageData image, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (slot.SsmModel?.Model is not Qwen4SsmModel || slot.Qwen4Tower is null)
+            RequireNoStopStrings(request, "this model's image route");
         string question = VisionQuestion(request);
         SamplingOptions sampling = BuildVisionSampling(request);
         int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
@@ -1195,8 +1232,22 @@ public sealed partial class TextService : ITextService, IDisposable
             // slot.Lock (taken in RunAsync, TextService.cs:457) and the device gate, the same lock every generation on the slot holds.
             IReadOnlyList<ChatMessage> messages = Qwen4VisionMessages(request);
             Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
+            // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
+            ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
+            IReadOnlyList<string> stopStrings = StopStrings(request);
+            StopSequenceGate? gate = stopStrings.Count > 0 ? new StopSequenceGate(stopStrings, translator.Handle) : null;
             gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
-                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen, cancel);
+                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen,
+                    ToToolSpecs(request.Tools), gate is null ? translator.Handle : gate.Handle, gate is null ? null : () => gate.Matched, cancel);
+            if (gate is not null)
+            {
+                gate.Flush();
+                gen = gen with { Text = gate.Text };
+            }
+            // A call the reply made ends the turn as a tool call, as on the text route; a forced tool keeps only its own calls.
+            IReadOnlyList<NativeToolCall> calls = request.ForceToolId is { Length: > 0 } forced ? [.. translator.Calls.Where(c => c.Name == forced)] : translator.Calls;
+            GenOutcome parsed = VisionOutcome(gen, reasoningOpen, sink);
+            return calls.Count == 0 ? parsed : parsed with { ToolCalls = calls, Stop = StopReason.ToolCall };
         }
         else if (slot.SsmModel is not null)
         {
@@ -1232,6 +1283,9 @@ public sealed partial class TextService : ITextService, IDisposable
     /// Completion tokens are everything generated, reasoning included.</summary>
     internal static GenOutcome VisionOutcome(VisionGeneration gen, bool reasoningOpen, Action<TextChunk>? sink)
     {
+        // A generator that parsed its reply streamed it as it decoded; the split and the chunks below are for the ones that return raw text.
+        if (gen.Reasoning is { } parsed)
+            return new GenOutcome(gen.Text, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: parsed);
         (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
         if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
@@ -2880,6 +2934,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     : dequantizesEverything
                         ? $" ({RamHeadroomMultiplier}x the file for dequantization). "
                         : $" ({QuantizedResidentHeadroomMultiplier}x the file plus {expandedBytes / 1024 / 1024 / 1024:0.0} GB of tensors expanded to F32). ")
+                + $"Free RAM is read as {HostMemoryInfo.LoadRoomSource}. "
                 + "Free RAM or use a smaller quant, then retry — loading anyway risks crashing the whole process.");
         }
     }
@@ -2917,10 +2972,10 @@ public sealed partial class TextService : ITextService, IDisposable
         return bytes;
     }
 
-    /// <summary>Free host memory in KiB (<see cref="HostMemoryInfo.AvailableBytes"/>: on Linux the smaller of MemAvailable and the cgroup's room),
+    /// <summary>Free host memory in KiB (<see cref="HostMemoryInfo.LoadRoomBytes"/>: on Linux the smaller of MemAvailable and the cgroup's limit less its anonymous memory, so the model file's page cache is not counted),
     /// or -1 when unknown. Zero is a known, exhausted budget (a full cgroup), so callers refuse on it rather than skip their check.</summary>
     private static long ReadAvailableMemoryKb()
-        => HostMemoryInfo.AvailableBytes() is { } bytes ? bytes / 1024 : -1;
+        => HostMemoryInfo.LoadRoomBytes() is { } bytes ? bytes / 1024 : -1;
 
     /// <summary>Cheap <c>general.architecture</c> read (metadata only) to route a GGUF to the transformer or SSM loader.</summary>
     private static string PeekArchitecture(string path)
@@ -3211,12 +3266,25 @@ public sealed partial class TextService : ITextService, IDisposable
             TopK = Math.Max(0, s.TopK),
             MinP = (float)Math.Max(0, s.MinP),
             RepetitionPenalty = (float)(s.RepetitionPenalty > 0 ? s.RepetitionPenalty : 1.0),
+            PresencePenalty = (float)(request.PresencePenalty ?? 0),
+            FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+            PenaltyLastN = request.PenaltyLastN ?? -1,
             Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
             Greedy = s.Temperature <= 0 || request.Greedy,
         };
     }
 
-    /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
+    /// <summary>Refuses a presence or frequency penalty that is not a finite float, as llama.cpp does, before any model work.</summary>
+    /// <exception cref="ArgumentException">A penalty is NaN or infinite.</exception>
+    internal static void ValidatePenalties(TextRequest request)
+    {
+        if (request.PresencePenalty is { } presence && !float.IsFinite((float)presence))
+            throw new ArgumentException("presence_penalty must be a finite number.");
+        if (request.FrequencyPenalty is { } frequency && !float.IsFinite((float)frequency))
+            throw new ArgumentException("frequency_penalty must be a finite number.");
+    }
+
+    /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed, uses a top-k only when the request sets one, and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
     private static SamplingOptions BuildVisionSampling(TextRequest request)
     {
         SamplingOptions sampling = VisionSampling(request);
@@ -3225,22 +3293,31 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>The effective sampling values of a request, for its log line: greedy, or each filter's value (off when disabled).</summary>
-    internal static string DescribeSampling(SamplingOptions s) => s.Greedy
-        ? "greedy"
-        : string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} "
-            + $"min_p={(s.MinP > 0f ? s.MinP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} seed={s.Seed}");
+    internal static string DescribeSampling(SamplingOptions s)
+    {
+        if (s.Greedy) return "greedy";
+        System.Globalization.CultureInfo c = System.Globalization.CultureInfo.InvariantCulture;
+        string text = string.Create(c, $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(c) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(c) : "off")} ")
+            + string.Create(c, $"min_p={(s.MinP > 0f ? s.MinP.ToString(c) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(c) : "off")}");
+        if (s.PresencePenalty != 0f) text += string.Create(c, $" presence_penalty={s.PresencePenalty}");
+        if (s.FrequencyPenalty != 0f) text += string.Create(c, $" frequency_penalty={s.FrequencyPenalty}");
+        if (s.PenaltyLastN >= 0) text += string.Create(c, $" penalty_last_n={s.PenaltyLastN}");
+        return text + string.Create(c, $" seed={s.Seed}");
+    }
 
     private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
     {
         Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
         TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
-        TopK = 0,
+        TopK = Math.Max(0, request.TopK ?? 0),
         MinP = (float)Math.Max(0, request.MinP ?? 0),
         // 1.1 (not 1.0/off) matches MultimodalGenerator's own intended fallback — its doc comment says small
         // quantized VLMs are repetition-prone, but that fallback (`sampling ?? new SamplingOptions { ... 1.1 }`)
         // is unreachable since this method always supplies a non-null SamplingOptions, short-circuiting it.
         RepetitionPenalty = (float)(request.RepetitionPenalty is > 0 ? request.RepetitionPenalty.Value : 1.1),
+        PresencePenalty = (float)(request.PresencePenalty ?? 0),
+        FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+        PenaltyLastN = request.PenaltyLastN ?? -1,
         Seed = request.Seed >= 0 ? (ulong)request.Seed : 1,
         Greedy = request.Temperature <= 0 || request.Greedy,
     };
@@ -3280,20 +3357,22 @@ public sealed partial class TextService : ITextService, IDisposable
         + "model's folder, as the catalog places it); none is loaded, so the image is refused rather than dropped. See the load log for why.";
 
     /// <summary>The conversation of a Qwen4 image request: the system prompt, every turn, and the one image as an <see cref="ImageBlock"/>
-    /// ahead of its turn's text. Tools and a second image are refused by name rather than dropped.</summary>
+    /// ahead of its turn's text, with tool calls and results as on the text route. A second image is refused by name rather than dropped.</summary>
     internal static IReadOnlyList<ChatMessage> Qwen4VisionMessages(TextRequest request)
     {
         int images = request.Messages.Sum(static m => m.Images?.Count ?? 0);
         if (images != 1)
             throw new NotSupportedException($"Qwen4 image input takes one image per request; this request carries {images}.");
-        if (request.Tools is { Count: > 0 })
-            throw new NotSupportedException("Qwen4 tool calls are not built on the image path; a request with an image and tools is refused by name.");
+        ValidateForcedTool(request);
         List<ChatMessage> messages = [];
-        if (!string.IsNullOrEmpty(request.SystemPrompt) && (request.Messages.Count == 0 || request.Messages[0].Role != TextRole.System))
-            messages.Add(ChatMessage.System(request.SystemPrompt));
+        bool ownSystem = request.Messages.Count > 0 && request.Messages[0].Role == TextRole.System;
+        if (!ownSystem && WithForceDirective(request.SystemPrompt, request.ForceToolId) is { Length: > 0 } system)
+            messages.Add(ChatMessage.System(system));
         foreach (TextMessage m in request.Messages)
         {
             ChatMessage message = ToChatMessage(m);
+            if (ownSystem && ReferenceEquals(m, request.Messages[0]))
+                message = message with { Content = WithForceDirective(message.Content, request.ForceToolId) ?? message.Content };
             if (m.Images is { Count: > 0 })
                 message = message with { Blocks = string.IsNullOrEmpty(m.Content) ? [new ImageBlock(0)] : [new ImageBlock(0), new TextBlock(m.Content)] };
             messages.Add(message);

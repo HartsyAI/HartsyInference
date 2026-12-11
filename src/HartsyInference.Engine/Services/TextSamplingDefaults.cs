@@ -24,7 +24,7 @@ internal static class TextSamplingDefaults
     /// <summary>The settings a request samples with, every field filled.</summary>
     internal readonly record struct Resolved(double Temperature, double TopP, int TopK, double MinP, double RepetitionPenalty);
 
-    // The Qwen4-35B-A3B model card's "Best Practices"; its presence_penalty is not applied, since the engine has none.
+    // The Qwen4-35B-A3B model card's "Best Practices"; its presence_penalty is left to the request, since defaulting it would move seeded outputs.
     private static readonly Recommendation Qwen4 = new(
         Thinking: new Mode(Temperature: 1.0, TopP: 0.95, TopK: 20, MinP: 0.0, RepetitionPenalty: 1.0),
         NonThinking: new Mode(Temperature: 0.7, TopP: 0.80, TopK: 20, MinP: 0.0, RepetitionPenalty: 1.0));
@@ -35,15 +35,31 @@ internal static class TextSamplingDefaults
         [Qwen4TextModel.ModelType] = Qwen4,                 // the Hugging Face model_type: "qwen4_moe"
     };
 
+    // Kept apart from the recommendations: a family that gets a sampling recommendation does not start thinking by default with it.
+    private static readonly HashSet<string> ThinkingByDefault = new(StringComparer.Ordinal)
+    {
+        SsmLanguageModel.Qwen4GgufArchitecture,
+        Qwen4TextModel.ModelType,
+    };
+
     /// <summary>The architecture key of the model a slot has loaded, or null when it has none with a recommendation.</summary>
     internal static string? ArchitectureOf(TextDeviceSlot slot)
         => slot.SsmModel?.Architecture
             ?? (slot.HostReference is Qwen4TextModel ? Qwen4TextModel.ModelType : null)
             ?? slot.Model?.Architecture ?? slot.Looped?.Architecture ?? slot.TpCheckpoint?.Architecture;
 
-    /// <summary>Whether the request renders in thinking mode. The chat templates read <see cref="TextRequest.EnableThinking"/> with an unset value
-    /// meaning off, so the sampler uses the same reading as the prompt.</summary>
-    internal static bool IsThinking(TextRequest request) => request.EnableThinking ?? false;
+    /// <summary>Whether a request that sets neither a thinking switch nor an effort renders in thinking mode on <paramref name="architecture"/>. Qwen4's reference
+    /// encoder maps an unset switch and effort to <c>high</c>, so it thinks; every other family's template reads an unset switch as off.</summary>
+    internal static bool ThinksByDefault(string? architecture) => architecture is not null && ThinkingByDefault.Contains(architecture);
+
+    /// <summary>Whether the request renders in thinking mode: its switch when set, else thinking when it names an effort (the encoders read an effort as asking for
+    /// thinking), else the architecture's default. The sampler reads the mode the prompt renders in.</summary>
+    internal static bool IsThinking(TextRequest request, string? architecture = null) =>
+        request.EnableThinking ?? (request.ReasoningEffort is not null || ThinksByDefault(architecture));
+
+    /// <summary>The request with its unset thinking switch filled in for an architecture that thinks by default, so every route that renders it (text, image) agrees. A switch or effort the request sets is kept.</summary>
+    internal static TextRequest WithDefaultThinking(TextRequest request, string? architecture) =>
+        request.EnableThinking is null && request.ReasoningEffort is null && ThinksByDefault(architecture) ? request with { EnableThinking = true } : request;
 
     /// <summary>The recommendation for <paramref name="architecture"/>, or null when it has none.</summary>
     internal static Recommendation? For(string? architecture)
@@ -52,7 +68,7 @@ internal static class TextSamplingDefaults
     /// <summary>Fills each sampling field from the request, else the architecture's recommendation for the request's mode, else the generic default.</summary>
     internal static Resolved Resolve(TextRequest request, string? architecture)
     {
-        Mode? mode = For(architecture) is { } r ? (IsThinking(request) ? r.Thinking : r.NonThinking) : null;
+        Mode? mode = For(architecture) is { } r ? (IsThinking(request, architecture) ? r.Thinking : r.NonThinking) : null;
         return new Resolved(
             request.Temperature ?? mode?.Temperature ?? GenericTemperature,
             request.TopP ?? mode?.TopP ?? GenericTopP,
