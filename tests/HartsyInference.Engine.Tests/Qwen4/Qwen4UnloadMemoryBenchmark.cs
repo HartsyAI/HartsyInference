@@ -21,6 +21,8 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// <item><c>QWEN4_UNLOAD_CYCLES</c>: load, answer, unload cycles, default 3.</item>
 /// <item><c>QWEN4_UNLOAD_TOKENS</c>: the reply length of each answer, default 48.</item>
 /// <item><c>QWEN4_UNLOAD_FOLLOWUP</c>: 1 sends a second turn on the same conversation key, so the retained prefix cache is filled before the unload.</item>
+/// <item><c>QWEN4_UNLOAD_DROP_CACHE</c>: 1 advises the model files' clean page cache away before each load, so a container whose memory limit
+/// counts the page cache admits the load on what processes hold.</item>
 /// <item><c>QWEN4_UNLOAD_OUT</c>: the report file; the report is also written to the test output.</item>
 /// <item><c>QWEN4_UNLOAD_MAX_GROWTH_MB</c>: when set, fails if the resident set after the last unload exceeds the one before the first load
 /// by more than this.</item>
@@ -41,6 +43,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         int cycles = ReadInt("QWEN4_UNLOAD_CYCLES", 3);
         int tokens = ReadInt("QWEN4_UNLOAD_TOKENS", 48);
         bool followUp = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_FOLLOWUP") == "1";
+        bool dropCache = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_DROP_CACHE") == "1";
         List<Snapshot> records = [];
         StringBuilder log = new();
         log.AppendLine(CultureInfo.InvariantCulture, $"model {Path.GetFileName(path)} device {device} placement {placement ?? "(auto)"} cycles {cycles} "
@@ -55,6 +58,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             {
                 Stopwatch clock = Stopwatch.StartNew();
                 string key = $"unload-bench-{cycle}";
+                if (dropCache) log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: dropped {DropFilePages(path) >> 20} MB of the model's page cache");
                 try
                 {
                     TextResult first = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key,
@@ -122,6 +126,22 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         PrefixCacheKey = key,
     };
 
+    /// <summary>Advises the clean page cache of every shard of the model away, so a container's memory limit sees only what processes hold.</summary>
+    private static long DropFilePages(string path)
+    {
+        string dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        string name = Path.GetFileName(path);
+        int split = name.IndexOf("-00001-of-", StringComparison.Ordinal);
+        IEnumerable<string> shards = split < 0 ? [path] : Directory.EnumerateFiles(dir, name[..split] + "-*-of-*.gguf");
+        long dropped = 0;
+        foreach (string shard in shards)
+        {
+            using MmapHandle file = MmapHandle.OpenRead(shard);
+            dropped += file.DropPages(0, file.ByteLength);
+        }
+        return dropped;
+    }
+
     private static int ReadInt(string name, int fallback) =>
         Environment.GetEnvironmentVariable(name) is { Length: > 0 } text ? int.Parse(text, CultureInfo.InvariantCulture) : fallback;
 
@@ -162,10 +182,10 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             Dictionary<string, long> status = ReadKeyed("/proc/self/status");
             Dictionary<string, long> cgroup = ReadPairs("/sys/fs/cgroup/memory.stat");
             (long used, long free, long mapped) = MallInfo.Read();
-            (List<Mapping> top, string kinds) = Mappings();
+            (List<Mapping> top, string kinds, long smapsAnonKb, long smapsRssKb) = Mappings();
             using Process self = Process.GetCurrentProcess();
             long rssKb = status.TryGetValue("VmRSS", out long rss) ? rss : self.WorkingSet64 >> 10;
-            return new Snapshot(label, rssKb, status.GetValueOrDefault("RssAnon"), status.GetValueOrDefault("RssFile"), status.GetValueOrDefault("RssShmem"),
+            return new Snapshot(label, rssKb, status.TryGetValue("RssAnon", out long anon) ? anon : smapsAnonKb, status.TryGetValue("RssFile", out long file) ? file : smapsRssKb - smapsAnonKb, status.GetValueOrDefault("RssShmem"),
                 status.GetValueOrDefault("VmLck"), GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes, used, free, mapped,
                 PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"), cgroup.GetValueOrDefault("file"),
                 self.Threads.Count, top, kinds, ReadThreadNames());
@@ -198,11 +218,11 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         }
 
         /// <summary>The largest mappings by resident size, anonymous ones grouped under their kind, and the resident total per kind.</summary>
-        private static (List<Mapping> Top, string Kinds) Mappings()
+        private static (List<Mapping> Top, string Kinds, long AnonKb, long RssKb) Mappings()
         {
             const string Smaps = "/proc/self/smaps";
             List<Mapping> all = [];
-            if (!File.Exists(Smaps)) return (all, "");
+            if (!File.Exists(Smaps)) return (all, "", 0, 0);
             string? name = null;
             long size = 0, rss = 0, anon = 0;
             foreach (string line in File.ReadLines(Smaps))
@@ -226,10 +246,11 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                 string kind = m.Name.StartsWith('/') ? (m.Name.StartsWith("/dev/", StringComparison.Ordinal) ? m.Name : Path.GetExtension(m.Name) is { Length: > 0 } ext ? "*" + ext : m.Name) : m.Name;
                 kinds[kind] = kinds.GetValueOrDefault(kind) + m.RssKb;
             }
+            long anonTotal = all.Sum(static m => m.AnonKb), rssTotal = all.Sum(static m => m.RssKb);
             all.Sort(static (a, b) => b.RssKb.CompareTo(a.RssKb));
             string summary = string.Join(", ", kinds.Where(static k => k.Value >= 16 * 1024).OrderByDescending(static k => k.Value)
                 .Select(static k => $"{k.Key} {k.Value >> 10}"));
-            return (all.Take(TopMappings).ToList(), summary);
+            return (all.Take(TopMappings).ToList(), summary, anonTotal, rssTotal);
         }
 
         private static bool IsHeader(string line)
