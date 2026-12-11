@@ -149,7 +149,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
     {
         StringBuilder sb = new(header);
         sb.AppendLine();
-        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies");
+        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | "
+            + "pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies");
         foreach (Snapshot r in records)
         {
             sb.AppendLine(CultureInfo.InvariantCulture,
@@ -177,7 +178,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         string Kinds, string ThreadNames)
     {
         /// <summary>One line for the progress log.</summary>
-        public string Brief() => $"{Label}: rss {RssKb >> 10} anon {RssAnonKb >> 10} file {RssFileKb >> 10} native {NativeBufferBytes >> 20} mmap {MappedBytes >> 20} MB";
+        public string Brief() =>
+            $"{Label}: rss {RssKb >> 10} anon {RssAnonKb >> 10} file {RssFileKb >> 10} native {NativeBufferBytes >> 20} mmap {MappedBytes >> 20} MB";
 
         public static Snapshot Take(string label)
         {
@@ -187,7 +189,10 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             (List<Mapping> top, string kinds, long smapsAnonKb, long smapsRssKb) = Mappings();
             using Process self = Process.GetCurrentProcess();
             long rssKb = status.TryGetValue("VmRSS", out long rss) ? rss : self.WorkingSet64 >> 10;
-            return new Snapshot(label, rssKb, status.TryGetValue("RssAnon", out long anon) ? anon : smapsAnonKb, status.TryGetValue("RssFile", out long file) ? file : smapsRssKb - smapsAnonKb, status.GetValueOrDefault("RssShmem"),
+            // Some container kernels leave RssAnon and RssFile out of status; smaps has both.
+            long anonKb = status.TryGetValue("RssAnon", out long anon) ? anon : smapsAnonKb;
+            long fileKb = status.TryGetValue("RssFile", out long file) ? file : smapsRssKb - smapsAnonKb;
+            return new Snapshot(label, rssKb, anonKb, fileKb, status.GetValueOrDefault("RssShmem"),
                 status.GetValueOrDefault("VmLck"), GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes, used, free, mapped,
                 PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"), cgroup.GetValueOrDefault("file"),
                 self.Threads.Count, NativeBuffer.LiveBytes, MmapHandle.LiveMappedBytes, StreamedWeightHostCopies.ProcessBytesHeld, top, kinds, ReadThreadNames());
@@ -245,7 +250,9 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             Dictionary<string, long> kinds = new(StringComparer.Ordinal);
             foreach (Mapping m in all)
             {
-                string kind = m.Name.StartsWith('/') ? (m.Name.StartsWith("/dev/", StringComparison.Ordinal) ? m.Name : Path.GetExtension(m.Name) is { Length: > 0 } ext ? "*" + ext : m.Name) : m.Name;
+                // Files group by extension (the model shards, the libraries); devices and anonymous mappings keep their names.
+                bool file = m.Name.StartsWith('/') && !m.Name.StartsWith("/dev/", StringComparison.Ordinal);
+                string kind = file && Path.GetExtension(m.Name) is { Length: > 0 } ext ? "*" + ext : m.Name;
                 kinds[kind] = kinds.GetValueOrDefault(kind) + m.RssKb;
             }
             long anonTotal = all.Sum(static m => m.AnonKb), rssTotal = all.Sum(static m => m.RssKb);

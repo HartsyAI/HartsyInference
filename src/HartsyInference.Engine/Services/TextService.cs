@@ -2691,10 +2691,10 @@ public sealed partial class TextService : ITextService, IDisposable
     private bool UnloadSlot(TextDeviceSlot slot)
     {
         bool hadModel = ReleaseSlotModel(slot);
-        // A GGUF load leaves multi-GB host buffers reachable only via finalizers, so the unload collects, here, after the frame that released
-        // the model has returned: a temporary there can still hold it, and a collection inside that frame keeps every weight array alive.
-        // The last collection is aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions, and the trim returns the arena
-        // pages glibc keeps once the native buffers are freed. Without both, the process holds GBs after an unload and the next load's RAM check refuses it.
+        // Collected here, after the frame that released the model has returned: a temporary there can still hold it, and a collection
+        // inside that frame keeps every managed weight array alive. The last collection is aggressive, so a server GC (an ASP.NET Core
+        // host) decommits the freed regions; the trim returns the arena pages glibc keeps after the native buffers are freed. Without
+        // them the process keeps GBs after an unload and the next load's RAM check refuses it.
         if (hadModel)
         {
             GC.Collect();

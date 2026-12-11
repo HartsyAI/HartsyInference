@@ -21,7 +21,7 @@ public sealed unsafe class NativeBuffer : IDisposable
 
     private nint _pointer;
 
-    /// <summary>Bytes held by every <see cref="NativeBuffer"/> not yet freed, process-wide; a model unload must bring it back to where it was.</summary>
+    /// <summary>Bytes held by every <see cref="NativeBuffer"/> not yet freed, process-wide; an unload brings it back to where it was.</summary>
     public static long LiveBytes => Interlocked.Read(ref _liveBytes);
 
     /// <summary>Allocates an aligned block of unmanaged memory, zeroed.</summary>
