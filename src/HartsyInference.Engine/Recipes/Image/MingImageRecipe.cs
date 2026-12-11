@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Metadata;
@@ -53,7 +54,7 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         UnhonouredBackends.Refuse(context with { TextEncoderBackend = null }, "Ming-Image");
 
         return new MingImageRecipePipeline(context.CheckpointPath, variantName, context.Components?.Ling, context.Backend,
-            context.TextEncoderBackendOrDefault, context.TransformerBackends.ToArray());
+            context.TextEncoderBackendOrDefault, context.TransformerBackends.ToArray(), context.Components?.Vae);
     }
 
     /// <summary>The upstream parameters the engine implements at their default values, by the key a caller sends in
@@ -109,11 +110,11 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         if (request.Regional is not null) throw Refuse("Regional", "regional prompting");
         if (request.ReferenceImages is { Count: > 0 }) throw Refuse("ReferenceImages", "reference images (image edit is a later milestone)");
 
-        // Components: only the Ling text encoder is a placement this recipe reads.
+        // Components: the Ling text encoder and the pinned VAE are the placements this recipe reads.
         ComponentOverrides? components = request.Components;
         if (components is not null)
         {
-            if (components.Vae is not null) throw Refuse("Components.Vae", "a VAE override (the package's own VAE is used)");
+            if (components.Vae is not null) PinnedVaeOverride(components.Vae, MingImageManifest.Vae, CancellationToken.None);
             if (components.Qwen is not null) throw Refuse("Components.Qwen", "a Qwen text encoder (Ming-Image uses Ling)");
             if (components.Llama is not null) throw Refuse("Components.Llama", "a Llama text encoder (Ming-Image uses Ling)");
             if (components.Gemma is not null) throw Refuse("Components.Gemma", "a Gemma text encoder (Ming-Image uses Ling)");
@@ -141,6 +142,31 @@ public sealed class MingImageRecipe : IArchitectureRecipe
                     break;
             }
         }
+    }
+
+    /// <summary>Accepts a caller's VAE only when it is the pinned Ming-Image VAE: found under the models root's VAE folder or as a path, of
+    /// the pinned size, and with the pinned SHA-256. Any other file is refused by name. The size is checked before any hash is read, so a
+    /// file of another size costs nothing. <paramref name="pinned"/> is <see cref="MingImageManifest.Vae"/> in production; a test passes a
+    /// synthetic file's size and hash through it.</summary>
+    /// <returns>The resolved path of the accepted file.</returns>
+    /// <exception cref="NotSupportedException">The file is missing, of another size, or of another SHA-256; the message names it.</exception>
+    internal static string PinnedVaeOverride(string nameOrPath, MingImageFile pinned, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(pinned);
+        string? path = ModelFileLocator.Find(nameOrPath, "VAE");
+        if (path is null)
+            throw Refuse("Components.Vae", $"a VAE override '{nameOrPath}' that is not found (give a path, or a name under the models root's VAE folder)");
+
+        string name = Path.GetFileName(path);
+        long bytes = new FileInfo(path).Length;
+        if (bytes != pinned.Bytes)
+            throw Refuse("Components.Vae", $"a VAE override '{name}' of {bytes} bytes: only the pinned Ming-Image VAE is accepted "
+                + $"({pinned.Bytes} bytes, SHA-256 {pinned.Sha256})");
+
+        string actual = VideoCheckpointHashCache.GetSha256Async(path, cancel).GetAwaiter().GetResult();
+        if (!string.Equals(actual, pinned.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw Refuse("Components.Vae", $"a VAE override '{name}' whose SHA-256 is {actual}, not the pinned Ming-Image VAE's {pinned.Sha256}");
+        return path;
     }
 
     private static NotSupportedException Refuse(string field, string what) => RgbaRecipeSupport.Refuse("Ming-Image", field, what);
