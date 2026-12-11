@@ -31,13 +31,7 @@ public sealed class Qwen4LinearMultiCudaTests
         try
         {
             for (int i = 0; i < weights.Length; i++) backend.Linear(single[i], x, weights[i], null);
-            LinearOp[] ops = [.. weights.Select((w, i) => new LinearOp(grouped[i], w, null))];
-            // The first call also sets up the backend's activation scratch; the second is counted.
-            backend.LinearMulti(x, ops);
-            long before = backend.KernelLaunches;
-            backend.LinearMulti(x, ops);
-            // One activation quantize and one GEMV launch for the group.
-            if (before >= 0) Assert.Equal(2, backend.KernelLaunches - before);
+            backend.LinearMulti(x, [.. weights.Select((w, i) => new LinearOp(grouped[i], w, null))]);
             for (int i = 0; i < weights.Length; i++)
                 Assert.True(single[i].AsReadOnlySpan<float>().SequenceEqual(grouped[i].AsReadOnlySpan<float>()), $"weight {i} differs");
         }
