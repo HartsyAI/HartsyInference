@@ -509,6 +509,41 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Deltas = RandomAdapter(config, seed).Deltas.Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey).ToDictionary(StringComparer.Ordinal),
     };
 
+    /// <summary>A LoRA adjunct on a dense F32 projection on CUDA, one row (the decode step) and twelve rows (prefill), at rank 3 (the magic prompt's)
+    /// and rank 4, against the CPU. Splits the decode mismatch of the INT8 test: if this agrees, the defect is in the packed INT8 route. The bound
+    /// is the TF32 GEMM's own rounding (the device runs TF32 by default), measured here, not the defect's.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_AdjunctOnADenseProjection_MatchesTheCpuForDecodeAndPrefill()
+    {
+        const int In = 256, Out = 64;
+        using IBackend cuda = GpuDevices.OpenCuda();
+        foreach (int rank in new[] { 3, 4 })
+        {
+            foreach (int rows in new[] { 1, 12 })
+            {
+                Random random = new(rank * 100 + rows);
+                Tensor weight = RandomTensor(random, Out, In, 0.0625f);
+                Tensor down = RandomTensor(random, rank, In, 0.1f), up = RandomTensor(random, Out, rank, 0.1f);
+                Tensor input = RandomTensor(random, rows, In, 1f);
+                Tensor withAdjunct = weight.WithLowRankAdjunct(new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 2f }] });
+                float[] want = RunLinear(_backend, withAdjunct, input, rows, Out);
+                float[] got = RunLinear(cuda, withAdjunct, input, rows, Out);
+                double error = RelRms(want, got);
+                output.WriteLine($"CUDA F32 adjunct rank {rank}, {rows} row(s): relRMS {error:E3} against the CPU");
+                Assert.True(error < 1e-2, $"rank {rank}, {rows} row(s): relRMS {error:E3} against the CPU");
+            }
+        }
+    }
+
+    /// <summary>The projection with its adjunct on <paramref name="backend"/>, copied back to the host.</summary>
+    private float[] RunLinear(IBackend backend, Tensor weight, Tensor input, int rows, int outFeatures)
+    {
+        Tensor result = Track(new Tensor(new TensorShape(rows, outFeatures), DType.F32));
+        backend.Linear(result, input, weight, null);
+        return result.AsReadOnlySpan<float>().ToArray();
+    }
+
     /// <summary>A rank-3 LoRA on q, k, v, o of every layer and on the head, a cut to 500 tokens and two replaced rows, from <paramref name="seed"/>.</summary>
     private Qwen3VlTextAdapter RandomAdapter(Qwen3VlConfig config, int seed)
     {
