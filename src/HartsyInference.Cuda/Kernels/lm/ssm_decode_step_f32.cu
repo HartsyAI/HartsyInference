@@ -8,18 +8,27 @@
 //
 // Every value is computed with the operations, and in the order, of ssm_prefill_f32.cu for one token (conv_split, l2norm_rows,
 // delta_prefill, gated_norm_prefill, conv_history_update): the same per-thread conv sum, the same lane-strided sums reduced by
-// the same xor butterfly in one warp, the same per-row state update. The step therefore gives the bits the six prefill launches
-// give (Qwen4DeltaStepCudaTests holds it to that).
+// the same xor butterflies, and the staged scan's state update (ssm_delta_prefill_f32: a half-warp per state row, the row's dots
+// with k and q summed together, the readout o = (S.q) + delta (k.q) with k.q summed by one warp). The step therefore gives the
+// bits the six prefill launches give (SsmGatedDeltaStepGpuTests holds it to that). Under numerics.ssmScanStaged=false the
+// prefill runs the row-per-warp scan instead, and the backend runs the step as those composed ops.
 //
 // Build: src/HartsyInference.Cuda/Kernels/lm/build.sh (nvrtc).
 
 #define GDN_THREADS 256
 #define GDN_MAX_HEAD 256                       // widest key or value head held in shared memory
-#define GDN_MAX_COLS_PER_LANE (GDN_MAX_HEAD / 32)
+#define GDN_MAX_COLS_PER_LANE (GDN_MAX_HEAD / 16)   // a half-warp's lane holds every 16th column of a row
 
 __device__ __forceinline__ float gdn_warp_sum(float v)
 {
     for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+    return v;
+}
+
+// The sum over each half-warp's 16 lanes (ssm_prefill_f32.cu half_warp_sum). Every lane of the warp must take part.
+__device__ __forceinline__ float gdn_half_warp_sum(float v)
+{
+    for (int offset = 8; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
     return v;
 }
 
@@ -70,7 +79,7 @@ __global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
     float l2Eps, float qScale, float normEps, unsigned int sigmoidGate)
 {
     __shared__ float qs[GDN_MAX_HEAD], ks[GDN_MAX_HEAD], vs[GDN_MAX_HEAD], os[GDN_MAX_HEAD];
-    __shared__ float invShared;
+    __shared__ float invShared, kqShared;
     const unsigned int h = blockIdx.x, repeat = hv / kHeads, kh = h / repeat;
     const unsigned int keyDim = kHeads * sk, qkDim = 2u * keyDim, convDim = qkDim + hv * sv;
     const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, warps = blockDim.x >> 5;
@@ -85,49 +94,63 @@ __global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
     if (warp == 0) gdn_l2norm_row(qs, sk, l2Eps, qScale, lane);
     else if (warp == 1) gdn_l2norm_row(ks, sk, l2Eps, 1.0f, lane);
     __syncthreads();
+    // k.q of the normed rows, summed by one warp as ssm_delta_prefill_f32 sums it per token.
+    if (warp == 0)
+    {
+        float p = 0.0f;
+        for (unsigned int c = lane; c < sk; c += 32u) p += ks[c] * qs[c];
+        p = gdn_warp_sum(p);
+        if (lane == 0) kqShared = p;
+    }
+    __syncthreads();
 
-    // ssm_delta_prefill_f32 for one token: one warp per state row, the row's columns strided over the lanes.
+    // ssm_delta_prefill_f32 for one token: one half-warp per state row, the row's columns strided over its 16 lanes. Every warp runs
+    // the same passes (rows past sv compute on zeros and store nothing), so both halves of a warp reach each butterfly.
     const float bias = dtBias[h], decay = ssmA[h];
     const float av = alphaRaw[h] + bias;
     const float softplus = av > 20.0f ? av : logf(1.0f + expf(av));
     const float gExp = expf(softplus * decay);
     const float beta = 1.0f / (1.0f + expf(-betaRaw[h]));
-    for (unsigned int row = warp; row < sv; row += warps)
+    const float kq = kqShared;
+    const unsigned int sub = lane & 15u, cols = (sk + 15u) >> 4;
+    for (unsigned int rowBase = 0; rowBase < sv; rowBase += 2u * warps)
     {
-        float* st = state + ((size_t)h * sv + row) * sk;
-        float s[GDN_MAX_COLS_PER_LANE], kr[GDN_MAX_COLS_PER_LANE];
+        const unsigned int row = rowBase + warp * 2u + (lane >> 4);
+        const bool live = row < sv;
+        float* st = state + ((size_t)h * sv + (live ? row : 0u)) * sk;
+        float s[GDN_MAX_COLS_PER_LANE], kc[GDN_MAX_COLS_PER_LANE];
+        float pk = 0.0f, pq = 0.0f;
 #pragma unroll
         for (int i = 0; i < GDN_MAX_COLS_PER_LANE; i++)
         {
-            unsigned int c = lane + 32u * i;
-            s[i] = c < sk ? st[c] : 0.0f;
-        }
-        float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < GDN_MAX_COLS_PER_LANE; i++)
-        {
-            unsigned int c = lane + 32u * i;
-            kr[i] = c < sk ? ks[c] : 0.0f;
+            if (i >= (int)cols) break;
+            unsigned int c = sub + 16u * i;
+            s[i] = live && c < sk ? st[c] : 0.0f;
+            float kv = c < sk ? ks[c] : 0.0f;
+            float qv = c < sk ? qs[c] : 0.0f;
+            kc[i] = kv;
             s[i] *= gExp;
-            dot += s[i] * kr[i];
+            pk += s[i] * kv;
+            pq += s[i] * qv;
         }
-        dot = gdn_warp_sum(dot);
-        float delta = (vs[row] - dot) * beta;
-        float o = 0.0f;
+        pk = gdn_half_warp_sum(pk);
+        pq = gdn_half_warp_sum(pq);
+        const float delta = ((live ? vs[row] : 0.0f) - pk) * beta;
 #pragma unroll
         for (int i = 0; i < GDN_MAX_COLS_PER_LANE; i++)
         {
-            unsigned int c = lane + 32u * i;
-            s[i] += kr[i] * delta;
-            o += c < sk ? s[i] * qs[c] : 0.0f;
+            if (i >= (int)cols) break;
+            s[i] += kc[i] * delta;
         }
-        o = gdn_warp_sum(o);
-        if (lane == 0) os[row] = o;
-#pragma unroll
-        for (int i = 0; i < GDN_MAX_COLS_PER_LANE; i++)
+        if (live && sub == 0) os[row] = pq + delta * kq;
+        if (live)
         {
-            unsigned int c = lane + 32u * i;
-            if (c < sk) st[c] = s[i];
+#pragma unroll
+            for (int i = 0; i < GDN_MAX_COLS_PER_LANE; i++)
+            {
+                unsigned int c = sub + 16u * i;
+                if (i < (int)cols && c < sk) st[c] = s[i];
+            }
         }
     }
     __syncthreads();

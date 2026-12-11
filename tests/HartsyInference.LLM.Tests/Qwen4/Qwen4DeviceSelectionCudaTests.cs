@@ -18,6 +18,7 @@ public sealed class Qwen4DeviceSelectionCudaTests
 {
     private const float Tolerance = 2e-3f;
     private static readonly bool[] Layers = [true, true, true, false, true, true, true, false];
+    private static readonly bool[] OneAttentionLayer = [true, true, true, true, true, true, true, false];
 
     private static int[] Ids(Qwen4Model model, int length)
     {
@@ -83,17 +84,22 @@ public sealed class Qwen4DeviceSelectionCudaTests
     /// <summary>The F16 block row (F.11) inside the model against the per-row F32 row (F.10), both on the device route, every hidden value
     /// within 1e-2 of the largest (fixed before the run: F.11 rounds queries, keys, values and probabilities to F16). Plans: a prefill
     /// that crosses the budget mid-pass, uneven passes whose rows are not a multiple of 16 (a short last block, a pass under 16 rows that
-    /// F.10 keeps), single steps after a long prefill, and a pass that starts just under the budget.</summary>
+    /// F.10 keeps), single steps after a long prefill, a pass that starts just under the budget, and a two-row pass between them.
+    /// The model has one attention layer, the last: its selection then reads the same hidden rows on both routes, so the routes attend
+    /// the same pages. With a second attention layer after the first, the first's F16 rounding reaches the second's indexer and can swap
+    /// two groups at the top-k cut, a different selection rather than a different kernel: the 8-layer model's 60, 5, 2, 130 plan put
+    /// groups 14 and 21 of one row 9e-5 apart at the cut (1.1478 against 1.1477), and the swap moved that row's logits by 4%.</summary>
     [CudaTheory]
     [InlineData("crossing", new[] { 200 })]
     [InlineData("uneven", new[] { 70, 37, 9, 1, 1, 51 })]
     [InlineData("near-budget", new[] { 60, 5, 1, 1, 130 })]
+    [InlineData("steps-as-pass", new[] { 60, 5, 2, 130 })]
     public void Cuda_TheBlockRow_MatchesThePerRowRow(string plan, int[] chunks)
     {
         _ = plan;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         if (!backend.PagedPrefillServedForTest(256, 8)) return;
-        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, Layers, budget: 64);
+        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, OneAttentionLayer, budget: 64);
         model.HostSelection = false;
         int[] ids = Ids(model, chunks.Sum());
         float[] block = Run(model, ids, chunks), perRow;

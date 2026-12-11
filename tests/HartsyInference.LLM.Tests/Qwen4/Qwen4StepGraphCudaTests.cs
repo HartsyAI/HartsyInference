@@ -72,6 +72,44 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.True(worst <= 1e-4f, $"the device route differs from the host-position route by {worst}");
     }
 
+    // A follow-up turn that goes back to a mark (Qwen4SsmModel's prefix reuse): the mark is taken between the prompt's two passes, the reply's
+    // steps capture and replay, then the state goes back to the mark, takes the prompt's last rows again and steps on. The restored Gated
+    // DeltaNet state must land in the buffers the captured graph reads: each step after the roll-back gives the eager steps' bits, and at
+    // least one of them replays. With the n-gram layer on the device, its ring reloads from the restored window in place as well.
+    [CudaFact]
+    public void GraphSteps_AfterARollBackToAMark_MatchEagerSteps_BitForBit()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, lead = 4, steps = 6;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true, pleLayer: 1);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true, pleLayer: 1);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        Random rng = new(9);
+        int[] ids = new int[prompt + 2 * steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..(prompt - lead)], null), graphed.Advance(sg, ids[..(prompt - lead)], null));
+        using Qwen4Model.StateMark markE = eager.Mark(se), markG = graphed.Mark(sg);
+        Assert.Equal(eager.Advance(se, ids[(prompt - lead)..prompt], null), graphed.Advance(sg, ids[(prompt - lead)..prompt], null));
+        for (int t = prompt; t < prompt + steps; t++)
+            Assert.True(eager.Advance(se, [ids[t]], null).AsSpan().SequenceEqual(graphed.Advance(sg, [ids[t]], null)), $"first turn, position {t}");
+        Assert.True(graphed.StepGraphReplays > 0, "the first turn's steps did not replay; the case is not exercised");
+
+        Assert.True(eager.TryRollBack(se, markE));
+        Assert.True(graphed.TryRollBack(sg, markG));
+        long replays = graphed.StepGraphReplays;
+        Assert.Equal(eager.Advance(se, ids[(prompt - lead)..prompt], null), graphed.Advance(sg, ids[(prompt - lead)..prompt], null));
+        for (int t = prompt + steps; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"after the roll-back, the step at position {sg.Length - 1} differs between the graph and the eager step");
+        }
+        Assert.True(graphed.StepGraphReplays > replays, "no step after the roll-back replayed a graph");
+        Assert.True(graphed.DeviceNgramSteps > 0, "the n-gram layer did not run on the device");
+    }
+
     private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays, int pleLayer = -1)
     {
         bool[] layers = [true, true, true, false];

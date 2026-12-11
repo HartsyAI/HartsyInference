@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda.Profiling;
 
@@ -18,8 +19,9 @@ public sealed partial class CudaBackend
     }
 
     /// <inheritdoc />
-    /// <remarks>Two launches of ssm_decode_step_f32.ptx, the bits of the six prefill launches; a head wider than the kernel holds, or a
-    /// missing module, runs the composed ops.</remarks>
+    /// <remarks>Two launches of ssm_decode_step_f32.ptx, the bits of the six prefill launches with the staged scan; a head wider than the
+    /// kernel holds, a missing module, or the row-per-warp scan (<see cref="EngineKnobs.SsmScanStaged"/> off, whose arithmetic the fused
+    /// step does not repeat) runs the composed ops.</remarks>
     public void SsmGatedDeltaStep(Tensor output, Tensor state, Tensor history, Tensor qk, Tensor v, Tensor z, Tensor alphaRaw, Tensor betaRaw,
         Tensor convW, Tensor dtBias, Tensor ssmA, Tensor normW, int kernel, int kHeads, int sk, int hv, int sv, float l2Eps, float qScale,
         float normEps, bool sigmoidGate)
@@ -38,7 +40,7 @@ public sealed partial class CudaBackend
             throw new ArgumentException("SsmGatedDeltaStep operands do not match the stated heads, widths and kernel.");
         EnsureKernels();
         if (!_kernels!.HasSsmDecodeStepKernels || sk > CudaKernels.SsmDecodeStepMaxHeadDim || sv > CudaKernels.SsmDecodeStepMaxHeadDim
-            || kernel < 2)
+            || kernel < 2 || !EngineKnobs.SsmScanStaged.Value)
         {
             IBackend.ComposeSsmGatedDeltaStep(this, output, state, history, qk, v, z, alphaRaw, betaRaw, convW, dtBias, ssmA, normW, kernel,
                 kHeads, sk, hv, sv, l2Eps, qScale, normEps, sigmoidGate);
