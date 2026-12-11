@@ -26,5 +26,21 @@ public static class PrefixCacheScope
         return true;
     }
 
+    /// <summary>The scope a recurrent model that keeps its last conversation (<see cref="LLM.Ssm.ISsmPrefixReuse"/>, Qwen4) reuses its state
+    /// under, or false when it may not: the slot holds no such model, the request frees the model after it, or <c>vram.textPrefixReuse</c> is off. The model keeps one state, so
+    /// the scope only decides whether a request may start from it: the same tenant, the same model and the same prefix key. A request with no
+    /// key takes its tenant's conversation on that model, so one tenant's state never serves another's; the prompt must still start with the
+    /// state's tokens.</summary>
+    internal static bool TrySsmKey(TextDeviceSlot slot, TextRequest request, [NotNullWhen(true)] out string? key)
+    {
+        if (slot.SsmModel?.Model is not LLM.Ssm.ISsmPrefixReuse || request.AlwaysFreeMemory == true || !Core.Configuration.EngineKnobs.TextPrefixReuse.Value)
+        {
+            key = null;
+            return false;
+        }
+        key = Key(request.TenantId ?? TenantContext.Local, slot.LoadedPath ?? "", request.PrefixCacheKey ?? "");
+        return true;
+    }
+
     private static string Part(string text) => $"{text.Length}:{text}";
 }

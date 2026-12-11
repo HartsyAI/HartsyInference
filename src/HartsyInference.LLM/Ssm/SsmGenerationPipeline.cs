@@ -66,7 +66,13 @@ public sealed class SsmGenerationPipeline
         model is not Qwen35Model sized || (long)promptTokens + Math.Max(0, maxTokens) + 8 <= sized.BuiltContext;
 
     /// <summary><paramref name="ct"/> is checked once per generated token, mirroring <see cref="TextGenerationPipeline.Generate"/>.</summary>
-    public GenerationResult Generate(GenerationRequest request, Action<int>? onToken = null, CancellationToken ct = default)
+    public GenerationResult Generate(GenerationRequest request, Action<int>? onToken = null, CancellationToken ct = default) =>
+        Generate(request, reuseKey: null, onToken, ct);
+
+    /// <summary>As <see cref="Generate(GenerationRequest, Action{int}?, CancellationToken)"/>; with a <paramref name="reuseKey"/> (the request's
+    /// prefix-cache scope) a model that keeps its last conversation (<see cref="ISsmPrefixReuse"/>) prefills only what follows the prefix it
+    /// holds under that key. Without one every model starts over.</summary>
+    public GenerationResult Generate(GenerationRequest request, string? reuseKey, Action<int>? onToken = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         int[] promptIds = PromptBuilder.BuildPromptIds(request, _tokenizer, _template);
@@ -79,7 +85,11 @@ public sealed class SsmGenerationPipeline
 
         // Reset carried state, then prefill (whole prompt) and decode (exactly one new token per step) — the
         // model advances its own recurrent state, so each step after the prefill is O(1), not O(context length).
-        _model.ResetState();
+        // A model that keeps its last conversation (Qwen4) prefills only what follows the prefix it still holds under the key, its caches sized
+        // for the prompt and max_tokens; without a key, or for every other model, the state starts over.
+        ISsmPrefixReuse? reuse = reuseKey is null ? null : _model as ISsmPrefixReuse;
+        int reused = reuse?.ReusePrefix(promptIds, request.MaxTokens, reuseKey!) ?? 0;
+        if (reuse is null) _model.ResetState();
         bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
@@ -93,10 +103,10 @@ public sealed class SsmGenerationPipeline
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
         // Qwen4 sizes its attention caches for the prompt and max_tokens; Qwen3.5 reads a nonzero reply as a reason for an F16 cache, so it keeps 0.
-        _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? request.MaxTokens : 0, _backend);
+        if (reuse is null) _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? request.MaxTokens : 0, _backend);
         // Prefill ends when the first token is sampled.
         Stopwatch clock = Stopwatch.StartNew();
-        int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
+        int next = sampler.Next(_model.ForwardLastLogits(_backend, reused == 0 ? promptIds : promptIds[reused..]), generated);
         double prefillMs = clock.Elapsed.TotalMilliseconds;
         bool stopped = false;
 
@@ -178,6 +188,7 @@ public sealed class SsmGenerationPipeline
             TokenIds = generated,
             Text = _tokenizer.Decode(generated),
             PromptTokens = promptIds.Length,
+            ReusedPromptTokens = reused,
             StoppedOnStopToken = stopped,
             PrefillMilliseconds = prefillMs,
             DecodeMilliseconds = decodeMs,
