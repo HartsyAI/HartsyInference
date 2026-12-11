@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -241,7 +242,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             return "--messages-file cannot be combined with --image, --video or --frames-dir: put images in the file's image_url parts.";
         if (settings.TeacherForce is { Length: > 0 })
             return "--messages-file cannot be combined with --teacher-force.";
-        if (!File.Exists(settings.MessagesFile))
+        if (!File.Exists(MessagesFile.ResolvePath(settings.MessagesFile)))
             return $"Messages file not found: {settings.MessagesFile}";
         return null;
     }

@@ -899,7 +899,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
-            return run.FilterStopOutcome();
+            return run.HaltedOutcome(null);
         }
         finally
         {
@@ -924,7 +924,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
-            outcome = run.FilterStopOutcome();
+            outcome = run.HaltedOutcome(null);
         }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
@@ -975,6 +975,11 @@ public sealed partial class TextService : ITextService, IDisposable
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.PrefillCompleted, count);
             } };
         }
+        if (filter is not null || stopStrings.Count > 0)
+        {
+            // The route ends a halted reply as at a stop token, so its outcome keeps the timings, cached tokens and scores (see Finish).
+            run.Request = run.Request with { Halted = () => run.Halted };
+        }
         if (scheduled && sink is { } emitStatus)
         {
             // A request that waits behind others says where it stands, as a status chunk.
@@ -1007,8 +1012,6 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.TokenGenerated, ++run.Count);
                 run.Parser!.Push(id, run.Emit!);
-                // A filter or stop-string stop takes effect on this token, before the next decode step runs.
-                if (!scheduled && run.Halted) run.Generation.ThrowIfCancellationRequested();
             };
         }
         else if (diagnosticId != 0)
@@ -1053,6 +1056,7 @@ public sealed partial class TextService : ITextService, IDisposable
         /// <summary>The outcome of a completed request: the parser is flushed, then the filter's text and any tool call replace the raw decode when a filter is present.</summary>
         public GenOutcome Finish(GenerationResult result)
         {
+            if (Halted) return HaltedOutcome(result);
             if (Parser is not null) Parser.Finish(Emit!);
             Stops?.Flush();
             StopReason stop = result.StoppedOnStopToken || Stops is { Matched: true } ? StopReason.Stop : StopReason.Length;
@@ -1074,12 +1078,17 @@ public sealed partial class TextService : ITextService, IDisposable
                 { CachedPromptTokens = result.ReusedPromptTokens };
         }
 
-        /// <summary>The outcome of a request the filter stopped: ToolCall only when a call was completed; a bare filter stop is a natural end of the turn.</summary>
-        public GenOutcome FilterStopOutcome()
+        /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
+        /// The parser is not flushed, so nothing after the stop is reported. <paramref name="result"/> is the route's own result, whose timings, cached tokens
+        /// and scores it keeps; null from a route that ended the reply by cancelling it, which reports none of them.</summary>
+        public GenOutcome HaltedOutcome(GenerationResult? result)
         {
             IReadOnlyList<NativeToolCall> calls = FilterSink?.ToolCalls ?? Translator?.Calls ?? Array.Empty<NativeToolCall>();
+            if (ForcedToolName is { Length: > 0 } forced) calls = calls.Where(c => c.Name == forced).ToList();
             StopReason stop = calls.Count == 0 ? StopReason.Stop : StopReason.ToolCall;
-            return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, PromptTokens, Count, calls, Reasoning: Parser?.Result.Reasoning ?? "");
+            return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, result?.PromptTokens ?? PromptTokens, result?.TokenIds.Count ?? Count, calls,
+                result?.PrefillMilliseconds ?? 0, result?.DecodeMilliseconds ?? 0, Parser?.Result.Reasoning ?? "", ToLogProbs(result?.TokenScores))
+                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0 };
         }
 
         public void Dispose() => StopSource?.Dispose();

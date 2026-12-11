@@ -40,6 +40,7 @@ public sealed class ChatRequestFieldTests
 
     [Theory]
     [InlineData("\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]", "at most 4")]
+    [InlineData("\"stop\":[\"a\",\"\",\"\",\"\",\"b\"]", "at most 4")]
     [InlineData("\"stop\":[1]", "stop must be")]
     [InlineData("\"stop\":5", "stop must be")]
     [InlineData("\"tool_choice\":\"required\"", "\"required\" is not supported")]

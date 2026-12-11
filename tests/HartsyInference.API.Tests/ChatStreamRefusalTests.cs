@@ -17,9 +17,10 @@ using Microsoft.Extensions.DependencyInjection;
 namespace HartsyInference.API.Tests;
 
 /// <summary>A refusal on <c>/v1/chat/completions</c> answers the same way streamed as not: the status and body of the non-streamed route when the engine refuses
-/// before it generates, an error frame without a finish reason when it fails after.</summary>
+/// before it generates, an error frame without a finish reason when it fails after, or after the stream committed at its deadline.</summary>
 public sealed class ChatStreamRefusalTests : IAsyncLifetime
 {
+    private const double CommitSeconds = 2;
     private readonly ScriptedText _text = new();
     private WebApplication? _app;
     private HttpClient _http = null!;   // set in InitializeAsync
@@ -28,7 +29,7 @@ public sealed class ChatStreamRefusalTests : IAsyncLifetime
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddHartsyInference();
+        builder.Services.AddHartsyInference(options => options.ChatStreamCommitSeconds = CommitSeconds);
         builder.Services.AddSingleton(RealtimeRouteTests.FakeEngine.Create(_text));
         _app = builder.Build();
         _app.MapHartsyInferenceEndpoints();
@@ -89,6 +90,21 @@ public sealed class ChatStreamRefusalTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AFirstChunkLaterThanTheDeadlineFindsTheStreamCommitted_SoARefusalIsAnErrorFrame()
+    {
+        _text.Fail = new NotSupportedException("refused after a long load");
+        _text.DelayBeforeFailure = TimeSpan.FromSeconds(CommitSeconds * 2);
+        HttpResponseMessage response = await Post(stream: true);
+        string body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        string[] frames = [.. body.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)];
+        Assert.Equal("assistant", Json(frames[0]).GetProperty("choices")[0].GetProperty("delta").GetProperty("role").GetString());
+        Assert.Equal("refused after a long load", Json(frames[^1]).GetProperty("error").GetProperty("message").GetString());
+        Assert.DoesNotContain("[DONE]", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AReplyThatCompletesStillEndsWithItsFinishReasonAndDone()
     {
         _text.ChunksBeforeFailure = ["Hi"];
@@ -126,6 +142,7 @@ public sealed class ChatStreamRefusalTests : IAsyncLifetime
     {
         public Exception? Fail { get; set; }
         public string[] ChunksBeforeFailure { get; set; } = [];
+        public TimeSpan DelayBeforeFailure { get; set; }
 
         public Task<TextResult> GenerateAsync(ModelSpec spec, TextRequest request, CancellationToken cancel = default) =>
             Fail is { } fail ? Task.FromException<TextResult>(fail) : Task.FromResult(new TextResult { Text = "Hi", Stop = StopReason.Stop });
@@ -134,6 +151,7 @@ public sealed class ChatStreamRefusalTests : IAsyncLifetime
             TextStreamPump.Run((sink, _) =>
             {
                 foreach (string piece in ChunksBeforeFailure) sink(new TextChunk { Kind = TextChunkKind.Chunk, Text = piece });
+                Thread.Sleep(DelayBeforeFailure);
                 if (Fail is { } fail) throw fail;
                 return Task.FromResult<IReadOnlyList<TextChunk>>([new TextChunk { Kind = TextChunkKind.StopReason, Stop = StopReason.Stop }]);
             }, cancel);

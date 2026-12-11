@@ -68,7 +68,8 @@ public static class CompatEndpoints
                 : Results.Ok(ModelEntryFor(entry));
         });
 
-        app.MapPost("/v1/chat/completions", async (ChatCompletionRequest req, IInferenceEngine engine, InferenceQueue queue, HttpContext ctx, CancellationToken ct) =>
+        app.MapPost("/v1/chat/completions", async (ChatCompletionRequest req, IInferenceEngine engine, InferenceQueue queue, HartsyInferenceServerOptions options,
+            HttpContext ctx, CancellationToken ct) =>
         {
             if (req.Messages.Count == 0)
                 return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "Field 'messages' must be non-empty.", "invalid_request_error");
@@ -125,23 +126,39 @@ public static class CompatEndpoints
             await SseHelpers.RunTextAsync(ctx, queue, async (writer, jsonOptions) =>
             {
                 // The role frame waits for the engine's first chunk: a request it refuses before generating anything is then answered with the
-                // status the non-streamed route gives, not a 200 stream that only carries the failure.
+                // status the non-streamed route gives, not a 200 stream that only carries the failure. A load or prefill that outlasts the deadline
+                // commits the stream anyway, since a proxy or client gives up on a response whose headers never come.
+                object gate = new();
                 bool started = false;
+                void Start()
+                {
+                    lock (gate)
+                    {
+                        if (started) return;
+                        writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
+                        started = true;
+                    }
+                }
+                using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(Math.Max(0, options.ChatStreamCommitSeconds)));
+                using CancellationTokenRegistration commitAtDeadline = deadline.Token.Register(Start);
                 await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, textRequest, ct))
                 {
                     if (chunk is { Kind: TextChunkKind.StopReason, Stop: StopReason.Error })
                     {
                         Exception fault = chunk.Fault ?? new InvalidOperationException(chunk.Text ?? "Text generation failed.");
-                        if (!started) throw new PreStreamRefusalException(fault);
+                        bool refuse;
+                        lock (gate)
+                        {
+                            // Marked started, so the deadline cannot commit the stream after the refusal.
+                            refuse = !started;
+                            started = true;
+                        }
+                        if (refuse) throw new PreStreamRefusalException(fault);
                         // Headers are out, so the failure is an error frame, and the stream ends without a finish reason or [DONE].
                         writer.TryWrite(SseHelpers.DataErrorFrame(fault, jsonOptions));
                         return;
                     }
-                    if (!started)
-                    {
-                        writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
-                        started = true;
-                    }
+                    Start();
                     if (chunk.Kind == TextChunkKind.Status && chunk.Status is { } status)
                     {
                         // Queue position and prefill progress, as a named frame that OpenAI clients ignore.
@@ -151,7 +168,7 @@ public static class CompatEndpoints
                     foreach (ChatCompletionChunk frame in translator.Handle(chunk))
                         writer.TryWrite(RawDataFrame(frame, jsonOptions));
                 }
-                if (!started) writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
+                Start();
                 foreach (ChatCompletionChunk frame in translator.End())
                     writer.TryWrite(RawDataFrame(frame, jsonOptions));
                 writer.TryWrite("data: [DONE]\n\n");
@@ -363,7 +380,7 @@ public static class CompatEndpoints
     }
 
     /// <summary>OpenAI <c>tool_choice</c>. <c>none</c> offers no tools at all (no tools block in the prompt, no calls parsed); unset and <c>auto</c> leave the model to decide; a named
-    /// function forces that tool through the engine's force directive in the system turn and reports only that tool's calls. <c>required</c> would need the engine to constrain decoding
+    /// function forces that tool through the engine's force directive in the system turn, and the result reports only that tool's calls (a stream can still carry others). <c>required</c> would need the engine to constrain decoding
     /// to a call, which neither the Qwen4 reference encoder nor the engine can do, so it is refused rather than run as <c>auto</c>.</summary>
     /// <exception cref="ArgumentException">A value the engine cannot honour or does not know.</exception>
     internal static (bool Suppressed, string? ForcedTool) ParseToolChoice(JsonElement? choice)
@@ -445,13 +462,16 @@ public static class CompatEndpoints
             case JsonValueKind.String:
                 return stop.Value.GetString() is { Length: > 0 } one ? [one] : null;
             case JsonValueKind.Array:
+                // Counted before empty strings are dropped, so the limit is OpenAI's.
+                int count = stop.Value.GetArrayLength();
+                if (count > 4) throw new ArgumentException($"stop takes at most 4 strings; this request has {count}.");
                 List<string> all = [];
                 foreach (JsonElement item in stop.Value.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("stop must be a string or an array of up to 4 strings.");
                     if (item.GetString() is { Length: > 0 } s) all.Add(s);
                 }
-                return all.Count > 4 ? throw new ArgumentException($"stop takes at most 4 strings; this request has {all.Count}.") : all.Count == 0 ? null : all;
+                return all.Count == 0 ? null : all;
             default:
                 throw new ArgumentException("stop must be a string or an array of up to 4 strings.");
         }

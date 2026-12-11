@@ -216,6 +216,7 @@ public sealed class TextGenerationPipeline
                     if (forced is null && stops.Contains(next)) { stopped = true; break; }
                     generated.Add(next);
                     onToken?.Invoke(next);
+                    if (request.IsHalted) { stopped = true; break; }
 
                     using Tensor hidden = _model.Prefill(new PrefillChunk(new[] { next }, cache.Length), cache);
                     using Tensor logits = _model.ProjectLogits(hidden, 1);
@@ -476,6 +477,7 @@ public sealed class TextGenerationPipeline
                 if (stops.Contains(next)) { stopped = true; break; }
                 generated.Add(next);
                 onToken?.Invoke(next);
+                if (request.IsHalted) { stopped = true; break; }
 
                 using Tensor hidden = _tp.ForwardTp([next], caches[0].CurrentLength, caches);
                 using Tensor logits = _tp.ProjectLogits(hidden, 1);
@@ -515,6 +517,7 @@ public sealed class TextGenerationPipeline
                 if (stops.Contains(next)) return true;
                 generated.Add(next);
                 onToken?.Invoke(next);
+                if (request.IsHalted) return true;
 
                 next = session.Replay();
                 session.Pos++;
@@ -563,6 +566,7 @@ public sealed class TextGenerationPipeline
 
             generated.Add(next);
             onToken?.Invoke(next);
+            if (request.IsHalted) return true;
             if (generated.Count >= request.MaxTokens) return false;
 
             int maxDraft = Math.Min(Math.Min(SpecMaxDraftTokens, _model.Capabilities.MaxSpeculativeDepth),
@@ -594,6 +598,8 @@ public sealed class TextGenerationPipeline
                 generated.Add(draft[i]);
                 onToken?.Invoke(draft[i]);
                 accepted++;
+                // A halt keeps this draft token, which the verification pass already wrote to the cache.
+                if (request.IsHalted) { sawStop = true; break; }
             }
 
             if (mismatchNext is not null)

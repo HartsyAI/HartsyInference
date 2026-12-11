@@ -17,7 +17,7 @@ internal static class MessagesFile
     /// <exception cref="ArgumentException">The file is not a conversation this command can send.</exception>
     internal static (IReadOnlyList<TextMessage> Messages, IReadOnlyList<ToolDefinition>? Tools) Load(string rawPath, string? finalUserText)
     {
-        string path = Path.GetFullPath(rawPath.Trim().Trim('"'));
+        string path = ResolvePath(rawPath);
         if (!File.Exists(path))
             throw new FileNotFoundException($"Messages file not found: {path}");
         JsonDocument document;
@@ -57,6 +57,9 @@ internal static class MessagesFile
         }
     }
 
+    /// <summary>The full path a <c>--messages-file</c> value names, with surrounding whitespace and quotes removed.</summary>
+    internal static string ResolvePath(string rawPath) => Path.GetFullPath(rawPath.Trim().Trim('"'));
+
     private static TextMessage ReadMessage(JsonElement message, int index, string baseDirectory, string path)
     {
         if (message.ValueKind != JsonValueKind.Object)
@@ -64,11 +67,12 @@ internal static class MessagesFile
         string role = Str(message, "role") ?? throw new ArgumentException($"Message {index} in '{path}' has no 'role'.");
         TextRole parsed = role switch
         {
-            "system" => TextRole.System,
+            // "developer" is OpenAI's newer name for the system role, as on the API's chat route.
+            "system" or "developer" => TextRole.System,
             "user" => TextRole.User,
             "assistant" => TextRole.Assistant,
             "tool" => TextRole.Tool,
-            _ => throw new ArgumentException($"Message {index} in '{path}' has role '{role}'; use system, user, assistant or tool."),
+            _ => throw new ArgumentException($"Message {index} in '{path}' has role '{role}'; use system, developer, user, assistant or tool."),
         };
         StringBuilder text = new();
         List<ImageData> images = [];

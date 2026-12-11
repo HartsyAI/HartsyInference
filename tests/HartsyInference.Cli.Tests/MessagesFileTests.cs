@@ -117,4 +117,20 @@ public sealed class MessagesFileTests : IDisposable
         }
         Assert.Contains("not found", TextCommand.MessagesFileConflict(new TextCommand.Settings { MessagesFile = Path.Combine(_dir, "none.json") }), StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void AQuotedPathWithSpacesAroundItIsTheFileItNames()
+    {
+        string file = Write("""[{"role":"user","content":"hi"}]""");
+        string quoted = $"  \"{file}\" ";
+        Assert.Null(TextCommand.MessagesFileConflict(new TextCommand.Settings { MessagesFile = quoted }));
+        Assert.Equal("hi", MessagesFile.Load(quoted, null).Messages[0].Content);
+    }
+
+    [Fact]
+    public void ADeveloperTurnIsASystemTurn_AsOnTheApi()
+    {
+        string file = Write("""[{"role":"developer","content":"Be brief."},{"role":"user","content":"Hi"}]""");
+        Assert.Equal([TextRole.System, TextRole.User], MessagesFile.Load(file, null).Messages.Select(m => m.Role));
+    }
 }

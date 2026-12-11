@@ -237,14 +237,16 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 for (int i = active.Count - 1; i >= 0; i--)
                 {
                     ActiveSeq seq = active[i];
-                    if (seq.Pending.Ct.IsCancellationRequested)
+                    // A halted reply ends with its result, read before the cancellation its caller may also have raised.
+                    bool halted = seq.Pending.Request.IsHalted;
+                    if (!halted && seq.Pending.Ct.IsCancellationRequested)
                     {
                         evicted.Add(seq);
                         Retire(seq);
                         active.RemoveAt(i);
                         continue;
                     }
-                    bool stoppedNow = seq.Stops.Contains(seq.Next);
+                    bool stoppedNow = halted || seq.Stops.Contains(seq.Next);
                     bool atLimit = seq.Generated.Count >= seq.Pending.Request.MaxTokens;
                     if (stoppedNow || atLimit)
                     {
