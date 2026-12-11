@@ -568,6 +568,23 @@ public sealed partial class CudaBackend
                 },
                 // The kernel reads the page buffers in place through the table: nothing is gathered, cast or repeated.
                 static (in AttentionCall _) => AttentionPreparationCost.None),
+            // Many one-row sequences over one shared page buffer whose lines list distinct pages (a sparse selection's prefill):
+            // rows go 16 at a time against the union of their pages, on F16 tensor cores. Ahead of F.10, which keeps every call
+            // this one declines (a short batch, an LSE, an F16 or BF16 cache, lines not stated distinct, F16 refused, the knob off).
+            new DelegateAttentionRow(Cap("flash.prefill.lengths.paged", E, AttentionDTypes.F32, AttentionDTypes.F32,
+                    HM | AttentionLayouts.TokenMajor) with
+                {
+                    MinHeadDim = 128, MaxHeadDim = 256, Gqa = true, Masks = AttentionMaskSupport.Causal, SequenceLengths = true,
+                    PagedKv = true, MaxQueryTokens = 1, UsesQueryKey = AttentionFormats.F16, UsesProbValue = AttentionFormats.F16, Saturates = true,
+                }, "F.11",
+                (in AttentionCall c) => PagedPrefillAdmits(in c),
+                (in AttentionCall c) =>
+                {
+                    FlashAttentionPagedPrefill(in c);
+                    return true;
+                },
+                // The pages are read in place and cast to F16 as each tile is staged; nothing is gathered ahead of the kernel.
+                static (in AttentionCall _) => AttentionPreparationCost.None),
             // F.9 over one shared page buffer: each sequence reads its rows through its own line of the page table. The only
             // row that takes paged keys with sequence lengths, so it follows F.8: a paged call without lengths is F.8's,
             // and a row that takes lengths does not exclude a call without them.

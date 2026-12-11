@@ -87,7 +87,7 @@ public sealed partial class Qwen4Model
         if (ls.PleRingThrough != position)
             throw new InvalidOperationException($"The n-gram history holds {ls.PleRingThrough} positions; the step is at {position}.");
         using StageProfiler.Scope rowsStage = StageProfiler.Begin(be, StageName, "ple");
-        float[] emb = ple.Embedding(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(st.Ids), position, 1, be);
+        float[] emb = ple.Embeddings(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(st.Ids), position, 1, be);
         using Tensor embHost = HostMath.Tensor(emb, 1, ple.EmbedDim);
         be.CopyInto(ls.PleEmbedding!, embHost);
     }

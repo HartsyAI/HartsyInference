@@ -225,6 +225,12 @@ public static partial class EngineKnobs
         Str("vram.textPlacement", null, KnobScope.Construction, KnobDomain.Vram,
             "How a text model is placed when the request does not say: auto, gpu, split or offload.");
 
+    /// <summary>A recurrent text model that keeps its last conversation (Qwen4) starts a follow-up turn from that state and prefills only the
+    /// new tokens. <c>false</c> prefills every request's whole prompt, so a gate can compare answers with reuse on and off.</summary>
+    public static readonly Knob<bool> TextPrefixReuse =
+        Bool("vram.textPrefixReuse", true, KnobScope.Runtime, KnobDomain.Vram,
+            "Lets Qwen4 start a follow-up turn from its last conversation's state and prefill only the new tokens; false prefills every prompt in full.");
+
     /// <summary>The context, in tokens, a text model's load reserves memory for (llama.cpp's <c>-c</c>): the GGUF placement plan sizes the KV
     /// cache for it, and a <c>qwen4exp</c> load allocates each sequence's attention caches for it, so a request whose prompt and reply fit it
     /// never re-plans, grows or is refused. 0 (the default) plans from the loading request: its prompt and <c>max_tokens</c>, at least 8,192.</summary>

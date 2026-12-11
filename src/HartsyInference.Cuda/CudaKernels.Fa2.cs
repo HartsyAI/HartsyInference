@@ -154,6 +154,20 @@ public sealed partial class CudaKernels
             }
             _decLengthsCombine = _decodeLengthsModule.GetFunction("lm_fa_decode_lengths_combine");
         }
+        string pagedPrefill = Ptx("flash_attn_paged_prefill_f16");
+        if (CanLoad(pagedPrefill) && CudaArch.HasMmaK16(Sm))
+        {
+            _pagedPrefillModule = LoadOwnedModule(pagedPrefill);
+            _pagedUnion = _pagedPrefillModule.GetFunction("lm_paged_union");
+            // Head dim 256 at a group of 8 stages 67.5 KB of queries, past what a kernel gets without asking: the opt-in is sized
+            // for the largest group, and a device that cannot give it leaves the handle at zero (the call goes to F.10).
+            foreach ((int d, int slot) in new[] { (256, 0), (128, 1) })
+            {
+                nint fn = _pagedPrefillModule.TryGetFunction($"lm_fa2_paged_prefill_d{d}");
+                int shared = PagedPrefillSharedBytes(d, 8);
+                if (fn != 0 && shared <= MaxDynamicSharedBytes && CudaDriverApi.cuFuncSetAttribute(fn, 8, shared) == 0) _pagedPrefill[slot] = fn;
+            }
+        }
         string merge = Ptx("flash_attn_decode_merge");
         if (CanLoad(merge))
         {
@@ -164,6 +178,64 @@ public sealed partial class CudaKernels
 
     /// <summary>Head dimensions the kernel is built for.</summary>
     public static bool Fa2SupportsHeadDim(int d) => d == 64 || d == 128;
+
+    private CudaModule? _pagedPrefillModule;
+    private nint _pagedUnion;
+    private readonly nint[] _pagedPrefill = new nint[2];   // head dim 256, 128
+
+    /// <summary>Whether flash_attn_paged_prefill_f16.ptx serves a block of one-row sequences at this head dim and query-head group
+    /// (one warp per query head, at most 8), on a device with the m16n8k16 F16 instruction and the shared memory it needs.</summary>
+    public bool PagedPrefillSupports(int d, int group) =>
+        _pagedUnion != 0 && group >= 1 && group <= 8 && (d == 256 ? _pagedPrefill[0] != 0 : d == 128 && _pagedPrefill[1] != 0);
+
+    /// <summary>Dynamic shared memory of one paged block: the group's staged query rows, or a key and a value tile of 32 rows, at the
+    /// padded stride, whichever is larger.</summary>
+    private static int PagedPrefillSharedBytes(int d, int group) => Math.Max(group * 16, 2 * 32) * (d + 8) * sizeof(ushort);
+
+    /// <summary>Dynamic shared memory of the union kernel for a cache of <paramref name="pagesHeld"/> pages: one bit per page, in words.</summary>
+    public static int PagedUnionSharedBytes(int pagesHeld) => 2 * ((pagesHeld + 31) / 32) * sizeof(uint);
+
+    /// <summary>Static shared memory lm_paged_union declares in flash_attn_paged_prefill_f16.cu: <c>int total</c> and <c>int chunk[256]</c>.
+    /// The per-block limit counts it together with the dynamic bytes.</summary>
+    private const int PagedUnionStaticSharedBytes = (1 + 256) * sizeof(int);
+
+    /// <summary>Whether the union kernel fits the default per-block shared memory it launches under (no opt-in is set on it), static and
+    /// dynamic together. A cache past that is not admitted to the block row, and its calls stay on F.10.</summary>
+    public bool PagedUnionFits(int pagesHeld) => PagedUnionSharedBytes(pagesHeld) <= DefaultDynamicSharedBytes - PagedUnionStaticSharedBytes;
+
+    /// <summary>Lists each 16-row block's pages (ascending, with one bit per row that reads each) and each row's last page and how
+    /// many of its slots the row reads.</summary>
+    public unsafe void LaunchPagedUnion(ulong unionPages, ulong unionMask, ulong unionSlots, ulong unionCount, ulong rowLast, ulong rowLastCount, ulong table,
+        ulong lengths, int batch, int line, int pageSize, int pagesHeld, int maxUnion, nint stream)
+    {
+        if (_pagedUnion == 0) throw new InvalidOperationException("flash_attn_paged_prefill_f16.ptx not present in the Ptx folder.");
+        ulong pA = unionPages, mA = unionMask, sA = unionSlots, cA = unionCount, lA = rowLast, lcA = rowLastCount, tA = table, lenA = lengths;
+        int bA = batch, lineA = line, sizeA = pageSize, heldA = pagesHeld, maxA = maxUnion;
+        void** a = stackalloc void*[13];
+        a[0] = &pA; a[1] = &mA; a[2] = &sA; a[3] = &cA; a[4] = &lA; a[5] = &lcA; a[6] = &tA; a[7] = &lenA; a[8] = &bA; a[9] = &lineA;
+        a[10] = &sizeA; a[11] = &heldA; a[12] = &maxA;
+        CudaDriverApi.cuLaunchKernel(_pagedUnion, (uint)((batch + 15) / 16), 1, 1, 256, 1, 1, (uint)PagedUnionSharedBytes(pagesHeld), stream, (nint)a, 0)
+            .ThrowOnError();
+    }
+
+    /// <summary>Attends each 16-row block against the pages <see cref="LaunchPagedUnion"/> listed: one block per (row block, KV head),
+    /// one warp per query head of the group.</summary>
+    public unsafe void LaunchPagedPrefill(ulong output, ulong q, ulong k, ulong v, ulong unionPages, ulong unionMask, ulong unionSlots, ulong unionCount,
+        ulong rowLast, ulong rowLastCount, int batch, int hq, int hkv, int poolRows, int kvGroup, int pageSize, int maxUnion, float scale, int d,
+        nint stream)
+    {
+        nint fn = d == 256 ? _pagedPrefill[0] : d == 128 ? _pagedPrefill[1] : 0;
+        if (fn == 0 || !PagedPrefillSupports(d, kvGroup))
+            throw new InvalidOperationException($"flash_attn_paged_prefill_f16 has no kernel for head dim {d}, group {kvGroup}.");
+        ulong oA = output, qA = q, kA = k, vA = v, pA = unionPages, mA = unionMask, sA = unionSlots, cA = unionCount, lA = rowLast, lcA = rowLastCount;
+        int bA = batch, hqA = hq, hkvA = hkv, lkA = poolRows, gA = kvGroup, sizeA = pageSize, maxA = maxUnion;
+        float scaleA = scale;
+        void** a = stackalloc void*[18];
+        a[0] = &oA; a[1] = &qA; a[2] = &kA; a[3] = &vA; a[4] = &pA; a[5] = &mA; a[6] = &sA; a[7] = &cA; a[8] = &lA; a[9] = &lcA;
+        a[10] = &bA; a[11] = &hqA; a[12] = &hkvA; a[13] = &lkA; a[14] = &gA; a[15] = &sizeA; a[16] = &maxA; a[17] = &scaleA;
+        CudaDriverApi.cuLaunchKernel(fn, (uint)((batch + 15) / 16), (uint)hkv, 1, (uint)(32 * kvGroup), 1, 1,
+            (uint)PagedPrefillSharedBytes(d, kvGroup), stream, (nint)a, 0).ThrowOnError();
+    }
 
     /// <summary>The device limit on a grid's y and z extents.</summary>
     public const int MaxGridYz = 65_535;

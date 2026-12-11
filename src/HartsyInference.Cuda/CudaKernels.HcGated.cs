@@ -28,6 +28,7 @@ public sealed partial class CudaKernels
         _hcGatedDown = _hcGatedModule.GetFunction("hc_gated_down_f32");
         _hcGatedUp = _hcGatedModule.GetFunction("hc_gated_up_f32");
         _hcGatedWrite = _hcGatedModule.GetFunction("hc_gated_write_f32");
+        LoadHcGatedRowsKernels();
         string q8 = Ptx("hc_gated_q8_0");
         if (!CanLoad(q8)) return;
         _hcGatedQ8Module = LoadOwnedModule(q8, required: false);

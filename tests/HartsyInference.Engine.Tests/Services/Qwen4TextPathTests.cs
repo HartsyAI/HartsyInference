@@ -428,6 +428,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         ];
 
         Assert.Equal([0L, 100L, 0L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100));
+        // The Gated DeltaNet layers hold the conversation marks; the attention layers their caches, not both.
+        Assert.Equal([7L, 100L, 7L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100, 7));
     }
 
     /// <summary>A qwen4exp-shaped demand: dense and routed-expert bytes, a layer count, and the split-offload capability the reader sets.</summary>
@@ -578,6 +580,139 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PromptTokens > 0, "the chat template produced no prompt tokens");
         Assert.True(result.CompletionTokens >= 1, "the trunk produced no reply token");
         Assert.True(result.PrefillMilliseconds > 0, "the SSM route reported no prefill time, so the CLI and the API cannot report a speed");
+    }
+
+    /// <summary>A second turn whose prompt starts with the first turn's prefills only its new tokens: the usage reports the rest as cached, and
+    /// its greedy reply is a fresh engine's reply to the same second turn (the token-level equality of the reused state is LLM.Tests'
+    /// Qwen4PrefixReuseTests, to the bit).</summary>
+    [Qwen4TinyFact]
+    public async Task SecondTurn_ReusesTheFirstTurnsPrefix()
+    {
+        string path = WriteTokenizedTiny();
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest first = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 3,
+        };
+        using InferenceEngine engine = new("cpu");
+        TextResult one = await engine.Text.GenerateAsync(spec, first);
+        Assert.Equal(0, one.CachedPromptTokens);
+        TextRequest second = first with
+        {
+            Messages = [.. first.Messages, new TextMessage { Role = TextRole.Assistant, Content = one.Text }, new TextMessage { Role = TextRole.User, Content = "and then?" }],
+        };
+        TextResult two = await engine.Text.GenerateAsync(spec, second);
+        Assert.True(two.CachedPromptTokens >= one.PromptTokens - 16, $"the second turn reused {two.CachedPromptTokens} of the first prompt's {one.PromptTokens} tokens");
+        Assert.True(two.CachedPromptTokens < two.PromptTokens);
+
+        using InferenceEngine freshEngine = new("cpu");
+        TextResult fresh = await freshEngine.Text.GenerateAsync(spec, second);
+        Assert.Equal(0, fresh.CachedPromptTokens);
+        Assert.Equal(fresh.Text, two.Text);
+        Assert.Equal(fresh.CompletionTokens, two.CompletionTokens);
+    }
+
+    /// <summary>A chat of <paramref name="turns"/>: user turns with a fixed assistant reply between them (the tiny trunk's own replies decode to
+    /// no text), greedy, three reply tokens.</summary>
+    private static TextRequest Chat(string device, params string[] turns)
+    {
+        List<TextMessage> messages = [];
+        for (int i = 0; i < turns.Length; i++)
+        {
+            if (i > 0) messages.Add(new TextMessage { Role = TextRole.Assistant, Content = $"reply {i}" });
+            messages.Add(new TextMessage { Role = TextRole.User, Content = turns[i] });
+        }
+        return new TextRequest { Messages = messages, Device = device, Temperature = 0, MaxTokens = 3 };
+    }
+
+    /// <summary>The follow-up cases on one engine, each against what it may reuse: an appended turn and a tool-style round (a later turn that
+    /// replaces the last reply) reuse the conversation; a regenerated reply (the same prompt) goes back one token; an edit two turns back goes
+    /// back to that turn's mark; a different conversation in between, another tenant, another prefix key, an image prompt and an unload all
+    /// start over; a reply cancelled mid-way is still reused.</summary>
+    [Qwen4TinyFact]
+    public async Task FollowUps_ReuseExactlyWhatTheyMay()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        using InferenceEngine engine = new("cpu");
+        async Task<TextResult> Ask(TextRequest request) => await engine.Text.GenerateAsync(spec, request);
+
+        TextResult a1 = await Ask(Chat("cpu", "first question about apples"));
+        Assert.Equal(0, a1.CachedPromptTokens);
+        const int Lead = 16;   // Qwen4SsmModel.MarkLead: each prompt's mark sits this many tokens before its end
+        // An appended turn: the first prompt is reused up to its mark (the reply as rendered differs from the ids generated).
+        TextResult a2 = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard"));
+        Assert.InRange(a2.CachedPromptTokens, a1.PromptTokens - Lead, a2.PromptTokens - 1);
+        // The same prompt again (a regenerated reply): back to its mark.
+        TextResult again = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard"));
+        Assert.Equal(again.PromptTokens - Lead, again.CachedPromptTokens);
+        // A third turn, then an edit of the second: back to the first prompt's mark.
+        TextResult a3 = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard", "third question about plums, figs and the summer harvest in the valley"));
+        Assert.True(a3.CachedPromptTokens >= a2.PromptTokens - Lead, $"third turn reused {a3.CachedPromptTokens}");
+        TextResult edited = await Ask(Chat("cpu", "first question about apples", "an edited second question about something else entirely, with more words", "third question about plums, figs and the summer harvest in the valley"));
+        Assert.Equal(a1.PromptTokens - Lead, edited.CachedPromptTokens);
+
+        // A different conversation in between: the state is that conversation's, so the old one starts over.
+        TextResult b1 = await Ask(Chat("cpu", "an unrelated conversation about the weather"));
+        Assert.Equal(0, b1.CachedPromptTokens);
+        TextResult backToA = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard"));
+        Assert.Equal(0, backToA.CachedPromptTokens);
+
+        // Another tenant or another prefix key does not start from this state, even with the same prompt.
+        TextRequest same = Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard");
+        Assert.Equal(0, (await Ask(same with { TenantId = "someone-else" })).CachedPromptTokens);
+        Assert.Equal(0, (await Ask(same with { PrefixCacheKey = "chat-2" })).CachedPromptTokens);
+        Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+
+        // An image prompt starts its own sequence, and the text turn after it starts over.
+        await Ask(ImageRequest("cpu"));
+        Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+
+        // A reply cancelled after its first token: the state holds the prompt and that token, and the follow-up reuses the prompt.
+        using (CancellationTokenSource cancel = new())
+        {
+            try
+            {
+                await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, same with { MaxTokens = 50 }, cancel.Token))
+                    if (chunk.Kind != TextChunkKind.Status) cancel.Cancel();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+        TextResult afterCancel = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard", "after the cancel"));
+        Assert.True(afterCancel.CachedPromptTokens >= a2.PromptTokens - Lead, $"reused {afterCancel.CachedPromptTokens} after a cancelled reply");
+
+        // Unloading drops the state: AlwaysFreeMemory unloads after the request, and the next load starts over.
+        await Ask(same with { AlwaysFreeMemory = true });
+        Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+    }
+
+    /// <summary><c>vram.textPrefixReuse=false</c> prefills every prompt in full: the follow-up reuses nothing, and on again it reuses.</summary>
+    [Qwen4TinyFact]
+    public async Task PrefixReuseOff_PrefillsEveryPromptInFull()
+    {
+        string path = WriteTokenizedTiny();
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        using InferenceEngine engine = new("cpu");
+        const string Opening = "first question about apples, pears, plums, cherries and the other fruits of the orchard in the valley";
+        TextRequest first = Chat("cpu", Opening), second = Chat("cpu", Opening, "and then what?");
+        KnobStore.Set(EngineKnobs.TextPrefixReuse, false);
+        try
+        {
+            await engine.Text.GenerateAsync(spec, first);
+            Assert.Equal(0, (await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextPrefixReuse);
+        }
+        await engine.Text.GenerateAsync(spec, first);
+        Assert.True((await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens > 0);
     }
 
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
@@ -801,6 +936,34 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Contains("one image per request", ex.Message);
     }
 
+    /// <summary>Tools no longer refuse an image request: the conversation keeps its tool turns, and a forced tool is named in the system turn as on the text route.</summary>
+    [Fact]
+    public void VisionMessages_TakeToolsAndToolTurns_AndForceTheNamedTool()
+    {
+        ToolDefinition weather = new() { Name = "get_weather", Description = "Weather", JsonSchema = "{}" };
+        TextRequest request = ImageRequest("cpu") with
+        {
+            SystemPrompt = "be brief",
+            Tools = [weather],
+            ForceToolId = "get_weather",
+            Messages =
+            [
+                .. ImageRequest("cpu").Messages,
+                new TextMessage { Role = TextRole.Assistant, Content = "", ToolCalls = [new NativeToolCall { Id = "call_1", Name = "get_weather" }] },
+                new TextMessage { Role = TextRole.Tool, Content = "sunny", ToolCallId = "call_1" },
+            ],
+        };
+        IReadOnlyList<LLM.ChatTemplates.ChatMessage> messages = TextService.Qwen4VisionMessages(request);
+
+        Assert.Equal(["system", "user", "assistant", "tool"], messages.Select(m => m.Role));
+        Assert.Contains("be brief", messages[0].Content, StringComparison.Ordinal);
+        Assert.Contains("get_weather", messages[0].Content, StringComparison.Ordinal);
+        Assert.Equal("call_1", Assert.Single(messages[2].ToolCalls!).Id);
+        Assert.Equal("call_1", messages[3].ToolCallId);
+
+        Assert.Throws<HartsyInference.Core.Exceptions.HartsyInferenceException>(() => TextService.Qwen4VisionMessages(request with { ForceToolId = "missing" }));
+    }
+
     /// <summary>The image becomes block 0 ahead of its turn's text, and the system prompt leads the conversation.</summary>
     [Fact]
     public void VisionMessages_PutTheImageAheadOfItsText()
@@ -851,7 +1014,9 @@ public sealed class Qwen4TextPathTests : IDisposable
 
             Assert.Contains("reasoning open True", await Run(null, 100));
             Assert.Contains("reasoning open False", await Run(false, 100));
-            Assert.Contains("reasoning open False", await Run(null, null));
+            // Unset switch and effort think by default, as the reference encoder does; an explicit off still wins.
+            Assert.Contains("reasoning open True", await Run(null, null));
+            Assert.Contains("reasoning open False", await Run(false, null));
             Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => Run(null, 60));
             Assert.Contains("Qwen4 reasoning effort 60 is refused by name", ex.ToString());
         }

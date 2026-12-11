@@ -15,6 +15,7 @@ public sealed partial class TextService
     private static GenOutcome RunKimiVision(KimiK31TextModel kimi, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        RequireNoStopStrings(request, "the Kimi K3.1 image route");
         int lastUser = request.Messages.Count - 1;
         while (lastUser >= 0 && request.Messages[lastUser].Role != TextRole.User) lastUser--;
         for (int i = 0; i < request.Messages.Count; i++)

@@ -3,9 +3,11 @@
 //   ssm_conv_split_prefill_f32      causal depthwise conv over [history ; qkvMixed] + SiLU, split to q/k/v
 //   ssm_l2norm_rows_f32             per-head L2 norm (then a post-scale) of q or k, one warp per row
 //   ssm_conv_history_update_f32     advances the conv carry to this call's last (kernel-1) pre-conv rows
-//   ssm_delta_prefill_f32           the delta-rule recurrence, one warp per (state row, value head), sequential
+//   ssm_delta_prefill_f32           the delta-rule recurrence, one half-warp per (state row, value head), sequential
 //                                   over tokens: the rows of a head's [sv, sk] state never interact, so every
-//                                   row is its own scan and the whole state stays in registers
+//                                   row is its own scan and the whole state stays in registers; the block stages
+//                                   its tokens in shared memory (ssm_delta_prefill_rowwarp_f32: a warp per row,
+//                                   reading global memory every token, under numerics.ssmScanStaged=false)
 //   ssm_gated_norm_prefill_f32      rmsnorm(o)·normW·gate(z) per (token, value head), in place; gate is silu(z)
 //                                   (Qwen3.5) or sigmoid(z) (Qwen4) by the `sigmoid` argument. The delta scan is
 //                                   gate-agnostic; only this final norm differs.
@@ -84,9 +86,150 @@ __global__ void ssm_conv_history_update_f32(float* __restrict__ history, const f
         history[(size_t)(kernel - 1 - carry + r) * convDim + c] = qkvMixed[(size_t)(seq - carry + r) * convDim + c];
 }
 
-// grid = (ceil(sv / rowsPerBlock), hv), blockDim.x = 32 * rowsPerBlock. Warp w of block (bx, h) owns state row
-// bx * rowsPerBlock + w of value head h; its sk columns live in registers, strided over the lanes.
-__global__ void ssm_delta_prefill_f32(
+// grid = (ceil(sv / SSM_SCAN_ROWS), hv), blockDim.x = 256, dynamic shared memory ssm_scan_smem_bytes(sk) (host:
+// CudaKernels.SsmScanSharedBytes). Each half-warp owns one state row of value head h, its sk columns in registers, sk / 16
+// per lane. The block stages SSM_SCAN_CHUNK tokens at a time in shared memory (their k and q, the head's decay, beta and k.q,
+// and its rows' v), so a step reads no global memory. Per step the row's two dots with k and q reduce together, and the
+// readout is o = (S·q) + delta (k·q), which equals the reference's ((S + k delta)·q) up to rounding.
+#define SSM_SCAN_ROWS 16
+#define SSM_SCAN_CHUNK 16
+#define SSM_SCAN_MAX_COLS 16   // sk <= 256
+
+__device__ __forceinline__ float half_warp_sum(float v)
+{
+    for (int offset = 8; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+    return v;
+}
+
+__global__ void __launch_bounds__(256) ssm_delta_prefill_f32(
+    float* __restrict__ output,          // [seq, hv*sv]  pre-norm readout o = S·q
+    float* __restrict__ state,           // [hv, sv, sk]
+    const float* __restrict__ q,         // [seq, (hv/repeat)*sk]
+    const float* __restrict__ k,         // [seq, (hv/repeat)*sk]
+    const float* __restrict__ v,         // [seq, hv*sv]
+    const float* __restrict__ alphaRaw,  // [seq, hv]
+    const float* __restrict__ betaRaw,   // [seq, hv]
+    const float* __restrict__ dtBias,    // [hv]
+    const float* __restrict__ ssmA,      // [hv]
+    unsigned int seq,
+    unsigned int hv,
+    unsigned int sv,
+    unsigned int sk,
+    unsigned int repeat)
+{
+    extern __shared__ float smem[];
+    float* ks = smem;                                   // [CHUNK][sk]
+    float* qs = ks + SSM_SCAN_CHUNK * sk;               // [CHUNK][sk]
+    float* vs = qs + SSM_SCAN_CHUNK * sk;               // [CHUNK][ROWS]
+    float* os = vs + SSM_SCAN_CHUNK * SSM_SCAN_ROWS;    // [CHUNK][ROWS]
+    float* gs = os + SSM_SCAN_CHUNK * SSM_SCAN_ROWS;    // [CHUNK] decay
+    float* bs = gs + SSM_SCAN_CHUNK;                    // [CHUNK] beta
+    float* kq = bs + SSM_SCAN_CHUNK;                    // [CHUNK] k.q
+
+    const unsigned int h = blockIdx.y;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int sub = lane & 15u, local = warp * 2u + (lane >> 4);
+    const unsigned int rowBase = blockIdx.x * SSM_SCAN_ROWS, row = rowBase + local;
+    const bool live = row < sv;
+    const unsigned int kh = h / repeat;
+    const unsigned int keyDim = (hv / repeat) * sk;
+    const unsigned int valueDim = hv * sv;
+    const unsigned int cols = (sk + 15u) >> 4;
+    float* st = state + ((size_t)h * sv + (live ? row : 0u)) * sk;
+    float s[SSM_SCAN_MAX_COLS];
+#pragma unroll
+    for (int i = 0; i < SSM_SCAN_MAX_COLS; i++)
+    {
+        unsigned int c = sub + 16u * i;
+        s[i] = live && i < (int)cols && c < sk ? st[c] : 0.0f;
+    }
+    const float bias = dtBias[h];
+    const float decay = ssmA[h];
+
+    for (unsigned int t0 = 0; t0 < seq; t0 += SSM_SCAN_CHUNK)
+    {
+        const unsigned int count = seq - t0 < SSM_SCAN_CHUNK ? seq - t0 : SSM_SCAN_CHUNK;
+        __syncthreads();   // the previous chunk's readouts are written out and its k, q are no longer read
+        for (unsigned int i = tid; i < count * sk; i += blockDim.x)
+        {
+            unsigned int t = i / sk, c = i - t * sk;
+            ks[i] = k[(size_t)(t0 + t) * keyDim + (size_t)kh * sk + c];
+            qs[i] = q[(size_t)(t0 + t) * keyDim + (size_t)kh * sk + c];
+        }
+        for (unsigned int i = tid; i < count * SSM_SCAN_ROWS; i += blockDim.x)
+        {
+            unsigned int t = i / SSM_SCAN_ROWS, r = i - t * SSM_SCAN_ROWS;
+            vs[i] = rowBase + r < sv ? v[(size_t)(t0 + t) * valueDim + (size_t)h * sv + rowBase + r] : 0.0f;
+        }
+        if (tid < count)
+        {
+            float av = alphaRaw[(size_t)(t0 + tid) * hv + h] + bias;
+            float softplus = av > 20.0f ? av : logf(1.0f + expf(av));
+            gs[tid] = expf(softplus * decay);
+            bs[tid] = 1.0f / (1.0f + expf(-betaRaw[(size_t)(t0 + tid) * hv + h]));
+        }
+        __syncthreads();
+        // k.q per token: one warp per token, before any row needs it.
+        for (unsigned int t = warp; t < count; t += blockDim.x >> 5)
+        {
+            float p = 0.0f;
+            for (unsigned int c = lane; c < sk; c += 32u) p += ks[t * sk + c] * qs[t * sk + c];
+            p = warp_sum(p);
+            if (lane == 0) kq[t] = p;
+        }
+        __syncthreads();
+
+        for (unsigned int t = 0; t < count; t++)
+        {
+            const float g = gs[t];
+            const float* kr = ks + t * sk;
+            const float* qr = qs + t * sk;
+            float pk = 0.0f, pq = 0.0f;
+            float kc[SSM_SCAN_MAX_COLS];
+#pragma unroll
+            for (int i = 0; i < SSM_SCAN_MAX_COLS; i++)
+            {
+                if (i >= (int)cols) break;
+                unsigned int c = sub + 16u * i;
+                float kv = c < sk ? kr[c] : 0.0f;
+                float qv = c < sk ? qr[c] : 0.0f;
+                kc[i] = kv;
+                s[i] *= g;
+                pk += s[i] * kv;
+                pq += s[i] * qv;
+            }
+            pk = half_warp_sum(pk);
+            pq = half_warp_sum(pq);
+            const float delta = (vs[t * SSM_SCAN_ROWS + local] - pk) * bs[t];
+#pragma unroll
+            for (int i = 0; i < SSM_SCAN_MAX_COLS; i++)
+            {
+                if (i >= (int)cols) break;
+                s[i] += kc[i] * delta;
+            }
+            if (sub == 0) os[t * SSM_SCAN_ROWS + local] = pq + delta * kq[t];
+        }
+        __syncthreads();
+        for (unsigned int i = tid; i < count * SSM_SCAN_ROWS; i += blockDim.x)
+        {
+            unsigned int t = i / SSM_SCAN_ROWS, r = i - t * SSM_SCAN_ROWS;
+            if (rowBase + r < sv) output[(size_t)(t0 + t) * valueDim + (size_t)h * sv + rowBase + r] = os[i];
+        }
+    }
+    if (live)
+    {
+#pragma unroll
+        for (int i = 0; i < SSM_SCAN_MAX_COLS; i++)
+        {
+            unsigned int c = sub + 16u * i;
+            if (i < (int)cols && c < sk) st[c] = s[i];
+        }
+    }
+}
+
+// The row-per-warp scan this kernel replaced, kept as the reference form of the recurrence: grid = (ceil(sv / rowsPerBlock), hv),
+// blockDim.x = 32 * rowsPerBlock; warp w of block (bx, h) owns state row bx * rowsPerBlock + w of value head h.
+__global__ void ssm_delta_prefill_rowwarp_f32(
     float* __restrict__ output,          // [seq, hv*sv]  pre-norm readout o = S·q
     float* __restrict__ state,           // [hv, sv, sk]
     const float* __restrict__ q,         // [seq, (hv/repeat)*sk]

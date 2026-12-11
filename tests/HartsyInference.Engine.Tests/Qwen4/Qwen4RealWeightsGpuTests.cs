@@ -36,6 +36,7 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// contexts.</item>
 /// <item><c>QWEN4_TOKENS</c>: probe steps, default 32 (at most the forced ids' count when forcing).</item>
 /// <item><c>QWEN4_DECODE</c>: <c>cached</c> (default, one new row per step) or <c>recompute</c> (the whole context each step).</item>
+/// <item><c>QWEN4_WARM_PREFILL</c>: <c>1</c> runs one untimed prefill of the prompt before the timed one (cached decode only).</item>
 /// <item><c>QWEN4_MAX_PASS_ROWS</c>: a cap on the rows of one trunk pass (<see cref="Qwen4Model.MaxPassRows"/>) for the probe and chat facts, so a
 /// prefill runs 1 row at a time (the decode route), 8 on the small-m route, or unbounded when unset.</item>
 /// <item><c>QWEN4_PROBE_OUT</c>, <c>QWEN4_LOGITS_OUT</c>, <c>QWEN4_CHAT_OUT</c>: the probe JSON, every step's logits as little-endian F32
@@ -97,6 +98,14 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         try
         {
             model.ResetState();
+            if (!recompute && Environment.GetEnvironmentVariable("QWEN4_WARM_PREFILL") == "1")
+            {
+                // A warm measurement: one untimed prefill of the same prompt first (weight casts, modules, pools), then a fresh sequence.
+                model.ReserveContext(input.Prompt.Length, steps, backend);
+                model.ForwardLastLogits(backend, input.Prompt);
+                model.ResetState();
+                if (StageProfiler.Enabled) StageProfiler.Reset();
+            }
             // As the generation pipeline does: the sequence's caches are sized for its prompt and steps before the prefill.
             if (!recompute) model.ReserveContext(input.Prompt.Length, steps * stepRows, backend);
             int[] next = input.Prompt;
@@ -398,6 +407,42 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         }
         double[] logprobs = [.. top.Select(v => v - logZ)];
         return new ProbeStep(step, seqLen, ms, ids[0], ids, top, logprobs);
+    }
+
+    /// <summary>A long conversation's follow-up turn on real weights: turn 1 is <c>QWEN4_REUSE_PROMPT_FILE</c>'s text as the user message, turn 2
+    /// appends the reply and a short question. Prints each turn's prompt and cached tokens and time to first token, then turn 2 again with the
+    /// state dropped (a full re-prefill) and whether its greedy reply is the same. With <c>QWEN4_REUSE_OUT</c> the lines go to that file.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_REUSE_PROMPT_FILE")]
+    public async Task Chat_FollowUpTurn_ReusesTheConversation()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        string text = File.ReadAllText(Environment.GetEnvironmentVariable("QWEN4_REUSE_PROMPT_FILE")!);
+        ITextService service = loaded.Engine.Text;
+        TextRequest first = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = text + "\n\nWhat does this code do? Answer in two sentences." }],
+            Device = load.Device, Placement = load.PlacementRequested, Temperature = 0, Greedy = true, MaxTokens = 48, EnableThinking = false,
+        };
+        TextResult one = await service.GenerateAsync(load.Spec, first);
+        TextRequest second = first with
+        {
+            Messages = [.. first.Messages, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
+                new TextMessage { Role = TextRole.User, Content = "Name the class it starts with." }],
+        };
+        TextResult two = await service.GenerateAsync(load.Spec, second);
+        // A different tenant cannot start from the state: the same turn 2 re-prefills in full.
+        TextResult full = await service.GenerateAsync(load.Spec, second with { TenantId = "qwen4-reuse-cold" });
+        string[] lines =
+        [
+            $"turn 1: prompt {one.PromptTokens}, cached {one.CachedPromptTokens}, ttft {one.PrefillMilliseconds:F0} ms, decode {one.Usage.DecodeTokensPerSecond:F1} tok/s",
+            $"turn 2 (reused): prompt {two.PromptTokens}, cached {two.CachedPromptTokens}, ttft {two.PrefillMilliseconds:F0} ms, decode {two.Usage.DecodeTokensPerSecond:F1} tok/s",
+            $"turn 2 (full re-prefill): prompt {full.PromptTokens}, cached {full.CachedPromptTokens}, ttft {full.PrefillMilliseconds:F0} ms",
+            $"turn 2 replies equal: {two.Text == full.Text}",
+        ];
+        foreach (string line in lines) output.WriteLine(line);
+        if (ResolveOutput("QWEN4_REUSE_OUT") is { } outPath) File.WriteAllLines(outPath, lines);
+        Assert.True(two.CachedPromptTokens >= one.PromptTokens - Qwen4SsmModel.MarkLead, $"turn 2 reused {two.CachedPromptTokens} of {one.PromptTokens}");
+        Assert.Equal(0, full.CachedPromptTokens);
     }
 
     private static IBackend[] StageBackends(TextDeviceSlot slot) =>

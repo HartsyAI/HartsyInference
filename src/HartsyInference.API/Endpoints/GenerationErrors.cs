@@ -9,26 +9,34 @@ namespace HartsyInference.API.Endpoints;
 /// <summary>Maps the exceptions <see cref="HartsyInference.Engine.Services.IInferenceEngine"/>'s typed services can throw to HTTP status codes, shared by every generation route's non-streaming path.</summary>
 internal static class GenerationErrors
 {
-    public static IResult Map(Exception ex) => ex switch
+    public static IResult Map(Exception ex)
     {
-        QueueFullException => WithRetryAfter(HartsyInferenceServiceExtensions.Problem(StatusCodes.Status429TooManyRequests, ex.Message, "rate_limit_error")),
+        (int status, string type) = Classify(ex);
+        IResult problem = HartsyInferenceServiceExtensions.Problem(status, ex.Message, type);
+        return ex is QueueFullException or SchedulerQueueFullException ? WithRetryAfter(problem) : problem;
+    }
+
+    /// <summary>The HTTP status and OpenAI error type for <paramref name="ex"/>; a streamed reply that fails after its headers went out reports the same type in an error event.</summary>
+    internal static (int Status, string Type) Classify(Exception ex) => ex switch
+    {
+        QueueFullException => (StatusCodes.Status429TooManyRequests, "rate_limit_error"),
         // The scheduler's waiting queue is full (continuous batching): the same answer the server's own queue gives.
-        SchedulerQueueFullException => WithRetryAfter(HartsyInferenceServiceExtensions.Problem(StatusCodes.Status429TooManyRequests, ex.Message, "rate_limit_error")),
+        SchedulerQueueFullException => (StatusCodes.Status429TooManyRequests, "rate_limit_error"),
         // The scheduler stopped (the model was unloaded or reloaded) while this request was queued or running: retryable, not a server fault.
-        SchedulerStoppedException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status503ServiceUnavailable, ex.Message, "server_error"),
+        SchedulerStoppedException => (StatusCodes.Status503ServiceUnavailable, "server_error"),
         // A request queued behind a model unload: retryable, the model was dropped under it.
-        ModelUnloadedException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status503ServiceUnavailable, ex.Message, "server_error"),
+        ModelUnloadedException => (StatusCodes.Status503ServiceUnavailable, "server_error"),
         // No checkpoint resolved for the requested model — a client input problem, not a server fault. The image
         // path throws FileNotFoundException for this; the text path throws HartsyInferenceException for the same
         // condition (see TextService.LoadInto) — both are "you asked for a model with no resolvable checkpoint".
-        FileNotFoundException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, ex.Message, "invalid_request_error"),
-        HartsyInferenceException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, ex.Message, "invalid_request_error"),
+        FileNotFoundException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
+        HartsyInferenceException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
         // Checkpoint resolved but no recipe is lifted into the Engine for that family yet.
-        NotSupportedException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status501NotImplemented, ex.Message, "invalid_request_error"),
+        NotSupportedException => (StatusCodes.Status501NotImplemented, "invalid_request_error"),
         // A malformed request.settings block: unknown id, unparsable value, or a setting that binds at model load
         // and so cannot be changed per request. All three are the caller's to fix.
-        ArgumentException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, ex.Message, "invalid_request_error"),
-        _ => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status500InternalServerError, ex.Message, "server_error"),
+        ArgumentException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
+        _ => (StatusCodes.Status500InternalServerError, "server_error"),
     };
 
     /// <summary>How long a client should wait before retrying a full queue, in seconds.</summary>

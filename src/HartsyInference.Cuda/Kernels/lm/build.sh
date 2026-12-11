@@ -14,6 +14,7 @@ KERNELS=(
     "flash_attn_decode_gqa_paged"
     "flash_attn_decode_lengths"
     "flash_attn_decode_merge"
+    "flash_attn_paged_prefill_f16"
     "kv_scatter_f16"
     "lm_sample_topk"
     "lm_norm_q8_fast"
@@ -46,7 +47,7 @@ KERNELS=(
     "mxfp4_linear_f32"
 )
 # m16n8k16 F16 MMA and cp.async: no Turing build. Turing takes the flash_attn_f32 rows.
-SM80_ONLY=("flash_attn_causal_f16")
+SM80_ONLY=("flash_attn_causal_f16" "flash_attn_paged_prefill_f16")
 # Shipped as CUDA 13.0.88 nvcc output, which the decode timings were taken on; nvrtc emits different PTX for these.
 NVCC_BUILT=(
     "lm_f32"

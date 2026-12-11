@@ -38,7 +38,12 @@ A Qwen4 load allocates each sequence's attention caches on the device stage that
 (llama.cpp's `-c`) sets that context; 0, the default, plans it from the loading request: about one token per three prompt characters, plus
 `max_tokens`, at least 8,192. The placement charges the caches before it sizes the expert cache, so a larger setting can move experts to host
 offload. A request whose prompt and `max_tokens` fit the setting runs in the reserved caches and never re-plans, grows or is refused. A
-longer one gets caches of its own size when every stage has room, and is otherwise refused by name with the numbers. The load log prints one line with the context, each stage's reserve in MB, and what a longer request
+longer one gets caches of its own size when every stage has room, and is otherwise refused by name with the numbers. A follow-up turn whose
+prompt starts with the last conversation (its prompt, or its prompt and reply as generated) keeps that state and prefills only the new
+tokens, when it fits the caches the state already has. A conversation past the reserve is sized with room for its next turns (4,096
+tokens or a quarter of the prompt) so it keeps reusing. A request without a `PrefixCacheKey` reuses its tenant's last conversation, so on a
+server shared by callers in one tenant the time to first token shows whether another caller's conversation began with the same tokens (no
+content is shared); `vram.textPrefixReuse=false` turns reuse off. The load log prints one line with the context, each stage's reserve in MB, and what a longer request
 does. Set it with `hartsy settings set vram.textContextTokens 32768`, for one run with `--set vram.textContextTokens=32768`, through the API
 with `PUT /settings/engine/vram.textContextTokens` (`{"value": "32768"}`), or in SwarmUI through the engine settings file or `KnobStore.Set`
 from the extension. The setting is `Construction`: restart, or load the model again, to apply it.

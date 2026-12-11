@@ -82,6 +82,55 @@ public sealed class Qwen4PleDeviceTests
             Assert.True(BitConverter.SingleToInt32Bits(whole[i]) == BitConverter.SingleToInt32Bits(chunked[i]), $"element {i}: {whole[i]} vs {chunked[i]}");
     }
 
+    /// <summary>The many-row path (<see cref="Qwen4PleLayer.ForwardRows"/>: backend ops after the table reads, a history that keeps only the
+    /// conv window) against the host layer over the whole sequence, in passes shorter and longer than the conv's reach, EOS resets
+    /// included.</summary>
+    [Fact]
+    public void ManyRowPath_MatchesTheHostPath_AcrossPasses()
+    {
+        Qwen4Config cfg = Qwen4PleRowReadTests.Config(DType.F32);
+        int rows = cfg.PleHeads * 7;
+        using Tensor table = Qwen4PleRowReadTests.Table(DType.F32, rows, cfg.PleEmbedDim / cfg.PleHeads);
+        Dictionary<string, float[]> weights = Qwen4PleRowReadTests.Weights(cfg);
+        Qwen4PleLayer layer = Qwen4PleLayer.Create(cfg, cfg.PleLayers[0], weights,
+            Qwen4GgufWeights.PleRows(Qwen4PleRowReadTests.Metadata(cfg), table, cfg));
+        int D = cfg.HcCount * cfg.HiddenSize, reach = (cfg.PleConvKernel - 1) * cfg.NgramSize;
+        int[] passes = [2, reach + 4, 1, reach];
+        int length = passes.Sum();
+        Random random = new(11);
+        int[] ids = new int[length];
+        for (int i = 0; i < length; i++) ids[i] = i % 9 == 4 ? cfg.EosTokenId : random.Next(3, 90);
+        float[] x = new float[length * D];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() - 0.5);
+
+        float[] delta = layer.Forward(x, ids);
+        float[] want = new float[x.Length];
+        for (int i = 0; i < x.Length; i++) want[i] = x[i] + delta[i];
+
+        Qwen4PleTensors w = layer.CreateTensors(null, null);
+        using CpuBackend backend = new();
+        Qwen4Rows gated = new(D, keepRows: reach);
+        List<float> got = [];
+        int start = 0;
+        try
+        {
+            foreach (int T in passes)
+            {
+                float[] emb = layer.Embeddings(ids[..(start + T)], start, T);
+                // ForwardRows takes the stream it is given.
+                using Tensor y = layer.ForwardRows(backend, HostMath.Tensor(x.AsSpan(start * D, T * D), T, cfg.HcCount, cfg.HiddenSize), emb, T,
+                    start, gated, w);
+                got.AddRange(y.AsReadOnlySpan<float>().ToArray());
+                start += T;
+            }
+        }
+        finally
+        {
+            foreach (Tensor t in w.All()) t.Dispose();
+        }
+        AssertClose(want, got.ToArray());
+    }
+
     private static void AssertClose(float[] expected, float[] actual)
     {
         Assert.Equal(expected.Length, actual.Length);

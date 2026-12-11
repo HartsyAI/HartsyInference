@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Numerics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Reduction;
+using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -155,10 +157,13 @@ internal sealed class Qwen4PleLayer
         return window;
     }
 
-    /// <summary>The n-gram embedding <c>[T, E]</c> of the new positions <paramref name="start"/>..<c>start + T - 1</c>: the head blocks of every
-    /// n-gram order, hashed from the ids and read from the flat table. <paramref name="ids"/> is every id so far, the new ones last.</summary>
-    internal float[] Embedding(ReadOnlySpan<int> ids, int start, int T, IBackend? profile = null)
+    /// <summary>The n-gram embeddings <c>[T, E]</c> of the new positions <paramref name="start"/>..<c>start + T - 1</c>: the head blocks of every
+    /// n-gram order, hashed from the ids and read from the flat table. <paramref name="ids"/> is every id so far, the new ones last. Host work
+    /// over the ids only, so it may run before the stream reaches the layer.</summary>
+    public float[] Embeddings(ReadOnlySpan<int> ids, int start, int T, IBackend? profile = null)
     {
+        if (ids.Length != start + T)
+            throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
         int ctx = _ngram - 1;
         // Window position ctx + t is new row t (whole-history position ctx + start + t).
         long[] history = HistoryWindow(ids, start, T);
@@ -203,7 +208,7 @@ internal sealed class Qwen4PleLayer
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
         if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
-        float[] emb = Embedding(ids, start, T, profile);
+        float[] emb = Embeddings(ids, start, T, profile);
 
         // Key and value from the embedding; query from the stream; gate per stream.
         float[] keyN = new float[T * _D], gv = new float[T * _D];
@@ -251,6 +256,148 @@ internal sealed class Qwen4PleLayer
             ForRows(T, t => ConvRow(gated, start + t, gv.AsSpan(t * _D, _D), output.AsSpan(t * _D, _D)));
         }
         return output;
+    }
+
+    /// <summary>The layer over <paramref name="T"/> new rows with every step after the table reads on <paramref name="be"/>: the stream
+    /// <paramref name="x"/> (<c>[T, n, d]</c>, consumed) comes back with the PLE delta added, as
+    /// <see cref="Forward(float[], ReadOnlySpan{int}, int, Qwen4Rows, IBackend?, Qwen4PleDevice?)"/> computes it. Only the <c>[T, n]</c> gate logits
+    /// (for the signed square root) and the conv window the next call reads come to the host.</summary>
+    /// <param name="emb">The rows' n-gram embeddings (<see cref="Embeddings"/>), <c>[T, E]</c>.</param>
+    public Tensor ForwardRows(IBackend be, Tensor x, float[] emb, int T, int start, Qwen4Rows gated, Qwen4PleTensors w)
+    {
+        if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
+        if (emb.Length != T * _E) throw new ArgumentException($"Expected {T * _E} embedding values, got {emb.Length}.", nameof(emb));
+        using Tensor stream = x;
+        using StageProfiler.Scope rowsScope = StageProfiler.Begin(be, "qwen4", "ple_device");
+        // Device tensors change shape only by IntoShape (a move); a Reshape view would read the device copy back.
+        TensorShape rows3 = new(T, _n, _d);
+        Tensor keyRows = new(new TensorShape(T, _D), DType.F32);
+        using Tensor value = new(new TensorShape(T, _d), DType.F32);
+        using (StageProfiler.Begin(be, "qwen4", "ple_proj"))
+        using (Tensor embT = Transformer.HostMath.Tensor(emb, T, _E))
+        {
+            be.Linear(keyRows, embT, w.Key, null);
+            be.Linear(value, embT, w.Value, null);
+        }
+        using Tensor key = keyRows.IntoShape(rows3);
+        StageProfiler.Scope gateScope = StageProfiler.Begin(be, "qwen4", "ple_gate");
+        using Tensor keyN = GroupRms(be, key, w.NormKey, T);
+        using Tensor query = GroupRms(be, stream, w.NormQuery, T);
+
+        // The gate per row and stream: sign(g) * sqrt(max(|g|, 1e-6)) of the scaled dot, through a sigmoid, on the host (T x n values).
+        float[] gates = new float[T * _n];
+        using (Tensor dots = new(new TensorShape(T * _n), DType.F32))
+        {
+            be.SumProducts(dots, keyN, query, SumProductsSpec.PerRow((long)T * _D, _d, ProductTerms.Dot));
+            dots.AsReadOnlySpan<float>().CopyTo(gates);
+        }
+        gateScope.Dispose();
+        float rootD = MathF.Sqrt(_d);
+        for (int i = 0; i < gates.Length; i++)
+        {
+            float gate = gates[i] / rootD;
+            float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
+            gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;
+            gates[i] = 1f / (1f + MathF.Exp(-gate));
+        }
+        // gv[t, g] = sig[t, g] * value[t]: the post term of HcPostMix with a zero comb (the stream it then reads adds exact zeros).
+        using Tensor gv = new(rows3, DType.F32);
+        using (Tensor comb = new(new TensorShape(T, _n, _n), DType.F32))
+        using (Tensor sig = Transformer.HostMath.Tensor(gates, T, _n))
+        {
+            comb.AsSpan<float>().Clear();
+            be.HcPostMix(gv, value, stream, sig, comb);
+        }
+        // The dilated causal conv over the window the history holds and the new rows; a position before the sequence reads zeros. Each
+        // channel sums its taps oldest first, as ConvRow does.
+        using StageProfiler.Scope convScope = StageProfiler.Begin(be, "qwen4", "ple_conv");
+        int reach = (_K - 1) * _dil;
+        TensorShape flat = new(T, _D);
+        using Tensor window = new(new TensorShape(reach + T, _D), DType.F32);
+        using (Tensor gvn = GroupRms(be, gv, w.NormConv, T).IntoShape(flat))
+        using (Tensor past = Transformer.HostMath.Tensor(PastWindow(gated, start, reach), reach, _D))
+            be.Concat(window, [past, gvn], 0);
+        // The oldest tap starts the sum (0 + w x is w x); each later one adds its product.
+        TensorShape taps = new(1, T, _D);
+        Tensor? acc = null;
+        try
+        {
+            for (int j = 0; j < _K; j++)
+            {
+                using Tensor tap = new(taps, DType.F32);
+                be.SliceRows(tap, window, reach - (_K - 1 - j) * _dil);
+                Tensor next = new(taps, DType.F32);
+                if (acc is null) be.AffineBroadcastLastDim(next, tap, w.Taps[j], null);
+                else be.GatedResidualLastDim(next, acc, tap, w.Taps[j]);
+                acc?.Dispose();
+                acc = next;
+            }
+            Tensor actRows = new(taps, DType.F32);
+            be.Silu(actRows, acc!);
+            using Tensor act = actRows.IntoShape(rows3);
+            using Tensor delta = new(rows3, DType.F32);
+            be.Add(delta, gv, act);
+            Tensor output = new(rows3, DType.F32);
+            try
+            {
+                be.Add(output, stream, delta);
+                // The next call's conv reads back `reach` rows: only those are kept.
+                int tail = Math.Min(T, reach);
+                using Tensor last = new(new TensorShape(tail, _D), DType.F32);
+                be.SliceRows(last, window, reach + T - tail);
+                gated.AddTail(T, last.AsReadOnlySpan<float>());
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+        }
+        finally
+        {
+            acc?.Dispose();
+        }
+    }
+
+    /// <summary>The weights <see cref="ForwardRows"/> reads as new host F32 tensors (a device backend uploads them once); the caller owns them.
+    /// <paramref name="key"/> and <paramref name="value"/> are the projections when the trunk already holds them as tensors.</summary>
+    public Qwen4PleTensors CreateTensors(Tensor? key, Tensor? value)
+    {
+        Tensor[] taps = new Tensor[_K];
+        for (int j = 0; j < _K; j++) taps[j] = Transformer.HostMath.Tensor(_convTaps.AsSpan(j * _D, _D), _D);
+        return new Qwen4PleTensors(key ?? Transformer.HostMath.Tensor(_keyProj, _D, _E), value ?? Transformer.HostMath.Tensor(_valueProj, _d, _E),
+            Folded(_normKey), Folded(_normQuery), Folded(_normConv), taps);
+    }
+
+    private Tensor Folded(float[] w)
+    {
+        float[] one = new float[_D];
+        for (int c = 0; c < _D; c++) one[c] = 1f + w[c];
+        return Transformer.HostMath.Tensor(one, _D);
+    }
+
+    /// <summary>RMSNorm over each <c>d</c>-group of the <c>[T, n, d]</c> rows of <paramref name="x"/> (borrowed), then the folded <c>(1 + w)</c>
+    /// over the full <c>D</c> vector, as <see cref="RmsGroup"/>; the result is <c>[1, T, D]</c>.</summary>
+    private Tensor GroupRms(IBackend be, Tensor x, Tensor folded, int T)
+    {
+        using Tensor ones = new(new TensorShape(_d), DType.F32);
+        ones.AsSpan<float>().Fill(1f);
+        Tensor normed = new(new TensorShape(T, _n, _d), DType.F32);
+        be.RmsNorm(normed, x, ones, _eps);
+        using Tensor wide = normed.IntoShape(new TensorShape(1, T, _D));
+        Tensor y = new(new TensorShape(1, T, _D), DType.F32);
+        be.AffineBroadcastLastDim(y, wide, folded, null);
+        return y;
+    }
+
+    /// <summary>The <paramref name="reach"/> normalized gated rows before <paramref name="start"/>, oldest first; zeros before the
+    /// sequence.</summary>
+    private float[] PastWindow(Qwen4Rows gated, int start, int reach)
+    {
+        float[] past = new float[(long)reach * _D];
+        for (int r = Math.Max(0, start - reach); r < start; r++) gated.Row(r).CopyTo(past.AsSpan((reach - (start - r)) * _D, _D));
+        return past;
     }
 
     /// <summary>Runs <paramref name="row"/> for each of <paramref name="rows"/> rows: in parallel for a prefill, inline for a decode step.

@@ -31,14 +31,15 @@ public sealed partial class CudaBackend
         (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, normScale, down, up, injectWeight);
         if (!HcGatedReadIsFused(rows, n, d, r))
         {
-            HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
+            if (_kernels!.HasHcGatedRowsKernels) HcGatedReadRows(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r);
+            else HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
             return;
         }
         HcGatedReadFused(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r, q8: false);
     }
 
-    /// <summary><see cref="HcGatedRead"/> with Q8_0 projections: the fused kernels when they serve the rows, otherwise the composed read on the
-    /// projections decoded to F32 for the call.</summary>
+    /// <summary><see cref="HcGatedRead"/> with Q8_0 projections: the fused kernels when they serve the rows, otherwise the many-row read (or,
+    /// without hc_gated_rows.ptx, the composed one) on the projections decoded to F32 for the call.</summary>
     private void HcGatedReadQ8(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps)
     {
         if (up.DType != DType.Q8_0 || injectWeight is not null && injectWeight.DType != DType.Q8_0)
@@ -62,7 +63,8 @@ public sealed partial class CudaBackend
         Tensor? injectF = injectWeight is null ? null : DecodeQ8(injectWeight);
         try
         {
-            HcGatedCompose.Read(this, mixed, inject, x, normScale, downF, upF, injectF, eps);
+            if (_kernels.HasHcGatedRowsKernels) HcGatedReadRows(mixed, inject, x, normScale, downF, upF, injectF, eps, rows, n, d, r);
+            else HcGatedCompose.Read(this, mixed, inject, x, normScale, downF, upF, injectF, eps);
         }
         finally
         {
@@ -144,6 +146,69 @@ public sealed partial class CudaBackend
             if (pUp != 0) GpuTransferHelper.FreeDevice(pUp);
             if (pInjW != 0) GpuTransferHelper.FreeDevice(pInjW);
         }
+    }
+
+    /// <summary>The read of more rows than the decode kernels hold: the group norm and its scale in one pass (hc_gated_rows.ptx), the
+    /// two low-rank products and the write weights' projection as GEMMs, and the sigmoid gate, product and group mean in one pass. The
+    /// composed form makes four more passes over the <c>[rows, n · d]</c> stream.</summary>
+    private void HcGatedReadRows(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps,
+        int rows, int n, int d, int r)
+    {
+        int D = n * d;
+        using Tensor xn = new(new TensorShape(rows, D), DType.F32);
+        using Tensor low = new(new TensorShape(rows, r), DType.F32);
+        using Tensor gate = new(new TensorShape(rows, D), DType.F32);
+        using (OpScope _op = EnterOp())
+        {
+            ulong pX = GpuTransferHelper.CopyToDevice(x), pNorm = GpuTransferHelper.CopyToDevice(normScale);
+            nuint bytes = GpuTransferHelper.ByteSize(xn);
+            ulong pXn = GpuTransferHelper.AllocateDevice(bytes);
+            try
+            {
+                _kernels!.LaunchHcRowsNorm(pXn, pX, pNorm, rows, n, d, eps, _stream.Handle);
+            }
+            catch
+            {
+                GpuTransferHelper.FreeDevice(pXn);
+                throw;
+            }
+            finally
+            {
+                GpuTransferHelper.FreeDevice(pX);
+                GpuTransferHelper.FreeDevice(pNorm);
+            }
+            GpuTransferHelper.CacheActivation(xn, pXn, bytes);
+        }
+        Linear(low, xn, down, null);
+        Scale(low, low, 1f / n);
+        Silu(low, low);
+        Linear(gate, low, up, null);
+        using (OpScope _op = EnterOp())
+        {
+            ulong pGate = GpuTransferHelper.CopyToDevice(gate), pXn = GpuTransferHelper.CopyToDevice(xn);
+            nuint bytes = GpuTransferHelper.ByteSize(mixed);
+            ulong pMixed = GpuTransferHelper.AllocateDevice(bytes);
+            try
+            {
+                _kernels!.LaunchHcRowsMix(pMixed, pGate, pXn, rows, n, d, _stream.Handle);
+            }
+            catch
+            {
+                GpuTransferHelper.FreeDevice(pMixed);
+                throw;
+            }
+            finally
+            {
+                GpuTransferHelper.FreeDevice(pGate);
+                GpuTransferHelper.FreeDevice(pXn);
+            }
+            GpuTransferHelper.CacheActivation(mixed, pMixed, bytes);
+        }
+        if (injectWeight is null) return;
+        Linear(inject!, xn, injectWeight, null);
+        Scale(inject!, inject!, 1f / n);
+        Sigmoid(inject!, inject!);
+        Scale(inject!, inject!, 2f);
     }
 
     /// <inheritdoc />

@@ -17,4 +17,9 @@ public readonly record struct AttentionKvPages(Tensor Table, int PageSize, int H
 {
     /// <summary>Pages the table lists.</summary>
     public int Pages => (int)Table.ElementCount;
+
+    /// <summary>The owner states that no line lists a page twice among the pages its sequence's length reads (a top-k selection and
+    /// its own tail group). Each key then counts once per sequence whatever order the pages are read in, so a backend may attend
+    /// several sequences against the union of their pages. False (the default) promises nothing, and such a backend declines.</summary>
+    public bool DistinctPages { get; init; }
 }
