@@ -5,9 +5,8 @@ using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>Runs each Iris-Z task end to end on the CPU with a tiny random transformer and VAE and no prompt, so the
-/// loops, grid bookkeeping and tensor ownership execute. Random weights say nothing about image quality, and the
-/// guided (prompted) path needs a text encoder these tests do not have.</summary>
+/// <summary>Runs each Iris-Z task end to end on the CPU with a tiny random transformer, VAE and text encoder, so the loops, grid
+/// bookkeeping and tensor ownership execute. Random weights say nothing about image quality.</summary>
 [Trait("Category", "SyntheticSmoke")]
 public sealed class IrisZPipelineTests
 {
@@ -33,6 +32,20 @@ public sealed class IrisZPipelineTests
         {
             AssertLogDepth(image.LogDepth);
         }
+    }
+
+    [Fact]
+    public void AGuidedPromptChangesTheImageAndItsDepth()
+    {
+        using IrisZPipelineFixture fixture = new(skyCeiling: 1f);
+        IrisZPrompt empty = new([1, 2]);
+
+        IrisZImage first = fixture.Pipeline.TextToImage(new IrisZPrompt([7, 8, 9, 10]), empty, Request(seed: 5), IrisZDepthOutput.Joint);
+        IrisZImage second = fixture.Pipeline.TextToImage(new IrisZPrompt([20, 21, 22, 23]), empty, Request(seed: 5), IrisZDepthOutput.Joint);
+
+        AssertLogDepth(first.LogDepth);
+        Assert.NotEqual(first.Rgb, second.Rgb);
+        Assert.NotEqual(first.LogDepth, second.LogDepth);
     }
 
     [Fact]

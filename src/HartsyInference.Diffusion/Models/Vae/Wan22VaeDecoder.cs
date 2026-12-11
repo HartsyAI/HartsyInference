@@ -286,7 +286,7 @@ public sealed unsafe class Wan22VaeDecoder : IWanVaeDecoder
     }
 
     /// <summary>Returns <paramref name="rgb"/> as F32, taking ownership of it.</summary>
-    private static Tensor ToF32(IBackend backend, Tensor rgb)
+    internal static Tensor ToF32(IBackend backend, Tensor rgb)
     {
         if (rgb.DType == DType.F32) return rgb;
         Tensor f32 = new Tensor(rgb.Shape, DType.F32);

@@ -12,6 +12,7 @@ public sealed unsafe class WanRope
     private const int NumAxes = 3;
 
     private readonly int _headDim;
+    private readonly double _theta;
     private readonly RopeFrequencyPlan _plan;
     private readonly int _numHeads;                     // > 0 only in per-head (sigma_theta) mode
     private readonly RopeFrequencyPlan[]? _headPlans;   // one θ_h per head (sigma_theta mode)
@@ -25,6 +26,7 @@ public sealed unsafe class WanRope
         int hDim = 2 * (headDim / 6);
         int tDim = headDim - 2 * hDim;
         _plan = Plan(tDim, hDim, hDim, theta);
+        _theta = theta;
         _headDim = _plan.HeadDim;
         _ = maxSeqLen;   // freqs are computed on demand; max length is informational
         if (sigmaTheta != 0.0 && numHeads > 0)
@@ -44,6 +46,7 @@ public sealed unsafe class WanRope
     public WanRope(int tDim, int hDim, int wDim, double theta)
     {
         _plan = Plan(tDim, hDim, wDim, theta);
+        _theta = theta;
         _headDim = _plan.HeadDim;
     }
 
@@ -82,6 +85,36 @@ public sealed unsafe class WanRope
         {
             NativeMemory.AlignedFree(scratch);
         }
+    }
+
+    /// <summary>The <c>gridT x gridH x gridW</c> tables of one in-context stream (Bernini-R): every pair <c>i</c> is turned by a further
+    /// <c>sourceId * theta^(-2i/headDim)</c>, over the whole head dimension rather than per axis. Id 0 is the target and adds nothing;
+    /// ids may be fractional.</summary>
+    public (Tensor Cos, Tensor Sin) BuildSourceCosSin(int gridT, int gridH, int gridW, float sourceId)
+    {
+        if (_headPlans is not null)
+            throw new NotSupportedException("A source id is not defined for a per-head rotary table.");
+        (Tensor cos, Tensor sin) = BuildCosSin(gridT, gridH, gridW);
+        if (sourceId == 0f) return (cos, sin);
+
+        int pairs = _headDim / 2;
+        Span<double> turnCos = stackalloc double[pairs];
+        Span<double> turnSin = stackalloc double[pairs];
+        for (int i = 0; i < pairs; i++)
+            (turnSin[i], turnCos[i]) = Math.SinCos(sourceId * Math.Pow(_theta, -2.0 * i / _headDim));
+
+        Span<float> c = cos.AsSpan<float>(), s = sin.AsSpan<float>();
+        for (int row = 0; row < c.Length; row += _headDim)
+        {
+            for (int i = 0; i < pairs; i++)
+            {
+                int at = row + 2 * i;
+                double baseCos = c[at], baseSin = s[at];
+                c[at] = c[at + 1] = (float)(baseCos * turnCos[i] - baseSin * turnSin[i]);
+                s[at] = s[at + 1] = (float)(baseSin * turnCos[i] + baseCos * turnSin[i]);
+            }
+        }
+        return (cos, sin);
     }
 
     private (Tensor Cos, Tensor Sin) BuildTables(ReadOnlySpan<float> positions, int seq)

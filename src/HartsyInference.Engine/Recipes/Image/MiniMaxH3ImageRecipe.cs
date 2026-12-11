@@ -62,6 +62,8 @@ public sealed class MiniMaxH3ImageRecipe : IArchitectureRecipe
             // TODO(gpu): context.CheckpointPath is assumed to be the DiT file. Confirm against a real request.
             MiniMaxH3Transformer transformer = MiniMaxH3Components.LoadTransformer(context.CheckpointPath, loaders,
                 DType.F32, context.TransformerBackends, out MiniMaxH3Config config, out Dictionary<string, Tensor> ditWeights);
+            // An fp8 build's full_precision_matrix_mult layers cast on a native-fp8 card; their copies are not cached there.
+            loaders.Add(RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, ditWeights.Values, "MiniMaxH3ImageRecipe"));
             // LoadTransformer converts the weights but does not bind them; the video recipe binds them the same way.
             // The merge must run before LoadWeights, or the bound device caches keep serving the unmerged tensors.
             MergedLoraStack? loraStack = RecipeLoraMerge.Apply(context, new LoraMergeTargets { Transformer = ditWeights },

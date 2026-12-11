@@ -105,7 +105,7 @@ public sealed class FluxSingleStreamBlock
         weights.TryGetValue($"{prefix}.proj_out.bias", out _projOutBias);
         if (branchDamp != 1.0f)
         {
-            _projOutWeight.Fp8ScaleFactor *= branchDamp;
+            _projOutWeight.DampOutput(branchDamp);
             if (_projOutBias is not null)
                 _projOutBias = ChromaF16.DampBias(_projOutBias, branchDamp);
         }

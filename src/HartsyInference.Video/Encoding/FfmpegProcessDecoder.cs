@@ -36,6 +36,44 @@ public sealed class FfmpegProcessDecoder(string? ffmpegPath = null, string? ffpr
         }
     }
 
+    /// <summary>Decodes only the frames <paramref name="select"/> picks, at source size. It gets the clip's frame count and rate and
+    /// returns ascending indices, which may repeat. When the clip holds fewer frames than its header says, the last decoded frame
+    /// stands in for the missing ones.</summary>
+    public static async Task<(List<byte[]> Frames, int Width, int Height)> DecodeSelectedAsync(byte[] container, string? formatHint,
+        Func<int, double, int[]> select, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(container);
+        ArgumentNullException.ThrowIfNull(select);
+        FfmpegProcessDecoder decoder = new();
+        string temp = Path.Combine(Path.GetTempPath(), $"hartsy-dec-{Guid.NewGuid():N}.{SafeExtension(formatHint)}");
+        try
+        {
+            await File.WriteAllBytesAsync(temp, container, cancel).ConfigureAwait(false);
+            StreamInfo info = await decoder.ProbeStreamAsync(temp, cancel).ConfigureAwait(false);
+            int[] indices = select(info.FrameCount, info.Fps);
+            for (int i = 1; i < indices.Length; i++)
+                if (indices[i] < indices[i - 1])
+                    throw new ArgumentException($"The selected frames must ascend; frame {indices[i]} follows frame {indices[i - 1]}.", nameof(select));
+            List<byte[]> picked = new(indices.Length);
+            int index = 0;
+            byte[]? last = null;
+            await foreach (ReadOnlyMemory<byte> frame in decoder.StreamFramesAsync(temp, info.Width, info.Height, cancel).ConfigureAwait(false))
+            {
+                if (picked.Count == indices.Length) break;
+                last = frame.ToArray();
+                while (picked.Count < indices.Length && indices[picked.Count] == index) picked.Add(last);
+                index++;
+            }
+            if (last is null) throw new InvalidOperationException("ffmpeg produced no frames for the video.");
+            while (picked.Count < indices.Length) picked.Add(last);
+            return (picked, info.Width, info.Height);
+        }
+        finally
+        {
+            try { File.Delete(temp); } catch (IOException) { }
+        }
+    }
+
     /// <summary>Decodes a video file on disk.</summary>
     public Task<Result> DecodeFileAsync(string path, CancellationToken cancel = default) =>
         DecodeFileAsync(path, maxFrames: null, scaleWidth: null, scaleHeight: null, cancel);

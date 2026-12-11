@@ -110,7 +110,7 @@ public sealed class Sam3dObjectsWiringTests
     public async Task GenerateAsync_RejectsARequestWithoutAMaskBeforeAnyCheckpointLoads()
     {
         using InferenceEngine engine = new InferenceEngine("cpu");
-        ModelSpec spec = ModelResolver.Resolve("sam3d-objects", "does-not-exist", Modality.Mesh);
+        ModelSpec spec = ModelResolver.Resolve("sam3d-objects", modelPathArg: null, Modality.Mesh);
 
         NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(
             () => engine.Mesh.GenerateAsync(spec, new MeshRequest { Image = Image(alpha: false) }));
