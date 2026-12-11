@@ -63,6 +63,21 @@ public sealed class Ideogram46MagicPromptLoraTests : IDisposable
         Assert.True(RelRms(plainVision, bakedVision) > 1e-2 && RelRms(plainLogits, bakedLogits) > 1e-2, "the deltas are too small to show a miss");
     }
 
+    /// <summary>The magic prompt over an INT8 encoder with its LoRA is refused before anything loads, with the bf16 encoder named; a bf16 encoder is not.</summary>
+    [Fact]
+    public void AnInt8EncoderIsRefusedAndABf16EncoderIsNot()
+    {
+        string int8 = Path.Combine(_dir, "int8.safetensors"), bf16 = Path.Combine(_dir, "bf16.safetensors");
+        using Tensor flags = new(new TensorShape(72), DType.U8);
+        using Tensor weight = new(new TensorShape(4, 4), DType.F32);
+        SafeTensorsWriter.Save(int8, new Dictionary<string, Tensor> { ["model.layers.0.mlp.up_proj.comfy_quant"] = flags, ["model.layers.0.mlp.up_proj.weight"] = weight });
+        SafeTensorsWriter.Save(bf16, new Dictionary<string, Tensor> { ["model.layers.0.mlp.up_proj.weight"] = weight });
+
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => Ideogram46MagicPrompt.RefuseInt8Encoder(int8));
+        Assert.Contains("bf16 Qwen3-VL-8B encoder", refused.Message);
+        Ideogram46MagicPrompt.RefuseInt8Encoder(bf16);
+    }
+
     [Fact]
     public void AFactorOutsideTheModelOrWithoutItsPartnerIsRefused()
     {

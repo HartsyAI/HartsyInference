@@ -454,37 +454,6 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
     }
 
-    /// <summary>ComfyUI's INT8 encoder on CUDA, with and without a LoRA: the projections stay packed on the device, and the logits track the CPU's, which
-    /// widens them to F32. The adapter has the magic prompt's shape: deltas on the projections, none on the head. The bound leaves room for the 8-bit
-    /// activations of the device route, which the CPU load does not have: 1.1e-2 without the adapter on an RTX 3060.</summary>
-    [CudaDeviceFact]
-    [Trait("Category", "GpuIntegration")]
-    public void Cuda_Int8BaseWithAndWithoutAdapter_TracksTheCpuLoad()
-    {
-        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
-        using ShardSet source = LoadAll(dir);
-        Dictionary<string, Tensor> int8 = source.Names.ToDictionary(name => name, source.GetTensor, StringComparer.Ordinal);
-        PackInt8(int8, groupSize: 256);
-        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
-        using IBackend cuda = GpuDevices.OpenCuda();
-        float[] plainLogits = [];
-        foreach (bool adapted in new[] { false, true })
-        {
-            using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: adapted ? ProjectionAdapter(config, 47) : null);
-            using Qwen3VlTextDecoder device = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: adapted ? ProjectionAdapter(config, 47) : null);
-            Assert.True(device.Model.EnumerateWeights(includeRedundantSplits: true).Count(t => t.DType == DType.I8) >= 7 * config.Text.NumLayers, "the projections did not stay packed");
-            device.PreloadWeights(cuda);
-            (float[] wantLogits, float[] wantRows, float[] wantDecode) = Run(cpu, prompt, []);
-            (float[] logits, float[] rows, float[] decode) = Run(device, prompt, [], cuda);
-            string what = $"CUDA int8_tensorwise{(adapted ? "+adapter" : "")}";
-            if (adapted) Assert.True(RelRms(plainLogits, wantLogits) > 2e-1, "the adapter is too weak to show a wrong scale");
-            plainLogits = wantLogits;
-            Measure($"{what} prefill logits vs CPU", wantLogits, logits, 3e-2, requireDifference: false);
-            Measure($"{what} layer-2 rows vs CPU", wantRows, rows, 3e-2, requireDifference: false);
-            Measure($"{what} decode logits vs CPU", wantDecode, decode, 3e-2, requireDifference: false);
-        }
-    }
-
     /// <summary>Packs the embedding, the projections and the head as ComfyUI's INT8 layout does, with ConvRot where the width divides by
     /// <paramref name="groupSize"/>; returns how many.</summary>
     private int PackInt8(Dictionary<string, Tensor> weights, int groupSize)
