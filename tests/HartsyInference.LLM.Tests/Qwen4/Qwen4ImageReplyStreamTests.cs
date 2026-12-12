@@ -113,9 +113,10 @@ public sealed class Qwen4ImageReplyStreamTests
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         Thread.Sleep(30);   // stands in for the prefill, which runs before the decode loop
         int next = 1, steps = 0;
+        double firstStepAt = 0;
         VisionGeneration result = Qwen4VlGenerator.DecodeReply(OneHot(reply[0]), _ =>
         {
-            steps++;
+            if (steps++ == 0) firstStepAt = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             Thread.Sleep(5);
             return OneHot(reply[next++]);
         }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser, null, 70, CancellationToken.None, started: started);
@@ -123,7 +124,7 @@ public sealed class Qwen4ImageReplyStreamTests
         Assert.Equal(reply.Length - 1, steps);
         Assert.True(result.PrefillMilliseconds >= 25, $"prefill {result.PrefillMilliseconds:F1} ms, but 30 ms passed before the first token");
         Assert.True(result.DecodeMilliseconds >= steps * 4, $"decode {result.DecodeMilliseconds:F1} ms over {steps} steps of at least 5 ms");
-        Assert.True(result.PrefillMilliseconds < 30 + result.DecodeMilliseconds, "the decode steps were counted in the prefill");
+        Assert.True(result.PrefillMilliseconds <= firstStepAt, $"prefill {result.PrefillMilliseconds:F1} ms ran past the first decode step at {firstStepAt:F1} ms");
     }
 
     [Fact]

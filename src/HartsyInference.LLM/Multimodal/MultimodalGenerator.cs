@@ -80,7 +80,6 @@ public sealed class MultimodalGenerator
     /// <summary>Generates a reply to <paramref name="question"/> about the image given by normalized <paramref name="pixelValues"/> <c>[1, 3, imageSize, imageSize]</c>: builds the family-specific multimodal prompt, splices the image embeddings, and greedy-decodes.</summary>
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null)
     {
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler.
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
         {
@@ -94,7 +93,9 @@ public sealed class MultimodalGenerator
         // read back host-side below (imgSrc.DataPointer) and spliced into the host embeds buffer, so which
         // backend encodes it doesn't matter for correctness, only for where the one-time D2H sync lands.
         IBackend visionBackend = Staged ? _placement!.Stages[0].Backend : _backend;
+        long towerStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor imageEmbeds = _vision.Encode(visionBackend, pixelValues);
+        double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int imgTokens = (int)imageEmbeds.Shape[1];
         bool dbg = EngineKnobs.VlmDebug.Value;
         if (dbg)
@@ -107,7 +108,9 @@ public sealed class MultimodalGenerator
         // 2. Tokenize the family-specific prompt segments that wrap the image.
         (int[] pre, int[] post) = BuildPrompt(question);
 
-        // 3. Assemble the input embedding sequence: [pre tokens][image tokens][post tokens].
+        // 3. Assemble the input embedding sequence: [pre tokens][image tokens][post tokens]. The prefill's time runs from here and adds the
+        // tower's; building and tokenizing the prompt stay outside, as on the text route.
+        long prefillStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         int seqLen = pre.Length + imgTokens + post.Length;
         using Tensor embeds = new(new TensorShape(1, seqLen, hidden), DType.F32);
         float* dst = (float*)embeds.DataPointer;
@@ -138,9 +141,9 @@ public sealed class MultimodalGenerator
         int token;
         using (Tensor hiddenOut = Forward(model, embeds, seqLen, 0, cache))
             token = SampleLast(model, hiddenOut, seqLen, sampler, history);
-        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        double prefillMs = towerMs + System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
         if (dbg) Console.Error.WriteLine($"[vlm] seqLen={seqLen} (pre={pre.Length} img={imgTokens} post={post.Length}) firstToken={token} decode=[{_text.Tokenizer.Decode([token])}]");
+        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 
         int pos = seqLen;
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)

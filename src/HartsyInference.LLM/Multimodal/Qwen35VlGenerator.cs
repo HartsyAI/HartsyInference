@@ -27,7 +27,6 @@ public sealed class Qwen35VlGenerator
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null,
         string turnTail = DefaultTurnTail)
     {
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         MRopeImageGrid grid = Qwen3VlEncoder.MergedGrid(pixelValues, _vision.PatchSize, _vision.Merge);
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler (matches MultimodalGenerator).
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
@@ -38,7 +37,9 @@ public sealed class Qwen35VlGenerator
         int hidden = _model.DModel;
 
         // 1. Encode the image → [1, imgTokens, hidden].
+        long towerStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor imageEmbeds = _vision.Encode(_backend, pixelValues);
+        double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int imgTokens = (int)imageEmbeds.Shape[1];
         // 2. Qwen-VL ChatML wrapping (same token layout as qwen25vl):
         //    "<|im_start|>user\n<|vision_start|> [image] <|vision_end|>{q}<|im_end|>\n<|im_start|>assistant\n"
@@ -48,7 +49,9 @@ public sealed class Qwen35VlGenerator
         int seqLen = pre.Length + imgTokens + post.Length;
         Logs.Info($"[Qwen35VlGenerator] image grid MRopeImageGrid {{ T = {grid.T}, H = {grid.H}, W = {grid.W}, Tokens = {grid.Tokens} }}; prompt {seqLen} tokens; max new tokens {maxTokens}; reasoning open {ReasoningOpen(turnTail)}.");
 
-        // 3. Assemble the spliced input-embedding sequence [pre][image][post] (host F32).
+        // 3. Assemble the spliced input-embedding sequence [pre][image][post] (host F32). The prefill's time runs from here and adds the
+        // tower's; building and tokenizing the prompt stay outside, as on the text route.
+        long prefillStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor embeds = new(new TensorShape(1, seqLen, hidden), DType.F32);
         float* dst = (float*)embeds.DataPointer;
         using (Tensor preEmb = new(new TensorShape(1, pre.Length, hidden), DType.F32))
@@ -83,7 +86,7 @@ public sealed class Qwen35VlGenerator
             }
         }
         int token = sampler.Next(new Span<float>(logits), history);
-        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        double prefillMs = towerMs + System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
         long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 
         int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);

@@ -13,7 +13,8 @@ public readonly record struct VisionGeneration(string Text, bool StoppedOnToken)
     /// <summary>The reasoning the reply's parser split from <see cref="Text"/>, which is then only the answer. Null when the generator did not parse, and the caller splits the raw text.</summary>
     public string? Reasoning { get; init; }
 
-    /// <summary>Prefill wall time in milliseconds: from the generator's call (the image's encoding included) to the first sampled token; 0 when not timed.</summary>
+    /// <summary>Prefill wall time in milliseconds: the image's encoding by its tower plus the forward from the prompt's embeddings to the first sampled token.
+    /// Building and tokenizing the prompt are outside, as on the text route; 0 when not timed.</summary>
     public double PrefillMilliseconds { get; init; }
 
     /// <summary>Decode wall time in milliseconds: from the first sampled token to the last decode step; 0 when not timed.</summary>

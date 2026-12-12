@@ -67,7 +67,6 @@ public sealed class Qwen4VlGenerator
     public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool? enableThinking, int? reasoningEffort, int maxTokens,
         SamplingOptions sampling, out bool reasoningOpen, IReadOnlyList<ToolSpec>? tools = null, Action<ParsedEvent>? onEvent = null, Func<bool>? halted = null, CancellationToken cancel = default)
     {
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(sampling);
@@ -88,6 +87,8 @@ public sealed class Qwen4VlGenerator
 
         cancel.ThrowIfCancellationRequested();
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
+        // The prefill's time runs from here: the prompt is built and tokenized, and the caller adds the tower's time (TextService.RunVision).
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens);
         IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
         return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel, halted, started);
@@ -99,16 +100,16 @@ public sealed class Qwen4VlGenerator
     /// <param name="step">Feeds one token back and returns the next row of logits.</param>
     /// <param name="promptTokens">The rows the prefill consumed, for the result.</param>
     /// <param name="started">The <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/> the prefill began at; the result's prefill time runs from it to the
-    /// first sampled token. 0 starts it at this call.</param>
+    /// first sampled token. Null starts it at this call.</param>
     internal static VisionGeneration DecodeReply(float[] firstLogits, Func<int, float[]> step, SamplerChain sampler, IReadOnlySet<int> stops, int maxTokens,
-        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null, long started = 0)
+        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null, long? started = null)
     {
-        if (started == 0) started = System.Diagnostics.Stopwatch.GetTimestamp();
+        long prefillStarted = started ?? System.Diagnostics.Stopwatch.GetTimestamp();
         bool haltedByCaller = false;
         Action<ParsedEvent> emit = onEvent ?? (static _ => { });
         List<int> history = [];
         int token = sampler.Next(firstLogits, history);
-        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
         long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         for (int i = 0; i < maxTokens && !stops.Contains(token); i++)
         {
