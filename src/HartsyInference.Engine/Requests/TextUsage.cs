@@ -5,7 +5,8 @@ public readonly record struct TextUsage(
     int PromptTokens, int CompletionTokens, int CachedPromptTokens = 0, int DraftAccepted = 0, int DraftProposed = 0)
 {
     /// <summary>Prefill wall time in milliseconds: from the prompt's ids reaching the model to the first sampled token (the time to first
-    /// token on the model, without templating, tokenizing or a queue wait); 0 when the path did not time it.</summary>
+    /// token on the model, without templating, tokenizing or a queue wait); 0 when the path did not time it. For an image request it starts
+    /// when the image reaches its vision tower, so the image's encoding is part of it.</summary>
     public double PrefillMilliseconds { get; init; }
 
     /// <summary>Decode wall time in milliseconds (the tokens after the first); 0 when the path did not time it.</summary>

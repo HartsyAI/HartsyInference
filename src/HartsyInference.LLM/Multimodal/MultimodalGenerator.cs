@@ -80,6 +80,7 @@ public sealed class MultimodalGenerator
     /// <summary>Generates a reply to <paramref name="question"/> about the image given by normalized <paramref name="pixelValues"/> <c>[1, 3, imageSize, imageSize]</c>: builds the family-specific multimodal prompt, splices the image embeddings, and greedy-decodes.</summary>
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler.
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
         {
@@ -137,6 +138,8 @@ public sealed class MultimodalGenerator
         int token;
         using (Tensor hiddenOut = Forward(model, embeds, seqLen, 0, cache))
             token = SampleLast(model, hiddenOut, seqLen, sampler, history);
+        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         if (dbg) Console.Error.WriteLine($"[vlm] seqLen={seqLen} (pre={pre.Length} img={imgTokens} post={post.Length}) firstToken={token} decode=[{_text.Tokenizer.Decode([token])}]");
 
         int pos = seqLen;
@@ -150,7 +153,11 @@ public sealed class MultimodalGenerator
             pos++;
             token = SampleLast(model, h, 1, sampler, history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token))
+        {
+            PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs,
+            DecodeMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds,
+        };
     }
 
     /// <summary>The hidden-state forward for one step: staged across the placement (plain embeds handoff, no cross-stage copy beyond the existing host-staged boundary) when sharded, else the plain single-backend path.</summary>

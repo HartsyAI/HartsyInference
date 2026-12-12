@@ -54,6 +54,7 @@ public sealed class MllamaGenerator
     /// <summary>Generates a reply to <paramref name="question"/> about the image (<paramref name="pixelValues"/> = normalized <c>[1, 3, 560, 560]</c>) using a Llama-3 chat prompt with a single <c>&lt;|image|&gt;</c> token before the question.</summary>
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
         {
             Temperature = 0.4f, TopP = 0.9f, RepetitionPenalty = 1.1f, Seed = 1,
@@ -94,6 +95,7 @@ public sealed class MllamaGenerator
             using Tensor h = Forward(model, embeds, seqLen, 0, cache, crossStates, visLen);
             token = SampleLast(model, h, seqLen, sampler, history);
         }
+        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
         int pos = seqLen;
         System.Diagnostics.Stopwatch decodeSw = System.Diagnostics.Stopwatch.StartNew();
@@ -112,7 +114,10 @@ public sealed class MllamaGenerator
         if (decoded > 1)
             HartsyInference.Core.Logging.Logs.Info(
                 $"[mllama] decode: {decoded} tokens in {decodeSw.Elapsed.TotalSeconds:F2}s = {decoded / decodeSw.Elapsed.TotalSeconds:F1} tok/s");
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token))
+        {
+            PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs, DecodeMilliseconds = decodeSw.Elapsed.TotalMilliseconds,
+        };
     }
 
     /// <summary>The hidden-state forward for one step (prefill or one decode token): staged across the placement (cross-attention states peer-copied per stage) when sharded, else the plain single-backend cross-attention path.</summary>

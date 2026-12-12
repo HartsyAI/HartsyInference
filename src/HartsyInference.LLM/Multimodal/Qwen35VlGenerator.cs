@@ -27,6 +27,7 @@ public sealed class Qwen35VlGenerator
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null,
         string turnTail = DefaultTurnTail)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         MRopeImageGrid grid = Qwen3VlEncoder.MergedGrid(pixelValues, _vision.PatchSize, _vision.Merge);
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler (matches MultimodalGenerator).
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
@@ -82,6 +83,8 @@ public sealed class Qwen35VlGenerator
             }
         }
         int token = sampler.Next(new Span<float>(logits), history);
+        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 
         int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
@@ -91,7 +94,11 @@ public sealed class Qwen35VlGenerator
             logits = _model.ForwardLastLogits(_backend, new[] { token });
             token = sampler.Next(new Span<float>(logits), history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token))
+        {
+            PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs,
+            DecodeMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds,
+        };
     }
 
     /// <summary>The text of one generated token. The reasoning markers are control tokens in these templates, and <see cref="ILlmTokenizer.Decode"/> drops
