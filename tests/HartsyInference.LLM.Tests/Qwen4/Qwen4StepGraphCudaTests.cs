@@ -152,6 +152,43 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.True(graphed.StepGraphReplays > replays, "no step after the change replayed a graph");
     }
 
+    // A state given up releases the step graphs captured against it (Qwen4SsmModel replaces its state on a reset, a new conversation or a
+    // faulted forward), so their graph-owned buffers are free before the next state is sized; a release for another state keeps them. A
+    // state that steps on after its graphs went warms up, captures again and still gives the eager steps' bits.
+    [CudaFact]
+    public void GraphSteps_ReleasedForTheirState_CaptureAgain_AndMatchEagerSteps_BitForBit()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, steps = 6;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        Random rng = new(13);
+        int[] ids = new int[prompt + 2 * steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState(), other = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        for (int t = prompt; t < prompt + steps; t++)
+            Assert.True(eager.Advance(se, [ids[t]], null).AsSpan().SequenceEqual(graphed.Advance(sg, [ids[t]], null)), $"before the release, position {t}");
+        int captured = graphed.CapturedStepSegments;
+        Assert.True(captured > 0, "no segment holds a graph; the case is not exercised");
+
+        graphed.ReleaseStepGraphs(other);
+        Assert.Equal(captured, graphed.CapturedStepSegments);
+        graphed.ReleaseStepGraphs(sg);
+        Assert.Equal(0, graphed.CapturedStepSegments);
+
+        long captures = graphed.StepGraphStats.Captures;
+        for (int t = prompt + steps; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"after the release, the step at position {t} differs between the graph and the eager step");
+        }
+        Assert.True(graphed.StepGraphStats.Captures > captures, "the released segments did not capture again");
+    }
+
     private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays, int pleLayer = -1)
     {
         bool[] layers = [true, true, true, false];

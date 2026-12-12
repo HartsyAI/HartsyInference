@@ -42,6 +42,9 @@ public sealed partial class Qwen4Model
     /// <summary>Segment launches from a graph (a capture's first launch included) since the model was built; tests read it.</summary>
     internal long StepGraphReplays { get; private set; }
 
+    /// <summary>Segments holding a captured graph now; tests read it.</summary>
+    internal int CapturedStepSegments => _segments.Count;
+
     /// <summary>What the step graphs did since the model was built: steps run wholly from graphs, steps with at least one eager segment,
     /// eager segment runs (warm-up, not capturable, failed capture), captures and re-captures. Probes and tests read it.</summary>
     public StepGraphCounters StepGraphStats { get; } = new();
@@ -497,6 +500,14 @@ public sealed partial class Qwen4Model
         _segments.Clear();
         _warmSegments.Clear();
         _segmentState = null;
+    }
+
+    /// <summary>Drops the captured segments when they were captured against <paramref name="st"/>, which its owner is giving up: their graphs
+    /// and graph-owned buffers are freed now rather than at the next step, so the next state is sized against that memory. Segments captured
+    /// against another state are kept. Call between steps, on the thread that runs them.</summary>
+    internal void ReleaseStepGraphs(Qwen4DecodeState st)
+    {
+        if (ReferenceEquals(_segmentState, st)) ReleaseStepGraphs();
     }
 
     /// <summary>The rotary tables and position buffers the step uses on <paramref name="be"/>.</summary>
