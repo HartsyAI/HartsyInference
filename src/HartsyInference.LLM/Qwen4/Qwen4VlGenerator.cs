@@ -87,9 +87,11 @@ public sealed class Qwen4VlGenerator
 
         cancel.ThrowIfCancellationRequested();
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
+        // The prefill's time runs from here, with the prompt already built and tokenized; the caller adds the tower's time (TextService.RunVision).
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens);
         IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
-        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel, halted);
+        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel, halted, started);
     }
 
     /// <summary>The decode loop of an image reply. Each generated token goes through <paramref name="parser"/>, so its reasoning and content deltas reach
@@ -97,13 +99,18 @@ public sealed class Qwen4VlGenerator
     /// <param name="firstLogits">The prefill's last-row logits.</param>
     /// <param name="step">Feeds one token back and returns the next row of logits.</param>
     /// <param name="promptTokens">The rows the prefill consumed, for the result.</param>
+    /// <param name="started">The <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/> the prefill began at; the result's prefill time runs from it to the
+    /// first sampled token. Null starts it at this call.</param>
     internal static VisionGeneration DecodeReply(float[] firstLogits, Func<int, float[]> step, SamplerChain sampler, IReadOnlySet<int> stops, int maxTokens,
-        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null)
+        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null, long? started = null)
     {
+        long prefillStarted = started ?? System.Diagnostics.Stopwatch.GetTimestamp();
         bool haltedByCaller = false;
         Action<ParsedEvent> emit = onEvent ?? (static _ => { });
         List<int> history = [];
         int token = sampler.Next(firstLogits, history);
+        double prefillMs = System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
+        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         for (int i = 0; i < maxTokens && !stops.Contains(token); i++)
         {
             cancel.ThrowIfCancellationRequested();
@@ -121,6 +128,7 @@ public sealed class Qwen4VlGenerator
         return new VisionGeneration(parser.Result.Content, StoppedOnToken: haltedByCaller || stops.Contains(token))
         {
             PromptTokens = promptTokens, Tokens = history.Count, Reasoning = parser.Result.Reasoning,
+            PrefillMilliseconds = prefillMs, DecodeMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds,
         };
     }
 

@@ -93,7 +93,9 @@ public sealed class MultimodalGenerator
         // read back host-side below (imgSrc.DataPointer) and spliced into the host embeds buffer, so which
         // backend encodes it doesn't matter for correctness, only for where the one-time D2H sync lands.
         IBackend visionBackend = Staged ? _placement!.Stages[0].Backend : _backend;
+        long towerStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor imageEmbeds = _vision.Encode(visionBackend, pixelValues);
+        double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int imgTokens = (int)imageEmbeds.Shape[1];
         bool dbg = EngineKnobs.VlmDebug.Value;
         if (dbg)
@@ -106,7 +108,9 @@ public sealed class MultimodalGenerator
         // 2. Tokenize the family-specific prompt segments that wrap the image.
         (int[] pre, int[] post) = BuildPrompt(question);
 
-        // 3. Assemble the input embedding sequence: [pre tokens][image tokens][post tokens].
+        // 3. Assemble the input embedding sequence: [pre tokens][image tokens][post tokens]. The prefill's time runs from here and adds the
+        // tower's; building and tokenizing the prompt stay outside, as on the text route.
+        long prefillStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         int seqLen = pre.Length + imgTokens + post.Length;
         using Tensor embeds = new(new TensorShape(1, seqLen, hidden), DType.F32);
         float* dst = (float*)embeds.DataPointer;
@@ -137,7 +141,9 @@ public sealed class MultimodalGenerator
         int token;
         using (Tensor hiddenOut = Forward(model, embeds, seqLen, 0, cache))
             token = SampleLast(model, hiddenOut, seqLen, sampler, history);
+        double prefillMs = towerMs + System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
         if (dbg) Console.Error.WriteLine($"[vlm] seqLen={seqLen} (pre={pre.Length} img={imgTokens} post={post.Length}) firstToken={token} decode=[{_text.Tokenizer.Decode([token])}]");
+        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 
         int pos = seqLen;
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
@@ -150,7 +156,11 @@ public sealed class MultimodalGenerator
             pos++;
             token = SampleLast(model, h, 1, sampler, history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token))
+        {
+            PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs,
+            DecodeMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds,
+        };
     }
 
     /// <summary>The hidden-state forward for one step: staged across the placement (plain embeds handoff, no cross-stage copy beyond the existing host-staged boundary) when sharded, else the plain single-backend path.</summary>

@@ -53,7 +53,7 @@ public sealed class Qwen4ImageReplyStreamTests
         Assert.Equal("The answer is 4.", string.Concat(content.Select(e => e.Text)));
 
         VisionGeneration whole = Run(reply, reasoningOpen: true, maxTokens: 64, events: null);
-        Assert.Equal(whole, streamed);
+        Assert.Equal(Untimed(whole), Untimed(streamed));
         Assert.Equal(("Two and two make four.", "The answer is 4.", true), (streamed.Reasoning, streamed.Text, streamed.StoppedOnToken));
         Assert.Equal((70, reply.Length - 1), (streamed.PromptTokens, streamed.Tokens));
     }
@@ -98,6 +98,33 @@ public sealed class Qwen4ImageReplyStreamTests
         Assert.Contains("get_weather", text, StringComparison.Ordinal);
         Assert.Contains("<function=get_weather>", text, StringComparison.Ordinal);
         Assert.Contains("sunny", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>The result without its wall times, which differ between two runs of the same reply.</summary>
+    private static VisionGeneration Untimed(VisionGeneration result) => result with { PrefillMilliseconds = 0, DecodeMilliseconds = 0 };
+
+    /// <summary>The prefill runs from the timestamp the generator passes (before its prefill) to the first sampled token, and the decode covers the
+    /// steps after it. Each scripted step sleeps, so the decode cannot read near zero.</summary>
+    [Fact]
+    public void TheReplyTimesItsPrefillFromTheGivenStartAndItsDecodeOverTheSteps()
+    {
+        int[] reply = [.. Tokenizer.Value.EncodeOrdinary("A blue bus."), ImEnd];
+        IOutputParser parser = new Qwen4ConversationEncoder().CreateParser(Tokenizer.Value, OutputParserState.Content, tools: null);
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Thread.Sleep(30);   // stands in for the prefill, which runs before the decode loop
+        int next = 1, steps = 0;
+        double firstStepAt = 0;
+        VisionGeneration result = Qwen4VlGenerator.DecodeReply(OneHot(reply[0]), _ =>
+        {
+            if (steps++ == 0) firstStepAt = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            Thread.Sleep(5);
+            return OneHot(reply[next++]);
+        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser, null, 70, CancellationToken.None, started: started);
+
+        Assert.Equal(reply.Length - 1, steps);
+        Assert.True(result.PrefillMilliseconds >= 25, $"prefill {result.PrefillMilliseconds:F1} ms, but 30 ms passed before the first token");
+        Assert.True(result.DecodeMilliseconds >= steps * 4, $"decode {result.DecodeMilliseconds:F1} ms over {steps} steps of at least 5 ms");
+        Assert.True(result.PrefillMilliseconds <= firstStepAt, $"prefill {result.PrefillMilliseconds:F1} ms ran past the first decode step at {firstStepAt:F1} ms");
     }
 
     [Fact]

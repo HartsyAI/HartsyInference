@@ -770,6 +770,13 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PromptTokens > textOnly.PromptTokens + 60, $"image prompt {result.PromptTokens} vs text-only {textOnly.PromptTokens}");
         Assert.Equal(result.PromptTokens, streamed.PromptTokens);
         Assert.Equal(result.CompletionTokens, streamed.CompletionTokens);
+
+        // The image route times its prefill (the tower included) and decode, as the text route does, so both replies and the log report rates.
+        Assert.True(result.PrefillMilliseconds > 0 && streamed.PrefillMilliseconds > 0,
+            $"prefill {result.PrefillMilliseconds} ms, streamed {streamed.PrefillMilliseconds} ms");
+        Assert.True(result.Usage.PromptTokensPerSecond > 0);
+        if (result.CompletionTokens > 1) Assert.True(result.DecodeMilliseconds > 0 && result.Usage.DecodeTokensPerSecond > 0, $"decode {result.DecodeMilliseconds} ms");
+        Assert.Contains(log, m => m.Contains($"[TextService] Request: prompt_tokens {result.PromptTokens} (cached 0), ttft_ms", StringComparison.Ordinal));
     }
 
     /// <summary>The GGUF mmproj tower and the image prefill on CUDA against the CPU (F32 both sides; tolerance 1e-3, stated before the run): the

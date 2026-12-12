@@ -1231,7 +1231,10 @@ public sealed partial class TextService : ITextService, IDisposable
             // The tower loads and is placed here, on the first image. Single-threaded by construction: this runs inside RunPipeline, under
             // slot.Lock (taken in RunAsync, TextService.cs:457) and the device gate, the same lock every generation on the slot holds.
             IReadOnlyList<ChatMessage> messages = Qwen4VisionMessages(request);
+            // The tower runs before the generator, so its time is added to the generator's prefill: the image's encoding is part of it.
+            long encodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
+            double encodeMs = System.Diagnostics.Stopwatch.GetElapsedTime(encodeStarted).TotalMilliseconds;
             // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
             ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
             IReadOnlyList<string> stopStrings = StopStrings(request);
@@ -1239,6 +1242,7 @@ public sealed partial class TextService : ITextService, IDisposable
             gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
                 .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen,
                     ToToolSpecs(request.Tools), gate is null ? translator.Handle : gate.Handle, gate is null ? null : () => gate.Matched, cancel);
+            gen = gen with { PrefillMilliseconds = encodeMs + gen.PrefillMilliseconds };
             if (gate is not null)
             {
                 gate.Flush();
@@ -1280,16 +1284,18 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The turn's outcome for a finished vision generation: the reply split into reasoning and content (<see cref="SplitVisionReasoning"/>),
     /// the reasoning in <see cref="GenOutcome.Reasoning"/> for a non-streamed caller and as a reasoning chunk, then the content chunk, for a streamed one.
-    /// Completion tokens are everything generated, reasoning included.</summary>
+    /// Completion tokens are everything generated, reasoning included. The generator's prefill and decode times carry over, so the usage reports rates.</summary>
     internal static GenOutcome VisionOutcome(VisionGeneration gen, bool reasoningOpen, Action<TextChunk>? sink)
     {
         // A generator that parsed its reply streamed it as it decoded; the split and the chunks below are for the ones that return raw text.
         if (gen.Reasoning is { } parsed)
-            return new GenOutcome(gen.Text, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: parsed);
+            return new GenOutcome(gen.Text, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens,
+                PrefillMilliseconds: gen.PrefillMilliseconds, DecodeMilliseconds: gen.DecodeMilliseconds, Reasoning: parsed);
         (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
         if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
-        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: reasoning);
+        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens,
+            PrefillMilliseconds: gen.PrefillMilliseconds, DecodeMilliseconds: gen.DecodeMilliseconds, Reasoning: reasoning);
     }
 
     /// <summary>Maps a vision generator's stop flag to the turn's stop reason: a stop token is a natural stop, a spent token budget is a length stop.</summary>
