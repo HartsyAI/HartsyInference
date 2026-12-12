@@ -156,6 +156,10 @@ public partial interface IBackend
     void HcGatedRead(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps)
         => HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
 
+    /// <summary>Whether <see cref="HcGatedRead"/> also takes Q8_0 down, up and inject projections, as a GGUF stores them, with the result of
+    /// the decoded F32 weights. A caller holding packed projections keeps F32 copies for a backend that does not.</summary>
+    bool HcGatedReadsQ8_0 => false;
+
     /// <summary>The write side of the gated residual: <c>output[t, g, c] = residual[t, g, c] + inject[t, g] · sub[t, c]</c> over
     /// <c>residual[rows, n, d]</c>. F32; the output must not alias the residual.</summary>
     void HcGatedWrite(Tensor output, Tensor residual, Tensor sub, Tensor inject)

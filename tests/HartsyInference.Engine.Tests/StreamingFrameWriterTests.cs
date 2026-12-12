@@ -85,6 +85,8 @@ public sealed class StreamingFrameWriterTests : IDisposable
         writer.Add(Frame(0), Width, Height);
         Assert.Throws<ArgumentException>(() => writer.Add(new byte[4 * 4 * 3], 4, 4));
         Assert.Equal(1, writer.Count);
+        // The first frame is still being written in the background: the class's Dispose deletes the directory under it otherwise.
+        writer.Dispose();
     }
 
     [Fact]
@@ -166,6 +168,8 @@ public sealed class StreamingFrameWriterTests : IDisposable
         second.Add(Frame(0), Width, Height);
         Assert.NotEqual(first.OutputDirectory, second.OutputDirectory);
         Assert.EndsWith("-frames-002", second.OutputDirectory);
+        first.Dispose();
+        second.Dispose();
     }
 
     // The frames a caller drops after adding them: built and added in a frame the JIT cannot extend past the return.

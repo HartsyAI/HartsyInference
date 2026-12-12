@@ -538,9 +538,9 @@ public sealed partial class CudaBackend
         const AttentionMaskSupport CW = AttentionMaskSupport.Causal | AttentionMaskSupport.Window;
         return
         [
-            // The only flash row that takes a key length per sequence, and it takes nothing else (its admission requires the
-            // lengths), so its place in the list is free and the single-length rows keep every call they had. Not capture-safe:
-            // the lengths are host values uploaded for the call.
+            // The only flash row that takes a key length per sequence over a dense cache (F.10 and F.11 take them over pages), and
+            // it takes nothing else (its admission requires the lengths), so its place in the list is free and the single-length
+            // rows keep every call they had. Not capture-safe: the lengths are host values uploaded for the call.
             new DelegateAttentionRow(Cap("flash.decode.lengths", E, AttentionDTypes.F32,
                     AttentionDTypes.F32 | AttentionDTypes.F16 | AttentionDTypes.BF16, HM | AttentionLayouts.TokenMajor) with
                 {
@@ -554,7 +554,8 @@ public sealed partial class CudaBackend
                 },
                 // Operands are read in place; the lengths upload is a staging copy, recorded as one.
                 static (in AttentionCall _) => AttentionPreparationCost.None),
-            // The only flash row that covers a paged call. Every other row excludes one, so its place in the list is free.
+            // The only flash row for a paged call without per-sequence lengths (F.10 and F.11 take the paged calls that state them).
+            // The dense rows exclude a paged call, so its place in the list is free.
             new DelegateAttentionRow(Cap("flash.decode.paged", E, AttentionDTypes.F32, AttentionDTypes.F32, HM) with
                 {
                     MinHeadDim = 64, MaxHeadDim = 128, Gqa = true, Masks = CW, LogitTerms = true, MaxBatch = 1, MaxQueryTokens = 1,

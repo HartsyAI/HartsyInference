@@ -278,6 +278,61 @@ public sealed partial class CudaBackend
     /// <summary>Test hook: whether this device and PTX file serve the paged block row at this head dim and group.</summary>
     internal bool PagedPrefillServedForTest(int headDim, int group) => _kernels is { } k && k.PagedPrefillSupports(headDim, group);
 
+    /// <summary>Test hook: the most pages the union kernel's admission takes (<see cref="CudaKernels.PagedUnionFits"/>, whole bitmap words),
+    /// whether one page more is refused, and the pages the kernel lists when launched at that most for 16 one-row sequences that each read
+    /// all of their own page (0 to 15, ascending, when it ran).</summary>
+    internal unsafe (int Pages, bool NextRefused, int[] Listed) PagedUnionEdgeForTest(int pageSize)
+    {
+        using OpScope _op = EnterOp();
+        EnsureKernels();
+        CudaKernels k = _kernels!;
+        int words = 0;
+        while (k.PagedUnionFits((words + 1) * 32)) words++;
+        int pagesHeld = words * 32;
+        const int batch = 16, line = 1, maxUnion = 16 * line;
+        using Tensor table = new(new TensorShape(batch, line), DType.I32);
+        using Tensor lengths = new(new TensorShape(batch), DType.I32);
+        for (int b = 0; b < batch; b++)
+        {
+            table.AsSpan<int>()[b] = b;
+            lengths.AsSpan<int>()[b] = pageSize;
+        }
+        ulong pTable = 0, pLengths = 0, pPages = 0, pMasks = 0, pSlots = 0, pCount = 0, pLast = 0, pLastCount = 0;
+        try
+        {
+            pTable = GpuTransferHelper.CopyToDevice(table);
+            pLengths = GpuTransferHelper.CopyToDevice(lengths);
+            pPages = GpuTransferHelper.AllocateDevice(maxUnion * sizeof(int));
+            pMasks = GpuTransferHelper.AllocateDevice(maxUnion * sizeof(uint));
+            pSlots = GpuTransferHelper.AllocateDevice(maxUnion * sizeof(int));
+            pCount = GpuTransferHelper.AllocateDevice(sizeof(int));
+            pLast = GpuTransferHelper.AllocateDevice(batch * sizeof(int));
+            pLastCount = GpuTransferHelper.AllocateDevice(batch * sizeof(int));
+            k.LaunchPagedUnion(pPages, pMasks, pSlots, pCount, pLast, pLastCount, pTable, pLengths, batch, line, pageSize, pagesHeld, maxUnion,
+                _stream.Handle);
+            _stream.Synchronize();
+            int count;
+            CudaDriverApi.cuMemcpyDtoH((nint)(&count), pCount, sizeof(int)).ThrowOnError();
+            int[] listed = new int[Math.Clamp(count, 0, maxUnion)];
+            fixed (int* p = listed)
+            {
+                if (listed.Length > 0) CudaDriverApi.cuMemcpyDtoH((nint)p, pPages, (nuint)(listed.Length * sizeof(int))).ThrowOnError();
+            }
+            return (pagesHeld, !k.PagedUnionFits(pagesHeld + 1), listed);
+        }
+        finally
+        {
+            GpuTransferHelper.FreeDevice(pTable);
+            GpuTransferHelper.FreeDevice(pLengths);
+            GpuTransferHelper.FreeDevice(pPages);
+            GpuTransferHelper.FreeDevice(pMasks);
+            GpuTransferHelper.FreeDevice(pSlots);
+            GpuTransferHelper.FreeDevice(pCount);
+            GpuTransferHelper.FreeDevice(pLast);
+            GpuTransferHelper.FreeDevice(pLastCount);
+        }
+    }
+
     /// <summary>Many one-row sequences over shared pages (F.11): <see cref="CudaKernels.LaunchPagedUnion"/> lists each 16-row block's
     /// pages, then <see cref="CudaKernels.LaunchPagedPrefill"/> attends each block against them.</summary>
     private unsafe void FlashAttentionPagedPrefill(in AttentionCall c)

@@ -159,6 +159,8 @@ public sealed partial class CudaKernels
         {
             _pagedPrefillModule = LoadOwnedModule(pagedPrefill);
             _pagedUnion = _pagedPrefillModule.GetFunction("lm_paged_union");
+            // CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1: the static shared memory of the function as the driver loaded it.
+            if (CudaDriverApi.cuFuncGetAttribute(out int staticShared, 1, _pagedUnion) == 0) _pagedUnionStaticShared = (staticShared + 15) & ~15;
             // Head dim 256 at a group of 8 stages 67.5 KB of queries, past what a kernel gets without asking: the opt-in is sized
             // for the largest group, and a device that cannot give it leaves the handle at zero (the call goes to F.10).
             foreach ((int d, int slot) in new[] { (256, 0), (128, 1) })
@@ -195,13 +197,17 @@ public sealed partial class CudaKernels
     /// <summary>Dynamic shared memory of the union kernel for a cache of <paramref name="pagesHeld"/> pages: one bit per page, in words.</summary>
     public static int PagedUnionSharedBytes(int pagesHeld) => 2 * ((pagesHeld + 31) / 32) * sizeof(uint);
 
-    /// <summary>Static shared memory lm_paged_union declares in flash_attn_paged_prefill_f16.cu: <c>int total</c> and <c>int chunk[256]</c>.
-    /// The per-block limit counts it together with the dynamic bytes.</summary>
-    private const int PagedUnionStaticSharedBytes = (1 + 256) * sizeof(int);
+    /// <summary>Static shared memory lm_paged_union declares in flash_attn_paged_prefill_f16.cu (<c>int total</c> and <c>int chunk[256]</c>),
+    /// for a driver that does not report the loaded function's.</summary>
+    private const int PagedUnionStaticSharedFallback = (1 + 256) * sizeof(int);
 
-    /// <summary>Whether the union kernel fits the default per-block shared memory it launches under (no opt-in is set on it), static and
-    /// dynamic together. A cache past that is not admitted to the block row, and its calls stay on F.10.</summary>
-    public bool PagedUnionFits(int pagesHeld) => PagedUnionSharedBytes(pagesHeld) <= DefaultDynamicSharedBytes - PagedUnionStaticSharedBytes;
+    /// <summary>Shared memory the union kernel holds before its dynamic bytes: its static block (read from the loaded function), rounded up
+    /// to the 16-byte boundary the dynamic block starts at (<c>pp_bits</c> is declared <c>.align 16</c>).</summary>
+    private int _pagedUnionStaticShared = (PagedUnionStaticSharedFallback + 15) & ~15;
+
+    /// <summary>Whether the union kernel fits the default per-block shared memory it launches under (no opt-in is set on it), static, its
+    /// alignment and dynamic together. A cache past that is not admitted to the block row, and its calls stay on F.10.</summary>
+    public bool PagedUnionFits(int pagesHeld) => PagedUnionSharedBytes(pagesHeld) <= DefaultDynamicSharedBytes - _pagedUnionStaticShared;
 
     /// <summary>Lists each 16-row block's pages (ascending, with one bit per row that reads each) and each row's last page and how
     /// many of its slots the row reads.</summary>

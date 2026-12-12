@@ -24,6 +24,9 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
         { 37, 16, 2, 256, 4, 17 },     // a short last block
         { 100, 8, 2, 128, 16, 9 },     // head dim 128, group 4, pages of 16
         { 16, 16, 2, 256, 4, 129 },    // one block, long lines
+        { 48, 16, 2, 256, 8, 17 },     // pages of 8 (four to a 32-key tile)
+        { 40, 8, 4, 128, 32, 5 },      // pages of 32 (one tile each), group 2
+        { 33, 4, 4, 128, 8, 9 },       // group 1, a one-row last block
     };
 
     [CudaTheory]
@@ -93,13 +96,17 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
         if (empty >= 0) Assert.All(got.Slice(empty * heads * dim, heads * dim).ToArray(), v => Assert.Equal(0f, v));
     }
 
-    /// <summary>The row takes only what it can: a call that does not state distinct pages, names an LSE or has fewer than 16 sequences stays
-    /// on F.10.</summary>
+    /// <summary>The row takes only what it can: a call that does not state distinct pages, names an LSE, has fewer than 16 sequences, an F16
+    /// or BF16 cache or a group of more than 8 query heads stays on F.10.</summary>
     [CudaFact]
     public void ACallItCannotTakeStaysOnThePerRowRow()
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        if (!backend.PagedPrefillServedForTest(256, 8)) return;
+        if (!backend.PagedPrefillServedForTest(256, 8))
+        {
+            output.WriteLine("SKIPPED: this device or PTX file does not serve the block row at head dim 256, group 8; the bound was not checked.");
+            return;
+        }
         Random random = new(3);
         using Tensor keys = Filled(new TensorShape(1, 2, 256, 256), random);
         using Tensor query = Filled(new TensorShape(32, 16, 1, 256), random);
@@ -124,6 +131,55 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
         AttentionCall small = AttentionCall.FromPagedDecodeWithLengths(fewOut, few, keys, keys, new AttentionKvPages(fewTable, 4, 63) { DistinctPages = true },
             lengths[..8], true, 0.0625f);
         Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(in small).RowId);
+
+        // A half-precision cache: the row stages F32 pages only.
+        foreach (DType half in new[] { DType.F16, DType.BF16 })
+        {
+            using Tensor halfKeys = new(keys.Shape, half);
+            AttentionCall halfCache = AttentionCall.FromPagedDecodeWithLengths(result, query, halfKeys, halfKeys, distinct, lengths, true, 0.0625f);
+            Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(in halfCache).RowId);
+        }
+        // 32 query heads over 2 KV heads: a group of 16, past the one warp per query head of a block.
+        using Tensor wide = Filled(new TensorShape(32, 32, 1, 256), random);
+        using Tensor wideOut = new(new TensorShape(32, 1, 32 * 256), DType.F32);
+        AttentionCall wideGroup = AttentionCall.FromPagedDecodeWithLengths(wideOut, wide, keys, keys, distinct, lengths, true, 0.0625f);
+        Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(in wideGroup).RowId);
+    }
+
+    /// <summary>The union kernel's admission bound holds on the device: at the most pages it admits, the kernel launches (its static shared
+    /// memory, that block's 16-byte alignment and the page bitmap within the default per-block limit) and lists the block's pages; one
+    /// page more is refused, and a cache that large plans to F.10 while one at the bound plans to F.11.</summary>
+    [CudaFact]
+    public void TheUnionKernelLaunchesAtTheMostPagesItAdmits_AndABiggerCacheStaysOnThePerRowRow()
+    {
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        if (!backend.PagedPrefillServedForTest(256, 8))
+        {
+            output.WriteLine("SKIPPED: this device or PTX file does not serve the block row at head dim 256, group 8; the bound was not checked.");
+            return;
+        }
+        const int pageSize = 4;
+        (int most, bool nextRefused, int[] listed) = backend.PagedUnionEdgeForTest(pageSize);
+        output.WriteLine($"the union kernel admits {most:N0} pages ({most * pageSize:N0} tokens at page size {pageSize})");
+        Assert.True(most >= 32);
+        Assert.True(nextRefused);
+        Assert.Equal(Enumerable.Range(0, 16), listed);
+
+        Random random = new(5);
+        using Tensor query = Filled(new TensorShape(32, 16, 1, 256), random);
+        using Tensor result = new(new TensorShape(32, 1, 16 * 256), DType.F32);
+        using Tensor table = new(new TensorShape(32, 4), DType.I32);
+        for (int b = 0; b < 32; b++)
+            for (int p = 0; p < 4; p++) table.AsSpan<int>()[b * 4 + p] = p * 3 + b % 3;
+        int[] lengths = Enumerable.Repeat(13, 32).ToArray();
+        AttentionKvPages distinct = new(table, pageSize, 63) { DistinctPages = true };
+        // Caches of the size alone: the planner reads their shapes, and a host tensor allocates only when it is first read.
+        using Tensor atBound = new(new TensorShape(1, 2, (long)most * pageSize, 256), DType.F32);
+        using Tensor pastBound = new(new TensorShape(1, 2, (long)(most + 32) * pageSize, 256), DType.F32);
+        AttentionCall fits = AttentionCall.FromPagedDecodeWithLengths(result, query, atBound, atBound, distinct, lengths, true, 0.0625f);
+        AttentionCall past = AttentionCall.FromPagedDecodeWithLengths(result, query, pastBound, pastBound, distinct, lengths, true, 0.0625f);
+        Assert.Equal("flash.prefill.lengths.paged", backend.PlanAttention(in fits).RowId);
+        Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(in past).RowId);
     }
 
     /// <summary>Lines shaped like a sparse selection's: each row keeps most of a shared set of pages (a few swapped for others), sorted,

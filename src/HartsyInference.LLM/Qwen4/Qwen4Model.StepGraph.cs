@@ -19,6 +19,8 @@ public sealed partial class Qwen4Model
     private readonly Dictionary<IBackend, ulong> _devicePos = new(ReferenceEqualityComparer.Instance);
     // The rotary position of a text step after an image ({position + 1, position}), which runs ahead of the row index by the image's offset.
     private readonly Dictionary<IBackend, ulong> _ropePos = new(ReferenceEqualityComparer.Instance);
+    // The backends whose rotary position buffer PrepareDecodeStep wrote for the running step.
+    private readonly HashSet<IBackend> _ropePosWritten = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>The running one-token step's rotary offset from its row index (<c>PositionDelta</c>): nonzero only for a text step after an
     /// image, whose rotation reads <see cref="RopePosFor"/>.</summary>
@@ -101,11 +103,11 @@ public sealed partial class Qwen4Model
         return handle;
     }
 
-    /// <summary>The rotary position buffer of a text step after an image on <paramref name="be"/>, as <see cref="PrepareDecodeStep"/> wrote it
-    /// for this step. A layer that reads it while every key is visible must find it: one that does not was skipped by the preparation (its
-    /// cache was not all visible then), and a buffer allocated now would never have been written.</summary>
-    private ulong WrittenRopePos(IBackend be) => _ropePos.TryGetValue(be, out ulong handle)
-        ? handle
+    /// <summary>The rotary position buffer of a text step after an image on <paramref name="be"/>, which <see cref="PrepareDecodeStep"/> wrote
+    /// for this step. A layer that reads it while every key is visible must find it written: one that does not was skipped by the preparation
+    /// (its cache was not all visible then), and the buffer would hold an earlier step's position or none.</summary>
+    private ulong WrittenRopePos(IBackend be) => _ropePosWritten.Contains(be)
+        ? _ropePos[be]
         : throw new InvalidOperationException("A text step after an image reached a layer whose rotary position the step did not write.");
 
     /// <summary>The text positions of the one-token step at row <c>st.Length - 1</c> after an image (all three axes), or null for a plain step.</summary>
@@ -118,6 +120,7 @@ public sealed partial class Qwen4Model
     {
         int p = st.Length;
         _ropeDelta = st.PositionDelta;
+        _ropePosWritten.Clear();
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (_cfg.IsLinear(i)) continue;
@@ -135,7 +138,11 @@ public sealed partial class Qwen4Model
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.WriteDevicePos(handle, p + 1, p);
         foreach ((IBackend be, ulong handle) in _ropePos)
-            if (handle != 0 && _ropeDelta != 0) be.WriteDevicePos(handle, p + _ropeDelta + 1, p + _ropeDelta);
+        {
+            if (handle == 0 || _ropeDelta == 0) continue;
+            be.WriteDevicePos(handle, p + _ropeDelta + 1, p + _ropeDelta);
+            _ropePosWritten.Add(be);
+        }
     }
 
     /// <summary>The resident <c>[rows, head dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
@@ -508,6 +515,7 @@ public sealed partial class Qwen4Model
         foreach ((IBackend be, ulong handle) in _ropePos)
             if (handle != 0) be.FreeDevicePos(handle);
         _ropePos.Clear();
+        _ropePosWritten.Clear();
         if (_embedToken != 0) _embedBackend!.FreeDeviceTokenId(_embedToken);
         _embedToken = 0;
         _embedBackend = null;

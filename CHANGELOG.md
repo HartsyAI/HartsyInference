@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.478
+
+- Qwen4-35B-A3B (`qwen4exp`) prefills, decodes and continues conversations faster. Prompt processing is 2.2 to 2.5 times faster (8,192 tokens: 7.3 s to 3.0 s on an RTX A6000): the MoE experts are read straight from the quantized stacks, and the Gated DeltaNet scan, the n-gram layer and the gated reads run on the device for many rows. Past the 2,048-token selection budget, the prefill attention takes 16 rows at a time against their shared pages, another 8 to 10 percent at 8k and 32k tokens. Decode through the API server on an A40 goes from 53 to 70 tokens a second at a 448-token prompt and from 59 to 61 at 6,500 tokens: step graphs are on by default (`numerics.qwen4StepGraph=false` turns them off), and the n-gram layer, lm_head and the grouped Q8_0 projections run on the device. A follow-up turn keeps the conversation's state and prefills only its new tokens, and the same prompt sent again goes back to a mark 16 tokens before its end (time to first token on a 6,500-token conversation on an A40: 2.0 s to 0.08 s); `vram.textPrefixReuse=false` turns that off.
+
 ## alpha.477
 
 - Bernini-R 1.3B (ByteDance, Apache-2.0) generates and edits video and pictures on Wan 2.1 weights through `hartsy video -m bernini-r-1.3b` and `/v1/native/video/stream`: text to video, video edits (`--ref-video`), picture edits (`--init-image --frames 1`) and reference pictures (`--ref-image`). It matches ByteDance's transformer on real weights, and an 848x480, 81-frame clip takes about 21 minutes on an RTX 3060. The Wan 2.2 expert pair (`-m bernini-r-a14b`) takes about 22 minutes for the same clip on an RTX 4090; it has not been compared with ByteDance's code.

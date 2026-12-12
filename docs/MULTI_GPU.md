@@ -41,7 +41,8 @@ offload. A request whose prompt and `max_tokens` fit the setting runs in the res
 longer one gets caches of its own size when every stage has room, and is otherwise refused by name with the numbers. A follow-up turn whose
 prompt starts with the last conversation (its prompt, or its prompt and reply as generated) keeps that state and prefills only the new
 tokens, when it fits the caches the state already has. A conversation past the reserve is sized with room for its next turns (4,096
-tokens or a quarter of the prompt) so it keeps reusing. A request without a `PrefixCacheKey` reuses its tenant's last conversation, so on a
+tokens or a quarter of the prompt) so it keeps reusing; that room is allocated with the caches and held for the conversation's life,
+so a model loaded on the same card later sees it as used, and when a stage has no room for it the conversation is sized without it. A request without a `PrefixCacheKey` reuses its tenant's last conversation, so on a
 server shared by callers in one tenant the time to first token shows whether another caller's conversation began with the same tokens (no
 content is shared); `vram.textPrefixReuse=false` turns reuse off. The load log prints one line with the context, each stage's reserve in MB, and what a longer request
 does. Set it with `hartsy settings set vram.textContextTokens 32768`, for one run with `--set vram.textContextTokens=32768`, through the API
