@@ -43,10 +43,16 @@ public sealed class Qwen4GenerationModel : HostReplayGenerationModel
             (tokens, hidden) => _model.Advance(state, tokens.ToArray(), null).AsSpan().CopyTo(hidden),
             () =>
             {
+                // The step graphs captured against the old state are freed with it, not at the next step.
+                _model.ReleaseStepGraphs(state);
                 state.Dispose();
                 state = _model.NewState();
             },
-            () => state.Dispose());
+            () =>
+            {
+                _model.ReleaseStepGraphs(state);
+                state.Dispose();
+            });
     }
 
     /// <inheritdoc />
