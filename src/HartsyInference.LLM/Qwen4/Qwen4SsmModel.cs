@@ -264,7 +264,9 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
 
     /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.
     /// A call refused before it runs (a token outside the vocabulary, a sequence past the context) leaves the conversation as it was; one that
-    /// fails partway faults the state, which is then replaced, so the next turn prefills from the start.</summary>
+    /// fails partway faults the state, which is then replaced, so the next turn prefills from the start. A failure that does not fault it (a
+    /// mark between the passes, or the projection after the trunk ran) keeps a state whose ids match its rows, so the next turn reuses or rolls
+    /// back as usual; after a sticky device error that next turn fails again rather than starting over.</summary>
     public float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
