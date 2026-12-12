@@ -1193,7 +1193,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         using Qwen4DecodeState fresh = NewState(reserve: false);
-        return Advance(fresh, ids, streams);
+        try
+        {
+            return Advance(fresh, ids, streams);
+        }
+        finally
+        {
+            // A one-token call may capture step graphs against this state; they go with it rather than wait for the next step.
+            ReleaseStepGraphs(fresh);
+        }
     }
 
     /// <summary>The residual stream <c>[T, n, d]</c> of every token on the first stage's backend: the embedding rows (<see cref="EmbedRows"/>)
