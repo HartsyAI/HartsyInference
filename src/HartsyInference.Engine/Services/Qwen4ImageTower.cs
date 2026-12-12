@@ -137,6 +137,8 @@ internal sealed class Qwen4ImageTower : IDisposable
         {
             Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
             long gave = cache.Trim(Math.Max(0, cache.ResidentBytes - choice.TrimBytes));
+            // The evicted experts went back to the stream-ordered pool; the tower's weights are allocated outside it.
+            device.Backend.TrimMemoryPool();
             Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {names[choice.Device]} gave back "
                 + $"{gave >> 20} MB for the encode (its budget is unchanged and it refills after).");
         }
