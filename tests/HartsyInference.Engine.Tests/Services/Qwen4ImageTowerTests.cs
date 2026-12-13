@@ -240,6 +240,8 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         public List<Tensor> Evicted { get; } = [];
         public int Awaited { get; private set; }
         public int Drained { get; private set; }
+        /// <summary>Throws after this many tensors when set. The real cache unregisters what it uploaded before it rethrows; this stand-in
+        /// keeps those tensors, so the tower's Release evicts them instead. Either way nothing stays resident.</summary>
         public int? FailUploadAfter { get; set; }
 
         public StreamingUploadToken BeginUploadAsync(IEnumerable<Tensor> weights)
