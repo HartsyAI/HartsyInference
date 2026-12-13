@@ -435,8 +435,8 @@ public sealed unsafe class CsmModel : IDisposable
             // Capture records the step without executing it; launch runs this frame. One capture is valid for every
             // later frame because RoPE/KV-append/attention read the position from gs.DevicePos (refreshed per frame).
             GraphStream s = gs;
-            gs.Graph = backend.CaptureGraph(() =>
-                _backbone.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden));
+            gs.Graph = StepGraphCapture.TryCapture(backend, () =>
+                _backbone.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden), gs.CaptureBudget, "CsmModel");
             if (gs.Graph is not null)
             {
                 backend.LaunchGraph(gs.Graph);   // captured — run this frame via replay
@@ -495,8 +495,8 @@ public sealed unsafe class CsmModel : IDisposable
         else if (gs.Warmed >= warmup)
         {
             GraphStream s = gs;
-            gs.Graph = backend.CaptureGraph(() =>
-                _backbone.ForwardGraphDecodeStepDualEmbeds(backend, s.InEmbed, cond, uncond, cos, sin, s.DevicePos, s.OutHidden));
+            gs.Graph = StepGraphCapture.TryCapture(backend, () =>
+                _backbone.ForwardGraphDecodeStepDualEmbeds(backend, s.InEmbed, cond, uncond, cos, sin, s.DevicePos, s.OutHidden), gs.CaptureBudget, "CsmModel");
             if (gs.Graph is not null)
             {
                 backend.LaunchGraph(gs.Graph);   // captured — run this frame via replay
@@ -704,8 +704,8 @@ public sealed unsafe class CsmModel : IDisposable
         else if (gs.Warmed >= warmup)
         {
             GraphStream s = gs;
-            gs.Graph = backend.CaptureGraph(() =>
-                _decoder.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden));
+            gs.Graph = StepGraphCapture.TryCapture(backend, () =>
+                _decoder.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden), gs.CaptureBudget, "CsmModel");
             if (gs.Graph is not null) backend.LaunchGraph(gs.Graph);
             else _decoder.ForwardGraphDecodeStepEmbeds(backend, gs.InEmbed, cache, cos, sin, gs.DevicePos, gs.OutHidden);
         }

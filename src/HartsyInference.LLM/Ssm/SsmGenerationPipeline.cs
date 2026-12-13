@@ -17,6 +17,7 @@ public sealed class SsmGenerationPipeline
     private readonly IChatTemplate _template;
     private readonly IBackend _backend;
     private readonly HashSet<int> _stopIds;
+    private readonly StepGraphFailureBudget _captureBudget = new();   // stops capture retries after repeated refusals; the step then runs eagerly
     private bool _graphTablesRefused;   // the device would not keep the graph-decode tables resident: this pipeline decodes eagerly
 
     public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template = null)
@@ -141,8 +142,9 @@ public sealed class SsmGenerationPipeline
                     pos++;
                     _backend.WriteDevicePos(devicePos, pos + 1, pos);
 
-                    graph = _backend.CaptureGraph(() =>
-                        g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId));
+                    // A refused or invalidated capture leaves the step to run eagerly below; the budget stops the retries.
+                    graph = StepGraphCapture.TryCapture(_backend, () =>
+                        g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId), _captureBudget, "SsmGenerationPipeline");
 
                     for (int step = consumed; step < request.MaxTokens; step++)
                     {
@@ -152,7 +154,8 @@ public sealed class SsmGenerationPipeline
                         onToken?.Invoke(next);
                         if (request.IsHalted) { stopped = true; break; }
                         consumed++;
-                        _backend.LaunchGraph(graph!);
+                        if (graph is not null) _backend.LaunchGraph(graph);
+                        else g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId);
                         next = _backend.ReadDeviceTokenId(deviceTokenId);
                         pos++;
                         _backend.WriteDevicePos(devicePos, pos + 1, pos);

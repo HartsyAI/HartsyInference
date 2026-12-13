@@ -60,7 +60,8 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
 
         void Report(string arm, ArmResult r)
         {
-            string line = $"{arm}: {r.Ok}/{Captures} captured, {r.Failed} failed"
+            string line = $"{arm}: {r.Captured}/{Captures} captured and replayed, {r.Eager} ran eagerly after a refused capture, {r.Failed} requests failed"
+                + (r.ExhaustedAt < 0 ? "" : $"; the budget ran out at capture {r.ExhaustedAt}, so the rest did not try")
                 + (r.FirstFailure is null ? "" : $"; first failure: {r.FirstFailure}")
                 + (r.Copies == 0 ? "" : $"; the other thread made {r.Copies} copies")
                 + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}");
@@ -72,7 +73,7 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
 
     private enum Interference { None, Idle, LegacyCopy }
 
-    private sealed record ArmResult(int Ok, int Failed, string? FirstFailure, long Copies, string[] OtherThreadErrors);
+    private sealed record ArmResult(int Captured, int Eager, int Failed, int ExhaustedAt, string? FirstFailure, long Copies, string[] OtherThreadErrors);
 
     private sealed class InterferenceState
     {
@@ -92,7 +93,8 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             // Let the other thread reach its loop before the first capture.
             Thread.Sleep(20);
         }
-        int ok = 0, failed = 0;
+        StepGraphFailureBudget budget = new();
+        int captured = 0, eager = 0, failed = 0, exhaustedAt = -1;
         string? firstFailure = null;
         try
         {
@@ -100,15 +102,27 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             {
                 try
                 {
-                    object graph = be.CaptureGraph(work) ?? throw new NotSupportedException("the backend did not capture");
-                    be.DisposeGraph(graph);
-                    ok++;
+                    // The request's step runs as a replayed graph when the capture holds, and eagerly when the capture is refused:
+                    // the fallback every step-graph owner now uses. Either way the request's outputs are produced.
+                    object? graph = StepGraphCapture.TryCapture(be, work, budget, "capture repro");
+                    if (graph is null)
+                    {
+                        work();
+                        eager++;
+                    }
+                    else
+                    {
+                        be.LaunchGraph(graph);
+                        be.DisposeGraph(graph);
+                        captured++;
+                    }
                 }
                 catch (Exception ex)
                 {
                     failed++;
                     firstFailure ??= ex.GetType().Name + ": " + ex.Message;
                 }
+                if (exhaustedAt < 0 && budget.Exhausted) exhaustedAt = i;
             }
         }
         finally
@@ -116,7 +130,7 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             stop.Cancel();
             other?.Join();
         }
-        return new ArmResult(ok, failed, firstFailure, Interlocked.Read(ref state.Copies), [.. state.Errors]);
+        return new ArmResult(captured, eager, failed, exhaustedAt, firstFailure, Interlocked.Read(ref state.Copies), [.. state.Errors]);
     }
 
     /// <summary>Runs on its own thread, on the primary context of device 0, the context every backend on that device shares. It never

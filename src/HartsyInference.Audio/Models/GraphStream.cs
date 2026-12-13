@@ -19,6 +19,7 @@ internal sealed class GraphStream : IDisposable
     public readonly ulong DevicePos;
     public object? Graph;
     public int Warmed;                 // frames run eagerly-through-the-fixed-buffers before capture
+    public readonly StepGraphFailureBudget CaptureBudget = new();   // stops capture retries after repeated refusals; the frame then runs eagerly
 
     public GraphStream(IBackend backend, int hiddenSize, int rows = 1)
     {
