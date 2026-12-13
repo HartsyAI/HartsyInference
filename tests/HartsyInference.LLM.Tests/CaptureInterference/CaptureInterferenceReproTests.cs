@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Threading;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
@@ -33,16 +34,15 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
         Random rng = new(7);
         Tensor x = HostMath.Tensor(Fill(rng, Stream, 1f), 1, Stream);
         Tensor w = Q8(rng, Rows, Stream);
+        Tensor[] outs = new Tensor[Linears];
         try
         {
             be.PreloadWeights([x, w]);
+            // The outputs are allocated before any capture, so the captured work is only the Linear calls.
+            for (int i = 0; i < Linears; i++) outs[i] = new(new TensorShape(1, Rows), DType.F32);
             void Work()
             {
-                for (int i = 0; i < Linears; i++)
-                {
-                    using Tensor y = new(new TensorShape(1, Rows), DType.F32);
-                    be.Linear(y, x, w, null);
-                }
+                for (int i = 0; i < Linears; i++) be.Linear(outs[i], x, w, null);
             }
             Work();
             be.Sync();
@@ -53,16 +53,20 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
         }
         finally
         {
+            foreach (Tensor o in outs) o?.Dispose();
             x.Dispose();
             w.Dispose();
         }
 
         void Report(string arm, ArmResult r)
         {
-            output.WriteLine($"{arm}: {r.Ok}/{Captures} captured, {r.Failed} failed"
+            string line = $"{arm}: {r.Ok}/{Captures} captured, {r.Failed} failed"
                 + (r.FirstFailure is null ? "" : $"; first failure: {r.FirstFailure}")
                 + (r.Copies == 0 ? "" : $"; the other thread made {r.Copies} copies")
-                + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}"));
+                + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}");
+            output.WriteLine(line);
+            // Written at once, so the counts survive a host crash in a later arm.
+            File.AppendAllText(Path.Combine(Path.GetTempPath(), "capture-repro.txt"), line + Environment.NewLine);
         }
     }
 
