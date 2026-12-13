@@ -13,6 +13,9 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// <summary>Device microseconds of one decode row's gated residual read with the GGUF's Q8_0 projections (<see cref="IBackend.HcGatedRead"/>,
 /// 4 groups of 2048, rank 256, with the inject rows) and of its write, replayed from a CUDA graph over 16 different weight sets so the weights
 /// come from DRAM, beside dense Q8_0 GEMVs over the same bytes and row shapes. A measurement, not a gate.</summary>
+/// <remarks>Captures a graph, so it joins the step-graph collection: its capture runs alone, after the parallel collections, instead of
+/// overlapping another class's backend construction or step-graph capture, which invalidates a blocking stream's capture in the same context.</remarks>
+[Collection(Qwen4StepGraphCollection.Name)]
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
 {
@@ -42,7 +45,12 @@ public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
             }
             Tensor xRow = Keep(HostMath.Tensor(Fill(rng, Stream, 1f), 1, Stream));
             Tensor low = Keep(HostMath.Tensor(Fill(rng, Rank, 1f), 1, Rank));
-            be.PreloadWeights([x, norm, sub, xRow, low, .. down, .. up, .. inject, .. merged]);
+            // The write's inject rows are uploaded once, before any capture: a host tensor filled and copied inside the captured
+            // region would be a pageable host-to-device copy during capture, which the capture contract forbids.
+            float[] halves = new float[N];
+            Array.Fill(halves, 0.5f);
+            Tensor writeInject = Keep(HostMath.Tensor(halves, 1, N));
+            be.PreloadWeights([x, norm, sub, xRow, low, writeInject, .. down, .. up, .. inject, .. merged]);
             void Read()
             {
                 for (int s = 0; s < Sets; s++)
@@ -55,9 +63,8 @@ public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
             {
                 for (int s = 0; s < Sets; s++)
                 {
-                    using Tensor inj = new(new TensorShape(1, N), DType.F32), y = new(new TensorShape(1, N, Hidden), DType.F32);
-                    be.Fill(inj, 0.5f);
-                    be.HcGatedWrite(y, x, sub, inj);
+                    using Tensor y = new(new TensorShape(1, N, Hidden), DType.F32);
+                    be.HcGatedWrite(y, x, sub, writeInject);
                 }
             }
             void Dense()
@@ -69,7 +76,7 @@ public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
                     be.Linear(b, low, up[s], null);
                 }
             }
-            foreach ((string name, Action work) in new[] { ("HcGatedRead Q8_0", (Action)Read), ("HcGatedWrite (+ a fill)", Write), ("dense GEMVs, same bytes", Dense) })
+            foreach ((string name, Action work) in new[] { ("HcGatedRead Q8_0", (Action)Read), ("HcGatedWrite", Write), ("dense GEMVs, same bytes", Dense) })
             {
                 work();
                 be.Sync();
