@@ -122,11 +122,12 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
         {
             for (int i = 0; i < Captures; i++)
             {
+                object? graph = null;
                 try
                 {
                     // The request's step runs as a replayed graph when the capture holds, and eagerly when the capture is refused:
                     // the fallback every step-graph owner now uses. Either way the request's outputs must match the reference.
-                    object? graph = StepGraphCapture.TryCapture(be, work, budget, "capture repro");
+                    graph = StepGraphCapture.TryCapture(be, work, budget, "capture repro");
                     if (graph is null)
                     {
                         work();
@@ -135,17 +136,29 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
                     else
                     {
                         be.LaunchGraph(graph);
-                        be.DisposeGraph(graph);
                         captured++;
                     }
+                    // Read the outputs before the graph goes: a captured step's output buffers can come from the graph's arena,
+                    // which DisposeGraph frees.
+                    if (CompareOutputs(be, outs, reference, scratch, ref maxAbsDiff) > 0) mismatchedSteps++;
                 }
                 catch (Exception ex)
                 {
                     failed++;
                     firstFailure ??= ex.GetType().Name + ": " + ex.Message;
-                    continue;
                 }
-                if (CompareOutputs(be, outs, reference, scratch, ref maxAbsDiff) > 0) mismatchedSteps++;
+                finally
+                {
+                    if (graph is not null)
+                    {
+                        try { be.DisposeGraph(graph); }
+                        catch (Exception ex)
+                        {
+                            failed++;
+                            firstFailure ??= "dispose: " + ex.GetType().Name + ": " + ex.Message;
+                        }
+                    }
+                }
                 if (exhaustedAt < 0 && budget.Exhausted) exhaustedAt = i;
             }
         }
