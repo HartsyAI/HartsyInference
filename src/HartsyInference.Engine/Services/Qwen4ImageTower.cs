@@ -12,9 +12,9 @@ namespace HartsyInference.Engine.Services;
 /// A qwen4exp model's Qwen3-VL mmproj tower, loaded on the first image instead of with the model, so a text-only load plans, places and
 /// sizes its expert caches exactly as it would without the sidecar. Each image is encoded on the device with room at that moment (the
 /// stage-0 card first, where the rows are spliced), and the tower stays there only while the device keeps the planner's reserve
-/// (<see cref="TextPlacementPlanner.ReserveBytes"/>) free beside it. When no device has room, an expert cache on one of them gives the
-/// bytes back through <see cref="Core.Backends.Experts.ExpertCacheBase.Trim"/> for the encode, and the tower is freed right after it, so
-/// the cache refills within its unchanged budget. Not thread-safe: the caller holds the slot lock.
+/// (<see cref="TextPlacementPlanner.ReserveBytes"/>) free beside it. When no device has room, an expert cache on one of them evicts through
+/// <see cref="Core.Backends.Experts.ExpertCacheBase.Trim"/> until the driver reports the tower's room (reading it after each trim), and the
+/// tower is freed right after the encode, so the cache refills within its unchanged budget. Not thread-safe: the caller holds the slot lock.
 /// </summary>
 internal sealed class Qwen4ImageTower : IDisposable
 {
@@ -98,6 +98,29 @@ internal sealed class Qwen4ImageTower : IDisposable
     /// free after the room the device's expert cache may still grow into (<paramref name="cacheGrowthBytes"/>).</summary>
     internal static bool Keeps(long freeBytes, long cacheGrowthBytes) => freeBytes - cacheGrowthBytes >= TextPlacementPlanner.ReserveBytes;
 
+    /// <summary>
+    /// Evicts from an expert cache until the driver reports <paramref name="needBytes"/> free. The first trim targets the shortfall
+    /// (<paramref name="firstTrimBytes"/>); each later one evicts twice as much again. The driver is read after every trim, so the loop stops as
+    /// soon as the room is there. It also stops when the cache has nothing left it can evict (pinned experts stay), and then the caller
+    /// decides whether the room is enough. <paramref name="trimTo"/> evicts until the cache holds at most the target and returns the bytes evicted.
+    /// </summary>
+    internal static Reclaim ReclaimDriverRoom(long needBytes, long firstTrimBytes, Func<long> residentBytes, Func<long, long> trimTo,
+        Action trimPool, Func<long> freeBytes)
+    {
+        long gave = 0, step = Math.Max(1, firstTrimBytes), free;
+        int trims = 0;
+        while (true)
+        {
+            long evicted = trimTo(Math.Max(0, residentBytes() - step));
+            gave += evicted;
+            trims++;
+            trimPool();
+            free = Math.Max(0, freeBytes());
+            if (free >= needBytes || evicted == 0 || residentBytes() == 0) return new Reclaim(gave, free, trims);
+            step *= 2;
+        }
+    }
+
     /// <summary>The refusal when no device has room: the bytes the tower needs and what each device has free and cached.</summary>
     internal static string NoRoomMessage(long needBytes, IReadOnlyList<string> names, IReadOnlyList<long> freeBytes, IReadOnlyList<long> cachedBytes)
     {
@@ -136,14 +159,19 @@ internal sealed class Qwen4ImageTower : IDisposable
         if (choice.TrimBytes > 0)
         {
             Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
-            long gave = cache.Trim(Math.Max(0, cache.ResidentBytes - choice.TrimBytes));
-            // The evicted experts went back to the stream-ordered pool; the tower's weights are allocated outside it. The trim returns only
-            // pool blocks no cached expert still shares, so the driver's free bytes can stay where they were: on an A40 held to 20 GiB free
-            // they did not move. The line below reports what the driver has after it.
-            device.Backend.TrimMemoryPool();
-            free[choice.Device] = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
+            DeviceMemoryUsage before = device.Backend.GetDeviceMemoryUsage();
+            // Evicted experts go back to the stream-ordered pool, and the pool returns a block to the driver only once no live allocation
+            // shares it, so one trim can free the driver nothing. The loop reads the driver after each trim and evicts further until it
+            // reports the tower's room (or the cache is empty).
+            Reclaim reclaim = ReclaimDriverRoom(_needBytes, choice.TrimBytes, () => cache.ResidentBytes, cache.Trim, device.Backend.TrimMemoryPool,
+                () => device.Backend.GetDeviceMemoryUsage().FreeBytes);
+            DeviceMemoryUsage after = device.Backend.GetDeviceMemoryUsage();
+            free[choice.Device] = Math.Max(0, after.FreeBytes);
+            cached[choice.Device] = cache.ResidentBytes;
             Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {names[choice.Device]} gave back "
-                + $"{gave >> 20} MB for the encode (its budget is unchanged and it refills after).");
+                + $"{reclaim.GaveBytes >> 20} MB in {reclaim.Trims} trim(s) for the encode (its budget is unchanged and it refills after). "
+                + $"Pool before the evictions: {before.Describe()}. After: {after.Describe()}.");
+            if (free[choice.Device] < _needBytes) throw new NotSupportedException(NoRoomMessage(_needBytes, names, free, cached));
         }
         Logs.Info($"[Qwen4ImageTower] Encoding on {names[choice.Device]} ({free[choice.Device] >> 20} MB free, the tower needs {_needBytes >> 20} MB).");
         try
@@ -191,4 +219,8 @@ internal sealed class Qwen4ImageTower : IDisposable
 
     /// <summary>The encoding device's index (-1 for none) and the expert bytes its cache must give back first.</summary>
     internal readonly record struct Choice(int Device, long TrimBytes);
+
+    /// <summary>What <see cref="ReclaimDriverRoom"/> did: the expert bytes evicted, the driver's free bytes after the last trim,
+    /// and the trims taken.</summary>
+    internal readonly record struct Reclaim(long GaveBytes, long FreeBytes, int Trims);
 }

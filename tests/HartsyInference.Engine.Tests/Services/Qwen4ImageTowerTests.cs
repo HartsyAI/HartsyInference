@@ -50,6 +50,93 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.False(Qwen4ImageTower.Keeps(TextPlacementPlanner.ReserveBytes + Gib, Gib + 1));
     }
 
+    /// <summary>The first trim frees the driver what it evicted, so the loop stops after one trim.</summary>
+    [Fact]
+    public void ReclaimDriverRoom_StopsAtTheFirstTrimThatGivesRoom()
+    {
+        FakeCache cache = new(resident: 13 * Gib, driverFree: 1 * Gib, freesAt: long.MaxValue);
+
+        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 1 * Gib + 600 * Mib, firstTrim: 650 * Mib);
+
+        Assert.Equal(1, reclaim.Trims);
+        Assert.Equal(650 * Mib, reclaim.GaveBytes);
+        Assert.Equal(1 * Gib + 650 * Mib, reclaim.FreeBytes);
+        Assert.Equal(1, cache.TrimPoolCalls);
+    }
+
+    /// <summary>The driver frees nothing until the cache is down to a quarter (the evicted blocks share memory with resident experts): the loop
+    /// doubles its target each trim and stops at the first trim after which the driver reports the room.</summary>
+    [Fact]
+    public void ReclaimDriverRoom_EvictsPastTheShortfall_UntilTheDriverReportsRoom()
+    {
+        long start = 13 * Gib;
+        FakeCache cache = new(resident: start, driverFree: 1 * Gib + 200 * Mib, freesAt: start / 4);
+
+        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 2 * Gib + 500 * Mib, firstTrim: 650 * Mib);
+
+        Assert.True(reclaim.FreeBytes >= 2 * Gib + 500 * Mib);
+        Assert.True(reclaim.Trims > 1);
+        Assert.Equal(start - cache.Resident, reclaim.GaveBytes);
+        Assert.True(cache.Resident <= start / 4);
+        Assert.Equal(reclaim.Trims, cache.TrimPoolCalls);
+        // Each trim only doubles the step, so the loop reaches a quarter of the cache in a handful of trims.
+        Assert.True(reclaim.Trims <= 6, $"took {reclaim.Trims} trims");
+    }
+
+    /// <summary>When no amount of eviction gives the driver room, the loop evicts the whole cache and reports the free bytes it has,
+    /// for the caller to refuse.</summary>
+    [Fact]
+    public void ReclaimDriverRoom_EmptiesTheCacheWhenTheDriverNeverReportsRoom()
+    {
+        long start = 4 * Gib;
+        FakeCache cache = new(resident: start, driverFree: 1 * Gib, freesAt: -1);
+
+        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 2 * Gib, firstTrim: 650 * Mib);
+
+        Assert.True(reclaim.FreeBytes < 2 * Gib);
+        Assert.Equal(0, cache.Resident);
+        Assert.Equal(start, reclaim.GaveBytes);
+    }
+
+    /// <summary>Pinned experts cannot be evicted: when a trim evicts nothing the loop stops rather than repeating it.</summary>
+    [Fact]
+    public void ReclaimDriverRoom_StopsWhenNothingIsEvictable()
+    {
+        FakeCache cache = new(resident: 2 * Gib, driverFree: 1 * Gib, freesAt: -1, evictable: 0);
+
+        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 2 * Gib, firstTrim: 650 * Mib);
+
+        Assert.Equal(1, reclaim.Trims);
+        Assert.Equal(0, reclaim.GaveBytes);
+        Assert.Equal(2 * Gib, cache.Resident);
+    }
+
+    /// <summary>Stands in for an expert cache and a device's driver: the driver reports the bytes evicted as free once the cache is at or below
+    /// <c>freesAt</c> (<c>long.MaxValue</c>: always; <c>-1</c>: never), and <c>evictable</c> bounds what can be evicted
+    /// (pinned experts stay).</summary>
+    private sealed class FakeCache(long resident, long driverFree, long freesAt, long? evictable = null)
+    {
+        private readonly long _start = resident;
+        private readonly long _evictable = evictable ?? resident;
+        private readonly long _baseFree = driverFree;
+
+        public long Resident { get; private set; } = resident;
+        public int TrimPoolCalls { get; private set; }
+
+        public Qwen4ImageTower.Reclaim Reclaim(long need, long firstTrim) =>
+            Qwen4ImageTower.ReclaimDriverRoom(need, firstTrim, () => Resident, Trim, () => TrimPoolCalls++, Free);
+
+        private long Trim(long target)
+        {
+            long floor = Math.Max(_start - _evictable, target);
+            long before = Resident;
+            if (floor < Resident) Resident = floor;
+            return before - Resident;
+        }
+
+        private long Free() => _baseFree + (Resident <= freesAt ? _start - Resident : 0);
+    }
+
     /// <summary>The tower is not loaded until the first image; on the CPU it encodes there and holds no device memory.</summary>
     [Fact]
     public void FirstImage_LoadsTheTower_OnTheCpu()
