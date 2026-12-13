@@ -50,6 +50,19 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.False(Qwen4ImageTower.Keeps(TextPlacementPlanner.ReserveBytes + Gib, Gib + 1));
     }
 
+    /// <summary>The weights the driver must hold are the uploaded tensors at their device size: more than none, and less than the estimate, which
+    /// adds the activations.</summary>
+    [Fact]
+    public void WeightBytes_CountsTheUploadedTensorsOnly()
+    {
+        using Qwen3VlEncoder encoder = Qwen3VlEncoder.Load(_mmproj);
+
+        long weights = Qwen4ImageTower.WeightBytes(encoder.DeviceWeights);
+
+        Assert.True(weights > 0);
+        Assert.True(weights < Qwen3VlEncoder.EstimateDeviceBytes(_mmproj));
+    }
+
     /// <summary>The first trim frees the driver what it evicted, so the loop stops after one trim.</summary>
     [Fact]
     public void ReclaimDriverRoom_StopsAtTheFirstTrimThatGivesRoom()

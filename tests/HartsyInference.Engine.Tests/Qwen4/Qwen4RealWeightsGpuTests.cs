@@ -284,6 +284,10 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             {
                 failures.Add($"the reply does not mention '{expect}'");
             }
+            // The next text turn on the same conversation: the expert cache refills after the tower is freed, and its decode rate shows that cost.
+            TextMessage reply = new() { Role = TextRole.Assistant, Content = answer.Text };
+            TextMessage follow = new() { Role = TextRole.User, Content = "What colour is the circle? Answer in one word." };
+            await Ask(load, maxTokens, report, failures, "next text turn, thinking off", [question, reply, follow], thinking: false);
         }
         report.AppendLine(GpuMemory.Query());
         report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
