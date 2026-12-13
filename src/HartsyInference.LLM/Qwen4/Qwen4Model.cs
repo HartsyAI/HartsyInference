@@ -785,9 +785,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         if (positions is not null && positions.Length != 3 * ids.Length)
             throw new ArgumentException($"Expected {3 * ids.Length} axis-major positions, got {positions.Length}.", nameof(positions));
+        int placeholders = 0;
         foreach (int id in ids)
         {
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
+            if (id == imageTokenId) placeholders++;
+        }
+        // Each pass takes the rows of its own placeholders in order, so the rows must fill the placeholders exactly.
+        if (imageRows is not null && imageRows.Length != (long)placeholders * _d)
+        {
+            throw new ArgumentException($"The ids hold {placeholders} image placeholders; {imageRows.Length} feature values is not "
+                + $"{placeholders} rows of {_d}.", nameof(imageRows));
         }
         long sequence = (long)st.Length + ids.Length;
         if (sequence > MaxSequenceTokens)
@@ -800,20 +808,13 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
         int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
-        if (imageRows is not null || positions is not null)
-        {
-            // An image call runs as one pass: its feature rows and M-RoPE positions are not cut per pass.
-            if (sequence * ids.Length > Array.MaxLength)
-            {
-                throw new NotSupportedException($"A Qwen4 image call of {ids.Length:N0} new tokens on a {sequence:N0}-token sequence is past what "
-                    + "one pass holds; the image path does not split its rows yet.");
-            }
-            return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
-        }
 
-        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result.
+        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
+        // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
-        if (streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary) return AdvancePipelined(st, ids, size, boundary);
+        // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
+        if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
+            return AdvancePipelined(st, ids, size, boundary);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -821,14 +822,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             layerStreams = new float[_cfg.NumLayers][];
             for (int i = 0; i < layerStreams.Length; i++) layerStreams[i] = new float[checked(ids.Length * _D)];
         }
+        int imageRowsTaken = 0;
         for (int at = 0; at < ids.Length; at += size)
         {
             int count = Math.Min(size, ids.Length - at);
+            int[] chunk = ids[at..(at + count)];
             List<float[]>? part = streams is null ? null : [];
-            AdvancePass(st, ids[at..(at + count)], part).CopyTo(hidden, at * _d);
+            float[]? chunkRows = imageRows is null ? null : ImageRowsOf(chunk, imageTokenId, imageRows, ref imageRowsTaken);
+            int[]? chunkPositions = positions is null ? null : PositionsOf(positions, ids.Length, at, count);
+            AdvancePass(st, chunk, part, imageTokenId, chunkRows, chunkPositions).CopyTo(hidden, at * _d);
             for (int i = 0; part is not null && i < part.Count; i++) part[i].CopyTo(layerStreams![i], at * _D);
         }
         if (layerStreams is not null) streams!.AddRange(layerStreams);
+        // Text after the call resumes past its highest position on any axis, wherever in the call that row sat.
+        if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
         return hidden;
     }
 
@@ -852,6 +859,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
     internal long PipelinedPasses { get; private set; }
+
+    /// <summary>Calls of <see cref="AdvancePass"/> since the model was built, one-token steps included; tests read it.</summary>
+    internal long AdvancePasses { get; private set; }
 
     /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
     /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
@@ -950,6 +960,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        AdvancePasses++;
         _ropeDelta = 0;
         // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
         bool textAfterImage = positions is null && st.PositionDelta != 0;
@@ -1085,6 +1096,30 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return positions;
     }
 
+    /// <summary>The axis-major positions of rows <paramref name="at"/>..<paramref name="at"/>+<paramref name="count"/>-1 of a call whose
+    /// <paramref name="positions"/> cover <paramref name="rows"/> rows.</summary>
+    private static int[] PositionsOf(int[] positions, int rows, int at, int count)
+    {
+        int[] part = new int[3 * count];
+        for (int a = 0; a < 3; a++) Array.Copy(positions, a * rows + at, part, a * count, count);
+        return part;
+    }
+
+    /// <summary>The feature rows the placeholders of <paramref name="chunk"/> take: those of <paramref name="imageRows"/> after the
+    /// <paramref name="taken"/> rows earlier chunks took (advanced past them); null when the chunk holds no placeholder.</summary>
+    private float[]? ImageRowsOf(int[] chunk, int imageTokenId, float[] imageRows, ref int taken)
+    {
+        int count = 0;
+        foreach (int id in chunk)
+        {
+            if (id == imageTokenId) count++;
+        }
+        if (count == 0) return null;
+        float[] rows = imageRows[(taken * _d)..((taken + count) * _d)];
+        taken += count;
+        return rows;
+    }
+
     /// <summary>The position the next text row takes after rows rotated by <paramref name="positions"/>: one past the highest on any axis,
     /// as the reference's <c>get_rope_index</c> resumes text after an image.</summary>
     private static int NextPosition(int[] positions)
@@ -1158,7 +1193,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         using Qwen4DecodeState fresh = NewState(reserve: false);
-        return Advance(fresh, ids, streams);
+        try
+        {
+            return Advance(fresh, ids, streams);
+        }
+        finally
+        {
+            // A one-token call may capture step graphs against this state; they go with it rather than wait for the next step.
+            ReleaseStepGraphs(fresh);
+        }
     }
 
     /// <summary>The residual stream <c>[T, n, d]</c> of every token on the first stage's backend: the embedding rows (<see cref="EmbedRows"/>)

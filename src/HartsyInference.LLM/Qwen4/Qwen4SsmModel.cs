@@ -93,10 +93,26 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     public void ResetState()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _state.Dispose();
-        _state = _model.NewState();
+        ReplaceState(_model.NewState());
         ForgetConversation();
         _stateContext = _model.ReservedContextTokens;
+    }
+
+    /// <summary>Makes <paramref name="next"/> the carried state and disposes the one it replaces, releasing first the step graphs captured
+    /// against that one (<see cref="Qwen4Model.ReleaseStepGraphs(Qwen4DecodeState)"/>): their graph-owned buffers would otherwise hold device
+    /// memory until the next step, while the next state is sized against what is free (<see cref="Qwen4Model.PlanSequenceContext"/>).</summary>
+    private void ReplaceState(Qwen4DecodeState next)
+    {
+        Qwen4DecodeState old = _state;
+        _state = next;
+        try
+        {
+            _model.ReleaseStepGraphs(old);
+        }
+        finally
+        {
+            old.Dispose();
+        }
     }
 
     /// <summary>Most state marks a conversation keeps: the ends of its latest prompts, so a follow-up that diverges inside the last reply (a
@@ -242,24 +258,32 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         if (_state.Length != 0) throw new InvalidOperationException("The context is reserved on an empty state: call ResetState first.");
         int tokens = _model.PlanSequenceContext(promptTokens, replyTokens);
         if (tokens == _model.ReservedContextTokens) return;
-        Qwen4DecodeState sized = _model.NewState(tokens);
-        _state.Dispose();
-        _state = sized;
+        ReplaceState(_model.NewState(tokens));
         _stateContext = tokens;
     }
 
-    /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.</summary>
+    /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.
+    /// A call refused before it runs (a token outside the vocabulary, a sequence past the context) leaves the conversation as it was; one that
+    /// fails partway faults the state, which is then replaced, so the next turn prefills from the start. A failure that does not fault it (a
+    /// mark between the passes, or the projection after the trunk ran) keeps a state whose ids match its rows, so the next turn reuses or rolls
+    /// back as usual; after a sticky device error that next turn fails again rather than starting over.</summary>
     public float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
+        int[] all = ids.ToArray();
+        // Checked here as well as by the trunk: a prompt split at the mark would otherwise run its first pass before the second is refused.
+        foreach (int id in all)
+        {
+            if ((uint)id >= (uint)VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
+        }
         float[] logits;
         try
         {
-            int[] all = ids.ToArray();
             int split = _markAt - _state.Length;
-            if (split > 0 && split < all.Length)
+            // A sequence past the context takes the one-pass call, which the trunk refuses before it runs.
+            if (split > 0 && split < all.Length && (long)_state.Length + all.Length <= _model.MaxSequenceTokens)
             {
                 // The prompt runs in two passes around the mark.
                 _model.Advance(_state, all[..split], null);
@@ -272,13 +296,11 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                 if (_markAt == _state.Length) TakeMark();
             }
         }
-        catch
+        catch when (_state.Faulted)
         {
-            // A failed forward leaves the carried state half-advanced; the next call starts clean instead of failing on the fault.
-            // The new state is made before the old one is disposed, so a failure here cannot leave _state disposed.
-            Qwen4DecodeState fresh = _model.NewState();
-            _state.Dispose();
-            _state = fresh;
+            // A faulted state is half-advanced; the next call starts clean instead of failing on the fault. Any other failure (a refused
+            // argument, an allocation or a mark before a pass) left the state whole and consistent, so the conversation is kept.
+            ReplaceState(_model.NewState());
             ForgetConversation();
             _stateContext = _model.ReservedContextTokens;
             throw;

@@ -544,6 +544,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 // Without its tower the text route would drop the image silently, so the request is refused by name.
                 if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
                     throw new NotSupportedException(Qwen4NoVisionMessage);
+                if (image is not null && slot.HostReference is Qwen4TextModel)
+                    throw new NotSupportedException(Qwen4HostReferenceNoVisionMessage);
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
@@ -3361,6 +3363,10 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The refusal of a Qwen4 image request on a slot that holds no Qwen3-VL tower.</summary>
     internal const string Qwen4NoVisionMessage = "Qwen4 (qwen4exp) image input needs its Qwen3-VL mmproj sidecar (an mmproj-*.gguf in the "
         + "model's folder, as the catalog places it); none is loaded, so the image is refused rather than dropped. See the load log for why.";
+
+    /// <summary>The refusal of an image request on a Qwen4 safetensors directory, which runs on the host reference: its text route would drop the image.</summary>
+    internal const string Qwen4HostReferenceNoVisionMessage = "A Qwen4 safetensors directory runs on the host reference, which takes text only on the Text path, "
+        + "so the image is refused rather than dropped. Image input runs on the qwen4exp GGUF with its Qwen3-VL mmproj sidecar.";
 
     /// <summary>The conversation of a Qwen4 image request: the system prompt, every turn, and the one image as an <see cref="ImageBlock"/>
     /// ahead of its turn's text, with tool calls and results as on the text route. A second image is refused by name rather than dropped.</summary>

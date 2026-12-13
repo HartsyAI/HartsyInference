@@ -120,6 +120,39 @@ public sealed class Qwen4PrefixReuseTests
         Assert.Equal(1, failing.DroppedMarks);
     }
 
+    /// <summary>A forward refused before it runs keeps the conversation: a token outside the vocabulary at the end of a turn whose mark splits
+    /// it in two passes, then the same turn past the context, change nothing. The next turn reuses the whole state and gives the logits and
+    /// marks of a model that never saw the refused calls.</summary>
+    [Fact]
+    public void Cpu_ARefusedForward_KeepsTheConversation()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4SsmModel refused = LoadPleGguf(cpu, reserve: 0);
+        using Qwen4SsmModel control = LoadPleGguf(cpu, reserve: 0);
+        Random random = new(6);
+        int[] turn1 = RandomIds(random, 40, refused.VocabSize), added = RandomIds(random, 30, refused.VocabSize);
+        int[] turn2 = [.. turn1, .. added];
+        void FirstTurn(Qwen4SsmModel model)
+        {
+            model.ReusePrefix(turn1, 8, "conversation");
+            model.ForwardLastLogits(cpu, turn1);
+            Assert.Equal(turn1.Length, model.ReusePrefix(turn2, 8, "conversation"));
+        }
+        FirstTurn(refused);
+        FirstTurn(control);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => refused.ForwardLastLogits(cpu, [.. added[..^1], refused.VocabSize]));
+        int limit = refused.Trunk.ContextLimit;
+        refused.Trunk.ContextLimit = turn2.Length - 1;
+        Assert.Throws<InvalidOperationException>(() => refused.ForwardLastLogits(cpu, added));
+        refused.Trunk.ContextLimit = limit;
+        Assert.Equal(turn1.Length, refused.ReusePrefix(turn2, 8, "conversation"));
+
+        Assert.Equal(control.ForwardLastLogits(cpu, added), refused.ForwardLastLogits(cpu, added));
+        Assert.Equal(2, control.MarkCount);
+        Assert.Equal(control.MarkLengths, refused.MarkLengths);
+    }
+
     private static Qwen4SsmModel LoadPleGguf(IBackend backend, int reserve)
     {
         int vocab = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_ple", "model", "config.json"))).VocabSize;
