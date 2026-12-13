@@ -513,6 +513,118 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
+    /// <summary>The warm baseline for the release, in one process: two untimed text turns to warm the expert cache, three timed text turns (the
+    /// baseline), one image (the reservation), the quiet period, then three timed text turns after the release. Every timed turn is 160 tokens by
+    /// default and at least 64, or the test fails; each turn's driver and pool readings are printed.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_IMAGE")]
+    public async Task ImageChat_WarmBaselineThenRelease()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        int tokens = ReadPositive("QWEN4_CHAT_TOKENS", 160);
+        const int timedTurnTokens = 64;
+        string imagePath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
+        string? expect = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
+        int idleSeconds = ReadPositive("QWEN4_IDLE_SECONDS", 65);
+        string? vision = loaded.Slot().VisionPath;
+        IBackend backend = loaded.Slot().Backend!;
+        StringBuilder report = new();
+        report.AppendLine($"Warm baseline, one image, release, then text, through TextService on {load.Device}; tower "
+            + $"'{(vision is null ? "none" : Path.GetFileName(vision))}'; {tokens} tokens a reply; quiet period {idleSeconds} s");
+        List<string> failures = [];
+        if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
+
+        async Task<TextResult?> Turn(string label, Func<Task<TextResult>> run)
+        {
+            report.AppendLine($"before {label}: driver {GpuMemory.Query()}; {PoolLine(backend)}");
+            TextResult? result = null;
+            try
+            {
+                result = await run();
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{label} threw {ex.GetType().Name}: {ex.Message}");
+            }
+            if (result is not null && result.CompletionTokens < timedTurnTokens)
+                failures.Add($"{label} produced {result.CompletionTokens} tokens, under the {timedTurnTokens} a timed turn needs");
+            double rate = result is null ? 0 : Decode(result);
+            report.AppendLine($"after {label}: {result?.CompletionTokens ?? 0} tokens, {rate:F2} tok/s after the first; "
+                + $"driver {GpuMemory.Query()}; {PoolLine(backend)}");
+            return result;
+        }
+
+        static string PoolLine(IBackend device)
+        {
+            DeviceMemoryUsage usage = device.GetDeviceMemoryUsage();
+            return $"pool reserved {usage.PoolReservedBytes >> 20} MiB, pool used {usage.PoolUsedBytes >> 20} MiB, "
+                + $"driver free {usage.FreeBytes >> 20} MiB";
+        }
+
+        static double Decode(TextResult r) =>
+            r.CompletionTokens > 1 && r.DecodeMilliseconds > 0 ? (r.CompletionTokens - 1) / (r.DecodeMilliseconds / 1000) : 0;
+        static double Median(IReadOnlyList<double> values)
+        {
+            if (values.Count == 0) return 0;
+            double[] sorted = [.. values.OrderBy(static v => v)];
+            int mid = sorted.Length / 2;
+            return sorted.Length % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        }
+
+        Func<Task<TextResult>> Text(string label) => () => Ask(load, tokens, report, failures,
+            $"{label}, thinking off", [User("Write a numbered list of forty short facts about the sea, one per line.")], thinking: false);
+
+        // Two warm-up turns, not timed: they fill the expert cache before the baseline.
+        for (int w = 1; w <= 2; w++)
+            await Ask(load, tokens, report, failures, $"warm-up {w} (untimed), thinking off",
+                [User("Write a numbered list of forty short facts about the sea, one per line.")], thinking: false);
+
+        // The warm baseline: three timed text turns before any image.
+        List<double> baseline = [];
+        for (int t = 1; t <= 3; t++)
+        {
+            TextResult? r = await Turn($"baseline text turn {t}", Text($"baseline text turn {t}"));
+            if (r is not null) baseline.Add(Decode(r));
+        }
+
+        // One image: the tower reserves its room.
+        TextResult? image = await Turn("one image", async () =>
+        {
+            DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(imagePath));
+            ImageData picture = new() { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
+            TextMessage question = new()
+            {
+                Role = TextRole.User, Content = "Describe this image in detail: its shapes, colours and layout. Write at least five sentences.",
+                Images = [picture],
+            };
+            TextResult answer = await Ask(load, tokens, report, failures, "one image, thinking off", [question], thinking: false);
+            if (expect is { Length: > 0 } && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
+                failures.Add($"one image: the reply does not mention '{expect}'");
+            return answer;
+        });
+        report.AppendLine($"one image decode: {(image is null ? 0 : Decode(image)):F2} tok/s");
+
+        // The quiet period, then three timed text turns: the first one gives the reservation back before it generates.
+        report.AppendLine($"quiet period of {idleSeconds} s begins");
+        await Task.Delay(TimeSpan.FromSeconds(idleSeconds));
+        List<double> afterRelease = [];
+        for (int t = 1; t <= 3; t++)
+        {
+            TextResult? r = await Turn($"text turn {t} after the release", Text($"text turn {t} after the release"));
+            if (r is not null) afterRelease.Add(Decode(r));
+        }
+
+        report.AppendLine($"median warm baseline text decode: {Median(baseline):F2} tok/s "
+            + $"({string.Join(", ", baseline.Select(v => v.ToString("F2")))})");
+        report.AppendLine($"median text decode after the release: {Median(afterRelease):F2} tok/s "
+            + $"({string.Join(", ", afterRelease.Select(v => v.ToString("F2")))})");
+        report.AppendLine(GpuMemory.Query());
+        report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
+        output.WriteLine(report.ToString());
+        if (ResolveOutput("QWEN4_WARM_OUT") is { } outPath) File.WriteAllText(outPath, report.ToString());
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
     /// <summary>The loaded model's tokenizer against reference ids for the same texts: llama.cpp's <c>/tokenize</c> on the same GGUF, written by
     /// <c>llamacpp_reference.py --tokenize tokenizer_cases.json</c>. Every case must give the same ids, with control-token literals parsed or
     /// not as the case says; a case with <c>parse_special</c> false must also decode back to its text.</summary>
