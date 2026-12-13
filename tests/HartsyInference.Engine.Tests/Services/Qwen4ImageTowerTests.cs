@@ -1,6 +1,10 @@
 using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Moe;
+using HartsyInference.Core.Moe.Residency;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Services;
@@ -164,6 +168,54 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Same(stage0, tower.ResidentOn);
     }
 
+    /// <summary>A streamed upload that runs out of memory is released, and the retry trims the expert cache by the driver's shortfall: the
+    /// weights plus the measured overhead, less the driver's free memory, at least the floor, no pool holes counted. The upload then runs once
+    /// more and succeeds.</summary>
+    [Fact]
+    public void StreamedUpload_OutOfMemory_RetriesOnceAfterTheShortfallTrim()
+    {
+        const long free = 100 * Mib;
+        Assert.True(Qwen3VlEncoder.EstimateDeviceBytes(_mmproj) < free, "the first attempt must not trim, so the retry is the only trim");
+        (int count, long weights) = WeightFootprint();
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache { OutOfMemoryAttempts = 1 };
+        using SeededExperts experts = new();
+        long before = experts.Cache.ResidentBytes;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        long expectedTrim = Math.Max(Qwen4ImageTower.MinRetryTrimBytes, weights + Qwen4ImageTower.UploadOverheadBytes - free);
+        long gave = before - experts.Cache.ResidentBytes;
+        Assert.True(gave >= expectedTrim, $"the retry asked for {expectedTrim >> 20} MB and the cache gave {gave >> 20} MB");
+        Assert.Equal(1, guard.Streaming!.Awaited);
+        // The failed attempt's three tensors, then every tensor of the retry.
+        Assert.Equal(3 + count, guard.Streaming.Uploaded.Count);
+        Assert.NotEmpty(guard.Streaming.Evicted);
+    }
+
+    /// <summary>When the retry runs out of memory too, the image is refused by name with the driver's free memory and the cached experts, and the
+    /// tower is released.</summary>
+    [Fact]
+    public void StreamedUpload_OutOfMemoryTwice_IsRefusedByName()
+    {
+        const long free = 100 * Mib;
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache { OutOfMemoryAttempts = 2 };
+        using SeededExperts experts = new();
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => tower.Encode(Image(), 8, 8));
+
+        Assert.Contains("cuda:0 100 MB free and", ex.Message);
+        Assert.Contains("MB of cached experts", ex.Message);
+        Assert.Contains("ran out of memory too", ex.Message);
+        Assert.Null(tower.ResidentOn);
+        Assert.NotEmpty(guard.Streaming!.Evicted);
+    }
+
     /// <summary>The holes a streamed upload can take are the pool's reserved bytes it is not using; a backend that does not report the pool has
     /// none.</summary>
     [Fact]
@@ -244,12 +296,20 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         /// keeps those tensors, so the tower's Release evicts them instead. Either way nothing stays resident.</summary>
         public int? FailUploadAfter { get; set; }
 
+        /// <summary>How many of the next uploads run out of memory: each takes three tensors, then throws <see cref="OutOfVramException"/>, the way a
+        /// full device refuses the next allocation.</summary>
+        public int OutOfMemoryAttempts { get; set; }
+
         public StreamingUploadToken BeginUploadAsync(IEnumerable<Tensor> weights)
         {
+            bool outOfMemory = OutOfMemoryAttempts > 0;
+            if (outOfMemory) OutOfMemoryAttempts--;
+            int attemptTensors = 0;
             foreach (Tensor weight in weights)
             {
                 if (FailUploadAfter is { } after && Uploaded.Count >= after)
                     throw new InvalidOperationException($"stand-in: the streamed upload stopped after {after} tensors");
+                if (outOfMemory && attemptTensors++ == 3) throw new OutOfVramException(5 * Mib, 4 * Mib, 24 * Gib);
                 Uploaded.Add(weight);
             }
             return new StreamingUploadToken((nint)1, this);
@@ -262,6 +322,77 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         public long QueryAvailableWeightCacheBytes(long activationReserve) => 0;
 
         public void DrainAndReleasePool() => Drained++;
+    }
+
+    /// <summary>The tower's device tensors and their bytes, from the mmproj the tests write.</summary>
+    private (int Count, long Bytes) WeightFootprint()
+    {
+        using Qwen3VlEncoder encoder = Qwen3VlEncoder.Load(_mmproj);
+        return Qwen4ImageTower.WeightFootprint(encoder.DeviceWeights);
+    }
+
+    /// <summary>An expert offload whose cache holds 128 shape-only experts (two layers of 64), so the cache has resident bytes for a trim to give
+    /// back. The fake cache never reads the bytes, so the tensors are never allocated.</summary>
+    private sealed class SeededExperts : IDisposable
+    {
+        private readonly List<Tensor> _tensors = [];
+        private readonly Dictionary<ExpertKey, ExpertWeights> _weights = [];
+
+        public SeededExperts()
+        {
+            Cache = new FakeExpertCache(1L << 30);
+            Offload = new MoeExpertOffload(Cache, new NullHostRunner(), new DecayedLfuHysteresisPolicy(0.99, 0.25));
+            for (int layer = 0; layer < 2; layer++) Offload.RegisterLayer(layer, 64, Resolve);
+            Offload.Seed([(0, 64), (1, 64)], 64);
+        }
+
+        public FakeExpertCache Cache { get; }
+
+        public MoeExpertOffload Offload { get; }
+
+        private ExpertWeights Resolve(ExpertKey key)
+        {
+            if (_weights.TryGetValue(key, out ExpertWeights? known)) return known;
+            Tensor gate = new(new TensorShape(512, 2048), DType.Q4_K), up = new(new TensorShape(512, 2048), DType.Q4_K);
+            Tensor down = new(new TensorShape(2048, 512), DType.Q5_K);
+            _tensors.AddRange([gate, up, down]);
+            return _weights[key] = new ExpertWeights(key, new ExpertMatrix(gate), new ExpertMatrix(down), new ExpertMatrix(up));
+        }
+
+        public void Dispose()
+        {
+            Offload.Dispose();
+            foreach (Tensor tensor in _tensors) tensor.Dispose();
+        }
+    }
+
+    /// <summary>An expert cache whose uploads complete at once and whose fences complete three releases after they are recorded: a stand-in for the
+    /// GPU's expert cache that holds resident bytes a trim can give back.</summary>
+    private sealed class FakeExpertCache(long budgetBytes) : ExpertCacheBase(budgetBytes)
+    {
+        private long _fences;
+
+        protected override object? BeginUpload(ExpertWeights weights) => null;
+
+        protected override void AwaitUpload(object pending) { }
+
+        protected override void Evict(ExpertWeights weights) { }
+
+        protected override object RecordFence() => ++_fences;
+
+        protected override bool IsFenceDone(object fence) => (long)fence <= _fences - 3;
+
+        protected override void WaitFence(object fence) { }
+
+        protected override void DestroyFence(object fence) { }
+
+        protected override void Drain() { }
+    }
+
+    /// <summary>The host runner the seeded experts never call: no expert runs on the host in these tests.</summary>
+    private sealed class NullHostRunner : IExpertHostRunner
+    {
+        public void Run(ExpertProgram program, ExpertKey key, ReadOnlySpan<float> x, int rows, Span<float> y) => y.Clear();
     }
 
     /// <summary>A CPU backend that names a CUDA device, reports a fixed memory reading and records the weights freed on it.</summary>

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
@@ -25,6 +26,14 @@ internal sealed class Qwen4ImageTower : IDisposable
     private long _weightBytes = -1;
     private int _weightCount, _disposed;
 
+    /// <summary>What a streamed tower upload takes beyond its weights' bytes: 159 MB, measured on the A40 as the driver's free memory the persistent
+    /// upload used beyond the weights. The retry trims the expert cache by this much on top of the weights.</summary>
+    internal const long UploadOverheadBytes = 160L << 20;
+
+    /// <summary>The smallest step the retry's expert trim evicts: a trim frees the driver little for a while, so the step stays this size
+    /// at least.</summary>
+    internal const long MinRetryTrimBytes = 128L << 20;
+
     /// <param name="mmprojPath">The Qwen3-VL sidecar.</param>
     /// <param name="devices">Where the tower may run, the stage-0 backend first, each once, with the expert offload on it when there is one.</param>
     internal Qwen4ImageTower(string mmprojPath, IReadOnlyList<Device> devices)
@@ -47,7 +56,8 @@ internal sealed class Qwen4ImageTower : IDisposable
 
     /// <summary>Encodes one RGB image into the merged rows the trunk splices in. Loads the tower on the first call. The rows come back on the
     /// host because the trunk builds its prefill stream there (the embedding rows are decoded on the host), so no further copy is made.</summary>
-    /// <exception cref="NotSupportedException">No device has room for the tower, even after an expert cache gives back what it holds.</exception>
+    /// <exception cref="NotSupportedException">No device has room for the tower, even after an expert cache gives back what it holds, or a streamed
+    /// upload ran out of memory again on the retry.</exception>
     internal Qwen4ImageFeatures Encode(byte[] rgb, int width, int height)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -205,14 +215,69 @@ internal sealed class Qwen4ImageTower : IDisposable
         return Math.Max(0, after.FreeBytes);
     }
 
-    /// <summary>Uploads the tower through the streaming cache, from the stream-ordered pool, and logs the driver's free memory across it.</summary>
+    /// <summary>Uploads the tower through the streaming cache, from the stream-ordered pool, and logs the driver's free memory across it. The first
+    /// attempt counts the pool's holes, as the trim before it did. When it runs out of memory it is released, and the retry trims the expert cache
+    /// by the driver's shortfall with no holes counted, then uploads once more; a second failure refuses by name.</summary>
     private void UploadStreamed(Device device, IStreamingWeightCache streaming, string name)
     {
-        long freeBefore = device.Backend.GetDeviceMemoryUsage().FreeBytes;
-        streaming.AwaitWeights(streaming.BeginUploadAsync(_encoder!.DeviceWeights));
-        long freeAfter = device.Backend.GetDeviceMemoryUsage().FreeBytes;
-        Logs.Info($"[Qwen4ImageTower] Uploaded {_weightCount} tensors, {_weightBytes >> 20} MB, on {name} from the stream-ordered pool: the driver's "
-            + $"free memory went {freeBefore >> 20} → {freeAfter >> 20} MB.");
+        DeviceMemoryUsage firstUsage = device.Backend.GetDeviceMemoryUsage();
+        try
+        {
+            streaming.AwaitWeights(streaming.BeginUploadAsync(_encoder!.DeviceWeights));
+            LogUploaded(device, name, firstUsage.FreeBytes, retried: false);
+        }
+        catch (OutOfVramException first)
+        {
+            long firstFree = Math.Max(0, firstUsage.FreeBytes);
+            Logs.Info($"[Qwen4ImageTower] The first upload on {name} ran out of memory with {firstFree >> 20} MB driver free and "
+                + $"{PoolHoles(firstUsage) >> 20} MB of pool holes; the tower needs {_weightBytes >> 20} MB ({first.Message}). "
+                + "Releasing it and retrying once.");
+            streaming.EvictAsync(_encoder!.DeviceWeights);
+            streaming.DrainAndReleasePool();
+            RetryStreamedUpload(device, streaming, name);
+        }
+    }
+
+    /// <summary>The retry after a streamed upload ran out of memory: the expert cache gives back the driver's shortfall, the weights plus
+    /// <see cref="UploadOverheadBytes"/> less the driver's free memory now, at least <see cref="MinRetryTrimBytes"/>, with no pool holes
+    /// counted. The pool is drained after the trim, and the upload runs once more. A second failure, or a device with no expert cache to trim,
+    /// refuses by name.</summary>
+    private void RetryStreamedUpload(Device device, IStreamingWeightCache streaming, string name)
+    {
+        Core.Backends.Experts.ExpertCacheBase? cache = device.Offload?.CacheBase;
+        long freeAfterRelease = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
+        if (cache is null)
+            throw new NotSupportedException(NoRoomMessage(_needBytes, [name], [freeAfterRelease], [0L])
+                + " The upload ran out of memory, and this device has no expert cache to give back.");
+        long trim = Math.Max(MinRetryTrimBytes, _weightBytes + UploadOverheadBytes - freeAfterRelease);
+        long cachedBefore = cache.ResidentBytes;
+        long gave = cache.Trim(Math.Max(0, cachedBefore - trim));
+        streaming.DrainAndReleasePool();
+        long freeNow = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
+        long cachedNow = cache.ResidentBytes;
+        Logs.Info($"[Qwen4ImageTower] Retry on {name}: {freeAfterRelease >> 20} MB driver free after the release; the expert cache gave back "
+            + $"{gave >> 20} MB of a {trim >> 20} MB trim (the weights plus {UploadOverheadBytes >> 20} MB less the driver's free memory, at least "
+            + $"{MinRetryTrimBytes >> 20} MB; no pool holes counted). After the trim and the pool drain: {freeNow >> 20} MB driver free, "
+            + $"{cachedNow >> 20} MB of experts cached.");
+        try
+        {
+            streaming.AwaitWeights(streaming.BeginUploadAsync(_encoder!.DeviceWeights));
+        }
+        catch (OutOfVramException second)
+        {
+            throw new NotSupportedException(NoRoomMessage(_needBytes, [name], [freeNow], [cachedNow])
+                + $" The retry ran out of memory too ({second.Message}).");
+        }
+        LogUploaded(device, name, freeNow, retried: true);
+    }
+
+    /// <summary>Logs the tower's upload and the driver's free memory across it, from <paramref name="freeBefore"/>.</summary>
+    private void LogUploaded(Device device, string name, long freeBefore, bool retried)
+    {
+        long freeAfter = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
+        string retry = retried ? " on the retry" : string.Empty;
+        Logs.Info($"[Qwen4ImageTower] Uploaded {_weightCount} tensors, {_weightBytes >> 20} MB, on {name} from the stream-ordered pool{retry}: "
+            + $"the driver's free memory went {Math.Max(0, freeBefore) >> 20} → {freeAfter >> 20} MB.");
     }
 
     /// <summary>Keeps the tower on the device when the reserve stays free beside it and no cache gave room for it; frees it otherwise.</summary>
