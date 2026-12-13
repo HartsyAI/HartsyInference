@@ -9165,8 +9165,32 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         catch
         {
-            // The caller never receives this graph, so nothing else would release what it leased.
+            // The caller never receives this graph, so nothing else would release what it leased, nor the arena it was captured into.
             ReleaseGraphLeases(graph);
+            // Best-effort: this runs while the capture's own failure unwinds, so a failure here must not replace that exception.
+            if (graph.ArenaBase != 0)
+            {
+                // A stream still capturing (the abort failed too) takes no free and no sidecar free. A failed query reads as still capturing,
+                // as in ReleaseGraphLeases.
+                bool captures = CudaDriverApi.cuStreamIsCapturing(_stream.Handle, out int captureStatus) != 0 || captureStatus != 0;
+                // Activations and Q8_1 sidecars still bound into the arena would be read at an address a later capture can reuse, so they go first.
+                bool unbound = true;
+                try { GpuTransferHelper.UnbindActivationsInArena(graph.ArenaBase, captures); }
+                catch (Exception unbindEx)
+                {
+                    unbound = false;
+                    HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's activations were not all unbound ({unbindEx.Message}); its arena stays allocated.");
+                }
+                if (unbound && !captures)
+                {
+                    try { GpuTransferHelper.FreeGraphArena(graph.ArenaBase); }
+                    catch (Exception freeEx) { HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's arena was not freed ({freeEx.Message}); it stays allocated."); }
+                }
+                else
+                {
+                    HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's arena stays allocated ({(captures ? "the stream still captures" : "its activations could not be unbound")}).");
+                }
+            }
             throw;
         }
         finally

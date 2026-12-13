@@ -574,8 +574,11 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         }
     }
 
-    /// <summary>True once a CUDA-graph capture has failed once for this scheduler's model; a capture failure is architecture/backend-determined, not request-specific, so this is a circuit breaker rather than a per-request retry.</summary>
+    /// <summary>True once graph admission is off for this scheduler's model: out of memory, or the capture budget ran out. Until then a refused capture only makes its own request decode eagerly.</summary>
     private bool _graphCaptureUnavailable;
+
+    /// <summary>Counts failed captures for this model; once it is exhausted graph admission stops, so a capture that keeps failing is not retried by every request.</summary>
+    private readonly StepGraphFailureBudget _captureBudget = new();
 
     private ActiveSeq AdmitAndPrefill(PendingRequest pending, bool solo)
     {
@@ -637,17 +640,21 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 {
                     session = CaptureGraphSession(cache, promptIds.Length, next, req.Sampling.RepetitionPenalty);
                 }
-                catch (Exception captureEx)
+                catch (Exception captureEx) when (StepGraphCapture.IsOutOfMemory(captureEx))
                 {
-                    // SupportsGraphDecode said this architecture/backend combination SHOULD work — a capture
-                    // failure past that point is a genuine, unexpected gap, not a routine per-request
-                    // condition. Trip the breaker so no future request repeats this failure, then let it
-                    // propagate — DrainIncomingAsync's existing catch already fails just this one request
-                    // cleanly without wedging the loop, matching TextGenerationPipeline's own "opt-in, clear
-                    // error, not silent mis-generation" philosophy for this same failure mode.
+                    // Out of memory keeps its handling: eager decode needs the same memory, so graph admission is off for this
+                    // model and this request fails.
                     _graphCaptureUnavailable = true;
                     Logs.Error("DynamicBatchScheduler: CUDA-graph capture failed for a solo-eligible sequence; disabling further graph-decode admission for this model", captureEx);
                     throw;
+                }
+                catch (Exception captureEx)
+                {
+                    // A refused or invalidated capture is not this request's failure: a legacy-stream copy on another thread
+                    // in the same context can invalidate it. The sequence decodes eagerly, as TextGenerationPipeline does, and
+                    // the budget turns graph admission off once the failures repeat.
+                    Logs.Warning($"DynamicBatchScheduler: CUDA-graph capture failed for a solo-eligible sequence ({captureEx.Message}); this request decodes eagerly.");
+                    if (StepGraphCapture.RecordFailure(_captureBudget, "DynamicBatchScheduler")) _graphCaptureUnavailable = true;
                 }
             }
 
