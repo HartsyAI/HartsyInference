@@ -274,20 +274,28 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         report.AppendLine($"Qwen4 image chat through TextService on {load.Device} with tower '{(vision is null ? "none" : Path.GetFileName(vision))}'; "
             + $"image {Path.GetFileName(imagePath)} {png.Width}x{png.Height}");
         List<string> failures = [];
-        if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
-        else
+        try
         {
-            TextMessage question = new() { Role = TextRole.User, Content = "What is in this image? Answer in one sentence.", Images = [image] };
-            TextResult answer = await Ask(load, maxTokens, report, failures, "image, thinking off", [question], thinking: false);
-            if (Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT") is { Length: > 0 } expect
-                && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
+            if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
+            else
             {
-                failures.Add($"the reply does not mention '{expect}'");
+                TextMessage question = new() { Role = TextRole.User, Content = "What is in this image? Answer in one sentence.", Images = [image] };
+                TextResult answer = await Ask(load, maxTokens, report, failures, "image, thinking off", [question], thinking: false);
+                if (Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT") is { Length: > 0 } expect
+                    && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
+                {
+                    failures.Add($"the reply does not mention '{expect}'");
+                }
+                // A text-only turn after the image, with no image in it, so the tower is not encoded again: the expert cache refills after the
+                // tower is freed, and this turn's decode rate shows that cost.
+                TextMessage text = new() { Role = TextRole.User, Content = "Name three primary colours, one per line." };
+                await Ask(load, maxTokens, report, failures, "next text turn, thinking off", [text], thinking: false);
             }
-            // The next text turn on the same conversation: the expert cache refills after the tower is freed, and its decode rate shows that cost.
-            TextMessage reply = new() { Role = TextRole.Assistant, Content = answer.Text };
-            TextMessage follow = new() { Role = TextRole.User, Content = "What colour is the circle? Answer in one word." };
-            await Ask(load, maxTokens, report, failures, "next text turn, thinking off", [question, reply, follow], thinking: false);
+        }
+        catch (Exception ex)
+        {
+            // The report must survive a failed turn: a refused upload is the result this test exists to record.
+            failures.Add($"the turn threw {ex.GetType().Name}: {ex.Message}");
         }
         report.AppendLine(GpuMemory.Query());
         report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));

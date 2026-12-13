@@ -25,7 +25,7 @@ internal sealed class Qwen4ImageTower : IDisposable
     private long _weightBytes = -1;
     private int _disposed;
 
-    /// <summary>The cuBLASLt workspace one executor allocates persistently (64 MiB, <c>CublasLtApi.DefaultWorkspaceBytes</c>). Its allocation
+    /// <summary>The cuBLASLt workspace a GEMM executor asks the driver for (<c>CublasLtApi.DefaultWorkspaceBytes</c>, 64 MiB). Its allocation
     /// falls back to zero-workspace plans when the driver has no room, so the eviction aims at the weights plus this.</summary>
     internal const long WorkspaceHeadroomBytes = 64L << 20;
 
@@ -187,7 +187,8 @@ internal sealed class Qwen4ImageTower : IDisposable
             Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {names[choice.Device]} gave back "
                 + $"{reclaim.GaveBytes >> 20} MB in {reclaim.Trims} trim(s) for the encode (its budget is unchanged and it refills after). "
                 + $"Pool before the evictions: {before.Describe()}. After: {after.Describe()}.");
-            // Refused only when the driver cannot hold the weights, the point where the upload fails on any path, so no image that encodes without the change is refused.
+            // Refused only when the driver holds less than the weights, below which the upload cannot succeed. The upload's pool growth can need more
+            // than the weight bytes, so an upload that finds between the two fails as it does on main (Release, then rethrow).
             if (free[choice.Device] < _weightBytes) throw new NotSupportedException(NoRoomMessage(_weightBytes, names, free, cached));
         }
         Logs.Info($"[Qwen4ImageTower] Encoding on {names[choice.Device]} ({free[choice.Device] >> 20} MB free, the tower needs {_needBytes >> 20} MB).");
