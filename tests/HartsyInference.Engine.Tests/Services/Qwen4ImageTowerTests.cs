@@ -221,6 +221,61 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.True(tower.Loaded);
     }
 
+    /// <summary>On a streaming backend the upload is queued and awaited through the streaming cache, not the persistent path, and unloading the tower
+    /// evicts those tensors through <c>EvictAsync</c> and drains the pool.</summary>
+    [Fact]
+    public void StreamedUpload_IsAwaitedThenEvictedOnUnload_ThroughTheStreamingCache()
+    {
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, 20 * Gib, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Same(stage0, tower.ResidentOn);
+        Assert.NotEmpty(guard.Streaming!.Uploaded);
+        Assert.Equal(1, guard.Streaming.Awaited);
+        Assert.Empty(guard.Uploaded);
+
+        tower.Dispose();
+
+        Assert.All(guard.Streaming.Uploaded, weight => Assert.Contains(weight, guard.Streaming.Evicted));
+        Assert.Equal(1, guard.Streaming.Drained);
+        Assert.Empty(guard.FreedWeights);
+    }
+
+    /// <summary>A streamed upload that fails part way is evicted, the tower is not left resident, and the next image encodes.</summary>
+    [Fact]
+    public void StreamedUpload_FailsPartWay_IsEvicted_AndTheNextImageEncodes()
+    {
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, 20 * Gib, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache { FailUploadAfter = 3 };
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        Exception? failure = Record.Exception(() => tower.Encode(Image(), 8, 8));
+
+        Assert.NotNull(failure);
+        Assert.Null(tower.ResidentOn);
+        Assert.Equal(3, guard.Streaming!.Uploaded.Count);
+        Assert.All(guard.Streaming.Uploaded, weight => Assert.Contains(weight, guard.Streaming.Evicted));
+
+        guard.Streaming.FailUploadAfter = null;
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Same(stage0, tower.ResidentOn);
+    }
+
+    /// <summary>The holes a streamed upload can take are the pool's reserved bytes it is not using; a backend that does not report the pool has none.</summary>
+    [Fact]
+    public void PoolHoles_AreTheReservedBytesThePoolIsNotUsing()
+    {
+        Assert.Equal(0, Qwen4ImageTower.PoolHoles(new DeviceMemoryUsage(Mib, 24 * Gib, -1, -1, -1, -1)));
+        Assert.Equal(60, Qwen4ImageTower.PoolHoles(new DeviceMemoryUsage(Mib, 24 * Gib, 100, 40, -1, -1)));
+        Assert.Equal(0, Qwen4ImageTower.PoolHoles(new DeviceMemoryUsage(Mib, 24 * Gib, 40, 100, -1, -1)));
+    }
+
     /// <summary>The device fits the encode but not the reserve beside the tower: the tower is freed right after the encode.</summary>
     [Fact]
     public void NoReserveBesideTheTower_FreesItAfterTheEncode()
@@ -279,6 +334,35 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         return rgb;
     }
 
+    /// <summary>A streaming weight cache that records what a streamed upload queued, awaited, evicted and drained, and fails an upload once asked.</summary>
+    public sealed class FakeStreamingCache : IStreamingWeightCache
+    {
+        public List<Tensor> Uploaded { get; } = [];
+        public List<Tensor> Evicted { get; } = [];
+        public int Awaited { get; private set; }
+        public int Drained { get; private set; }
+        public int? FailUploadAfter { get; set; }
+
+        public StreamingUploadToken BeginUploadAsync(IEnumerable<Tensor> weights)
+        {
+            foreach (Tensor weight in weights)
+            {
+                if (FailUploadAfter is { } after && Uploaded.Count >= after)
+                    throw new InvalidOperationException($"stand-in: the streamed upload stopped after {after} tensors");
+                Uploaded.Add(weight);
+            }
+            return new StreamingUploadToken((nint)1, this);
+        }
+
+        public void AwaitWeights(StreamingUploadToken token) => Awaited++;
+
+        public void EvictAsync(IEnumerable<Tensor> weights) => Evicted.AddRange(weights);
+
+        public long QueryAvailableWeightCacheBytes(long activationReserve) => 0;
+
+        public void DrainAndReleasePool() => Drained++;
+    }
+
     /// <summary>A CPU backend that names a CUDA device, reports a fixed memory reading and records the weights freed on it.</summary>
     public class DeviceStandIn : DispatchProxy
     {
@@ -299,6 +383,9 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         /// <summary>The free bytes the device reports once its pool is trimmed; null leaves the reading as it was.</summary>
         public long? FreeAfterTrim { get; set; }
 
+        /// <summary>The streaming cache the device reports; null for a backend without one, which is the persistent path.</summary>
+        public FakeStreamingCache? Streaming { get; set; }
+
         public static IBackend Create(IBackend target, DeviceKind device, DeviceMemoryUsage memory, out DeviceStandIn guard)
         {
             IBackend proxy = Create<IBackend, DeviceStandIn>();
@@ -308,7 +395,7 @@ public sealed class Qwen4ImageTowerTests : IDisposable
             HashSet<string> intercepted = new(StringComparer.Ordinal)
             {
                 "get_" + nameof(IBackend.Device), nameof(IBackend.GetDeviceMemoryUsage), nameof(IBackend.FreeWeights), nameof(IBackend.TrimMemoryPool),
-                nameof(IBackend.PreloadWeights),
+                nameof(IBackend.PreloadWeights), "get_" + nameof(IBackend.StreamingCache),
             };
             return ForwardingBackend.Create(target, null, proxy, intercepted);
         }
@@ -318,6 +405,7 @@ public sealed class Qwen4ImageTowerTests : IDisposable
             string name = targetMethod?.Name ?? string.Empty;
             if (name == "get_" + nameof(IBackend.Device)) return _device;
             if (name == nameof(IBackend.GetDeviceMemoryUsage)) return _memory;
+            if (name == "get_" + nameof(IBackend.StreamingCache)) return Streaming;
             if (name == nameof(IBackend.TrimMemoryPool))
             {
                 Trims++;
