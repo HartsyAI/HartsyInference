@@ -17,18 +17,24 @@ namespace HartsyInference.LLM.Tests.CaptureInterference;
 /// invalidates a graph capture on a backend's blocking compute stream. Three arms: no other thread; another thread that only sleeps;
 /// another thread that runs <c>cuMemcpyDtoH</c> on the legacy stream in a loop while the backend captures. A diagnostic, not a gate:
 /// it prints every arm's counts and asserts nothing about them.</summary>
-/// <remarks>Kept outside the <c>Qwen4</c> namespace so the lane filter does not pick it up. It joins the step-graph collection so no other
-/// capture runs beside it. The interfering thread is a raw driver thread on the same primary context, not a second backend's op.</remarks>
+/// <remarks>Kept outside the <c>Qwen4</c> namespace so the lane filter does not pick it up, and tagged <c>GpuRepro</c>, which the CPU lane
+/// excludes. It joins the step-graph collection so no other capture runs beside it. The interfering thread is a raw driver thread on the
+/// same primary context, not a second backend's op. Run it by hand on a GPU host:
+/// <c>dotnet test tests/HartsyInference.LLM.Tests -c Release -f net10.0 --filter "FullyQualifiedName~CaptureInterferenceReproTests"</c>.
+/// Each run truncates the report file <c>capture-repro.txt</c> in the temp folder, then writes one line per arm.</remarks>
 [Collection(Qwen4StepGraphCollection.Name)]
 [Trait("Category", "GpuRepro")]
 public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
 {
     private const int Stream = 2048, Rows = 260, Linears = 32, Captures = 50;
 
+    private static string ReportPath => Path.Combine(Path.GetTempPath(), "capture-repro.txt");
+
     [Fact]
     public void LegacySyncCopy_FromAnotherThread_VersusIdle()
     {
         if (!DeviceProbe.CudaReady) { output.WriteLine($"SKIPPED: no usable CUDA device ({DeviceProbe.CudaFailure})."); return; }
+        File.WriteAllText(ReportPath, string.Empty);
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
         IBackend be = cuda;
         Random rng = new(7);
@@ -63,21 +69,23 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             string line = $"{arm}: {r.Captured}/{Captures} captured and replayed, {r.Eager} ran eagerly after a refused capture, {r.Failed} requests failed"
                 + (r.ExhaustedAt < 0 ? "" : $"; the budget ran out at capture {r.ExhaustedAt}, so the rest did not try")
                 + (r.FirstFailure is null ? "" : $"; first failure: {r.FirstFailure}")
-                + (r.Copies == 0 ? "" : $"; the other thread made {r.Copies} copies")
+                + (r.Copies + r.CopyFailures == 0 ? "" : $"; the other thread made {r.Copies} successful copies and {r.CopyFailures} failed ones")
                 + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}");
             output.WriteLine(line);
             // Written at once, so the counts survive a host crash in a later arm.
-            File.AppendAllText(Path.Combine(Path.GetTempPath(), "capture-repro.txt"), line + Environment.NewLine);
+            File.AppendAllText(ReportPath, line + Environment.NewLine);
         }
     }
 
     private enum Interference { None, Idle, LegacyCopy }
 
-    private sealed record ArmResult(int Captured, int Eager, int Failed, int ExhaustedAt, string? FirstFailure, long Copies, string[] OtherThreadErrors);
+    private sealed record ArmResult(int Captured, int Eager, int Failed, int ExhaustedAt, string? FirstFailure, long Copies, long CopyFailures,
+        string[] OtherThreadErrors);
 
     private sealed class InterferenceState
     {
         public long Copies;
+        public long CopyFailures;
         public readonly ConcurrentQueue<string> Errors = new();
     }
 
@@ -130,7 +138,8 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             stop.Cancel();
             other?.Join();
         }
-        return new ArmResult(captured, eager, failed, exhaustedAt, firstFailure, Interlocked.Read(ref state.Copies), [.. state.Errors]);
+        return new ArmResult(captured, eager, failed, exhaustedAt, firstFailure, Interlocked.Read(ref state.Copies),
+            Interlocked.Read(ref state.CopyFailures), [.. state.Errors]);
     }
 
     /// <summary>Runs on its own thread, on the primary context of device 0, the context every backend on that device shares. It never
@@ -157,8 +166,12 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
                             if (kind == Interference.LegacyCopy)
                             {
                                 int copy = CudaDriverApi.cuMemcpyDtoH((nint)p, device, 4);
-                                if (copy != 0 && state.Errors.IsEmpty) state.Errors.Enqueue($"cuMemcpyDtoH {copy}");
-                                Interlocked.Increment(ref state.Copies);
+                                if (copy == 0) Interlocked.Increment(ref state.Copies);
+                                else
+                                {
+                                    Interlocked.Increment(ref state.CopyFailures);
+                                    if (state.Errors.IsEmpty) state.Errors.Enqueue($"cuMemcpyDtoH {copy}");
+                                }
                             }
                             else Thread.Sleep(1);
                         }

@@ -14,9 +14,10 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// 4 groups of 2048, rank 256, with the inject rows) and of its write, replayed from a CUDA graph over 16 different weight sets so the weights
 /// come from DRAM, beside dense Q8_0 GEMVs over the same bytes and row shapes. A measurement, not a gate.</summary>
 /// <remarks>Captures a graph, so it joins the step-graph collection: its capture runs alone, after the parallel collections, instead of
-/// overlapping another class's backend construction or step-graph capture. The cause is not yet reproduced on hardware. The compute stream is
-/// blocking, so legacy-stream use from another thread in the same context is the likely invalidator (see <c>StepGraphFailureBudget</c>). The
-/// capture mode is thread-local, which does not refuse other threads' calls, so the mode is not the cause.</remarks>
+/// overlapping another class's backend construction or step-graph capture. The compute stream is blocking, so a synchronous legacy-stream copy
+/// from another thread in the same context invalidates a capture; <c>CaptureInterferenceReproTests</c> reproduces that on hardware. This
+/// benchmark removes the same-thread invalidators instead: its captured work used to upload a tensor and free device memory during the
+/// capture. The capture mode is thread-local, so it does not refuse other threads' calls.</remarks>
 [Collection(Qwen4StepGraphCollection.Name)]
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
@@ -53,8 +54,8 @@ public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
             Array.Fill(halves, 0.5f);
             Tensor writeInject = Keep(HostMath.Tensor(halves, 1, N));
             be.PreloadWeights([x, norm, sub, xRow, low, writeInject, .. down, .. up, .. inject, .. merged]);
-            // Every output is allocated before any capture: an allocation inside the captured work can need a device allocation, which
-            // invalidates the capture (the two-thread repro's no-thread arm showed it). The captured work is then only the kernels.
+            // Every output is allocated before any capture: a device allocation inside the captured work invalidated a capture in an earlier
+            // run, before the outputs were allocated up front. The captured work is then only the kernels.
             Tensor[] mixed = new Tensor[Sets], inj = new Tensor[Sets], y = new Tensor[Sets], a = new Tensor[Sets], b = new Tensor[Sets];
             for (int s = 0; s < Sets; s++)
             {
