@@ -136,10 +136,10 @@ internal sealed class Qwen4ImageTower : IDisposable
         if (choice.TrimBytes > 0)
         {
             Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
-            // The shortfall plus headroom: the estimate counts the tower's weights and activations, not the GEMM workspaces its first encode
-            // allocates, which a trim of the exact shortfall leaves no room for.
-            long gave = cache.Trim(Math.Max(0, cache.ResidentBytes - choice.TrimBytes - TrimHeadroomBytes));
-            // The evicted experts went back to the stream-ordered pool; the tower's weights are allocated outside it.
+            long gave = cache.Trim(Math.Max(0, cache.ResidentBytes - choice.TrimBytes));
+            // The evicted experts went back to the stream-ordered pool; the tower's weights are allocated outside it. The trim returns only
+            // pool blocks no cached expert still shares, so the driver's free bytes can stay where they were: on an A40 held to 20 GiB free
+            // they did not move. The line below reports what the driver has after it.
             device.Backend.TrimMemoryPool();
             free[choice.Device] = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
             Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {names[choice.Device]} gave back "
@@ -185,9 +185,6 @@ internal sealed class Qwen4ImageTower : IDisposable
         device.Backend.TrimMemoryPool();
         Logs.Info($"[Qwen4ImageTower] Freed the tower on {device.Backend.Device}: {why}.");
     }
-
-    /// <summary>Bytes an expert cache gives back beyond the tower's shortfall, for the GEMM workspaces the encode allocates (cuBLASLt takes 64 MB).</summary>
-    internal const long TrimHeadroomBytes = 256L << 20;
 
     /// <summary>A device the tower may run on, with the expert offload whose cache lives there.</summary>
     internal sealed record Device(IBackend Backend, MoeExpertOffload? Offload);
