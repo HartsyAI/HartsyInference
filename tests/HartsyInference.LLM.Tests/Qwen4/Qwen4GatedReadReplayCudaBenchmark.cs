@@ -14,7 +14,9 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// 4 groups of 2048, rank 256, with the inject rows) and of its write, replayed from a CUDA graph over 16 different weight sets so the weights
 /// come from DRAM, beside dense Q8_0 GEMVs over the same bytes and row shapes. A measurement, not a gate.</summary>
 /// <remarks>Captures a graph, so it joins the step-graph collection: its capture runs alone, after the parallel collections, instead of
-/// overlapping another class's backend construction or step-graph capture, which invalidates a blocking stream's capture in the same context.</remarks>
+/// overlapping another class's backend construction or step-graph capture. The cause is not yet reproduced on hardware. The compute stream is
+/// blocking, so legacy-stream use from another thread in the same context is the likely invalidator (see <c>StepGraphFailureBudget</c>). The
+/// capture mode is thread-local, which does not refuse other threads' calls, so the mode is not the cause.</remarks>
 [Collection(Qwen4StepGraphCollection.Name)]
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
