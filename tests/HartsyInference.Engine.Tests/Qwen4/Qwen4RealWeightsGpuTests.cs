@@ -316,6 +316,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         int maxTokens = ReadPositive("QWEN4_CHAT_TOKENS", DefaultChatTokens);
         string firstPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
         string secondPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE2") is { Length: > 0 } two ? two : firstPath;
+        // An optional third image, for runs that check whether the memory held after each image grows with the count.
+        string? thirdPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE3") is { Length: > 0 } three ? three : null;
         string? vision = loaded.Slot().VisionPath;
         StringBuilder report = new();
         report.AppendLine($"Qwen4 two images in one process through TextService on {load.Device} with tower "
@@ -343,9 +345,12 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             string? expectFirst = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
             // The second image has its own expected text when it is a different picture; otherwise the first's applies to it too.
             string? expectSecond = Environment.GetEnvironmentVariable("QWEN4_IMAGE2_EXPECT") ?? expectFirst;
-            foreach ((int turn, string path) in new[] { (1, firstPath), (2, secondPath) })
+            string? expectThird = Environment.GetEnvironmentVariable("QWEN4_IMAGE3_EXPECT") ?? expectFirst;
+            List<(int Turn, string Path)> pictures = [(1, firstPath), (2, secondPath)];
+            if (thirdPath is not null) pictures.Add((3, thirdPath));
+            foreach ((int turn, string path) in pictures)
             {
-                string? expect = turn == 1 ? expectFirst : expectSecond;
+                string? expect = turn switch { 1 => expectFirst, 2 => expectSecond, _ => expectThird };
                 await Turn($"image {turn}", async () =>
                 {
                     DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(path));

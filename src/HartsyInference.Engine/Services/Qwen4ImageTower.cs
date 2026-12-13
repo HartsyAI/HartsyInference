@@ -185,6 +185,10 @@ internal sealed class Qwen4ImageTower : IDisposable
         Choice choice = Choose(free, cached, _needBytes);
         if (choice.Device < 0) throw new NotSupportedException(NoRoomMessage(_needBytes, names, free, cached));
         Device device = _devices[choice.Device];
+        // A backend with a streaming cache (CUDA) uploads the tower from its stream-ordered pool, so its tensors fill the holes an expert trim
+        // leaves as well as driver memory. The budget is then the driver's free memory plus the pool's holes, and the trim covers the shortfall
+        // of that total; a driver-only target would make the trim wait on whole pool blocks emptying.
+        IStreamingWeightCache? streaming = device.Backend.StreamingCache;
         if (choice.TrimBytes > 0)
         {
             Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
@@ -195,7 +199,7 @@ internal sealed class Qwen4ImageTower : IDisposable
             // in the target: when the driver has none, cuBLASLt falls back to zero-workspace plans, as it does on main.
             long target = _weightBytes + UploadHeadroomBytes;
             Reclaim reclaim;
-            if (freeBefore >= target)
+            if (streaming is not null || freeBefore >= target)
             {
                 // The driver already has the upload's room, so the trim only gives the pool the holes the activations lack.
                 long holes = Math.Max(0, before.PoolReservedBytes - before.PoolUsedBytes);
@@ -218,13 +222,24 @@ internal sealed class Qwen4ImageTower : IDisposable
                 + $"Pool before the evictions: {before.Describe()}. After: {after.Describe()}.");
             // Refused only when the driver holds less than the weights, below which the upload cannot succeed. The upload's pool growth can need more
             // than the weight bytes, so an upload that finds between the two fails as it does on main (Release, then rethrow).
-            if (free[choice.Device] < _weightBytes) throw new NotSupportedException(NoRoomMessage(_weightBytes, names, free, cached));
+            // A streamed upload also takes the pool's holes, so the room the weights can use is the driver's free memory plus those holes.
+            long holesAfter = streaming is null ? 0 : Math.Max(0, after.PoolReservedBytes - after.PoolUsedBytes);
+            if (free[choice.Device] + holesAfter < _weightBytes) throw new NotSupportedException(NoRoomMessage(_weightBytes, names, free, cached));
         }
         Logs.Info($"[Qwen4ImageTower] Encoding on {names[choice.Device]} ({free[choice.Device] >> 20} MB free, the tower needs {_needBytes >> 20} MB).");
+        // The evicted experts' frees are queued on the compute stream; the upload can take their holes only once they have run.
+        if (streaming is not null) device.Backend.Sync();
         long freeBeforeUpload = device.Backend.GetDeviceMemoryUsage().FreeBytes;
         try
         {
-            device.Backend.PreloadWeights(_encoder!.DeviceWeights);
+            if (streaming is null)
+            {
+                device.Backend.PreloadWeights(_encoder!.DeviceWeights);
+            }
+            else
+            {
+                streaming.AwaitWeights(streaming.BeginUploadAsync(_encoder!.DeviceWeights));
+            }
         }
         catch
         {
@@ -263,8 +278,17 @@ internal sealed class Qwen4ImageTower : IDisposable
     {
         _resident = null;
         if (device.Backend.Device.IsCpu || _encoder is null) return;
-        device.Backend.FreeWeights(_encoder.DeviceWeights);
-        device.Backend.TrimMemoryPool();
+        if (device.Backend.StreamingCache is { } streaming)
+        {
+            // EvictAsync frees on the compute stream; DrainAndReleasePool waits for it, then returns the pool's free blocks to the driver.
+            streaming.EvictAsync(_encoder.DeviceWeights);
+            streaming.DrainAndReleasePool();
+        }
+        else
+        {
+            device.Backend.FreeWeights(_encoder.DeviceWeights);
+            device.Backend.TrimMemoryPool();
+        }
         Logs.Info($"[Qwen4ImageTower] Freed the tower on {device.Backend.Device}: {why}.");
     }
 
