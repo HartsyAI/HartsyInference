@@ -269,8 +269,12 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Empty(guard.Streaming.Evicted);
         Assert.Same(stage0, tower.ResidentOn);
 
+        long evictionsBefore = experts.Cache.Stats.Evictions;
         experts.Offload.Seed([(8, 64), (9, 64)], 64);
 
+        // The refill seeds more than the room left under the lowered budget, so it must evict to stay within it.
+        Assert.True(experts.Cache.Stats.Evictions > evictionsBefore, "the refill ran past the lowered budget, so it evicted to stay within it");
+        Assert.Equal(budget, experts.Cache.BudgetBytes);
         Assert.True(experts.Cache.ResidentBytes <= budget, "the refill stayed within the lowered budget");
     }
 
