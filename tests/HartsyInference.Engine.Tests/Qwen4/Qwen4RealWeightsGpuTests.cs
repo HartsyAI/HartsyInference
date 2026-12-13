@@ -346,11 +346,14 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             // The second image has its own expected text when it is a different picture; otherwise the first's applies to it too.
             string? expectSecond = Environment.GetEnvironmentVariable("QWEN4_IMAGE2_EXPECT") ?? expectFirst;
             string? expectThird = Environment.GetEnvironmentVariable("QWEN4_IMAGE3_EXPECT") ?? expectFirst;
-            List<(int Turn, string Path)> pictures = [(1, firstPath), (2, secondPath)];
-            if (thirdPath is not null) pictures.Add((3, thirdPath));
-            foreach ((int turn, string path) in pictures)
+            // The pictures take turns in order: QWEN4_IMAGE_TURNS image turns (default: one per picture given), cycling through them, so a long run
+            // reuses the same pictures and each turn's driver reading shows what the images left behind.
+            List<(string Path, string? Expect)> pictures = [(firstPath, expectFirst), (secondPath, expectSecond)];
+            if (thirdPath is not null) pictures.Add((thirdPath, expectThird));
+            int imageTurns = ReadPositive("QWEN4_IMAGE_TURNS", pictures.Count);
+            for (int turn = 1; turn <= imageTurns; turn++)
             {
-                string? expect = turn switch { 1 => expectFirst, 2 => expectSecond, _ => expectThird };
+                (string path, string? expect) = pictures[(turn - 1) % pictures.Count];
                 await Turn($"image {turn}", async () =>
                 {
                     DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(path));
