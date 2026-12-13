@@ -25,10 +25,6 @@ internal sealed class Qwen4ImageTower : IDisposable
     private long _weightBytes = -1;
     private int _weightCount, _disposed;
 
-    /// <summary>The cuBLASLt workspace a GEMM executor asks the driver for (<c>CublasLtApi.DefaultWorkspaceBytes</c>, 64 MiB). Its allocation
-    /// falls back to zero-workspace plans when the driver has no room, so the eviction aims at the weights plus this.</summary>
-    internal const long WorkspaceHeadroomBytes = 64L << 20;
-
     /// <summary>What the upload takes beyond the weights' bytes: 159 MB on the A40 (440 tensors, 1,690 MB of weights; the driver's free memory
     /// went 3,658 → 1,808 MB, logged by <see cref="Place"/> after each upload).</summary>
     internal const long UploadHeadroomBytes = 160L << 20;
@@ -193,18 +189,32 @@ internal sealed class Qwen4ImageTower : IDisposable
         {
             Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
             DeviceMemoryUsage before = device.Backend.GetDeviceMemoryUsage();
-            // Evicted experts go back to the stream-ordered pool, and the pool returns a block to the driver only once no live allocation
-            // shares it, so one trim can free the driver nothing. The tower's weights, its upload's overhead and its workspace are what the driver
-            // must hold; its activations come from the pool, which reuses what it holds. So the loop reads the driver after each trim and evicts
-            // further only until the driver reports those free (or the cache has nothing left to give).
-            long target = _weightBytes + UploadHeadroomBytes + WorkspaceHeadroomBytes;
-            Reclaim reclaim = ReclaimDriverRoom(target, choice.TrimBytes, () => cache.ResidentBytes, cache.Trim,
-                device.Backend.TrimMemoryPool, () => device.Backend.GetDeviceMemoryUsage().FreeBytes);
+            long freeBefore = free[choice.Device];
+            // The upload's persistent allocations need the driver to report the weights and their overhead free. The activations come from the
+            // stream-ordered pool: an evicted expert gives them a hole in the pool before the driver sees any of it. The cuBLASLt workspace is not
+            // in the target: when the driver has none, cuBLASLt falls back to zero-workspace plans, as it does on main.
+            long target = _weightBytes + UploadHeadroomBytes;
+            Reclaim reclaim;
+            if (freeBefore >= target)
+            {
+                // The driver already has the upload's room, so the trim only gives the pool the holes the activations lack.
+                long holes = Math.Max(0, before.PoolReservedBytes - before.PoolUsedBytes);
+                long holesShort = Math.Max(0, choice.TrimBytes - holes);
+                long gave = holesShort > 0 ? cache.Trim(Math.Max(0, cache.ResidentBytes - holesShort)) : 0;
+                reclaim = new Reclaim(gave, freeBefore, holesShort > 0 ? 1 : 0);
+            }
+            else
+            {
+                // The driver is short of the upload's room: evict until it reports the room (the first trim is the shortfall the placement chose).
+                reclaim = ReclaimDriverRoom(target, choice.TrimBytes, () => cache.ResidentBytes, cache.Trim,
+                    device.Backend.TrimMemoryPool, () => device.Backend.GetDeviceMemoryUsage().FreeBytes);
+            }
             DeviceMemoryUsage after = device.Backend.GetDeviceMemoryUsage();
             free[choice.Device] = Math.Max(0, after.FreeBytes);
             cached[choice.Device] = cache.ResidentBytes;
-            Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {names[choice.Device]} gave back "
-                + $"{reclaim.GaveBytes >> 20} MB in {reclaim.Trims} trim(s) for the encode (its budget is unchanged and it refills after). "
+            Logs.Info($"[Qwen4ImageTower] {names[choice.Device]} had {freeBefore >> 20} MB free for the encode "
+                + $"(the tower asks {_needBytes >> 20} MB, its upload {target >> 20} MB); the expert cache gave back "
+                + $"{reclaim.GaveBytes >> 20} MB in {reclaim.Trims} trim(s) (its budget is unchanged and it refills after). "
                 + $"Pool before the evictions: {before.Describe()}. After: {after.Describe()}.");
             // Refused only when the driver holds less than the weights, below which the upload cannot succeed. The upload's pool growth can need more
             // than the weight bytes, so an upload that finds between the two fails as it does on main (Release, then rethrow).
