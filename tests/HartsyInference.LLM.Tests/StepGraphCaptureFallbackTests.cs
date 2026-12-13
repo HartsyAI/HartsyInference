@@ -1,6 +1,7 @@
 using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Tests.Shared;
 using Xunit;
 
@@ -88,6 +89,19 @@ public sealed class StepGraphCaptureFallbackTests
         StepGraphFailureBudget budget = new();
 
         Assert.Throws<OutOfMemoryException>(() => StepGraphCapture.TryCapture(backend, NoWork, budget, "test"));
+
+        Assert.False(budget.Exhausted);
+    }
+
+    [Fact]
+    public void AnOutOfMemoryInsideAnAggregate_Propagates_AndIsNotCountedAgainstTheBudget()
+    {
+        using CpuBackend cpu = new();
+        (IBackend backend, CaptureStandIn capture) = CaptureStandIn.Over(cpu);
+        capture.Fault = new AggregateException("end capture failed", new OutOfVramException(1024, 0));
+        StepGraphFailureBudget budget = new();
+
+        Assert.Throws<AggregateException>(() => StepGraphCapture.TryCapture(backend, NoWork, budget, "test"));
 
         Assert.False(budget.Exhausted);
     }

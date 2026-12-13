@@ -9165,8 +9165,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         catch
         {
-            // The caller never receives this graph, so nothing else would release what it leased.
+            // The caller never receives this graph, so nothing else would release what it leased, nor the arena it was captured into.
             ReleaseGraphLeases(graph);
+            // Best-effort: this runs while the capture's own failure unwinds, so a free error must not replace that exception.
+            try { GpuTransferHelper.FreeGraphArena(graph.ArenaBase); }
+            catch (Exception freeEx) { HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's arena was not freed ({freeEx.Message}); it stays allocated."); }
             throw;
         }
         finally

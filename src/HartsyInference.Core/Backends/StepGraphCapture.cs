@@ -10,7 +10,16 @@ namespace HartsyInference.Core.Backends;
 public static class StepGraphCapture
 {
     /// <summary>True for the failures that stay fatal, because eager execution would need the same memory.</summary>
-    public static bool IsOutOfMemory(Exception ex) => ex is OutOfMemoryException or OutOfVramException or OutOfHostMemoryException;
+    public static bool IsOutOfMemory(Exception ex)
+    {
+        if (ex is OutOfMemoryException or OutOfVramException or OutOfHostMemoryException) return true;
+        if (ex is AggregateException aggregate)
+        {
+            foreach (Exception inner in aggregate.InnerExceptions)
+                if (IsOutOfMemory(inner)) return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Captures <paramref name="record"/> through <paramref name="backend"/>. Returns the graph handle, or null when the step
@@ -20,15 +29,21 @@ public static class StepGraphCapture
     {
         if (budget.Exhausted) return null;
         object? graph = null;
+        bool threw = false;
         try
         {
             graph = backend.CaptureGraph(record);
         }
         catch (Exception ex) when (!IsOutOfMemory(ex))
         {
+            threw = true;
             Logs.Warning($"{owner}: step graph did not capture ({ex.Message}); this step runs eagerly.");
         }
-        if (graph is null) RecordFailure(budget, owner);
+        if (graph is null)
+        {
+            if (!threw) Logs.Warning($"{owner}: the backend declined the step graph; this step runs eagerly.");
+            RecordFailure(budget, owner);
+        }
         return graph;
     }
 
@@ -36,7 +51,7 @@ public static class StepGraphCapture
     public static bool RecordFailure(StepGraphFailureBudget budget, string owner)
     {
         if (!budget.RecordFailure()) return false;
-        Logs.Warning($"{owner}: step graph capture failed {StepGraphFailureBudget.MaxFailures} times; this owner runs eagerly from here on.");
+        Logs.Warning($"{owner}: step graph refused {StepGraphFailureBudget.MaxFailures} times; this owner runs eagerly from here on.");
         return true;
     }
 }

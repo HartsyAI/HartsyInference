@@ -15,8 +15,9 @@ namespace HartsyInference.LLM.Tests.CaptureInterference;
 
 /// <summary>Shows whether a synchronous copy on the legacy default stream, issued from another thread in the same primary context,
 /// invalidates a graph capture on a backend's blocking compute stream. Three arms: no other thread; another thread that only sleeps;
-/// another thread that runs <c>cuMemcpyDtoH</c> on the legacy stream in a loop while the backend captures. A diagnostic, not a gate:
-/// it prints every arm's counts and asserts nothing about them.</summary>
+/// another thread that runs <c>cuMemcpyDtoH</c> on the legacy stream in a loop while the backend captures. Each step's outputs are
+/// compared bit for bit with an eager reference taken before any capture, so a step that ran eagerly after a refused capture is checked
+/// too. Each arm also reports free VRAM before and after. A diagnostic, not a gate: it prints every arm's numbers and asserts nothing.</summary>
 /// <remarks>Kept outside the <c>Qwen4</c> namespace so the lane filter does not pick it up, and tagged <c>GpuRepro</c>, which the CPU lane
 /// excludes. It joins the step-graph collection so no other capture runs beside it. The interfering thread is a raw driver thread on the
 /// same primary context, not a second backend's op. Run it by hand on a GPU host:
@@ -53,9 +54,17 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             Work();
             be.Sync();
 
-            Report("no other thread", RunArm(be, Work, Interference.None));
-            Report("other thread idle", RunArm(be, Work, Interference.Idle));
-            Report("other thread legacy cuMemcpyDtoH", RunArm(be, Work, Interference.LegacyCopy));
+            // The reference: one eager step before any capture or interfering thread exists.
+            float[][] reference = new float[Linears][];
+            for (int i = 0; i < Linears; i++)
+            {
+                reference[i] = new float[Rows];
+                be.ReadResidentInto(outs[i], reference[i]);
+            }
+
+            Report("no other thread", RunArm(be, Work, Interference.None, outs, reference));
+            Report("other thread idle", RunArm(be, Work, Interference.Idle, outs, reference));
+            Report("other thread legacy cuMemcpyDtoH", RunArm(be, Work, Interference.LegacyCopy, outs, reference));
         }
         finally
         {
@@ -70,7 +79,9 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
                 + (r.ExhaustedAt < 0 ? "" : $"; the budget ran out at capture {r.ExhaustedAt}, so the rest did not try")
                 + (r.FirstFailure is null ? "" : $"; first failure: {r.FirstFailure}")
                 + (r.Copies + r.CopyFailures == 0 ? "" : $"; the other thread made {r.Copies} successful copies and {r.CopyFailures} failed ones")
-                + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}");
+                + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}")
+                + $"; output mismatches in {r.MismatchedSteps} of {Captures} steps (max abs diff {r.MaxAbsDiff:G3})"
+                + $"; free VRAM {r.FreeMibBefore} MiB before, {r.FreeMibAfter} MiB after";
             output.WriteLine(line);
             // Written at once, so the counts survive a host crash in a later arm.
             File.AppendAllText(ReportPath, line + Environment.NewLine);
@@ -80,7 +91,7 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
     private enum Interference { None, Idle, LegacyCopy }
 
     private sealed record ArmResult(int Captured, int Eager, int Failed, int ExhaustedAt, string? FirstFailure, long Copies, long CopyFailures,
-        string[] OtherThreadErrors);
+        string[] OtherThreadErrors, int MismatchedSteps, double MaxAbsDiff, long FreeMibBefore, long FreeMibAfter);
 
     private sealed class InterferenceState
     {
@@ -89,11 +100,12 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
         public readonly ConcurrentQueue<string> Errors = new();
     }
 
-    private static ArmResult RunArm(IBackend be, Action work, Interference kind)
+    private static ArmResult RunArm(IBackend be, Action work, Interference kind, Tensor[] outs, float[][] reference)
     {
         using CancellationTokenSource stop = new();
         InterferenceState state = new();
         Thread? other = null;
+        long freeBefore = FreeMib();
         if (kind != Interference.None)
         {
             other = new Thread(() => Interfere(kind, stop.Token, state)) { IsBackground = true, Name = "capture-interference" };
@@ -102,8 +114,10 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             Thread.Sleep(20);
         }
         StepGraphFailureBudget budget = new();
-        int captured = 0, eager = 0, failed = 0, exhaustedAt = -1;
+        int captured = 0, eager = 0, failed = 0, exhaustedAt = -1, mismatchedSteps = 0;
+        double maxAbsDiff = 0;
         string? firstFailure = null;
+        float[] scratch = new float[Rows];
         try
         {
             for (int i = 0; i < Captures; i++)
@@ -111,7 +125,7 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
                 try
                 {
                     // The request's step runs as a replayed graph when the capture holds, and eagerly when the capture is refused:
-                    // the fallback every step-graph owner now uses. Either way the request's outputs are produced.
+                    // the fallback every step-graph owner now uses. Either way the request's outputs must match the reference.
                     object? graph = StepGraphCapture.TryCapture(be, work, budget, "capture repro");
                     if (graph is null)
                     {
@@ -129,7 +143,9 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
                 {
                     failed++;
                     firstFailure ??= ex.GetType().Name + ": " + ex.Message;
+                    continue;
                 }
+                if (CompareOutputs(be, outs, reference, scratch, ref maxAbsDiff) > 0) mismatchedSteps++;
                 if (exhaustedAt < 0 && budget.Exhausted) exhaustedAt = i;
             }
         }
@@ -139,7 +155,32 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             other?.Join();
         }
         return new ArmResult(captured, eager, failed, exhaustedAt, firstFailure, Interlocked.Read(ref state.Copies),
-            Interlocked.Read(ref state.CopyFailures), [.. state.Errors]);
+            Interlocked.Read(ref state.CopyFailures), [.. state.Errors], mismatchedSteps, maxAbsDiff, freeBefore, FreeMib());
+    }
+
+    /// <summary>Reads every output back and compares it bit for bit with the reference. Returns 1 when any value differs.</summary>
+    private static int CompareOutputs(IBackend be, Tensor[] outs, float[][] reference, float[] scratch, ref double maxAbsDiff)
+    {
+        bool differ = false;
+        for (int i = 0; i < outs.Length; i++)
+        {
+            be.ReadResidentInto(outs[i], scratch);
+            for (int k = 0; k < scratch.Length; k++)
+            {
+                float got = scratch[k], want = reference[i][k];
+                if (BitConverter.SingleToInt32Bits(got) == BitConverter.SingleToInt32Bits(want)) continue;
+                differ = true;
+                maxAbsDiff = Math.Max(maxAbsDiff, Math.Abs(got - want));
+            }
+        }
+        return differ ? 1 : 0;
+    }
+
+    /// <summary>Free device memory in MiB, from the driver, on the calling thread's current context; -1 when the query fails.</summary>
+    private static long FreeMib()
+    {
+        int rc = CudaDriverApi.cuMemGetInfo(out nuint free, out _);
+        return rc == 0 ? (long)free >> 20 : -1;
     }
 
     /// <summary>Runs on its own thread, on the primary context of device 0, the context every backend on that device shares. It never
