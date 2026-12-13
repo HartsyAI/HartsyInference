@@ -403,9 +403,13 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         List<string> failures = [];
         if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
 
+        // Every turn here is timed, so every reply must carry at least this many tokens, or the decode rate is not comparable.
+        const int timedTurnTokens = 64;
+        IBackend backend = loaded.Slot().Backend!;
+
         async Task<TextResult?> Turn(string label, Func<Task<TextResult>> run)
         {
-            report.AppendLine($"driver before {label}: {GpuMemory.Query()}");
+            report.AppendLine($"before {label}: driver {GpuMemory.Query()}; {PoolLine(backend)}");
             TextResult? result = null;
             try
             {
@@ -415,8 +419,17 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             {
                 failures.Add($"{label} threw {ex.GetType().Name}: {ex.Message}");
             }
-            report.AppendLine($"driver after {label}: {GpuMemory.Query()}");
+            if (result is not null && result.CompletionTokens < timedTurnTokens)
+                failures.Add($"{label} produced {result.CompletionTokens} tokens, under the {timedTurnTokens} a timed turn needs");
+            report.AppendLine($"after {label}: {result?.CompletionTokens ?? 0} tokens; driver {GpuMemory.Query()}; {PoolLine(backend)}");
             return result;
+        }
+
+        static string PoolLine(IBackend device)
+        {
+            DeviceMemoryUsage usage = device.GetDeviceMemoryUsage();
+            return $"pool reserved {usage.PoolReservedBytes >> 20} MiB, pool used {usage.PoolUsedBytes >> 20} MiB, "
+                + $"driver free {usage.FreeBytes >> 20} MiB";
         }
 
         async Task<TextResult?> ImageTurn(string label, int picture)
