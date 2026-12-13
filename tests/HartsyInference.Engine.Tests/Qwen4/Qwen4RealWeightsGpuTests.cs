@@ -305,6 +305,56 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
+    /// <summary>Two images in one process, each in its own request, then a text turn: the tower loads, frees and loads again. That is the case that
+    /// failed on main (the second upload found 1,798 MB free and failed). <c>QWEN4_IMAGE2</c> is the second PNG, the first again when unset;
+    /// with <c>QWEN4_IMAGE_EXPECT</c> both image replies must contain that text. Its log lines give each load's evictions and upload.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_IMAGE")]
+    public async Task ImageChat_TwoImagesInOneProcess_ThenText()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        int maxTokens = ReadPositive("QWEN4_CHAT_TOKENS", DefaultChatTokens);
+        string firstPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
+        string secondPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE2") is { Length: > 0 } two ? two : firstPath;
+        string? vision = loaded.Slot().VisionPath;
+        StringBuilder report = new();
+        report.AppendLine($"Qwen4 two images in one process through TextService on {load.Device} with tower "
+            + $"'{(vision is null ? "none" : Path.GetFileName(vision))}'; images {Path.GetFileName(firstPath)} then {Path.GetFileName(secondPath)}");
+        List<string> failures = [];
+        try
+        {
+            if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
+            else
+            {
+                string? expect = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
+                foreach ((int turn, string path) in new[] { (1, firstPath), (2, secondPath) })
+                {
+                    DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(path));
+                    ImageData image = new() { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
+                    TextMessage question = new()
+                    {
+                        Role = TextRole.User, Content = "What is in this image? Answer in one sentence.", Images = [image],
+                    };
+                    TextResult answer = await Ask(load, maxTokens, report, failures, $"image {turn}, thinking off", [question], thinking: false);
+                    if (expect is { Length: > 0 } && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
+                        failures.Add($"image {turn}: the reply does not mention '{expect}'");
+                }
+                TextMessage text = new() { Role = TextRole.User, Content = "Name three primary colours, one per line." };
+                await Ask(load, maxTokens, report, failures, "text turn after the images, thinking off", [text], thinking: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            // The report must survive a failed turn: a refused second upload is the result this test exists to record.
+            failures.Add($"a turn threw {ex.GetType().Name}: {ex.Message}");
+        }
+        report.AppendLine(GpuMemory.Query());
+        report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
+        output.WriteLine(report.ToString());
+        if (ResolveOutput("QWEN4_IMAGE_OUT") is { } outPath) File.WriteAllText(outPath, report.ToString());
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
     /// <summary>The loaded model's tokenizer against reference ids for the same texts: llama.cpp's <c>/tokenize</c> on the same GGUF, written by
     /// <c>llamacpp_reference.py --tokenize tokenizer_cases.json</c>. Every case must give the same ids, with control-token literals parsed or
     /// not as the case says; a case with <c>parse_special</c> false must also decode back to its text.</summary>

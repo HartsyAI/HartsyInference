@@ -23,11 +23,19 @@ internal sealed class Qwen4ImageTower : IDisposable
     private Device? _resident;
     private long _needBytes = -1;
     private long _weightBytes = -1;
-    private int _disposed;
+    private int _weightCount, _disposed;
 
     /// <summary>The cuBLASLt workspace a GEMM executor asks the driver for (<c>CublasLtApi.DefaultWorkspaceBytes</c>, 64 MiB). Its allocation
     /// falls back to zero-workspace plans when the driver has no room, so the eviction aims at the weights plus this.</summary>
     internal const long WorkspaceHeadroomBytes = 64L << 20;
+
+    /// <summary>What the upload takes beyond the weights' bytes. On the A40 the second upload in one process had 1,795 MB taken before its 5 MB
+    /// request failed (free 1,798 MB before it), so the overhead is at least about 98 MB over the 1,703 MB estimate; the headroom sits above that.
+    /// <see cref="Place"/> logs the measured overhead after each upload.</summary>
+    internal const long UploadHeadroomBytes = 128L << 20;
+
+    /// <summary>The smallest step a reclaim trim evicts once the driver has shown it frees something: the workspace's size.</summary>
+    internal const long MinReclaimStepBytes = 64L << 20;
 
     /// <param name="mmprojPath">The Qwen3-VL sidecar.</param>
     /// <param name="devices">Where the tower may run, the stage-0 backend first, each once, with the expert offload on it when there is one.</param>
@@ -62,7 +70,7 @@ internal sealed class Qwen4ImageTower : IDisposable
             _encoder = Qwen3VlEncoder.Load(MmprojPath);
         }
         if (_needBytes < 0) _needBytes = Qwen3VlEncoder.EstimateDeviceBytes(MmprojPath, Qwen3VlEncoder.DefaultMaxPixels);
-        if (_weightBytes < 0) _weightBytes = WeightBytes(_encoder.DeviceWeights);
+        if (_weightBytes < 0) (_weightCount, _weightBytes) = WeightFootprint(_encoder.DeviceWeights);
         using Tensor px = _encoder.PreprocessImage(rgb, width, height, Qwen3VlEncoder.DefaultMaxPixels);
         (Device device, bool trimmed) = _resident is { } kept ? (kept, false) : Place();
         Qwen4ImageFeatures features;
@@ -104,20 +112,27 @@ internal sealed class Qwen4ImageTower : IDisposable
     /// free after the room the device's expert cache may still grow into (<paramref name="cacheGrowthBytes"/>).</summary>
     internal static bool Keeps(long freeBytes, long cacheGrowthBytes) => freeBytes - cacheGrowthBytes >= TextPlacementPlanner.ReserveBytes;
 
-    /// <summary>The device bytes of the tower's weights: every tensor <see cref="Qwen3VlEncoder.DeviceWeights"/> uploads, at its device size. These
+    /// <summary>The tower's device weights: the tensors <see cref="Qwen3VlEncoder.DeviceWeights"/> uploads, and their bytes at device size. These
     /// are persistent (synchronous) allocations, so the driver itself must report them free.</summary>
-    internal static long WeightBytes(IEnumerable<Tensor> weights)
+    internal static (int Count, long Bytes) WeightFootprint(IEnumerable<Tensor> weights)
     {
+        int count = 0;
         long total = 0;
-        foreach (Tensor weight in weights) total += weight.DType.ComputeByteCount(weight.ElementCount);
-        return total;
+        foreach (Tensor weight in weights)
+        {
+            count++;
+            total += weight.DType.ComputeByteCount(weight.ElementCount);
+        }
+        return (count, total);
     }
 
     /// <summary>
     /// Evicts from an expert cache until the driver reports <paramref name="needBytes"/> free. The first trim targets the shortfall
-    /// (<paramref name="firstTrimBytes"/>); each later one evicts twice as much again. The driver is read after every trim, so the loop stops as
-    /// soon as the room is there. It also stops when the cache has nothing left it can evict (pinned experts stay), and then the caller
-    /// decides whether the room is enough. <paramref name="trimTo"/> evicts until the cache holds at most the target and returns the bytes evicted.
+    /// (<paramref name="firstTrimBytes"/>). The driver is read after every trim, so the loop stops as soon as the room is there. A trim that
+    /// freed the driver something is followed by one for the shortfall that is left (at least <see cref="MinReclaimStepBytes"/>), so a margin
+    /// costs a small trim; a trim that freed nothing doubles the step, since the pool still holds those blocks. The loop also stops when the cache
+    /// has nothing left it can evict (pinned experts stay), and then the caller decides whether the room is enough. <paramref name="trimTo"/>
+    /// evicts until the cache holds at most the target and returns the bytes evicted.
     /// </summary>
     internal static Reclaim ReclaimDriverRoom(long needBytes, long firstTrimBytes, Func<long> residentBytes, Func<long, long> trimTo,
         Action trimPool, Func<long> freeBytes)
@@ -126,13 +141,14 @@ internal sealed class Qwen4ImageTower : IDisposable
         int trims = 0;
         while (true)
         {
+            long freeBefore = Math.Max(0, freeBytes());
             long evicted = trimTo(Math.Max(0, residentBytes() - step));
             gave += evicted;
             trims++;
             trimPool();
             free = Math.Max(0, freeBytes());
             if (free >= needBytes || evicted == 0 || residentBytes() == 0) return new Reclaim(gave, free, trims);
-            step *= 2;
+            step = free > freeBefore ? Math.Max(MinReclaimStepBytes, needBytes - free) : step * 2;
         }
     }
 
@@ -176,10 +192,11 @@ internal sealed class Qwen4ImageTower : IDisposable
             Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
             DeviceMemoryUsage before = device.Backend.GetDeviceMemoryUsage();
             // Evicted experts go back to the stream-ordered pool, and the pool returns a block to the driver only once no live allocation
-            // shares it, so one trim can free the driver nothing. The tower's weights and its workspace are persistent allocations the
-            // driver must hold; its activations come from the pool, which reuses what it holds. So the loop reads the driver after each trim
-            // and evicts further only until the driver reports the weights and the workspace free (or the cache has nothing left to give).
-            Reclaim reclaim = ReclaimDriverRoom(_weightBytes + WorkspaceHeadroomBytes, choice.TrimBytes, () => cache.ResidentBytes, cache.Trim,
+            // shares it, so one trim can free the driver nothing. The tower's weights, its upload's overhead and its workspace are what the driver
+            // must hold; its activations come from the pool, which reuses what it holds. So the loop reads the driver after each trim and evicts
+            // further only until the driver reports those free (or the cache has nothing left to give).
+            long target = _weightBytes + UploadHeadroomBytes + WorkspaceHeadroomBytes;
+            Reclaim reclaim = ReclaimDriverRoom(target, choice.TrimBytes, () => cache.ResidentBytes, cache.Trim,
                 device.Backend.TrimMemoryPool, () => device.Backend.GetDeviceMemoryUsage().FreeBytes);
             DeviceMemoryUsage after = device.Backend.GetDeviceMemoryUsage();
             free[choice.Device] = Math.Max(0, after.FreeBytes);
@@ -192,15 +209,22 @@ internal sealed class Qwen4ImageTower : IDisposable
             if (free[choice.Device] < _weightBytes) throw new NotSupportedException(NoRoomMessage(_weightBytes, names, free, cached));
         }
         Logs.Info($"[Qwen4ImageTower] Encoding on {names[choice.Device]} ({free[choice.Device] >> 20} MB free, the tower needs {_needBytes >> 20} MB).");
+        long freeBeforeUpload = device.Backend.GetDeviceMemoryUsage().FreeBytes;
         try
         {
             device.Backend.PreloadWeights(_encoder!.DeviceWeights);
         }
         catch
         {
+            Logs.Info($"[Qwen4ImageTower] The upload of {_weightCount} tensors ({_weightBytes >> 20} MB) stopped with "
+                + $"{device.Backend.GetDeviceMemoryUsage().FreeBytes >> 20} MB free, from {freeBeforeUpload >> 20} MB before it.");
             Release(device, "the upload failed");
             throw;
         }
+        long freeAfterUpload = device.Backend.GetDeviceMemoryUsage().FreeBytes;
+        long overhead = freeBeforeUpload - freeAfterUpload - _weightBytes;
+        Logs.Info($"[Qwen4ImageTower] Uploaded {_weightCount} tensors, {_weightBytes >> 20} MB, on {names[choice.Device]}: the driver's free memory "
+            + $"went {freeBeforeUpload >> 20} → {freeAfterUpload >> 20} MB, {overhead >> 20} MB beyond the weights.");
         return (device, choice.TrimBytes > 0);
     }
 

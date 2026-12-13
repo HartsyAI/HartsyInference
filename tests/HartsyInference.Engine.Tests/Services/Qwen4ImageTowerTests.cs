@@ -57,10 +57,25 @@ public sealed class Qwen4ImageTowerTests : IDisposable
     {
         using Qwen3VlEncoder encoder = Qwen3VlEncoder.Load(_mmproj);
 
-        long weights = Qwen4ImageTower.WeightBytes(encoder.DeviceWeights);
+        (int count, long weights) = Qwen4ImageTower.WeightFootprint(encoder.DeviceWeights);
 
+        Assert.True(count > 0);
         Assert.True(weights > 0);
         Assert.True(weights < Qwen3VlEncoder.EstimateDeviceBytes(_mmproj));
+    }
+
+    /// <summary>After a trim that frees the driver something, the next trim evicts only the shortfall that is left (at least the minimum step),
+    /// not a doubled step: a margin on the target costs a small trim, not the cache.</summary>
+    [Fact]
+    public void ReclaimDriverRoom_AfterATrimThatGivesSome_EvictsOnlyTheShortfall()
+    {
+        FakeCache cache = new(resident: 13 * Gib, driverFree: 1 * Gib + 200 * Mib, freesAt: long.MaxValue);
+
+        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 1 * Gib + 900 * Mib, firstTrim: 650 * Mib);
+
+        Assert.Equal(2, reclaim.Trims);
+        Assert.Equal(714 * Mib, reclaim.GaveBytes);
+        Assert.True(reclaim.FreeBytes >= 1 * Gib + 900 * Mib);
     }
 
     /// <summary>The first trim frees the driver what it evicted, so the loop stops after one trim.</summary>
@@ -78,7 +93,7 @@ public sealed class Qwen4ImageTowerTests : IDisposable
     }
 
     /// <summary>The driver frees nothing until the cache is down to a quarter (the evicted blocks share memory with resident experts): the loop
-    /// doubles its target each trim and stops at the first trim after which the driver reports the room.</summary>
+    /// doubles its step while the driver frees nothing, and stops at the first trim after which the driver reports the room.</summary>
     [Fact]
     public void ReclaimDriverRoom_EvictsPastTheShortfall_UntilTheDriverReportsRoom()
     {
