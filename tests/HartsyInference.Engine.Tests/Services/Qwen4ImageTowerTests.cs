@@ -50,8 +50,8 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.False(Qwen4ImageTower.Keeps(TextPlacementPlanner.ReserveBytes + Gib, Gib + 1));
     }
 
-    /// <summary>The weights the driver must hold are the uploaded tensors at their device size: more than none, and less than the estimate, which
-    /// adds the activations.</summary>
+    /// <summary>The tower's device weights are the uploaded tensors at their device size, whichever pool holds them: more than none, and less than
+    /// the estimate, which adds the activations.</summary>
     [Fact]
     public void WeightBytes_CountsTheUploadedTensorsOnly()
     {
