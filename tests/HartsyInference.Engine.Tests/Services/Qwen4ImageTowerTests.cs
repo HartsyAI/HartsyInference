@@ -267,7 +267,8 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Same(stage0, tower.ResidentOn);
     }
 
-    /// <summary>The holes a streamed upload can take are the pool's reserved bytes it is not using; a backend that does not report the pool has none.</summary>
+    /// <summary>The holes a streamed upload can take are the pool's reserved bytes it is not using; a backend that does not report the pool has
+    /// none.</summary>
     [Fact]
     public void PoolHoles_AreTheReservedBytesThePoolIsNotUsing()
     {
@@ -334,7 +335,8 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         return rgb;
     }
 
-    /// <summary>A streaming weight cache that records what a streamed upload queued, awaited, evicted and drained, and fails an upload once asked.</summary>
+    /// <summary>A streaming weight cache that records what a streamed upload queued, awaited, evicted and drained, and fails an upload once
+    /// asked.</summary>
     public sealed class FakeStreamingCache : IStreamingWeightCache
     {
         public List<Tensor> Uploaded { get; } = [];
