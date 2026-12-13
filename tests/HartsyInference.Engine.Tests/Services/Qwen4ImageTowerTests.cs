@@ -168,35 +168,37 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Same(stage0, tower.ResidentOn);
     }
 
-    /// <summary>A streamed upload that runs out of memory is released, and the retry trims the expert cache by the driver's shortfall: the
-    /// weights plus the measured overhead, less the driver's free memory, at least the floor, no pool holes counted. The upload then runs once
-    /// more and succeeds.</summary>
+    /// <summary>A streamed upload that runs out of memory is released, and the retry reserves the shortfall from the expert cache's budget (the
+    /// weights plus the measured overhead, less the driver's free memory, at least the floor) and trims to it. The upload then runs once more
+    /// and succeeds, and the tower stays resident on the reserved room.</summary>
     [Fact]
-    public void StreamedUpload_OutOfMemory_RetriesOnceAfterTheShortfallTrim()
+    public void StreamedUpload_OutOfMemory_RetriesOnceAfterTheShortfallReserve()
     {
         const long free = 100 * Mib;
-        Assert.True(Qwen3VlEncoder.EstimateDeviceBytes(_mmproj) < free, "the first attempt must not trim, so the retry is the only trim");
+        Assert.True(Qwen3VlEncoder.EstimateDeviceBytes(_mmproj) < free, "the first attempt must not reserve, so the retry is the only reserve");
         (int count, long weights) = WeightFootprint();
         using IBackend target = new CpuBackend();
         IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
         guard.Streaming = new FakeStreamingCache { OutOfMemoryAttempts = 1 };
         using SeededExperts experts = new();
-        long before = experts.Cache.ResidentBytes;
+        long budget = experts.Cache.BudgetBytes, resident = experts.Cache.ResidentBytes;
         using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
 
         tower.Encode(Image(), 8, 8);
 
-        long expectedTrim = Math.Max(Qwen4ImageTower.MinRetryTrimBytes, weights + Qwen4ImageTower.UploadOverheadBytes - free);
-        long gave = before - experts.Cache.ResidentBytes;
-        Assert.True(gave >= expectedTrim, $"the retry asked for {expectedTrim >> 20} MB and the cache gave {gave >> 20} MB");
+        long expectedReserve = Math.Max(Qwen4ImageTower.MinRetryTrimBytes, weights + Qwen4ImageTower.UploadOverheadBytes - free);
+        Assert.Equal(budget - expectedReserve, experts.Cache.BudgetBytes);
+        Assert.True(experts.Cache.ResidentBytes <= experts.Cache.BudgetBytes, "the cache gave back down to the lowered budget");
+        Assert.True(resident - experts.Cache.ResidentBytes >= expectedReserve, "the cache gave back the reserve");
         Assert.Equal(1, guard.Streaming!.Awaited);
         // The failed attempt's three tensors, then every tensor of the retry.
         Assert.Equal(3 + count, guard.Streaming.Uploaded.Count);
         Assert.NotEmpty(guard.Streaming.Evicted);
+        Assert.Same(stage0, tower.ResidentOn);
     }
 
     /// <summary>When the retry runs out of memory too, the image is refused by name with the driver's free memory and the cached experts, and the
-    /// tower is released.</summary>
+    /// tower is released with the budget it reserved returned.</summary>
     [Fact]
     public void StreamedUpload_OutOfMemoryTwice_IsRefusedByName()
     {
@@ -205,6 +207,7 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
         guard.Streaming = new FakeStreamingCache { OutOfMemoryAttempts = 2 };
         using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
         using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
 
         NotSupportedException ex = Assert.Throws<NotSupportedException>(() => tower.Encode(Image(), 8, 8));
@@ -214,6 +217,102 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Contains("ran out of memory too", ex.Message);
         Assert.Null(tower.ResidentOn);
         Assert.NotEmpty(guard.Streaming!.Evicted);
+        Assert.Equal(budget, experts.Cache.BudgetBytes);
+    }
+
+    /// <summary>On a streaming device without room, the tower reserves its room once: the expert cache's budget comes down by what the tower needs,
+    /// its weights are uploaded, and the tower stays resident.</summary>
+    [Fact]
+    public void StreamedPressure_LowersTheBudgetOnce_AndTheTowerStaysResident()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        const long free = Mib / 2;
+        Assert.True(need > free, "the device must lack room for the tower");
+        (int count, _) = WeightFootprint();
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Equal(budget - need, experts.Cache.BudgetBytes);
+        Assert.True(experts.Cache.ResidentBytes <= experts.Cache.BudgetBytes);
+        Assert.Equal(count, guard.Streaming.Uploaded.Count);
+        Assert.Equal(1, guard.Streaming.Awaited);
+        Assert.Empty(guard.Streaming.Evicted);
+        Assert.Same(stage0, tower.ResidentOn);
+    }
+
+    /// <summary>The next image on the same device does no upload and no trim, since the tower is resident. The cache then refills past its budget
+    /// only as far as the lowered budget allows, so it never grows back into the tower's room.</summary>
+    [Fact]
+    public void SecondImage_NeedsNoUploadOrTrim_AndTheRefillStaysWithinTheLoweredBudget()
+    {
+        const long free = Mib / 2;
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+        tower.Encode(Image(), 8, 8);
+        long budget = experts.Cache.BudgetBytes;
+        int uploaded = guard.Streaming!.Uploaded.Count, awaited = guard.Streaming.Awaited;
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Equal(budget, experts.Cache.BudgetBytes);
+        Assert.Equal(uploaded, guard.Streaming.Uploaded.Count);
+        Assert.Equal(awaited, guard.Streaming.Awaited);
+        Assert.Empty(guard.Streaming.Evicted);
+        Assert.Same(stage0, tower.ResidentOn);
+
+        experts.Offload.Seed([(8, 64), (9, 64)], 64);
+
+        Assert.True(experts.Cache.ResidentBytes <= budget, "the refill stayed within the lowered budget");
+    }
+
+    /// <summary>A device with room for the tower needs no reserve: the cache's budget is left alone, and the tower stays while the reserve is free
+    /// beside it, so the next image needs no upload.</summary>
+    [Fact]
+    public void NoPressure_LeavesTheCacheBudgetAlone()
+    {
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, 20 * Gib, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+
+        tower.Encode(Image(), 8, 8);
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Equal(budget, experts.Cache.BudgetBytes);
+        Assert.Equal(1, guard.Streaming!.Awaited);
+        Assert.Same(stage0, tower.ResidentOn);
+    }
+
+    /// <summary>Unloading the tower returns the budget it reserved, so the cache may grow back to its planned size, and the tower's tensors are
+    /// evicted.</summary>
+    [Fact]
+    public void Unload_ReturnsTheReservedBudget()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, Mib / 2, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+        tower.Encode(Image(), 8, 8);
+        Assert.Equal(budget - need, experts.Cache.BudgetBytes);
+
+        tower.Dispose();
+
+        Assert.Equal(budget, experts.Cache.BudgetBytes);
+        Assert.All(guard.Streaming!.Uploaded, weight => Assert.Contains(weight, guard.Streaming.Evicted));
     }
 
     /// <summary>The holes a streamed upload can take are the pool's reserved bytes it is not using; a backend that does not report the pool has
@@ -331,8 +430,9 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         return Qwen4ImageTower.WeightFootprint(encoder.DeviceWeights);
     }
 
-    /// <summary>An expert offload whose cache holds 128 shape-only experts (two layers of 64), so the cache has resident bytes for a trim to give
-    /// back. The fake cache never reads the bytes, so the tensors are never allocated.</summary>
+    /// <summary>An expert offload whose cache holds 512 shape-only experts (eight layers of 64, about 0.9 GB) and is full at its budget, the state a
+    /// long-running cache is in, so a reserve has resident bytes to give back. Two more layers are registered for the tests that refill past the
+    /// budget. The fake cache never reads the bytes, so the tensors are never allocated.</summary>
     private sealed class SeededExperts : IDisposable
     {
         private readonly List<Tensor> _tensors = [];
@@ -342,8 +442,9 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         {
             Cache = new FakeExpertCache(1L << 30);
             Offload = new MoeExpertOffload(Cache, new NullHostRunner(), new DecayedLfuHysteresisPolicy(0.99, 0.25));
-            for (int layer = 0; layer < 2; layer++) Offload.RegisterLayer(layer, 64, Resolve);
-            Offload.Seed([(0, 64), (1, 64)], 64);
+            for (int layer = 0; layer < 10; layer++) Offload.RegisterLayer(layer, 64, Resolve);
+            Offload.Seed([(0, 64), (1, 64), (2, 64), (3, 64), (4, 64), (5, 64), (6, 64), (7, 64)], 64);
+            Cache.SetBudget(Cache.ResidentBytes);
         }
 
         public FakeExpertCache Cache { get; }

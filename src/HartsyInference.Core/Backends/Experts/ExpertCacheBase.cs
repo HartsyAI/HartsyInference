@@ -69,7 +69,20 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     }
 
     /// <inheritdoc/>
-    public long BudgetBytes { get; }
+    public long BudgetBytes { get; private set; }
+
+    /// <summary>Sets the byte budget the cache stays within from now on. Lowering it evicts nothing: <see cref="Trim"/> gives the bytes back, and
+    /// refills after it stay within the new budget.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="budgetBytes"/> is zero or negative.</exception>
+    public void SetBudget(long budgetBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budgetBytes);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            BudgetBytes = budgetBytes;
+        }
+    }
 
     /// <inheritdoc/>
     /// <summary>Bytes of the resident experts, without the pass over every entry <see cref="Stats"/> makes.</summary>

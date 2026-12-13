@@ -12,10 +12,11 @@ namespace HartsyInference.Engine.Services;
 /// <summary>
 /// A qwen4exp model's Qwen3-VL mmproj tower, loaded on the first image instead of with the model, so a text-only load plans, places and
 /// sizes its expert caches exactly as it would without the sidecar. Each image is encoded on the device with room at that moment (the
-/// stage-0 card first, where the rows are spliced), and the tower stays there only while the device keeps the planner's reserve
-/// (<see cref="TextPlacementPlanner.ReserveBytes"/>) free beside it. When no device has room, an expert cache on one of them gives the
-/// bytes back through <see cref="Core.Backends.Experts.ExpertCacheBase.Trim"/> for the encode, and the tower is freed right after it, so
-/// the cache refills within its unchanged budget. Not thread-safe: the caller holds the slot lock.
+/// stage-0 card first, where the rows are spliced). On a streaming backend (CUDA) without room, the tower reserves its room once: the
+/// expert cache's budget is lowered by what the tower needs and trimmed to it, the weights are uploaded, and the tower stays resident, so
+/// later images need neither an upload nor a trim. The cache's refills stay within the lowered budget, so they never grow back into that
+/// room. A tower that fits without a trim stays only while the planner's reserve (<see cref="TextPlacementPlanner.ReserveBytes"/>) stays free
+/// beside it. Any other backend trims the cache for one encode and frees the tower after it. Not thread-safe: the caller holds the slot lock.
 /// </summary>
 internal sealed class Qwen4ImageTower : IDisposable
 {
@@ -24,14 +25,15 @@ internal sealed class Qwen4ImageTower : IDisposable
     private Device? _resident;
     private long _needBytes = -1;
     private long _weightBytes = -1;
+    private long _reservedBytes;
     private int _weightCount, _disposed;
 
-    /// <summary>What a streamed tower upload takes beyond its weights' bytes: 159 MB, measured on the A40 as the driver's free memory the persistent
-    /// upload used beyond the weights. The retry trims the expert cache by this much on top of the weights.</summary>
+    /// <summary>What a streamed tower upload takes beyond its weights' bytes: 159 MB, measured on the A40. The retry adds it to the weights when it
+    /// sizes its reservation. A heuristic: whether the upload then fits depends on the pool's layout, not on this size.</summary>
     internal const long UploadOverheadBytes = 160L << 20;
 
-    /// <summary>The smallest step the retry's expert trim evicts: a trim frees the driver little for a while, so the step stays this size
-    /// at least.</summary>
+    /// <summary>The smallest reservation the retry takes from the expert cache's budget. A heuristic, like
+    /// <see cref="UploadOverheadBytes"/>.</summary>
     internal const long MinRetryTrimBytes = 128L << 20;
 
     /// <param name="mmprojPath">The Qwen3-VL sidecar.</param>
@@ -70,7 +72,9 @@ internal sealed class Qwen4ImageTower : IDisposable
         if (_needBytes < 0) _needBytes = Qwen3VlEncoder.EstimateDeviceBytes(MmprojPath, Qwen3VlEncoder.DefaultMaxPixels);
         if (_weightBytes < 0) (_weightCount, _weightBytes) = WeightFootprint(_encoder.DeviceWeights);
         using Tensor px = _encoder.PreprocessImage(rgb, width, height, Qwen3VlEncoder.DefaultMaxPixels);
+        bool resident = _resident is not null;
         (Device device, bool trimmed) = _resident is { } kept ? (kept, false) : Place();
+        if (!device.Backend.Device.IsCpu) LogEncoding(device, resident ? "with the tower resident" : "after its upload");
         Qwen4ImageFeatures features;
         try
         {
@@ -147,7 +151,8 @@ internal sealed class Qwen4ImageTower : IDisposable
         _encoder = null;
     }
 
-    /// <summary>Picks the device by its free memory now and uploads the tower there, trimming an expert cache first when that is the only room.</summary>
+    /// <summary>Picks the device by its free memory now and uploads the tower there, reserving the room from an expert cache first when that is the
+    /// only room.</summary>
     private (Device Device, bool Trimmed) Place()
     {
         if (_devices[0].Backend.Device.IsCpu) return (_devices[0], false);
@@ -163,14 +168,15 @@ internal sealed class Qwen4ImageTower : IDisposable
         Choice choice = Choose(free, cached, _needBytes);
         if (choice.Device < 0) throw new NotSupportedException(NoRoomMessage(_needBytes, names, free, cached));
         Device device = _devices[choice.Device];
-        // A backend with a streaming cache (CUDA) uploads the tower from its stream-ordered pool, beside the holes an expert trim leaves. Any other
-        // backend trims the cache once and uploads the tower persistently, as it always has.
+        // A backend with a streaming cache (CUDA) reserves the tower's room from its expert cache once and keeps the tower. Any other backend
+        // trims the cache for this encode and uploads the tower persistently, as it always has.
         IStreamingWeightCache? streaming = device.Backend.StreamingCache;
-        if (choice.TrimBytes > 0)
+        bool trimmed = choice.TrimBytes > 0;
+        if (trimmed)
         {
-            Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
             if (streaming is null)
             {
+                Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
                 long gave = cache.Trim(Math.Max(0, cache.ResidentBytes - choice.TrimBytes));
                 // The evicted experts went back to the stream-ordered pool; the tower's weights are allocated outside it. The trim returns only
                 // pool blocks no cached expert still shares, so the driver's free bytes can stay where they were: on an A40 held to 20 GiB free
@@ -182,10 +188,9 @@ internal sealed class Qwen4ImageTower : IDisposable
             }
             else
             {
-                free[choice.Device] = TrimForStreamedUpload(device, cache, choice.TrimBytes, names[choice.Device]);
+                ReserveRoom(device, _needBytes, names[choice.Device], $"No device has {_needBytes >> 20} MB free, so the tower reserves its room");
             }
         }
-        Logs.Info($"[Qwen4ImageTower] Encoding on {names[choice.Device]} ({free[choice.Device] >> 20} MB free, the tower needs {_needBytes >> 20} MB).");
         try
         {
             if (streaming is null) device.Backend.PreloadWeights(_encoder!.DeviceWeights);
@@ -196,28 +201,39 @@ internal sealed class Qwen4ImageTower : IDisposable
             Release(device, "the upload failed");
             throw;
         }
-        return (device, choice.TrimBytes > 0);
+        return (device, trimmed);
     }
 
-    /// <summary>On a streaming backend the trim gives the pool the holes the streamed upload and the activations need: the shortfall of the pool's
-    /// holes against <paramref name="trimBytes"/>, evicted once. The evicted experts' frees are queued on the compute stream, and the pool counts
-    /// them as used until they run, so the backend is synced before the pool is read. The pool is not trimmed, so the holes stay for the upload.
-    /// Returns the driver's free bytes after the trim.</summary>
-    private long TrimForStreamedUpload(Device device, Core.Backends.Experts.ExpertCacheBase cache, long trimBytes, string name)
+    /// <summary>Lowers the expert cache's budget by <paramref name="bytes"/>, never below the planner's minimum (or the budget it already has, when
+    /// that is smaller), and trims the cache to the new budget: the room the tower and its activations take. The cache's refills stay within the
+    /// lowered budget, so they never grow back into that room. The reduction is recorded, and <see cref="RestoreReserve"/> returns it when the
+    /// tower is released.</summary>
+    private void ReserveRoom(Device device, long bytes, string name, string why)
     {
-        DeviceMemoryUsage before = device.Backend.GetDeviceMemoryUsage();
-        long holesShort = Math.Max(0, trimBytes - PoolHoles(before));
-        long gave = holesShort > 0 ? cache.Trim(Math.Max(0, cache.ResidentBytes - holesShort)) : 0;
+        Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
+        long budget = cache.BudgetBytes;
+        long lowered = Math.Max(Math.Min(budget, TextPlacementPlanner.MinExpertBudgetBytes), budget - bytes);
+        long reserved = budget - lowered;
+        cache.SetBudget(lowered);
+        long gave = cache.Trim(lowered);
+        _reservedBytes += reserved;
         device.Backend.Sync();
         DeviceMemoryUsage after = device.Backend.GetDeviceMemoryUsage();
-        Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {name} gave back {gave >> 20} MB for the encode "
-            + $"(its budget is unchanged and it refills after). Pool before the evictions: {before.Describe()}. After: {after.Describe()}.");
-        return Math.Max(0, after.FreeBytes);
+        Logs.Info($"[Qwen4ImageTower] {why} on {name}: the expert cache's budget comes down from {budget >> 20} MB to {lowered >> 20} MB "
+            + $"({reserved >> 20} MB reserved for the tower), and the cache gave back {gave >> 20} MB. After: {after.Describe()}.");
     }
 
-    /// <summary>Uploads the tower through the streaming cache, from the stream-ordered pool, and logs the driver's free memory across it. The first
-    /// attempt counts the pool's holes, as the trim before it did. When it runs out of memory it is released, and the retry trims the expert cache
-    /// by the driver's shortfall with no holes counted, then uploads once more; a second failure refuses by name.</summary>
+    /// <summary>Returns the budget <see cref="ReserveRoom"/> took from the device's expert cache. The cache refills up to the restored budget on its
+    /// next use.</summary>
+    private void RestoreReserve(Device device)
+    {
+        if (_reservedBytes == 0) return;
+        if (device.Offload is { } offload) offload.CacheBase.SetBudget(offload.CacheBase.BudgetBytes + _reservedBytes);
+        _reservedBytes = 0;
+    }
+
+    /// <summary>Uploads the tower through the streaming cache, from the stream-ordered pool, and logs the driver's free memory across it. When the
+    /// upload runs out of memory it is released, and <see cref="RetryStreamedUpload"/> reserves more room and uploads once more.</summary>
     private void UploadStreamed(Device device, IStreamingWeightCache streaming, string name)
     {
         DeviceMemoryUsage firstUsage = device.Backend.GetDeviceMemoryUsage();
@@ -238,27 +254,21 @@ internal sealed class Qwen4ImageTower : IDisposable
         }
     }
 
-    /// <summary>The retry after a streamed upload ran out of memory: the expert cache gives back the driver's shortfall, the weights plus
-    /// <see cref="UploadOverheadBytes"/> less the driver's free memory now, at least <see cref="MinRetryTrimBytes"/>, with no pool holes
-    /// counted. The pool is drained after the trim, and the upload runs once more. A second failure, or a device with no expert cache to trim,
-    /// refuses by name.</summary>
+    /// <summary>The retry after a streamed upload ran out of memory: the expert cache's budget comes down by the shortfall, the weights plus
+    /// <see cref="UploadOverheadBytes"/> less the driver's free memory now, and at least <see cref="MinRetryTrimBytes"/>. The pool is drained after
+    /// the trim, and the upload runs once more. A second failure, or a device with no expert cache to reserve from, refuses by name.</summary>
     private void RetryStreamedUpload(Device device, IStreamingWeightCache streaming, string name)
     {
-        Core.Backends.Experts.ExpertCacheBase? cache = device.Offload?.CacheBase;
         long freeAfterRelease = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
-        if (cache is null)
+        if (device.Offload is null)
             throw new NotSupportedException(NoRoomMessage(_needBytes, [name], [freeAfterRelease], [0L])
                 + " The upload ran out of memory, and this device has no expert cache to give back.");
-        long trim = Math.Max(MinRetryTrimBytes, _weightBytes + UploadOverheadBytes - freeAfterRelease);
-        long cachedBefore = cache.ResidentBytes;
-        long gave = cache.Trim(Math.Max(0, cachedBefore - trim));
+        long shortfall = Math.Max(MinRetryTrimBytes, _weightBytes + UploadOverheadBytes - freeAfterRelease);
+        ReserveRoom(device, shortfall, name,
+            $"The retry, with {freeAfterRelease >> 20} MB driver free after the release, reserves {shortfall >> 20} MB");
         streaming.DrainAndReleasePool();
         long freeNow = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
-        long cachedNow = cache.ResidentBytes;
-        Logs.Info($"[Qwen4ImageTower] Retry on {name}: {freeAfterRelease >> 20} MB driver free after the release; the expert cache gave back "
-            + $"{gave >> 20} MB of a {trim >> 20} MB trim (the weights plus {UploadOverheadBytes >> 20} MB less the driver's free memory, at least "
-            + $"{MinRetryTrimBytes >> 20} MB; no pool holes counted). After the trim and the pool drain: {freeNow >> 20} MB driver free, "
-            + $"{cachedNow >> 20} MB of experts cached.");
+        long cachedNow = device.Offload.CacheBase.ResidentBytes;
         try
         {
             streaming.AwaitWeights(streaming.BeginUploadAsync(_encoder!.DeviceWeights));
@@ -280,29 +290,45 @@ internal sealed class Qwen4ImageTower : IDisposable
             + $"the driver's free memory went {Math.Max(0, freeBefore) >> 20} → {freeAfter >> 20} MB.");
     }
 
-    /// <summary>Keeps the tower on the device when the reserve stays free beside it and no cache gave room for it; frees it otherwise.</summary>
+    /// <summary>Logs one image's device state: the driver's free memory, the pool, the weights and activations, and the expert cache's bytes
+    /// against its budget.</summary>
+    private void LogEncoding(Device device, string how)
+    {
+        string cache = device.Offload is { } offload
+            ? $"; the expert cache holds {offload.CacheBase.ResidentBytes >> 20} MB of a {offload.CacheBase.BudgetBytes >> 20} MB budget"
+            : string.Empty;
+        Logs.Info($"[Qwen4ImageTower] Encoding on {device.Backend.Device} {how}: {device.Backend.GetDeviceMemoryUsage().Describe()}{cache}.");
+    }
+
+    /// <summary>Keeps the tower on the device when it reserved its room from the expert cache, or when the reserve stays free beside it and no
+    /// cache gave room for it; frees it otherwise.</summary>
     private void AfterEncode(Device device, bool trimmed)
     {
         if (device.Backend.Device.IsCpu) return;
         device.Backend.TrimMemoryPool();
         long free = device.Backend.GetDeviceMemoryUsage().FreeBytes;
         long growth = device.Offload is { } offload ? Math.Max(0, offload.CacheBase.BudgetBytes - offload.CacheBase.ResidentBytes) : 0;
-        if (!trimmed && Keeps(free, growth))
+        if (_reservedBytes > 0 || (!trimmed && Keeps(free, growth)))
         {
             _resident = device;
+            string reserve = _reservedBytes > 0 ? $", and {_reservedBytes >> 20} MB of its budget reserved for it" : string.Empty;
             Logs.Info($"[Qwen4ImageTower] The tower stays on {device.Backend.Device}: {free >> 20} MB free with it loaded, "
-                + $"{growth >> 20} MB of that kept for the expert cache.");
+                + $"{growth >> 20} MB of that kept for the expert cache{reserve}.");
             return;
         }
         Release(device, trimmed ? "an expert cache gave room for it"
             : $"{free >> 20} MB free with it loaded leaves less than the {TextPlacementPlanner.ReserveBytes >> 20} MB reserve beside {growth >> 20} MB of expert cache growth");
     }
 
-    /// <summary>Frees the tower's device copies on <paramref name="device"/>.</summary>
+    /// <summary>Frees the tower's device copies on <paramref name="device"/> and returns any budget it reserved.</summary>
     private void Release(Device device, string why)
     {
         _resident = null;
-        if (device.Backend.Device.IsCpu || _encoder is null) return;
+        if (device.Backend.Device.IsCpu || _encoder is null)
+        {
+            RestoreReserve(device);
+            return;
+        }
         if (device.Backend.StreamingCache is { } streaming)
         {
             // The streamed tower's tensors are pool allocations: EvictAsync frees them on the compute stream, and DrainAndReleasePool waits for
@@ -315,6 +341,7 @@ internal sealed class Qwen4ImageTower : IDisposable
             device.Backend.FreeWeights(_encoder.DeviceWeights);
             device.Backend.TrimMemoryPool();
         }
+        RestoreReserve(device);
         Logs.Info($"[Qwen4ImageTower] Freed the tower on {device.Backend.Device}: {why}.");
     }
 
