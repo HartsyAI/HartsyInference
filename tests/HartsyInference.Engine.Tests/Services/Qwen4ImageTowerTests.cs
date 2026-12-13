@@ -64,17 +64,17 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.True(weights < Qwen3VlEncoder.EstimateDeviceBytes(_mmproj));
     }
 
-    /// <summary>After a trim that frees the driver something, the next trim evicts only the shortfall that is left (at least the minimum step),
-    /// not a doubled step: a margin on the target costs a small trim, not the cache.</summary>
+    /// <summary>A small shortfall after the first trim costs one minimum step, not a doubled one: a margin on the target does not evict
+    /// the cache.</summary>
     [Fact]
-    public void ReclaimDriverRoom_AfterATrimThatGivesSome_EvictsOnlyTheShortfall()
+    public void ReclaimDriverRoom_ASmallShortfall_CostsOneMinimumStep()
     {
         FakeCache cache = new(resident: 13 * Gib, driverFree: 1 * Gib + 200 * Mib, freesAt: long.MaxValue);
 
         Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 1 * Gib + 900 * Mib, firstTrim: 650 * Mib);
 
         Assert.Equal(2, reclaim.Trims);
-        Assert.Equal(714 * Mib, reclaim.GaveBytes);
+        Assert.Equal(650 * Mib + Qwen4ImageTower.MinReclaimStepBytes, reclaim.GaveBytes);
         Assert.True(reclaim.FreeBytes >= 1 * Gib + 900 * Mib);
     }
 
@@ -92,23 +92,25 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Equal(1, cache.TrimPoolCalls);
     }
 
-    /// <summary>The driver frees nothing until the cache is down to a quarter (the evicted blocks share memory with resident experts): the loop
-    /// doubles its step while the driver frees nothing, and stops at the first trim after which the driver reports the room.</summary>
+    /// <summary>The driver frees nothing until the cache is down to a quarter (the evicted blocks share memory with resident experts). Each trim
+    /// evicts the shortfall the driver still reports, so the loop stops at the trim that crosses the quarter, and the eviction overshoots that
+    /// point by at most one shortfall.</summary>
     [Fact]
     public void ReclaimDriverRoom_EvictsPastTheShortfall_UntilTheDriverReportsRoom()
     {
-        long start = 13 * Gib;
-        FakeCache cache = new(resident: start, driverFree: 1 * Gib + 200 * Mib, freesAt: start / 4);
+        long start = 13 * Gib, freesAt = start / 4, baseFree = 1 * Gib + 200 * Mib, need = 2 * Gib + 500 * Mib;
+        FakeCache cache = new(resident: start, driverFree: baseFree, freesAt: freesAt);
 
-        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: 2 * Gib + 500 * Mib, firstTrim: 650 * Mib);
+        Qwen4ImageTower.Reclaim reclaim = cache.Reclaim(need: need, firstTrim: 650 * Mib);
 
-        Assert.True(reclaim.FreeBytes >= 2 * Gib + 500 * Mib);
+        Assert.True(reclaim.FreeBytes >= need);
         Assert.True(reclaim.Trims > 1);
+        Assert.True(cache.Resident <= freesAt);
         Assert.Equal(start - cache.Resident, reclaim.GaveBytes);
-        Assert.True(cache.Resident <= start / 4);
         Assert.Equal(reclaim.Trims, cache.TrimPoolCalls);
-        // Each trim only doubles the step, so the loop reaches a quarter of the cache in a handful of trims.
-        Assert.True(reclaim.Trims <= 6, $"took {reclaim.Trims} trims");
+        // The crossing trim is the last one; before it, each trim evicted the shortfall (need - baseFree) and the driver reported nothing.
+        long crossing = start - freesAt, shortfall = need - baseFree;
+        Assert.True(reclaim.GaveBytes <= 650 * Mib + crossing + shortfall, $"evicted {reclaim.GaveBytes >> 20} MB");
     }
 
     /// <summary>When no amount of eviction gives the driver room, the loop evicts the whole cache and reports the free bytes it has,

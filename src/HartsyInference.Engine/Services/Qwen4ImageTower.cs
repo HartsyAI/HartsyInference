@@ -29,13 +29,12 @@ internal sealed class Qwen4ImageTower : IDisposable
     /// falls back to zero-workspace plans when the driver has no room, so the eviction aims at the weights plus this.</summary>
     internal const long WorkspaceHeadroomBytes = 64L << 20;
 
-    /// <summary>What the upload takes beyond the weights' bytes. On the A40 the second upload in one process had 1,795 MB taken before its 5 MB
-    /// request failed (free 1,798 MB before it), so the overhead is at least about 98 MB over the 1,703 MB estimate; the headroom sits above that.
-    /// <see cref="Place"/> logs the measured overhead after each upload.</summary>
-    internal const long UploadHeadroomBytes = 128L << 20;
+    /// <summary>What the upload takes beyond the weights' bytes: 159 MB on the A40 (440 tensors, 1,690 MB of weights; the driver's free memory
+    /// went 3,658 → 1,808 MB, logged by <see cref="Place"/> after each upload).</summary>
+    internal const long UploadHeadroomBytes = 160L << 20;
 
-    /// <summary>The smallest step a reclaim trim evicts once the driver has shown it frees something: the workspace's size.</summary>
-    internal const long MinReclaimStepBytes = 64L << 20;
+    /// <summary>The smallest step a reclaim trim evicts: a trim frees the driver nothing for a while, so steps stay this size at least.</summary>
+    internal const long MinReclaimStepBytes = 128L << 20;
 
     /// <param name="mmprojPath">The Qwen3-VL sidecar.</param>
     /// <param name="devices">Where the tower may run, the stage-0 backend first, each once, with the expert offload on it when there is one.</param>
@@ -128,11 +127,12 @@ internal sealed class Qwen4ImageTower : IDisposable
 
     /// <summary>
     /// Evicts from an expert cache until the driver reports <paramref name="needBytes"/> free. The first trim targets the shortfall
-    /// (<paramref name="firstTrimBytes"/>). The driver is read after every trim, so the loop stops as soon as the room is there. A trim that
-    /// freed the driver something is followed by one for the shortfall that is left (at least <see cref="MinReclaimStepBytes"/>), so a margin
-    /// costs a small trim; a trim that freed nothing doubles the step, since the pool still holds those blocks. The loop also stops when the cache
-    /// has nothing left it can evict (pinned experts stay), and then the caller decides whether the room is enough. <paramref name="trimTo"/>
-    /// evicts until the cache holds at most the target and returns the bytes evicted.
+    /// (<paramref name="firstTrimBytes"/>); each later one evicts the shortfall the driver still reports, at least <see cref="MinReclaimStepBytes"/>.
+    /// The driver is read after every trim, so the loop stops as soon as the room is there. The blocks a trim evicts reach the driver only once a
+    /// whole pool block is free, so a trim can free nothing for a while; a step that covers the shortfall overshoots the room by at most one
+    /// shortfall, where a doubled step overshot by as much as the eviction so far. Each trim is logged with the driver's reading.
+    /// The loop also stops when the cache has nothing left it can evict (pinned experts stay); the caller then decides whether the room is enough.
+    /// <paramref name="trimTo"/> evicts until the cache holds at most the target and returns the bytes evicted.
     /// </summary>
     internal static Reclaim ReclaimDriverRoom(long needBytes, long firstTrimBytes, Func<long> residentBytes, Func<long, long> trimTo,
         Action trimPool, Func<long> freeBytes)
@@ -147,8 +147,10 @@ internal sealed class Qwen4ImageTower : IDisposable
             trims++;
             trimPool();
             free = Math.Max(0, freeBytes());
+            Logs.Info($"[Qwen4ImageTower] Reclaim trim {trims}: evicted {evicted >> 20} MB ({gave >> 20} MB in all); the driver's free memory "
+                + $"{freeBefore >> 20} → {free >> 20} MB, needs {needBytes >> 20} MB.");
             if (free >= needBytes || evicted == 0 || residentBytes() == 0) return new Reclaim(gave, free, trims);
-            step = free > freeBefore ? Math.Max(MinReclaimStepBytes, needBytes - free) : step * 2;
+            step = Math.Max(MinReclaimStepBytes, needBytes - free);
         }
     }
 

@@ -307,7 +307,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
     /// <summary>Two images in one process, each in its own request, then a text turn: the tower loads, frees and loads again. That is the case that
     /// failed on main (the second upload found 1,798 MB free and failed). <c>QWEN4_IMAGE2</c> is the second PNG, the first again when unset;
-    /// with <c>QWEN4_IMAGE_EXPECT</c> both image replies must contain that text. Its log lines give each load's evictions and upload.</summary>
+    /// with <c>QWEN4_IMAGE_EXPECT</c> the first reply must contain that text, and the second reply <c>QWEN4_IMAGE2_EXPECT</c> (or that text when
+    /// unset). Its log lines give each load's evictions and upload.</summary>
     [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_IMAGE")]
     public async Task ImageChat_TwoImagesInOneProcess_ThenText()
     {
@@ -325,9 +326,12 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
             else
             {
-                string? expect = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
+                string? expectFirst = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
+                // The second image has its own expected text when it is a different picture; otherwise the first's applies to it too.
+                string? expectSecond = Environment.GetEnvironmentVariable("QWEN4_IMAGE2_EXPECT") ?? expectFirst;
                 foreach ((int turn, string path) in new[] { (1, firstPath), (2, secondPath) })
                 {
+                    string? expect = turn == 1 ? expectFirst : expectSecond;
                     DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(path));
                     ImageData image = new() { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
                     TextMessage question = new()
