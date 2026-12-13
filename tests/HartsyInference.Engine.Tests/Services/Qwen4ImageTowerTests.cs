@@ -425,6 +425,146 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.True(guard.Trims >= 1);
     }
 
+    /// <summary>The reservation recomputes the expert offload's host-copy cap once the budget is lowered, and the release recomputes it once the
+    /// budget is back, so the cap always follows the budget the cache holds.</summary>
+    [Fact]
+    public void HostCopyCap_IsRecomputed_WhenTheReservationLowersTheBudget_AndWhenItIsReleased()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, Mib / 2, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        DateTime now = Start;
+        List<long> budgetsAtRefresh = [];
+        using Qwen4ImageTower tower = new(_mmproj,
+            [new Qwen4ImageTower.Device(stage0, experts.Offload, () => budgetsAtRefresh.Add(experts.Cache.BudgetBytes))], () => now);
+
+        tower.Encode(Image(), 8, 8);
+        Assert.Equal(new[] { budget - need }, budgetsAtRefresh);
+
+        now = now.Add(Qwen4ImageTower.IdleReleaseAfter);
+        Assert.True(tower.ReleaseIfIdle());
+        Assert.Equal(new[] { budget - need, budget }, budgetsAtRefresh);
+    }
+
+    /// <summary>A text request after the quiet period frees the reserved tower: its tensors are evicted, the budget and the cap return, and the cache
+    /// may refill. Before the quiet period ends, the reservation stays.</summary>
+    [Fact]
+    public void IdleRelease_AfterTheQuietPeriod_FreesTheTower_AndRestoresTheBudget()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, Mib / 2, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        DateTime now = Start;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)], () => now);
+        tower.Encode(Image(), 8, 8);
+
+        now = now.Add(Qwen4ImageTower.IdleReleaseAfter - TimeSpan.FromSeconds(1));
+        Assert.False(tower.ReleaseIfIdle());
+        Assert.Equal(budget - need, experts.Cache.BudgetBytes);
+        Assert.Same(stage0, tower.ResidentOn);
+
+        now = now.AddSeconds(1);
+        Assert.True(tower.ReleaseIfIdle());
+        Assert.Equal(budget, experts.Cache.BudgetBytes);
+        Assert.Null(tower.ResidentOn);
+        Assert.All(guard.Streaming!.Uploaded, weight => Assert.Contains(weight, guard.Streaming.Evicted));
+        Assert.Equal(2, guard.Streaming.Drained);
+    }
+
+    /// <summary>Images that keep arriving inside the quiet period keep the reservation: the release counts from the last image,
+    /// not the first one.</summary>
+    [Fact]
+    public void IdleRelease_DoesNotRelease_WhileImagesKeepComing()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        (int count, _) = WeightFootprint();
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, Mib / 2, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        DateTime now = Start;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)], () => now);
+
+        tower.Encode(Image(), 8, 8);
+        for (int i = 0; i < 2; i++)
+        {
+            now = now.Add(TimeSpan.FromSeconds(50));
+            tower.Encode(Image(), 8, 8);
+        }
+        now = now.Add(TimeSpan.FromSeconds(50));
+
+        Assert.False(tower.ReleaseIfIdle());
+        Assert.Equal(budget - need, experts.Cache.BudgetBytes);
+        Assert.Same(stage0, tower.ResidentOn);
+        Assert.Equal(count, guard.Streaming.Uploaded.Count);
+    }
+
+    /// <summary>A tower that fits beside its cache holds no reservation, so the quiet period does not release it: it is freed after its encode, as
+    /// before, or kept only while the reserve stays free.</summary>
+    [Fact]
+    public void IdleRelease_LeavesAKeptTowerWithNoReservationAlone()
+    {
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, 20 * Gib, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        DateTime now = Start;
+        List<long> budgetsAtRefresh = [];
+        using Qwen4ImageTower tower = new(_mmproj,
+            [new Qwen4ImageTower.Device(stage0, experts.Offload, () => budgetsAtRefresh.Add(experts.Cache.BudgetBytes))], () => now);
+        tower.Encode(Image(), 8, 8);
+
+        now = now.Add(TimeSpan.FromMinutes(5));
+
+        Assert.False(tower.ReleaseIfIdle());
+        Assert.Same(stage0, tower.ResidentOn);
+        Assert.Empty(budgetsAtRefresh);
+    }
+
+    /// <summary>After an idle release, the next image reserves again: the budget comes down once more, the cap follows it, the weights are uploaded
+    /// once more, and the image encodes.</summary>
+    [Fact]
+    public void ReReserve_AfterAnIdleRelease_ReservesAgain_AndEncodes()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        (int count, _) = WeightFootprint();
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, Mib / 2, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        long budget = experts.Cache.BudgetBytes;
+        DateTime now = Start;
+        List<long> budgetsAtRefresh = [];
+        using Qwen4ImageTower tower = new(_mmproj,
+            [new Qwen4ImageTower.Device(stage0, experts.Offload, () => budgetsAtRefresh.Add(experts.Cache.BudgetBytes))], () => now);
+        tower.Encode(Image(), 8, 8);
+        now = now.Add(Qwen4ImageTower.IdleReleaseAfter);
+        Assert.True(tower.ReleaseIfIdle());
+        long residentAfterRelease = experts.Cache.ResidentBytes;
+
+        tower.Encode(Image(), 8, 8);
+
+        // The fake cache does not refill after the release, and its driver free bytes do not change, so the second reserve's shortfall is the same
+        // as the first's: the tower's need less the free memory the device has. The budget ends at the residency less that shortfall,
+        // as the first's did.
+        long shortfall = need - Mib / 2;
+        long afterSecond = Math.Min(budget - need, residentAfterRelease - shortfall);
+        Assert.Equal(afterSecond, experts.Cache.BudgetBytes);
+        Assert.Equal(new[] { budget - need, budget, afterSecond }, budgetsAtRefresh);
+        Assert.Equal(2 * count, guard.Streaming.Uploaded.Count);
+        Assert.Equal(2, guard.Streaming.Awaited);
+        Assert.Same(stage0, tower.ResidentOn);
+    }
+
+    private static readonly DateTime Start = new(2026, 12, 13, 12, 0, 0, DateTimeKind.Utc);
+
     private static IBackend Device(IBackend target, int ordinal, long free, out DeviceStandIn guard) =>
         DeviceStandIn.Create(target, DeviceKind.Cuda(ordinal), new DeviceMemoryUsage(free, 24 * Gib, -1, -1, -1, -1), out guard);
 

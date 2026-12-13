@@ -49,6 +49,10 @@ public sealed class CudaExpertCache : ExpertCacheBase
         set => _streaming.HostCopyCapBytes = value;
     }
 
+    /// <summary>The expert bytes the automatic miss host-copy cap is sized from (set by <c>CudaMoeOffload.EnableMissHostCopies</c>); 0 when the cap
+    /// is fixed by a knob or not set, so it is not recomputed when the budget changes.</summary>
+    internal long AutoHostCopyExpertBytes { get; set; }
+
     /// <inheritdoc/>
     protected override object? BeginUpload(ExpertWeights weights)
     {

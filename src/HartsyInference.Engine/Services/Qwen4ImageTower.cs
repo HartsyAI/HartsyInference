@@ -17,13 +17,20 @@ namespace HartsyInference.Engine.Services;
 /// tower stays resident, so later images need neither an upload nor a trim. The cache's refills stay within the lowered budget, so they never
 /// grow back into that room. A tower that fits without a trim stays only while the planner's reserve
 /// (<see cref="TextPlacementPlanner.ReserveBytes"/>) stays free beside it. Any other backend trims the cache for one encode and frees the tower
-/// after it. Not thread-safe: the caller holds the slot lock.
+/// after it. A reservation is given back once no image has come for <see cref="IdleReleaseAfter"/>: the tower is freed, the cache's budget and its
+/// host-copy cap return, and the cache refills. The next image reserves again. Not thread-safe: the caller holds the slot lock.
 /// </summary>
 internal sealed class Qwen4ImageTower : IDisposable
 {
+    /// <summary>How long no image may come before a reservation is given back. A text-only request after it releases the reservation before it
+    /// generates, so the cache refills into the room; quick alternation of images and text keeps the reservation.</summary>
+    internal static readonly TimeSpan IdleReleaseAfter = TimeSpan.FromSeconds(60);
+
     private readonly IReadOnlyList<Device> _devices;
+    private readonly Func<DateTime> _clock;
     private Qwen3VlEncoder? _encoder;
     private Device? _resident;
+    private DateTime _lastImage;
     private long _needBytes = -1;
     private long _weightBytes = -1;
     private long _reservedBytes;
@@ -39,13 +46,15 @@ internal sealed class Qwen4ImageTower : IDisposable
 
     /// <param name="mmprojPath">The Qwen3-VL sidecar.</param>
     /// <param name="devices">Where the tower may run, the stage-0 backend first, each once, with the expert offload on it when there is one.</param>
-    internal Qwen4ImageTower(string mmprojPath, IReadOnlyList<Device> devices)
+    /// <param name="clock">The time an image came and the idle release is judged against; the wall clock by default.</param>
+    internal Qwen4ImageTower(string mmprojPath, IReadOnlyList<Device> devices, Func<DateTime>? clock = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(mmprojPath);
         ArgumentNullException.ThrowIfNull(devices);
         if (devices.Count == 0) throw new ArgumentException("The tower needs at least one device.", nameof(devices));
         MmprojPath = mmprojPath;
         _devices = devices;
+        _clock = clock ?? (() => DateTime.UtcNow);
     }
 
     /// <summary>The sidecar the tower loads from.</summary>
@@ -65,6 +74,7 @@ internal sealed class Qwen4ImageTower : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(rgb);
+        _lastImage = _clock();
         if (_encoder is null)
         {
             Logs.Info($"[Qwen4ImageTower] Loading '{Path.GetFileName(MmprojPath)}' for the first image.");
@@ -88,6 +98,19 @@ internal sealed class Qwen4ImageTower : IDisposable
         }
         AfterEncode(device, trimmed);
         return features;
+    }
+
+    /// <summary>Gives back a reservation once no image has come for <see cref="IdleReleaseAfter"/>: the tower is freed, the expert cache's budget and
+    /// host-copy cap return, and the cache refills on its next use. Only a reservation is released; a tower that fits beside its cache stays as it
+    /// always has. Called under the slot lock, before a text-only request generates.</summary>
+    /// <returns>True when the reservation was released.</returns>
+    internal bool ReleaseIfIdle()
+    {
+        if (_resident is not { } device || _reservedBytes == 0) return false;
+        TimeSpan idle = _clock() - _lastImage;
+        if (idle < IdleReleaseAfter) return false;
+        Release(device, $"no image for {idle.TotalSeconds:F0} s, so the reserved room goes back to the expert cache");
+        return true;
     }
 
     /// <summary>Which device encodes: stage 0 when its free memory holds <paramref name="needBytes"/>, else the device with the most free memory
@@ -231,6 +254,7 @@ internal sealed class Qwen4ImageTower : IDisposable
             return false;
         }
         cache.SetBudget(lowered);
+        RefreshHostCopies(device);
         long gave = cache.Trim(lowered);
         _reservedBytes += reserved;
         streaming.DrainAndReleasePool();
@@ -246,13 +270,21 @@ internal sealed class Qwen4ImageTower : IDisposable
     }
 
     /// <summary>Returns the budget <see cref="ReserveRoom"/> took from the device's expert cache. The cache refills up to the restored budget on its
-    /// next use.</summary>
+    /// next use, and its host-copy cap follows the budget back.</summary>
     private void RestoreReserve(Device device)
     {
         if (_reservedBytes == 0) return;
-        if (device.Offload is { } offload) offload.CacheBase.SetBudget(offload.CacheBase.BudgetBytes + _reservedBytes);
+        if (device.Offload is { } offload)
+        {
+            offload.CacheBase.SetBudget(offload.CacheBase.BudgetBytes + _reservedBytes);
+            RefreshHostCopies(device);
+        }
         _reservedBytes = 0;
     }
+
+    /// <summary>Recomputes the expert offload's automatic miss host-copy cap for the budget it has now. A reservation lowers the budget, so more
+    /// experts miss and need copies; a release raises it back.</summary>
+    private static void RefreshHostCopies(Device device) => device.RefreshHostCopies?.Invoke();
 
     /// <summary>Uploads the tower through the streaming cache, from the stream-ordered pool, and logs the driver's free memory across it. When the
     /// upload runs out of memory it is released, and <see cref="RetryStreamedUpload"/> reserves more room and uploads once more.</summary>
@@ -370,8 +402,9 @@ internal sealed class Qwen4ImageTower : IDisposable
         Logs.Info($"[Qwen4ImageTower] Freed the tower on {device.Backend.Device}: {why}.");
     }
 
-    /// <summary>A device the tower may run on, with the expert offload whose cache lives there.</summary>
-    internal sealed record Device(IBackend Backend, MoeExpertOffload? Offload);
+    /// <summary>A device the tower may run on, with the expert offload whose cache lives there, and the call that recomputes that offload's miss
+    /// host-copy cap after the tower changes the cache's budget (null with no offload).</summary>
+    internal sealed record Device(IBackend Backend, MoeExpertOffload? Offload, Action? RefreshHostCopies = null);
 
     /// <summary>The encoding device's index (-1 for none) and the expert bytes its cache must give back first.</summary>
     internal readonly record struct Choice(int Device, long TrimBytes);

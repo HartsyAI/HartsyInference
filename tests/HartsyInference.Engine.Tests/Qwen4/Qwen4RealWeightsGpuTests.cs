@@ -381,6 +381,125 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
+    /// <summary>Round 13 of the reserve design, through TextService: a text turn before any image (a), twenty images in a row (b), one image,
+    /// the quiet period and text turns after it (c), and cycles of image, quiet period and text turn, each release followed by an image (d).
+    /// Every image must answer and name its picture. Each turn's driver reading is printed; the decode rate with the completion tokens.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_IMAGE")]
+    public async Task ImageChat_IdleReleaseRounds()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        int maxTokens = ReadPositive("QWEN4_CHAT_TOKENS", DefaultChatTokens);
+        string firstPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
+        string secondPath = Environment.GetEnvironmentVariable("QWEN4_IMAGE2") is { Length: > 0 } two ? two : firstPath;
+        string? expectFirst = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
+        string? expectSecond = Environment.GetEnvironmentVariable("QWEN4_IMAGE2_EXPECT") ?? expectFirst;
+        int idleSeconds = ReadPositive("QWEN4_IDLE_SECONDS", 65);
+        int cycles = ReadPositive("QWEN4_CYCLES", 10);
+        string? vision = loaded.Slot().VisionPath;
+        StringBuilder report = new();
+        report.AppendLine($"Qwen4 idle-release rounds through TextService on {load.Device} with tower "
+            + $"'{(vision is null ? "none" : Path.GetFileName(vision))}'; pictures {Path.GetFileName(firstPath)} and {Path.GetFileName(secondPath)}; "
+            + $"quiet period {idleSeconds} s; {cycles} cycles; up to {maxTokens} tokens a reply");
+        List<string> failures = [];
+        if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
+
+        async Task<TextResult?> Turn(string label, Func<Task<TextResult>> run)
+        {
+            report.AppendLine($"driver before {label}: {GpuMemory.Query()}");
+            TextResult? result = null;
+            try
+            {
+                result = await run();
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{label} threw {ex.GetType().Name}: {ex.Message}");
+            }
+            report.AppendLine($"driver after {label}: {GpuMemory.Query()}");
+            return result;
+        }
+
+        async Task<TextResult?> ImageTurn(string label, int picture)
+        {
+            string path = picture % 2 == 0 ? firstPath : secondPath;
+            string? expect = picture % 2 == 0 ? expectFirst : expectSecond;
+            return await Turn(label, async () =>
+            {
+                DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(path));
+                ImageData image = new() { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
+                TextMessage question = new()
+                {
+                    Role = TextRole.User, Content = "Describe this image in detail: its shapes, colours and layout. Write at least five sentences.",
+                    Images = [image],
+                };
+                TextResult answer = await Ask(load, maxTokens, report, failures, $"{label}, thinking off", [question], thinking: false);
+                if (expect is { Length: > 0 } && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
+                    failures.Add($"{label}: the reply does not mention '{expect}'");
+                return answer;
+            });
+        }
+
+        Task<TextResult?> TextTurn(string label) => Turn(label, () => Ask(load, maxTokens, report, failures,
+            $"{label}, thinking off", [User("Write a numbered list of forty short facts about the sea, one per line.")], thinking: false));
+
+        static double Decode(TextResult r) =>
+            r.CompletionTokens > 1 && r.DecodeMilliseconds > 0 ? (r.CompletionTokens - 1) / (r.DecodeMilliseconds / 1000) : 0;
+        static double Median(IReadOnlyList<double> values)
+        {
+            if (values.Count == 0) return 0;
+            double[] sorted = [.. values.OrderBy(static v => v)];
+            int mid = sorted.Length / 2;
+            return sorted.Length % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        }
+
+        if (vision is not null)
+        {
+            // a. a text turn before any image: the decode the later turns are read against.
+            TextResult? baseline = await TextTurn("a. text turn before any image");
+            double baselineRate = baseline is null ? 0 : Decode(baseline);
+
+            // b. twenty images in a row: the tower reserves on the first and stays resident for the rest.
+            List<double> twentyRates = [];
+            for (int i = 1; i <= 20; i++)
+            {
+                TextResult? answer = await ImageTurn($"b. image {i} of 20", i - 1);
+                if (answer is not null) twentyRates.Add(Decode(answer));
+            }
+            report.AppendLine($"b. median image decode over 20 images in a row: {Median(twentyRates):F2} tok/s "
+                + $"(min {(twentyRates.Count > 0 ? twentyRates.Min() : 0):F2}, max {(twentyRates.Count > 0 ? twentyRates.Max() : 0):F2})");
+
+            // c. one image, the quiet period, then three text turns: the first text turn after the quiet period gives the reservation back.
+            await ImageTurn("c. image before the quiet period", 0);
+            report.AppendLine($"c. quiet period of {idleSeconds} s begins");
+            await Task.Delay(TimeSpan.FromSeconds(idleSeconds));
+            List<double> afterRates = [];
+            for (int t = 1; t <= 3; t++)
+            {
+                TextResult? answer = await TextTurn($"c. text turn {t} after the quiet period");
+                if (answer is not null) afterRates.Add(Decode(answer));
+            }
+            report.AppendLine($"c. median text decode after the release: {Median(afterRates):F2} tok/s, "
+                + $"against {baselineRate:F2} tok/s before any image (a)");
+
+            // d. cycles of image, quiet period, text turn (the release), with the next image reserving again.
+            List<double> cycleRates = [];
+            for (int k = 1; k <= cycles; k++)
+            {
+                TextResult? answer = await ImageTurn($"d. cycle {k} image", k - 1);
+                if (answer is not null) cycleRates.Add(Decode(answer));
+                await Task.Delay(TimeSpan.FromSeconds(idleSeconds));
+                await TextTurn($"d. cycle {k} text turn (the release)");
+            }
+            report.AppendLine($"d. median image decode over {cycles} cycles: {Median(cycleRates):F2} tok/s");
+        }
+        report.AppendLine(GpuMemory.Query());
+        report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
+        output.WriteLine(report.ToString());
+        if (ResolveOutput("QWEN4_IDLE_OUT") is { } outPath) File.WriteAllText(outPath, report.ToString());
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
     /// <summary>The loaded model's tokenizer against reference ids for the same texts: llama.cpp's <c>/tokenize</c> on the same GGUF, written by
     /// <c>llamacpp_reference.py --tokenize tokenizer_cases.json</c>. Every case must give the same ids, with control-token literals parsed or
     /// not as the case says; a case with <c>parse_special</c> false must also decode back to its text.</summary>
