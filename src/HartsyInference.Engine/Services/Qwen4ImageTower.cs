@@ -186,9 +186,12 @@ internal sealed class Qwen4ImageTower : IDisposable
                 Logs.Info($"[Qwen4ImageTower] No device has {_needBytes >> 20} MB free; the expert cache on {names[choice.Device]} gave back "
                     + $"{gave >> 20} MB for the encode (its budget is unchanged and it refills after).");
             }
-            else
+            else if (!ReserveRoom(device, streaming, _needBytes, choice.TrimBytes, names[choice.Device],
+                $"No device has {_needBytes >> 20} MB free, so the tower reserves its room"))
             {
-                ReserveRoom(device, _needBytes, names[choice.Device], $"No device has {_needBytes >> 20} MB free, so the tower reserves its room");
+                // At the floor a trim is never made without a reservation: the refill would take the room back, so the image is refused instead.
+                throw new NotSupportedException(NoRoomMessage(_needBytes, names, free, cached)
+                    + " The expert cache is at its floor, so it cannot reserve room for the tower.");
             }
         }
         try
@@ -204,23 +207,40 @@ internal sealed class Qwen4ImageTower : IDisposable
         return (device, trimmed);
     }
 
-    /// <summary>Lowers the expert cache's budget by <paramref name="bytes"/>, never below the planner's minimum (or the budget it already has, when
-    /// that is smaller), and trims the cache to the new budget: the room the tower and its activations take. The cache's refills stay within the
-    /// lowered budget, so they never grow back into that room. The reduction is recorded, and <see cref="RestoreReserve"/> returns it when the
-    /// tower is released.</summary>
-    private void ReserveRoom(Device device, long bytes, string name, string why)
+    /// <summary>Lowers the expert cache's budget by <paramref name="bytes"/> and trims the cache so that it gives back at least
+    /// <paramref name="shortfall"/>, the room the tower takes now, so the room is real even when the cache holds less than its budget. The trim goes
+    /// to the lower of the new budget and the resident bytes less the shortfall. The pool is drained after it, so the freed blocks reach the driver
+    /// before the upload. The cache's refills stay within the lowered budget, so they never grow back into that room. The reduction is recorded, and
+    /// <see cref="RestoreReserve"/> returns it when the tower is released.</summary>
+    /// <returns>False, with nothing changed, when the budget is already at the planner's floor: nothing can be reserved there, so nothing is
+    /// trimmed.</returns>
+    private bool ReserveRoom(Device device, IStreamingWeightCache streaming, long bytes, long shortfall, string name, string why)
     {
         Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
         long budget = cache.BudgetBytes;
-        long lowered = Math.Max(Math.Min(budget, TextPlacementPlanner.MinExpertBudgetBytes), budget - bytes);
+        long floor = TextPlacementPlanner.MinExpertBudgetBytes;
+        long lowered = Math.Max(Math.Min(budget, floor), budget - bytes);
         long reserved = budget - lowered;
+        if (reserved == 0)
+        {
+            Logs.Info($"[Qwen4ImageTower] {why} on {name}, but the expert cache's budget is already at its {floor >> 20} MB floor, so nothing is "
+                + "reserved and nothing is trimmed.");
+            return false;
+        }
         cache.SetBudget(lowered);
-        long gave = cache.Trim(lowered);
+        long target = Math.Max(0, Math.Min(lowered, cache.ResidentBytes - shortfall));
+        long gave = cache.Trim(target);
         _reservedBytes += reserved;
-        device.Backend.Sync();
+        streaming.DrainAndReleasePool();
         DeviceMemoryUsage after = device.Backend.GetDeviceMemoryUsage();
         Logs.Info($"[Qwen4ImageTower] {why} on {name}: the expert cache's budget comes down from {budget >> 20} MB to {lowered >> 20} MB "
             + $"({reserved >> 20} MB reserved for the tower), and the cache gave back {gave >> 20} MB. After: {after.Describe()}.");
+        if (gave < shortfall)
+        {
+            Logs.Warning($"[Qwen4ImageTower] The expert cache on {name} gave back {gave >> 20} MB, under the {shortfall >> 20} MB shortfall; "
+                + "the upload may run out of memory (pinned experts are not evicted).");
+        }
+        return true;
     }
 
     /// <summary>Returns the budget <see cref="ReserveRoom"/> took from the device's expert cache. The cache refills up to the restored budget on its
@@ -264,9 +284,12 @@ internal sealed class Qwen4ImageTower : IDisposable
             throw new NotSupportedException(NoRoomMessage(_needBytes, [name], [freeAfterRelease], [0L])
                 + " The upload ran out of memory, and this device has no expert cache to give back.");
         long shortfall = Math.Max(MinRetryTrimBytes, _weightBytes + UploadOverheadBytes - freeAfterRelease);
-        ReserveRoom(device, shortfall, name,
-            $"The retry, with {freeAfterRelease >> 20} MB driver free after the release, reserves {shortfall >> 20} MB");
-        streaming.DrainAndReleasePool();
+        if (!ReserveRoom(device, streaming, shortfall, shortfall, name,
+            $"The retry, with {freeAfterRelease >> 20} MB driver free after the release, reserves {shortfall >> 20} MB"))
+        {
+            throw new NotSupportedException(NoRoomMessage(_needBytes, [name], [freeAfterRelease], [device.Offload.CacheBase.ResidentBytes])
+                + " The upload ran out of memory, and the expert cache is at its floor, so it cannot reserve more room.");
+        }
         long freeNow = Math.Max(0, device.Backend.GetDeviceMemoryUsage().FreeBytes);
         long cachedNow = device.Offload.CacheBase.ResidentBytes;
         try

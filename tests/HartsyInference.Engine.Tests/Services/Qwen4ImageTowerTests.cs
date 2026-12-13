@@ -315,6 +315,53 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.All(guard.Streaming!.Uploaded, weight => Assert.Contains(weight, guard.Streaming.Evicted));
     }
 
+    /// <summary>A cache that holds less than its budget still gives the shortfall back: the budget comes down by what the tower needs, and the trim
+    /// goes to the lower of the new budget and the resident bytes less the shortfall, so the room is real, not only on paper.</summary>
+    [Fact]
+    public void StreamedPressure_WithHeadroom_TrimsTheCacheByTheShortfall()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        long free = need / 2, shortfall = need - free;
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, free, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        experts.Cache.SetBudget(experts.Cache.ResidentBytes + need);
+        long resident = experts.Cache.ResidentBytes;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.Equal(resident, experts.Cache.BudgetBytes);
+        Assert.True(experts.Cache.ResidentBytes <= resident - shortfall,
+            $"the trim gave back the {shortfall >> 20} MB shortfall, not only the bytes above the lowered budget");
+        Assert.Same(stage0, tower.ResidentOn);
+    }
+
+    /// <summary>At the expert cache's floor nothing can be reserved, so nothing is trimmed for the tower: the image is refused by name, and the
+    /// tower's weights are not uploaded.</summary>
+    [Fact]
+    public void StreamedPressure_AtTheBudgetFloor_IsRefusedWithoutATrim()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, need / 2, out DeviceStandIn guard);
+        guard.Streaming = new FakeStreamingCache();
+        using SeededExperts experts = new();
+        experts.Cache.Trim(TextPlacementPlanner.MinExpertBudgetBytes);
+        experts.Cache.SetBudget(TextPlacementPlanner.MinExpertBudgetBytes);
+        long resident = experts.Cache.ResidentBytes;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, experts.Offload)]);
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => tower.Encode(Image(), 8, 8));
+
+        Assert.Contains("floor", ex.Message);
+        Assert.Equal(TextPlacementPlanner.MinExpertBudgetBytes, experts.Cache.BudgetBytes);
+        Assert.Equal(resident, experts.Cache.ResidentBytes);
+        Assert.Empty(guard.Streaming!.Uploaded);
+        Assert.Null(tower.ResidentOn);
+    }
+
     /// <summary>The holes a streamed upload can take are the pool's reserved bytes it is not using; a backend that does not report the pool has
     /// none.</summary>
     [Fact]

@@ -71,8 +71,10 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     /// <inheritdoc/>
     public long BudgetBytes { get; private set; }
 
-    /// <summary>Sets the byte budget the cache stays within from now on. Lowering it evicts nothing: <see cref="Trim"/> gives the bytes back, and
-    /// refills after it stay within the new budget.</summary>
+    /// <summary>Sets the byte budget the cache stays within from now on. Lowering it evicts nothing: the caller must <see cref="Trim"/> the cache
+    /// itself to give bytes back, and refills after that stay within the new budget. The fill path reads <see cref="BudgetBytes"/> outside the gate
+    /// (<c>MoeExpertOffload</c>'s free-room estimate), so that reader may see the old budget for a moment; a 64-bit read is whole, so it sees one
+    /// budget or the other, never a mix.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="budgetBytes"/> is zero or negative.</exception>
     public void SetBudget(long budgetBytes)
     {
