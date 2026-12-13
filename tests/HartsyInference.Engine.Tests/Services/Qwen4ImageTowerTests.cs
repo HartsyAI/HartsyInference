@@ -198,6 +198,29 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Empty(guard1.FreedWeights);
     }
 
+    /// <summary>An upload that fails part way is released: the tower is not left resident, every tensor that went up is among the weights freed, and
+    /// the next image encodes on the same device.</summary>
+    [Fact]
+    public void UploadFailsPartWay_IsReleased_AndTheNextImageEncodes()
+    {
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = Device(target, 0, 20 * Gib, out DeviceStandIn guard);
+        guard.FailUploadAfter = 3;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        Exception? failure = Record.Exception(() => tower.Encode(Image(), 8, 8));
+
+        Assert.NotNull(failure);
+        Assert.Null(tower.ResidentOn);
+        Assert.Equal(3, guard.Uploaded.Count);
+        Assert.All(guard.Uploaded, weight => Assert.Contains(weight, guard.FreedWeights));
+
+        guard.FailUploadAfter = null;
+        tower.Encode(Image(), 8, 8);
+
+        Assert.True(tower.Loaded);
+    }
+
     /// <summary>The device fits the encode but not the reserve beside the tower: the tower is freed right after the encode.</summary>
     [Fact]
     public void NoReserveBesideTheTower_FreesItAfterTheEncode()
@@ -264,6 +287,12 @@ public sealed class Qwen4ImageTowerTests : IDisposable
 
         public List<Tensor> FreedWeights { get; } = [];
 
+        /// <summary>The weights a successful or partly failed upload took, in order.</summary>
+        public List<Tensor> Uploaded { get; } = [];
+
+        /// <summary>When set, an upload throws once this many tensors have gone up, the way a full device refuses the next allocation.</summary>
+        public int? FailUploadAfter { get; set; }
+
         /// <summary>How many times the pool was trimmed.</summary>
         public int Trims { get; private set; }
 
@@ -279,6 +308,7 @@ public sealed class Qwen4ImageTowerTests : IDisposable
             HashSet<string> intercepted = new(StringComparer.Ordinal)
             {
                 "get_" + nameof(IBackend.Device), nameof(IBackend.GetDeviceMemoryUsage), nameof(IBackend.FreeWeights), nameof(IBackend.TrimMemoryPool),
+                nameof(IBackend.PreloadWeights),
             };
             return ForwardingBackend.Create(target, null, proxy, intercepted);
         }
@@ -295,6 +325,15 @@ public sealed class Qwen4ImageTowerTests : IDisposable
                 return null;
             }
             if (name == nameof(IBackend.FreeWeights) && args is { Length: > 0 } && args[0] is IEnumerable<Tensor> freed) FreedWeights.AddRange(freed);
+            if (name == nameof(IBackend.PreloadWeights) && args is { Length: > 0 } && args[0] is IEnumerable<Tensor> upload)
+            {
+                foreach (Tensor weight in upload)
+                {
+                    if (FailUploadAfter is { } after && Uploaded.Count >= after)
+                        throw new InvalidOperationException($"stand-in: the upload stopped after {after} tensors");
+                    Uploaded.Add(weight);
+                }
+            }
             return null;
         }
     }

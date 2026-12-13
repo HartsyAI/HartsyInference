@@ -321,17 +321,33 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         report.AppendLine($"Qwen4 two images in one process through TextService on {load.Device} with tower "
             + $"'{(vision is null ? "none" : Path.GetFileName(vision))}'; images {Path.GetFileName(firstPath)} then {Path.GetFileName(secondPath)}");
         List<string> failures = [];
-        try
+        // Each turn runs on its own: a failed image is recorded and the conversation goes on to the next turn. The driver's reading before and
+        // after each turn shows what a failure left on the device.
+        async Task Turn(string label, Func<Task> run)
         {
-            if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
-            else
+            report.AppendLine($"driver before {label}: {GpuMemory.Query()}");
+            try
             {
-                string? expectFirst = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
-                // The second image has its own expected text when it is a different picture; otherwise the first's applies to it too.
-                string? expectSecond = Environment.GetEnvironmentVariable("QWEN4_IMAGE2_EXPECT") ?? expectFirst;
-                foreach ((int turn, string path) in new[] { (1, firstPath), (2, secondPath) })
+                await run();
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{label} threw {ex.GetType().Name}: {ex.Message}");
+            }
+            report.AppendLine($"driver after {label}: {GpuMemory.Query()}");
+        }
+
+        if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
+        else
+        {
+            string? expectFirst = Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT");
+            // The second image has its own expected text when it is a different picture; otherwise the first's applies to it too.
+            string? expectSecond = Environment.GetEnvironmentVariable("QWEN4_IMAGE2_EXPECT") ?? expectFirst;
+            foreach ((int turn, string path) in new[] { (1, firstPath), (2, secondPath) })
+            {
+                string? expect = turn == 1 ? expectFirst : expectSecond;
+                await Turn($"image {turn}", async () =>
                 {
-                    string? expect = turn == 1 ? expectFirst : expectSecond;
                     DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(path));
                     ImageData image = new() { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
                     TextMessage question = new()
@@ -341,15 +357,13 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                     TextResult answer = await Ask(load, maxTokens, report, failures, $"image {turn}, thinking off", [question], thinking: false);
                     if (expect is { Length: > 0 } && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
                         failures.Add($"image {turn}: the reply does not mention '{expect}'");
-                }
+                });
+            }
+            await Turn("text turn after the images", async () =>
+            {
                 TextMessage text = new() { Role = TextRole.User, Content = "Name three primary colours, one per line." };
                 await Ask(load, maxTokens, report, failures, "text turn after the images, thinking off", [text], thinking: false);
-            }
-        }
-        catch (Exception ex)
-        {
-            // The report must survive a failed turn: a refused second upload is the result this test exists to record.
-            failures.Add($"a turn threw {ex.GetType().Name}: {ex.Message}");
+            });
         }
         report.AppendLine(GpuMemory.Query());
         report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
