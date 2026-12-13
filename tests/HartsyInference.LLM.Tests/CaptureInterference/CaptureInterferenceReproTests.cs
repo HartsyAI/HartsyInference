@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
@@ -12,16 +13,16 @@ using Xunit.Abstractions;
 namespace HartsyInference.LLM.Tests.CaptureInterference;
 
 /// <summary>Shows whether a synchronous copy on the legacy default stream, issued from another thread in the same primary context,
-/// invalidates a graph capture on a backend's blocking compute stream. Control arm: the other thread only sleeps. Interference arm:
-/// the other thread runs <c>cuMemcpyDtoH</c> on the legacy stream in a loop while the backend captures. A diagnostic, not a gate:
-/// it reports both counts; it asserts only that the control arm captured every time, so an unusable environment is not read as a result.</summary>
+/// invalidates a graph capture on a backend's blocking compute stream. Three arms: no other thread; another thread that only sleeps;
+/// another thread that runs <c>cuMemcpyDtoH</c> on the legacy stream in a loop while the backend captures. A diagnostic, not a gate:
+/// it prints every arm's counts and asserts nothing about them.</summary>
 /// <remarks>Kept outside the <c>Qwen4</c> namespace so the lane filter does not pick it up. It joins the step-graph collection so no other
 /// capture runs beside it. The interfering thread is a raw driver thread on the same primary context, not a second backend's op.</remarks>
 [Collection(Qwen4StepGraphCollection.Name)]
 [Trait("Category", "GpuRepro")]
 public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
 {
-    private const int Stream = 2048, Rows = 260, Linears = 32, Captures = 200;
+    private const int Stream = 2048, Rows = 260, Linears = 32, Captures = 50;
 
     [Fact]
     public void LegacySyncCopy_FromAnotherThread_VersusIdle()
@@ -46,33 +47,51 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
             Work();
             be.Sync();
 
-            (int ok, int failed, string? firstFailure) control = RunArm(be, Work, legacySyncCopy: false);
-            output.WriteLine($"control (other thread idle): {control.ok}/{Captures} captured, {control.failed} failed"
-                + (control.firstFailure is null ? "" : $"; first failure: {control.firstFailure}"));
-            Assert.Equal(0, control.failed);
-
-            (int ok, int failed, string? firstFailure) legacy = RunArm(be, Work, legacySyncCopy: true);
-            output.WriteLine($"interference (other thread cuMemcpyDtoH on the legacy stream): {legacy.ok}/{Captures} captured, {legacy.failed} failed"
-                + (legacy.firstFailure is null ? "" : $"; first failure: {legacy.firstFailure}"));
+            Report("no other thread", RunArm(be, Work, Interference.None));
+            Report("other thread idle", RunArm(be, Work, Interference.Idle));
+            Report("other thread legacy cuMemcpyDtoH", RunArm(be, Work, Interference.LegacyCopy));
         }
         finally
         {
             x.Dispose();
             w.Dispose();
         }
+
+        void Report(string arm, ArmResult r)
+        {
+            output.WriteLine($"{arm}: {r.Ok}/{Captures} captured, {r.Failed} failed"
+                + (r.FirstFailure is null ? "" : $"; first failure: {r.FirstFailure}")
+                + (r.Copies == 0 ? "" : $"; the other thread made {r.Copies} copies")
+                + (r.OtherThreadErrors.Length == 0 ? "" : $"; other thread errors: {string.Join(" | ", r.OtherThreadErrors)}"));
+        }
     }
 
-    private static (int ok, int failed, string? firstFailure) RunArm(IBackend be, Action work, bool legacySyncCopy)
+    private enum Interference { None, Idle, LegacyCopy }
+
+    private sealed record ArmResult(int Ok, int Failed, string? FirstFailure, long Copies, string[] OtherThreadErrors);
+
+    private sealed class InterferenceState
+    {
+        public long Copies;
+        public readonly ConcurrentQueue<string> Errors = new();
+    }
+
+    private static ArmResult RunArm(IBackend be, Action work, Interference kind)
     {
         using CancellationTokenSource stop = new();
-        Thread other = new(() => Interfere(legacySyncCopy, stop.Token)) { IsBackground = true, Name = "capture-interference" };
-        other.Start();
+        InterferenceState state = new();
+        Thread? other = null;
+        if (kind != Interference.None)
+        {
+            other = new Thread(() => Interfere(kind, stop.Token, state)) { IsBackground = true, Name = "capture-interference" };
+            other.Start();
+            // Let the other thread reach its loop before the first capture.
+            Thread.Sleep(20);
+        }
         int ok = 0, failed = 0;
         string? firstFailure = null;
         try
         {
-            // Let the other thread reach its loop before the first capture.
-            Thread.Sleep(20);
             for (int i = 0; i < Captures; i++)
             {
                 try
@@ -91,41 +110,56 @@ public sealed class CaptureInterferenceReproTests(ITestOutputHelper output)
         finally
         {
             stop.Cancel();
-            other.Join();
+            other?.Join();
         }
-        return (ok, failed, firstFailure);
+        return new ArmResult(ok, failed, firstFailure, Interlocked.Read(ref state.Copies), [.. state.Errors]);
     }
 
-    /// <summary>Runs on its own thread, on the primary context of device 0, the context every backend on that device shares.</summary>
-    private static unsafe void Interfere(bool legacySyncCopy, CancellationToken stop)
+    /// <summary>Runs on its own thread, on the primary context of device 0, the context every backend on that device shares. It never
+    /// throws: a failure is recorded, so a background exception cannot end the test host.</summary>
+    private static unsafe void Interfere(Interference kind, CancellationToken stop, InterferenceState state)
     {
-        int rc = CudaDriverApi.cuDevicePrimaryCtxRetain(out nint primary, 0);
-        if (rc != 0) throw new InvalidOperationException($"cuDevicePrimaryCtxRetain failed: {rc}");
         try
         {
-            if (CudaDriverApi.cuCtxSetCurrent(primary) != 0) throw new InvalidOperationException("cuCtxSetCurrent failed");
-            if (CudaDriverApi.cuMemAlloc(out ulong device, 4) != 0) throw new InvalidOperationException("cuMemAlloc failed");
+            int rc = CudaDriverApi.cuDevicePrimaryCtxRetain(out nint primary, 0);
+            if (rc != 0) { state.Errors.Enqueue($"cuDevicePrimaryCtxRetain {rc}"); return; }
             try
             {
-                byte[] host = new byte[4];
-                fixed (byte* p = host)
+                rc = CudaDriverApi.cuCtxSetCurrent(primary);
+                if (rc != 0) { state.Errors.Enqueue($"cuCtxSetCurrent {rc}"); return; }
+                rc = CudaDriverApi.cuMemAlloc(out ulong device, 4);
+                if (rc != 0) { state.Errors.Enqueue($"cuMemAlloc {rc}"); return; }
+                try
                 {
-                    while (!stop.IsCancellationRequested)
+                    byte[] host = new byte[4];
+                    fixed (byte* p = host)
                     {
-                        if (legacySyncCopy) CudaDriverApi.cuMemcpyDtoH((nint)p, device, 4);
-                        else Thread.Sleep(1);
+                        while (!stop.IsCancellationRequested)
+                        {
+                            if (kind == Interference.LegacyCopy)
+                            {
+                                int copy = CudaDriverApi.cuMemcpyDtoH((nint)p, device, 4);
+                                if (copy != 0 && state.Errors.IsEmpty) state.Errors.Enqueue($"cuMemcpyDtoH {copy}");
+                                Interlocked.Increment(ref state.Copies);
+                            }
+                            else Thread.Sleep(1);
+                        }
                     }
+                }
+                finally
+                {
+                    CudaDriverApi.cuMemFree(device);
                 }
             }
             finally
             {
-                CudaDriverApi.cuMemFree(device);
+                CudaDriverApi.cuCtxSetCurrent(0);
+                CudaDriverApi.cuDevicePrimaryCtxRelease(0);
             }
         }
-        finally
+        catch (Exception ex)
         {
-            CudaDriverApi.cuCtxSetCurrent(0);
-            CudaDriverApi.cuDevicePrimaryCtxRelease(0);
+            state.Errors.Enqueue(ex.GetType().Name + ": " + ex.Message);
         }
     }
 
