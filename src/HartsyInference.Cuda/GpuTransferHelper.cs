@@ -1215,6 +1215,41 @@ internal static unsafe class GpuTransferHelper
         Logs.Debug($"[Cuda] graph-capture arena used {(long)s.ArenaOffset >> 10} KB of {(long)s.ArenaCapacity >> 20} MB.");
     }
 
+    /// <summary>Unbinds every cached activation whose buffer lies inside the graph arena at <paramref name="basePtr"/>, before that arena
+    /// is freed. An eager step that follows then uploads the tensor again instead of reading an address a later capture may reuse.</summary>
+    /// <remarks>Host-side only: no CUDA call, so it is safe while a stream still captures. Weights and sidecars are not touched.</remarks>
+    public static void UnbindActivationsInArena(ulong basePtr) => UnbindActivationsInArena(Resolve(), basePtr);
+
+    internal static void UnbindActivationsInArena(State state, ulong basePtr)
+    {
+        if (basePtr == 0) return;
+        bool live = false;
+        ulong end = basePtr;
+        foreach ((ulong arenaBase, nuint capacity) in state.LiveArenas)
+        {
+            if (arenaBase != basePtr) continue;
+            live = true;
+            end = basePtr + (ulong)capacity;
+            break;
+        }
+        if (!live) return;
+
+        List<Tensor>? inArena = null;
+        foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> entry in state.ActivationCache)
+            if (entry.Value.Buffer >= basePtr && entry.Value.Buffer < end)
+                (inArena ??= new List<Tensor>()).Add(entry.Key);
+        if (inArena is null) return;
+
+        foreach (Tensor tensor in inArena)
+        {
+            ulong buffer = state.ActivationCache[tensor].Buffer;
+            state.ActivationCache.Remove(tensor);
+            state.PinnedActivations.Remove(tensor);
+            state.CachedPointers.Remove(buffer);
+            tensor.ClearGpuBinding(state.Key);
+        }
+    }
+
     /// <summary>Releases a per-capture arena when its graph is disposed (stream-ordered free).</summary>
     public static void FreeGraphArena(ulong basePtr)
     {
