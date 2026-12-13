@@ -53,29 +53,31 @@ public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
             Array.Fill(halves, 0.5f);
             Tensor writeInject = Keep(HostMath.Tensor(halves, 1, N));
             be.PreloadWeights([x, norm, sub, xRow, low, writeInject, .. down, .. up, .. inject, .. merged]);
+            // Every output is allocated before any capture: an allocation inside the captured work can need a device allocation, which
+            // invalidates the capture (the two-thread repro's no-thread arm showed it). The captured work is then only the kernels.
+            Tensor[] mixed = new Tensor[Sets], inj = new Tensor[Sets], y = new Tensor[Sets], a = new Tensor[Sets], b = new Tensor[Sets];
+            for (int s = 0; s < Sets; s++)
+            {
+                mixed[s] = Keep(new(new TensorShape(1, Hidden), DType.F32));
+                inj[s] = Keep(new(new TensorShape(1, N), DType.F32));
+                y[s] = Keep(new(new TensorShape(1, N, Hidden), DType.F32));
+                a[s] = Keep(new(new TensorShape(1, Rank + N), DType.F32));
+                b[s] = Keep(new(new TensorShape(1, Stream), DType.F32));
+            }
             void Read()
             {
-                for (int s = 0; s < Sets; s++)
-                {
-                    using Tensor mixed = new(new TensorShape(1, Hidden), DType.F32), inj = new(new TensorShape(1, N), DType.F32);
-                    be.HcGatedRead(mixed, inj, x, norm, down[s], up[s], inject[s], 1e-6f);
-                }
+                for (int s = 0; s < Sets; s++) be.HcGatedRead(mixed[s], inj[s], x, norm, down[s], up[s], inject[s], 1e-6f);
             }
             void Write()
             {
-                for (int s = 0; s < Sets; s++)
-                {
-                    using Tensor y = new(new TensorShape(1, N, Hidden), DType.F32);
-                    be.HcGatedWrite(y, x, sub, writeInject);
-                }
+                for (int s = 0; s < Sets; s++) be.HcGatedWrite(y[s], x, sub, writeInject);
             }
             void Dense()
             {
                 for (int s = 0; s < Sets; s++)
                 {
-                    using Tensor a = new(new TensorShape(1, Rank + N), DType.F32), b = new(new TensorShape(1, Stream), DType.F32);
-                    be.Linear(a, xRow, merged[s], null);
-                    be.Linear(b, low, up[s], null);
+                    be.Linear(a[s], xRow, merged[s], null);
+                    be.Linear(b[s], low, up[s], null);
                 }
             }
             foreach ((string name, Action work) in new[] { ("HcGatedRead Q8_0", (Action)Read), ("HcGatedWrite", Write), ("dense GEMVs, same bytes", Dense) })
