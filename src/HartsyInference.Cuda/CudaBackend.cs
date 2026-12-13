@@ -9170,25 +9170,25 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // Best-effort: this runs while the capture's own failure unwinds, so a failure here must not replace that exception.
             if (graph.ArenaBase != 0)
             {
-                // An activation still bound into the arena would be read at an address a later capture can reuse, so it is unbound first.
+                // A stream still capturing (the abort failed too) takes no free and no sidecar free. A failed query reads as still capturing,
+                // as in ReleaseGraphLeases.
+                bool captures = CudaDriverApi.cuStreamIsCapturing(_stream.Handle, out int captureStatus) != 0 || captureStatus != 0;
+                // Activations and Q8_1 sidecars still bound into the arena would be read at an address a later capture can reuse, so they go first.
                 bool unbound = true;
-                try { GpuTransferHelper.UnbindActivationsInArena(graph.ArenaBase); }
+                try { GpuTransferHelper.UnbindActivationsInArena(graph.ArenaBase, captures); }
                 catch (Exception unbindEx)
                 {
                     unbound = false;
                     HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's activations were not all unbound ({unbindEx.Message}); its arena stays allocated.");
                 }
-                // A stream still capturing (the abort failed too) takes no free: the free would be recorded into that capture and its sync would
-                // fail. A failed query reads as still capturing, as in ReleaseGraphLeases.
-                bool captures = CudaDriverApi.cuStreamIsCapturing(_stream.Handle, out int captureStatus) != 0 || captureStatus != 0;
                 if (unbound && !captures)
                 {
                     try { GpuTransferHelper.FreeGraphArena(graph.ArenaBase); }
                     catch (Exception freeEx) { HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's arena was not freed ({freeEx.Message}); it stays allocated."); }
                 }
-                else if (captures)
+                else
                 {
-                    HartsyInference.Core.Logging.Logs.Warning("[Cuda] a refused capture's stream still captures after the abort failed; its arena stays allocated.");
+                    HartsyInference.Core.Logging.Logs.Warning($"[Cuda] a refused capture's arena stays allocated ({(captures ? "the stream still captures" : "its activations could not be unbound")}).");
                 }
             }
             throw;
