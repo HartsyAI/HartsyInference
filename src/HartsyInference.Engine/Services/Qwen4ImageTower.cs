@@ -13,10 +13,11 @@ namespace HartsyInference.Engine.Services;
 /// A qwen4exp model's Qwen3-VL mmproj tower, loaded on the first image instead of with the model, so a text-only load plans, places and
 /// sizes its expert caches exactly as it would without the sidecar. Each image is encoded on the device with room at that moment (the
 /// stage-0 card first, where the rows are spliced). On a streaming backend (CUDA) without room, the tower reserves its room once: the
-/// expert cache's budget is lowered by what the tower needs and trimmed to it, the weights are uploaded, and the tower stays resident, so
-/// later images need neither an upload nor a trim. The cache's refills stay within the lowered budget, so they never grow back into that
-/// room. A tower that fits without a trim stays only while the planner's reserve (<see cref="TextPlacementPlanner.ReserveBytes"/>) stays free
-/// beside it. Any other backend trims the cache for one encode and frees the tower after it. Not thread-safe: the caller holds the slot lock.
+/// expert cache's budget is lowered to where its trim leaves the cache (by what the tower needs, or more), the weights are uploaded, and the
+/// tower stays resident, so later images need neither an upload nor a trim. The cache's refills stay within the lowered budget, so they never
+/// grow back into that room. A tower that fits without a trim stays only while the planner's reserve
+/// (<see cref="TextPlacementPlanner.ReserveBytes"/>) stays free beside it. Any other backend trims the cache for one encode and frees the tower
+/// after it. Not thread-safe: the caller holds the slot lock.
 /// </summary>
 internal sealed class Qwen4ImageTower : IDisposable
 {
@@ -208,10 +209,10 @@ internal sealed class Qwen4ImageTower : IDisposable
     }
 
     /// <summary>Lowers the expert cache's budget by <paramref name="bytes"/> and trims the cache so that it gives back at least
-    /// <paramref name="shortfall"/>, the room the tower takes now, so the room is real even when the cache holds less than its budget. The trim goes
-    /// to the lower of the new budget and the resident bytes less the shortfall. The pool is drained after it, so the freed blocks reach the driver
-    /// before the upload. The cache's refills stay within the lowered budget, so they never grow back into that room. The reduction is recorded, and
-    /// <see cref="RestoreReserve"/> returns it when the tower is released.</summary>
+    /// <paramref name="shortfall"/>, the room the tower takes now, so the room is real even when the cache holds less than its budget. The budget and
+    /// the trim both end at the lower of the budget less the bytes and the residency less the shortfall (and never below the floor), so the cache's
+    /// refills cannot grow into the room the tower takes. The pool is drained after the trim, so the freed blocks reach the driver before the upload.
+    /// The reduction is recorded, and <see cref="RestoreReserve"/> returns all of it when the tower is released.</summary>
     /// <returns>False, with nothing changed, when the budget is already at the planner's floor: nothing can be reserved there, so nothing is
     /// trimmed.</returns>
     private bool ReserveRoom(Device device, IStreamingWeightCache streaming, long bytes, long shortfall, string name, string why)
@@ -219,7 +220,9 @@ internal sealed class Qwen4ImageTower : IDisposable
         Core.Backends.Experts.ExpertCacheBase cache = device.Offload!.CacheBase;
         long budget = cache.BudgetBytes;
         long floor = TextPlacementPlanner.MinExpertBudgetBytes;
-        long lowered = Math.Max(Math.Min(budget, floor), budget - bytes);
+        // The budget ends where the trim leaves the cache: the lower of the budget less the tower's bytes and the residency less the shortfall.
+        // A budget left above that would let refills grow into the room the tower's activations need, when the cache had headroom.
+        long lowered = Math.Max(Math.Min(budget, floor), Math.Min(budget - bytes, cache.ResidentBytes - shortfall));
         long reserved = budget - lowered;
         if (reserved == 0)
         {
@@ -228,8 +231,7 @@ internal sealed class Qwen4ImageTower : IDisposable
             return false;
         }
         cache.SetBudget(lowered);
-        long target = Math.Max(0, Math.Min(lowered, cache.ResidentBytes - shortfall));
-        long gave = cache.Trim(target);
+        long gave = cache.Trim(lowered);
         _reservedBytes += reserved;
         streaming.DrainAndReleasePool();
         DeviceMemoryUsage after = device.Backend.GetDeviceMemoryUsage();

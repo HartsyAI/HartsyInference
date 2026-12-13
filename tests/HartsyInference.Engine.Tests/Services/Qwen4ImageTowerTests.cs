@@ -336,7 +336,8 @@ public sealed class Qwen4ImageTowerTests : IDisposable
 
         tower.Encode(Image(), 8, 8);
 
-        Assert.Equal(resident, experts.Cache.BudgetBytes);
+        // The budget ends where the trim leaves the cache, so refills cannot take the room the tower needs back.
+        Assert.Equal(resident - shortfall, experts.Cache.BudgetBytes);
         Assert.True(experts.Cache.ResidentBytes <= resident - shortfall,
             $"the trim gave back the {shortfall >> 20} MB shortfall, not only the bytes above the lowered budget");
         Assert.Same(stage0, tower.ResidentOn);
