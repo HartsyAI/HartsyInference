@@ -500,8 +500,13 @@ no bug, any more than one bad seed was proof there was one.
   the call (SwarmUI loads the image, audio and LLM extensions as separate engine copies on one context per
   GPU); the offending call itself fails with `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT` (906). The engine's own
   synchronous transfers (`CudaMemory`) run on the calling backend's stream for this reason, so look for a raw
-  driver call on stream 0 or a context-wide sync. The owner falls back to eager and recaptures
-  (`StepGraphFailureBudget`); the same failure on every attempt means a capture-illegal op in the step itself.
+  driver call on stream 0 or a context-wide sync. An owner runs the step eagerly when its capture is refused
+  (`StepGraphCapture.TryCapture`: the batch scheduler, the SSM pipeline and the Csm frame streams) and stops
+  trying once its `StepGraphFailureBudget` is exhausted, after three refusals. An exhausted owner stays eager
+  until it is rebuilt. On hardware, 50 captures with a second thread making synchronous legacy `cuMemcpyDtoH`
+  calls on the same context gave 10 captured and 40 refused (901; the copy itself returned 906); with that
+  thread idle or absent, 50 of 50 captured. The same failure on every attempt means a capture-illegal op in the
+  step itself.
 - **`CUDA_ERROR_ILLEGAL_ADDRESS` (700) on the second generation of a loaded pipeline, with the context unusable afterwards** (every cleanup step then fails): a captured step graph is replaying against weights that were freed after the first generation and uploaded again elsewhere. Freeing weights does not invalidate the graph (an activation free does), so the denoiser must invalidate it before it frees its weights (`Hunyuan3DDit.InvalidateStepGraph`); a pipeline freed between runs never shows it.
 - **`step-graph capture recorded a FREE of external device ptr` outside a capture step** means a capture window
   was left open. Look for the earlier failure that should have closed it: a `StepGraphReset` that threw, or a
