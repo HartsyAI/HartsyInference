@@ -463,9 +463,6 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // Loads the model under the lock and, for a request the scheduler takes, leases the scheduler before the lock is released.
             scheduler = await Task.Run(() => PrepareSlot(slot, deviceKey, spec, request, diagnosticId, cancel), cancel).ConfigureAwait(false);
-            // A text-only request after a quiet period gives back the room an image tower reserved, before it generates; the cache refills into it.
-            if (LastImage(request) is null && slot.Qwen4Tower is { } tower)
-                await Task.Run(() => tower.ReleaseIfIdle(), cancel).ConfigureAwait(false);
             // The loaded model decides what an unset thinking switch means; the text and image routes both render the request filled in here.
             request = TextSamplingDefaults.WithDefaultThinking(request, TextSamplingDefaults.ArchitectureOf(slot));
             if (scheduler is null)
@@ -544,6 +541,9 @@ public sealed partial class TextService : ITextService, IDisposable
             try
             {
                 ImageData? image = LastImage(request);
+                // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
+                // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
+                if (image is null) slot.Qwen4Tower?.ReleaseIfIdle();
                 // Without its tower the text route would drop the image silently, so the request is refused by name.
                 if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
                     throw new NotSupportedException(Qwen4NoVisionMessage);

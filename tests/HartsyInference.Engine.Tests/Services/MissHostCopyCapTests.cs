@@ -49,4 +49,27 @@ public sealed class MissHostCopyCapTests
         Assert.Equal(5 * Gib + 5 * Gib / 16, reserved);
         Assert.Equal(before, CudaMoeOffload.AutoHostCopyCap(expertBytes, 12 * Gib, spare));
     }
+
+    /// <summary>The spare counts the copies a cap change drops, so it reads the same whether or not they are allocated yet.</summary>
+    [Fact]
+    public void TheSpareCountsTheCopiesAChangeDrops()
+    {
+        // Nine GiB available with three GiB pinned reads the same as twelve GiB available with none: four GiB is spare past the reserve.
+        Assert.Equal(4 * Gib, CudaMoeOffload.SpareHostBytes(9 * Gib, 3 * Gib));
+        Assert.Equal(CudaMoeOffload.SpareHostBytes(12 * Gib, 0), CudaMoeOffload.SpareHostBytes(9 * Gib, 3 * Gib));
+    }
+
+    [Fact]
+    public void TheSpareIsNeverNegative()
+    {
+        Assert.Equal(0, CudaMoeOffload.SpareHostBytes(6 * Gib, 0));
+        Assert.Equal(Gib, CudaMoeOffload.SpareHostBytes(6 * Gib, 3 * Gib));
+    }
+
+    /// <summary>Without the held copies the spare here is one GiB, so the cap is one GiB; counting them gives four GiB.</summary>
+    [Fact]
+    public void TheCapUsesTheSpareThatCountsTheCopies()
+    {
+        Assert.Equal(4 * Gib, CudaMoeOffload.AutoHostCopyCap(16 * Gib, 12 * Gib, CudaMoeOffload.SpareHostBytes(9 * Gib, 3 * Gib)));
+    }
 }

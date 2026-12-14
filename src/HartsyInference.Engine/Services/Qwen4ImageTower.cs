@@ -23,7 +23,8 @@ namespace HartsyInference.Engine.Services;
 internal sealed class Qwen4ImageTower : IDisposable
 {
     /// <summary>How long no image may come before a reservation is given back. A text-only request after it releases the reservation before it
-    /// generates, so the cache refills into the room; quick alternation of images and text keeps the reservation.</summary>
+    /// generates, so the cache refills into the room; quick alternation of images and text keeps the reservation. Nothing releases it on a
+    /// timer, so a reservation can outlive the last image until a text request arrives.</summary>
     internal static readonly TimeSpan IdleReleaseAfter = TimeSpan.FromSeconds(60);
 
     private readonly IReadOnlyList<Device> _devices;
@@ -74,7 +75,6 @@ internal sealed class Qwen4ImageTower : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(rgb);
-        _lastImage = _clock();
         if (_encoder is null)
         {
             Logs.Info($"[Qwen4ImageTower] Loading '{Path.GetFileName(MmprojPath)}' for the first image.");
@@ -97,12 +97,13 @@ internal sealed class Qwen4ImageTower : IDisposable
             throw;
         }
         AfterEncode(device, trimmed);
+        _lastImage = _clock();
         return features;
     }
 
     /// <summary>Gives back a reservation once no image has come for <see cref="IdleReleaseAfter"/>: the tower is freed, the expert cache's budget and
     /// host-copy cap return, and the cache refills on its next use. Only a reservation is released; a tower that fits beside its cache stays as it
-    /// always has. Called under the slot lock, before a text-only request generates.</summary>
+    /// always has. Called under the slot lock and the device gate, before a text-only request generates.</summary>
     /// <returns>True when the reservation was released.</returns>
     internal bool ReleaseIfIdle()
     {
