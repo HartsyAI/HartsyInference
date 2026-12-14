@@ -541,6 +541,9 @@ public sealed partial class TextService : ITextService, IDisposable
             try
             {
                 ImageData? image = LastImage(request);
+                // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
+                // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
+                if (image is null) slot.Qwen4Tower?.ReleaseIfIdle();
                 // Without its tower the text route would drop the image silently, so the request is refused by name.
                 if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
                     throw new NotSupportedException(Qwen4NoVisionMessage);
@@ -1594,7 +1597,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            AttachQwen4Tower(slot, path, [.. stages.Select((stage, s) => new Qwen4ImageTower.Device(stage.Backend, stageOffloads[s]))]);
+            AttachQwen4Tower(slot, path, [.. stages.Select((stage, s) => TowerDevice(stage.Backend, stageOffloads[s]))]);
         }
         catch
         {
@@ -2083,7 +2086,8 @@ public sealed partial class TextService : ITextService, IDisposable
             if (qwen4)
             {
                 if (!qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
-                AttachQwen4Tower(slot, path, [new Qwen4ImageTower.Device(backend, slot.ExpertOffloads.Count > 0 ? slot.ExpertOffloads[^1] : null)]);
+                MoeExpertOffload? towerOffload = slot.ExpertOffloads.Count > 0 ? slot.ExpertOffloads[^1] : null;
+                AttachQwen4Tower(slot, path, [TowerDevice(backend, towerOffload)]);
             }
             else
             {
@@ -2348,6 +2352,11 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.Qwen4Tower = new Qwen4ImageTower(mmproj, distinct);
         slot.VisionPath = mmproj;
     }
+
+    /// <summary>A device for the image tower. With an expert offload, the tower recomputes that offload's miss host-copy cap whenever it changes the
+    /// cache's budget.</summary>
+    private static Qwen4ImageTower.Device TowerDevice(IBackend backend, MoeExpertOffload? offload) =>
+        new(backend, offload, offload is null ? null : () => CudaMoeOffload.RefreshMissHostCopies(offload));
 
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
     /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,

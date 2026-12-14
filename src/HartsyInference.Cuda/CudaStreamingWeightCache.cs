@@ -68,6 +68,9 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
         }
     }
 
+    /// <summary>Host bytes the owned copies hold now; a change to <see cref="HostCopyCapBytes"/> frees them.</summary>
+    public long HostCopyBytesHeld => _hostCopies?.BytesHeld ?? 0;
+
     /// <inheritdoc/>
     public void ReleaseHostCopies() => _hostCopies?.Clear();
 
