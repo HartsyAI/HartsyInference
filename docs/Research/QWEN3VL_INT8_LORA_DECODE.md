@@ -1,6 +1,13 @@
 # Packed INT8 Qwen3-VL decode with a LoRA adjunct
 
-Status: open. Repro: `Cuda_DecodeWithAdapterOnOneProjection_Bisects` (red until fixed). Found on an RTX 3060, 2026-12-10.
+Status: closed, not a defect. The repro compared two decode steps for different tokens.
+
+## Conclusion (2026-12-15)
+
+`Run` in the test picks each side's own argmax from its prefill logits and decodes that token. On the 3060 the prefill argmax differed: CPU 125, CUDA 434. Prefill logits agree to 1e-2, but a flipped argmax makes the decode step a different token, so the logits are uncorrelated (1.35 relative RMS, about sqrt 2 for unrelated vectors).
+
+With one forced token on both sides (the CPU's argmax), the same all-four, all-layer case agrees: decode relRMS 1.15e-2 (preloaded and not). The test now asserts that (`Cuda_DecodeWithAdapterOnAllProjections_AgreesWithTheCpuForOneForcedToken`). The 1.35 numbers in the earlier sections below were measured with the unforced comparison; the trace and the sweep describe where the disagreement showed up, not a kernel fault. The k/v buffer and temporary-free experiments were run against that unforced comparison too and are not needed.
+
 
 ## What is wrong
 

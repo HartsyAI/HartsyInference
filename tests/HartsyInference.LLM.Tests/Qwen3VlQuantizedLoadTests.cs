@@ -454,11 +454,11 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
     }
 
-    /// <summary>REPRO (red until fixed). Bisects the packed INT8 decode mismatch on CUDA: the same LoRA on one projection kind at a time (all layers), and on all, against the
+    /// <summary>A packed INT8 Qwen3-VL with a LoRA adjunct on all four projections of all four layers decodes like the CPU. Both sides are fed the same token: the same LoRA on one projection kind at a time (all layers), and on all, against the
     /// CPU's widened copy. Prefill and one decode step are compared for each.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
-    public void Cuda_DecodeWithAdapterOnOneProjection_Bisects()
+    public void Cuda_DecodeWithAdapterOnAllProjections_AgreesWithTheCpuForOneForcedToken()
     {
         (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
         using ShardSet source = LoadAll(dir);
@@ -478,10 +478,15 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: Make());
             using Qwen3VlTextDecoder device = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: Make());
             if (preload) device.PreloadWeights(cuda);
-            (float[] wantLogits, _, float[] wantDecode) = Run(cpu, prompt, []);
-            (float[] logits, _, float[] decode) = Run(device, prompt, [], cuda);
-            output.WriteLine($"adapter on {only}: prefill relRMS {RelRms(wantLogits, logits):E3}, decode relRMS {RelRms(wantDecode, decode):E3}");
-            if (preload) Assert.True(RelRms(wantDecode, decode) < 3e-2, $"{only}: decode relRMS {RelRms(wantDecode, decode):E3} against the CPU");
+            // The decode step feeds ONE token to both sides: the CPU's argmax. Run() picks each side's own argmax, so a flipped argmax
+            // gives a decode step for a different token on the two sides, which reads as uncorrelated logits.
+            (float[] wantLogits, _, _) = Run(cpu, prompt, []);
+            (float[] logits, _, _) = Run(device, prompt, [], cuda);
+            int token = ArgMax(wantLogits), deviceToken = ArgMax(logits);
+            float[] wantDecode = ForcedDecode(cpu, prompt, _backend, token), decode = ForcedDecode(device, prompt, cuda, token);
+            output.WriteLine($"adapter on {only}: prefill relRMS {RelRms(wantLogits, logits):E3}, argmax cpu {token} cuda {deviceToken}, "
+                + $"forced decode relRMS {RelRms(wantDecode, decode):E3}");
+            Assert.True(RelRms(wantDecode, decode) < 3e-2, $"{only}: decode relRMS {RelRms(wantDecode, decode):E3} against the CPU");
         }
     }
 
@@ -772,6 +777,14 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>Prefill logits and layer-(layers-2) rows over <paramref name="ids"/>, then one greedy decode step's logits.</summary>
+    /// <summary>One decode step after <paramref name="ids"/>, for the given token, on the given backend.</summary>
+    private static float[] ForcedDecode(Qwen3VlTextDecoder decoder, int[] ids, IBackend backend, int token)
+    {
+        using Qwen3VlDecodeSession session = new(decoder, backend, new Qwen3VlSessionOptions());
+        session.ForwardLogits(ids, []);
+        return session.ForwardLogits([token], []);
+    }
+
     private (float[] Logits, float[] Rows, float[] Decode) Run(Qwen3VlTextDecoder decoder, int[] ids, Qwen3VlVisualFeatures[] visuals,
         IBackend? backend = null)
     {
