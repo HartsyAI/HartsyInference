@@ -24,9 +24,6 @@ public sealed partial class Ideogram4RecipePipeline
     /// <summary>Opens the magic prompt of an adapter folder over this pipeline's text encoder file; null on Ideogram 4.</summary>
     internal Func<string, IIdeogram46MagicPrompt>? OpenMagicPrompt { get; init; }
 
-    /// <summary>Refuses a magic prompt the GPU cannot run, before anything is evicted for it; null when there is nothing to refuse.</summary>
-    internal Action? CheckMagicPrompt { get; init; }
-
     /// <summary>The transformer's file name, reported with every image: a model has several builds, and which one ran decides speed and memory.</summary>
     internal string CheckpointName { get; init; } = "";
 
@@ -149,7 +146,6 @@ public sealed partial class Ideogram4RecipePipeline
         if (RegionalPromptResolver.HasRegionParts(request.Prompt))
             throw new NotSupportedException("The magic prompt rewrites the whole prompt, so it cannot be combined with region tags.");
         if (OpenMagicPrompt is null) throw new InvalidOperationException("This pipeline was built without a magic prompt.");
-        CheckMagicPrompt?.Invoke();
         _pipeline.EvictResidentWeights();
         using IIdeogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
         string caption = magicPrompt.Expand(request.Prompt, width, height, references, (ulong)seed, cancel);

@@ -830,7 +830,7 @@ mirror. Architecture, layouts and licence: [IDEOGRAM_4_6_ARCHITECTURE](../Resear
 
 - **Use.** `hartsy image "<prompt>" -m ideogram4.6-dev`. A plain prompt or a JSON caption works. `--reference-image` (repeatable) edits or
   combines images; snapback then restores the pixels the edit did not change (`--snapback off` keeps the raw output).
-  `--magic-prompt <folder>` first expands the prompt into a JSON caption with Ideogram's LoRA on the Qwen3-VL-8B encoder. The magic prompt is refused on the INT8 encoder: its LoRA's decode step on the GPU differs from the CPU by 1.35 relative RMS (see ROADMAP). The engine has no other encoder for Ideogram 4.6 yet, so the magic prompt is unavailable on the GPU until that is fixed; the CPU runs it.
+  `--magic-prompt <folder>` first expands the prompt into a JSON caption with Ideogram's LoRA on the Qwen3-VL-8B encoder. The magic prompt runs on the INT8 encoder with its LoRA; the CPU and the 4090 runs of 2026-12-10 gave coherent captions (see [#1788](https://github.com/HartsyAI/HartsyInference/pull/1788)).
 - **Checkpoints.** The INT8 ConvRot file (the catalog's) and the bf16 file ran. The fp8, nf4 and split-attention layouts are tested on
   tiny files only.
 - **RTX 4090** (INT8, 12 steps, 2026-12-10): 14 to 16 s for a 1024x1024 image or a one-reference edit with the files in memory, 40 s at

@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.479
 
-- Ideogram 4.6 dev (gated weights, Ideogram 4.6 Non-Commercial licence: serving the model to others needs an agreement with Ideogram) runs text-to-image and editing with reference images through `hartsy image -m ideogram4.6-dev` (`--reference-image`; `--magic-prompt` is refused on the GPU until a packed INT8 decode defect is fixed), with edits that match Ideogram's own code at 45 to 49 dB; a 1024x1024 image takes about 15 s on an RTX 4090 once the files are in memory, and it streams on a 12 GB card.
+- Ideogram 4.6 dev (gated weights, Ideogram 4.6 Non-Commercial licence: serving the model to others needs an agreement with Ideogram) runs text-to-image and editing with reference images through `hartsy image -m ideogram4.6-dev` (`--reference-image`, optional `--magic-prompt`), with edits that match Ideogram's own code at 45 to 49 dB; a 1024x1024 image takes about 15 s on an RTX 4090 once the files are in memory, and it streams on a 12 GB card.
 
 ## alpha.478
 

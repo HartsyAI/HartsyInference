@@ -8,7 +8,6 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.ModelAssets.Duo;
-using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Features;
@@ -27,24 +26,6 @@ public sealed class Ideogram46MagicPrompt : IIdeogram46MagicPrompt
 
     private const int ReferenceMaxSide = 1024;
     private const string Brief = "text_to_image_brief", Caption = "text_to_image_caption", Edit = "image_to_image";
-
-    /// <summary>The refusal for an INT8 encoder under the magic prompt's LoRA: the packed INT8 decode step disagrees with the CPU (1.35 relative RMS on
-    /// the INT8 test; see ROADMAP). Until that is fixed the bf16 encoder is the one to use.</summary>
-    internal const string Int8LoraRefusal = "The magic prompt over an INT8 Qwen3-VL encoder with its LoRA is refused on the GPU: its decode step "
-        + "disagrees with the CPU (1.35 relative RMS). Ideogram 4.6 has no other encoder in the engine yet, so the magic prompt is unavailable there "
-        + "until that is fixed.";
-
-    /// <summary>Refuses an encoder file that carries ComfyUI's INT8 layout (a <c>.comfy_quant</c> per projection).</summary>
-    /// <exception cref="NotSupportedException">The file is INT8; <see cref="Int8LoraRefusal"/>.</exception>
-    internal static void RefuseInt8Encoder(string encoderPath)
-    {
-        using SafeTensorsLoader loader = new();
-        loader.Load(encoderPath);
-        if (loader.Descriptors.Keys.Any(key => key.EndsWith(".comfy_quant", StringComparison.Ordinal)))
-        {
-            throw new NotSupportedException(Int8LoraRefusal);
-        }
-    }
 
     /// <summary>The fields of <c>Qwen/Qwen3-VL-8B-Instruct</c>'s <c>config.json</c> (Apache-2.0) the loader reads; a single-file encoder ships none.</summary>
     internal const string Qwen3Vl8BConfig = """
@@ -92,7 +73,6 @@ public sealed class Ideogram46MagicPrompt : IIdeogram46MagicPrompt
         ArgumentException.ThrowIfNullOrEmpty(adapterFolder);
         ArgumentException.ThrowIfNullOrEmpty(encoderPath);
         ArgumentNullException.ThrowIfNull(backend);
-        RefuseInt8Encoder(encoderPath);
         foreach (string file in new[] { "system_prompts.json", "generation_config.json", "tokenizer.json" })
         {
             if (!File.Exists(Path.Combine(adapterFolder, file)))

@@ -218,8 +218,6 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
             {
                 CheckpointName = Path.GetFileName(context.CheckpointPath),
                 OpenMagicPrompt = v46 ? folder => Ideogram46MagicPrompt.Open(folder, encoderPath, context.Backend) : null,
-                // Refused before the transformer is evicted for the caption. The CPU has no packed decode, so it is not refused there.
-                CheckMagicPrompt = v46 && context.Backend is not HartsyInference.Core.Backends.Cpu.CpuBackend ? () => Ideogram46MagicPrompt.RefuseInt8Encoder(encoderPath) : null,
             };
         }
         catch (Exception ex)
