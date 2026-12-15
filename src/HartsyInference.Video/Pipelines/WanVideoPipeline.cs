@@ -20,7 +20,7 @@ namespace HartsyInference.Video.Pipelines;
 /// <summary>Wan-Video (Wan-AI, Apache-2.0) text-to-video pipeline — Wan2.2 TI2V-5B. Maximum reuse: the DiT denoises directly in VAE-latent space <c>[1,48,T,H,W]</c> (the transformer patchifies/unpatchifies internally), and the VAE is the **already-built <see cref="Wan22VaeDecoder"/>** (z=48, 16×/4×, streaming). UniPC multistep (flow sigmas) + 2-way text CFG; reuses <see cref="LancePipelineCommon"/> + frame streaming.
 ///
 /// <para>Takes pre-computed umT5 features (encode upstream with the shared T5 encoder). <c>T_lat = (num_frames−1)/4 + 1</c>; latent <c>H/16 × W/16</c>. <b>Status: built, first-run validation pending</b> — the flow-match shift (5.0/3.0), scheduler (UniPC vs Euler), and DiT timestep scaling are validation-gated.</para></summary>
-public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
+public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
 {
     private readonly WanVideoTransformer _transformer;
     private readonly WanVideoTransformer? _transformer2;   // low-noise expert (Wan2.2 A14B MoE)
@@ -123,6 +123,14 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
         Action<GenerationProgress>? onProgress = null, Tensor? firstFrameLatent = null, Tensor? lastFrameLatent = null)
     {
         Tensor latent = RunDenoise(promptEmbeds, negativeEmbeds, request, numFrames, onProgress, firstFrameLatent, lastFrameLatent, out int seed);
+        byte[][] frames = DecodeAndDispose(latent);
+        Logs.Info($"Wan-Video T2V complete ({frames.Length} frames, seed={seed})");
+        return (frames, request.Width, request.Height, seed);
+    }
+
+    /// <summary>Decodes the clip <paramref name="latent"/> on the VAE's backend and disposes it. Returns one RGB24 array per frame.</summary>
+    private byte[][] DecodeAndDispose(Tensor latent)
+    {
         // LOAD-BEARING for VaeDevice: RunDenoise's latents are already host-current (FlowUniPCMultistepScheduler.Step
         // writes sample.DataPointer host-side every iteration), so no explicit Sync()+DataPointer read is needed
         // before handing off to a VaeBackend on another device — unlike the device-resident-latent pipelines.
@@ -136,8 +144,7 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
         byte[][] frames = new byte[f][];
         for (int i = 0; i < f; i++) frames[i] = FrameToBytes(rgb, i);
         rgb.Dispose();
-        Logs.Info($"Wan-Video T2V complete ({frames.Length} frames, seed={seed})");
-        return (frames, request.Width, request.Height, seed);
+        return frames;
     }
 
     /// <summary>Streams decoded frames (pull-based → memory bounded; pair with an <c>IVideoEncoder</c>).
@@ -443,7 +450,7 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
             || firstFrameLatent is not null || lastFrameLatent is not null))
             throw new NotSupportedException("The denoiser probe covers Wan's text-to-video loop without the step cache: on one GPU "
                 + "(record or replay), or with context parallelism on replay only, against a single-GPU record.");
-        using IDisposable? textKv = OpenTextKvCache(stream, tLat, hLat, wLat, promptEmbeds, negativeEmbeds,
+        using IDisposable? textKv = OpenTextKvCache(stream, GridTokens(tLat, hLat, wLat), promptEmbeds, negativeEmbeds,
             cfgParallelEnabled ? CfgParallelBackend : cpEnabled ? CpBackends![1] : null, blockAct);
         DenoiserProbe? probe = DenoiserProbe.Open(steps);
 
@@ -970,13 +977,13 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
 
     /// <summary>Opens the single-expert transformer's text cross-attention K/V cache when the DiT is fully resident and every
     /// backend the loop runs on still has the activation reserve free beside both contexts' K/V; null otherwise.</summary>
-    private IDisposable? OpenTextKvCache(BlockStreamingScope? stream, int tLat, int hLat, int wLat, Tensor promptEmbeds,
-        Tensor negativeEmbeds, IBackend? second, DType blockAct)
+    private IDisposable? OpenTextKvCache(BlockStreamingScope? stream, long tokens, Tensor promptEmbeds, Tensor negativeEmbeds,
+        IBackend? second, DType blockAct)
     {
         if (_transformer2 is not null || stream?.Streaming == true)
             return null;
         int contextTokens = (int)Math.Max(promptEmbeds.Shape[0], negativeEmbeds.Shape[0]);
-        long need = WanActivationReserveBytes(tLat, hLat, wLat, _config.InnerDim, _config.PatchSize, blockAct.SizeInBytes)
+        long need = WanActivationReserveBytes(tokens, _config.InnerDim, blockAct.SizeInBytes)
             + _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, blockAct);
         long free = Backend.FreeMemoryBytes();
         if (free < need || second?.FreeMemoryBytes() < need)
@@ -1018,6 +1025,16 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
         int branchBytes)
     {
         long tokens = (long)Math.Max(1, tLat / patch.T) * Math.Max(1, hLat / patch.H) * Math.Max(1, wLat / patch.W);
+        return WanActivationReserveBytes(tokens, innerDim, branchBytes);
+    }
+
+    private long GridTokens(int tLat, int hLat, int wLat) =>
+        (long)(tLat / _config.PatchSize.T) * (hLat / _config.PatchSize.H) * (wLat / _config.PatchSize.W);
+
+    /// <summary><see cref="WanActivationReserveBytes(int, int, int, int, ValueTuple{int, int, int}, int)"/> for a sequence of
+    /// <paramref name="tokens"/> tokens, which counts in-context streams as well as the target grid.</summary>
+    internal static long WanActivationReserveBytes(long tokens, int innerDim, int branchBytes)
+    {
         // The block's residual, plus q/k/v, the attention output and the FFN's two wide intermediates in the branch dtype.
         long perForward = tokens * innerDim * (sizeof(float) + 7L * branchBytes);
         return perForward + (1536L * 1024 * 1024);
@@ -1030,7 +1047,10 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
 
     /// <summary>Post-denoise DiT residency (the vram.keepModels idiom): keeps the single-expert transformer device-resident across generations — the next gen's PreloadWeights becomes a cache-hit no-op — unless measured free VRAM can't cover the VAE decode (grid-scaled estimate; an OOM is worse than one re-upload). MoE experts always free: two 14B experts never co-reside. A VAE on its OWN device (<see cref="DiffusionPipelineBase.VaeBackend"/>) never contends with the DiT's VRAM on <see cref="DiffusionPipelineBase.Backend"/>, so the decode-headroom check is skipped when split — the DiT just stays resident.</summary>
     /// <param name="streamed">The denoise streamed its blocks, so the scope has already evicted them and only the shared weights are left to free.</param>
-    private void ReleaseOrKeepTransformer(int numFrames, int width, int height, bool streamed)
+    private void ReleaseOrKeepTransformer(int numFrames, int width, int height, bool streamed) =>
+        ReleaseOrKeepTransformer(WanDecodeReserveBytes(numFrames, width, height), streamed);
+
+    private void ReleaseOrKeepTransformer(long decodeNeed, bool streamed)
     {
         _ditPin.Resident = false;
         if (_transformer2 is not null)
@@ -1050,7 +1070,6 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
             return;
         }
         Backend.TrimMemoryPool();
-        long decodeNeed = WanDecodeReserveBytes(numFrames, width, height);
         long free = Backend.FreeMemoryBytes();
         if (free < decodeNeed)
         {

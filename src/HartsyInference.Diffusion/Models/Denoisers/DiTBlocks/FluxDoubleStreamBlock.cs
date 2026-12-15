@@ -134,13 +134,13 @@ public sealed class FluxDoubleStreamBlock
         {
             // Weight damp rides the GEMM alpha (any dtype); biases need value-scaled copies (the epilogue
             // adds bias after alpha). Runs once per transformer instance at load.
-            _toOutWeight.Fp8ScaleFactor *= branchDamp;
+            _toOutWeight.DampOutput(branchDamp);
             _toOutBias = ChromaF16.DampBias(_toOutBias, branchDamp);
-            _toAddOutWeight.Fp8ScaleFactor *= branchDamp;
+            _toAddOutWeight.DampOutput(branchDamp);
             _toAddOutBias = ChromaF16.DampBias(_toAddOutBias, branchDamp);
-            imgFfnOutWeight.Fp8ScaleFactor *= branchDamp;
+            imgFfnOutWeight.DampOutput(branchDamp);
             imgFfnOutBias = ChromaF16.DampBias(imgFfnOutBias, branchDamp);
-            txtFfnOutWeight.Fp8ScaleFactor *= branchDamp;
+            txtFfnOutWeight.DampOutput(branchDamp);
             txtFfnOutBias = ChromaF16.DampBias(txtFfnOutBias, branchDamp);
         }
 

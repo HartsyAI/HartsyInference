@@ -206,7 +206,8 @@ no bug, any more than one bad seed was proof there was one.
   projection that feeds an RMSNorm is exact only as `RMSNorm(c·x, c²·eps)`; with the plain eps the norm sees
   `c²·mean(x²) + eps`, so a sublayer with a small output is shrunk instead of normalized and the image goes hazy,
   low-contrast and loses composition (Ideogram 4 at 1/64). Tell: clean with `numerics.ditF16=false`, no Inf/NaN
-  anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. A whole-stream damp read
+  anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. The reverse fault, a matched eps with a damp the
+  product route ignores, amplifies those small outputs: the INT8 routes did that until #1764, and Ideogram 4 made normal-looking images that were further from F32. A whole-stream damp read
   through LayerNorm (Chroma/Flux) is the same identity; it is safe only while the stream variance dwarfs `eps/c²`.
 - **The damped F16 block loop goes non-finite at low sigma on LongCat-Image, and Ovis-Image disables it too: the cause is not found.**
   On the released LongCat weights (bf16, block-streamed, RTX 3060, 1024², same input and text rows) one forward each at sigma 1.0 (twice),
@@ -499,8 +500,14 @@ no bug, any more than one bad seed was proof there was one.
   the call (SwarmUI loads the image, audio and LLM extensions as separate engine copies on one context per
   GPU); the offending call itself fails with `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT` (906). The engine's own
   synchronous transfers (`CudaMemory`) run on the calling backend's stream for this reason, so look for a raw
-  driver call on stream 0 or a context-wide sync. The owner falls back to eager and recaptures
-  (`StepGraphFailureBudget`); the same failure on every attempt means a capture-illegal op in the step itself.
+  driver call on stream 0 or a context-wide sync. An owner runs the step eagerly when its capture is refused
+  (`StepGraphCapture.TryCapture`: the batch scheduler, the SSM pipeline and the Csm frame streams) and stops
+  trying once its `StepGraphFailureBudget` is exhausted, after three refusals. An exhausted owner stays eager
+  until it is rebuilt. On hardware, 50 captures with a second thread making synchronous legacy `cuMemcpyDtoH`
+  calls on the same context gave 10 captured and 40 refused (901; the copy itself returned 906) on the first
+  measurement. Later runs of the same arm captured 0 and 4 of 50, so the count varies from run to run; the refused
+  steps still ran eagerly and no request failed. With that thread idle or absent, 50 of 50 captured in every run.
+  The same failure on every attempt means a capture-illegal op in the step itself.
 - **`CUDA_ERROR_ILLEGAL_ADDRESS` (700) on the second generation of a loaded pipeline, with the context unusable afterwards** (every cleanup step then fails): a captured step graph is replaying against weights that were freed after the first generation and uploaded again elsewhere. Freeing weights does not invalidate the graph (an activation free does), so the denoiser must invalidate it before it frees its weights (`Hunyuan3DDit.InvalidateStepGraph`); a pipeline freed between runs never shows it.
 - **`step-graph capture recorded a FREE of external device ptr` outside a capture step** means a capture window
   was left open. Look for the earlier failure that should have closed it: a `StepGraphReset` that threw, or a

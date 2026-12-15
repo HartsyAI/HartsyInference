@@ -92,7 +92,7 @@ public sealed unsafe class ChromaSingleStreamBlock : IStreamingBlock
         _projOutBias = weights[$"{prefix}.proj_out.bias"];
         if (branchDamp != 1.0f)
         {
-            _projOutWeight.Fp8ScaleFactor *= branchDamp;
+            _projOutWeight.DampOutput(branchDamp);
             _projOutBias = ChromaF16.DampBias(_projOutBias, branchDamp);
         }
     }

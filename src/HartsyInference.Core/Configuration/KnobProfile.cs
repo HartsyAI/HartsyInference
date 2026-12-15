@@ -108,6 +108,21 @@ public sealed class KnobProfile
     /// <summary>Makes this profile current until the returned scope is disposed.</summary>
     public IDisposable Push() => KnobProfileScope.Push(this);
 
+    /// <summary>Whether two profiles pin the same knobs to the same values, names aside; null pins nothing, as an empty profile does. A
+    /// cache that keys on the current profile compares this rather than the instance, since callers build an equal profile per call.</summary>
+    public static bool SameSettings(KnobProfile? a, KnobProfile? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        int count = a?.Values.Count ?? 0;
+        if (count != (b?.Values.Count ?? 0)) return false;
+        if (count == 0) return true;
+        foreach (KeyValuePair<string, object?> entry in a!.Values)
+        {
+            if (!b!.Values.TryGetValue(entry.Key, out object? value) || !Equals(entry.Value, value)) return false;
+        }
+        return true;
+    }
+
     public override string ToString() => $"{Name} ({Values.Count} setting(s))";
 }
 

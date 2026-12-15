@@ -65,7 +65,9 @@ public sealed class MllamaGenerator
         // (ForwardEmbedsStaged treats it as the master copy and peer-copies it onto every other cross-attention
         // stage — see StageHasCrossAttn there).
         IBackend visionBackend = Staged ? _placement!.Stages[0].Backend : _backend;
+        long towerStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor crossStates = _vision.Encode(visionBackend, pixelValues);
+        double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int visLen = (int)crossStates.Shape[1];
 
         // 2. Llama-3 chat prompt with a single <|image|> placeholder before the question.
@@ -85,7 +87,9 @@ public sealed class MllamaGenerator
         using FixedKvCache cache = new(model.Config.NumLayers, 1, model.Config.NumKvHeads, model.Config.HeadDim, seqLen + maxTokens + 1);
         System.Text.StringBuilder sb = new();
 
-        // 3. Prefill (text embeddings + cross-attention to the vision states), then greedy/sampled decode.
+        // 3. Prefill (text embeddings + cross-attention to the vision states), then greedy/sampled decode. Its time adds the tower's;
+        // building and tokenizing the prompt stay outside, as on the text route.
+        long prefillStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         List<int> history = new();
         int token;
         using (Tensor embeds = new(new TensorShape(1, seqLen, hidden), DType.F32))
@@ -94,6 +98,7 @@ public sealed class MllamaGenerator
             using Tensor h = Forward(model, embeds, seqLen, 0, cache, crossStates, visLen);
             token = SampleLast(model, h, seqLen, sampler, history);
         }
+        double prefillMs = towerMs + System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
 
         int pos = seqLen;
         System.Diagnostics.Stopwatch decodeSw = System.Diagnostics.Stopwatch.StartNew();
@@ -112,7 +117,10 @@ public sealed class MllamaGenerator
         if (decoded > 1)
             HartsyInference.Core.Logging.Logs.Info(
                 $"[mllama] decode: {decoded} tokens in {decodeSw.Elapsed.TotalSeconds:F2}s = {decoded / decodeSw.Elapsed.TotalSeconds:F1} tok/s");
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = seqLen, Tokens = history.Count };
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token))
+        {
+            PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs, DecodeMilliseconds = decodeSw.Elapsed.TotalMilliseconds,
+        };
     }
 
     /// <summary>The hidden-state forward for one step (prefill or one decode token): staged across the placement (cross-attention states peer-copied per stage) when sharded, else the plain single-backend cross-attention path.</summary>

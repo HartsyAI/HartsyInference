@@ -61,6 +61,7 @@ public static class VideoRecipeRegistry
         new Video.WanAnimateRecipe(),
         new Video.WanAnimate2Recipe(),
         new Video.WanS2VRecipe(),
+        new Video.BerniniRecipe(),
         new Video.LtxVideoRecipe(),
         new Video.LtxVideo2Recipe(),
         // Separate registration because the distilled 2.5 sampling contract is indistinguishable from dev in the

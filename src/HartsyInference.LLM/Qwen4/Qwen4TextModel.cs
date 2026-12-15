@@ -50,8 +50,10 @@ public sealed class Qwen4TextModel : IHostReferenceTextModel
         Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(directory, "config.json")));
         long bytes = Qwen4ReferenceModel.DecodedHostBytes(directory, cfg);
         if (bytes > maxWeightBytes)
-            throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of F32 weights in host memory. The Qwen4 host reference loads every weight as F32 in host "
-                + $"memory and runs only checkpoints up to {maxWeightBytes / (1 << 20)} MiB; the released 35B-A3B checkpoint needs the device path, which is not built.");
+            throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of F32 weights in host memory. "
+                + "A Qwen4 safetensors directory runs only on the host reference, which loads every weight as F32 in host memory and "
+                + $"takes checkpoints up to {maxWeightBytes / (1 << 20)} MiB. Run the 35B-A3B release from its GGUF instead "
+                + "(catalog id qwen4exp), which runs on CUDA.");
         if (!File.Exists(Path.Combine(directory, TokenizerFile)))
             throw new HartsyInferenceException($"'{directory}' has no {TokenizerFile}, which the Qwen4 Text path needs to build its prompt.");
     }

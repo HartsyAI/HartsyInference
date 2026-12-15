@@ -17,7 +17,8 @@ public static unsafe class MiniMaxH3ControlNetCheckpointConverter
     public static Dictionary<string, Tensor> Convert(Dictionary<string, Tensor> source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        Dictionary<string, Tensor> normalized = CheckpointConvertUtils.ApplyFp8ScaledDequant(source);
+        // MiniMax-H3 honours each fp8 layer's full_precision_matrix_mult declaration (its mlp.fc2).
+        Dictionary<string, Tensor> normalized = CheckpointConvertUtils.ApplyFp8ScaledDequant(source, honourFp8FullPrecision: true);
         Dictionary<string, Tensor> output = new Dictionary<string, Tensor>(normalized.Count, StringComparer.Ordinal);
         HashSet<string> consumed = new HashSet<string>(StringComparer.Ordinal);
 
@@ -127,6 +128,8 @@ public static unsafe class MiniMaxH3ControlNetCheckpointConverter
         {
             Fp8ScaleFactor = q.Fp8ScaleFactor,
             Fp8InputScaleFactor = q.Fp8InputScaleFactor,
+            // One fused weight takes one route: if any part is kept off the native fp8 GEMM, all of it is.
+            SkipNativeFp8Gemm = q.SkipNativeFp8Gemm || k.SkipNativeFp8Gemm || v.SkipNativeFp8Gemm,
         };
         long qBytes = q.DType.ComputeByteCount(q.ElementCount);
         long kBytes = k.DType.ComputeByteCount(k.ElementCount);
@@ -159,6 +162,7 @@ public static unsafe class MiniMaxH3ControlNetCheckpointConverter
         {
             Fp8ScaleFactor = source.Fp8ScaleFactor,
             Fp8InputScaleFactor = source.Fp8InputScaleFactor,
+            SkipNativeFp8Gemm = source.SkipNativeFp8Gemm,
         };
         byte* input = (byte*)source.DataPointer;
         byte* output = (byte*)swapped.DataPointer;

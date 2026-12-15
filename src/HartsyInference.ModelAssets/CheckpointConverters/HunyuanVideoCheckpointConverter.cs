@@ -292,6 +292,7 @@ public static unsafe class HunyuanVideoCheckpointConverter
         Tensor dst = new(shape, src.DType);
         // Propagate fp8_scaled per-tensor scale — the raw fp8 bytes are real_value/scale, so a slice must keep the source's factor.
         dst.Fp8ScaleFactor = src.Fp8ScaleFactor;
+        dst.SkipNativeFp8Gemm = src.SkipNativeFp8Gemm;
         byte* sp = (byte*)src.DataPointer + startRow * rowBytes;
         Buffer.MemoryCopy(sp, (void*)dst.DataPointer, numRows * rowBytes, numRows * rowBytes);
         return dst;
@@ -307,6 +308,7 @@ public static unsafe class HunyuanVideoCheckpointConverter
         Tensor dst = new(shape, q.DType);
         // Propagate fp8_scaled per-tensor scale (q's — a fused tensor carries one factor; diffusers refiner q/k/v ship unscaled or with identical scales in practice).
         dst.Fp8ScaleFactor = q.Fp8ScaleFactor;
+        dst.SkipNativeFp8Gemm = q.SkipNativeFp8Gemm || k.SkipNativeFp8Gemm || v.SkipNativeFp8Gemm;
         byte* dp = (byte*)dst.DataPointer;
         long qb = q.ElementCount * esz, kb = k.ElementCount * esz, vb = v.ElementCount * esz;
         Buffer.MemoryCopy((void*)q.DataPointer, dp, qb, qb);
@@ -322,6 +324,7 @@ public static unsafe class HunyuanVideoCheckpointConverter
         Tensor dst = new(new TensorShape(rows, cols), src.DType);
         // Propagate fp8_scaled per-tensor scale — the reshape is byte-identical, so the source's factor still applies.
         dst.Fp8ScaleFactor = src.Fp8ScaleFactor;
+        dst.SkipNativeFp8Gemm = src.SkipNativeFp8Gemm;
         long bytes = src.ElementCount * src.DType.SizeInBytes;
         Buffer.MemoryCopy((void*)src.DataPointer, (void*)dst.DataPointer, bytes, bytes);
         return dst;

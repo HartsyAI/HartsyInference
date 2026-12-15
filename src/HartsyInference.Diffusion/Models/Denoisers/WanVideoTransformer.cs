@@ -34,6 +34,9 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
     // RoPE cos/sin keyed by the latent grid, and the projected text(+image) context keyed by encoder identity.
     private (int T, int H, int W) _ropeKey = (-1, -1, -1);
     private Tensor? _cosC, _sinC;
+    // One entry per set of in-context streams: a guidance chain alternates between a few of them within every step.
+    private readonly List<(float[] Layout, Tensor Cos, Tensor Sin)> _contextRope = [];
+    private const int MaxContextRopeLayouts = 4;
     private readonly Dictionary<(Tensor Encoder, IBackend Backend), (Tensor Ctx, int ImageContextLen, Tensor? ImgKey)> _ctxCache = new(new CtxKeyComparer());
     private TextKvScope? _textKv;
 
@@ -167,8 +170,25 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         CpForwardContext? cp = null) =>
         ForwardCore(backend, latent, encoder, timesteps, null, stepCache, cp);
 
+    /// <summary>Velocity prediction with in-context conditioning (Bernini-R): every stream of <paramref name="context"/> is
+    /// patch-embedded like the target, joined to its tokens at the same timestep with its own source id in the rotary phase, and
+    /// dropped again before the final layer. An empty list is the plain forward. Returns <c>[1, outChannels, T, H, W]</c>.</summary>
+    public Tensor ForwardInContext(IBackend backend, Tensor latent, Tensor encoder, float timestep, IReadOnlyList<WanContextLatent> context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        foreach (WanContextLatent stream in context)
+        {
+            TensorShape shape = stream.Latent.Shape;
+            if (shape.Rank != 5 || shape[0] != 1 || shape[1] != _config.InChannels || shape[2] % _config.PatchSize.T != 0
+                || shape[3] % _config.PatchSize.H != 0 || shape[4] % _config.PatchSize.W != 0)
+                throw new ArgumentException($"A context latent is [1, {_config.InChannels}, T, H, W] on the patch grid {_config.PatchSize}; got {shape}.", nameof(context));
+        }
+        return ForwardCore(backend, latent, encoder, [timestep], null, context: context.Count == 0 ? null : context);
+    }
+
     private Tensor ForwardCore(IBackend backend, Tensor latent, Tensor encoder, float[] timesteps, Tensor? imageEmbeds,
-        DeviceFeatureCache? stepCache = null, CpForwardContext? cp = null, Tensor? selfAttnMask = null)
+        DeviceFeatureCache? stepCache = null, CpForwardContext? cp = null, Tensor? selfAttnMask = null,
+        IReadOnlyList<WanContextLatent>? context = null)
     {
         int t = (int)latent.Shape[2], hh = (int)latent.Shape[3], ww = (int)latent.Shape[4];
         (int pt, int ph, int pw) = _config.PatchSize;
@@ -189,13 +209,21 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
                 throw new ArgumentException($"CP plan ({cp.Plan.Frames}f × {cp.Plan.TokensPerFrame}) does not match the latent grid ({gt}×{gh}×{gw}).", nameof(cp));
         }
 
-        BuildRopeCache(gt, gh, gw);
-        (Tensor cos, Tensor sin) = (_cosC!, _sinC!);
+        if (context is not null && OutputHead is not null)
+            throw new NotSupportedException("In-context streams do not run with a custom output head.");
+
+        (Tensor cos, Tensor sin) = context is null ? TargetRope(gt, gh, gw) : ContextRope(gt, gh, gw, context);
         // A self-attention mask is an F32-branch feature of the block (the F16 branches refuse one).
         DType act = selfAttnMask is not null ? DType.F32 : ForwardActivation(backend, g, imageEmbeds is not null, stepCache is not null);
 
         WanVideoDebugDump.Dump("latent_in", latent);   // raw transformer input, so the Python reference recomputes every stage
         Tensor hidden = WanDitOps.Patchify(backend, latent, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchB);   // [S, dim]
+        if (context is not null)
+        {
+            hidden = JoinContext(backend, hidden, context);
+            // The whole sequence is one timestep group for the blocks.
+            tokensPerGroup = (int)hidden.Shape[0];
+        }
         WanVideoDebugDump.Dump("patch_embed", hidden);
         WanVideoDebugDump.Dump("in_encoder", encoder);
         if (WanVideoDebugDump.Enabled)
@@ -291,6 +319,15 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
             cacheAnchor.Dispose();
         }
         timestepProj.Dispose();   // cos/sin/encoderProj live in the per-generation caches — not per-forward temporaries
+
+        if (context is not null)
+        {
+            Tensor target = new Tensor(new TensorShape(s, dim), DType.F32);
+            backend.SliceRows(target, cur, 0);
+            cur.Dispose();
+            cur = target;
+            tokensPerGroup = s;
+        }
 
         if (OutputHead is { } head)
         {
@@ -458,6 +495,73 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         }
     }
 
+    private (Tensor Cos, Tensor Sin) TargetRope(int gt, int gh, int gw)
+    {
+        BuildRopeCache(gt, gh, gw);
+        return (_cosC!, _sinC!);
+    }
+
+    /// <summary>The rotary tables of the target followed by every context stream, cached by the whole layout.</summary>
+    private (Tensor Cos, Tensor Sin) ContextRope(int gt, int gh, int gw, IReadOnlyList<WanContextLatent> context)
+    {
+        (int pt, int ph, int pw) = _config.PatchSize;
+        float[] layout = new float[4 * (context.Count + 1)];
+        (layout[0], layout[1], layout[2]) = (gt, gh, gw);
+        for (int i = 0; i < context.Count; i++)
+        {
+            TensorShape shape = context[i].Latent.Shape;
+            int at = 4 * (i + 1);
+            (layout[at], layout[at + 1], layout[at + 2], layout[at + 3]) = (shape[2] / pt, shape[3] / ph, shape[4] / pw, context[i].SourceId);
+        }
+        foreach ((float[] key, Tensor cachedCos, Tensor cachedSin) in _contextRope)
+            if (key.AsSpan().SequenceEqual(layout)) return (cachedCos, cachedSin);
+
+        (Tensor cos, Tensor sin) = _rope.BuildCosSin(gt, gh, gw);
+        for (int at = 4; at < layout.Length; at += 4)
+        {
+            (Tensor streamCos, Tensor streamSin) = _rope.BuildSourceCosSin((int)layout[at], (int)layout[at + 1], (int)layout[at + 2], layout[at + 3]);
+            (cos, sin) = (AppendRows(cos, streamCos), AppendRows(sin, streamSin));
+        }
+        if (_contextRope.Count >= MaxContextRopeLayouts) ClearContextRope();
+        _contextRope.Add((layout, cos, sin));
+        return (cos, sin);
+    }
+
+    private Tensor AppendRows(Tensor top, Tensor bottom)
+    {
+        Tensor joined = WanDitOps.ConcatRows(top, bottom, _config.HeadDim);
+        top.Dispose();
+        bottom.Dispose();
+        return joined;
+    }
+
+    private void ClearContextRope()
+    {
+        foreach ((_, Tensor cos, Tensor sin) in _contextRope)
+        {
+            cos.Dispose();
+            sin.Dispose();
+        }
+        _contextRope.Clear();
+    }
+
+    /// <summary>Embeds every context stream and returns the target's tokens followed by theirs, consuming <paramref name="target"/>.</summary>
+    private Tensor JoinContext(IBackend backend, Tensor target, IReadOnlyList<WanContextLatent> context)
+    {
+        Tensor[] parts = new Tensor[context.Count + 1];
+        parts[0] = target;
+        long rows = target.Shape[0];
+        for (int i = 0; i < context.Count; i++)
+        {
+            parts[i + 1] = WanDitOps.Patchify(backend, context[i].Latent, _config.InChannels, _config.InnerDim, _config.PatchSize, _patchW2d!, _patchB);
+            rows += parts[i + 1].Shape[0];
+        }
+        Tensor joined = new Tensor(new TensorShape(rows, _config.InnerDim), DType.F32);
+        backend.Concat(joined, parts, 0);
+        foreach (Tensor part in parts) part.Dispose();
+        return joined;
+    }
+
     private void BuildRopeCache(int gt, int gh, int gw)
     {
         if (_ropeKey == (gt, gh, gw)) return;
@@ -538,6 +642,7 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
             _timeEmb1W = _timeEmb1B = _timeEmb2W = _timeEmb2B = _timeProjW = _timeProjB = null;
             _textW1 = _textB1 = _textW2 = _textB2 = null;
             _imgEmbedder.Clear();
+            ClearContextRope();
         }
         GC.SuppressFinalize(this);
     }

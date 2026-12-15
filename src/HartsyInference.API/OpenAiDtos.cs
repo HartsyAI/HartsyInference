@@ -139,11 +139,27 @@ public sealed class ChatCompletionRequest
     [JsonPropertyName("messages")] public List<ChatMessageDto> Messages { get; set; } = [];
     [JsonPropertyName("stream")] public bool Stream { get; set; }
     [JsonPropertyName("max_tokens")] public int? MaxTokens { get; set; }
+    /// <summary>OpenAI's current name for <c>max_tokens</c>, which its SDKs send; <c>max_tokens</c> wins when both are set.</summary>
+    [JsonPropertyName("max_completion_tokens")] public int? MaxCompletionTokens { get; set; }
+    /// <summary>OpenAI's stop sequences: a string or up to four strings. Generation ends when one appears in the answer, which is cut before it.</summary>
+    [JsonPropertyName("stop")] public JsonElement? Stop { get; set; }
+    /// <summary>OpenAI's choice count. The engine answers one, so any other value is refused.</summary>
+    [JsonPropertyName("n")] public int? N { get; set; }
+    /// <summary>OpenAI's per-token logit offsets. The engine takes none, so a non-empty object is refused.</summary>
+    [JsonPropertyName("logit_bias")] public JsonElement? LogitBias { get; set; }
+    /// <summary>OpenAI's log-probability switch. The chat route reports none, so <c>true</c> is refused.</summary>
+    [JsonPropertyName("logprobs")] public bool? Logprobs { get; set; }
     [JsonPropertyName("temperature")] public float? Temperature { get; set; }
     [JsonPropertyName("top_p")] public float? TopP { get; set; }
     [JsonPropertyName("top_k")] public int? TopK { get; set; }
     [JsonPropertyName("min_p")] public float? MinP { get; set; }
     [JsonPropertyName("repetition_penalty")] public float? RepetitionPenalty { get; set; }
+    /// <summary>OpenAI's <c>presence_penalty</c>, with llama.cpp's meaning: subtracted once from the logit of each token already generated within <c>repeat_last_n</c>.</summary>
+    [JsonPropertyName("presence_penalty")] public float? PresencePenalty { get; set; }
+    /// <summary>OpenAI's <c>frequency_penalty</c>, with llama.cpp's meaning: subtracted from a token's logit once per time it was generated within <c>repeat_last_n</c>.</summary>
+    [JsonPropertyName("frequency_penalty")] public float? FrequencyPenalty { get; set; }
+    /// <summary>llama.cpp-server's <c>repeat_last_n</c>: how many of the latest generated tokens the repetition, presence and frequency penalties see; negative is all, 0 turns them off.</summary>
+    [JsonPropertyName("repeat_last_n")] public int? RepeatLastN { get; set; }
     /// <summary>OpenAI JSON-mode: <c>{"type":"json_object"}</c> forces every generated token to keep the output syntactically valid JSON (see <c>JsonGrammarStep</c>). Only <c>json_object</c> is supported — the richer <c>json_schema</c> mode (constraining to a specific schema, not just "valid JSON") is a separate, larger feature and is rejected with a clear error rather than silently ignored.</summary>
     [JsonPropertyName("response_format")] public ResponseFormatDto? ResponseFormat { get; set; }
     [JsonPropertyName("seed")] public ulong? Seed { get; set; }
@@ -172,7 +188,7 @@ public sealed class ChatCompletionRequest
     /// <summary>Tools the model may call. Passed through to the native <c>TextRequest.Tools</c> unmodified (name/description/JSON-schema). What exists natively is plumbing: the schemas render into the prompt through the chat template, the <c>&lt;tool_call&gt;</c> sentinel grammar is armed, and an <c>ITextStreamFilter</c> seam can emit parsed calls. The parsers themselves live in the separate Tools package; without one installed no call is parsed.</summary>
     [JsonPropertyName("tools")] public List<ChatToolDto>? Tools { get; set; }
 
-    /// <summary>OpenAI's <c>tool_choice</c>: either a bare string (<c>"none"</c>/<c>"auto"</c>/<c>"required"</c>) or <c>{"type":"function","function":{"name":...}}</c> to force one specific tool. Kept as a raw <see cref="JsonElement"/> and parsed in <c>CompatEndpoints.ToTextRequest</c> rather than a custom converter, since it's one call site. <c>"required"</c> (call SOME tool, model's choice) has no native equivalent — <c>ForceToolId</c> forces one *specific* tool — so it best-effort maps to the same behavior as <c>"auto"</c> rather than guessing which tool to force.</summary>
+    /// <summary>OpenAI's <c>tool_choice</c>: either a bare string (<c>"none"</c>/<c>"auto"</c>/<c>"required"</c>) or <c>{"type":"function","function":{"name":...}}</c> to force one specific tool. Kept as a raw <see cref="JsonElement"/> and parsed in <c>CompatEndpoints.ToTextRequest</c> rather than a custom converter, since it's one call site. <c>"required"</c> (call SOME tool, model's choice) has no native equivalent — <c>ForceToolId</c> forces one *specific* tool — so it is refused with a 400 rather than run as <c>"auto"</c>.</summary>
     [JsonPropertyName("tool_choice")] public JsonElement? ToolChoice { get; set; }
 }
 
@@ -208,6 +224,23 @@ public sealed class ChatUsage
     [JsonPropertyName("prompt_tokens")] public required int PromptTokens { get; init; }
     [JsonPropertyName("completion_tokens")] public required int CompletionTokens { get; init; }
     [JsonPropertyName("total_tokens")] public int TotalTokens => PromptTokens + CompletionTokens;
+
+    /// <summary>OpenAI's <c>prompt_tokens_details.cached_tokens</c>: prompt tokens a reused prefix supplied.</summary>
+    [JsonPropertyName("prompt_tokens_details")] public ChatPromptTokensDetails? PromptTokensDetails { get; init; }
+
+    /// <summary>The usage of <paramref name="usage"/>, its cached prompt tokens included.</summary>
+    internal static ChatUsage From(Engine.Requests.TextUsage usage) => new()
+    {
+        PromptTokens = usage.PromptTokens,
+        CompletionTokens = usage.CompletionTokens,
+        PromptTokensDetails = new ChatPromptTokensDetails { CachedTokens = usage.CachedPromptTokens },
+    };
+}
+
+/// <summary>OpenAI's breakdown of the prompt tokens.</summary>
+public sealed class ChatPromptTokensDetails
+{
+    [JsonPropertyName("cached_tokens")] public int CachedTokens { get; init; }
 }
 
 /// <summary>Per-request timings in the llama.cpp names. Prefill covers the prompt up to the first token and decode covers
@@ -221,18 +254,17 @@ public sealed class ChatTimings
     [JsonPropertyName("predicted_ms")] public required double PredictedMs { get; init; }
     [JsonPropertyName("predicted_per_second")] public required double PredictedPerSecond { get; init; }
 
-    /// <summary>Builds the timings from the prefill and decode wall times.</summary>
-    public static ChatTimings From(int promptTokens, double prefillMs, int completionTokens, double decodeMs) => new()
+    /// <summary>The timings of <paramref name="usage"/>, whose rates are the ones the CLI and the log print: <c>prompt_n</c> is the prompt tokens
+    /// the prefill ran (a reused prefix left out, as llama.cpp counts it), <c>prompt_ms</c> the time to first token on the model.</summary>
+    public static ChatTimings From(Engine.Requests.TextUsage usage) => new()
     {
-        PromptN = promptTokens,
-        PromptMs = prefillMs,
-        PromptPerSecond = PerSecond(promptTokens, prefillMs),
-        PredictedN = completionTokens,
-        PredictedMs = decodeMs,
-        PredictedPerSecond = PerSecond(completionTokens, decodeMs),
+        PromptN = usage.EvaluatedPromptTokens,
+        PromptMs = usage.PrefillMilliseconds,
+        PromptPerSecond = usage.PromptTokensPerSecond,
+        PredictedN = usage.CompletionTokens,
+        PredictedMs = usage.DecodeMilliseconds,
+        PredictedPerSecond = usage.DecodeTokensPerSecond,
     };
-
-    internal static double PerSecond(int tokens, double ms) => ms > 0 ? tokens * 1000.0 / ms : 0;
 }
 
 /// <summary>The chat-template switches a llama.cpp-style client sends. Only <c>enable_thinking</c> is read; it applies when <c>thinking</c> is absent.</summary>
@@ -252,6 +284,9 @@ public sealed class ChatCompletionChunk
 
     /// <summary>Set only on the final usage frame of a stream that asked for <c>stream_options.include_usage</c>; that frame's <c>choices</c> is empty.</summary>
     [JsonPropertyName("usage")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatUsage? Usage { get; init; }
+
+    /// <summary>llama.cpp-style timings (<c>prompt_ms</c> is the time to first token): on the finish frame of every stream, and on the usage frame.</summary>
+    [JsonPropertyName("timings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatTimings? Timings { get; init; }
 }
 
 public sealed class ChatCompletionChunkChoice

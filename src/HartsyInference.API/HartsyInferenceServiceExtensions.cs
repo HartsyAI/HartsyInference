@@ -5,6 +5,7 @@ using HartsyInference.Engine;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio.Wake;
 using HartsyInference.Engine.Audio.Wake.Wyoming;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Services;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.RateLimiting;
@@ -196,6 +197,12 @@ public static class HartsyInferenceServiceExtensions
                 if (ex is Microsoft.AspNetCore.Http.BadHttpRequestException badRequest)
                 {
                     await WriteErrorAsync(ctx, badRequest.StatusCode, badRequest.Message, "invalid_request_error");
+                    return;
+                }
+                // Most native routes resolve the model before their own error mapping starts.
+                if (ex is ModelPathNotFoundException missing)
+                {
+                    await WriteErrorAsync(ctx, StatusCodes.Status400BadRequest, missing.Message, "invalid_request_error");
                     return;
                 }
 

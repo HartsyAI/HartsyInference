@@ -254,6 +254,13 @@ public readonly record struct AttentionCall
         };
     }
 
+    /// <summary>A <see cref="FromDecodeWithLengths"/> call whose <c>B</c> sequences share one layer's page buffers
+    /// <paramref name="keyPages"/> and <paramref name="valuePages"/> (<c>[1, Hkv, pages × size, D]</c>): sequence <c>b</c> reads its
+    /// rows through line <c>b</c> of <paramref name="pages"/>' table, <c>[B, pages per sequence]</c>.</summary>
+    public static AttentionCall FromPagedDecodeWithLengths(Tensor output, Tensor query, Tensor keyPages, Tensor valuePages, AttentionKvPages pages,
+        int[] lengths, bool causal, float scale, Tensor? lse = null) =>
+        FromDecodeWithLengths(output, query, keyPages, valuePages, lengths, causal, scale, lse) with { KvPages = pages };
+
     /// <summary>A <c>FlashAttentionDev</c> call: as <see cref="FromFlashAttention"/>, positions read from
     /// <paramref name="devicePos"/> (the host values are the eager fallback's).</summary>
     public static AttentionCall FromFlashAttentionDev(Tensor output, Tensor query, Tensor key, Tensor value, int kvLen, bool causal,
