@@ -188,6 +188,14 @@ public static class GenerationDispatch
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 images.Add(LoadImage(path));
         }
+        IReadOnlyList<TextMessage>? conversation = null;
+        IReadOnlyList<ToolDefinition>? conversationTools = null;
+        if (parameters.GetStringOrNull("messages-file") is { Length: > 0 } messagesFile)
+        {
+            (conversation, conversationTools) = MessagesFile.Load(messagesFile, prompt);
+            if (parameters.GetStringOrNull("system") is { Length: > 0 } && conversation[0].Role == TextRole.System)
+                throw new ArgumentException("--system cannot be combined with a conversation that opens with its own system message.");
+        }
         string? scoresOut = parameters.GetStringOrNull("scores-out");
         IReadOnlyList<int>? forced = parameters.GetStringOrNull("teacher-force") is { Length: > 0 } forcePath ? ReadScoredTokenIds(forcePath) : null;
         TextRequest request = new TextRequest
@@ -195,7 +203,8 @@ public static class GenerationDispatch
             // "cuda:0" pins an ordinal; the composite "cuda:0+cuda:1" form requests the LLM layer split
             // (TextService.LoadSharded) — layers pooled across both cards by free VRAM.
             Device = parameters.GetStringOrNull("device"),
-            Messages =
+            Tools = conversationTools,
+            Messages = conversation ??
             [
                 new TextMessage
                 {
@@ -219,6 +228,10 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             MinP = parameters.GetDoubleOrNull("min-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            StopSequences = parameters.GetStringOrNull("stop") is { Length: > 0 } stopJson ? System.Text.Json.JsonSerializer.Deserialize<string[]>(stopJson) : null,
+            PresencePenalty = parameters.GetDoubleOrNull("presence-penalty"),
+            FrequencyPenalty = parameters.GetDoubleOrNull("frequency-penalty"),
+            PenaltyLastN = parameters.GetIntOrNull("repeat-last-n"),
             Seed = parameters.GetInt("seed", -1),
             Greedy = temperature is <= 0,
             GraphDecode = parameters.GetBool("graph-decode", false) ? true : null,
@@ -302,6 +315,7 @@ public static class GenerationDispatch
             Text = text.ToString(),
             Extension = "txt",
             Streamed = !quiet,
+            SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
         if (usage is { } u)

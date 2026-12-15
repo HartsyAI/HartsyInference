@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace HartsyInference.Engine.Requests;
 
 /// <summary>One streamed event from text generation. <see cref="Kind"/> selects which payload is meaningful: <see cref="Text"/> for Chunk/Result/Status/Reasoning/ToolCallDelta arguments, <see cref="Stop"/> for StopReason, <see cref="ToolCall"/> for NativeToolCall.</summary>
@@ -23,4 +25,8 @@ public sealed record TextChunk
 
     /// <summary>Token accounting, set when <see cref="Kind"/> is <see cref="TextChunkKind.Usage"/>.</summary>
     public TextUsage? Usage { get; init; }
+
+    /// <summary>The exception behind an <see cref="StopReason.Error"/> stop, so a consumer can classify the failure (a refusal is not a server fault). Never serialized.</summary>
+    [JsonIgnore]
+    public Exception? Fault { get; init; }
 }

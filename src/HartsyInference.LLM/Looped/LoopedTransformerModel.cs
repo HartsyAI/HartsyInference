@@ -231,6 +231,8 @@ public sealed class LoopedTransformerModel : IGenerationModel, IGraphDecodable
             graph = _backend.CaptureGraph(() =>
                 _transformer.ForwardGraphDecodeStep(_backend, embedTable, cache, loops, devicePos, deviceTokenId, history, historyCount,
                     repetitionPenalty, sampler, rng, embedRow));
+            // A declined capture (null handle) must fail here: a session over no graph cannot replay, and the caller falls back to eager on a throw.
+            if (graph is null) throw new InvalidOperationException("The backend declined to capture the decode step.");
             return new GraphDecodeSession(_backend, graph!, devicePos, deviceTokenId, history, historyCount, pos, rng,
                 embedRow, Config.HiddenSize, firstToken, stagedRow ? _transformer : null);
         }
