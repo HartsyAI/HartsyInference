@@ -213,7 +213,10 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
             Qwen3Tokenizer tokenizer = new Qwen3Tokenizer(maxLength: config.MaxTextTokens);
             Ideogram4Pipeline pipeline = new Ideogram4Pipeline(context.Backend, textEncoder, conditional, unconditional, vae, vaeEncoder, config);
             Logs.Info($"[Ideogram4Recipe] {variant.Variant.DisplayName} ready.");
-            return new Ideogram4RecipePipeline(pipeline, tokenizer, textEncoder, conditional, unconditional, loaders, loraStack);
+            return new Ideogram4RecipePipeline(pipeline, tokenizer, textEncoder, conditional, unconditional, loaders, loraStack)
+            {
+                OpenMagicPrompt = v46 ? folder => Ideogram46MagicPrompt.Open(folder, encoderPath, context.Backend) : null,
+            };
         }
         catch (Exception ex)
         {

@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu.Moe;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Moe.Residency;
@@ -70,18 +71,48 @@ public static class CudaMoeOffload
         ArgumentNullException.ThrowIfNull(offload);
         if (offload.CacheBase is not CudaExpertCache cache) return 0;
         long knob = EngineKnobs.MoeExpertHostCopyMb.Value;
-        long cap;
         if (knob >= 0)
         {
-            cap = knob << 20;
+            cache.AutoHostCopyExpertBytes = 0;
+            cache.HostCopyCapBytes = knob << 20;
+            return cache.HostCopyCapBytes;
         }
-        else
+        cache.AutoHostCopyExpertBytes = expertBytes;
+        return RefreshMissHostCopies(offload);
+    }
+
+    /// <summary>The automatic miss host-copy cap: the expert bytes the budget does not hold, with one sixteenth more, and never more than
+    /// the spare host RAM. The spare is what the host has past <see cref="HostCopyReserveBytes"/>, so the pinned copies cannot take the
+    /// host's RAM.</summary>
+    internal static long AutoHostCopyCap(long expertBytes, long budgetBytes, long spareHostBytes)
+    {
+        long beyond = Math.Max(0, expertBytes - budgetBytes);
+        return Math.Min(beyond + beyond / 16, Math.Max(0, spareHostBytes));
+    }
+
+    /// <summary>The host RAM the automatic cap may take: the RAM available, plus the bytes the offload's own copies hold (a cap change drops
+    /// them), less <see cref="HostCopyReserveBytes"/>. Counting the held bytes keeps the spare the same whether or not the copies
+    /// are allocated.</summary>
+    internal static long SpareHostBytes(long availableBytes, long heldBytes) => Math.Max(0, availableBytes + heldBytes - HostCopyReserveBytes);
+
+    /// <summary>Recomputes the automatic miss host-copy cap for the cache's budget now, and returns it. The expert bytes the budget does not hold
+    /// get copies up to the cap, and the cap never takes more than the host's available RAM less <see cref="HostCopyReserveBytes"/>. Called when
+    /// the budget changes (an image tower's reservation lowers it, and its release restores it). A cap fixed by
+    /// <see cref="EngineKnobs.MoeExpertHostCopyMb"/> is left alone.</summary>
+    public static long RefreshMissHostCopies(MoeExpertOffload offload)
+    {
+        ArgumentNullException.ThrowIfNull(offload);
+        if (offload.CacheBase is not CudaExpertCache cache) return 0;
+        if (cache.AutoHostCopyExpertBytes <= 0) return cache.HostCopyCapBytes;
+        long available = SpareHostBytes(HostMemoryInfo.AvailableBytes() ?? 0, cache.HostCopyBytesHeld);
+        long cap = AutoHostCopyCap(cache.AutoHostCopyExpertBytes, cache.BudgetBytes, available);
+        long before = cache.HostCopyCapBytes;
+        if (cap != before)
         {
-            long beyond = Math.Max(0, expertBytes - cache.BudgetBytes);
-            long available = Math.Max(0, (HostMemoryInfo.AvailableBytes() ?? 0) - HostCopyReserveBytes);
-            cap = Math.Min(beyond + beyond / 16, available);
+            cache.HostCopyCapBytes = cap;
+            Logs.Info($"[CudaMoeOffload] Miss host copies: cap {before >> 20} → {cap >> 20} MB for a {cache.BudgetBytes >> 20} MB budget "
+                + $"({available >> 20} MB of host RAM spare past the {HostCopyReserveBytes >> 30} GB reserve).");
         }
-        cache.HostCopyCapBytes = cap;
         return cap;
     }
 

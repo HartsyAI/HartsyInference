@@ -81,6 +81,25 @@ public sealed class VisionAnswerTests
         Assert.Equal((plain.Reasoning, plain.Text), (chunks[0].Text, chunks[1].Text));
     }
 
+    /// <summary>The generator's prefill and decode times reach the usage, raw and parsed replies alike, so an image request reports its rates.</summary>
+    [Fact]
+    public void AnImageReply_CarriesItsPrefillAndDecodeTimes_IntoTheUsage()
+    {
+        VisionGeneration timed = new VisionGeneration("An astronaut.", StoppedOnToken: true)
+        {
+            PromptTokens = 610, Tokens = 125, PrefillMilliseconds = 200, DecodeMilliseconds = 1240,
+        };
+        TextService.GenOutcome raw = TextService.VisionOutcome(timed, reasoningOpen: false, sink: null);
+        TextService.GenOutcome parsed = TextService.VisionOutcome(timed with { Reasoning = "A horse too." }, reasoningOpen: true, sink: null);
+
+        foreach (TextService.GenOutcome outcome in new[] { raw, parsed })
+        {
+            Assert.Equal((200.0, 1240.0), (outcome.Usage.PrefillMilliseconds, outcome.Usage.DecodeMilliseconds));
+            Assert.Equal(3050, outcome.Usage.PromptTokensPerSecond, precision: 6);
+            Assert.Equal(100, outcome.Usage.DecodeTokensPerSecond, precision: 6);
+        }
+    }
+
     [Fact]
     public void AnImageReplyWithThinkingOff_HasNoReasoning()
     {

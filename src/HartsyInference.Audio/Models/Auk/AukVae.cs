@@ -16,7 +16,7 @@ namespace HartsyInference.Audio.Models.Auk;
 public sealed class AukVae : IAudioLatentDecoder, IDisposable
 {
     private readonly AukVaeConfig _config;
-    private readonly List<Tensor> _owned = [];
+    private readonly List<IDisposable> _owned = [];
     private Tensor? _preWeight, _preBias, _postWeight;
     private Tensor[] _upWeights = [], _upBiases = [];
     private AmpBlock[][] _blocks = [];
@@ -53,7 +53,7 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
     private void LoadAll(IReadOnlyDictionary<string, Tensor> weights, string prefix)
     {
         _preWeight = Own(WeightNormFusion.LoadFused(weights, $"{prefix}conv_pre"));
-        _preBias = weights[$"{prefix}conv_pre.bias"];
+        _preBias = TensorCasts.EnsureF32(weights[$"{prefix}conv_pre.bias"], _owned);
         int n = _config.UpsampleRates.Length;
         _upWeights = new Tensor[n];
         _upBiases = new Tensor[n];
@@ -61,13 +61,13 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
         for (int i = 0; i < n; i++)
         {
             _upWeights[i] = Own(WeightNormFusion.LoadFused(weights, $"{prefix}ups.{i}.0"));
-            _upBiases[i] = weights[$"{prefix}ups.{i}.0.bias"];
+            _upBiases[i] = TensorCasts.EnsureF32(weights[$"{prefix}ups.{i}.0.bias"], _owned);
             int ch = _config.InitialChannels >> (i + 1);
             _blocks[i] = new AmpBlock[_config.ResblockKernelSizes.Length];
             for (int j = 0; j < _blocks[i].Length; j++)
             {
                 _blocks[i][j] = new AmpBlock(_config, ch, _config.ResblockKernelSizes[j]);
-                _blocks[i][j].LoadWeights(weights, $"{prefix}resblocks.{i * _blocks[i].Length + j}", Own);
+                _blocks[i][j].LoadWeights(weights, $"{prefix}resblocks.{i * _blocks[i].Length + j}", _owned);
             }
         }
         _activationPost = new AntiAliasedSnake(_config.FinalChannels, 2, _config.AntiAliasKernel, _config.ActCausal);
@@ -144,7 +144,7 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
 
     public void Dispose()
     {
-        foreach (Tensor t in _owned) t.Dispose();
+        foreach (IDisposable t in _owned) t.Dispose();
         _owned.Clear();
         foreach (AmpBlock?[]? stage in _blocks)
             if (stage is not null)
@@ -156,9 +156,11 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
         _upWeights = _upBiases = [];
     }
 
-    private Tensor Own(Tensor t)
+    private Tensor Own(Tensor t) => Own(_owned, t);
+
+    private static Tensor Own(List<IDisposable> owned, Tensor t)
     {
-        _owned.Add(t);
+        owned.Add(t);
         return t;
     }
 
@@ -170,7 +172,7 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
         private readonly Tensor[] _convWeights = new Tensor[config.ResblockDilations.Length * 2];
         private readonly Tensor[] _convBiases = new Tensor[config.ResblockDilations.Length * 2];
 
-        public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, Func<Tensor, Tensor> own)
+        public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<IDisposable> owned)
         {
             for (int p = 0; p < _pairs; p++)
             {
@@ -178,8 +180,8 @@ public sealed class AukVae : IAudioLatentDecoder, IDisposable
                 {
                     int idx = p * 2 + h;
                     string conv = $"{prefix}.convs{h + 1}.{p}";
-                    _convWeights[idx] = own(WeightNormFusion.LoadFused(w, conv));
-                    _convBiases[idx] = w[$"{conv}.bias"];
+                    _convWeights[idx] = Own(owned, WeightNormFusion.LoadFused(w, conv));
+                    _convBiases[idx] = TensorCasts.EnsureF32(w[$"{conv}.bias"], owned);
                     _acts[idx] = new AntiAliasedSnake(channels, 2, config.AntiAliasKernel, config.ActCausal);
                     _acts[idx].LoadWeights(w, $"{prefix}.activations.{idx}");
                 }

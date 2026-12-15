@@ -77,12 +77,13 @@ model-runs-at-all tests. Real-weight verification evidence still belongs in the 
 | SyntheticSmoke | Category=SyntheticSmoke | Unverified-model synthetic forward; opt in explicitly |
 | Integration | Category=Integration | Real weights/reference fixtures; guard absent resources |
 | GpuIntegration | Category=GpuIntegration | Actual GPU and compiled kernels; PTX existence alone is insufficient |
+| GpuRepro | Category=GpuRepro | Diagnostic that measures a GPU race by hand; never in the CPU lane |
 | Slow | Category=Slow | Long workloads, opt in |
 | Network | Network=Real | External network, opt in |
 
 Traits classify tests; they do not automatically filter dotnet test. Run the CPU lane explicitly:
 
-    dotnet test --filter "Category!=SyntheticSmoke&Category!=Integration&Category!=GpuIntegration&Category!=GpuBenchmark&Category!=Slow&Network!=Real"
+    dotnet test --filter "Category!=SyntheticSmoke&Category!=Integration&Category!=GpuIntegration&Category!=GpuBenchmark&Category!=GpuRepro&Category!=Slow&Network!=Real"
 
 CI does not run tests: pull requests only build the benchmark runner; packages are built and published on merge to main.
 The CPU lane and every GPU lane are run by hand before a PR is marked ready, and the PR body says which ran and which did

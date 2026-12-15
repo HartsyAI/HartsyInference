@@ -11,6 +11,9 @@ public sealed class StepGraphFailureBudget
 
     private int _failures;
 
+    /// <summary>True once the owner has stopped capturing for good; it runs eagerly from then on.</summary>
+    public bool Exhausted => _failures >= MaxFailures;
+
     /// <summary>Records one failed capture; true once the owner should stop capturing for good.</summary>
     public bool RecordFailure() => ++_failures >= MaxFailures;
 }

@@ -10,6 +10,7 @@ public static class ElementWiseKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Add(Tensor output, Tensor a, Tensor b)
     {
+        CpuF32Operands.Require(nameof(Add), output, a, b);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pA = (float*)a.DataPointer;
@@ -50,6 +51,7 @@ public static class ElementWiseKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Mul(Tensor output, Tensor a, Tensor b)
     {
+        CpuF32Operands.Require(nameof(Mul), output, a, b);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pA = (float*)a.DataPointer;
@@ -90,6 +92,7 @@ public static class ElementWiseKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Scale(Tensor output, Tensor input, float scalar)
     {
+        CpuF32Operands.Require(nameof(Scale), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -129,6 +132,7 @@ public static class ElementWiseKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void Clamp(Tensor output, Tensor input, float min, float max)
     {
+        CpuF32Operands.Require(nameof(Clamp), output, input);
         int count = (int)output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
@@ -170,6 +174,7 @@ public static class ElementWiseKernels
     /// <summary>Concatenates multiple tensors along the specified dimension. Currently optimized for dim 0 (batch concatenation) using block memory copies.</summary>
     public static unsafe void Concat(Tensor output, ReadOnlySpan<Tensor> inputs, int dim)
     {
+        foreach (Tensor input in inputs) CpuF32Operands.RequireFourBytes(nameof(Concat), output, input);
         if (dim == 0)
         {
             float* pOut = (float*)output.DataPointer;

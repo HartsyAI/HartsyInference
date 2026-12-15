@@ -49,7 +49,7 @@ public sealed class VaeTiledEncoder(VaeEncoder encoder, float tileOverlapFactor 
         // the weights', so an F32 pixel tile against BF16 weights would both miss cuDNN's same-dtype fast conv
         // path and (per DecodeTiled's analogous fix) risk a kernel reading the weights at the wrong width. Cast
         // into the encoder call and back to F32 on the way out — mirrors DecodeTiled's per-tile treatment.
-        DType weightDtype = _encoder.EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        DType weightDtype = DtypeCastHelper.ActivationDtype(backend, _encoder.EnumerateWeights());
 
         // If the image fits in a single tile, encode directly (exact, no blending).
         if (imageH <= pixelTileSize && imageW <= pixelTileSize)
