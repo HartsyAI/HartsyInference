@@ -31,4 +31,9 @@ public sealed record Qwen4LoadOptions
             _reservedContextTokens = value;
         }
     }
+
+    /// <summary>The user set <see cref="ReservedContextTokens"/> (<c>vram.textContextTokens</c>, llama.cpp's <c>-c</c>) rather than the
+    /// engine planning it from the loading request: a request whose prompt and reply limit fit it runs in the reserved caches, with no
+    /// reply allowance added on top (<see cref="Qwen4Model.PlanSequenceContext"/>).</summary>
+    public bool ContextSetByUser { get; init; }
 }

@@ -1,6 +1,7 @@
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using System.Linq;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Features;
@@ -116,8 +117,11 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
             // GGUF checkpoints (e.g. qwen-image Q5_K_M) stay quant-native: dequantizing a 20B Q4/Q5 file to F16 on
             // the host needs ~40 GB RAM. The Linear path dequantizes per-GEMM on the GPU instead. The container
             // handles the format difference, including ggml's [in, out] shape order, so the converter sees one dict.
+            // numerics.qwenImageFullPrecision (off by default) keeps each fp8 layer that declares full_precision_matrix_mult off the
+            // native fp8 GEMM; the Layered fp8mixed file declares all 839 of them.
             CheckpointSource source = CheckpointSource.Open(context.CheckpointPath,
-                CheckpointOpenOptions.ForResidentNvfp4(context.TransformerBackends));
+                CheckpointOpenOptions.ForResidentNvfp4(context.TransformerBackends)
+                    with { HonourFp8FullPrecision = EngineKnobs.QwenImageFullPrecision.Value });
             checkpoint = source;
             // Qwen-Image 2.1 is a different architecture that shares this family's transformer_blocks naming, so it
             // passes the emptiness check below and would load into the v1 denoiser as a shape mismatch at best and
@@ -169,7 +173,9 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
 
             // fp8 single-file checkpoints (the Edit-2511 fp8mixed) on hardware without native FP8 GEMM cast each
             // fp8 weight to F16 on first use; caching those casts roughly doubles VRAM — fatal for the sharded
-            // 3060 half. Same rule as Flux1Recipe: native-FP8 cards keep the cache, since the DiT casts nothing there.
+            // 3060 half. Same rule as Flux1Recipe: native-FP8 cards keep the cache, since the DiT casts nothing there,
+            // unless numerics.qwenImageFullPrecision marked full_precision_matrix_mult layers, which do cast there and
+            // turn the cache off on those cards too (below).
             // The FP8 text encoder is marked off the native GEMM and does cast on those cards, behind LinearImpl's
             // headroom gate. GGUF-quantized checkpoints (the usual Qwen-Image path) never hit this — quantized GEMM
             // reads blocks directly.
@@ -181,6 +187,7 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
             if (hasFp8)
             {
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "QwenImageRecipe", onlyWithoutNativeFp8Gemm: true);
+                loaders.Add(RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, converted.Transformer.Values, "QwenImageRecipe"));
             }
 
             // DiT sharding stages — computed here, not in InferenceEngine, because block count and live free VRAM

@@ -17,6 +17,8 @@ public partial interface IBackend
     /// Slices, head splits and merges, permutes, broadcasts and <c>repeat_interleave</c> are all one call: build the view
     /// with <see cref="StridedView"/> or a <see cref="StridedCopies"/> helper. Contract: <c>docs/BACKEND_OPS.md</c>;
     /// <see cref="StridedCopyReference.Copy"/> is its executable form.</summary>
+    /// <remarks>A destination view that covers the whole of <paramref name="output"/> may give it a new device buffer (CUDA binds a fresh
+    /// one and frees the old), so a buffer a captured graph reads is refreshed with <see cref="CopyInto"/>, which keeps the address.</remarks>
     void CopyStrided(Tensor output, Tensor input, in StridedCopySpec spec) => StridedCopyReference.Copy(output, input, spec);
 
     /// <summary>Strided accumulate: <c>output[dst(i)] += input[src(i)]</c> over the spec's extents, in place, for F32, F16 or
@@ -40,6 +42,8 @@ public partial interface IBackend
     /// class and recurses until the stack ends.</remarks>
     static unsafe void ChwF32ToHwcU8Reference(Tensor output, Tensor input)
     {
+        if (input.DType != DType.F32 || output.DType != DType.U8)
+            throw new NotSupportedException($"The host ChwF32ToHwcU8 takes F32 to U8; got {input.DType} to {output.DType}.");
         int height = (int)input.Shape[2], width = (int)input.Shape[3];
         long hw = (long)height * width;
         float* ip = (float*)input.DataPointer;

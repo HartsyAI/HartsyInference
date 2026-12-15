@@ -117,8 +117,8 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
         {
             // Enter the damped-residual regime at the (bias-less) embedders; block-output damping keeps the
             // stream there; the final no-affine LayerNorm cancels the factor exactly.
-            _xEmbedWeight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
-            _contextEmbedWeight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
+            _xEmbedWeight.DampOutput(ChromaF16.ResidualDamp);
+            _contextEmbedWeight.DampOutput(ChromaF16.ResidualDamp);
             Logs.Info($"[Flux2] F16 block loop active (residual damp 1/{1.0f / ChromaF16.ResidualDamp:F0})");
         }
 
@@ -1052,7 +1052,7 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
             {
                 for (int d = 0; d < hidden; d++) dest[(long)d * count + m] = source[(long)m * hidden + d];
             }
-            if (_f16Mode) weight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
+            if (_f16Mode) weight.DampOutput(ChromaF16.ResidualDamp);
             _modalityWeight = weight;
             Tensor[] selectors = new Tensor[count];
             for (int m = 0; m < count; m++)

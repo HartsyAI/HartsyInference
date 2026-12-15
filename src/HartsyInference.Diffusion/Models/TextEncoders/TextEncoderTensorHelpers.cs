@@ -23,11 +23,14 @@ internal static unsafe class TextEncoderTensorHelpers
     }
 
     /// <summary>Copies a small request constant through the backend once so every layer reuses its device-resident activation. A reshape/view is deliberately not used: views have a different tensor identity and therefore cannot find the producer's activation-cache entry.</summary>
+    /// <remarks>Takes ownership of <paramref name="host"/>: it is released exactly once, whether the copy returns or faults,
+    /// including a fault on the resident output's own creation.</remarks>
     internal static Tensor MakeResidentCopy(IBackend backend, Tensor host)
     {
-        Tensor resident = new(host.Shape, host.DType);
+        Tensor? resident = null;
         try
         {
+            resident = new(host.Shape, host.DType);
             backend.SliceRowsGeneric(resident, host, rowOffset: 0);
             return resident;
         }

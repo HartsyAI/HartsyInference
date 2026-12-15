@@ -288,7 +288,7 @@ public sealed class SdxlPipeline : DiffusionPipelineBase
             Backend.PreloadWeights(_unet.EnumerateWeights());
         }
         Logs.Verbose($"[sdxl-phase] UNet preload {(_unetResident ? "0 (resident)" : preloadSw.ElapsedMilliseconds.ToString())}ms");
-        bool useF16 = (_unet.EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32) == DType.F16;
+        bool useF16 = DtypeCastHelper.ActivationDtype(Backend, _unet.EnumerateWeights()) == DType.F16;
 
         // Fused drain-free loop: batched-CFG single UNet forward per step + in-place device CFG-Euler
         // update. Applies to the plain t2i/img2img case on an epsilon-prediction Euler schedule; every
@@ -507,7 +507,7 @@ public sealed class SdxlPipeline : DiffusionPipelineBase
     {
         bool useStepSwap = refiner is not null && swapStep < totalSteps && clipGForRefiner is not null;
         bool refinerUseF16 = useStepSwap
-            && (refiner!.RefinerUnet.EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32) == DType.F16;
+            && DtypeCastHelper.ActivationDtype(Backend, refiner!.RefinerUnet.EnumerateWeights()) == DType.F16;
 
         // IP-Adapter setup. v1 honors the first adapter in the list (Swarm UI exposes one
         // slot; the upstream API allows multiple but pipelines don't stack image-attention

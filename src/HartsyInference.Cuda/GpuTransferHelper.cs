@@ -1215,6 +1215,49 @@ internal static unsafe class GpuTransferHelper
         Logs.Debug($"[Cuda] graph-capture arena used {(long)s.ArenaOffset >> 10} KB of {(long)s.ArenaCapacity >> 20} MB.");
     }
 
+    /// <summary>Unbinds every cached activation whose buffer lies inside the graph arena at <paramref name="basePtr"/>, before that arena
+    /// is freed, along with each one's Q8_1 sidecar: a sidecar allocated inside the arena would otherwise point at freed memory.</summary>
+    /// <remarks>What the eager step that follows finds depends on the tensor. A host input first uploaded inside the capture is uploaded
+    /// again. An op output is correct only because the eager step writes it before reading it. A pinned state that the refused capture moved
+    /// onto an arena buffer is read from its host copy, which may be stale; before this change it read an unfilled arena buffer, which was no
+    /// better. Host-side, so it is safe while a stream still captures. When <paramref name="streamCaptures"/> is true, sidecars are dropped
+    /// without a free: a free issued on a capturing stream would be recorded into that capture. The arena is kept in that case, so a
+    /// non-arena sidecar stays allocated and leaks.</remarks>
+    public static void UnbindActivationsInArena(ulong basePtr, bool streamCaptures) => UnbindActivationsInArena(Resolve(), basePtr, streamCaptures);
+
+    internal static void UnbindActivationsInArena(State state, ulong basePtr, bool streamCaptures)
+    {
+        if (basePtr == 0) return;
+        bool live = false;
+        ulong end = basePtr;
+        foreach ((ulong arenaBase, nuint capacity) in state.LiveArenas)
+        {
+            if (arenaBase != basePtr) continue;
+            live = true;
+            end = basePtr + (ulong)capacity;
+            break;
+        }
+        if (!live) return;
+
+        List<Tensor>? inArena = null;
+        foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> entry in state.ActivationCache)
+            if (entry.Value.Buffer >= basePtr && entry.Value.Buffer < end)
+                (inArena ??= new List<Tensor>()).Add(entry.Key);
+        if (inArena is null) return;
+
+        foreach (Tensor tensor in inArena)
+        {
+            ulong buffer = state.ActivationCache[tensor].Buffer;
+            // While the arena is still live, RemoveSidecar skips the arena's own pointers and frees the rest on the stream.
+            if (streamCaptures) state.SidecarCache.Remove(tensor);
+            else RemoveSidecar(state, tensor);
+            state.ActivationCache.Remove(tensor);
+            state.PinnedActivations.Remove(tensor);
+            state.CachedPointers.Remove(buffer);
+            tensor.ClearGpuBinding(state.Key);
+        }
+    }
+
     /// <summary>Releases a per-capture arena when its graph is disposed (stream-ordered free).</summary>
     public static void FreeGraphArena(ulong basePtr)
     {
