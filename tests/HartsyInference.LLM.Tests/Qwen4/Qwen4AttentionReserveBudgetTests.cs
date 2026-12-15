@@ -53,14 +53,16 @@ public sealed class Qwen4AttentionReserveBudgetTests
         // WeightBytes -1 counts every non-expert weight as uploaded, so the budget is free memory less the margin and the reserve.
         DeviceMemoryUsage memory = new(20 * Gib, 24 * Gib, -1, -1, -1, -1);
         long margin = Math.Max(4 * Gib, memory.TotalBytes / 10);
-        long budget0 = OffloadBudget(0, memory, out long reserve0);
-        long budgetLong = OffloadBudget(1 << 20, memory, out long reserveLong);
+        long budget0 = OffloadBudget(0, memory, out long reserve0, out long marks);
+        long budgetLong = OffloadBudget(1 << 20, memory, out long reserveLong, out _);
 
         Assert.Equal(0, reserve0);
-        Assert.Equal(memory.FreeBytes - margin, budget0);
+        // The conversation marks (Gated DeltaNet state copies) are charged at every context.
+        Assert.True(marks > 0, "the fixture has no Gated DeltaNet layer");
+        Assert.Equal(memory.FreeBytes - margin - marks, budget0);
         Assert.True(reserveLong > 256L << 20, $"a 1M-token reserve is only {reserveLong} bytes");
         Assert.Equal(budget0 - reserveLong, budgetLong);
-        Assert.Equal(0, OffloadBudget(int.MaxValue, memory, out long huge));
+        Assert.Equal(0, OffloadBudget(int.MaxValue, memory, out long huge, out _));
         Assert.True(huge > budget0);
     }
 
@@ -101,7 +103,7 @@ public sealed class Qwen4AttentionReserveBudgetTests
 
     private static Qwen4Config TinyConfig() => Qwen4Config.FromJson(File.ReadAllText(Path.Combine(TinyModel, "config.json")));
 
-    private static long OffloadBudget(int context, DeviceMemoryUsage memory, out long reserve)
+    private static long OffloadBudget(int context, DeviceMemoryUsage memory, out long reserve, out long marks)
     {
         Qwen4Config cfg = TinyConfig();
         using IBackend target = new CpuBackend();
@@ -109,6 +111,7 @@ public sealed class Qwen4AttentionReserveBudgetTests
         using Qwen4Model model = Qwen4Model.FromWeights(LlmPlacement.Single(device, cfg.NumLayers),
             Qwen4ReferenceModel.LoadWeights(TinyModel, null), new Qwen4LoadOptions { ReservedContextTokens = context });
         reserve = model.AttentionReserveBytes(0, cfg.NumLayers);
+        marks = model.StateMarkBytes(0, cfg.NumLayers);
         return model.ExpertOffloadBudgetBytes();
     }
 

@@ -15,10 +15,19 @@ public sealed partial class Qwen4Model
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         using Qwen4DecodeState fresh = NewState(reserve: false);
-        return AdvanceWithImages(fresh, ids, imageTokenId, imageRows, positions);
+        try
+        {
+            return AdvanceWithImages(fresh, ids, imageTokenId, imageRows, positions);
+        }
+        finally
+        {
+            // Step graphs captured against this one-off state go with it rather than wait for the next step.
+            ReleaseStepGraphs(fresh);
+        }
     }
 
-    /// <summary>Runs an image prompt on top of <paramref name="st"/> as one pass and returns its hidden rows. The state keeps the position the
+    /// <summary>Runs an image prompt on top of <paramref name="st"/> and returns its hidden rows; a long prompt runs in passes like text
+    /// (<see cref="Advance"/>). The state keeps the position the
     /// image run left (<see cref="Qwen4DecodeState.PositionDelta"/>), so the text rows a later <see cref="Advance"/> appends resume after it.</summary>
     /// <exception cref="ArgumentException">The rows or positions do not fit the ids.</exception>
     /// <exception cref="NotSupportedException">The checkpoint has no <c>mrope_section</c>, so an image's height and width axes are not defined.</exception>

@@ -49,6 +49,13 @@ public sealed class CudaExpertCache : ExpertCacheBase
         set => _streaming.HostCopyCapBytes = value;
     }
 
+    /// <summary>Host bytes the cache's owned miss copies hold now (what a change to <see cref="HostCopyCapBytes"/> frees).</summary>
+    internal long HostCopyBytesHeld => _streaming.HostCopyBytesHeld;
+
+    /// <summary>The expert bytes the automatic miss host-copy cap is sized from (set by <c>CudaMoeOffload.EnableMissHostCopies</c>); 0 when the cap
+    /// is fixed by a knob or not set, so it is not recomputed when the budget changes.</summary>
+    internal long AutoHostCopyExpertBytes { get; set; }
+
     /// <inheritdoc/>
     protected override object? BeginUpload(ExpertWeights weights)
     {
@@ -64,7 +71,8 @@ public sealed class CudaExpertCache : ExpertCacheBase
     protected override void AbandonUpload(object pending) => _streaming.SynchronizeUploads();
 
     /// <inheritdoc/>
-    protected override void Evict(ExpertWeights weights) => _streaming.EvictAsync(weights.Tensors);
+    /// <remarks>No free fence: <c>RemoveEntry</c> has already waited on the host for every compute fence of the expert, and a fence would stall prefetch behind compute.</remarks>
+    protected override void Evict(ExpertWeights weights) => _streaming.EvictAsync(weights.Tensors, fenceReuse: false);
 
     /// <inheritdoc/>
     protected override object RecordFence() => _streaming.RecordComputeFence();

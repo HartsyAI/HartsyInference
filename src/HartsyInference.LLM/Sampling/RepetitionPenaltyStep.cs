@@ -13,9 +13,12 @@ namespace HartsyInference.LLM.Sampling;
 /// identifiers a code review keeps naming were suppressed far past their next-best alternatives, and the output degraded into
 /// misspelled names and stray languages. The graph-decode device path keeps its history distinct for the same reason.
 /// </remarks>
-public sealed class RepetitionPenaltyStep(float penalty) : ISamplerStep
+public sealed class RepetitionPenaltyStep(float penalty, int lastN = -1) : ISamplerStep
 {
     private readonly float _penalty = penalty;
+
+    // llama.cpp's penalty_last_n: only the most recent lastN tokens count; negative is the whole history, 0 turns the penalty off.
+    private readonly int _lastN = lastN;
 
     // One stamp per vocabulary entry: a token is penalized only if its stamp is not this call's. A chain is built per generation and
     // driven from one thread (see SamplerChain.FromOptions), so the array is sized once and reused without locking.
@@ -25,7 +28,7 @@ public sealed class RepetitionPenaltyStep(float penalty) : ISamplerStep
     /// <inheritdoc/>
     public void Apply(Span<float> logits, IReadOnlyList<int> history)
     {
-        if (_penalty == 1.0f)
+        if (_penalty == 1.0f || _lastN == 0)
         {
             return;
         }
@@ -39,7 +42,7 @@ public sealed class RepetitionPenaltyStep(float penalty) : ISamplerStep
             Array.Clear(_stamps);
             _epoch = 1;
         }
-        for (int i = 0; i < history.Count; i++)
+        for (int i = PenaltyWindow.Start(history.Count, _lastN); i < history.Count; i++)
         {
             int token = history[i];
             if ((uint)token >= (uint)logits.Length || _stamps[token] == _epoch)
