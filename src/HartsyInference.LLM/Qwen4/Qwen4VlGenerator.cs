@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Sampling;
@@ -81,6 +82,7 @@ public sealed class Qwen4VlGenerator
         if (prompt.ImageSpans.Count != 1)
             throw new ArgumentException($"The conversation renders {prompt.ImageSpans.Count} images; the Qwen4 image path takes one.", nameof(messages));
         int[] positions = MRopePositions.Build(prompt.Ids, _layout.ImagePad, [features.Grid], out _);
+        maxTokens = ReplyBudget.Fit(maxTokens, prompt.Ids.Length, _model.ContextWindow);
         reasoningOpen = prompt.InitialParserState.ReasoningOpen;
         Logs.Info($"[Qwen4VlGenerator] image grid {features.Grid.H}x{features.Grid.W} ({features.Tokens} tokens); prompt {prompt.Ids.Length} tokens; "
             + $"max new tokens {maxTokens}; reasoning open {prompt.InitialParserState.ReasoningOpen}.");

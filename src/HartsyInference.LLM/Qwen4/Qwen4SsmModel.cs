@@ -27,6 +27,9 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <inheritdoc />
     public int VocabSize => _model.Config.VocabSize;
 
+    /// <inheritdoc/>
+    public int ContextWindow => _model.MaxSequenceTokens;
+
     /// <inheritdoc />
     public GgufMetadata Metadata { get; }
 

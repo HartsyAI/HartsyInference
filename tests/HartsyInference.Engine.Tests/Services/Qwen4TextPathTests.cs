@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
@@ -715,6 +716,27 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True((await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens > 0);
     }
 
+    /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default, and one over the model's context window is refused
+    /// naming the window, before anything is reserved for it.</summary>
+    [Qwen4TinyFact]
+    public async Task MaxTokens_OutOfRange_IsRefusedByName()
+    {
+        string path = WriteTokenizedTiny();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest request = new() { Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }], Device = "cpu", Temperature = 0, MaxTokens = 2 };
+
+        HartsyInferenceException zero = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request with { MaxTokens = 0 }));
+        HartsyInferenceException negative = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request with { MaxTokens = -3 }));
+        HartsyInferenceException huge = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request with { MaxTokens = int.MaxValue }));
+        TextResult fine = await engine.Text.GenerateAsync(spec, request);
+
+        Assert.Contains("max_tokens must be at least 1; got 0", zero.Message, StringComparison.Ordinal);
+        Assert.Contains("got -3", negative.Message, StringComparison.Ordinal);
+        Assert.Contains("over this model's context window", huge.Message, StringComparison.Ordinal);
+        Assert.True(fine.CompletionTokens >= 1, "a request in range after the refusals produced no token");
+    }
+
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
     [Qwen4TinyFact]
     public async Task ImageInput_WithoutASidecar_IsRefusedByName()
@@ -857,8 +879,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
     }
 
-    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply
-    /// limit decide it, at least 8,192 tokens, as before the setting existed.</summary>
+    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt decides it, at
+    /// least 8,192 tokens. The request's reply limit takes no part, so one huge <c>max_tokens</c> cannot size the whole load.</summary>
     [Fact]
     public void PlannedContext_IsTheSettingWhenSet()
     {
@@ -866,8 +888,10 @@ public sealed class Qwen4TextPathTests : IDisposable
         KnobStore.Set(EngineKnobs.TextContextTokens, 0);
         try
         {
-            Assert.Equal(10_364, TextService.PlannedContextTokens(request));
+            Assert.Equal(10_064, TextService.PlannedContextTokens(request));
+            Assert.Equal(10_064, TextService.PlannedContextTokens(request with { MaxTokens = int.MaxValue }));
             Assert.Equal(8192, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));
+            Assert.Equal(8192, TextService.PlannedContextTokens(new TextRequest { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }], MaxTokens = 1_000_000 }));
             KnobStore.Set(EngineKnobs.TextContextTokens, 32768);
             Assert.Equal(32768, TextService.PlannedContextTokens(request));
             Assert.Equal(32768, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));

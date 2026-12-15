@@ -451,6 +451,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private async Task<GenOutcome> RunAsync(ModelSpec spec, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         RequireValidRawTokenIds(request);
+        ReplyBudget.RequirePositive(request.MaxTokens);
         ValidateForcedTool(request);
         ValidatePenalties(request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
@@ -1223,7 +1224,7 @@ public sealed partial class TextService : ITextService, IDisposable
             RequireNoStopStrings(request, "this model's image route");
         string question = VisionQuestion(request);
         SamplingOptions sampling = BuildVisionSampling(request);
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         VisionGeneration gen;
         bool reasoningOpen = false;   // only the SSM template path can open a reasoning block the answer is split on
         if (slot.MllamaVision is not null)
@@ -2203,14 +2204,14 @@ public sealed partial class TextService : ITextService, IDisposable
     private static bool ContextSetByUser => EngineKnobs.TextContextTokens.Value > 0;
 
     /// <summary>Tokens the plan sizes the KV cache for: <c>vram.textContextTokens</c> when set; otherwise this request's prompt (about three
-    /// characters a token) and output, and never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves
-    /// later, longer requests too.</summary>
+    /// characters a token), never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer
+    /// requests too. The request's <c>max_tokens</c> takes no part: one request's limit must not size what the whole load reserves.</summary>
     internal static int PlannedContextTokens(TextRequest request)
     {
         int set = EngineKnobs.TextContextTokens.Value;
         if (set > 0) return set;
         long chars = (request.SystemPrompt?.Length ?? 0) + request.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
-        long tokens = chars / 3 + 64 + Math.Max(0, request.MaxTokens);
+        long tokens = chars / 3 + 64;
         return (int)Math.Clamp(tokens, TextPlacementPlanner.MinContextTokens, 1 << 20);
     }
 
@@ -3201,7 +3202,7 @@ public sealed partial class TextService : ITextService, IDisposable
         SamplingOptions sampling = BuildSampling(request, architecture);
         GenerationRequest genRequest = new GenerationRequest
         {
-            MaxTokens = request.MaxTokens > 0 ? request.MaxTokens : 4096,
+            MaxTokens = request.MaxTokens,
             ForcedTokenIds = request.ForcedTokenIds,
             RecordTokenScores = request.ReturnTokenScores,
             Sampling = sampling,
