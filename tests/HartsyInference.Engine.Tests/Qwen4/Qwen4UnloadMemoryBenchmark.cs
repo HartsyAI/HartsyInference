@@ -21,6 +21,7 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// <item><c>QWEN4_UNLOAD_CYCLES</c>: load, answer, unload cycles, default 3.</item>
 /// <item><c>QWEN4_UNLOAD_TOKENS</c>: the reply length of each answer, default 48.</item>
 /// <item><c>QWEN4_UNLOAD_FOLLOWUP</c>: 1 sends a second turn on the same conversation key, so the retained prefix cache is filled before the unload.</item>
+/// <item><c>QWEN4_UNLOAD_IMAGE</c>: 1 adds an image turn to each cycle (the model's mmproj sidecar must sit beside it).</item>
 /// <item><c>QWEN4_UNLOAD_DROP_CACHE</c>: 1 advises the model files' clean page cache away before each load, so a container whose memory limit
 /// counts the page cache admits the load on what processes hold.</item>
 /// <item><c>QWEN4_UNLOAD_OUT</c>: the report file; the report is also written to the test output.</item>
@@ -44,10 +45,11 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         int tokens = ReadInt("QWEN4_UNLOAD_TOKENS", 48);
         bool followUp = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_FOLLOWUP") == "1";
         bool dropCache = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_DROP_CACHE") == "1";
+        bool image = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_IMAGE") == "1";
         List<Snapshot> records = [];
         StringBuilder log = new();
         log.AppendLine(CultureInfo.InvariantCulture, $"model {Path.GetFileName(path)} device {device} placement {placement ?? "(auto)"} cycles {cycles} "
-            + $"tokens {tokens} followUp {followUp} serverGC {GCSettings.IsServerGC} knobs '{Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")}'");
+            + $"tokens {tokens} followUp {followUp} image {image} serverGC {GCSettings.IsServerGC} knobs '{Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")}'");
         records.Add(Snapshot.Take("start"));
         Exception? failure = null;
         using (InferenceEngine engine = new(device))
@@ -73,6 +75,12 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                             new TextMessage { Role = TextRole.User, Content = "Which of them is the longest?" },
                         ]));
                         Assert.True(second.CompletionTokens > 0, $"Cycle {cycle}: the follow-up answer is empty.");
+                    }
+                    if (image)
+                    {
+                        TextResult seen = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key + "-image",
+                            [new TextMessage { Role = TextRole.User, Content = "Describe this picture in one sentence.", Images = [Gradient()] }]));
+                        Assert.True(seen.CompletionTokens > 0, $"Cycle {cycle}: the image answer is empty.");
                     }
                     log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: loaded and answered in {clock.Elapsed.TotalSeconds:F1} s ({first.CompletionTokens} tokens)");
                 }
@@ -112,6 +120,22 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             Assert.True(after.RssKb - before.RssKb <= limitKb,
                 $"The resident set after the last unload is {(after.RssKb - before.RssKb) >> 10} MB above the one before the first load; the limit is {limitKb >> 10} MB.");
         }
+    }
+
+    /// <summary>A 256x256 colour gradient, so the image turn runs the tower over a real grid.</summary>
+    private static ImageData Gradient()
+    {
+        const int Side = 256;
+        byte[] rgb = new byte[Side * Side * 3];
+        for (int y = 0; y < Side; y++)
+            for (int x = 0; x < Side; x++)
+            {
+                int i = (y * Side + x) * 3;
+                rgb[i] = (byte)x;
+                rgb[i + 1] = (byte)y;
+                rgb[i + 2] = (byte)(255 - x);
+            }
+        return new ImageData { Rgb = rgb, Width = Side, Height = Side };
     }
 
     private static TextRequest Request(string device, string? placement, int tokens, string key, IReadOnlyList<TextMessage> messages) => new()

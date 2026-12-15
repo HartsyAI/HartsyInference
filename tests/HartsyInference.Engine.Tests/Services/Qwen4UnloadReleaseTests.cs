@@ -14,7 +14,8 @@ public sealed class HostMemoryCountersCollection
     public const string Name = "HostMemoryCounters";
 }
 
-/// <summary>A text unload gives back every host allocation the Qwen4 trunk owned: after load, answer and unload through the text service, the
+/// <summary>A text unload gives back every host allocation the Qwen4 trunk owned: after a text turn, its retained follow-up and an image turn,
+/// then an unload through the text service, the
 /// live native-buffer bytes, the mapped checkpoint bytes and the streamed host copies are where they were before the load, and the trunk's managed
 /// objects are already collected when the unload returns. The first cycle
 /// warms what a process keeps once (static tables), so the second is compared against the state after the first.</summary>
@@ -35,7 +36,8 @@ public sealed class Qwen4UnloadReleaseTests : IDisposable
         {
             Assert.Fail("tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is missing; it is part of the repository.");
         }
-        string path = Qwen4TextPathTests.WriteTokenizedTiny(_root);
+        string path = Qwen4TextPathTests.WriteTokenizedTiny(_root, withMrope: true);
+        Qwen4TextPathTests.WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), Qwen4TextPathTests.TinyHidden);
         using InferenceEngine engine = new("cpu");
         ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
         long mappedBefore = MmapHandle.LiveMappedBytes;
@@ -65,17 +67,33 @@ public sealed class Qwen4UnloadReleaseTests : IDisposable
     private static WeakReference ModelOf(InferenceEngine engine) =>
         new(((TextService)engine.Text).SlotFor("cpu")?.SsmModel?.Model ?? throw new InvalidOperationException("no model is loaded on the cpu slot"));
 
+    /// <summary>A turn, its retained follow-up on the same conversation key, and an image turn through the sidecar tower.</summary>
     private static async Task Answer(InferenceEngine engine, ModelSpec spec)
     {
-        TextResult result = await engine.Text.GenerateAsync(spec, new TextRequest
-        {
-            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }],
-            Device = "cpu",
-            Temperature = 0,
-            MaxTokens = 2,
-        });
-        Assert.True(result.CompletionTokens >= 1, "the trunk produced no reply token");
+        TextResult first = await engine.Text.GenerateAsync(spec, Request([new TextMessage { Role = TextRole.User, Content = "hi" }], "unload-text"));
+        Assert.True(first.CompletionTokens >= 1, "the trunk produced no reply token");
+        TextResult followUp = await engine.Text.GenerateAsync(spec, Request(
+        [
+            new TextMessage { Role = TextRole.User, Content = "hi" },
+            new TextMessage { Role = TextRole.Assistant, Content = first.Text },
+            new TextMessage { Role = TextRole.User, Content = "hi hi" },
+        ], "unload-text"));
+        Assert.True(followUp.CompletionTokens >= 1, "the follow-up produced no reply token");
+        byte[] rgb = new byte[8 * 8 * 3];
+        for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)(i * 37);
+        TextResult image = await engine.Text.GenerateAsync(spec, Request(
+            [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [new ImageData { Rgb = rgb, Width = 8, Height = 8 }] }], "unload-image"));
+        Assert.True(image.CompletionTokens >= 1, "the image turn produced no reply token");
     }
+
+    private static TextRequest Request(IReadOnlyList<TextMessage> messages, string key) => new()
+    {
+        Messages = messages,
+        Device = "cpu",
+        Temperature = 0,
+        MaxTokens = 2,
+        PrefixCacheKey = key,
+    };
 
     private readonly record struct Counters(long Native, long Mapped, long HostCopies)
     {

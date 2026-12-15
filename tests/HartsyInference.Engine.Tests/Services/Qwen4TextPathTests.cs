@@ -1170,7 +1170,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     /// <summary>The tiny trunk's hidden width, which the synthetic tower projects to.</summary>
-    private const int TinyHidden = 64;
+    internal const int TinyHidden = 64;
 
     /// <summary>Writes a one-block Qwen3-VL mmproj (<c>qwen3vl_merger</c>, hidden 32, patch 16, merge 2) projecting to <paramref name="projection"/>,
     /// with small deterministic weights. Shapes are the real mmproj's in row-major order (the writer reverses them into the ggml header).</summary>
