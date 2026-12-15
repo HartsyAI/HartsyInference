@@ -136,9 +136,9 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             // Enter the damped-residual regime at the embedders (see ChromaF16): both token streams start at
             // damp scale; the block-output damping keeps the whole residual stream there, and the final
             // no-affine LayerNorm cancels the factor exactly — proj_out is untouched.
-            _xEmbedWeight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
+            _xEmbedWeight.DampOutput(ChromaF16.ResidualDamp);
             _xEmbedBias = ChromaF16.DampBias(_xEmbedBias!, ChromaF16.ResidualDamp);
-            _contextEmbedWeight.Fp8ScaleFactor *= ChromaF16.ResidualDamp;
+            _contextEmbedWeight.DampOutput(ChromaF16.ResidualDamp);
             _contextEmbedBias = ChromaF16.DampBias(_contextEmbedBias!, ChromaF16.ResidualDamp);
             Logs.Info(
                 $"[Flux] F16 block loop active (residual damp 1/{1.0f / ChromaF16.ResidualDamp:F0})");

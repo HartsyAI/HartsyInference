@@ -70,7 +70,30 @@ public sealed unsafe class FlowUniPCMultistepScheduler
             _timesteps[i] = sigma * _numTrainTimesteps;
         }
         _sigmas[numInferenceSteps] = 0f;   // final_sigmas_type = "zero"
+        ResetTrajectory();
+    }
 
+    /// <summary>Builds the grid of diffusers' <c>UniPCMultistepScheduler</c> with <c>use_flow_sigmas</c>, for models whose reference
+    /// runs it: the unshifted sigmas fall from <c>1 - 1/T</c> to 0 instead of from 1 to <c>1/T</c>, and a timestep is truncated to
+    /// an integer before the model sees it. Resets the multistep state as <see cref="SetTimesteps"/> does.</summary>
+    public void SetDiffusersTimesteps(int numInferenceSteps, float shift)
+    {
+        if (numInferenceSteps < 1) throw new ArgumentOutOfRangeException(nameof(numInferenceSteps));
+        double sigmaMax = 1.0 - 1.0 / _numTrainTimesteps;
+        _sigmas = new float[numInferenceSteps + 1];
+        _timesteps = new float[numInferenceSteps];
+        for (int i = 0; i < numInferenceSteps; i++)
+        {
+            double sigma = sigmaMax * (numInferenceSteps - i) / numInferenceSteps;
+            sigma = shift * sigma / (1.0 + (shift - 1.0) * sigma);
+            _sigmas[i] = (float)sigma;
+            _timesteps[i] = (float)Math.Truncate(sigma * _numTrainTimesteps);
+        }
+        ResetTrajectory();
+    }
+
+    private void ResetTrajectory()
+    {
         _modelOutputs.Clear();
         _lastSample = null;
         _stepIndex = 0;

@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
@@ -49,6 +51,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private readonly Dictionary<string, Tensor> _m;
 
     private readonly Dictionary<int, Qwen4PleLayer> _ple;
+
+    /// <summary>Each PLE layer's many-row weights (<see cref="Qwen4PleLayer.ForwardRows"/>), held in <see cref="_tensors"/>.</summary>
+    private readonly Dictionary<int, Qwen4PleTensors> _pleRows = [];
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
     private readonly int _d, _n, _D, _r, _V;
@@ -81,7 +86,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _V = _cfg.VocabSize;
         _moe = new MoeFeedForward?[loaded.Config.NumLayers];
         ReservedContextTokens = options.ReservedContextTokens;
+        ContextSetByUser = options.ContextSetByUser;
     }
+
+    /// <summary>The reserve is the user's (<see cref="Qwen4LoadOptions.ContextSetByUser"/>).</summary>
+    public bool ContextSetByUser { get; }
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
@@ -128,20 +137,96 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
         int stageEnd = 0;
         while (stageEnd < _layerBackends.Length && ReferenceEquals(_layerBackends[stageEnd], be)) stageEnd++;
-        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd));
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd) - StateMarkBytes(0, stageEnd));
+    }
+
+    /// <summary>Reply tokens a sequence's attention caches are sized for beyond its prompt when the caller names no reply budget.</summary>
+    internal const int ReplyAllowance = 2048;
+
+    /// <summary>Device memory left free beside a longer sequence's attention caches.</summary>
+    private const long ContextHeadroomBytes = 512L << 20;
+
+    /// <summary>The context a new sequence's attention caches are allocated for (<see cref="NewState(int)"/>): the load's reserve when the
+    /// prompt and the reply fit it, otherwise the prompt, the reply (at least <see cref="ReplyAllowance"/>) and a margin, to a multiple of
+    /// 1,024. A longer context is checked against each device stage's free memory (the driver's free bytes and the stream-ordered pool's
+    /// idle bytes, where the released sequence's caches went) and refused by name with the numbers when it does not fit; nothing else on
+    /// the device shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling. The reply is the request's
+    /// <paramref name="replyTokens"/> (its <c>max_tokens</c>), or <see cref="ReplyAllowance"/> when the caller names none (0), so a request
+    /// whose prompt and reply limit fit the reserve runs in it and its caches never grow.</summary>
+    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the longer context.</exception>
+    internal int PlanSequenceContext(int promptTokens, int replyTokens)
+    {
+        int tokens = ContextFor(promptTokens, replyTokens);
+        if (tokens == ReservedContextTokens) return tokens;
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            long extra = AttentionReserveBytes(start, end, tokens) - AttentionReserveBytes(start, end, ReservedContextTokens);
+            DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
+            long room = usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - Math.Max(0, usage.PoolUsedBytes)) - ContextHeadroomBytes;
+            if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
+            {
+                throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
+                    + $"caches of layers [{start},{end}), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB "
+                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or reload the "
+                    + "model for the longer context.");
+            }
+            start = end;
+        }
+        return tokens;
+    }
+
+    /// <summary>The context <see cref="PlanSequenceContext"/> plans for a prompt and reply limit, without its memory check: the reserve when
+    /// they fit it, else their own size to a multiple of 1,024; 0 without a reserve.</summary>
+    internal int ContextFor(int promptTokens, int replyTokens)
+    {
+        if (ReservedContextTokens == 0) return 0;
+        long wanted = (long)promptTokens + (replyTokens > 0 ? replyTokens : ReplyAllowance) + 8;
+        if (wanted <= ReservedContextTokens) return ReservedContextTokens;
+        return (int)Math.Min(MaxSequenceTokens, (wanted + 1023) / 1024 * 1024);
+    }
+
+    /// <summary>One line for the load log: the context the attention caches are reserved for, what each device stage holds for it, and what
+    /// a longer request does.</summary>
+    public string DescribeContextReserve()
+    {
+        if (ReservedContextTokens == 0)
+            return "Qwen4 attention caches: no context reserved; each sequence's caches start small and grow by doubling.";
+        List<string> stages = [];
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            stages.Add($"{be.Device} layers [{start},{end}) {AttentionReserveBytes(start, end) / (1024.0 * 1024.0):N0} MB, "
+                + $"{StateMarkBytes(start, end) / (1024.0 * 1024.0):N0} MB of conversation marks");
+            start = end;
+        }
+        string source = ContextSetByUser ? "set by vram.textContextTokens" : "planned from the loading request; vram.textContextTokens sets it";
+        return $"Qwen4 attention caches reserved for {ReservedContextTokens:N0} tokens ({source}): {string.Join("; ", stages)} "
+            + $"({Qwen4Config.AttentionCacheBytesPerToken(_cfg.NumKvHeads, _cfg.HeadDim) / 1024.0:N0} KiB of F32 K/V per token per attention layer). "
+            + "A request whose prompt and max_tokens fit it runs in them; a longer one gets caches of its own size when every stage has the room, "
+            + "or is refused by name.";
     }
 
     /// <summary>Device bytes the full-attention layers of [<paramref name="start"/>, <paramref name="end"/>) preallocate for
     /// <see cref="ReservedContextTokens"/>: one <see cref="Qwen4Config.AttentionLayerReserveBytes"/> each, as <see cref="NewState"/>
     /// builds them.</summary>
-    internal long AttentionReserveBytes(int start, int end)
+    internal long AttentionReserveBytes(int start, int end) => AttentionReserveBytes(start, end, ReservedContextTokens);
+
+    /// <summary><see cref="AttentionReserveBytes(int, int)"/> for a context of <paramref name="tokens"/>.</summary>
+    private long AttentionReserveBytes(int start, int end, int tokens)
     {
-        if (ReservedContextTokens == 0) return 0;
+        if (tokens == 0) return 0;
         int layers = 0;
         for (int i = start; i < end; i++)
             if (!_cfg.IsLinear(i)) layers++;
-        return layers * Qwen4Config.AttentionLayerReserveBytes(ReservedContextTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
-            _cfg.IndexerBudget, _cfg.IndexerCompressRatio);
+        return layers * Qwen4Config.AttentionLayerReserveBytes(tokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
+            _cfg.IndexerBudget, _cfg.IndexerCompressRatio, _cfg.IndexerHeadDim);
     }
 
     /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
@@ -235,7 +320,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
         {
-            if (!kv.Value.DType.IsQuantized) continue;
+            // A packed gated residual projection is read only by a device stage; a CPU stage reads its F32 decode.
+            if (!kv.Value.DType.IsQuantized || kv.Key.EndsWith(PackedSuffix, StringComparison.Ordinal)) continue;
             int layer = LayerOf(kv.Key);
             bool mine = kv.Key == "lm_head.weight" ? last : layer >= stage.StartLayer && layer < stage.EndLayer;
             if (mine)
@@ -403,7 +489,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
-            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer);
+            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer) + StateMarkBytes(stage.StartLayer, stage.EndLayer);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)
@@ -486,7 +572,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach (KeyValuePair<string, Tensor> kv in _m)
         {
             int layer = LayerOf(kv.Key);
-            bool mine = kv.Key == "lm_head.weight" ? last : layer >= start && layer < end;
+            // lm_head and the final mixer's packed projections run on the last stage.
+            bool outputStage = kv.Key == "lm_head.weight" || kv.Key.StartsWith(Prefix + "hyper_connection_mixer.", StringComparison.Ordinal);
+            bool mine = outputStage ? last : layer >= start && layer < end;
             if (!mine || (!includeExperts && IsExpertWeight(kv.Key))) continue;
             matrices.Add(kv);
         }
@@ -558,8 +646,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             string p = Prefix + $"layers.{i}.";
-            AddGatedResidualTensors(p + "attn_hyper_connection.", true);
-            AddGatedResidualTensors(p + "mlp_hyper_connection.", true);
+            AddGatedResidualTensors(p + "attn_hyper_connection.", true, _layerBackends[i]);
+            AddGatedResidualTensors(p + "mlp_hyper_connection.", true, _layerBackends[i]);
             if (_cfg.IsLinear(i))
             {
                 string la = p + "linear_attn.";
@@ -578,7 +666,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 _tensors[sa + "k_norm.weight"] = Folded(_w[sa + "k_norm.weight"], _cfg.HeadDim);
             }
         }
-        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false, _outBackend);
+        BuildSelectionWeights();
+        AddNgramTensors();
         // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
         foreach (int layer in _ple.Keys)
         {
@@ -586,6 +676,19 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             string pp = Prefix + $"layers.{layer}.ple.";
             _tensors[pp + "key_proj.weight"] = HostMath.Tensor(_w[pp + "key_proj.weight"], _D, _cfg.PleEmbedDim);
             _tensors[pp + "value_proj.weight"] = HostMath.Tensor(_w[pp + "value_proj.weight"], _d, _cfg.PleEmbedDim);
+        }
+        // The many-row PLE path's weights on every stage; a host stage gets its own projection tensors.
+        foreach ((int layer, Qwen4PleLayer ple) in _ple)
+        {
+            string pp = Prefix + $"layers.{layer}.ple.";
+            Qwen4PleTensors rows = ple.CreateTensors(_tensors.GetValueOrDefault(pp + "key_proj.weight"),
+                _tensors.GetValueOrDefault(pp + "value_proj.weight"));
+            int k = 0;
+            foreach (Tensor t in rows.All())
+            {
+                if (!_tensors.ContainsValue(t)) _tensors[pp + $"rows.{k++}"] = t;
+            }
+            _pleRows[layer] = rows;
         }
     }
 
@@ -597,7 +700,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             ? null : new Qwen4PleDevice(backend, key, _tensors[pp + "value_proj.weight"]);
     }
 
-    private int ConvDim() => 2 * _cfg.LinearNumKeyHeads * _cfg.LinearKeyHeadDim + _cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim;
+    private int ConvDim() => Qwen4Config.DeltaNetConvDim(_cfg.LinearNumKeyHeads, _cfg.LinearKeyHeadDim, _cfg.LinearNumValueHeads, _cfg.LinearValueHeadDim);
 
     private static Tensor Folded(float[] w, int dim)
     {
@@ -614,7 +717,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public float[] Hidden(int[] ids) => Hidden(ids, null);
 
     /// <summary>Bytes the carried state of a <paramref name="tokens"/>-long sequence holds: per token, the attention keys and values, the
-    /// indexer's raw and pooled keys and the PLE gated values; and for each Gated DeltaNet layer its fixed conv history and recurrent state.</summary>
+    /// indexer's raw and pooled keys; and, fixed, each Gated DeltaNet layer's conv history and recurrent state and the n-gram layer's conv window.</summary>
     internal long EstimateStateBytes(int tokens)
     {
         long perToken = 4;   // the id
@@ -623,10 +726,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (_cfg.IsLinear(i))
-                fixedBytes += ((long)(_cfg.LinearConvKernel - 1) * ConvDim() + (long)_cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim * _cfg.LinearKeyHeadDim) * sizeof(float);
+                fixedBytes += _cfg.DeltaNetStateBytes();
             else
                 perToken += (2L * kvWidth + Di + Di / G) * sizeof(float);
-            if (_ple.ContainsKey(i)) perToken += (long)_D * sizeof(float);
+            if (_ple.ContainsKey(i)) fixedBytes += (long)(_cfg.PleConvKernel - 1) * _cfg.NgramSize * _D * sizeof(float);
         }
         return fixedBytes + tokens * perToken;
     }
@@ -634,9 +737,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>A sequence's carried state, empty: nothing processed, every layer's history at its initial value.</summary>
     /// <param name="reserve">Allocate the attention caches for <see cref="ReservedContextTokens"/>; a one-off recompute passes false,
     /// so it never holds a second reserve beside the sequence's own.</param>
-    internal Qwen4DecodeState NewState(bool reserve = true)
+    internal Qwen4DecodeState NewState(bool reserve = true) => NewState(reserve ? ReservedContextTokens : 0);
+
+    /// <summary>A sequence's carried state, empty, its attention caches allocated for <paramref name="reserveTokens"/> on their first
+    /// append (0 starts them small and grows by doubling).</summary>
+    internal Qwen4DecodeState NewState(int reserveTokens)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(reserveTokens);
         Qwen4DecodeState st = new(_cfg.NumLayers);
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
@@ -650,9 +758,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             else
             {
                 ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
-                    reserve ? ReservedContextTokens : 0);
+                    reserveTokens);
             }
-            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
+            // The n-gram layer's dilated conv reads back (kernel - 1) x dilation positions; nothing older is kept.
+            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D, keepRows: (_cfg.PleConvKernel - 1) * _cfg.NgramSize);
         }
         return st;
     }
@@ -676,9 +785,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         if (positions is not null && positions.Length != 3 * ids.Length)
             throw new ArgumentException($"Expected {3 * ids.Length} axis-major positions, got {positions.Length}.", nameof(positions));
+        int placeholders = 0;
         foreach (int id in ids)
         {
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
+            if (id == imageTokenId) placeholders++;
+        }
+        // Each pass takes the rows of its own placeholders in order, so the rows must fill the placeholders exactly.
+        if (imageRows is not null && imageRows.Length != (long)placeholders * _d)
+        {
+            throw new ArgumentException($"The ids hold {placeholders} image placeholders; {imageRows.Length} feature values is not "
+                + $"{placeholders} rows of {_d}.", nameof(imageRows));
         }
         long sequence = (long)st.Length + ids.Length;
         if (sequence > MaxSequenceTokens)
@@ -688,21 +805,16 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 : $"past the {MaxSequenceTokens:N0} tokens the engine's per-token state holds for this model";
             throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, {limit}. Shorten the prompt or the reply limit (max tokens).");
         }
-        int rows = PassRows(st.Length, ids.Length, MaxPassRows);
+        // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
+        int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
-        if (imageRows is not null || positions is not null)
-        {
-            // An image call runs as one pass: its feature rows and M-RoPE positions are not cut per pass.
-            if (sequence * ids.Length > Array.MaxLength)
-            {
-                throw new NotSupportedException($"A Qwen4 image call of {ids.Length:N0} new tokens on a {sequence:N0}-token sequence is past what "
-                    + "one pass holds; the image path does not split its rows yet.");
-            }
-            return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
-        }
 
-        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result.
+        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
+        // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
+        // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
+        if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
+            return AdvancePipelined(st, ids, size, boundary);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -710,15 +822,107 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             layerStreams = new float[_cfg.NumLayers][];
             for (int i = 0; i < layerStreams.Length; i++) layerStreams[i] = new float[checked(ids.Length * _D)];
         }
+        int imageRowsTaken = 0;
         for (int at = 0; at < ids.Length; at += size)
         {
             int count = Math.Min(size, ids.Length - at);
+            int[] chunk = ids[at..(at + count)];
             List<float[]>? part = streams is null ? null : [];
-            AdvancePass(st, ids[at..(at + count)], part).CopyTo(hidden, at * _d);
+            float[]? chunkRows = imageRows is null ? null : ImageRowsOf(chunk, imageTokenId, imageRows, ref imageRowsTaken);
+            int[]? chunkPositions = positions is null ? null : PositionsOf(positions, ids.Length, at, count);
+            AdvancePass(st, chunk, part, imageTokenId, chunkRows, chunkPositions).CopyTo(hidden, at * _d);
             for (int i = 0; part is not null && i < part.Count; i++) part[i].CopyTo(layerStreams![i], at * _D);
         }
         if (layerStreams is not null) streams!.AddRange(layerStreams);
+        // Text after the call resumes past its highest position on any axis, wherever in the call that row sat.
+        if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
         return hidden;
+    }
+
+    /// <summary>The first layer of the second stage when a many-pass prefill can run as a two-stage pipeline: the layers sit on exactly two
+    /// backends, one run each, the output backend is the second stage's, the device selection route is in use and <c>numerics.qwen4StagePipeline</c>
+    /// is on; null otherwise. Profiling keeps the passes serial (its scopes sync and count per stage).</summary>
+    private int? PipelineBoundary()
+    {
+        if (!HartsyInference.Core.Configuration.EngineKnobs.Qwen4StagePipeline.Value || HostSelection || StageProfiler.Enabled) return null;
+        int boundary = -1;
+        for (int i = 1; i < _layerBackends.Length; i++)
+        {
+            if (ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) continue;
+            if (boundary >= 0) return null;
+            boundary = i;
+        }
+        // The second stage's thread also reads the output on the output backend, so that must be its own, never the first stage's.
+        return boundary > 0 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]) && ReferenceEquals(_outBackend, _layerBackends[^1])
+            ? boundary : null;
+    }
+
+    /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
+    internal long PipelinedPasses { get; private set; }
+
+    /// <summary>Calls of <see cref="AdvancePass"/> since the model was built, one-token steps included; tests read it.</summary>
+    internal long AdvancePasses { get; private set; }
+
+    /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
+    /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
+    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit. The hand-off is the
+    /// stream read back from the first stage, as at any stage boundary.</summary>
+    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary)
+    {
+        float[] hidden = new float[checked(ids.Length * _d)];
+        IBackend head = _layerBackends[0], tail = _layerBackends[^1];
+        Task? second = null;
+        try
+        {
+            for (int at = 0; at < ids.Length; at += size)
+            {
+                int count = Math.Min(size, ids.Length - at), offset = at, start = st.Length;
+                int[] part = ids[at..(at + count)];
+                st.Ids.AddRange(part);
+                int[] all = st.Ids.ToArray();
+                float[] handoff;
+                try
+                {
+                    Tensor x;
+                    using (StageProfiler.Begin(head, StageName, "embed")) x = EmbedStream(part, count, -1, null);
+                    x = RunLayers(st, x, count, all, start, null, null, 0, boundary);
+                    using (x) handoff = x.AsReadOnlySpan<float>().ToArray();
+                }
+                finally
+                {
+                    ReleaseRopeTables(head);
+                }
+                // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
+                second?.GetAwaiter().GetResult();
+                second = Task.Run(() =>
+                {
+                    try
+                    {
+                        Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
+                        if (!ReferenceEquals(tail, _outBackend)) y = MoveStream(y, count);
+                        using (y)
+                        {
+                            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, y, count, Prefix + "hyper_connection_mixer.");
+                            using (finalRows) finalRows.AsReadOnlySpan<float>().CopyTo(hidden.AsSpan(offset * _d, count * _d));
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseRopeTables(tail);
+                    }
+                });
+                PipelinedPasses++;
+            }
+            second?.GetAwaiter().GetResult();
+            return hidden;
+        }
+        catch
+        {
+            // Let a running second stage finish before the state is given up; the sequence cannot be continued either way.
+            try { second?.Wait(); } catch (AggregateException) { }
+            st.Faulted = true;
+            throw;
+        }
     }
 
     /// <summary>A cap on the rows of one pass, on top of the mask budget. Unlimited by default, so a prompt of up to 4,096 tokens is one
@@ -731,6 +935,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>The context length the checkpoint declares; <see cref="int.MaxValue"/> when it declares none.</summary>
     internal int ContextLimit { get; set; } = int.MaxValue;
+
+    /// <summary>Rows one pass runs on the device selection route: the stream (32 KiB a row on the 35B), the MoE's grouped rows and the
+    /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
+    public const int DevicePassRows = 2048;
 
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
     public const long PassMaskElements = 16L << 20;
@@ -752,39 +960,44 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        AdvancePasses++;
+        _ropeDelta = 0;
+        // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
+        bool textAfterImage = positions is null && st.PositionDelta != 0;
         // After an image the text positions run behind the row index, so they are spelled out on all three axes.
-        if (positions is null && st.PositionDelta != 0) positions = TextPositions(start + st.PositionDelta, T);
+        if (textAfterImage) positions = TextPositions(start + st.PositionDelta, T);
+        bool deviceStep = T == 1 && streams is null && imageRows is null && (positions is null || textAfterImage);
         if (T == 1 && streams is null && imageRows is null)
         {
-            // The step graph and the device position place the row at st.Length; a step an image moved off it runs eagerly at its positions.
-            if (positions is null)
+            // The step graph and the device position place the row at st.Length and rotate it at st.Length plus the image's offset.
+            if (deviceStep)
             {
                 PrepareDecodeStep(st);
                 if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
             }
-            else
-            {
-                StepGraphStats.PositionOffsetSteps++;
-            }
+            if (textAfterImage) StepGraphStats.PositionOffsetSteps++;
             StepGraphStats.EagerSteps++;
         }
         Tensor? x = null;
         try
         {
             st.Ids.AddRange(ids);
-            int[] all = st.Ids.ToArray();
+            ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
+            _ngramDeviceStep = deviceStep && PrepareNgramOnDevice(st);
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
-                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
+                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0])
+                    ? EmbedOnDevice(ids[0]) : EmbedStream(ids, T, imageTokenId, imageRows);
             Tensor embedded = x;
             x = null;
             x = RunLayers(st, embedded, T, all, start, streams, positions);
+            if (_ngramDeviceStep) CommitNgramStep(st);
 
             if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
             Tensor finalRows;
             using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
                 (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
             if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
-            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+            using (finalRows) return FinalOutput(finalRows);
         }
         catch
         {
@@ -794,6 +1007,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         finally
         {
+            _ngramDeviceStep = false;
             x?.Dispose();
             ReleaseRopeTables();
         }
@@ -802,7 +1016,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The decoder layers <paramref name="from"/>..<paramref name="to"/>-1 over the stream <paramref name="x"/> (<c>[T, n, d]</c>,
     /// consumed); returns the stream after the last of them. With <paramref name="pleDone"/> the first layer's PLE delta is already in
     /// <paramref name="x"/> (a captured segment starts after it).</summary>
-    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions, int from = 0,
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, ReadOnlySpan<int> all, int start, List<float[]>? streams, int[]? positions, int from = 0,
         int to = -1, bool pleDone = false)
     {
         if (to < 0) to = _cfg.NumLayers;
@@ -812,8 +1026,26 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
-                if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
+                if (ple is not null && _ngramDeviceStep)
                 {
+                    // A one-token text step whose n-gram layers run on their device stages, against the device ring.
+                    if (boundary) x = MoveStream(x, T);
+                    NgramStepOnDevice(st, i, x);
+                }
+                // A device stage takes this path for a decode row too, so the first decode step does not pay the host path's first use.
+                else if (ple is not null && (T > 1 || !be.Device.IsCpu))
+                {
+                    // The table reads on the host, everything after them on the stage's backend; the stream stays there.
+                    CatchUpNgramHost(st, i);
+                    using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
+                    if (boundary) x = MoveStream(x, T);
+                    float[] emb = ple.Embeddings(all, start, T, be);
+                    x = ple.ForwardRows(be, x, emb, T, start, st.Layers[i].PleGated!, _pleRows[i]);
+                }
+                else if (ple is not null)
+                {
+                    CatchUpNgramHost(st, i);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();
                     float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be, PleDeviceFor(i, be));
@@ -864,6 +1096,30 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return positions;
     }
 
+    /// <summary>The axis-major positions of rows <paramref name="at"/>..<paramref name="at"/>+<paramref name="count"/>-1 of a call whose
+    /// <paramref name="positions"/> cover <paramref name="rows"/> rows.</summary>
+    private static int[] PositionsOf(int[] positions, int rows, int at, int count)
+    {
+        int[] part = new int[3 * count];
+        for (int a = 0; a < 3; a++) Array.Copy(positions, a * rows + at, part, a * count, count);
+        return part;
+    }
+
+    /// <summary>The feature rows the placeholders of <paramref name="chunk"/> take: those of <paramref name="imageRows"/> after the
+    /// <paramref name="taken"/> rows earlier chunks took (advanced past them); null when the chunk holds no placeholder.</summary>
+    private float[]? ImageRowsOf(int[] chunk, int imageTokenId, float[] imageRows, ref int taken)
+    {
+        int count = 0;
+        foreach (int id in chunk)
+        {
+            if (id == imageTokenId) count++;
+        }
+        if (count == 0) return null;
+        float[] rows = imageRows[(taken * _d)..((taken + count) * _d)];
+        taken += count;
+        return rows;
+    }
+
     /// <summary>The position the next text row takes after rows rotated by <paramref name="positions"/>: one past the highest on any axis,
     /// as the reference's <c>get_rope_index</c> resumes text after an image.</summary>
     private static int NextPosition(int[] positions)
@@ -872,6 +1128,42 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach (int p in positions) max = Math.Max(max, p);
         return max + 1;
     }
+
+    /// <summary>Runs <paramref name="ids"/> on top of <paramref name="st"/> as <see cref="Advance"/> does and returns the next-token logits of
+    /// the last row, <c>[vocab]</c>. A one-token step multiplies lm_head on the device rows it ends with, so only the logits are read
+    /// back; the values are those of <see cref="Project"/> over the hidden row.</summary>
+    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        if (ids.Length == 1)
+        {
+            _logitsOut = true;
+            try
+            {
+                return Advance(st, ids, null);
+            }
+            finally
+            {
+                _logitsOut = false;
+            }
+        }
+        float[] hidden = Advance(st, ids, null);
+        return Project(hidden.AsSpan((ids.Length - 1) * _d, _d).ToArray(), 1);
+    }
+
+    /// <summary>The step's result from its final rows on the output stage: the rows read back, or with <see cref="AdvanceLastLogits"/> the
+    /// logits of its one row. <paramref name="rows"/> is read, not consumed.</summary>
+    private float[] FinalOutput(Tensor rows)
+    {
+        if (!_logitsOut) return rows.AsReadOnlySpan<float>().ToArray();
+        using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
+        using Tensor logits = new(new TensorShape(1, _V), DType.F32);
+        _outBackend.Linear(logits, rows, _m["lm_head.weight"], null);
+        return logits.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>The running one-token call returns logits (<see cref="AdvanceLastLogits"/>) instead of hidden rows.</summary>
+    private bool _logitsOut;
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
     public float[] Project(float[] hidden, int rows)
@@ -901,24 +1193,60 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         using Qwen4DecodeState fresh = NewState(reserve: false);
-        return Advance(fresh, ids, streams);
+        try
+        {
+            return Advance(fresh, ids, streams);
+        }
+        finally
+        {
+            // A one-token call may capture step graphs against this state; they go with it rather than wait for the next step.
+            ReleaseStepGraphs(fresh);
+        }
     }
 
-    /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
-    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened. Image rows, when given, are written
-    /// over the placeholders by <see cref="VisionTokenSplice.Apply"/> (the reference's masked scatter) before the replication.</summary>
-    private float[] Embed(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
+    /// <summary>The residual stream <c>[T, n, d]</c> of every token on the first stage's backend: the embedding rows (<see cref="EmbedRows"/>)
+    /// go up once and each is replicated into the <c>n</c> groups there.</summary>
+    private Tensor EmbedStream(int[] ids, int T, int imageTokenId, float[]? imageRows)
+    {
+        using Tensor rows = HostMath.Tensor(EmbedRows(ids, T, imageTokenId, imageRows), T, 1, _d);
+        Tensor x = new(new TensorShape(T, _n, _d), DType.F32);
+        try
+        {
+            // Every group reads the token's one row: a stride-0 group axis.
+            _layerBackends[0].CopyStrided(x, rows, new StridedCopySpec(StridedView.Of(x.Shape), new StridedView([T, _n, _d], [_d, 0, 1])));
+            return x;
+        }
+        catch
+        {
+            x.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The residual stream of every token on the host, <c>[T, n, d]</c>: <see cref="EmbedRows"/> replicated into each group.</summary>
+    private float[] Embed(int[] ids, int T)
+    {
+        float[] rows = EmbedRows(ids, T);
+        float[] x = new float[T * _D];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
+        return x;
+    }
+
+    /// <summary>The embedding row of every token, <c>[T, d]</c>. A quantized table is decoded one row at a time by its codec (rows are whole
+    /// blocks), so the table is never widened. Image rows, when given, are written over the placeholders by <see cref="VisionTokenSplice.Apply"/>
+    /// (the reference's masked scatter).</summary>
+    private float[] EmbedRows(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
     {
         Tensor table = _m[Prefix + "embed_tokens.weight"];
-        float[] rows = new float[T * _d];
-        float[] row = new float[_d];
-        for (int t = 0; t < T; t++)
+        foreach (int id in ids)
         {
-            int id = ids[t];
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
-            EmbedRow(table, id, row);
-            Array.Copy(row, 0, rows, t * _d, _d);
         }
+        float[] rows = new float[T * _d];
+        // Each row decodes into its own slice, so the split does not change the result.
+        if (T >= EmbedParallelRows) Parallel.For(0, T, t => EmbedRow(table, ids[t], rows.AsSpan(t * _d, _d)));
+        else for (int t = 0; t < T; t++) EmbedRow(table, ids[t], rows.AsSpan(t * _d, _d));
         if (imageRows is not null)
         {
             using Tensor embeds = HostMath.Tensor(rows, T, _d);
@@ -926,15 +1254,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             VisionTokenSplice.Apply(embeds, ids, imageTokenId, [features]);
             rows = embeds.AsReadOnlySpan<float>().ToArray();
         }
-        float[] x = new float[T * _D];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
-        return x;
+        return rows;
     }
+
+    /// <summary>Rows from which <see cref="EmbedRows"/> decodes in parallel.</summary>
+    private const int EmbedParallelRows = 64;
 
     /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, the half-precision decode of a BF16 or F16
     /// row (a mapped safetensors view keeps its stored dtype), or the codec's decode of a packed block row.</summary>
-    private static unsafe void EmbedRow(Tensor table, int id, float[] dst)
+    private static unsafe void EmbedRow(Tensor table, int id, Span<float> dst)
     {
         if (table.DType == DType.F32)
         {
@@ -967,18 +1295,29 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// and, except for the final mixer, the write weights <c>[T, n]</c>. <paramref name="x"/> is read, not consumed.</summary>
     private (Tensor Mixed, Tensor? Inject) ReadGatedResidual(IBackend backend, Tensor x, int T, string hc)
     {
-        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight");
+        // A device stage of a GGUF load reads the projections packed (Q8_0), the others their F32 decode; one of the two sets exists.
+        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight") ?? _m.GetValueOrDefault(hc + "block_inject_weight" + PackedSuffix);
         return Qwen4GatedRead.Read(backend, x, T, _n, _d, _cfg.RmsNormEps, _tensors[hc + HcFoldedNormKey],
-            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight);
+            _tensors.GetValueOrDefault(hc + "input_mix_weight_down.weight") ?? _m[hc + "input_mix_weight_down" + PackedSuffix],
+            _tensors.GetValueOrDefault(hc + "input_mix_weight_up.weight") ?? _m[hc + "input_mix_weight_up" + PackedSuffix], injectWeight);
     }
 
-    /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
-    private void AddGatedResidualTensors(string hc, bool withInject)
+    /// <summary>The suffix of a gated residual projection the checkpoint stores packed (Q8_0) under its matrix key without <c>.weight</c>:
+    /// a device stage reads it in place of the F32 decode (<see cref="IBackend.HcGatedRead"/> takes Q8_0 projections on CUDA), with the same
+    /// values from a quarter of the bytes.</summary>
+    internal const string PackedSuffix = ".packed";
+
+    /// <summary>The backend tensors of one gated residual: its folded norm, and its projections as F32 unless <paramref name="backend"/> is a
+    /// device that reads the packed ones the checkpoint keeps; the final mixer has no inject weight.</summary>
+    private void AddGatedResidualTensors(string hc, bool withInject, IBackend backend)
     {
+        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
+        // A stage whose backend reads the packed Q8_0 projections takes them as the file stores them; any other (the host, or a device
+        // without the Q8_0 read) gets the F32 copies.
+        if (backend.HcGatedReadsQ8_0 && _m.ContainsKey(hc + "input_mix_weight_down" + PackedSuffix)) return;
         _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
         _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
         if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
-        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
     }
 
     /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's <see cref="IBackend.HcGatedWrite"/>.

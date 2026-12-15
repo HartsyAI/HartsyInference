@@ -13,25 +13,30 @@ internal static class Qwen4RealShapeModel
     private const string Prefix = "model.language_model.";
 
     /// <summary>The real configuration cut to <paramref name="linear"/> (one entry per layer: true for Gated DeltaNet).</summary>
-    internal static Qwen4Config Config(bool[] linear) =>
+    internal static Qwen4Config Config(bool[] linear, int pleLayer = -1) =>
         Qwen4GgufConfig.Read(Qwen4PleRealShapeTests.LoadMetadata(), vocabSize: 512, pleTableWidth: 128) with
         {
-            NumLayers = linear.Length, LinearLayers = linear, NumExperts = 4, NumExpertsPerTok = 2, PleLayers = [],
+            NumLayers = linear.Length, LinearLayers = linear, NumExperts = 4, NumExpertsPerTok = 2, PleLayers = pleLayer < 0 ? [] : [pleLayer],
         };
+
+    /// <summary>Rows per n-gram head of the small table a real-shape PLE layer reads (the real heads hold about ten million each).</summary>
+    private const int PleHeadRows = 31;
 
     /// <summary>The trunk on <paramref name="backend"/>; <paramref name="budget"/> overrides the indexer's token budget when above zero, and
     /// <paramref name="reservedContext"/> is the load's <see cref="Qwen4LoadOptions.ReservedContextTokens"/>. With
     /// <paramref name="fileTypes"/> the matrices take the types the GGUF loader leaves them in for a Q8_0 file: every projection Q8_0 packed,
     /// the Gated DeltaNet output projection F16 (widened by its column permutation) and its beta/alpha projections F32.</summary>
     internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false,
-        int reservedContext = 0) => Build(n => LlmPlacement.Single(backend, n), linear, seed, budget, fileTypes, reservedContext: reservedContext);
+        int reservedContext = 0, int pleLayer = -1) =>
+        Build(n => LlmPlacement.Single(backend, n), linear, seed, budget, fileTypes, reservedContext: reservedContext, pleLayer: pleLayer);
 
     /// <summary>The trunk across the stages <paramref name="placement"/> gives for its layer count; <paramref name="vocab"/> overrides the
     /// vocabulary when above zero.</summary>
+    /// <param name="pleLayer">The layer that carries the n-gram (PLE) block at its real widths, over a small table of seeded rows; -1 for none.</param>
     internal static Qwen4Model Build(Func<int, LlmPlacement> placement, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false,
-        int vocab = 0, int reservedContext = 0)
+        int vocab = 0, int reservedContext = 0, int pleLayer = -1)
     {
-        Qwen4Config cfg = Config(linear);
+        Qwen4Config cfg = Config(linear, pleLayer);
         if (vocab > 0) cfg = cfg with { VocabSize = vocab };
         if (budget > 0) cfg = cfg with { IndexerBudget = budget };
         Random rng = new(seed);
@@ -98,7 +103,29 @@ internal static class Qwen4RealShapeModel
             Add(mp + "experts.down_proj", (long)E * d * I, 0.02f);
         }
         List<IDisposable> owned = [];
-        Qwen4Weights weights = Qwen4ReferenceModel.Finish(cfg, w, new Dictionary<string, IRowTable>(StringComparer.Ordinal), owned);
+        Dictionary<string, IRowTable> rows = new(StringComparer.Ordinal);
+        if (pleLayer >= 0)
+        {
+            string pp = Prefix + $"layers.{pleLayer}.ple.";
+            int E = cfg.PleEmbedDim, heads = cfg.PleHeads, width = E / heads;
+            Add(pp + "key_proj.weight", (long)D * E, 0.02f);
+            Add(pp + "value_proj.weight", (long)d * E, 0.02f);
+            Add(pp + "norm_key.weight", D, 0.05f);
+            Add(pp + "norm_query.weight", D, 0.05f);
+            Add(pp + "norm_conv.weight", D, 0.05f);
+            Add(pp + "conv1d.weight", (long)D * cfg.PleConvKernel, 0.3f);
+            Tensor table = new(new TensorShape(heads * PleHeadRows, width), DType.F32);
+            Span<float> values = table.AsSpan<float>();
+            for (int i = 0; i < values.Length; i++) values[i] = (float)(rng.NextDouble() - 0.5);
+            owned.Add(table);
+            HartsyInference.ModelAssets.Gguf.GgufMetadata meta = Qwen4PleRealShapeTests.LoadMetadata();
+            HartsyInference.ModelAssets.Gguf.GgufMetadata small = new();
+            small.Add("qwen4exp.ple.layer_multipliers", meta.TryGetValue("qwen4exp.ple.layer_multipliers", out object? multipliers) ? multipliers! : throw new InvalidDataException("The fixture has no multipliers."));
+            small.Add("qwen4exp.ple.head_offsets", Enumerable.Range(0, heads).Select(h => (long)h * PleHeadRows).ToArray());
+            small.Add("qwen4exp.ple.head_vocab_sizes", Enumerable.Repeat((long)PleHeadRows, heads).ToArray());
+            rows = Qwen4GgufWeights.PleRows(small, table, cfg);
+        }
+        Qwen4Weights weights = Qwen4ReferenceModel.Finish(cfg, w, rows, owned);
         if (fileTypes)
         {
             Qwen4PackedQ8Tests.PackMatrices(weights, key => !key.Contains("linear_attn.out_proj", StringComparison.Ordinal)

@@ -36,7 +36,9 @@ public sealed class Qwen35VlGenerator
         int hidden = _model.DModel;
 
         // 1. Encode the image → [1, imgTokens, hidden].
+        long towerStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor imageEmbeds = _vision.Encode(_backend, pixelValues);
+        double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int imgTokens = (int)imageEmbeds.Shape[1];
         // 2. Qwen-VL ChatML wrapping (same token layout as qwen25vl):
         //    "<|im_start|>user\n<|vision_start|> [image] <|vision_end|>{q}<|im_end|>\n<|im_start|>assistant\n"
@@ -46,7 +48,9 @@ public sealed class Qwen35VlGenerator
         int seqLen = pre.Length + imgTokens + post.Length;
         Logs.Info($"[Qwen35VlGenerator] image grid MRopeImageGrid {{ T = {grid.T}, H = {grid.H}, W = {grid.W}, Tokens = {grid.Tokens} }}; prompt {seqLen} tokens; max new tokens {maxTokens}; reasoning open {ReasoningOpen(turnTail)}.");
 
-        // 3. Assemble the spliced input-embedding sequence [pre][image][post] (host F32).
+        // 3. Assemble the spliced input-embedding sequence [pre][image][post] (host F32). The prefill's time runs from here and adds the
+        // tower's; building and tokenizing the prompt stay outside, as on the text route.
+        long prefillStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         using Tensor embeds = new(new TensorShape(1, seqLen, hidden), DType.F32);
         float* dst = (float*)embeds.DataPointer;
         using (Tensor preEmb = new(new TensorShape(1, pre.Length, hidden), DType.F32))
@@ -66,11 +70,12 @@ public sealed class Qwen35VlGenerator
 
         // 4. Prefill on the spliced embeddings, then single-token decode (state carries in the model).
         int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
-        (List<int> tokens, bool stopped) = Decode(_model, _tok, _backend, embeds, positions, nextPosition, seqLen, maxTokens, sampler, CancellationToken.None);
+        (List<int> tokens, bool stopped, double prefillMs, double decodeMs) = Decode(_model, _tok, _backend, embeds, positions, nextPosition, seqLen,
+            maxTokens, sampler, CancellationToken.None, prefillStarted, towerMs);
         int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
         return new VisionGeneration(string.Concat(tokens.Select(token => PieceText(_tok, token, openId, closeId))), stopped)
         {
-            PromptTokens = seqLen, Tokens = tokens.Count,
+            PromptTokens = seqLen, Tokens = tokens.Count, PrefillMilliseconds = prefillMs, DecodeMilliseconds = decodeMs,
         };
     }
 
@@ -90,13 +95,18 @@ public sealed class Qwen35VlGenerator
         model.EmbedLookup(embeds, ids);
         VisionTokenSplice.Apply(embeds, ids, imageTokenId, imageTokens);
         int[] positions = MRopePositions.Build(ids, imageTokenId, grids, out int nextPosition);
-        (List<int> tokens, bool stopped) = Decode(model, tokenizer, backend, embeds, positions, nextPosition, ids.Length, maxTokens, sampler, cancel);
+        (List<int> tokens, bool stopped, double prefillMs, double decodeMs) = Decode(model, tokenizer, backend, embeds, positions, nextPosition,
+            ids.Length, maxTokens, sampler, cancel, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
         // Decoded as one run: a character can be split over several tokens.
-        return new VisionGeneration(tokenizer.Decode(tokens), stopped) { PromptTokens = ids.Length, Tokens = tokens.Count };
+        return new VisionGeneration(tokenizer.Decode(tokens), stopped)
+        {
+            PromptTokens = ids.Length, Tokens = tokens.Count, PrefillMilliseconds = prefillMs, DecodeMilliseconds = decodeMs,
+        };
     }
 
-    private static (List<int> Tokens, bool StoppedOnToken) Decode(Qwen35Model model, ILlmTokenizer tok, IBackend backend, Tensor embeds, int[] positions,
-        int nextPosition, int seqLen, int maxTokens, SamplerChain sampler, CancellationToken cancel)
+    private static (List<int> Tokens, bool StoppedOnToken, double PrefillMs, double DecodeMs) Decode(Qwen35Model model, ILlmTokenizer tok, IBackend backend,
+        Tensor embeds, int[] positions, int nextPosition, int seqLen, int maxTokens, SamplerChain sampler, CancellationToken cancel,
+        long prefillStarted, double towerMs)
     {
         List<int> history = new();
         HashSet<int> stops = new(tok.StopIds);
@@ -113,6 +123,8 @@ public sealed class Qwen35VlGenerator
             }
         }
         int token = sampler.Next(new Span<float>(logits), history);
+        double prefillMs = towerMs + System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
+        long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
         {
@@ -121,7 +133,7 @@ public sealed class Qwen35VlGenerator
             logits = model.ForwardLastLogits(backend, new[] { token });
             token = sampler.Next(new Span<float>(logits), history);
         }
-        return (history, stops.Contains(token));
+        return (history, stops.Contains(token), prefillMs, System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
     }
 
     /// <summary>The text of one generated token. The reasoning markers are control tokens in these templates, and <see cref="ILlmTokenizer.Decode"/> drops

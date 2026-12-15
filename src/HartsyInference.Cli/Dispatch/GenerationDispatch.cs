@@ -188,6 +188,14 @@ public static class GenerationDispatch
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 images.Add(LoadImage(path));
         }
+        IReadOnlyList<TextMessage>? conversation = null;
+        IReadOnlyList<ToolDefinition>? conversationTools = null;
+        if (parameters.GetStringOrNull("messages-file") is { Length: > 0 } messagesFile)
+        {
+            (conversation, conversationTools) = MessagesFile.Load(messagesFile, prompt);
+            if (parameters.GetStringOrNull("system") is { Length: > 0 } && conversation[0].Role == TextRole.System)
+                throw new ArgumentException("--system cannot be combined with a conversation that opens with its own system message.");
+        }
         string? scoresOut = parameters.GetStringOrNull("scores-out");
         IReadOnlyList<int>? forced = parameters.GetStringOrNull("teacher-force") is { Length: > 0 } forcePath ? ReadScoredTokenIds(forcePath) : null;
         TextRequest request = new TextRequest
@@ -195,7 +203,8 @@ public static class GenerationDispatch
             // "cuda:0" pins an ordinal; the composite "cuda:0+cuda:1" form requests the LLM layer split
             // (TextService.LoadSharded) — layers pooled across both cards by free VRAM.
             Device = parameters.GetStringOrNull("device"),
-            Messages =
+            Tools = conversationTools,
+            Messages = conversation ??
             [
                 new TextMessage
                 {
@@ -219,6 +228,10 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             MinP = parameters.GetDoubleOrNull("min-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            StopSequences = parameters.GetStringOrNull("stop") is { Length: > 0 } stopJson ? System.Text.Json.JsonSerializer.Deserialize<string[]>(stopJson) : null,
+            PresencePenalty = parameters.GetDoubleOrNull("presence-penalty"),
+            FrequencyPenalty = parameters.GetDoubleOrNull("frequency-penalty"),
+            PenaltyLastN = parameters.GetIntOrNull("repeat-last-n"),
             Seed = parameters.GetInt("seed", -1),
             Greedy = temperature is <= 0,
             GraphDecode = parameters.GetBool("graph-decode", false) ? true : null,
@@ -235,7 +248,8 @@ public static class GenerationDispatch
 
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
-        // Decode rate over the streamed pieces after the first (the first carries prefill), for the regression gate.
+        TextUsage? usage = null;
+        // A path that does not time its decode still gets a rate: streamed pieces after the first (the first carries the prefill).
         System.Diagnostics.Stopwatch decodeClock = new();
         int pieces = 0;
         if (quiet || scoresOut is not null)
@@ -244,6 +258,7 @@ public static class GenerationDispatch
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             stop = result.Stop;
+            usage = result.Usage;
             if (scoresOut is not null)
                 WriteTokenScores(scoresOut, result.TokenScores ?? []);
         }
@@ -283,6 +298,9 @@ public static class GenerationDispatch
                         ThrowIfFailed(reason, chunk.Text);
                         stop = reason;
                         break;
+                    case TextChunkKind.Usage when chunk.Usage is { } counted:
+                        usage = counted;
+                        break;
                     default:
                         break;
                 }
@@ -297,9 +315,23 @@ public static class GenerationDispatch
             Text = text.ToString(),
             Extension = "txt",
             Streamed = !quiet,
+            SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
-        if (pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
+        if (usage is { } u)
+        {
+            artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.CachedPromptTokens > 0) artifact.Meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.PrefillMilliseconds > 0)
+            {
+                // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
+                artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
+                artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+            }
+            if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        }
+        if (!artifact.Meta.ContainsKey("decode_tok_s") && pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
             artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
         return artifact;
     }

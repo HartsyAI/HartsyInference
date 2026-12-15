@@ -15,6 +15,7 @@ public sealed partial class TextService
     private static GenOutcome RunHy4Vision(Hy4FlashTextModel hy4, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        RequireNoStopStrings(request, "the Hy4 Flash image route");
         int lastUser = request.Messages.Count - 1;
         while (lastUser >= 0 && request.Messages[lastUser].Role != TextRole.User) lastUser--;
         for (int i = 0; i < request.Messages.Count; i++)

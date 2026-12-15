@@ -1,0 +1,63 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Transformer;
+using Xunit;
+
+namespace HartsyInference.LLM.Tests;
+
+// Apart from the unsafe part, which cannot await.
+public sealed partial class GenericTransformerModelTests
+{
+    [Fact]
+    public async Task TheScheduler_EndsAHaltedReplyWithItsResult_EvenWhenItsCallerAlsoCancelled()
+    {
+        using Fixture f = new(0xA5A5u);
+        int[] prompt = Prompt(3, 0xA5A5u, f.Cfg.VocabSize);
+        StubTokenizer tokenizer = new();
+        GenerationResult full = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(Req(prompt, 16));
+        using PagedKvPool pool = new(f.Cfg.NumLayers, f.Cfg.NumKvHeads, f.Cfg.HeadDim, pageSize: 4, maxPages: 64);
+        using DynamicBatchScheduler scheduler = new(f.Adapter, tokenizer, pool);
+        using CancellationTokenSource cancel = new();
+        int seen = 0;
+
+        // A stop string's match cancels the request's token as well, so routes that do not read Halted still end there.
+        GenerationResult halted = await scheduler.SubmitAsync(Req(prompt, 16) with { Halted = () => seen >= 3 },
+            _ => { if (++seen >= 3) cancel.Cancel(); }, cancel.Token);
+
+        Assert.Equal(full.TokenIds.Take(3), halted.TokenIds);
+        Assert.True(halted.StoppedOnStopToken);
+        Assert.True(halted.PrefillMilliseconds > 0);
+    }
+
+    // The graph capture fails on every attempt, as an invalidated capture does on a real GPU (another thread's legacy-stream copy
+    // does it). The CPU backend has no device decode ops, so the injector refuses the capture at the scheduler's call site rather
+    // than inside the model. Each request still decodes to the eager tokens, and once the budget runs out no request attempts another.
+    [Fact]
+    public async Task TheScheduler_DecodesEagerly_WhenItsCaptureFails_AndStopsRetrying()
+    {
+        using Fixture f = new(0x5EEDu);
+        int[] prompt = Prompt(3, 0x5EEDu, f.Cfg.VocabSize);
+        StubTokenizer tokenizer = new();
+        GenerationResult eager = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(Req(prompt, 16));
+        using PagedKvPool pool = new(f.Cfg.NumLayers, f.Cfg.NumKvHeads, f.Cfg.HeadDim, pageSize: 4, maxPages: 64);
+        int attempts = 0;
+        using DynamicBatchScheduler scheduler = new(f.Adapter, tokenizer, pool)
+        {
+            TestForceSupportsGraphDecode = true,
+            TestGraphCaptureFailureInjector = () =>
+            {
+                attempts++;
+                return new InvalidOperationException("CUDA error 901: CUDA_ERROR_STREAM_CAPTURE_INVALIDATED (simulated)");
+            },
+        };
+
+        for (int request = 0; request < 5; request++)
+        {
+            GenerationResult result = await scheduler.SubmitAsync(Req(prompt, 16) with { GraphDecode = true }, null, CancellationToken.None);
+            Assert.Equal(eager.TokenIds, result.TokenIds);
+        }
+
+        // Three refused captures exhaust the budget; the requests after them never attempt capture.
+        Assert.Equal(StepGraphFailureBudget.MaxFailures, attempts);
+    }
+}
