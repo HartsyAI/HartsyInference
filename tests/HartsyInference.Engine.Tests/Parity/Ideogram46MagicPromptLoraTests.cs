@@ -74,7 +74,7 @@ public sealed class Ideogram46MagicPromptLoraTests : IDisposable
         SafeTensorsWriter.Save(bf16, new Dictionary<string, Tensor> { ["model.layers.0.mlp.up_proj.weight"] = weight });
 
         NotSupportedException refused = Assert.Throws<NotSupportedException>(() => Ideogram46MagicPrompt.RefuseInt8Encoder(int8));
-        Assert.Contains("bf16 Qwen3-VL-8B encoder", refused.Message);
+        Assert.Contains("unavailable there", refused.Message);
         Ideogram46MagicPrompt.RefuseInt8Encoder(bf16);
     }
 

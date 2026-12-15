@@ -30,8 +30,9 @@ public sealed class Ideogram46MagicPrompt : IIdeogram46MagicPrompt
 
     /// <summary>The refusal for an INT8 encoder under the magic prompt's LoRA: the packed INT8 decode step disagrees with the CPU (1.35 relative RMS on
     /// the INT8 test; see ROADMAP). Until that is fixed the bf16 encoder is the one to use.</summary>
-    internal const string Int8LoraRefusal = "The magic prompt over an INT8 Qwen3-VL encoder with its LoRA is refused: its decode step on the GPU "
-        + "disagrees with the CPU (1.35 relative RMS). Use the bf16 Qwen3-VL-8B encoder for magic-prompt captions until that is fixed.";
+    internal const string Int8LoraRefusal = "The magic prompt over an INT8 Qwen3-VL encoder with its LoRA is refused on the GPU: its decode step "
+        + "disagrees with the CPU (1.35 relative RMS). Ideogram 4.6 has no other encoder in the engine yet, so the magic prompt is unavailable there "
+        + "until that is fixed.";
 
     /// <summary>Refuses an encoder file that carries ComfyUI's INT8 layout (a <c>.comfy_quant</c> per projection).</summary>
     /// <exception cref="NotSupportedException">The file is INT8; <see cref="Int8LoraRefusal"/>.</exception>
