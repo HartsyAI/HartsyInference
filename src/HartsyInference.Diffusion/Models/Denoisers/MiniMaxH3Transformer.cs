@@ -752,7 +752,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         Tensor? modulated = null, branch = null, gated = null;
         try
         {
-            modulated = NormModulate(backend, h, $"{p}.norm1.weight", mod[0], mod[1], modIndex,
+            modulated = BlockNormModulate(backend, h, $"{p}.norm1.weight", mod[0], mod[1], modIndex,
                 Optional($"{p}.attn.qkv_proj.weight"));
             // An override is the whole attention step (the cached Duo path); the route checks above do not apply to it.
             branch = attention.Run is not null ? attention.Run(modulated)
@@ -769,7 +769,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             gated = null;
             Swap(ref h, gatedAttn);
 
-            modulated = NormModulate(backend, h, $"{p}.norm2.weight", mod[3], mod[4], modIndex,
+            modulated = BlockNormModulate(backend, h, $"{p}.norm2.weight", mod[3], mod[4], modIndex,
                 Optional($"{p}.mlp.fc1.weight"));
             branch = seq > chunkRows ? MlpChunked(backend, modulated, $"{p}.mlp", chunkRows)
                 : Mlp(backend, modulated, $"{p}.mlp");
@@ -1364,7 +1364,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     }
 
     /// <summary>A block's pre-branch <c>rmsnorm(h)·w</c> then <c>·(1+scale) + shift</c>, in the body dtype; see <see cref="NormThenModulate"/>.</summary>
-    private Tensor NormModulate(IBackend backend, Tensor h, string normWeightKey, Tensor shift, Tensor scale, Tensor modIndex,
+    private Tensor BlockNormModulate(IBackend backend, Tensor h, string normWeightKey, Tensor shift, Tensor scale, Tensor modIndex,
         Tensor? consumerWeight) =>
         NormThenModulate(backend, h, Require(normWeightKey), _config.NormEps, BodyDType, shift, scale, modIndex, consumerWeight,
             EngineKnobs.H3NormModulateFusion.Value);
