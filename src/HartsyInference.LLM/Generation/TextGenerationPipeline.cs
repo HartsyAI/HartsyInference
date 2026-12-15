@@ -112,7 +112,7 @@ public sealed class TextGenerationPipeline
         IGraphDecodable? graphModel = _model as IGraphDecodable;
         bool graphDecodeExplicit = request.GraphDecode ?? EngineKnobs.GraphDecode.Value;
         DeviceSamplerConfig? deviceSampler = DeviceSamplerFor(request.Sampling);
-        if (scores is null && graphDecodeExplicit && !request.Sampling.HasJsonConstraint
+        if (scores is null && graphDecodeExplicit && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && (request.Sampling.Greedy || (deviceSampler is not null && graphModel?.SupportsDeviceSampling(_backend) == true))
             && graphModel?.GraphDecodeRefusal(_backend) is { } refusal)
             throw new NotSupportedException(refusal);
@@ -171,7 +171,7 @@ public sealed class TextGenerationPipeline
             // capture, so per-stage graphs are a measured follow-up, not a default.
             // A sampled (non-greedy) request can replay a graph too when the backend draws on the device: top-k, temperature, top-p and
             // min-p are done there, which covers the common server defaults; anything else (no top-k, a larger k) stays on the host chain.
-            bool useGraphDecode = scores is null && !request.Sampling.HasJsonConstraint && graphDecodeRequested
+            bool useGraphDecode = scores is null && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty && graphDecodeRequested
                 && graphModel is not null && graphModel.SupportsGraphDecode(_backend)
                 && (request.Sampling.Greedy || (deviceSampler is not null && graphModel.SupportsDeviceSampling(_backend)));
 
@@ -216,6 +216,7 @@ public sealed class TextGenerationPipeline
                     if (forced is null && stops.Contains(next)) { stopped = true; break; }
                     generated.Add(next);
                     onToken?.Invoke(next);
+                    if (request.IsHalted) { stopped = true; break; }
 
                     using Tensor hidden = _model.Prefill(new PrefillChunk(new[] { next }, cache.Length), cache);
                     using Tensor logits = _model.ProjectLogits(hidden, 1);
@@ -476,6 +477,7 @@ public sealed class TextGenerationPipeline
                 if (stops.Contains(next)) { stopped = true; break; }
                 generated.Add(next);
                 onToken?.Invoke(next);
+                if (request.IsHalted) { stopped = true; break; }
 
                 using Tensor hidden = _tp.ForwardTp([next], caches[0].CurrentLength, caches);
                 using Tensor logits = _tp.ProjectLogits(hidden, 1);
@@ -515,6 +517,7 @@ public sealed class TextGenerationPipeline
                 if (stops.Contains(next)) return true;
                 generated.Add(next);
                 onToken?.Invoke(next);
+                if (request.IsHalted) return true;
 
                 next = session.Replay();
                 session.Pos++;
@@ -563,6 +566,7 @@ public sealed class TextGenerationPipeline
 
             generated.Add(next);
             onToken?.Invoke(next);
+            if (request.IsHalted) return true;
             if (generated.Count >= request.MaxTokens) return false;
 
             int maxDraft = Math.Min(Math.Min(SpecMaxDraftTokens, _model.Capabilities.MaxSpeculativeDepth),
@@ -594,6 +598,8 @@ public sealed class TextGenerationPipeline
                 generated.Add(draft[i]);
                 onToken?.Invoke(draft[i]);
                 accepted++;
+                // A halt keeps this draft token, which the verification pass already wrote to the cache.
+                if (request.IsHalted) { sawStop = true; break; }
             }
 
             if (mismatchNext is not null)

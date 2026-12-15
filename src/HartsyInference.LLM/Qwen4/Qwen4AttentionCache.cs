@@ -119,8 +119,10 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary><see cref="Append"/> for one decode row whose slot is the device position buffer's query offset
     /// (<see cref="IBackend.KvCacheAppendDev"/>), so the append is the same work whatever the step: what a captured step needs. The buffers
     /// must already hold the row (<see cref="EnsureRoomForOne"/>). Consumes <paramref name="k"/> (<c>[1, 1, kv heads, head dim]</c>),
-    /// <paramref name="v"/> (<c>[1, kv heads · head dim]</c>) and <paramref name="hidden"/> (<c>[1, hidden]</c>, null once the indexer is live).</summary>
-    internal void AppendAtDevicePosition(IBackend be, Tensor k, Tensor v, Tensor? hidden, ulong devicePos)
+    /// <paramref name="v"/> (<c>[1, kv heads · head dim]</c>) and <paramref name="hidden"/> (<c>[1, hidden]</c>, null once the indexer is live);
+    /// <paramref name="positions"/> are the row's M-RoPE positions (<c>[3]</c>, a text row after an image), recorded for the indexer as
+    /// <see cref="Append"/> records them, or null for its text index.</summary>
+    internal void AppendAtDevicePosition(IBackend be, Tensor k, Tensor v, Tensor? hidden, ulong devicePos, int[]? positions = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!FitsOneMore) throw new InvalidOperationException("The cache has no room for the row; call EnsureRoomForOne first.");
@@ -132,6 +134,7 @@ internal sealed class Qwen4AttentionCache : IDisposable
             if (_indexerLive) throw new InvalidOperationException("The indexer is live: it takes the rows directly.");
             using Tensor hh = hidden.IntoShape(new TensorShape(1, 1, 1, _hidden));
             be.KvCacheAppendDev(_pendingHidden!, hh, Count, devicePos);
+            if (positions is not null) RecordPositions(_pendingPositions, Count, 1, positions);
         }
         Count++;
     }
@@ -143,8 +146,13 @@ internal sealed class Qwen4AttentionCache : IDisposable
         if (!_indexerLive && (_pendingHidden is null || Count + 1 > _pendingHidden.Shape[2])) GrowPending(be, Count + 1);
     }
 
-    /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run).</summary>
-    internal void CommitReplayedRow() => Count++;
+    /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run), with its M-RoPE
+    /// <paramref name="positions"/> as <see cref="AppendAtDevicePosition"/> records them.</summary>
+    internal void CommitReplayedRow(int[]? positions = null)
+    {
+        if (positions is not null && !_indexerLive) RecordPositions(_pendingPositions, Count, 1, positions);
+        Count++;
+    }
 
     /// <summary>Takes back the rows from <paramref name="count"/> on: a step whose device work never ran (a capture that failed), or a
     /// conversation that goes back to an earlier prefix. The buffers keep their contents; the device indexer's keyed rows and pooled groups
