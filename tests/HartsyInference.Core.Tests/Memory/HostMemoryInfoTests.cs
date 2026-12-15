@@ -58,6 +58,35 @@ public sealed class HostMemoryInfoTests : IDisposable
     }
 
     [Fact]
+    public void ALoadRoom_DoesNotChargeTheModelFilesOwnPageCache()
+    {
+        // Recorded shape of a 46 GiB container after unloading a 38.5 GiB GGUF: the file's pages stay charged and active (mapped, recently read), the
+        // heap is nearly empty. The host has 150 GiB available. The working-set reading leaves 4.5 GiB and refuses the reload; the load room does not.
+        File.WriteAllText(Path.Combine(_root, "memory.max"), $"{46 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.current"), $"{41 * GiB + GiB / 2}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.stat"),
+            $"anon {3 * GiB}\nfile {38 * GiB + GiB / 2}\nshmem 0\nactive_file {38 * GiB + GiB / 2}\ninactive_file 0\n");
+        string meminfo = $"MemTotal: {251 * GiB / 1024} kB\nMemFree: 1000 kB\nMemAvailable: {150 * GiB / 1024} kB\n";
+
+        Assert.Equal(4 * GiB + GiB / 2, HostMemoryInfo.CgroupAvailableBytes(_root, "0::/\n"));
+        Assert.Equal(43 * GiB, HostMemoryInfo.LoadRoomOf(meminfo, _root, "0::/\n", null));
+    }
+
+    [Fact]
+    public void ALoadRoom_IsCappedByTheMachinesAvailableMemory_AndWorksFromEitherSourceAlone()
+    {
+        File.WriteAllText(Path.Combine(_root, "memory.max"), $"{46 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.current"), $"{2 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.stat"), $"anon {2 * GiB}\nshmem 0\n");
+        string small = $"MemAvailable: {10 * GiB / 1024} kB\n";
+
+        Assert.Equal(10 * GiB, HostMemoryInfo.LoadRoomOf(small, _root, "0::/\n", null));
+        Assert.Equal(44 * GiB, HostMemoryInfo.LoadRoomOf(null, _root, "0::/\n", null));
+        Assert.Equal(10 * GiB, HostMemoryInfo.LoadRoomOf(small, _root, null, null));
+        Assert.Null(HostMemoryInfo.LoadRoomOf(null, _root, null, null));
+    }
+
+    [Fact]
     public void V2_AnonymousRoom_TheTightestAncestorWins_AndNoLimitOrNoStatIsNull()
     {
         WriteV2(_root, $"{64 * GiB}", 44 * GiB, 0);

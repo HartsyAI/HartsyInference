@@ -3,10 +3,11 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Cuda;
 
 // Fused MoE decode kernels (Kernels/moe/moe_fused_*.cu): the routed experts and the shared expert of a small batch in two launches, the
-// activation quantized in shared memory, the expert ids read from device memory.
+// expert ids read from device memory. The backend passes the activation quantized once for the call (xq/actQ); with 0 there, each block
+// quantizes its rows in shared memory instead, which the kernels keep as an A/B seam.
 public sealed partial class CudaKernels
 {
-    /// <summary>Warps per block of both fused kernels: each block quantizes its token's activation once for this many output rows.</summary>
+    /// <summary>Warps per block of both fused kernels: each block reads its token's quantized activation once for this many output rows.</summary>
     internal const int MoeFusedWarps = 16;
 
     private CudaModule? _moeFusedQ4kModule, _moeFusedQ5kModule, _moeFusedQ6kModule, _moeFusedQ8_0Module;
@@ -54,7 +55,8 @@ public sealed partial class CudaKernels
     private nint FusedDown(DType dtype) =>
         dtype == DType.Q4_K ? _moeFusedDownQ4k : dtype == DType.Q5_K ? _moeFusedDownQ5k : dtype == DType.Q6_K ? _moeFusedDownQ6k : dtype == DType.Q8_0 ? _moeFusedDownQ8_0 : 0;
 
-    /// <summary>Dynamic shared memory of a fused kernel that quantizes <paramref name="length"/> activation values to Q8_1.</summary>
+    /// <summary>Dynamic shared memory of a fused kernel that quantizes <paramref name="length"/> activation values to Q8_1 itself (no
+    /// pre-quantized rows passed); 0 is taken when they are passed.</summary>
     internal static int MoeFusedSharedBytes(int length) => ((length + 15) & ~15) + 2 * (length / 32) * sizeof(float);
 
     /// <summary>Gate and up of every routed (token, slot) row and of each token's shared row, with the activation, plus each token's
@@ -64,7 +66,7 @@ public sealed partial class CudaKernels
     /// 3 * tokens * topk row pointers (gate rows, then up, then down), 0 for a pair that runs elsewhere.</param>
     public unsafe void LaunchMoeFusedGateUp(DType format, ulong act, ulong gateLogit, ulong x, ulong gateW, ulong upW, ulong ids, long expertStride,
         ulong rowPtrs, ulong sharedGateW, ulong sharedUpW, ulong sharedGateScoreW, bool sharedQ8, int n, int sharedN, int k, int topk, int tokens, int numExperts,
-        bool gelu, nint stream)
+        bool gelu, nint stream, ulong xq = 0, ulong xd = 0, ulong xs = 0)
     {
         nint fn = FusedGateUp(format);
         if (fn == 0) throw new InvalidOperationException($"moe_fused kernels for {format} are not present in the Ptx folder.");
@@ -72,17 +74,21 @@ public sealed partial class CudaKernels
         ulong aA = act, glA = gateLogit, xA = x, gA = gateW, uA = upW, iA = ids, rpA = rowPtrs, sgA = sharedGateW, suA = sharedUpW, ssA = sharedGateScoreW;
         long strideA = expertStride;
         int fmtA = sharedQ8 ? 1 : 0, nA = n, nsA = sharedN, kA = k, tA = topk, tokA = tokens, eA = numExperts, geluA = gelu ? 1 : 0;
-        void** a = stackalloc void*[19];
+        ulong xqA = xq, xdA = xd, xsA = xs;
+        void** a = stackalloc void*[22];
         a[0] = &aA; a[1] = &glA; a[2] = &xA; a[3] = &gA; a[4] = &uA; a[5] = &iA; a[6] = &strideA; a[7] = &rpA; a[8] = &sgA; a[9] = &suA;
         a[10] = &ssA; a[11] = &fmtA; a[12] = &nA; a[13] = &nsA; a[14] = &kA; a[15] = &tA; a[16] = &tokA; a[17] = &eA; a[18] = &geluA;
+        a[19] = &xqA; a[20] = &xdA; a[21] = &xsA;
         int rows = tokens * (topk + (sharedUpW != 0 ? 1 : 0));
         uint gridX = (uint)((Math.Max(n, sharedN) + MoeFusedWarps - 1) / MoeFusedWarps);
-        CudaDriverApi.cuLaunchKernel(fn, gridX, (uint)rows, 1, 32, MoeFusedWarps, 1, (uint)MoeFusedSharedBytes(k), stream, (nint)a, 0).ThrowOnError();
+        uint smemBytes = xq != 0 ? 0u : (uint)MoeFusedSharedBytes(k);
+        CudaDriverApi.cuLaunchKernel(fn, gridX, (uint)rows, 1, 32, MoeFusedWarps, 1, smemBytes, stream, (nint)a, 0).ThrowOnError();
     }
 
     /// <summary>Down of every routed row and the shared row, summed per token as <c>sigmoid(gateLogit) * shared + sum_j w_j * routed_j</c>.</summary>
     public unsafe void LaunchMoeFusedDown(DType format, ulong output, ulong act, ulong gateLogit, ulong topkWeight, ulong downW, ulong ids,
-        long expertStride, ulong rowPtrs, ulong sharedDownW, bool sharedQ8, int hidden, int n, int sharedN, int topk, int tokens, int numExperts, nint stream)
+        long expertStride, ulong rowPtrs, ulong sharedDownW, bool sharedQ8, int hidden, int n, int sharedN, int topk, int tokens, int numExperts, nint stream,
+        ulong actQ = 0, ulong actD = 0, ulong actS = 0)
     {
         nint fn = FusedDown(format);
         if (fn == 0) throw new InvalidOperationException($"moe_fused kernels for {format} are not present in the Ptx folder.");
@@ -90,12 +96,15 @@ public sealed partial class CudaKernels
         ulong oA = output, aA = act, glA = gateLogit, wA = topkWeight, dA = downW, iA = ids, rpA = rowPtrs, sdA = sharedDownW;
         long strideA = expertStride;
         int fmtA = sharedQ8 ? 1 : 0, hA = hidden, nA = n, nsA = sharedN, tA = topk, tokA = tokens, eA = numExperts;
-        void** a = stackalloc void*[16];
+        ulong aqA = actQ, adA = actD, asA = actS;
+        void** a = stackalloc void*[19];
         a[0] = &oA; a[1] = &aA; a[2] = &glA; a[3] = &wA; a[4] = &dA; a[5] = &iA; a[6] = &strideA; a[7] = &rpA; a[8] = &sdA; a[9] = &fmtA;
         a[10] = &hA; a[11] = &nA; a[12] = &nsA; a[13] = &tA; a[14] = &tokA; a[15] = &eA;
+        a[16] = &aqA; a[17] = &adA; a[18] = &asA;
         int length = topk * n + (sharedDownW != 0 ? sharedN : 0);
         uint gridX = (uint)((hidden + MoeFusedWarps - 1) / MoeFusedWarps);
-        CudaDriverApi.cuLaunchKernel(fn, gridX, (uint)tokens, 1, 32, MoeFusedWarps, 1, (uint)MoeFusedSharedBytes(length), stream, (nint)a, 0)
+        uint smemBytes = actQ != 0 ? 0u : (uint)MoeFusedSharedBytes(length);
+        CudaDriverApi.cuLaunchKernel(fn, gridX, (uint)tokens, 1, 32, MoeFusedWarps, 1, smemBytes, stream, (nint)a, 0)
             .ThrowOnError();
     }
 }

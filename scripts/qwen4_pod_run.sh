@@ -749,7 +749,7 @@ stage_cli() {
             "Invent a name for a coffee shop and say why in one sentence." || failed=$((failed + 1))
     done
     # Reported, not gated: the same seed should give the same text (the footer's rate differs run to run).
-    if diff <(grep -v 'decode_tok_s\|stopped_on' "${CLI_DIR}/seeded_1.log") <(grep -v 'decode_tok_s\|stopped_on' "${CLI_DIR}/seeded_2.log") > /dev/null; then
+    if diff <(grep -v 'decode_tok_s\|stopped_on\|ttft_ms\|prompt_tok_s' "${CLI_DIR}/seeded_1.log") <(grep -v 'decode_tok_s\|stopped_on\|ttft_ms\|prompt_tok_s' "${CLI_DIR}/seeded_2.log") > /dev/null; then
         echo "seeded sampling: the two runs agree" | tee -a "${CLI_DIR}/results.tsv"
     else
         echo "seeded sampling: the two runs DIFFER (reported, not gated)" | tee -a "${CLI_DIR}/results.tsv"

@@ -975,7 +975,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         // Outside the scope: Accumulate re-enters through the public ops, exactly as an ordinary caller would.
         if (weight.LowRankAdjunct is { IsActive: true } adjunct)
         {
-            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct);
+            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, weight.OutputDamp);
         }
     }
 
@@ -993,7 +993,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         // A LoRA that cannot merge into packed blocks rides as an adjunct; outside the scope, as Linear applies it.
         if (quantWeight.LowRankAdjunct is { IsActive: true } adjunct)
         {
-            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct);
+            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, quantWeight.OutputDamp);
         }
     }
 

@@ -20,7 +20,7 @@ using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>A constructed Wan T2V / I2V / TI2V pipeline driven against the native <see cref="VideoRequest"/>. Encodes the prompt pair with umT5-XXL (zero-padding the rows past the real tokens — Wan cross-attends all 512 context rows with no text mask), then routes to the concat-conditioned I2V path (36-channel <c>[noise, mask, cond-latent]</c>, plus CLIP-ViT-H context on Wan2.1 I2V) or the TI2V <c>expand_timesteps</c> / plain T2V path. Mirrors the SwarmUI backend's <c>WanVideoLoader.RunPipeline</c>.</summary>
-public sealed class WanVideoRecipePipeline : IVideoRecipePipeline
+public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
 {
     /// <summary>ComfyUI's Wan sampling shift (<c>WAN21_T2V</c>, inherited by I2V/VACE) — the reference look, rather than the official repo's resolution-tied 3.0/5.0 presets which under-form structure at 15-20 steps.</summary>
     private const float DefaultFlowShift = 8f;
@@ -74,6 +74,7 @@ public sealed class WanVideoRecipePipeline : IVideoRecipePipeline
         IProgress<StepPreview>? progress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (InContext) return GenerateInContext(request, settings, progress, cancel);
         string prompt = request.Prompt;
         string negative = request.NegativePrompt ?? "";
         int steps = settings.Steps;
@@ -187,7 +188,7 @@ public sealed class WanVideoRecipePipeline : IVideoRecipePipeline
     }
 
     /// <inheritdoc/>
-    public bool SupportsStreaming => true;
+    public bool SupportsStreaming => !InContext;
 
     /// <summary>Streaming sibling of <see cref="Generate"/> (Tier 3.5). Scoped tight and honestly: plain T2V only today — no init image / end frame (the concat-I2V and TI2V-conditioned paths both add extra encode/dispose bookkeeping around the denoise call that hasn't been exercised through this path, so they throw rather than silently reusing the buffered branch's logic unverified). Text-encode setup is a deliberate near-duplicate of <see cref="Generate"/>'s (not extracted into a shared helper) — the two methods' cleanup shapes differ enough (a plain try/finally here vs. <see cref="Generate"/>'s multi-tensor try/finally covering branches this method never takes) that a shared helper would need its own parameter surface for "which of these five tensors exist," which isn't simpler than the duplication.</summary>
     public async IAsyncEnumerable<VideoFrame> GenerateFramesAsync(VideoRequest request, VideoEffectiveSettings settings,

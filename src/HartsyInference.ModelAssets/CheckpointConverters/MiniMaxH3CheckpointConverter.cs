@@ -106,7 +106,9 @@ public sealed class MiniMaxH3CheckpointConverter
         ArgumentNullException.ThrowIfNull(allWeights);
         // Folds BOTH quantized builds' companions before routing (int8_tensorwise row scales onto Tensor.QuantInfo,
         // fp8 per-tensor scalars onto Fp8ScaleFactor) — left in place those keys look like unknown weights.
-        allWeights = CheckpointConvertUtils.ApplyFp8ScaledDequant(allWeights);
+        // MiniMax-H3 honours each fp8 layer's full_precision_matrix_mult declaration (its mlp.fc2). A dictionary that
+        // CheckpointSource already folded has no companions left, so its open options decide instead.
+        allWeights = CheckpointConvertUtils.ApplyFp8ScaledDequant(allWeights, honourFp8FullPrecision: true);
 
         Dictionary<string, Tensor> transformer = new Dictionary<string, Tensor>(allWeights.Count);
         Dictionary<string, Tensor> videoVae = new Dictionary<string, Tensor>(512);

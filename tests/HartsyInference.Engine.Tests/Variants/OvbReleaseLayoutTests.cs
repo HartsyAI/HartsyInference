@@ -431,7 +431,7 @@ public sealed class OvbReleaseLayoutTests : IDisposable
 
         Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(pth)));
         Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(safetensors)));
-        Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(Path.Combine(dir, "missing.safetensors"))));
+        Assert.Throws<global::HartsyInference.Engine.Registry.ModelPathNotFoundException>(() => VisionSpec(Path.Combine(dir, "missing.safetensors")));
     }
 
     private static ResolvedModelVariant Resolve(string shard) =>

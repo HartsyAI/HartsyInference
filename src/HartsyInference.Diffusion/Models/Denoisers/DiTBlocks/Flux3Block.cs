@@ -2,7 +2,9 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
@@ -10,7 +12,7 @@ namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 /// then attention (Q/K RMSNorm + RoPE) and a SwiGLU MLP in parallel off the same modulated input, summed and added
 /// back through one gate: <c>x += gate·(attn_out(attn) + mlp_out(silu(gate_in)·up_in))</c>. No biases.
 /// Weights use ComfyUI's names with any fused <c>qkv</c> split by <c>Flux3CheckpointConverter</c>.</summary>
-public sealed class Flux3Block(int hiddenSize, int numHeads, int mlpHidden, float layerNormEps, float qkNormEps)
+public sealed class Flux3Block(int hiddenSize, int numHeads, int mlpHidden, float layerNormEps, float qkNormEps) : IStreamingBlock
 {
     private readonly int _hiddenSize = hiddenSize;
     private readonly int _numHeads = numHeads;
@@ -46,6 +48,9 @@ public sealed class Flux3Block(int hiddenSize, int numHeads, int mlpHidden, floa
             },
             new AttentionNormWeights(_normQ.Weight, _normK.Weight, _normQ.Eps, _normK.Eps));
     }
+
+    /// <inheritdoc/>
+    public long EstimatedWeightBytes => WeightBytes.Sum(EnumerateWeights());
 
     /// <summary>Every weight this block reads, for preloading and freeing.</summary>
     public IEnumerable<Tensor> EnumerateWeights()

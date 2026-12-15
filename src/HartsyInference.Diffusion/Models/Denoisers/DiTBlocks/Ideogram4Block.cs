@@ -114,9 +114,9 @@ public sealed unsafe class Ideogram4Block : IStreamingBlock
         _damped = DitDtype.Act == DType.F16;
         if (_damped)
         {
-            _oWeight.Fp8ScaleFactor *= F16SandwichDamp.Factor;
-            if (_w3 is not null) _w3.Fp8ScaleFactor *= F16SandwichDamp.Factor;
-            if (_w13 is not null) _w13.Fp8ScaleFactor *= F16SandwichDamp.Factor;
+            _oWeight.DampOutput(F16SandwichDamp.Factor);
+            if (_w3 is not null) _w3.DampOutput(F16SandwichDamp.Factor);
+            if (_w13 is not null) _w13.DampOutput(F16SandwichDamp.Factor);
         }
 
         _adalnWeight = weights[$"{prefix}.adaln_modulation.weight"];
