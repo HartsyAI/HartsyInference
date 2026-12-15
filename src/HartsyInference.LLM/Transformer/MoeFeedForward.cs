@@ -709,6 +709,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             throw new NotSupportedException("Named routers compute their own logits per row; the caller's router logits do not apply.");
 
         if (_offload is not null && CanRunFusedOffload(backend, n)) return ForwardFusedOffload(backend, x, n, routerLogits);
+        if (_offload is not null && CanRunGroupedOffload(backend, n)) return ForwardGroupedOffload(backend, x, n, routerLogits);
         if (n <= IndexedMaxTokens && CanRunIndexed(backend)) return ForwardIndexed(backend, x, n, routerLogits);
         if (n > IndexedMaxTokens && CanRunGrouped(backend)) return ForwardGrouped(backend, x, n, routerLogits);
 
@@ -1213,32 +1214,50 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// (<see cref="IBackend.MoeExpertsGrouped"/>), and one combine that folds in the shared expert.</summary>
     private Tensor ForwardGrouped(IBackend backend, Tensor x, int n, Tensor? routerLogits)
     {
+        (Tensor perm, Tensor pairSlot, Tensor topkWeight) = GroupedDispatch(backend, x, n, routerLogits);
+        Tensor expertOut = new(new TensorShape(1, _groupedOffsets[_moe.NumExperts], _hidden), DType.F32);
+        using (StageProfiler.Begin(backend, "moe", "grouped.experts"))
+            backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+        perm.Dispose();
+        return GroupedCombine(backend, x, n, expertOut, pairSlot, topkWeight);
+    }
+
+    /// <summary>The device router and the expert-major dispatch of a large batch: the permutation, each pair's row in it and the pairs' weights,
+    /// with <see cref="_groupedOffsets"/> holding the E + 1 offsets (the layer's one device-to-host read).</summary>
+    private (Tensor Perm, Tensor PairSlot, Tensor TopkWeight) GroupedDispatch(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    {
         int e = _moe.NumExperts;
         int k = _moe.NumExpertsPerTok;
         Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
         Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
-        RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
+        using (StageProfiler.Begin(backend, "moe", "grouped.route")) RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
 
         Tensor counts = new(new TensorShape(e), DType.I32);
         Tensor offsets = new(new TensorShape(e + 1), DType.I32);
         Tensor perm = new(new TensorShape(n * k), DType.I32);
         Tensor pairSlot = new(new TensorShape(n * k), DType.I32);
-        backend.MoeBuildDispatch(counts, offsets, perm, pairSlot, topkIdx, e);
-        topkIdx.Dispose();
-        counts.Dispose();
-        if (_groupedOffsets.Length != e + 1) _groupedOffsets = new int[e + 1];
-        offsets.AsReadOnlySpan<int>().CopyTo(_groupedOffsets);   // the layer's one device-to-host read
-        offsets.Dispose();
+        using (StageProfiler.Begin(backend, "moe", "grouped.dispatch"))
+        {
+            backend.MoeBuildDispatch(counts, offsets, perm, pairSlot, topkIdx, e);
+            topkIdx.Dispose();
+            counts.Dispose();
+            if (_groupedOffsets.Length != e + 1) _groupedOffsets = new int[e + 1];
+            offsets.AsReadOnlySpan<int>().CopyTo(_groupedOffsets);   // the layer's one device-to-host read
+            offsets.Dispose();
+        }
+        return (perm, pairSlot, topkWeight);
+    }
 
-        int rows = _groupedOffsets[e];
-        Tensor expertOut = new(new TensorShape(1, rows, _hidden), DType.F32);
-        backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+    /// <summary>The routed rows of a large batch combined: the expert-row norm, the shared expert and one weighted combine. Consumes
+    /// <paramref name="expertOut"/>, <paramref name="pairSlot"/> and <paramref name="topkWeight"/>.</summary>
+    private Tensor GroupedCombine(IBackend backend, Tensor x, int n, Tensor expertOut, Tensor pairSlot, Tensor topkWeight)
+    {
+        int k = _moe.NumExpertsPerTok;
         expertOut = NormExpertRows(backend, expertOut);
-        perm.Dispose();
-
         Tensor? shared = null, sharedGate = null;
         if (FoldsSharedExpert)
         {
+            using StageProfiler.Scope sharedScope = StageProfiler.Begin(backend, "moe", "grouped.shared");
             shared = SwiGlu(backend, x, n, _shGateW!, _shUpW!, _shDownW!, _moe.SharedExpertIntermediateSize, _modelHidden, shared: true);
             if (_shGateScoreW is not null)
             {
@@ -1247,13 +1266,154 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
         }
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
-        backend.MoeCombinePairs(output, expertOut, pairSlot, topkWeight, shared, sharedGate, k);
+        using (StageProfiler.Begin(backend, "moe", "grouped.combine"))
+            backend.MoeCombinePairs(output, expertOut, pairSlot, topkWeight, shared, sharedGate, k);
         expertOut.Dispose();
         pairSlot.Dispose();
         topkWeight.Dispose();
         shared?.Dispose();
         sharedGate?.Dispose();
         return output;
+    }
+
+    /// <summary>Large-batch calls that took <see cref="ForwardGroupedOffload"/>.</summary>
+    internal long GroupedOffloadCalls { get; private set; }
+
+    /// <summary>Experts <see cref="ForwardGroupedOffload"/> uploaded for one call (misses the cache did not hold), summed over its calls.</summary>
+    internal long GroupedOffloadStreamedExperts { get; private set; }
+
+    /// <summary>True when a batch of <paramref name="n"/> tokens under an attached offload can take <see cref="ForwardGroupedOffload"/>: a
+    /// large batch, the knobs allow it, routing and shapes the device router and the grouped expert GEMMs reproduce, and room on the device
+    /// for every expert of the layer the cache does not hold (a cold cache uploads them all for the call).</summary>
+    internal bool CanRunGroupedOffload(IBackend backend, int n)
+    {
+        if (_offload is null || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
+            || !HartsyInference.Core.Configuration.EngineKnobs.MoeGroupedOffload.Value) return false;
+        if (_packed is not null || UseHostExpertRuntime || _namedRouterW is not null || IsExpertShard) return false;
+        _deviceShapeOk ??= DeviceRoutedShapeOk();
+        if (!_deviceShapeOk.Value || !backend.SupportsMoeExpertsGrouped(_gateW[0].DType) || !backend.SupportsMoeExpertsGrouped(_downW[0].DType))
+            return false;
+        long missing = 0;
+        for (int ex = 0; ex < _gateW.Length; ex++)
+        {
+            foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
+                if (!backend.IsWeightResident(w)) missing += Tensor.ComputeByteSize(w.Shape, w.DType);
+        }
+        if (missing <= GroupedOffloadFreeUploadBytes) return true;
+        // A device that cannot report its free memory keeps the loop, which uploads a miss at a time.
+        (long free, _) = backend.GetVramInfo();
+        return free > 0 && missing + GroupedOffloadReserveBytes <= free;
+    }
+
+    /// <summary>Miss bytes a grouped offload call uploads without asking the device for its free memory (a mostly warm cache).</summary>
+    private const long GroupedOffloadFreeUploadBytes = 256L << 20;
+
+    /// <summary>Device memory a grouped offload call leaves free after uploading its misses, for the call's own activations.</summary>
+    private const long GroupedOffloadReserveBytes = 512L << 20;
+
+    /// <summary>Writes each routed pair's expert in expert-major order from the dispatch <paramref name="offsets"/> (E + 1 entries) into the
+    /// first <c>offsets[E]</c> entries of <paramref name="ids"/>: the ids <see cref="RunRoutedWithOffload"/> plans from its per-expert token
+    /// lists.</summary>
+    internal static void ExpertMajorIds(ReadOnlySpan<int> offsets, Span<int> ids)
+    {
+        for (int ex = 0; ex + 1 < offsets.Length; ex++) ids[offsets[ex]..offsets[ex + 1]].Fill(ex);
+    }
+
+    /// <summary>The routed stage of a large batch under expert offload. Routing and dispatch run on the device as in
+    /// <see cref="ForwardGrouped"/>; the plan, pins, admissions and stats are those of <see cref="RunRoutedWithOffload"/> for the same pairs
+    /// (the dispatch offsets give its expert-major ids). Every expert the cache holds runs from its cached copy and every miss from a copy
+    /// uploaded in one batch for the call (on an offload with no host runner the admitted misses are uploaded into the cache first, as the
+    /// loop does), all in one grouped expert call over an address table; the uploaded copies are released after it. Nothing runs on the
+    /// host.</summary>
+    private Tensor ForwardGroupedOffload(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    {
+        MoeExpertOffload offload = _offload!;
+        int e = _moe.NumExperts;
+        (Tensor perm, Tensor pairSlot, Tensor topkWeight) = GroupedDispatch(backend, x, n, routerLogits);
+        Tensor? expertOut = null;
+        bool combined = false;
+        bool admitBeforeRun = offload.Host is null;
+        try
+        {
+            int pairs = _groupedOffsets[e];
+            if (_offIds.Length < pairs) _offIds = new int[Math.Max(pairs, _offIds.Length * 2)];
+            ExpertMajorIds(_groupedOffsets, _offIds);
+            int distinct;
+            using (StageProfiler.Begin(backend, "moe", "plan"))
+            {
+                distinct = ExpertScheduler.Plan(offload.Cache, _offIds.AsSpan(0, pairs), _offloadLayer, 0, e, offload.Policy, _offCounts,
+                    _offResident, _offKeys, _offPlan, _offMisses, _offLease);
+                // As in the loop: with no host runner every miss is uploaded anyway, so the ones admission takes go into the cache now and
+                // run from there, pinned by a second lease.
+                if (admitBeforeRun && offload.AdmitNow(_offMisses, _offAdmit) > 0)
+                {
+                    _offAdmitMissed.Clear();
+                    offload.Cache.AcquireResident(CollectionsMarshal.AsSpan(_offAdmit), _offAdmitMissed, _offAdmitLease);
+                }
+            }
+            // Only the tensors this call uploads; a cached expert's copy (pinned by the lease, resident even while its upload is in flight)
+            // stays the cache's.
+            _fusedStreamed.Clear();
+            int streamedExperts = 0;
+            for (int i = 0; i < distinct; i++)
+            {
+                int ex = _offPlan[i].Key.Expert;
+                int before = _fusedStreamed.Count;
+                foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
+                    if (!backend.IsWeightResident(w)) _fusedStreamed.Add(w);
+                if (_fusedStreamed.Count > before) streamedExperts++;
+            }
+            expertOut = new Tensor(new TensorShape(1, pairs, _hidden), DType.F32);
+            using (StageProfiler.Begin(backend, "moe", "grouped.experts"))
+            {
+                IStreamingWeightCache? streaming = backend.StreamingCache;
+                try
+                {
+                    if (_fusedStreamed.Count > 0)
+                    {
+                        using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
+                        if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
+                        else backend.PreloadWeights(_fusedStreamed);
+                    }
+                    backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+                }
+                finally
+                {
+                    if (_fusedStreamed.Count > 0)
+                    {
+                        if (streaming is not null) streaming.EvictAsync(_fusedStreamed);
+                        else backend.FreeWeights(_fusedStreamed);
+                    }
+                }
+            }
+            for (int i = 0; i < distinct; i++)
+            {
+                bool cached = _offPlan[i].Placement == ExpertPlacement.Gpu;
+                offload.Record(cached ? ExpertPlacement.Gpu : ExpertPlacement.Cpu, streamed: !cached, _offPlan[i].Rows);
+            }
+            GroupedOffloadCalls++;
+            GroupedOffloadStreamedExperts += streamedExperts;
+            Tensor output = GroupedCombine(backend, x, n, expertOut, pairSlot, topkWeight);
+            combined = true;
+            return output;
+        }
+        finally
+        {
+            perm.Dispose();
+            if (!combined)
+            {
+                expertOut?.Dispose();
+                pairSlot.Dispose();
+                topkWeight.Dispose();
+            }
+            _offLease.Dispose();
+            _offAdmitLease.Dispose();
+            if (!admitBeforeRun)
+            {
+                using (StageProfiler.Begin(backend, "moe", "plan"))
+                    offload.AfterLayer(_offMisses);
+            }
+        }
     }
 
     private MoeRouteArgs RouteArgs => _moe.SplitFeatureRouting || _moe.LearnedRoutedScale
@@ -1719,71 +1879,105 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// Equal selection scores go to the lower expert index: the scan keeps the first strict maximum.</summary>
     internal void Route(float[] logits, int n, int e, int topK, List<int>[] expertTokens, List<float>[] expertWeights)
     {
-        float[] selection = new float[e];
-        float[] weight = new float[e];
-        int[] pick = new int[topK];
-        for (int t = 0; t < n; t++)
+        if (n < ParallelRouteRows)
         {
-            long baseOff = (long)t * e;
-            if (_moe.Scoring == MoeScoring.Softmax)
+            int[] pick = new int[topK];
+            float[] picked = new float[topK];
+            float[] selection = new float[e];
+            float[] weight = new float[e];
+            for (int t = 0; t < n; t++)
             {
-                float max = float.NegativeInfinity;
-                for (int i = 0; i < e; i++) max = MathF.Max(max, logits[baseOff + i]);
-                float sum = 0f;
-                for (int i = 0; i < e; i++) { float v = MathF.Exp(logits[baseOff + i] - max); weight[i] = v; sum += v; }
-                for (int i = 0; i < e; i++) selection[i] = (weight[i] /= sum) + (_correctionBias?[i] ?? 0f);
-            }
-            else if (_moe.SplitFeatureRouting)
-            {
-                // The router already summed the two sigmoids, so the input holds the scores themselves.
-                for (int i = 0; i < e; i++)
+                RouteRow(logits, t, e, topK, selection, weight, pick, picked);
+                for (int kk = 0; kk < topK; kk++)
                 {
-                    weight[i] = logits[baseOff + i];
-                    selection[i] = weight[i] + (_correctionBias?[i] ?? 0f);
+                    expertTokens[pick[kk]].Add(t);
+                    expertWeights[pick[kk]].Add(picked[kk]);
                 }
             }
-            else
-            {
-                for (int i = 0; i < e; i++)
-                {
-                    float logit = logits[baseOff + i];
-                    weight[i] = 1f / (1f + MathF.Exp(-logit));
-                    // A selection-only bias moves which experts win, never their weights (HF noaux_tc, llama.cpp exp_probs_b).
-                    selection[i] = _moe.Scoring == MoeScoring.SigmoidLogitAdd
-                        ? logit + _correctionBias![i]
-                        : weight[i] + (_correctionBias?[i] ?? 0f);
-                }
-            }
+            return;
+        }
+        // A prefill's rows route independently; their picks join the expert lists in row order, as the loop above appends them.
+        int[] picks = new int[n * topK];
+        float[] weights = new float[n * topK];
+        Parallel.For(0, n, () => (new float[e], new float[e], new int[topK], new float[topK]), (t, _, scratch) =>
+        {
+            RouteRow(logits, t, e, topK, scratch.Item1, scratch.Item2, scratch.Item3, scratch.Item4);
+            scratch.Item3.CopyTo(picks, t * topK);
+            scratch.Item4.CopyTo(weights, t * topK);
+            return scratch;
+        }, static _ => { });
+        for (int i = 0; i < picks.Length; i++)
+        {
+            expertTokens[picks[i]].Add(i / topK);
+            expertWeights[picks[i]].Add(weights[i]);
+        }
+    }
 
-            // Top-k by score (k is small; a partial selection scan is fine).
-            float wsum = 0f;
-            for (int kk = 0; kk < topK; kk++)
+    /// <summary>Rows from which <see cref="Route"/> scores the rows in parallel.</summary>
+    private const int ParallelRouteRows = 64;
+
+    /// <summary>Row <paramref name="t"/>'s top-k experts into <paramref name="pick"/> and their routing weights into <paramref name="picked"/>;
+    /// <paramref name="selection"/> and <paramref name="weight"/> are scratch of <paramref name="e"/> values.</summary>
+    private void RouteRow(float[] logits, int t, int e, int topK, float[] selection, float[] weight, int[] pick, float[] picked)
+    {
+        long baseOff = (long)t * e;
+        if (_moe.Scoring == MoeScoring.Softmax)
+        {
+            float max = float.NegativeInfinity;
+            for (int i = 0; i < e; i++) max = MathF.Max(max, logits[baseOff + i]);
+            float sum = 0f;
+            for (int i = 0; i < e; i++) { float v = MathF.Exp(logits[baseOff + i] - max); weight[i] = v; sum += v; }
+            for (int i = 0; i < e; i++) selection[i] = (weight[i] /= sum) + (_correctionBias?[i] ?? 0f);
+        }
+        else if (_moe.SplitFeatureRouting)
+        {
+            // The router already summed the two sigmoids, so the input holds the scores themselves.
+            for (int i = 0; i < e; i++)
             {
-                int best = -1;
-                float bestVal = float.NegativeInfinity;
-                for (int i = 0; i < e; i++)
-                {
-                    bool already = false;
-                    for (int j = 0; j < kk; j++) if (pick[j] == i) { already = true; break; }
-                    if (already) continue;
-                    if (selection[i] > bestVal) { bestVal = selection[i]; best = i; }
-                }
-                pick[kk] = best;
-                wsum += weight[best];
+                weight[i] = logits[baseOff + i];
+                selection[i] = weight[i] + (_correctionBias?[i] ?? 0f);
             }
-            // MaxClamp: the clamp only matters when every picked score underflows; above it the divisor is wsum itself. AddEpsilon (Ergo) always adds it.
-            float denom = _moe.RenormConvention == RenormConvention.AddEpsilon ? wsum + _moe.RenormEpsilon : MathF.Max(wsum, 1e-20f);
-            for (int kk = 0; kk < topK; kk++)
+        }
+        else
+        {
+            for (int i = 0; i < e; i++)
             {
-                int ex = pick[kk];
-                float wt = weight[ex];
-                if (_moe.NormTopKProb) wt /= denom;
-                // llama.cpp scales the routed weights by w_scale unconditionally (1.0 is a no-op for Qwen/Mixtral);
-                // a learned per-expert scale replaces it.
-                wt *= _routedScale is null ? _moe.RoutedScalingFactor : _routedScale[ex];
-                expertTokens[ex].Add(t);
-                expertWeights[ex].Add(wt);
+                float logit = logits[baseOff + i];
+                weight[i] = 1f / (1f + MathF.Exp(-logit));
+                // A selection-only bias moves which experts win, never their weights (HF noaux_tc, llama.cpp exp_probs_b).
+                selection[i] = _moe.Scoring == MoeScoring.SigmoidLogitAdd
+                    ? logit + _correctionBias![i]
+                    : weight[i] + (_correctionBias?[i] ?? 0f);
             }
+        }
+
+        // Top-k by score (k is small; a partial selection scan is fine).
+        float wsum = 0f;
+        for (int kk = 0; kk < topK; kk++)
+        {
+            int best = -1;
+            float bestVal = float.NegativeInfinity;
+            for (int i = 0; i < e; i++)
+            {
+                bool already = false;
+                for (int j = 0; j < kk; j++) if (pick[j] == i) { already = true; break; }
+                if (already) continue;
+                if (selection[i] > bestVal) { bestVal = selection[i]; best = i; }
+            }
+            pick[kk] = best;
+            wsum += weight[best];
+        }
+        // MaxClamp: the clamp only matters when every picked score underflows; above it the divisor is wsum itself. AddEpsilon (Ergo) always adds it.
+        float denom = _moe.RenormConvention == RenormConvention.AddEpsilon ? wsum + _moe.RenormEpsilon : MathF.Max(wsum, 1e-20f);
+        for (int kk = 0; kk < topK; kk++)
+        {
+            int ex = pick[kk];
+            float wt = weight[ex];
+            if (_moe.NormTopKProb) wt /= denom;
+            // llama.cpp scales the routed weights by w_scale unconditionally (1.0 is a no-op for Qwen/Mixtral);
+            // a learned per-expert scale replaces it.
+            wt *= _routedScale is null ? _moe.RoutedScalingFactor : _routedScale[ex];
+            picked[kk] = wt;
         }
     }
 

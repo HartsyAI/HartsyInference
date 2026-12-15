@@ -257,11 +257,11 @@ public sealed unsafe class ZImageBlock
         LowRankAdjunct? vAdj = qkv.LowRankAdjunct?.SliceRows(2L * h, h);
 
         Tensor q = new Tensor(splitShape, qkv.DType)
-            { QuantInfo = qInfo, LowRankAdjunct = qAdj };
+            { QuantInfo = qInfo, LowRankAdjunct = qAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
         Tensor k = new Tensor(splitShape, qkv.DType)
-            { QuantInfo = kInfo, LowRankAdjunct = kAdj };
+            { QuantInfo = kInfo, LowRankAdjunct = kAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
         Tensor v = new Tensor(splitShape, qkv.DType)
-            { QuantInfo = vInfo, LowRankAdjunct = vAdj };
+            { QuantInfo = vInfo, LowRankAdjunct = vAdj, SkipNativeFp8Gemm = qkv.SkipNativeFp8Gemm };
 
         foreach (Tensor part in new[] { q, k, v }) part.CopyScaleFrom(qkv);
 

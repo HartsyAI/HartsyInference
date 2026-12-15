@@ -60,6 +60,42 @@ public sealed class MiniMaxH3ImageLoraTests : IDisposable
         Assert.NotEqual(fc1Before, weights["blocks.0.mlp.fc1.weight"].AsSpan<float>().ToArray());
     }
 
+    /// <summary>A LoRA merged into the fp8 build's <c>mlp.fc2</c>, a <c>full_precision_matrix_mult</c> layer, keeps it off the native fp8 GEMM:
+    /// the merge requantizes to a new fp8 tensor, which must carry the base weight's route as well as its input scale. An unmarked fp8
+    /// weight merged beside it stays unmarked.</summary>
+    [Fact]
+    public void AMergedFp8WeightKeepsItsNativeFp8Route()
+    {
+        string lora = WriteLora("fp8-fc2.safetensors",
+            ("blocks.0.mlp.fc1", Hidden * 2),
+            ("blocks.0.mlp.fc2", Hidden));
+        using IBackend backend = new CpuBackend();
+        using Tensor fc1Wide = Base(Hidden * 2, Hidden);
+        using Tensor fc2Wide = Base(Hidden, Hidden);
+        using Tensor fc1 = HartsyInference.ModelAssets.CheckpointConverters.Utils.CheckpointConvertUtils.QuantizeF32ToFp8Scaled(fc1Wide);
+        using Tensor fc2 = HartsyInference.ModelAssets.CheckpointConverters.Utils.CheckpointConvertUtils.QuantizeF32ToFp8Scaled(fc2Wide);
+        fc2.SkipNativeFp8Gemm = true;
+        Dictionary<string, Tensor> weights = new(StringComparer.Ordinal)
+        {
+            ["blocks.0.mlp.fc1.weight"] = fc1,
+            ["blocks.0.mlp.fc2.weight"] = fc2,
+        };
+
+        using LoraStack? stack = RecipeLoraMerge.Apply([Spec(lora)], backend,
+            new LoraMergeTargets { Transformer = weights }, "MiniMaxH3ImageLoraTests");
+
+        Assert.NotNull(stack);
+        Assert.Equal(2, stack.Report.Applied);
+        Tensor mergedFc2 = weights["blocks.0.mlp.fc2.weight"];
+        Tensor mergedFc1 = weights["blocks.0.mlp.fc1.weight"];
+        // The control: the merge did replace both weights with requantized fp8 tensors.
+        Assert.NotSame(fc2, mergedFc2);
+        Assert.NotSame(fc1, mergedFc1);
+        Assert.Equal(DType.F8E4M3, mergedFc2.DType);
+        Assert.True(mergedFc2.SkipNativeFp8Gemm, "the merged full-precision layer lost its route");
+        Assert.False(mergedFc1.SkipNativeFp8Gemm);
+    }
+
     [Fact]
     public void DeltaSizedForAnotherBuildIsReportedAsShapeSkipBesideAppliedOne()
     {

@@ -805,12 +805,13 @@ public static class ModelCatalog
                         TargetSubdir = "LLM/qwen35moe", Role = "mmproj" },
                 },
             },
-            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. ValidationPending and not
-            // CLI-drivable until the pod run (docs/Checklists/QWEN4_POD_RUNBOOK.md) passes; status in MODEL_STATUS_LLM.md.
+            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. It runs through the CLI and the API
+            // (text, image chat, tools). ValidationPending until every gate of docs/Checklists/QWEN4_POD_RUNBOOK.md holds: its llama.cpp and
+            // Hugging Face logit comparisons have not run. Status in MODEL_STATUS_LLM.md.
             new CatalogEntry
             {
                 Id = "qwen4exp", Modality = txt, DisplayName = "Qwen4-35B-A3B (Q4_K_M)",
-                Architecture = "hybrid GDN/attn + 256-expert MoE + shared expert + 4-stream gated residual + PLE (+vision)", Status = vp, CliDrivable = false,
+                Architecture = "hybrid GDN/attn + 256-expert MoE + shared expert + 4-stream gated residual + PLE (+vision)", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
