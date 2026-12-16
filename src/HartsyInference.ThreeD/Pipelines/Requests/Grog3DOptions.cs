@@ -1,4 +1,5 @@
 using HartsyInference.ThreeD.Models.Grog3D;
+using HartsyInference.ThreeD.Pipelines;
 using HartsyInference.ThreeD.Sampling;
 
 namespace HartsyInference.ThreeD.Pipelines.Requests;
@@ -20,6 +21,17 @@ public sealed record Grog3DOptions
 
     /// <summary>The face count the repaired mesh is simplified to (upstream's <c>POSTPROCESS_FACES</c>).</summary>
     public int TargetFaces { get; init; } = Grog3DRelease.TargetFaces;
+
+    /// <summary>Where each stage keeps its result. A stage whose file exists is not run again (the scene's points and tokens, the sampled structure, the shape latent), so a failed run restarts
+    /// at the stage that failed and a bigger card can take the files from a smaller one. Null keeps nothing. With a store, <c>photos</c> may be empty once the scene and tokens are stored.</summary>
+    public Grog3DStageStore? Store { get; init; }
+
+    /// <summary>Compare each shape-decoder level's memory bound with what the device has left before the level runs, and stop with a message that names both instead of running out of memory. On
+    /// by default; a backend that reports no memory (the CPU) is never stopped.</summary>
+    public bool CheckDecodeMemory { get; init; } = true;
+
+    /// <summary>Receives a line for each decision worth reading in a log: stages taken from the store, the shape decoder's per-level sizes and bounds.</summary>
+    public Action<string>? Log { get; init; }
 
     /// <summary>The structure flow's sampler, with <see cref="StructureSteps"/> applied.</summary>
     public FlowSamplerParams StructureSampler() => WithSteps(Grog3DRelease.StructureSampler, StructureSteps);

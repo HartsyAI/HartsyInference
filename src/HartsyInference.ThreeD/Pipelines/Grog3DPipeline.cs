@@ -8,6 +8,7 @@ using HartsyInference.ThreeD.Geometry;
 using HartsyInference.ThreeD.Geometry.Ops;
 using HartsyInference.ThreeD.Models;
 using HartsyInference.ThreeD.Models.Grog3D;
+using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Pipelines.Requests;
 using HartsyInference.ThreeD.Pipelines.Stages;
 using HartsyInference.ThreeD.Sampling;
@@ -18,11 +19,13 @@ namespace HartsyInference.ThreeD.Pipelines;
 /// <summary>Grog3D: unposed photos of a scene to one mesh. VGGT-Omega predicts each photo's depth and camera, the points are packed per voxel of the two flows' lattices, DINOv3 tokens
 /// condition both flows, the structure flow and its decoder pick the occupied cells, the geometry flow fills them with a shape latent that the shape decoder turns into a dual grid and
 /// a mesh, and the repair closes and simplifies it. The release's single-cube run: no gravity frame, no point filters, no chunks, no texture.
-/// <para>The stages load one after another and free the device between them, so the peak is the largest stage, not their sum (see <see cref="Grog3DMemoryPlan"/>).</para>
+/// <para>The stages load one after another and free the device between them, so the peak is the largest stage, not their sum (see <see cref="Grog3DMemoryPlan"/>). With a
+/// <see cref="Grog3DOptions.Store"/> every stage keeps its result and a later run starts at the first stage without one.</para>
 /// <para>Non-commercial: Grog3D and VGGT-Omega are released under research-only licences; this code is for research use, not for a hosted service.</para></summary>
 public sealed class Grog3DPipeline
 {
     private const int DinoResolution = 512;
+    private const double Gib = 1024.0 * 1024 * 1024;
 
     private readonly IBackend _backend;
     private readonly Grog3DModelFiles _files;
@@ -37,16 +40,36 @@ public sealed class Grog3DPipeline
     /// <summary>A pipeline over a Grog3D model folder, or any file in it.</summary>
     public static Grog3DPipeline LoadFromPath(IBackend backend, string path) => new(backend, Grog3DModelFiles.Resolve(path));
 
-    /// <summary>Reconstructs the scene of <paramref name="photos"/> (the first is the reference view).</summary>
-    /// <exception cref="ArgumentException">No photos, photos of different sizes, or no confident pixel.</exception>
-    /// <exception cref="HartsyInferenceException">The sampled structure or the decoded shape is empty.</exception>
+    /// <summary>Reconstructs the scene of <paramref name="photos"/> (the first is the reference view). A stage whose result is in <see cref="Grog3DOptions.Store"/> is read, not run.</summary>
+    /// <exception cref="ArgumentException">No photos, photos of different sizes, or no confident pixel; a stored structure of another seed.</exception>
+    /// <exception cref="HartsyInferenceException">The sampled structure or the decoded shape is empty, a stage file is missing or damaged, or a shape-decoder level needs more memory than the device has left.</exception>
     public Grog3DResult Reconstruct(
         IReadOnlyList<Grog3DPhoto> photos, Grog3DOptions? options = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancellationToken = default)
     {
-        ValidatePhotos(photos);
+        ArgumentNullException.ThrowIfNull(photos);
         options ??= new Grog3DOptions();
+        Grog3DStageStore? store = options.Store;
         FlowSamplerParams structureParams = options.StructureSampler(), geometryParams = options.GeometrySampler();
-        int total = 2 + structureParams.Steps + 1 + geometryParams.Steps + 2 + (options.Repair ? 1 : 0);
+
+        bool haveGeometry = store?.Has(Grog3DStageStore.Geometry) == true;
+        bool haveStructure = store?.Has(Grog3DStageStore.Structure) == true;
+        bool haveScene = store is not null && store.Has(Grog3DStageStore.Scene) && store.Has(Grog3DStageStore.Tokens) && store.Has(Grog3DStageStore.Meta);
+        bool runGeometry = !haveGeometry, runStructure = runGeometry && !haveStructure, computeScene = runGeometry && !haveScene;
+        if (store is not null && !computeScene && !store.Has(Grog3DStageStore.Meta))
+        {
+            throw new HartsyInferenceException($"The stage store '{store.Folder}' holds a later stage but not the scene's meta file; start from the photos in an empty folder.");
+        }
+
+        if (computeScene)
+        {
+            ValidatePhotos(photos);
+            if (haveStructure)
+            {
+                throw new HartsyInferenceException($"The stage store '{store!.Folder}' holds a sampled structure but no scene: it belongs to another run; use an empty folder.");
+            }
+        }
+
+        int total = (computeScene ? 2 : 0) + (runStructure ? structureParams.Steps + 1 : 0) + (runGeometry ? geometryParams.Steps : 0) + 2 + (options.Repair ? 1 : 0);
         int done = 0;
         long started = MonotonicClock.NowNs();
         string stage = MeshStageNames.SceneGeometry;
@@ -67,34 +90,76 @@ public sealed class Grog3DPipeline
         }
 
         Grog3DSceneNoise noise = new(options.Seed);
-        Begin(MeshStageNames.SceneGeometry, 1);
-        (Grog3DScenePoints points, float[] cameraTokens) = SceneGeometry(photos, cancellationToken);
-        Tick();
-        Trellis2DeviceMemory.ReleaseAll(_backend);
-
-        Begin(MeshStageNames.ImageConditioning, 1);
-        using Tensor tokens = DinoTokens(photos, cancellationToken);
-        using Tensor camera = new(new TensorShape(photos.Count, cameraTokens.Length / photos.Count), DType.F32);
-        cameraTokens.CopyTo(camera.AsSpan<float>());
-        Tick();
-        Trellis2DeviceMemory.ReleaseAll(_backend, tokens, camera);
-
-        Grog3DSceneInput scene = new(tokens, camera, points.Structure, points.Geometry);
-        Begin(MeshStageNames.StructureFlow, structureParams.Steps);
-        int[] cells;
-        using (Grog3DStructureStage structure = Grog3DStructureStage.Load(_files.StructureFlow, _files.StructureDecoder))
+        Grog3DSceneMeta meta;
+        int[] cells = [];
+        SparseTensor latent;
+        if (runGeometry)
         {
-            cells = structure.Sample(_backend, scene, noise, structureParams, _ => Tick(), cancellationToken);
+            Tensor tokens, camera;
+            Grog3DPackedPoints structurePoints, geometryPoints;
+            if (computeScene)
+            {
+                Begin(MeshStageNames.SceneGeometry, 1);
+                (Grog3DScenePoints points, float[] cameraTokens) = SceneGeometry(photos, cancellationToken);
+                Tick();
+                Trellis2DeviceMemory.ReleaseAll(_backend);
+
+                Begin(MeshStageNames.ImageConditioning, 1);
+                tokens = DinoTokens(photos, cancellationToken);
+                camera = CameraTensor(cameraTokens, photos.Count);
+                Tick();
+                meta = new Grog3DSceneMeta(points.Cube, photos.Count, points.ConfidentPoints, options.Seed);
+                structurePoints = points.Structure;
+                geometryPoints = points.Geometry;
+                store?.SaveScene(meta, points, cameraTokens, tokens);
+            }
+            else
+            {
+                (meta, structurePoints, geometryPoints, tokens, camera) = store!.LoadScene();
+                options.Log?.Invoke($"scene, DINOv3 tokens and camera tokens taken from {store.Folder}");
+            }
+
+            using Tensor tokensOwner = tokens, cameraOwner = camera;
+            if (haveStructure && meta.Seed != options.Seed)
+            {
+                throw new ArgumentException($"The stored structure was sampled with seed {meta.Seed}, not {options.Seed}; use an empty folder or the same seed.", nameof(options));
+            }
+
+            Trellis2DeviceMemory.ReleaseAll(_backend, tokens, camera);
+            Grog3DSceneInput scene = new(tokens, camera, structurePoints, geometryPoints);
+            if (runStructure)
+            {
+                Begin(MeshStageNames.StructureFlow, structureParams.Steps);
+                float[]? sampled = null;
+                using (Grog3DStructureStage structure = Grog3DStructureStage.Load(_files.StructureFlow, _files.StructureDecoder))
+                {
+                    cells = structure.Sample(_backend, scene, noise, structureParams, _ => Tick(), cancellationToken, onLatent: latentTensor => sampled = latentTensor.AsReadOnlySpan<float>().ToArray());
+                }
+
+                store?.SaveStructure(sampled!, cells);
+                Begin(MeshStageNames.StructureDecode, 1);
+                Tick();
+                Trellis2DeviceMemory.ReleaseAll(_backend, tokens, camera);
+            }
+            else
+            {
+                cells = store!.LoadCells();
+                options.Log?.Invoke($"structure ({cells.Length / 4} occupied cells) taken from {store.Folder}");
+            }
+
+            Begin(MeshStageNames.ShapeFlow512, geometryParams.Steps);
+            latent = new Grog3DGeometryStage(_files.GeometryFlow).Sample(_backend, scene, cells, noise, geometryParams, _ => Tick(), cancellationToken);
+            Trellis2DeviceMemory.ReleaseAll(_backend);
+            store?.SaveGeometry(latent);
+        }
+        else
+        {
+            meta = store!.LoadMeta();
+            latent = store.LoadGeometry();
+            options.Log?.Invoke($"shape latent ({latent.Count} cells) taken from {store.Folder}");
         }
 
-        Begin(MeshStageNames.StructureDecode, 1);
-        Tick();
-        Trellis2DeviceMemory.ReleaseAll(_backend, tokens, camera);
-
-        Begin(MeshStageNames.ShapeFlow512, geometryParams.Steps);
-        SparseTensor latent = new Grog3DGeometryStage(_files.GeometryFlow).Sample(_backend, scene, cells, noise, geometryParams, _ => Tick(), cancellationToken);
-        Trellis2DeviceMemory.ReleaseAll(_backend);
-
+        int geometryCells = latent.Count;
         Begin(MeshStageNames.ShapeDecode, 1);
         DualGridField field;
         List<IDisposable> owned = [];
@@ -103,7 +168,8 @@ public sealed class Grog3DPipeline
             using ShapeVaeDecoderStage decoder = ShapeVaeDecoderStage.LoadNextDcF16C32(_files.ShapeDecoder, owned);
             try
             {
-                field = decoder.Decode(_backend, latent);
+                LogDecodeProjection(options, geometryCells);
+                field = decoder.Decode(_backend, latent, level => CheckLevel(level, options));
             }
             finally
             {
@@ -139,8 +205,38 @@ public sealed class Grog3DPipeline
             Tick();
         }
 
-        Mesh raw = ToScene(decoded, points.Cube);
-        return new Grog3DResult(ReferenceEquals(result, decoded) ? raw : ToScene(result, points.Cube), raw, points.Cube, photos.Count, points.ConfidentPoints, cells.Length / 4);
+        Mesh raw = ToScene(decoded, meta.Cube);
+        return new Grog3DResult(ReferenceEquals(result, decoded) ? raw : ToScene(result, meta.Cube), raw, meta.Cube, meta.Views, meta.ConfidentPoints, geometryCells);
+    }
+
+    // The projection of the decoder's later levels from the cells of the first: a surface grows 4x per doubling of the grid, a volume 8x. Measured counts replace it level by level in CheckLevel.
+    private static void LogDecodeProjection(Grog3DOptions options, int cells)
+    {
+        if (options.Log is null)
+        {
+            return;
+        }
+
+        ShapeVaeDecoderConfig config = ShapeVaeConfig.NextDcF16C32.Decoder;
+        options.Log($"shape decoder over {cells} cells of the {Grog3DRelease.GeometryResolution}^3 lattice, projected if each level holds 4x (surface) the voxels of the one before:\n"
+            + ShapeVaeMemory.Describe(ShapeVaeMemory.Project(config, cells, Grog3DRelease.GeometryResolution, 4)));
+        options.Log("and 8x (volume, the hard bound):\n" + ShapeVaeMemory.Describe(ShapeVaeMemory.Project(config, cells, Grog3DRelease.GeometryResolution, 8)));
+    }
+
+    // Before a level runs its voxels are known: print them with the level's bound and the memory the device has left, and stop with a message when the bound does not fit.
+    private void CheckLevel(ShapeVaeLevel level, Grog3DOptions options)
+    {
+        long bound = ShapeVaeMemory.LevelUpperBound(level);
+        long available = _backend.GetDeviceMemoryUsage().AvailableBytes;
+        options.Log?.Invoke($"shape decoder level {level.Level}: {level.Resolution}^3 grid, {level.Voxels} voxels x {level.Channels} channels, {level.Blocks} blocks, upper bound {bound / Gib:F2} GB, "
+            + (available > 0 ? $"{available / Gib:F2} GB available" : "device memory not reported"));
+        if (options.CheckDecodeMemory && !ShapeVaeMemory.Fits(level, available))
+        {
+            string keep = options.Store is null ? "" : $" The stage files in '{options.Store.Folder}' hold everything before the decode, so a card with more memory can start at this stage.";
+            throw new HartsyInferenceException(
+                $"The shape decoder's level {level.Level} ({level.Resolution}^3 grid, {level.Voxels} voxels of {level.Channels} channels) needs up to {bound / Gib:F1} GB and the device has {available / Gib:F1} GB available; "
+                + $"this scene is larger than this card's decoder can take.{keep}");
+        }
     }
 
     private (Grog3DScenePoints Points, float[] CameraTokens) SceneGeometry(IReadOnlyList<Grog3DPhoto> photos, CancellationToken cancellationToken)
@@ -191,6 +287,13 @@ public sealed class Grog3DPipeline
         {
             _backend.FreeWeights(weights);
         }
+    }
+
+    internal static Tensor CameraTensor(float[] cameraTokens, int views)
+    {
+        Tensor camera = new(new TensorShape(views, cameraTokens.Length / views), DType.F32);
+        cameraTokens.CopyTo(camera.AsSpan<float>());
+        return camera;
     }
 
     // The decoder's vertices are in [-0.5, 0.5]^3 of the cube; the scene's are in the first camera's frame.

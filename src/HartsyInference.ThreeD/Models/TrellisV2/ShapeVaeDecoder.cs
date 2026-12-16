@@ -15,6 +15,7 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
 {
     private readonly int _levels, _firstChannels, _latentChannels, _outputChannels;
     private readonly bool _predictsSubdivision;
+    private readonly int[] _channels, _blockCounts;
     private readonly Tensor _fromLatentW, _fromLatentB, _outputW, _outputB;
     private readonly ShapeVaeConvNeXtBlock[][] _blocks;
     private readonly ShapeVaeChannelToSpatialBlock?[] _ups;
@@ -30,6 +31,8 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
 
         int[] channels = config.ModelChannels;
         _levels = channels.Length;
+        _channels = channels;
+        _blockCounts = config.NumBlocks;
         _firstChannels = channels[0];
         _latentChannels = config.LatentChannels;
         _outputChannels = config.OutputChannels;
@@ -63,13 +66,19 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
     /// <param name="record">Receives the logits; it must be empty, so a record is never a mix of two decodes.</param>
     /// <exception cref="InvalidOperationException">The decoder was built without subdivision heads.</exception>
     /// <exception cref="ArgumentException"><paramref name="record"/> already holds levels.</exception>
-    public SparseTensor Decode(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? record)
+    public SparseTensor Decode(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? record) => Decode(backend, latent, record, null);
+
+    /// <summary>Decodes like <see cref="Decode(IBackend, SparseTensor, ShapeVaeSubdivisions?)"/> and reports every level to <paramref name="onLevel"/> before its blocks run, with the voxels
+    /// that enter it: the place to compare <see cref="ShapeVaeMemory.LevelUpperBound"/> with the memory left and stop with a clear message. An exception thrown there ends the decode and
+    /// frees what the levels so far hold.</summary>
+    /// <param name="onLevel">Called once per level, in order; null reports nothing.</param>
+    public SparseTensor Decode(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? record, Action<ShapeVaeLevel>? onLevel)
     {
         if (!_predictsSubdivision)
             throw new InvalidOperationException("This decoder has no subdivision heads; use DecodeGuided with the subdivisions of a shape decode.");
         if (record is { Count: > 0 })
             throw new ArgumentException($"The record already holds {record.Count} levels; pass an empty one.", nameof(record));
-        return DecodeCore(backend, latent, null, record);
+        return DecodeCore(backend, latent, null, record, onLevel);
     }
 
     /// <summary>
@@ -85,16 +94,16 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
             throw new InvalidOperationException("This decoder predicts its own subdivisions; use Decode.");
         if (guides.Count != _levels - 1)
             throw new ArgumentException($"The guide records {guides.Count} subdivision levels; this decoder upsamples {_levels - 1} times.", nameof(guides));
-        return DecodeCore(backend, latent, guides, null);
+        return DecodeCore(backend, latent, guides, null, null);
     }
 
-    private SparseTensor DecodeCore(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? guides, ShapeVaeSubdivisions? record)
+    private SparseTensor DecodeCore(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? guides, ShapeVaeSubdivisions? record, Action<ShapeVaeLevel>? onLevel)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ObjectDisposedException.ThrowIf(_disposed, this);
         ShapeVaeOps.RequireInput(latent, _latentChannels, nameof(latent));
 
-        SparseTensor cur = RunStages(backend, latent, _levels, guides, record);
+        SparseTensor cur = RunStages(backend, latent, _levels, guides, record, onLevel);
         int m = cur.Count;
         Tensor normed = ShapeVaeOps.LayerNormNoAffine(backend, cur.Feats, m, cur.Channels, ShapeVaeOps.OutputNormEps);
         cur.Feats.Dispose();
@@ -118,14 +127,14 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
         ShapeVaeOps.RequireInput(latent, _latentChannels, nameof(latent));
         if (!_predictsSubdivision)
             throw new InvalidOperationException("Upsample needs a decoder that predicts its own subdivisions.");
-        SparseTensor cur = RunStages(backend, latent, times, null, null);
+        SparseTensor cur = RunStages(backend, latent, times, null, null, null);
         cur.Feats.Dispose();
         return cur.Coords;
     }
 
     /// <summary>The from-latent projection and the first <paramref name="levels"/> levels with their upsample blocks (none after the last level). The caller owns the returned features.</summary>
     private SparseTensor RunStages(
-        IBackend backend, SparseTensor latent, int levels, ShapeVaeSubdivisions? guides, ShapeVaeSubdivisions? record)
+        IBackend backend, SparseTensor latent, int levels, ShapeVaeSubdivisions? guides, ShapeVaeSubdivisions? record, Action<ShapeVaeLevel>? onLevel = null)
     {
         int n = latent.Count;
         Tensor h = ShapeVaeOps.Linear(backend, latent.Feats, _fromLatentW, _fromLatentB, n, _firstChannels);
@@ -135,6 +144,7 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
         {
             for (int i = 0; i < levels; i++)
             {
+                onLevel?.Invoke(new ShapeVaeLevel(i, cur.Count, _channels[i], i < _levels - 1 ? _channels[i + 1] : 0, _blockCounts[i], latent.Resolution << i));
                 foreach (ShapeVaeConvNeXtBlock block in _blocks[i]) cur = ShapeVaeOps.Advance(cur, block.Forward(backend, cur));
                 if (i < _levels - 1)
                     cur = ShapeVaeOps.Advance(cur, _ups[i]!.Forward(backend, cur, guides, i, record));
