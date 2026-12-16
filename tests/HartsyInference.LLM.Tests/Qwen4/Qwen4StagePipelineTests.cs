@@ -90,34 +90,58 @@ public sealed class Qwen4StagePipelineTests
         }
     }
 
-    /// <summary>An out-of-memory failure inside a second-stage layer of pass 1: the state goes back to the start of the call and the call runs
-    /// again as serial passes of half the rows: the rows of a serial call capped at that many rows. (A one-row pass on a CPU stage takes the
-    /// host n-gram layer, so the reference runs the same passes rather than the original ones.)</summary>
-    [Fact]
-    public void TwoCpuStages_AnOutOfMemoryPass_RunsTheCallAgainSerially()
+    /// <summary>An out-of-memory failure inside a second-stage layer of a pipelined prefill (57 rows, passes of 7): the state goes back to the
+    /// latest mark and the rest of the call runs again as serial passes of half the rows, giving the rows of the same passes run serially
+    /// (a one-row pass on a CPU stage takes the host n-gram layer, so the reference runs the same passes, not one pass). Under the fixture's
+    /// budget the mark is the call's start; with a budget of 16 the selection goes live in pass 2, the call marks again at the end of that
+    /// pass (the only attention layer, 3, is the second stage's), and a failure in pass 3 goes back there.</summary>
+    [Theory]
+    [InlineData(0, 2)]    // the fixture's budget: no selection, back to the call's start
+    [InlineData(16, 4)]   // past the budget: back to the mark after the selection went live
+    public void TwoCpuStages_AnOutOfMemoryPass_RunsTheRestAgainSerially(int budget, int failingPass)
     {
         using IBackend first = new CpuBackend();
         using IBackend second = new CpuBackend();
-        (Qwen4Model model, int[] ids, int prompt) = Load("tiny_ple", first, second);
-        using (model)
+        string dir = Path.Combine(Root, "tiny_ple", "model");
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json"))).NumLayers, split = layers / 2;
+        using Qwen4Model model = Qwen4Model.Load(dir, new LlmPlacement([new LlmStage(first, 0, split), new LlmStage(second, split, layers)]),
+            new Qwen4LoadOptions { ResidentWeights = true }, cfg => budget > 0 ? cfg with { IndexerBudget = budget } : cfg);
+        model.MaxPassRows = 7;
+        model.RetryOutOfMemoryPasses = true;
+        Random random = new(23);
+        int[] ids = [.. Enumerable.Range(0, 60).Select(_ => random.Next(3, model.Config.VocabSize))];
+        const int prompt = 57;
+        int secondStageLayer = split + 1, entered = 0;
+        model.LayerHookForTest = (layer, rows) =>
         {
-            int passes = (prompt + 6) / 7, size = (prompt + passes - 1) / passes;
-            model.MaxPassRows = Math.Max(1, size / 2);
-            (float[] serial, _) = Run(model, ids, prompt, pipeline: false);
-            model.MaxPassRows = 7;
-            model.RetryOutOfMemoryPasses = true;
-            int secondStageLayer = model.Config.NumLayers / 2 + 1, entered = 0;
-            model.LayerHookForTest = (layer, rows) =>
-            {
-                if (layer == secondStageLayer && rows == 7 && Interlocked.Increment(ref entered) == 2)
-                    throw new HartsyInference.Core.Exceptions.OutOfVramException(1L << 30, 0, 0);
-            };
-            long pipelinedBefore = model.PipelinedPasses;
-            (float[] retried, _) = Run(model, ids, prompt, pipeline: true);
+            if (layer == secondStageLayer && rows == 7 && Interlocked.Increment(ref entered) == failingPass)
+                throw new HartsyInference.Core.Exceptions.OutOfVramException(1L << 30, 0, 0);
+        };
+        try
+        {
+            KnobStore.Set(EngineKnobs.Qwen4StagePipeline, true);
+            using Qwen4DecodeState st = model.NewState();
+            List<float> got = [.. model.Advance(st, ids[..prompt], null)];
             model.LayerHookForTest = null;
+            for (int t = prompt; t < ids.Length; t++) got.AddRange(model.Advance(st, [ids[t]], null));
             Assert.Equal(1, model.RetriedPasses);
-            Assert.True(model.PipelinedPasses > pipelinedBefore);
-            Assert.Equal(serial, retried);
+            int from = model.LastPipelineRetryFrom;
+            Assert.Equal(budget > 0 ? 21 : 0, from);
+            Assert.Equal(budget > 0 ? 1 : 0, model.PipelineRemarks);
+
+            KnobStore.Set(EngineKnobs.Qwen4StagePipeline, false);
+            using Qwen4DecodeState reference = model.NewState();
+            List<float> want = [];
+            if (from > 0) want.AddRange(model.Advance(reference, ids[..from], null));
+            model.MaxPassRows = 3;
+            want.AddRange(model.Advance(reference, ids[from..prompt], null));
+            for (int t = prompt; t < ids.Length; t++) want.AddRange(model.Advance(reference, [ids[t]], null));
+            Assert.Equal(want, got);
+        }
+        finally
+        {
+            model.LayerHookForTest = null;
+            KnobStore.Clear(EngineKnobs.Qwen4StagePipeline);
         }
     }
 
