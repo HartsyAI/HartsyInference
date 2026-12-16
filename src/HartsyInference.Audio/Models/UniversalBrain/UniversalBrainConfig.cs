@@ -12,6 +12,13 @@ public sealed record UniversalBrainConfig
     /// <summary>The released base encoder's EEG path (checkpoint pinned at <c>facebook/universal-brain-base</c> <c>dacd78fe</c>).</summary>
     public static UniversalBrainConfig Base { get; } = new();
 
+    /// <summary>The position every coordinate of a padding channel carries (neuralset's <c>ChannelPositions.INVALID_VALUE</c>): such a channel takes no part.</summary>
+    public const float InvalidPosition = -0.1f;
+
+    /// <summary>The most tokens (channels × time patches) one window may hold. Attention is quadratic in the tokens of a window, so this bounds the work and the
+    /// memory of one call: upstream cuts its recordings into 8 s windows (16 patches), which is 1,024 tokens for 64 channels, and this is eight times that.</summary>
+    public const int MaxWindowTokens = 8192;
+
     /// <summary>Token width.</summary>
     public int Dim { get; init; } = 768;
 

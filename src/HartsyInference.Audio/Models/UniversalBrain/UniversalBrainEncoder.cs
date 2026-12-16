@@ -9,7 +9,7 @@ namespace HartsyInference.Audio.Models.UniversalBrain;
 /// A research encoder for neuroscience work, not a medical device and not for diagnosis; the weights are CC-BY-NC-4.0.</summary>
 /// <remarks><para>A window is channels × samples at <see cref="UniversalBrainConfig.SampleRateHz"/>, already filtered, resampled and
 /// scaled (see <c>RecordingFilter</c>), with one position per channel in MNI305 metres. A channel whose three coordinates are all
-/// <see cref="FourierPositionEmbedding.InvalidCoordinate"/> is padding and takes no part; one at the origin has no known position and
+/// <see cref="UniversalBrainConfig.InvalidPosition"/> is padding and takes no part; one at the origin has no known position and
 /// takes the learned unknown-position embedding. Samples are zero-padded to a whole number of patches; a window of all zeros has no
 /// tokens. Only real tokens attend, as upstream does, so the encoder runs on the live channels alone.</para>
 /// <para>Implemented from <c>facebookresearch/universal-brain</c> and the <c>neuroai</c> pretrain modules (pins in
@@ -72,26 +72,34 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
     /// <summary>Encodes one window. <paramref name="signal"/> is <c>[channels, samples]</c> row-major, <paramref name="positions"/>
     /// <c>[channels, 3]</c>. <paramref name="stageProbe"/>, when given, is called with a stage's name and values for the parity checks
     /// (<c>patches</c>, <c>cnn</c>, <c>space</c>, <c>time</c>, <c>sequence</c>, <c>block0</c>, each over the live tokens).</summary>
-    /// <exception cref="ArgumentException">The shapes do not match, or the window is longer than the time embedding reaches.</exception>
+    /// <exception cref="ArgumentException">The shapes do not match, the window is longer than the time embedding reaches, or it holds more than
+    /// <see cref="UniversalBrainConfig.MaxWindowTokens"/> tokens (cut longer recordings into windows first).</exception>
     public UniversalBrainOutput Encode(IBackend backend, ReadOnlySpan<float> signal, int channels, int samples, ReadOnlySpan<float> positions,
-        Action<string, ReadOnlySpan<float>>? stageProbe = null)
+        UniversalBrainStageProbe? stageProbe = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        if (channels <= 0 || samples <= 0 || signal.Length != channels * samples)
+        if (channels <= 0 || samples <= 0 || signal.Length != (long)channels * samples)
         {
             throw new ArgumentException($"The signal holds {signal.Length} values, not {channels} channels × {samples} samples.", nameof(signal));
         }
-        if (positions.Length != channels * 3)
+        if (positions.Length != (long)channels * 3)
         {
-            throw new ArgumentException($"{channels} channels need {channels * 3} position values, got {positions.Length}.", nameof(positions));
+            throw new ArgumentException($"{channels} channels need {(long)channels * 3} position values, got {positions.Length}.", nameof(positions));
         }
         int dim = _config.Dim;
         int patchSamples = _config.PatchSamples;
-        int patches = (samples + patchSamples - 1) / patchSamples;
-        if (patches > _config.MaxTimePatches)
+        long patchCount = ((long)samples + patchSamples - 1) / patchSamples;
+        if (patchCount > _config.MaxTimePatches)
         {
-            throw new ArgumentException($"{samples} samples make {patches} patches; the encoder's time embedding reaches {_config.MaxTimePatches}.", nameof(samples));
+            throw new ArgumentException($"{samples} samples make {patchCount} patches; the encoder's time embedding reaches {_config.MaxTimePatches}.", nameof(samples));
         }
+        if (channels * patchCount > UniversalBrainConfig.MaxWindowTokens)
+        {
+            throw new ArgumentException(
+                $"{channels} channels × {patchCount} patches are {channels * patchCount} tokens in one window; the limit is {UniversalBrainConfig.MaxWindowTokens} "
+                + "(upstream encodes 8 s windows, so cut the recording into windows first).", nameof(samples));
+        }
+        int patches = (int)patchCount;
         int[] live = LiveChannels(signal, channels, samples, positions);
         float[] tokens = new float[(long)channels * patches * dim];
         float[] registersOut = new float[_config.Registers * dim];
@@ -108,7 +116,8 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
         using (Tensor input = Host(padded, count, 1, patchSamples))
         using (Tensor cnn = _cnn.Forward(backend, input))
         {
-            new ReadOnlySpan<float>((void*)cnn.DataPointer, count * dim).CopyTo(sequence);
+            backend.Sync();   // a result still on the device is read below
+            cnn.AsReadOnlySpan<float>().CopyTo(sequence);
         }
         stageProbe?.Invoke("cnn", sequence.AsSpan(0, count * dim));
         AddEmbeddings(sequence, live, patches, positions, stageProbe);
@@ -120,10 +129,12 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
         if (stageProbe is not null)
         {
             using Tensor first = _stack.ForwardBlocks(backend, x, 1);
-            stageProbe("block0", new ReadOnlySpan<float>((void*)first.DataPointer, rows * dim));
+            backend.Sync();
+            stageProbe("block0", first.AsReadOnlySpan<float>());
         }
         using Tensor encoded = _stack.Forward(backend, x);
-        ReadOnlySpan<float> result = new((void*)encoded.DataPointer, rows * dim);
+        backend.Sync();
+        ReadOnlySpan<float> result = encoded.AsReadOnlySpan<float>();
         for (int j = 0; j < live.Length; j++)
         {
             result.Slice(j * patches * dim, patches * dim).CopyTo(tokens.AsSpan(live[j] * patches * dim, patches * dim));
@@ -150,7 +161,7 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
         List<int> live = new(channels);
         for (int c = 0; c < channels; c++)
         {
-            if (!FourierPositionEmbedding.AllEqual(positions.Slice(c * 3, 3), FourierPositionEmbedding.InvalidCoordinate))
+            if (!FourierPositionEmbedding.AllEqual(positions.Slice(c * 3, 3), UniversalBrainConfig.InvalidPosition))
             {
                 live.Add(c);
             }
@@ -168,7 +179,7 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
         }
     }
 
-    private void AddEmbeddings(float[] sequence, int[] live, int patches, ReadOnlySpan<float> positions, Action<string, ReadOnlySpan<float>>? stageProbe)
+    private void AddEmbeddings(float[] sequence, int[] live, int patches, ReadOnlySpan<float> positions, UniversalBrainStageProbe? stageProbe)
     {
         int dim = _config.Dim;
         float[] space = new float[dim];
@@ -226,7 +237,7 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
     private static Tensor Host(ReadOnlySpan<float> values, int d0, int d1, int d2)
     {
         Tensor t = new(new TensorShape(d0, d1, d2), DType.F32);
-        values.CopyTo(new Span<float>((void*)t.DataPointer, values.Length));
+        values.CopyTo(t.AsSpan<float>());
         return t;
     }
 
@@ -236,7 +247,7 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
     private float[] Read(IReadOnlyDictionary<string, Tensor> weights, string key, params long[] shape)
     {
         Tensor t = CheckpointTensors.RequireF32(weights, Family, key, _owned, shape);
-        return new ReadOnlySpan<float>((void*)t.DataPointer, (int)t.ElementCount).ToArray();
+        return t.AsReadOnlySpan<float>().ToArray();
     }
 
     /// <inheritdoc />

@@ -1,3 +1,6 @@
+// Transcribed and modified in part from MNE-Python 1.13.2 mne/filter.py resample and mne/cuda.py _fft_resample (BSD-3-Clause); see NOTICE in this folder.
+using HartsyInference.Audio.Preprocessing;
+
 namespace HartsyInference.Audio.Dsp.Filtering;
 
 /// <summary>Resampling by truncating or zero-extending the spectrum (a boxcar window in frequency), on a signal padded at both ends with

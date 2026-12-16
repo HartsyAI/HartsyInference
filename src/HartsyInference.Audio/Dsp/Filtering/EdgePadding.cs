@@ -1,3 +1,4 @@
+// Transcribed and modified in part from MNE-Python 1.13.2 mne/cuda.py _smart_pad (BSD-3-Clause); see NOTICE in this folder.
 namespace HartsyInference.Audio.Dsp.Filtering;
 
 /// <summary>Edge extension of a signal before filtering or resampling.</summary>

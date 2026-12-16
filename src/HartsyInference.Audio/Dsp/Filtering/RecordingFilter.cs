@@ -1,3 +1,4 @@
+// Follows MNE-Python 1.13.2 mne/filter.py notch_filter and filter (BSD-3-Clause); see NOTICE in this folder.
 namespace HartsyInference.Audio.Dsp.Filtering;
 
 /// <summary>Cleans a whole multichannel recording the way brain-signal pipelines do before windowing: notch at the mains frequencies and
@@ -8,12 +9,19 @@ public static class RecordingFilter
     private const double MaxHarmonicHz = 301.0;
     private const double NoOpRelativeTolerance = 1e-6;
 
+    /// <summary>Most channels filtered at once; each holds a few copies of its signal, so the bound is memory more than it is cores.</summary>
+    private const int MaxParallelChannels = 8;
+
     /// <summary>Runs the configured steps over <paramref name="channels"/> (one array per channel, equal lengths, at <paramref name="sampleRate"/>).</summary>
     /// <returns>The processed channels at <see cref="RecordingFilterConfig.TargetRate"/>, new arrays.</returns>
     public static double[][] Process(double[][] channels, double sampleRate, RecordingFilterConfig config)
     {
         ArgumentNullException.ThrowIfNull(channels);
         ArgumentNullException.ThrowIfNull(config);
+        if (!double.IsFinite(sampleRate) || sampleRate <= 0 || !double.IsFinite(config.TargetRate) || config.TargetRate <= 0)
+        {
+            throw new ArgumentException($"The sample rate ({sampleRate}) and the target rate ({config.TargetRate}) must be finite and positive.", nameof(config));
+        }
         if (channels.Length == 0 || channels[0].Length == 0)
         {
             throw new ArgumentException("A recording needs at least one channel with samples.", nameof(channels));
@@ -24,6 +32,16 @@ public static class RecordingFilter
             if (channel.Length != samples)
             {
                 throw new ArgumentException("Every channel must have the same number of samples.", nameof(channels));
+            }
+        }
+        for (int c = 0; c < channels.Length; c++)
+        {
+            for (int i = 0; i < samples; i++)
+            {
+                if (!double.IsFinite(channels[c][i]))
+                {
+                    throw new ArgumentException($"Channel {c} holds {channels[c][i]} at sample {i}; a recording must be finite (one such sample would spoil the whole channel).", nameof(channels));
+                }
             }
         }
         double nyquist = sampleRate / 2.0;
@@ -68,10 +86,7 @@ public static class RecordingFilter
 
         if (Math.Abs(config.TargetRate - sampleRate) >= NoOpRelativeTolerance * Math.Max(config.TargetRate, sampleRate))
         {
-            for (int c = 0; c < current.Length; c++)
-            {
-                current[c] = FourierResampler.Resample(current[c], sampleRate, config.TargetRate);
-            }
+            ForEachChannel(current.Length, c => current[c] = FourierResampler.Resample(current[c], sampleRate, config.TargetRate));
         }
 
         if (config.RobustScale)
@@ -124,12 +139,18 @@ public static class RecordingFilter
         return result;
     }
 
-    private static void ApplyToAll(double[][] channels, double[] kernel)
+    private static void ApplyToAll(double[][] channels, double[] kernel) =>
+        ForEachChannel(channels.Length, c => channels[c] = ZeroPhaseFirFilter.Apply(channels[c], kernel));
+
+    // Channels are independent, so they run side by side up to the bound; a single channel stays on the calling thread.
+    private static void ForEachChannel(int count, Action<int> body)
     {
-        for (int c = 0; c < channels.Length; c++)
+        if (count == 1)
         {
-            channels[c] = ZeroPhaseFirFilter.Apply(channels[c], kernel);
+            body(0);
+            return;
         }
+        Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(MaxParallelChannels, Environment.ProcessorCount) }, body);
     }
 
     private static double? DropOrThrow(RecordingFilterConfig config, string side, double cutoff, double sampleRate, int samples)
