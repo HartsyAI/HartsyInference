@@ -21,29 +21,56 @@ internal static class PythonJson
         return sb.ToString();
     }
 
-    /// <summary><c>json.dumps(value, ensure_ascii=False)</c>: <c>", "</c> and <c>": "</c> separators, keys in request order. A string is quoted.</summary>
     /// <summary>Refuses an object that names a key twice, at any depth. Python's <c>json.loads</c> keeps the last value of a repeated key and <see cref="JsonDocument"/> keeps both, so a
     /// request with a repeated key would render another prompt than the reference does, and write the key twice in the answer.</summary>
     /// <exception cref="ArgumentException">A key is repeated.</exception>
-    internal static void RejectDuplicateKeys(JsonElement value, string where = "request")
+    internal static void RejectDuplicateKeys(JsonElement value)
     {
+        List<string> path = [];
+        if (FindDuplicate(value, path, out string? key)) throw new ArgumentException($"{string.Join(string.Empty, path)} names the key '{key}' twice; a JSON object must not repeat a key");
+    }
+
+    /// <summary>Walks the value; <paramref name="path"/> is filled (request, .name, [index]) only along the way down to a repeated key, so a request without one builds no strings.</summary>
+    private static bool FindDuplicate(JsonElement value, List<string> path, out string? key)
+    {
+        key = null;
         switch (value.ValueKind)
         {
             case JsonValueKind.Object:
                 HashSet<string> seen = new(StringComparer.Ordinal);
                 foreach (JsonProperty p in value.EnumerateObject())
                 {
-                    if (!seen.Add(p.Name)) throw new ArgumentException($"{where} names the key '{p.Name}' twice; a JSON object must not repeat a key");
-                    RejectDuplicateKeys(p.Value, $"{where}.{p.Name}");
+                    if (!seen.Add(p.Name))
+                    {
+                        path.Insert(0, "request");
+                        key = p.Name;
+                        return true;
+                    }
+                    if (FindDuplicate(p.Value, path, out key))
+                    {
+                        path.Insert(1, "." + p.Name);
+                        return true;
+                    }
                 }
-                break;
+                return false;
             case JsonValueKind.Array:
                 int index = 0;
-                foreach (JsonElement item in value.EnumerateArray()) RejectDuplicateKeys(item, $"{where}[{index++}]");
-                break;
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    if (FindDuplicate(item, path, out key))
+                    {
+                        path.Insert(1, $"[{index}]");
+                        return true;
+                    }
+                    index++;
+                }
+                return false;
+            default:
+                return false;
         }
     }
 
+    /// <summary><c>json.dumps(value, ensure_ascii=False)</c>: <c>", "</c> and <c>": "</c> separators, keys in request order. A string is quoted.</summary>
     internal static string Dumps(JsonElement value)
     {
         StringBuilder sb = new();

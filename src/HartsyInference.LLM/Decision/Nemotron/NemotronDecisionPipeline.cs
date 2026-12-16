@@ -25,11 +25,13 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
     private readonly Tensor _embedding;
     private readonly Tensor _outputHead;
     private readonly IDisposable? _owner;
+    private readonly IReadOnlyDictionary<string, Tensor> _weights;
     private int _disposed;
 
     private NemotronDecisionPipeline(NemotronDecisionConfig config, GenericTransformer trunk, ILlmTokenizer tokenizer, Tensor embedding,
-        Tensor outputHead, IDisposable? owner)
+        Tensor outputHead, IDisposable? owner, IReadOnlyDictionary<string, Tensor> weights)
     {
+        _weights = weights;
         _config = config;
         _trunk = trunk;
         _prompt = new NemotronDecisionPrompt(config, tokenizer);
@@ -37,6 +39,9 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         _outputHead = outputHead;
         _owner = owner;
     }
+
+    /// <summary>The weights the trunk was loaded from, by name (read by tests that check how a weight is marked).</summary>
+    internal IReadOnlyDictionary<string, Tensor> LoadedWeights => _weights;
 
     /// <summary>Opens a release directory (<c>model.safetensors</c>, <c>config.json</c>, <c>decision.json</c>, <c>tokenizer.json</c>). The mixed FP8 / NVFP4
     /// weights are folded by <see cref="CheckpointSource"/> as <paramref name="options"/> say; the default widens NVFP4 groups to F16.</summary>
@@ -70,7 +75,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             }
             trunk = new GenericTransformer(config.Trunk);
             trunk.LoadWeightsHeadless(w, "model");
-            return new NemotronDecisionPipeline(config, trunk, tokenizer, w["model.embed_tokens.weight"], w["lm_head.weight"], source);
+            return new NemotronDecisionPipeline(config, trunk, tokenizer, w["model.embed_tokens.weight"], w["lm_head.weight"], source, w);
         }
         catch
         {

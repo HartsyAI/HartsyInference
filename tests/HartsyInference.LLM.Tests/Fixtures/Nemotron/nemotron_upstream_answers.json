@@ -1,4 +1,5 @@
 {
+ "_source": "tests/python-reference/nemotron_decision_upstream.py: upstream's own NemotronForDecision (transformers 5.25.1, bfloat16, CPU, in the hartsy-ref:cpu container) on nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 (the BF16 release the NVFP4 file was quantized from), 2026-12-16. The three requests are those of nemotron_decision_reference.json; 'seconds' is the container's wall time per request.",
  "noul_urgent": {
   "ids": [
    [

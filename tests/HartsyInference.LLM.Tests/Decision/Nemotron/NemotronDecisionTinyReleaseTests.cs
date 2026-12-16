@@ -1,10 +1,9 @@
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Decision.Nemotron;
-using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Decision.Nemotron;
@@ -14,12 +13,9 @@ namespace HartsyInference.LLM.Tests.Decision.Nemotron;
 /// before anything is scored, the label rows the answers are read from, and the refusal of a repeated JSON key.</summary>
 public sealed class NemotronDecisionTinyReleaseTests : IDisposable
 {
-    private const int Hidden = 16;
-    private const int Vocab = 263;
-    private const int ImStart = 256, ImEnd = 257, Think = 258, ThinkClose = 259, Readout = 260, StateEnd = 261;
-
-    /// <summary>Reads longer than this many tokens are refused (original_max_position_embeddings of the tiny config).</summary>
-    private const int Unscaled = 1000;
+    private const int Hidden = NemotronTinyRelease.Hidden;
+    private const int Vocab = NemotronTinyRelease.Vocab;
+    private const int Unscaled = NemotronTinyRelease.Unscaled;
 
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "nemotron-tiny-" + Guid.NewGuid().ToString("N"));
 
@@ -27,87 +23,7 @@ public sealed class NemotronDecisionTinyReleaseTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
-    private static string[] ByteSymbols()
-    {
-        // GPT-2's byte-to-unicode table: printable bytes stand for themselves, the rest are shifted to 256 and up.
-        List<int> printable = [.. Enumerable.Range('!', '~' - '!' + 1), .. Enumerable.Range(0xA1, 0xAC - 0xA1 + 1), .. Enumerable.Range(0xAE, 0xFF - 0xAE + 1)];
-        string[] symbols = new string[256];
-        int shifted = 0;
-        for (int b = 0; b < 256; b++) symbols[b] = char.ConvertFromUtf32(printable.Contains(b) ? b : 256 + shifted++);
-        return symbols;
-    }
-
-    private static string TokenizerJson()
-    {
-        JsonObject vocab = [];
-        string[] symbols = ByteSymbols();
-        for (int b = 0; b < 256; b++) vocab[symbols[b]] = b;
-        // The reader wants at least one merge; two symbols no label or request here puts side by side keep the vocabulary at bytes plus controls.
-        vocab[symbols['~'] + symbols['`']] = 262;
-        (string Literal, int Id)[] specials = [("<|im_start|>", ImStart), ("<|im_end|>", ImEnd), ("<think>", Think), ("</think>", ThinkClose), ("<SPECIAL_100>", Readout), ("<SPECIAL_101>", StateEnd)];
-        JsonArray added = [];
-        foreach ((string literal, int id) in specials) added.Add(new JsonObject { ["id"] = id, ["content"] = literal, ["special"] = true });
-        return new JsonObject { ["added_tokens"] = added, ["model"] = new JsonObject { ["type"] = "BPE", ["vocab"] = vocab, ["merges"] = new JsonArray(symbols['~'] + " " + symbols['`']) } }.ToJsonString();
-    }
-
-    private static string ConfigJson() => $$"""
-        {"architectures":["NemotronForDecision"],"model_type":"ministral3","is_causal":false,"sliding_window":null,"hidden_size":{{Hidden}},"num_hidden_layers":1,
-         "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"intermediate_size":32,"vocab_size":{{Vocab}},"max_position_embeddings":4096,"rms_norm_eps":1e-5,
-         "attention_bias":false,"tie_word_embeddings":false,"state_end_token_id":{{StateEnd}},
-         "rope_parameters":{"rope_type":"yarn","factor":2.0,"original_max_position_embeddings":{{Unscaled}},"rope_theta":10000.0,"beta_fast":32.0,"beta_slow":1.0,"mscale":1.0,"mscale_all_dim":1.0} }
-        """;
-
-    private static string DecisionJson() => $$"""
-        {"labels":{"choice":["A","B","C"],"score":["A","B","C"],"noul":["A","B"]},"temperature":{"choice":1.0,"score":1.0,"noul":1.0},"noul_options":["false","true"],
-         "max_questions":8,"max_input_tokens":4000,"readout_token_id":{{Readout}},"state_end_token_id":{{StateEnd}},"decision_attention_layout":"state_sees_own_question"}
-        """;
-
-    private static Tensor Random(Random rng, params long[] shape)
-    {
-        Tensor t = new(new TensorShape(shape), DType.F32);
-        Span<float> s = t.AsSpan<float>();
-        for (int i = 0; i < s.Length; i++) s[i] = (float)((rng.NextDouble() - 0.5) * 0.4);
-        return t;
-    }
-
-    private static Tensor Ones(int n)
-    {
-        Tensor t = new(new TensorShape(n), DType.F32);
-        t.AsSpan<float>().Fill(1f);
-        return t;
-    }
-
-    /// <summary>Writes the release; <paramref name="head"/> replaces the random <c>lm_head</c> when given.</summary>
-    private void WriteRelease(Tensor? head = null)
-    {
-        File.WriteAllText(Path.Combine(_directory, "config.json"), ConfigJson());
-        File.WriteAllText(Path.Combine(_directory, "decision.json"), DecisionJson());
-        File.WriteAllText(Path.Combine(_directory, "tokenizer.json"), TokenizerJson());
-        Random rng = new(7);
-        Dictionary<string, Tensor> w = new()
-        {
-            ["model.embed_tokens.weight"] = Random(rng, Vocab, Hidden),
-            ["lm_head.weight"] = head ?? Random(rng, Vocab, Hidden),
-            ["model.norm.weight"] = Ones(Hidden),
-            ["model.layers.0.input_layernorm.weight"] = Ones(Hidden),
-            ["model.layers.0.post_attention_layernorm.weight"] = Ones(Hidden),
-            ["model.layers.0.self_attn.q_proj.weight"] = Random(rng, 16, Hidden),
-            ["model.layers.0.self_attn.k_proj.weight"] = Random(rng, 8, Hidden),
-            ["model.layers.0.self_attn.v_proj.weight"] = Random(rng, 8, Hidden),
-            ["model.layers.0.self_attn.o_proj.weight"] = Random(rng, Hidden, 16),
-            ["model.layers.0.mlp.gate_proj.weight"] = Random(rng, 32, Hidden),
-            ["model.layers.0.mlp.up_proj.weight"] = Random(rng, 32, Hidden),
-            ["model.layers.0.mlp.down_proj.weight"] = Random(rng, Hidden, 32),
-        };
-        try
-        {
-            SafeTensorsWriter.Save(Path.Combine(_directory, "model.safetensors"), w);
-        }
-        finally
-        {
-            foreach (Tensor t in w.Values) t.Dispose();
-        }
-    }
+    private void WriteRelease(Tensor? head = null, bool fp8Query = false) => NemotronTinyRelease.Write(_directory, head, fp8Query);
 
     private static string Request(params string[] questions)
     {
@@ -180,39 +96,66 @@ public sealed class NemotronDecisionTinyReleaseTests : IDisposable
         Assert.Equal(0, scored);
     }
 
-    [Fact]
-    public void TheLabelRows_AreTheOnesOfTheLabelTokens()
+    /// <summary>Answers a three-option choice question on a release whose <c>lm_head</c> rows for the labels A, B and C are <paramref name="a"/>, <paramref name="b"/> and zero (every other row is zero).</summary>
+    private (double First, double Second, double Third) ChoiceProbabilities(float[] a, float[] b)
     {
-        // Rows A and B of lm_head are +v and -v and every other row is zero: the two options' logits are then +s and -s whatever the trunk computes, and an option whose label row is zero scores 0.
-        Random rng = new(11);
         Tensor head = new(new TensorShape(Vocab, Hidden), DType.F32);
         Span<float> rows = head.AsSpan<float>();
         for (int j = 0; j < Hidden; j++)
         {
-            float v = (float)(rng.NextDouble() + 0.5);
-            rows['A' * Hidden + j] = v;
-            rows['B' * Hidden + j] = -v;
+            rows['A' * Hidden + j] = a[j];
+            rows['B' * Hidden + j] = b[j];
         }
         WriteRelease(head);
         head.Dispose();
         using NemotronDecisionPipeline pipeline = NemotronDecisionPipeline.Open(_directory);
         string choice = """{"state":"s","questions":{"q":{"type":"choice","instructions":"which","criteria":{"first":"x","second":"y","third":"z"}}}}""";
+        using JsonDocument doc = JsonDocument.Parse(pipeline.Decide(new CpuBackend(), choice, CancellationToken.None));
+        JsonElement p = doc.RootElement.GetProperty("answers").GetProperty("q").GetProperty("probabilities");
+        return (p.GetProperty("first").GetDouble(), p.GetProperty("second").GetDouble(), p.GetProperty("third").GetDouble());
+    }
 
-        string answer = pipeline.Decide(new CpuBackend(), choice, CancellationToken.None);
+    [Fact]
+    public void TheLabelRows_AreTheOnesOfTheLabelTokens_InTheOrderOfTheOptions()
+    {
+        // Rows A and B of lm_head are +v and -v, row C and every other row zero: the options' logits are +s, -s and 0 whatever the trunk computes, so first * second = third^2.
+        Random rng = new(11);
+        float[] v = [.. Enumerable.Range(0, Hidden).Select(_ => (float)(rng.NextDouble() + 0.5))];
+        float[] minusV = [.. v.Select(static x => -x)];
 
-        using JsonDocument doc = JsonDocument.Parse(answer);
-        JsonElement probabilities = doc.RootElement.GetProperty("answers").GetProperty("q").GetProperty("probabilities");
-        double first = probabilities.GetProperty("first").GetDouble(), second = probabilities.GetProperty("second").GetDouble(), third = probabilities.GetProperty("third").GetDouble();
-        // softmax(s, -s, 0): first = e^s / (e^s + e^-s + 1), second = e^-s / (...), third = 1 / (...): third^2 * ... leaves first * second = third^2 (e^s * e^-s = 1).
+        (double first, double second, double third) = ChoiceProbabilities(v, minusV);
         Assert.Equal(third * third, first * second, 3);
         Assert.Equal(1.0, first + second + third, 3);
+        // With the rows exchanged the first and second options exchange their probabilities, and the zero row keeps its own: A is the first option, B the second, C the third.
+        (double swappedFirst, double swappedSecond, double swappedThird) = ChoiceProbabilities(minusV, v);
+        Assert.True(Math.Abs(first - second) > 1e-3, $"the readout must be told the rows apart: {first} against {second}");
+        Assert.Equal(second, swappedFirst, 6);
+        Assert.Equal(first, swappedSecond, 6);
+        Assert.Equal(third, swappedThird, 6);
+        // Rows that are all zero give three equal options.
+        (double zeroFirst, double zeroSecond, double zeroThird) = ChoiceProbabilities(new float[Hidden], new float[Hidden]);
+        Assert.Equal(1.0 / 3, zeroFirst, 6);
+        Assert.Equal(1.0 / 3, zeroSecond, 6);
+        Assert.Equal(1.0 / 3, zeroThird, 6);
+    }
+
+    [Fact]
+    public void EveryFp8Projection_IsKeptOffTheNativeFp8Gemm_AndNothingElseIs()
+    {
+        WriteRelease(fp8Query: true);
+        using NemotronDecisionPipeline pipeline = NemotronDecisionPipeline.Open(_directory);
+
+        Tensor[] fp8 = [.. pipeline.LoadedWeights.Values.Where(static t => t.DType == DType.F8E4M3)];
+        Assert.NotEmpty(fp8);
+        Assert.All(fp8, static t => Assert.True(t.SkipNativeFp8Gemm));
+        Assert.All(pipeline.LoadedWeights.Values.Where(static t => t.DType != DType.F8E4M3), static t => Assert.False(t.SkipNativeFp8Gemm));
     }
 
     [Fact]
     public void ALabelThatIsNotOneToken_IsRefusedWhenTheReleaseIsOpened()
     {
         WriteRelease();
-        File.WriteAllText(Path.Combine(_directory, "decision.json"), DecisionJson().Replace("\"noul\":[\"A\",\"B\"]", "\"noul\":[\"A\",\"" + ((char)0x100) + ((char)0x101) + "\"]"));
+        File.WriteAllText(Path.Combine(_directory, "decision.json"), NemotronTinyRelease.DecisionJson().Replace("\"noul\":[\"A\",\"B\"]", "\"noul\":[\"A\",\"" + ((char)0x100) + ((char)0x101) + "\"]"));
 
         Assert.ThrowsAny<Exception>(() => NemotronDecisionPipeline.Open(_directory));
     }
