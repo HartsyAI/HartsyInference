@@ -1,0 +1,66 @@
+using HartsyInference.Audio.Models.Music;
+using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Requests;
+
+namespace HartsyInference.Engine.Tests.Audio;
+
+/// <summary>How a music request reaches ACE Music V1 Flash: the recipe's values, the field mapping and what is refused.</summary>
+public sealed class AceFlashMusicModelTests
+{
+    private static MusicRequest Request() => new() { Genre = "Warm folk, acoustic guitar", Prompt = "[Verse]\nMorning light" };
+
+    [Fact]
+    public void Defaults_LeaveTheLengthToTheModel()
+    {
+        MusicRequest resolved = MusicRecipeRegistry.Resolve("acemusicflash")!.Defaults.Apply(Request());
+        Assert.Null(resolved.Duration);
+        Assert.Equal(16, resolved.InferSteps);
+        Assert.Equal(1, resolved.Shift);
+        AceFlashSongRequest song = AceFlashMusicModel.BuildRequest(resolved);
+        Assert.Null(song.Duration);
+        Assert.Equal(AceFlashSampling.Plan, song.PlanSampling);
+        Assert.Equal(AceFlashSampling.Music, song.MusicSampling);
+        Assert.Equal(AceFlashSampling.Score, song.ScoreSampling);
+        Assert.True(song.WriteScore);
+        Assert.False(resolved.WholeSong);
+    }
+
+    [Fact]
+    public void TheScore_CanBeLeftOutAndHasItsOwnSampling()
+    {
+        Assert.False(AceFlashMusicModel.BuildRequest(Request() with { Yue2Cot = "off" }).WriteScore);
+        AceFlashSongRequest song = AceFlashMusicModel.BuildRequest(Request() with
+        {
+            Yue2Cot = "full", Yue2AbcTemperature = 0.5, Yue2AbcTopK = 10, Yue2AbcTopP = 0.8, Yue2AbcRepetitionPenalty = 1.1, Yue2AbcPenaltyWindow = 20,
+        });
+        Assert.True(song.WriteScore);
+        Assert.Equal(new AceFlashSampling { Temperature = 0.5f, TopK = 10, TopP = 0.8f, RepetitionPenalty = 1.1f, PenaltyWindow = 20 }, song.ScoreSampling);
+        Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { Yue2Cot = "melody" }));
+    }
+
+    [Fact]
+    public void Fields_ReachTheStageTheyBelongTo()
+    {
+        AceFlashSongRequest song = AceFlashMusicModel.BuildRequest(Request() with
+        {
+            Seed = 7, Duration = 45, Bpm = 96, KeyScale = "D major", TimeSignature = "3", VocalLanguage = "en",
+            Temperature = 0.8, TopK = 50, TopP = 0.9, RepetitionPenalty = 1.1, LmTemperature = 0.7, LmTopK = 20, LmTopP = 0.85,
+        });
+        Assert.Equal("Warm folk, acoustic guitar", song.Caption);
+        Assert.Equal("[Verse]\nMorning light", song.Lyrics);
+        Assert.Equal((7, 45.0, 96), ((int)song.Seed, song.Duration!.Value, song.Bpm!.Value));
+        Assert.Equal(("D major", "3", "en"), (song.KeyScale, song.TimeSignature, song.Language));
+        Assert.Equal(AceFlashSampling.Music with { Temperature = 0.8f, TopK = 50, TopP = 0.9f, RepetitionPenalty = 1.1f }, song.MusicSampling);
+        Assert.Equal(AceFlashSampling.Plan with { Temperature = 0.7f, TopK = 20, TopP = 0.85f }, song.PlanSampling);
+    }
+
+    [Fact]
+    public void UnsupportedRequests_AreRefusedByName()
+    {
+        Assert.Throws<ArgumentException>(() => AceFlashMusicModel.BuildRequest(Request() with { Genre = " " }));
+        Assert.Contains("guidance", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { CfgScale = 4 })).Message, StringComparison.Ordinal);
+        Assert.Contains("ABC", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { Yue2Abc = "X:1" })).Message, StringComparison.Ordinal);
+        Assert.Contains("midpoint", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { InferMethod = "ode" })).Message, StringComparison.Ordinal);
+    }
+}

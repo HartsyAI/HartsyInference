@@ -18,13 +18,14 @@ public static class AceFlashWindows
     /// <summary>Renders <paramref name="codes"/> to latents <c>[1, frames, 128]</c> (caller owns).</summary>
     /// <param name="prompt">The caption's encoding, <c>[1, tokens, 1024]</c>.</param>
     /// <param name="lyrics">The lyrics' encoding, <c>[1, tokens, 1024]</c>.</param>
+    /// <param name="shift">Moves the solver's times towards noise when above 1.</param>
     /// <param name="progress">Told the solver intervals that have finished and how many there are in all windows.</param>
     public static Tensor Render(IBackend backend, AceFlashFlowModel model, int[] codes, Tensor prompt, Tensor lyrics, long seed,
-        int steps = AceFlashSolver.DefaultSteps, Action<int, int>? progress = null, CancellationToken cancel = default) =>
-        Render(backend, model, codes, prompt, lyrics, seed, steps, (WindowFrames, ContextFrames, RedoneFrames), progress, cancel);
+        int steps = AceFlashSolver.DefaultSteps, float shift = 1f, Action<int, int>? progress = null, CancellationToken cancel = default) =>
+        Render(backend, model, codes, prompt, lyrics, seed, steps, (WindowFrames, ContextFrames, RedoneFrames), shift, progress, cancel);
 
     internal static Tensor Render(IBackend backend, AceFlashFlowModel model, int[] codes, Tensor prompt, Tensor lyrics, long seed, int steps,
-        (int Frames, int Context, int Redone) size, Action<int, int>? progress = null, CancellationToken cancel = default)
+        (int Frames, int Context, int Redone) size, float shift = 1f, Action<int, int>? progress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(model);
@@ -49,7 +50,7 @@ public static class AceFlashWindows
                     if (rows is null) return window.Velocity(state, time);
                     using Tensor mixed = rows.Apply(backend, state, time);
                     return window.Velocity(mixed, time);
-                }, steps, progress: done => progress?.Invoke(before + done, starts.Length * steps), cancel: cancel);
+                }, steps, shift, done => progress?.Invoke(before + done, starts.Length * steps), cancel: cancel);
                 backend.Sync();
                 Join(song.AsSpan<float>()[(start * channels)..], latents.AsReadOnlySpan<float>(), held, shared);
             }

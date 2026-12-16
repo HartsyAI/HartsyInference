@@ -2782,6 +2782,16 @@ public static class ModelCatalog
                 CliDrivable = true,
             },
 
+            new CatalogEntry
+            {
+                // `hartsy music -m acemusicflash "<lyrics or [Instrumental]>" -g "<description>"` — 48 kHz stereo, up to 600 s. Not ACE-Step: another architecture and another
+                // licence (ACE Music v1 Flash Community License: free below USD 500,000 of yearly revenue, a separate licence for services that make music from users'
+                // prompts, and "ACE Music" with a link to https://acemusic.ai wherever the model is used). One ComfyUI file holds everything, so there is no Assets list;
+                // the loader takes a placed copy under Models/audio/music/acemusicflash/ before it downloads the pinned one.
+                Id = "acemusicflash", Modality = mus, DisplayName = "ACE Music V1 Flash", Architecture = "looped Qwen3.5 LM + Qwen3.5 flow stage + spectral decoder", Status = ok,
+                CliDrivable = true,
+            },
+
             // Voice conversion — VcCatalog (src/HartsyInference.Engine/Audio/Vc/**). Via `hartsy convert`.
             new CatalogEntry
             {
