@@ -1260,16 +1260,22 @@ internal static unsafe class GpuTransferHelper
     }
 
     /// <summary>Releases a per-capture arena when its graph is disposed: nothing keeps an address inside it (<see cref="ForgetGraphArena"/>),
-    /// then a synchronous free on the drained stream.</summary>
+    /// then the arena goes back to the stream-ordered pool it came from, with the stream drained on both sides of the free.</summary>
     public static void FreeGraphArena(ulong basePtr)
     {
         if (basePtr == 0) return;
         State s = Resolve();
         if (!ForgetGraphArena(s, basePtr)) return;
-        // Synchronous on a drained stream: an async free races the pool, which can hand the block to another backend while replay work is
-        // still in flight on this stream.
-        if (s.StreamHandle != 0) CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
-        CudaMemory.Free(basePtr);
+        // The arena came from the pool (cuMemAllocAsync): cuMemFree on it never returned its bytes to the pool's used count, so each
+        // released graph held its whole arena. The drains keep the block from going to another allocation while replay work still runs.
+        if (s.StreamHandle == 0)
+        {
+            CudaMemory.Free(basePtr);
+            return;
+        }
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
+        CudaMemory.FreeAsync(basePtr, s.StreamHandle, s);
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
     }
 
     /// <summary>The host side of an arena's release: every activation bound inside it is read back to the host and unbound, every Q8_1 sidecar
