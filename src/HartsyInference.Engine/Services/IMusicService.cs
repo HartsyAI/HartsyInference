@@ -17,8 +17,10 @@ public interface IMusicService
 
     /// <summary>Writes the symbolic score for <paramref name="request"/> without rendering it — seconds rather
     /// than minutes, so a score can be planned, edited and fed back before any audio is paid for.</summary>
+    /// <param name="progress">Receives the loading and score stages as they run.</param>
     /// <exception cref="NotSupportedException">The selected model does not plan a score.</exception>
-    Task<ScorePlanResult> PlanScoreAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default);
+    Task<ScorePlanResult> PlanScoreAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default,
+        IProgress<StepPreview>? progress = null);
 
     /// <summary>Reports what the context leaves for audio behind this request's prompt and score.</summary>
     /// <exception cref="NotSupportedException">The selected model has no token budget to report.</exception>

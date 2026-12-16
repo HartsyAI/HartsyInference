@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Io;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 
@@ -174,6 +175,9 @@ public sealed record MusicRequest
 
     /// <summary>ControlFoley: ignore the video's CLIP stream (the official <c>--mask_away_clip</c>).</summary>
     public bool MaskAwayClip { get; init; }
+
+    /// <summary>How the WAV in the result stores its samples; null is 16-bit PCM. Every family honours it, so it is never reported as an ignored input.</summary>
+    public WavSampleFormat? WavFormat { get; init; }
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }

@@ -9,10 +9,13 @@ namespace HartsyInference.API.Endpoints;
 /// <summary>Maps the exceptions <see cref="HartsyInference.Engine.Services.IInferenceEngine"/>'s typed services can throw to HTTP status codes, shared by every generation route's non-streaming path.</summary>
 internal static class GenerationErrors
 {
-    public static IResult Map(Exception ex)
+    public static IResult Map(Exception ex) => Map(ex, ex.Message);
+
+    /// <summary>Maps <paramref name="ex"/> to its status, with <paramref name="message"/> as the body's text.</summary>
+    public static IResult Map(Exception ex, string message)
     {
         (int status, string type) = Classify(ex);
-        IResult problem = HartsyInferenceServiceExtensions.Problem(status, ex.Message, type);
+        IResult problem = HartsyInferenceServiceExtensions.Problem(status, message, type);
         return ex is QueueFullException or SchedulerQueueFullException ? WithRetryAfter(problem) : problem;
     }
 
