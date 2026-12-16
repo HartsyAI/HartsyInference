@@ -25,10 +25,8 @@ public static partial class KnobProfiles
         .With(EngineKnobs.Qwen4DeviceNgramRows, false)
         .With(EngineKnobs.HcGatedRows, false)
         .With(EngineKnobs.Qwen4StagePipeline, false)
-        // A split's 512- or 1,024-row passes and the F16 attention of all-visible passes; the tiled indexer scores are bit-identical but
-        // belong to the same series.
-        .With(EngineKnobs.Qwen4SplitPasses, false)
-        .With(EngineKnobs.Qwen4DensePaged, false)
+        // The tiled indexer scores are bit-identical but belong to the same series. (numerics.qwen4SplitPasses and numerics.qwen4DensePaged
+        // are off by default, so they need no pin.)
         .With(EngineKnobs.IndexerScoresTiled, false)
         .With(EngineKnobs.Qwen4StepGraph, false)
         // A follow-up turn prefills in other passes than a fresh one.

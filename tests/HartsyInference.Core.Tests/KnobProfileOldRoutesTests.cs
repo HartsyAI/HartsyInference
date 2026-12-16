@@ -43,6 +43,8 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.vkDisableCoopmat", "numerics.vkF16Gemm", "numerics.vkFlashCm2Prefill", "numerics.vkFlashDecodeSplit", "numerics.vkFp8",
         "numerics.vkInt8", "numerics.vkLlmGraph", "numerics.vkPushDescriptors", "numerics.vkSubmitPerOp", "numerics.vkTiledAttention",
         "numerics.w8a8", "numerics.wanF16", "numerics.wanSolverOrder", "numerics.xpartFastDecode",
+        // Qwen4 routes that are off by default (opt-in): at their default the old routes run, so the profile need not (and may not) pin them.
+        "numerics.qwen4DensePaged", "numerics.qwen4SplitPasses",
     };
 
     [Fact]
