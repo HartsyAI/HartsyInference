@@ -32,7 +32,7 @@ and `collect` summarizes them. **The campaign has not run as one gated run.** Po
 | CUDA kernels on tiny fixtures (parity, cached decode, packed Q8_0, numerics probe, the two-device split) | `gpu-lane` | No failure; no fact skipped for want of CUDA or of a second GPU |
 | TF32 off against on | `probe`, `compare` | Reported only |
 | Speed: engine prefill and decode against `llama-bench` on the same card | `probe`, `llama`, `api` | Reported only |
-| Image input: a one-pixel grey image with the mmproj beside the model (the catalog layout) | `cli`, `api` | The answer names the colour (grey or gray); a refusal fails the case |
+| Image input: a solid grey 64x64 image with the mmproj beside the model (the catalog layout) | `cli`, `api` | The answer names the colour (grey or gray); a refusal fails the case |
 | Full-precision reference (optional) | `hf-reference` | Gated: the engine's distance to the release against llama.cpp's |
 | Q8_0 quantization (optional) | `q8` | Gated like Q4_K_M |
 

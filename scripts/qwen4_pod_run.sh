@@ -764,7 +764,7 @@ PY
         "ignored" || failed=$((failed + 1))
     python3 -c 'import base64, sys; sys.path.insert(0, sys.argv[2]); import qwen4_api_check as a; open(sys.argv[1], "wb").write(base64.b64decode(a.pixel_png()))' \
         "${CLI_DIR}/pixel.png" "${REPO_ROOT}/scripts"
-    # The mmproj sits beside the model (the catalog layout), so the image is answered: the one grey pixel is named, a refusal fails.
+    # The mmproj sits beside the model (the catalog layout), so the image is answered: the solid grey image is named, a refusal fails.
     cli_case image_answer ok "gr[ae]y" -m qwen4exp --device cuda:0 --no-thinking --image "${CLI_DIR}/pixel.png" --max-tokens 32 \
         "What colour is this image? Answer in one word." || failed=$((failed + 1))
     if [[ "$(gpu_count)" -ge 2 ]]; then

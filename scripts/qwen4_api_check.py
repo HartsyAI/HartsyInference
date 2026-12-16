@@ -12,7 +12,7 @@ code is 1 when any check failed. Checks:
   effort         reasoning_effort "low" is accepted
   stream         stream true: at least two content deltas, a final [DONE], the deltas join to a non-empty reply
   concurrent     two requests at once both answer 200 (the server queues them; the default concurrency is 1)
-  image          a one-pixel grey image with a question about its colour: 200 and a reply that names grey or gray; a refusal or
+  image          a solid grey image with a question about its colour: 200 and a reply that names grey or gray; a refusal or
                  any other answer fails
   long-<n>       a prompt of about n tokens with a code word at its start: the reply holds the code word; prefill rate recorded
   soak           --soak short requests one after another: device memory after the last stays within --max-growth-mib of
@@ -34,11 +34,12 @@ import zlib
 
 
 def pixel_png():
-    """A valid 1x1 RGB PNG (mid grey), base64: enough for the server to see an image part."""
+    """A valid 64x64 RGB PNG of one mid grey, base64: big enough for the vision tower, so the answer can name the colour."""
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(b"\x00\x80\x80\x80")) + chunk(b"IEND", b""))
+    rows = (b"\x00" + b"\x80" * (64 * 3)) * 64
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
     return base64.b64encode(png).decode()
 
 
@@ -183,7 +184,7 @@ def check_concurrent(c, server, model):
 
 
 def check_image(c, server, model):
-    # The model has its vision tower (the mmproj sits beside the GGUF), so it answers about the image: the image is one grey pixel,
+    # The model has its vision tower (the mmproj sits beside the GGUF), so it answers about the image: the image is solid grey,
     # so the answer names the colour. A refusal, a wrong colour or an empty reply fails the check.
     body = {"model": model, "max_tokens": 32, "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": [
         {"type": "text", "text": "What colour is this image? Answer in one word."},
