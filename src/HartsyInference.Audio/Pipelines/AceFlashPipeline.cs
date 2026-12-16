@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
@@ -80,9 +81,12 @@ public sealed class AceFlashPipeline : IDisposable
     /// <param name="shift">Moves the flow stage's times towards noise when above 1.</param>
     /// <param name="wholeSong">Renders the latents in one piece instead of in windows, so that every moment sees the whole song. Its memory
     /// grows with the song.</param>
+    /// <param name="cleanup">What an optional cleanup takes out of the decoder's output before the loudness is set. The release has no such step,
+    /// so nothing by default.</param>
     /// <param name="progress">Gets the stage's name, what is done of it and how much it has; the language model may finish before its limit.</param>
     public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, int steps = AceFlashSolver.DefaultSteps, float shift = 1f,
-        bool wholeSong = false, Action<string, int, int>? progress = null, CancellationToken cancel = default)
+        bool wholeSong = false, AudioCleanupLevel cleanup = AudioCleanupLevel.Off,
+        Action<string, int, int>? progress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(request);
@@ -119,8 +123,18 @@ public sealed class AceFlashPipeline : IDisposable
 
         (float[] left, float[] right) = Stage(backend, _decoder.EnumerateWeights(), () =>
             _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decoder", done, chunks), cancel));
+        Report("audio decoder");
+        if (cleanup != AudioCleanupLevel.Off)
+        {
+            progress?.Invoke("cleanup", 0, 1);
+            AudioCleanupSettings settings = new() { Level = cleanup, PeriodSamples = AceFlashDecoder.SamplesPerFrame };
+            AudioCleanupResult cleaned = AudioCleanup.Apply([left, right], AceFlashDecoder.SampleRate, settings, cancel);
+            (left, right) = (cleaned.Channels[0], cleaned.Channels[1]);
+            progress?.Invoke("cleanup", 1, 1);
+            Report($"cleanup ({cleanup}), frame pattern {(cleaned.PatternRemoved ? "removed" : "not found")}");
+        }
         float gain = AceFlashMaster.Apply(left, right);
-        Report($"audio decoder, {left.Length / (double)AceFlashDecoder.SampleRate:0.0} s of audio, gain {gain:0.00}");
+        Report($"loudness, {left.Length / (double)AceFlashDecoder.SampleRate:0.0} s of audio, gain {gain:0.00}");
         return new AceFlashResult(left, right, song);
 
         Tensor Encode(AceFlashTextEncoder encoder, string text)

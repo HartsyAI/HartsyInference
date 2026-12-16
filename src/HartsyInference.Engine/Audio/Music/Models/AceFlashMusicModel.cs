@@ -1,5 +1,6 @@
 using System.Globalization;
 using HartsyInference.Audio.Cache;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
@@ -114,7 +115,7 @@ internal static class AceFlashMusicModel
     {
         AceFlashSongRequest song = BuildRequest(request);
         AceFlashResult result = pipeline.Generate(backend, song, request.InferSteps.Filled(), (float)request.Shift.Filled(), request.WholeSong,
-            (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}"), cancel);
+            AudioCleanupSettings.Parse(request.Cleanup), (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}"), cancel);
         Dictionary<string, string> meta = new(StringComparer.Ordinal)
         {
             ["attribution"] = AceFlashPipeline.Attribution,
