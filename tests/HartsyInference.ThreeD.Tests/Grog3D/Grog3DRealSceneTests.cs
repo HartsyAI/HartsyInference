@@ -184,7 +184,7 @@ public sealed class Grog3DRealSceneTests
 
         Note($"total {clock.Elapsed.TotalSeconds:F1} s; cells {result.GeometryCells}; confident points {result.ConfidentPoints}; raw mesh {result.Raw.VertexCount} v / {result.Raw.TriangleCount} t; mesh {result.Mesh.VertexCount} v / {result.Mesh.TriangleCount} t");
         PlyWriter.SaveMesh(Path.Combine(outFolder, "scene.ply"), result.Mesh);
-        GlbWriter.Save(Path.Combine(outFolder, "scene.glb"), result.Mesh);
+        File.WriteAllBytes(Path.Combine(outFolder, "scene.glb"), Grog3DGlb.Write(result.Mesh));
         Assert.True(result.Mesh.TriangleCount > 0);
     }
 }
