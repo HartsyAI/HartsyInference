@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Prompting;
+using HartsyInference.ModelAssets.Json;
 
 namespace HartsyInference.Engine.Features;
 
@@ -51,9 +52,9 @@ public static partial class LayoutPromptBuilder
             index++;
             (int ymin, int xmin, int ymax, int xmax) = NormalizedBox(part.X, part.Y, part.Width, part.Height);
             table.Append("{\"id\": ");
-            AppendJsonString(table, string.Create(CultureInfo.InvariantCulture, $"obj_{index}"));
+            PythonJson.WriteString(table, string.Create(CultureInfo.InvariantCulture, $"obj_{index}"));
             table.Append(CultureInfo.InvariantCulture, $", \"bbox\": [{ymin}, {xmin}, {ymax}, {xmax}], \"desc\": ");
-            AppendJsonString(table, PromptWeighting.Join(PromptWeighting.Parse(part.Prompt)).Trim());
+            PythonJson.WriteString(table, PromptWeighting.Join(PromptWeighting.Parse(part.Prompt)).Trim());
             table.Append('}');
         }
         if (index == 0)
@@ -168,14 +169,14 @@ public static partial class LayoutPromptBuilder
             }
             captions.Add(caption);
             items.Append(items.Length == 0 ? "" : ",").Append("{\"label\":\"object\",\"caption\":");
-            AppendJsonString(items, caption);
+            PythonJson.WriteString(items, caption);
             items.Append(CultureInfo.InvariantCulture, $",\"bbox\":[{ymin},{xmin},{ymax},{xmax}]}}");
         }
         string summary = parsed.GlobalPrompt.Trim();
         if (captions.Count == 0)
             return summary;
         StringBuilder layout = new StringBuilder("{\"summary\":{\"caption\":");
-        AppendJsonString(layout, summary.Length > 0 ? summary : string.Join("; ", captions));
+        PythonJson.WriteString(layout, summary.Length > 0 ? summary : string.Join("; ", captions));
         layout.Append("},\"items\":[").Append(items).Append("],\"bbox_coord_space\":\"abs_centralized\",\"bbox_format\":\"yxyx\"}");
         return layout.ToString();
     }
@@ -208,30 +209,4 @@ public static partial class LayoutPromptBuilder
     }
 
     private static int ToGrid(float value) => Math.Clamp((int)Math.Round((double)value * Grid, MidpointRounding.ToEven), 0, Grid);
-
-    /// <summary>Python <c>json.dumps</c> string escaping with <c>ensure_ascii=False</c>.</summary>
-    internal static void AppendJsonString(StringBuilder sb, string value)
-    {
-        sb.Append('"');
-        foreach (char c in value)
-        {
-            switch (c)
-            {
-                case '"': sb.Append("\\\""); break;
-                case '\\': sb.Append("\\\\"); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\r': sb.Append("\\r"); break;
-                case '\t': sb.Append("\\t"); break;
-                case '\b': sb.Append("\\b"); break;
-                case '\f': sb.Append("\\f"); break;
-                default:
-                    if (c < ' ')
-                        sb.Append(CultureInfo.InvariantCulture, $"\\u{(int)c:x4}");
-                    else
-                        sb.Append(c);
-                    break;
-            }
-        }
-        sb.Append('"');
-    }
 }

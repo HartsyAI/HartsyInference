@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.ModelAssets.Json;
 
 namespace HartsyInference.LLM.OutputParsing;
 
@@ -158,7 +159,7 @@ internal sealed class DsmlCallsParser
         StringBuilder head = new();
         if (_seen.Count > 1) head.Append(", ");
         head.Append('"');
-        PyJson.AppendEscaped(head, key);
+        PythonJson.AppendEscaped(head, key);
         head.Append("\": ");
         if (_stringValue) head.Append('"');
         EmitArgs(head.ToString(), sink);
@@ -193,7 +194,7 @@ internal sealed class DsmlCallsParser
             return;
         }
         StringBuilder escaped = new(value.Length + 8);
-        PyJson.AppendEscaped(escaped, value);
+        PythonJson.AppendEscaped(escaped, value);
         EmitArgs(escaped.ToString(), sink);
     }
 

@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Ssm;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -52,7 +53,7 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
         string tokenizerPath = Path.Combine(directory, "tokenizer.json");
         if (!File.Exists(head) || !File.Exists(tokenizerPath) || !File.Exists(configPath))
         {
-            string[] architectures = File.Exists(configPath) ? ReadArchitectures(File.ReadAllText(configPath)) : [];
+            string[] architectures = File.Exists(configPath) ? HfCheckpointDirectory.ReadArchitectures(File.ReadAllText(configPath)) : [];
             throw new HartsyInferenceException($"'{directory}' is not a Clef release (needs config.json, joint_head.safetensors and tokenizer.json); its architecture is '{string.Join(", ", architectures)}', which no decision backend serves.");
         }
         List<SafeTensorsLoader> loaders = [];
@@ -105,6 +106,7 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
     /// <summary>Answers a <c>/v1/systemone</c> request body with the matching response body.</summary>
     public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancel.ThrowIfCancellationRequested();
         using JsonDocument doc = JsonDocument.Parse(requestJson);
         JsonElement request = doc.RootElement;
@@ -166,17 +168,20 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
         Qwen35HfConfig backboneConfig, ClefJointHeadConfig headConfig, GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders)
     {
         Qwen35Model trunk = Qwen35Model.FromHuggingFace(backbone, backboneConfig, maxLength);
-        ClefJointHead jointHead = new(headConfig);
-        jointHead.LoadWeights(head);
-        return new ClefDecisionPipeline(trunk, jointHead, new ClefRecordEncoder(tokenizer), backbone["lm_head.weight"],
-            backboneConfig.HiddenSize, maxLength, loaders);
-    }
-
-    private static string[] ReadArchitectures(string configJson)
-    {
-        using JsonDocument doc = JsonDocument.Parse(configJson);
-        return doc.RootElement.TryGetProperty("architectures", out JsonElement arch) && arch.ValueKind == JsonValueKind.Array
-            ? [.. arch.EnumerateArray().Where(static a => a.ValueKind == JsonValueKind.String).Select(static a => a.GetString()!)] : [];
+        ClefJointHead? jointHead = null;
+        try
+        {
+            jointHead = new ClefJointHead(headConfig);
+            jointHead.LoadWeights(head);
+            return new ClefDecisionPipeline(trunk, jointHead, new ClefRecordEncoder(tokenizer), backbone["lm_head.weight"],
+                backboneConfig.HiddenSize, maxLength, loaders);
+        }
+        catch
+        {
+            jointHead?.Dispose();
+            trunk.Dispose();
+            throw;
+        }
     }
 
     private float[] OutputRow(int token)

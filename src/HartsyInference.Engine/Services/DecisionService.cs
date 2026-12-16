@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Text.Json;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Core.Backends;
@@ -61,7 +60,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
     private static IDecisionPipeline Load(string dir, IBackend backend)
     {
         string configPath = Path.Combine(dir, "config.json");
-        string[] architectures = File.Exists(configPath) ? ReadArchitectures(File.ReadAllText(configPath)) : [];
+        string[] architectures = File.Exists(configPath) ? HfCheckpointDirectory.ReadArchitectures(File.ReadAllText(configPath)) : [];
         if (architectures.Contains(NemotronDecisionConfig.Architecture, StringComparer.Ordinal))
         {
             // The host widens NVFP4 groups and per-tensor FP8 weights to F16. A device that can hold an NVFP4 group packed keeps it packed and unpacks it per GEMM to the
@@ -71,12 +70,5 @@ public sealed class DecisionService : IDecisionService, IDisposable
             return NemotronDecisionPipeline.Open(dir, options);
         }
         return ClefDecisionPipeline.Open(dir);
-    }
-
-    private static string[] ReadArchitectures(string configJson)
-    {
-        using JsonDocument doc = JsonDocument.Parse(configJson);
-        return doc.RootElement.TryGetProperty("architectures", out JsonElement arch) && arch.ValueKind == JsonValueKind.Array
-            ? [.. arch.EnumerateArray().Where(static a => a.ValueKind == JsonValueKind.String).Select(static a => a.GetString()!)] : [];
     }
 }

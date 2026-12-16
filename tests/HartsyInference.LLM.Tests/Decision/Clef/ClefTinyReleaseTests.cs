@@ -40,7 +40,13 @@ public sealed class ClefTinyReleaseTests : IDisposable
         WriteRelease(_directory);
     }
 
-    public void Dispose() => Directory.Delete(_directory, recursive: true);
+    public void Dispose()
+    {
+        if (Directory.Exists(_directory))
+        {
+            Directory.Delete(_directory, recursive: true);
+        }
+    }
 
     [Fact]
     public void Create_AnswersAsRecordedBeforeTheRefactor()
@@ -49,7 +55,7 @@ public sealed class ClefTinyReleaseTests : IDisposable
 
         string answer = DecideThroughCreate(_directory);
 
-        Assert.Equal(expected, answer);
+        AssertAnswers(expected, answer);
     }
 
     [Fact]
@@ -61,7 +67,47 @@ public sealed class ClefTinyReleaseTests : IDisposable
 
         string answer = pipeline.Decide(backend, Request);
 
-        Assert.Equal(expected, answer);
+        AssertAnswers(expected, answer);
+    }
+
+    /// <summary>The same weights split over two shards, with a vision tensor the backbone filter must drop and the two joint-head scales
+    /// stored as BF16 (1.5 and 2.0 are exact there), so Open's shard merge, key filter and dtype conversion all run.</summary>
+    [Fact]
+    public void Open_TwoShardsAnExtraTensorAndBf16Scales_AnswerAsRecorded()
+    {
+        string expected = File.ReadAllText(Path.Combine(FixtureDir, "clef_tiny_answers.json")).Trim();
+        string split = Path.Combine(_directory, "split");
+        Directory.CreateDirectory(split);
+        WriteRelease(split, splitAndExtend: true);
+        Assert.Equal(2, Directory.GetFiles(split, "model-*.safetensors").Length);
+        using CpuBackend backend = new();
+        using ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(split);
+
+        string answer = pipeline.Decide(backend, Request);
+
+        AssertAnswers(expected, answer);
+    }
+
+    [Fact]
+    public void Open_WithACorruptHeadConfig_ThrowsAndLeavesNoFileOpen()
+    {
+        File.WriteAllText(Path.Combine(_directory, "joint_head_config.json"), "{\"hidden_size\": 64, \"width\":");
+
+        Assert.ThrowsAny<JsonException>(() => ClefDecisionPipeline.Open(_directory));
+
+        // The shards and the head were mapped before the config was read; deleting the folder fails on Windows while any is still mapped.
+        Directory.Delete(_directory, recursive: true);
+        Assert.False(Directory.Exists(_directory));
+    }
+
+    [Fact]
+    public void Decide_AfterDispose_Throws()
+    {
+        using CpuBackend backend = new();
+        ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(_directory);
+        pipeline.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => pipeline.Decide(backend, Request));
     }
 
     [Fact]
@@ -115,6 +161,46 @@ public sealed class ClefTinyReleaseTests : IDisposable
         ClefEncodedRecord record = new ClefRecordEncoder(tokenizer).Encode(request.RootElement);
 
         Assert.Equal(expected, RecordJson(record));
+    }
+
+    /// <summary>Text and integers must match exactly; the probabilities, scores and confidences are written rounded to four places, so
+    /// each may differ by one unit of the last place.</summary>
+    private static void AssertAnswers(string expected, string actual)
+    {
+        using JsonDocument want = JsonDocument.Parse(expected), got = JsonDocument.Parse(actual);
+        AssertSame(want.RootElement, got.RootElement, "$");
+    }
+
+    private static void AssertSame(JsonElement want, JsonElement got, string path)
+    {
+        Assert.True(want.ValueKind == got.ValueKind, $"{path}: {want.ValueKind} != {got.ValueKind}");
+        switch (want.ValueKind)
+        {
+            case JsonValueKind.Object:
+                Assert.Equal(want.EnumerateObject().Select(static p => p.Name), got.EnumerateObject().Select(static p => p.Name));
+                foreach (JsonProperty p in want.EnumerateObject())
+                {
+                    AssertSame(p.Value, got.GetProperty(p.Name), path + "." + p.Name);
+                }
+                break;
+            case JsonValueKind.Array:
+                Assert.Equal(want.GetArrayLength(), got.GetArrayLength());
+                for (int i = 0; i < want.GetArrayLength(); i++)
+                {
+                    AssertSame(want[i], got[i], $"{path}[{i}]");
+                }
+                break;
+            case JsonValueKind.Number when want.TryGetInt64(out long wantInt) && got.TryGetInt64(out long gotInt) && path.StartsWith("$.usage", StringComparison.Ordinal):
+                Assert.True(wantInt == gotInt, $"{path}: {gotInt} != {wantInt}");
+                break;
+            case JsonValueKind.Number:
+                double delta = Math.Abs(want.GetDouble() - got.GetDouble());
+                Assert.True(delta <= 1e-4 + 1e-12, $"{path}: {got.GetDouble()} vs {want.GetDouble()}");
+                break;
+            default:
+                Assert.Equal(want.GetRawText(), got.GetRawText());
+                break;
+        }
     }
 
     private static string RecordJson(ClefEncodedRecord record)
@@ -174,7 +260,9 @@ public sealed class ClefTinyReleaseTests : IDisposable
         return pipeline.Decide(backend, Request);
     }
 
-    private static void WriteRelease(string dir)
+    /// <summary>Writes the release into <paramref name="dir"/>; <paramref name="splitAndExtend"/> spreads the trunk over two shards, adds a
+    /// vision tensor and stores the two exactly representable joint-head scales as BF16, leaving every value the model reads unchanged.</summary>
+    private static void WriteRelease(string dir, bool splitAndExtend = false)
     {
         JsonObject config = JsonNode.Parse(File.ReadAllText(Path.Combine(FixtureDir, "qwen35_tiny_config.json")))!.AsObject();
         config["text_config"]!["vocab_size"] = Vocab;
@@ -205,7 +293,19 @@ public sealed class ClefTinyReleaseTests : IDisposable
             }
             trunk["model.language_model.embed_tokens.weight"] = Random(rng, 0.4, Vocab, Hidden);
             trunk["lm_head.weight"] = Random(rng, 0.4, Vocab, Hidden);
-            SafeTensorsWriter.Save(Path.Combine(dir, "model-00001-of-00001.safetensors"), trunk);
+            if (splitAndExtend)
+            {
+                trunk["model.visual.patch_embed.proj.weight"] = Random(new Random(99), 0.4, 8, 8);
+                Dictionary<string, Tensor> first = trunk.Where(static kv => kv.Key.Contains(".layers.", StringComparison.Ordinal)
+                    && int.Parse(kv.Key.Split('.')[3], System.Globalization.CultureInfo.InvariantCulture) < 4).ToDictionary(StringComparer.Ordinal);
+                Dictionary<string, Tensor> second = trunk.Where(kv => !first.ContainsKey(kv.Key)).ToDictionary(StringComparer.Ordinal);
+                SafeTensorsWriter.Save(Path.Combine(dir, "model-00001-of-00002.safetensors"), first);
+                SafeTensorsWriter.Save(Path.Combine(dir, "model-00002-of-00002.safetensors"), second);
+            }
+            else
+            {
+                SafeTensorsWriter.Save(Path.Combine(dir, "model-00001-of-00001.safetensors"), trunk);
+            }
         }
         finally
         {
@@ -215,6 +315,15 @@ public sealed class ClefTinyReleaseTests : IDisposable
         Dictionary<string, Tensor> head = JointHead(new Random(5678));
         try
         {
+            if (splitAndExtend)
+            {
+                foreach (string scale in new[] { "prior_logit_scale", "joint_logit_scale" })
+                {
+                    Tensor f32 = head[scale];
+                    head[scale] = f32.CastTo(DType.BF16);
+                    f32.Dispose();
+                }
+            }
             SafeTensorsWriter.Save(Path.Combine(dir, "joint_head.safetensors"), head);
         }
         finally

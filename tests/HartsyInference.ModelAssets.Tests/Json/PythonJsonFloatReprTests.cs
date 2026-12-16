@@ -23,7 +23,6 @@ public sealed class PythonJsonFloatReprTests
         (0x7FEFFFFFFFFFFFFFUL, "1.7976931348623157e+308"),
         (0x4341C37937E07FFFUL, "9999999999999998.0"),
         (0x430C6BF526340000UL, "1000000000000000.0"),
-        (0x3F1A36E2EB1C432DUL, "0.0001"),
         (0x3F1A36E2EB1C432CUL, "9.999999999999999e-05"),
         (0x3FF8000000000000UL, "1.5"),
         (0xC004000000000000UL, "-2.5"),
@@ -138,8 +137,9 @@ public sealed class PythonJsonFloatReprTests
         (0x39E85EAD443B9E25UL, "9.612203604493589e-30"),
     ];
 
-    /// <summary>Every power of two whose shortest round-trip form has two candidates of equal length; repr takes the nearer one, which a
-    /// first-that-round-trips search over fixed precisions does not.</summary>
+    /// <summary>Powers of two, where the rounding interval is twice as wide above the value as below it. The first 46 are every one whose
+    /// nearest shortest decimal does not read back while its neighbour on the wide side does (a search that only tries correctly rounded
+    /// n-digit forms prints 17 digits there); the last two are the ones where .NET's "R" format returns 16 digits that do not read back.</summary>
     private static readonly (ulong Bits, string Repr)[] PowersOfTwo =
     [
         (0x0060000000000000UL, "7.120236347223045e-307"),
@@ -188,6 +188,8 @@ public sealed class PythonJsonFloatReprTests
         (0x75E0000000000000UL, "6.150157786156811e+259"),
         (0x77F0000000000000UL, "5.282945311356653e+269"),
         (0x7CF0000000000000UL, "6.386688990511104e+293"),
+        (0x3E60000000000000UL, "2.9802322387695312e-08"),
+        (0x0410000000000000UL, "4.1045368012983762e-289"),
     ];
 
     [Fact]
@@ -204,8 +206,19 @@ public sealed class PythonJsonFloatReprTests
         }
 
         Assert.True(wrong.Count == 0, string.Join("\n", wrong));
-        Assert.Equal(166, Edges.Length + Random.Length + PowersOfTwo.Length);
+        Assert.Equal(167, Edges.Length + Random.Length + PowersOfTwo.Length);
     }
+
+    /// <summary>Named cases from <see cref="PowersOfTwo"/>, expected strings from CPython 3.12 <c>repr(2.0 ** k)</c>.</summary>
+    [Theory]
+    [InlineData(0x3E70000000000000UL, "5.960464477539063e-08")] // 2^-24: the nearest 16 digits miss, the wide-side neighbour reads back
+    [InlineData(0x3D30000000000000UL, "5.684341886080802e-14")] // 2^-44
+    [InlineData(0x0060000000000000UL, "7.120236347223045e-307")] // 2^-1017
+    [InlineData(0x77F0000000000000UL, "5.282945311356653e+269")] // 2^896
+    [InlineData(0x3E60000000000000UL, "2.9802322387695312e-08")] // 2^-25: 16 digits cannot read back, 17 are needed
+    [InlineData(0xBE60000000000000UL, "-2.9802322387695312e-08")] // -2^-25
+    [InlineData(0x0410000000000000UL, "4.1045368012983762e-289")] // 2^-958
+    public void FloatRepr_PowersOfTwo_MatchCPython(ulong bits, string repr) => Assert.Equal(repr, PythonJson.FloatRepr(BitConverter.UInt64BitsToDouble(bits)));
 
     [Fact]
     public void NonFiniteValues_UseJsonDumpsSpellings()

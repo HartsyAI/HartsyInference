@@ -11,9 +11,6 @@ namespace HartsyInference.LLM.Decision;
 /// which Clef requests are answered.</remarks>
 internal static class SystemOneRequest
 {
-    /// <summary>The attention layout this runtime reads: each question gets its own sequence of the shared state plus that question.</summary>
-    internal const string OwnQuestionLayout = "state_sees_own_question";
-
     /// <summary>Checks the envelope and returns the questions in request order. <paramref name="state"/> is the request's <c>state</c> value.</summary>
     /// <exception cref="ArgumentException">The request is malformed.</exception>
     /// <exception cref="NotSupportedException">The request asks for an attention layout this runtime does not read.</exception>
@@ -25,12 +22,12 @@ internal static class SystemOneRequest
         {
             throw new ArgumentException("A decision request must contain state and questions");
         }
-        CheckEnvelope(request);
+        CheckEnvelope(request, limits.AttentionLayout);
         PythonJson.RejectDuplicateKeys(request);
         return ParseQuestions(questions, limits);
     }
 
-    private static void CheckEnvelope(JsonElement request)
+    private static void CheckEnvelope(JsonElement request, string attentionLayout)
     {
         foreach (JsonProperty p in request.EnumerateObject())
         {
@@ -47,8 +44,8 @@ internal static class SystemOneRequest
                     foreach (JsonProperty k in p.Value.EnumerateObject())
                     {
                         if (k.Name != "decision_attention_layout") throw new ArgumentException($"Unsupported read_kwargs field '{k.Name}'");
-                        if (k.Value.ValueKind != JsonValueKind.String || k.Value.GetString() != OwnQuestionLayout)
-                            throw new NotSupportedException($"decision_attention_layout {k.Value} is not supported: this runtime reads {OwnQuestionLayout} only.");
+                        if (k.Value.ValueKind != JsonValueKind.String || k.Value.GetString() != attentionLayout)
+                            throw new NotSupportedException($"decision_attention_layout {k.Value} is not supported: this runtime reads {attentionLayout} only.");
                     }
                     break;
                 default:

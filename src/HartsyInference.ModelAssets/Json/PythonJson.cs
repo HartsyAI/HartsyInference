@@ -11,13 +11,21 @@ namespace HartsyInference.ModelAssets.Json;
 /// default <c>", "</c> and <c>": "</c> separators in source order (<see cref="Dumps(JsonElement)"/>).</summary>
 public static class PythonJson
 {
-    /// <summary>Parses <paramref name="text"/>; false when Python's decoder would raise <c>JSONDecodeError</c>.</summary>
+    /// <summary>Most arrays and objects <see cref="TryParse"/> nests, counted together: 256 nested brackets parse, 257 do not.</summary>
+    /// <remarks>The parser recurses per level and reads user prompts, so without a cap a prompt of many <c>[</c> overflows the stack. Python's
+    /// own decoder goes deeper (its recursion limit is about 1000); a prompt past 256 levels is read as plain text here.</remarks>
+    public const int MaxDepth = 256;
+
+    private static readonly Comparer<string> ByCodePoint = Comparer<string>.Create(CompareCodePoints);
+
+    /// <summary>Parses <paramref name="text"/>; false when Python's decoder would raise <c>JSONDecodeError</c>, or when arrays and objects nest
+    /// deeper than <see cref="MaxDepth"/>.</summary>
     public static bool TryParse(string text, out object? value)
     {
         int position = 0;
         value = null;
         SkipWhitespace(text, ref position);
-        if (!TryParseValue(text, ref position, out object? parsed))
+        if (!TryParseValue(text, ref position, out object? parsed, 0))
             return false;
         SkipWhitespace(text, ref position);
         if (position != text.Length)
@@ -63,6 +71,22 @@ public static class PythonJson
         if (FindDuplicate(value, path, out string? key)) throw new ArgumentException($"{string.Join(string.Empty, path)} names the key '{key}' twice; a JSON object must not repeat a key");
     }
 
+    /// <summary>Orders two strings by Unicode code point, as Python compares <c>str</c> (and <c>sort_keys</c> sorts): a surrogate pair is
+    /// one code point above U+FFFF, where ordinal UTF-16 order puts it below U+E000; a lone surrogate stays its own code point.</summary>
+    public static int CompareCodePoints(string? a, string? b)
+    {
+        if (a is null || b is null)
+            return a is null ? (b is null ? 0 : -1) : 1;
+        int i = 0, j = 0;
+        while (i < a.Length && j < b.Length)
+        {
+            int x = CodePointAt(a, ref i), y = CodePointAt(b, ref j);
+            if (x != y)
+                return x < y ? -1 : 1;
+        }
+        return (i < a.Length ? 1 : 0) - (j < b.Length ? 1 : 0);
+    }
+
     /// <summary>Python's <c>repr(float)</c>, with <c>json.dumps</c>'s spellings for the non-finite values.</summary>
     public static string FloatRepr(double value)
     {
@@ -75,21 +99,7 @@ public static class PythonJson
         if (value == 0)
             return double.IsNegative(value) ? "-0.0" : "0.0";
 
-        string shortest = Math.Abs(value).ToString("R", CultureInfo.InvariantCulture);
-        int exponentAt = shortest.IndexOfAny(['E', 'e']);
-        int exponent = exponentAt < 0 ? 0 : int.Parse(shortest.AsSpan(exponentAt + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-        string mantissa = exponentAt < 0 ? shortest : shortest[..exponentAt];
-        int pointAt = mantissa.IndexOf('.');
-        string digits = pointAt < 0 ? mantissa : mantissa.Remove(pointAt, 1);
-        int decimalPoint = (pointAt < 0 ? mantissa.Length : pointAt) + exponent;
-        int leading = 0;
-        while (leading < digits.Length - 1 && digits[leading] == '0')
-            leading++;
-        digits = digits[leading..].TrimEnd('0');
-        decimalPoint -= leading;
-        if (digits.Length == 0)
-            digits = "0";
-
+        ShortestDigits(Math.Abs(value), out string digits, out int decimalPoint);
         StringBuilder text = new();
         if (value < 0)
             text.Append('-');
@@ -115,6 +125,51 @@ public static class PythonJson
             text.Append(digits, 0, decimalPoint).Append('.').Append(digits, decimalPoint, digits.Length - decimalPoint);
         }
         return text.ToString();
+    }
+
+    /// <summary>The fewest significant digits that read back as <paramref name="value"/> (positive, finite) and, of those, the ones nearest to
+    /// it, as CPython's <c>repr</c> picks them; <paramref name="decimalPoint"/> is where the point sits relative to the first digit.</summary>
+    /// <remarks>Not the "R" format: on some powers of two it returns 16 digits that do not read back (2^-25). A correctly rounded
+    /// n-digit form alone is not enough either: next to a power of two the rounding interval is lopsided, so the nearest n-digit
+    /// decimal can miss while its neighbour on the wide side reads back.</remarks>
+    private static void ShortestDigits(double value, out string digits, out int decimalPoint)
+    {
+        for (int n = 1; n <= 17; n++)
+        {
+            string rounded = value.ToString("E" + (n - 1).ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+            int exponentAt = rounded.IndexOf('E');
+            long mantissa = long.Parse(rounded.AsSpan(0, exponentAt).ToString().Replace(".", string.Empty), CultureInfo.InvariantCulture);
+            int lastDigitExponent = int.Parse(rounded.AsSpan(exponentAt + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) - (n - 1);
+            double back = double.Parse(rounded, CultureInfo.InvariantCulture);
+            if (back == value)
+            {
+                Normalize(mantissa, lastDigitExponent, out digits, out decimalPoint);
+                return;
+            }
+            long other = back > value ? mantissa - 1 : mantissa + 1;
+            string candidate = other.ToString(CultureInfo.InvariantCulture) + "E" + lastDigitExponent.ToString(CultureInfo.InvariantCulture);
+            if (other > 0 && double.Parse(candidate, CultureInfo.InvariantCulture) == value)
+            {
+                Normalize(other, lastDigitExponent, out digits, out decimalPoint);
+                return;
+            }
+        }
+        throw new InvalidOperationException($"No 17-digit form reads back as {value:R}.");
+    }
+
+    private static int CodePointAt(string s, ref int index)
+    {
+        char c = s[index++];
+        if (char.IsHighSurrogate(c) && index < s.Length && char.IsLowSurrogate(s[index]))
+            return char.ConvertToUtf32(c, s[index++]);
+        return c;
+    }
+
+    private static void Normalize(long mantissa, int lastDigitExponent, out string digits, out int decimalPoint)
+    {
+        string all = mantissa.ToString(CultureInfo.InvariantCulture);
+        decimalPoint = all.Length + lastDigitExponent;
+        digits = all.TrimEnd('0');
     }
 
     private static void Write(StringBuilder builder, object? value)
@@ -171,7 +226,7 @@ public static class PythonJson
                 List<JsonProperty> props = [.. value.EnumerateObject()];
                 if (sortKeys)
                 {
-                    props.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                    props = [.. props.OrderBy(static p => p.Name, ByCodePoint)];
                 }
                 sb.Append('{');
                 for (int i = 0; i < props.Count; i++)
@@ -263,15 +318,27 @@ public static class PythonJson
     {
         if (raw.AsSpan().IndexOfAny('.', 'e', 'E') < 0)
         {
-            return raw;
+            // Python reads the literal -0 as the int 0.
+            return raw == "-0" ? "0" : raw;
         }
         return FloatRepr(double.Parse(raw, CultureInfo.InvariantCulture));
     }
 
-    /// <summary>Writes <paramref name="text"/> as a JSON string literal, escaping what Python escapes.</summary>
-    public static void WriteString(StringBuilder builder, string text)
+    /// <summary>Writes <paramref name="text"/> as a JSON string literal, escaping what Python escapes with <c>ensure_ascii=False</c>.</summary>
+    public static void WriteString(StringBuilder builder, string text) => WriteString(builder, text, ensureAscii: false);
+
+    /// <summary>Writes <paramref name="text"/> as a JSON string literal; with <paramref name="ensureAscii"/> every UTF-16 unit from DEL up is
+    /// written as <c>\uXXXX</c>, as <c>json.dumps(ensure_ascii=True)</c> does.</summary>
+    public static void WriteString(StringBuilder builder, string text, bool ensureAscii)
     {
         builder.Append('"');
+        AppendEscaped(builder, text, ensureAscii);
+        builder.Append('"');
+    }
+
+    /// <summary>Appends the body of a JSON string literal (no quotes); per character, so a string may be written in pieces.</summary>
+    public static void AppendEscaped(StringBuilder builder, string text, bool ensureAscii = false)
+    {
         foreach (char c in text)
         {
             switch (c)
@@ -284,14 +351,13 @@ public static class PythonJson
                 case '\b': builder.Append("\\b"); break;
                 case '\f': builder.Append("\\f"); break;
                 default:
-                    if (c < 0x20)
+                    if (c < 0x20 || (ensureAscii && c >= 0x7F))
                         builder.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
                     else
                         builder.Append(c);
                     break;
             }
         }
-        builder.Append('"');
     }
 
     private static void SkipWhitespace(string text, ref int position)
@@ -300,7 +366,7 @@ public static class PythonJson
             position++;
     }
 
-    private static bool TryParseValue(string text, ref int position, out object? value)
+    private static bool TryParseValue(string text, ref int position, out object? value, int depth)
     {
         value = null;
         if (position >= text.Length)
@@ -314,9 +380,9 @@ public static class PythonJson
                 value = parsedString;
                 return true;
             case '{':
-                return TryParseObject(text, ref position, out value);
+                return depth < MaxDepth && TryParseObject(text, ref position, out value, depth + 1);
             case '[':
-                return TryParseArray(text, ref position, out value);
+                return depth < MaxDepth && TryParseArray(text, ref position, out value, depth + 1);
             case 'n':
                 return TryLiteral(text, ref position, "null", null, out value);
             case 't':
@@ -440,7 +506,7 @@ public static class PythonJson
         return false;
     }
 
-    private static bool TryParseArray(string text, ref int position, out object? value)
+    private static bool TryParseArray(string text, ref int position, out object? value, int depth)
     {
         value = null;
         List<object?> list = [];
@@ -455,7 +521,7 @@ public static class PythonJson
         while (true)
         {
             SkipWhitespace(text, ref i);
-            if (!TryParseValue(text, ref i, out object? item))
+            if (!TryParseValue(text, ref i, out object? item, depth))
                 return false;
             list.Add(item);
             SkipWhitespace(text, ref i);
@@ -474,7 +540,7 @@ public static class PythonJson
         }
     }
 
-    private static bool TryParseObject(string text, ref int position, out object? value)
+    private static bool TryParseObject(string text, ref int position, out object? value, int depth)
     {
         value = null;
         PyDict dict = new();
@@ -496,7 +562,7 @@ public static class PythonJson
                 return false;
             i++;
             SkipWhitespace(text, ref i);
-            if (!TryParseValue(text, ref i, out object? item))
+            if (!TryParseValue(text, ref i, out object? item, depth))
                 return false;
             dict.Set(key!, item);
             SkipWhitespace(text, ref i);

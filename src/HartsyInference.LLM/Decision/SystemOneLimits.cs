@@ -12,6 +12,9 @@ internal sealed record SystemOneLimits
     /// <summary>The two boolean options in score order.</summary>
     public required string[] NoulOptions { get; init; }
 
+    /// <summary>The only <c>read_kwargs.decision_attention_layout</c> a request may name.</summary>
+    public required string AttentionLayout { get; init; }
+
     /// <summary>Most options each question type (<c>choice</c>, <c>score</c>, <c>noul</c>) allows.</summary>
     public required IReadOnlyDictionary<string, int> MaxOptions { get; init; }
 }
