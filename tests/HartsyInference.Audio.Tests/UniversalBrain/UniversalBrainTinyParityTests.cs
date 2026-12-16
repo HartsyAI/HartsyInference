@@ -50,6 +50,16 @@ public sealed class UniversalBrainTinyParityTests(ITestOutputHelper output)
         CompareWithUpstream(backend, 2e-3, encodeTwice: true);
     }
 
+    /// <summary>The CUDA stages again inside <see cref="ExactGemmScope"/> (plain F32 matrix multiplies, no TF32): shows whether the CUDA numbers of the test above come from TF32.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void EveryStage_OnCudaUnderExactGemm_MatchTheUpstreamModules()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        using ExactGemmScope exact = new(backend);
+        CompareWithUpstream(backend, 2e-3, encodeTwice: false);
+    }
+
     private void CompareWithUpstream(IBackend backend, double bound, bool encodeTwice)
     {
         using CheckpointSource source = CheckpointSource.Open(Reference, new CheckpointOpenOptions());
