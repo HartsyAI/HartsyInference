@@ -7,8 +7,13 @@ namespace HartsyInference.LLM.Tests.Parity;
 public sealed class CudaFactAttribute : FactAttribute
 {
     /// <param name="devices">CUDA devices the test needs.</param>
-    public CudaFactAttribute(int devices = 1)
+    /// <param name="refusedAllocations">The test needs the driver to refuse an allocation past the free device memory. A Windows (WDDM)
+    /// driver can place it in host memory instead (the RTX 3060 here did, with 1 MiB free), so such a test is skipped there.</param>
+    public CudaFactAttribute(int devices = 1, bool refusedAllocations = false)
     {
-        Skip = DeviceProbe.CudaSkipReason(devices);
+        Skip = DeviceProbe.CudaSkipReason(devices)
+            ?? (refusedAllocations && OperatingSystem.IsWindows()
+                ? "Needs a driver that refuses an allocation past the free device memory; a Windows (WDDM) driver may page it to the host."
+                : null);
     }
 }

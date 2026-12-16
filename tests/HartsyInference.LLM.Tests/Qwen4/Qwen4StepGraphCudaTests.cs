@@ -301,7 +301,7 @@ public sealed class Qwen4StepGraphCudaTests
     // trimmed and the device is filled with ballast. The capture that follows records its own allocations and runs out of real device memory
     // (at its instantiation or first launch); that step runs eagerly with the eager steps' bits and counts no refused capture. Once the
     // ballast goes and the back-off ends, a segment captures and replays again.
-    [CudaFact]
+    [CudaFact(refusedAllocations: true)]
     public void GraphSteps_UnderARealMemorySqueeze_RunEagerly_AndCaptureAgainAfterIt()
     {
         bool[] layers = [true, true, true, false];
