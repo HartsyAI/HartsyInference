@@ -17,6 +17,11 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
 {
     private const float Tolerance = 4e-3f;
 
+    /// <summary>The block row's module; on an SM 8.0 card with it built the row must load, so a load failure fails rather than skips.</summary>
+    internal const string PtxFile = "flash_attn_paged_prefill_f16.ptx";
+
+    private const string NotLoaded = PtxFile + " is built and the card is SM 8.0 or newer, but the block row did not load.";
+
     public static TheoryData<int, int, int, int, int, int> Shapes => new()
     {
         // sequences, heads, kv heads, head dim, page size, pages per line
@@ -29,16 +34,12 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
         { 33, 4, 4, 128, 8, 9 },       // group 1, a one-row last block
     };
 
-    [CudaTheory]
+    [CudaKernelTheory(PtxFile)]
     [MemberData(nameof(Shapes))]
     public void TheBlockRowMatchesTheHostReferenceAndThePerRowRow(int sequences, int heads, int kvHeads, int dim, int pageSize, int line)
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        if (!backend.PagedPrefillServedForTest(dim, heads / kvHeads))
-        {
-            output.WriteLine("SKIPPED: this device or PTX file does not serve the block row.");
-            return;
-        }
+        Assert.True(backend.PagedPrefillServedForTest(dim, heads / kvHeads), NotLoaded);
         int pool = 3 * line + 8;
         Random random = new(5);
         using Tensor keys = Filled(new TensorShape(1, kvHeads, pool * pageSize, dim), random);
@@ -98,15 +99,11 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
 
     /// <summary>The row takes only what it can: a call that does not state distinct pages, names an LSE, has fewer than 16 sequences, an F16
     /// or BF16 cache or a group of more than 8 query heads stays on F.10.</summary>
-    [CudaFact]
+    [CudaKernelFact(PtxFile)]
     public void ACallItCannotTakeStaysOnThePerRowRow()
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        if (!backend.PagedPrefillServedForTest(256, 8))
-        {
-            output.WriteLine("SKIPPED: this device or PTX file does not serve the block row at head dim 256, group 8; the bound was not checked.");
-            return;
-        }
+        Assert.True(backend.PagedPrefillServedForTest(256, 8), NotLoaded);
         Random random = new(3);
         using Tensor keys = Filled(new TensorShape(1, 2, 256, 256), random);
         using Tensor query = Filled(new TensorShape(32, 16, 1, 256), random);
@@ -149,15 +146,11 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
     /// <summary>The union kernel's admission bound holds on the device: at the most pages it admits, the kernel launches (its static shared
     /// memory, that block's 16-byte alignment and the page bitmap within the default per-block limit) and lists the block's pages; one
     /// page more is refused, and a cache that large plans to F.10 while one at the bound plans to F.11.</summary>
-    [CudaFact]
+    [CudaKernelFact(PtxFile)]
     public void TheUnionKernelLaunchesAtTheMostPagesItAdmits_AndABiggerCacheStaysOnThePerRowRow()
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        if (!backend.PagedPrefillServedForTest(256, 8))
-        {
-            output.WriteLine("SKIPPED: this device or PTX file does not serve the block row at head dim 256, group 8; the bound was not checked.");
-            return;
-        }
+        Assert.True(backend.PagedPrefillServedForTest(256, 8), NotLoaded);
         const int pageSize = 4;
         (int most, bool nextRefused, int[] listed) = backend.PagedUnionEdgeForTest(pageSize);
         output.WriteLine($"the union kernel admits {most:N0} pages ({most * pageSize:N0} tokens at page size {pageSize})");

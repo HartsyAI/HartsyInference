@@ -43,6 +43,50 @@ public sealed class Qwen4StagePipelineTests
         foreach (string fixture in new[] { "tiny", "tiny_ple", "tiny_sparse" }) AssertPipelineIsExact(fixture, first, second);
     }
 
+    /// <summary>A failure on the second stage's thread in pass 1: the call throws that failure (not an aggregate), the first stage's thread
+    /// is done with it, the state is faulted, and a new state on the same model gives the serial rows bit for bit.</summary>
+    [Fact]
+    public void TwoCpuStages_AFailureOnTheSecondStage_FaultsTheState_AndTheModelStaysUsable()
+    {
+        using IBackend first = new CpuBackend();
+        using IBackend second = new CpuBackend();
+        (Qwen4Model model, int[] ids, int prompt) = Load("tiny_ple", first, second);
+        using (model)
+        {
+            (float[] serial, _) = Run(model, ids, prompt, pipeline: false);
+            int firstStageAfterFailure = -1;
+            bool failed = false;
+            model.PassHookForTest = (pass, stage) =>
+            {
+                if (stage == 1 && pass == 1)
+                {
+                    failed = true;
+                    throw new InvalidOperationException("injected stage-2 failure");
+                }
+                if (stage == 0 && Volatile.Read(ref failed)) firstStageAfterFailure = pass;
+            };
+            try
+            {
+                KnobStore.Set(EngineKnobs.Qwen4StagePipeline, true);
+                using Qwen4DecodeState st = model.NewState();
+                InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => model.Advance(st, ids[..prompt], null));
+                Assert.Equal("injected stage-2 failure", ex.Message);
+                Assert.True(st.Faulted);
+                Assert.Throws<InvalidOperationException>(() => model.Advance(st, [ids[prompt]], null));
+                // The first stage stops at the pass after the failure is seen; it never runs on past it.
+                Assert.True(firstStageAfterFailure <= 2, $"the first stage ran pass {firstStageAfterFailure} after the failure");
+            }
+            finally
+            {
+                model.PassHookForTest = null;
+                KnobStore.Clear(EngineKnobs.Qwen4StagePipeline);
+            }
+            (float[] after, long passes) = Run(model, ids, prompt, pipeline: true);
+            Assert.True(passes > 1);
+            Assert.Equal(serial, after);
+        }
+    }
+
     /// <summary>A cancel during pass 1 on the second stage: the call stops at the next pass boundary with a cancellation, the state is
     /// faulted, and a new state on the same model gives the serial rows bit for bit. A cancel before the first pass changes nothing.</summary>
     [Fact]
@@ -83,6 +127,53 @@ public sealed class Qwen4StagePipelineTests
             }
             (float[] after, _) = Run(model, ids, prompt, pipeline: true);
             Assert.Equal(serial, after);
+        }
+    }
+
+    /// <summary>Both stages under an expert offload each (a host cache for two experts, misses on the F32 host runner): the pipelined passes
+    /// equal the serial ones bit for bit and leave the same offload stats, since each stage's offload sees its own calls in the same order.</summary>
+    [Fact]
+    public void TwoCpuStages_UnderExpertOffload_PipelinedPasses_EqualTheSerialPasses()
+    {
+        (float[] serial, MoeOffloadStats[] serialStats, long serialPasses) = RunOffloaded(pipeline: false);
+        (float[] piped, MoeOffloadStats[] pipedStats, long pipedPasses) = RunOffloaded(pipeline: true);
+        Assert.Equal(0, serialPasses);
+        Assert.True(pipedPasses > 1);
+        Assert.Equal(serial, piped);
+        Assert.Equal(serialStats, pipedStats);
+        Assert.True(pipedStats[0].HostRows > 0 && pipedStats[1].HostRows > 0, "a stage ran no expert on its host runner");
+    }
+
+    private static (float[] Hidden, MoeOffloadStats[] Stats, long Pipelined) RunOffloaded(bool pipeline)
+    {
+        string dir = Path.Combine(Root, "tiny", "model");
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        int layers = cfg.NumLayers, split = layers / 2;
+        int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(Path.Combine(Root, "tiny")));
+        using IBackend stage0 = new CpuBackend();
+        using IBackend stage1 = new CpuBackend();
+        using Qwen4Model model = Qwen4Model.Load(dir, new LlmPlacement([new LlmStage(stage0, 0, split), new LlmStage(stage1, split, layers)]),
+            new Qwen4LoadOptions { ResidentWeights = true, OffloadedStages = [true, true] });
+        model.MaxPassRows = 7;
+        long expertBytes = 3L * cfg.MoeIntermediateSize * cfg.HiddenSize * sizeof(float);
+        MoeExpertOffload[] offloads = new MoeExpertOffload[2];
+        try
+        {
+            for (int s = 0; s < 2; s++)
+            {
+                MoeExpertOffload? offload = null;
+                Qwen4ShardedTrunkTests.F32HostRunner runner = new(() => offload!, cfg.HiddenSize, cfg.MoeIntermediateSize);
+                offload = new MoeExpertOffload(new HostExpertCache(2 * expertBytes), runner, new DecayedLfuHysteresisPolicy(0.999, 0.25))
+                    { StreamRowThreshold = 1 << 20 };
+                offloads[s] = offload;
+                offload.Seed(model.AttachStageExpertOffload(offload, s == 0 ? 0 : split, s == 0 ? split : layers), 1);
+            }
+            (float[] hidden, long passes) = Run(model, ids, ids.Length - 3, pipeline);
+            return (hidden, [offloads[0].Stats, offloads[1].Stats], passes);
+        }
+        finally
+        {
+            foreach (MoeExpertOffload? offload in offloads) offload?.Dispose();
         }
     }
 
