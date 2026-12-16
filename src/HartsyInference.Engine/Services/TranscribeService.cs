@@ -68,7 +68,7 @@ public sealed class TranscribeService : ITranscribeService
                 string? timedText = null;
                 if (timed)
                 {
-                    (string Text, IReadOnlyList<SttSegment> Segments)? decoded = runner.TranscribeTimedWithText(backend, audio, request);
+                    (string? Text, IReadOnlyList<SttSegment> Segments)? decoded = runner.TranscribeTimedWithText(backend, audio, request, ct);
                     segments = decoded?.Segments;
                     timedText = decoded?.Text;
                     WarnIfUntimed(repo, segments, request);
@@ -76,9 +76,9 @@ public sealed class TranscribeService : ITranscribeService
                 ct.ThrowIfCancellationRequested();
 
                 // A timestamped decode already produced the text (the model's own, which the spans may not spell back); re-running the plain decode would double the cost.
-                text = !string.IsNullOrEmpty(timedText) ? timedText
-                    : segments is { Count: > 0 } ? SttSegment.Join(segments)
-                    : runner.Transcribe(backend, audio, request, ct);
+                // The model's own text is used as it is, silence (empty) included: a decode that returned a result is not decoded again.
+                text = timedText
+                    ?? (segments is { Count: > 0 } ? SttSegment.Join(segments) : runner.Transcribe(backend, audio, request, ct));
             }
             ct.ThrowIfCancellationRequested();
             Logs.Verbose($"[Audio][STT] Transcribed {seconds:0.0}s in {windows.Count} window(s) "

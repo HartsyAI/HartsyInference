@@ -125,8 +125,8 @@ internal static class SttCatalog
             {
                 TranscribeCancellable = (backend, audio, request, token) => RunCohere(pipeline, backend, audio, request, token),
                 WeightSource = pipeline.EnumerateWeights,
-                TimedWithText = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request),
-                Timed = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request).Segments,
+                TimedWithText = (backend, audio, request, token) => TimedCohere(pipeline, backend, audio, request, token),
+                Timed = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request, CancellationToken.None).Segments,
             };
         },
     };
@@ -158,12 +158,13 @@ internal static class SttCatalog
     /// text when it has one (only for a request for word timestamps: a diarization-only request decodes the audio). The words carry their own leading space
     /// (none for Chinese and Japanese, which are written without) and any punctuation of their own; the transcript text comes back beside them, because a word
     /// the alignment could not time has no span. Known text that cannot be aligned is refused with the reason, not replaced by a fresh decode.</summary>
-    private static (string Text, IReadOnlyList<SttSegment> Segments) TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request)
+    private static (string Text, IReadOnlyList<SttSegment> Segments) TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request,
+        CancellationToken cancel)
     {
         CheckCohereRequest(audio, request);
         string? language = CohereLanguage(request.Language);
         string? known = request.WordTimestamps && !string.IsNullOrWhiteSpace(request.AlignText) ? request.AlignText.Trim() : null;
-        CohereAsrTranscript transcript = pipeline.TranscribeWithWords(backend, audio, language, text: known);
+        CohereAsrTranscript transcript = pipeline.TranscribeWithWords(backend, audio, language, text: known, cancel: cancel);
         if (known is not null && transcript.Unaligned.Count > 0)
         {
             throw new InvalidOperationException(

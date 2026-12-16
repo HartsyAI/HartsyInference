@@ -129,41 +129,41 @@ public sealed class CohereAsrAlignmentHead : IDisposable
         backend.Linear(projected, states, _encoderProjection, _encoderProjectionBias);
         ReadOnlySpan<float> projectedValues = projected.AsReadOnlySpan<float>();
         Tensor x = new(channelsFirst(width), DType.F32);
-        Span<float> xValues = x.AsSpan<float>();
-        xValues.Clear();
-        for (int t = 0; t < frames; t++)
-        {
-            int frame = t / factor;
-            if (frame >= encoderFrames)
-            {
-                continue;
-            }
-            int sub = t % factor;
-            for (int c = 0; c < width; c++)
-            {
-                xValues[c * frames + t] = projectedValues[frame * width + c] + _subframe[sub * width + c];
-            }
-        }
-
-        // The mel features through a width-5 convolution, added.
-        using Tensor melChannels = new(channelsFirst(_config.MelBins), DType.F32);
-        Span<float> melValues = melChannels.AsSpan<float>();
-        ReadOnlySpan<float> features = mel.AsReadOnlySpan<float>();
-        for (int t = 0; t < frames; t++)
-        {
-            for (int m = 0; m < _config.MelBins; m++)
-            {
-                melValues[m * frames + t] = features[t * _config.MelBins + m];
-            }
-        }
-        using (Tensor melOut = new(channelsFirst(width), DType.F32))
-        {
-            backend.Conv1d(melOut, melChannels, _melProjection, _melProjectionBias, stride: 1, padLeft: MelKernel / 2, padRight: MelKernel / 2, dilation: 1, groups: 1);
-            x = Residual(backend, x, melOut);
-        }
-
         try
         {
+            Span<float> xValues = x.AsSpan<float>();
+            xValues.Clear();
+            for (int t = 0; t < frames; t++)
+            {
+                int frame = t / factor;
+                if (frame >= encoderFrames)
+                {
+                    continue;
+                }
+                int sub = t % factor;
+                for (int c = 0; c < width; c++)
+                {
+                    xValues[c * frames + t] = projectedValues[frame * width + c] + _subframe[sub * width + c];
+                }
+            }
+
+            // The mel features through a width-5 convolution, added.
+            using Tensor melChannels = new(channelsFirst(_config.MelBins), DType.F32);
+            Span<float> melValues = melChannels.AsSpan<float>();
+            ReadOnlySpan<float> features = mel.AsReadOnlySpan<float>();
+            for (int t = 0; t < frames; t++)
+            {
+                for (int m = 0; m < _config.MelBins; m++)
+                {
+                    melValues[m * frames + t] = features[t * _config.MelBins + m];
+                }
+            }
+            using (Tensor melOut = new(channelsFirst(width), DType.F32))
+            {
+                backend.Conv1d(melOut, melChannels, _melProjection, _melProjectionBias, stride: 1, padLeft: MelKernel / 2, padRight: MelKernel / 2, dilation: 1, groups: 1);
+                x = Residual(backend, x, melOut);
+            }
+
             foreach (BoundaryBlock block in _blocks)
             {
                 using Tensor normed = new(channelsFirst(width), DType.F32);
@@ -199,7 +199,15 @@ public sealed class CohereAsrAlignmentHead : IDisposable
     private static Tensor Residual(IBackend backend, Tensor x, Tensor delta)
     {
         Tensor sum = new(x.Shape, DType.F32);
-        backend.Add(sum, x, delta);
+        try
+        {
+            backend.Add(sum, x, delta);
+        }
+        catch
+        {
+            sum.Dispose();
+            throw;
+        }
         x.Dispose();
         return sum;
     }

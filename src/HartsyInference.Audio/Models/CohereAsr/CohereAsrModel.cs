@@ -179,6 +179,10 @@ public sealed class CohereAsrModel : IDisposable
             ReadOnlySpan<float> chunk = audio[start..end];
             if (chunk.Length < 2 * CohereAsrConfig.HopLength)
             {
+                // Too short to decode, but it still takes its frames: the processor shifts each chunk's word times by the summed frame counts of the chunks
+                // before it (attention-mask sums x 10 ms), so the times of the later chunks stay where the processor puts them.
+                using Tensor skipped = _features.Compute(chunk);
+                offset += skipped.Shape[0] * 0.01;
                 continue;
             }
             cancel.ThrowIfCancellationRequested();
@@ -212,6 +216,7 @@ public sealed class CohereAsrModel : IDisposable
                         errors.Add(aligned.Error);
                     }
                 }
+                // As the processor does: the next chunk starts after the frames of this one, not at its sample position.
                 offset += frames * 0.01;
             }
             finally

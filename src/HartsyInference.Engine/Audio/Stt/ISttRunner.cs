@@ -18,11 +18,13 @@ internal interface ISttRunner : IDisposable
     IReadOnlyList<SttSegment>? TranscribeTimed(IBackend backend, float[] audioMono, AudioRequest request);
 
     /// <summary>Transcribes into timestamped spans together with the transcript text itself, for a model whose spans cannot spell the text back (punctuation,
-    /// spaces and words the alignment could not time are not in them). The default joins the spans.</summary>
-    (string Text, IReadOnlyList<SttSegment> Segments)? TranscribeTimedWithText(IBackend backend, float[] audioMono, AudioRequest request)
+    /// spaces and words the alignment could not time are not in them). The text is the model's own, empty for silence; it is null when the runner has none
+    /// (the default: the spans joined, or null when there are none, so the caller decodes plainly as it always did). Stops at the next safe point when
+    /// <paramref name="cancel"/> fires; a runner with no such point ignores it, as <see cref="Transcribe(IBackend, float[], AudioRequest, CancellationToken)"/> does.</summary>
+    (string? Text, IReadOnlyList<SttSegment> Segments)? TranscribeTimedWithText(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel = default)
     {
         IReadOnlyList<SttSegment>? segments = TranscribeTimed(backend, audioMono, request);
-        return segments is null ? null : (SttSegment.Join(segments), segments);
+        return segments is null ? null : (segments.Count > 0 ? SttSegment.Join(segments) : null, segments);
     }
 
     /// <summary>Longest audio one call decodes whole, in seconds; null means the model handles any length itself.</summary>

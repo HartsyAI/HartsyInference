@@ -100,7 +100,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
                 segments = windows.Count > 1
                     ? LongFormTranscription.Transcribe(_runner, _backend, audio, _inputSampleRate, windows, timed,
                         timed: true, Closing).Segments
-                    : _runner.TranscribeTimed(_backend, audio, timed);
+                    : _runner.TranscribeTimedWithText(_backend, audio, timed, Closing)?.Segments;
             }
             catch (OperationCanceledException) when (Closing.IsCancellationRequested)
             {
