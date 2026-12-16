@@ -39,6 +39,44 @@ public sealed class PromptUpsamplingStageTests
     [Trait("Category", "GpuIntegration")]
     public Task OnCuda_APipelineAnotherRequestHolds_KeepsItsDeviceMemory() => WithEngine("cuda", HoldsItsPipeline);
 
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public async Task OnCuda_AHeldPipelineSurvivesAnIdleOneBeingReleased()
+    {
+        if (RecipeRegistry.Resolve(Family) is null)
+            RecipeRegistry.Register(Probe);
+        Probe.Built.Clear();
+        Probe.KeptWereDisposed.Clear();
+        string idleFile = Path.Combine(Path.GetTempPath(), $"{Family}-idle-{Guid.NewGuid():N}.safetensors");
+        string heldFile = Path.Combine(Path.GetTempPath(), $"{Family}-held-{Guid.NewGuid():N}.safetensors");
+        await File.WriteAllBytesAsync(idleFile, []);
+        await File.WriteAllBytesAsync(heldFile, []);
+        try
+        {
+            using InferenceEngine engine = new("cuda");
+            ModelSpec idle = new() { Requested = Family, Modality = Modality.Image, LocalPath = idleFile };
+            ModelSpec held = new() { Requested = Family, Modality = Modality.Image, LocalPath = heldFile };
+            // The idle one is built and its lease released; the held one is built keeping the idle one cached, so both are in the cache.
+            engine.GetOrConstructRecipeLeased(idle).Lease.Dispose();
+            LeasedRecipe leased = engine.GetOrConstructRecipeLeased(held, alsoKeepPath: idleFile);
+            using IDisposable lease = leased.Lease;
+            ProbePipeline heldPipeline = (ProbePipeline)leased.Pipeline;
+            heldPipeline.Prepare();
+            // The stage's order of work: idle pipelines are released, then the upsampler's sweep runs.
+            engine.GenerateWithIdlePipelinesReleased(() =>
+            {
+                engine.Backend.FreeActivations();
+                return true;
+            }, CancellationToken.None);
+            Assert.Equal((float)ProbePipeline.Value, heldPipeline.ReadKept());
+        }
+        finally
+        {
+            File.Delete(idleFile);
+            File.Delete(heldFile);
+        }
+    }
+
     private static async Task HoldsItsPipeline(InferenceEngine engine, ModelSpec spec)
     {
         LeasedRecipe held = engine.GetOrConstructRecipeLeased(spec);
@@ -144,10 +182,14 @@ public sealed class PromptUpsamplingStageTests
             return new ImageResult { Rgb = rgb, Width = settings.Width, Height = settings.Height, Seed = 0 };
         }
 
+        /// <summary>The kept value, read back from the device or from the host copy.</summary>
+        public float ReadKept() => _kept!.AsReadOnlySpan<float>()[0];
+
         public void Dispose()
         {
             Disposed = true;
             _kept?.Dispose();
+            backend.FreeActivations();
         }
     }
 }

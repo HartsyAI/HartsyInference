@@ -53,7 +53,7 @@ public sealed class Flux3PromptUpsamplerTests
     [Fact]
     public void PresencePenalty_IsSubtractedOncePerToken()
     {
-        SamplerChain sampler = SamplerChain.FromSteps([new PresencePenaltyStep(1.5f)], greedy: true, seed: 0);
+        SamplerChain sampler = SamplerChain.FromSteps([new CountPenaltyStep(1.5f, 0f)], greedy: true, seed: 0);
         List<int> history = [];
         float[] logits = [3f, 2f, 1.8f];
         Assert.Equal(0, sampler.Next((float[])logits.Clone(), history));
@@ -65,7 +65,7 @@ public sealed class Flux3PromptUpsamplerTests
         Assert.Equal(0, sampler.Next([3.4f, 2f, 1.8f], history));
 
         // Edits use no penalty: a written token keeps its lead.
-        Assert.Equal(0, SamplerChain.FromSteps([new PresencePenaltyStep(0f)], greedy: true, seed: 0).Next((float[])logits.Clone(), history));
+        Assert.Equal(0, SamplerChain.FromSteps([new CountPenaltyStep(0f, 0f)], greedy: true, seed: 0).Next((float[])logits.Clone(), history));
     }
 
     /// <summary><c>hartsy pull</c> puts the upsampler where <see cref="PromptUpsamplingStage.DefaultName"/> reads it.</summary>

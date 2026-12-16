@@ -258,7 +258,7 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
     private VisionGeneration Write(IBackend backend, int[] ids, IReadOnlyList<Tensor> imageTokens, IReadOnlyList<MRopeImageGrid> grids, int maxTokens,
         float presencePenalty, CancellationToken cancel)
     {
-        SamplerChain sampler = SamplerChain.FromSteps([new PresencePenaltyStep(presencePenalty)], greedy: true, seed: 0);
+        SamplerChain sampler = SamplerChain.FromSteps([new CountPenaltyStep(presencePenalty, 0f)], greedy: true, seed: 0);
         backend.PreloadWeights(_model.EnumerateWeights());
         try
         {
