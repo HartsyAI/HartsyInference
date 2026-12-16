@@ -30,7 +30,8 @@ public sealed class Qwen4PassSizeTests(Xunit.Abstractions.ITestOutputHelper outp
 
     /// <summary>On CUDA, what a retried pass does to the rows: one pass of 96 rows against passes of 48 and of 32 (whole 16-row blocks), on
     /// the device selection route. The hidden rows within <see cref="CudaRowBound"/> of the largest value, and every row's next-token argmax
-    /// the same. The bound comes from measured runs (the PR records them).</summary>
+    /// the same. The bound was fixed before the first run that held it: wide enough for F32 rounding carried through the tiny
+    /// checkpoints' few layers, and orders of magnitude under what a wrong carried state gives; the measured differences are in the PR.</summary>
     [Trait("Category", "GpuIntegration")]
     [CudaTheory]
     [InlineData("tiny_ple")]
