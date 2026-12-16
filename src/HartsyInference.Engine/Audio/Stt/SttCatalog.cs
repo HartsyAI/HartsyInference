@@ -25,6 +25,8 @@ internal static class SttCatalog
         ["kyutaistt"] = Kyutai,
         ["whisperstreaming"] = WhisperStreaming,
         ["sheetsage2"] = SheetSage2,
+        ["coheretranscribe"] = CohereTranscribe,
+        ["cohere"] = CohereTranscribe,
     };
 
     /// <summary>Resolves a catalog id to its descriptor, or throws naming what is available.</summary>
@@ -88,6 +90,46 @@ internal static class SttCatalog
             }
         },
     };
+
+    /// <summary>Cohere Transcribe 2 — a 48-layer Conformer encoder and an 8-layer decoder over 14 languages, Apache-2.0. <c>coheretranscribe</c> is the 2B model and
+    /// <c>coheretranscribe:nano</c> the small one; a full repo id or a local folder passes through. The request's language is a code of the 14 the model was
+    /// trained on, and an empty one (or <c>auto</c>) lets the model name the language itself. Clips past one 35-second window are split at their quietest
+    /// points inside the model, not by the shared long-form planner, because that is how the reference splits them and the chunks must match it.</summary>
+    internal static SttModelDescriptor CohereTranscribe { get; } = new SttModelDescriptor
+    {
+        ResolveRepo = ResolveCohereRepo,
+        ResolveFiles = (variant, _) =>
+        {
+            string repo = ResolveCohereRepo(variant);
+            return Task.FromResult<IReadOnlyList<AudioModelFile>>(CohereAsrPipeline.IsPinned(repo) ? CohereAsrPipeline.ModelFiles(repo) : []);
+        },
+        LoadAsync = async (repo, cancel) =>
+        {
+            CohereAsrPipeline pipeline = Directory.Exists(repo)
+                ? CohereAsrPipeline.FromFolder(repo)
+                : await CohereAsrPipeline.LoadAsync(repo, cancel).ConfigureAwait(false);
+            return new SttRunner((backend, audio, request) =>
+                pipeline.Transcribe(backend, audio, CohereLanguage(request.Language)), pipeline)
+            {
+                WeightSource = pipeline.EnumerateWeights,
+            };
+        },
+    };
+
+    /// <summary>Cohere Transcribe variant → repo: the nano for <c>nano</c>, a full repo id or an existing folder as given, else the 2B model.</summary>
+    private static string ResolveCohereRepo(string variant)
+    {
+        string id = (variant ?? string.Empty).Trim();
+        if (id.Contains('/', StringComparison.Ordinal) || id.Contains('\\', StringComparison.Ordinal) || Directory.Exists(id))
+        {
+            return id;
+        }
+        return id.Contains("nano", StringComparison.OrdinalIgnoreCase) ? CohereAsrPipeline.NanoRepo : CohereAsrPipeline.FullRepo;
+    }
+
+    /// <summary>The request's language as the model's prompt wants it: a code, or null for detection (empty or <c>auto</c>).</summary>
+    private static string? CohereLanguage(string? language) =>
+        string.IsNullOrWhiteSpace(language) || language.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase) ? null : language.Trim();
 
     /// <summary>OpenAI Whisper. Honors the request's language and translate task on the multilingual checkpoints; the English-only <c>*.en</c> releases (<c>whisper:small.en</c> etc.) have no slot for either and ignore them.</summary>
     internal static SttModelDescriptor Whisper { get; } = new SttModelDescriptor

@@ -2235,6 +2235,18 @@ public static class ModelCatalog
             E("moonshine", stt, "Moonshine", "encoder-decoder", ok, cli: true),
             new CatalogEntry
             {
+                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B / nano)", Architecture = "Conformer encoder + decoder", Status = ok,
+                // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
+                // Word timestamps and language detection are a later part of the series, so the entry transcribes text only for now.
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "CohereLabs/cohere-transcribe-2.0", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe", Role = "encoder-decoder", Sha256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30" },
+                    new() { Repo = "CohereLabs/cohere-transcribe-2.0-nano", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe/nano", Role = "encoder-decoder (nano)", Sha256 = "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14" },
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "distilwhisper", Modality = stt, DisplayName = "distil-whisper", Architecture = "encoder-decoder (distilled)", Status = ok,
                 // Bare `-m distilwhisper` resolves to distil-large-v3.5 (same shape as v3 — the .5 is a
                 // longer-trained release), recognized by WhisperPipeline.InferConfig since 2026-07-24.
