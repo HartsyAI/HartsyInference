@@ -13,3 +13,6 @@ src/**/*-HEADER-*.txt text eol=lf
 
 # Compiled kernel PTX is generated from Kernels/; GitHub collapses it in diffs.
 src/HartsyInference.Cuda/Ptx/*.ptx linguist-generated=true
+
+# The container build scripts run under bash on Linux and Git Bash; CRLF breaks them.
+tools/nvcc-container/*.sh text eol=lf
