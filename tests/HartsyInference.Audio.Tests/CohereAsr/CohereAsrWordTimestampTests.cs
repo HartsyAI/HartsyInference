@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Audio.Models.CohereAsr;
@@ -30,6 +31,8 @@ public sealed class CohereAsrWordTimestampTests(ITestOutputHelper output)
         using CohereAsrModel model = CohereAsrModel.Load(folder);
         using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
 
+        int counted = 0;
+        double plain = 0, withBoundary = 0, ctcAlone = 0, decodeWithWords = 0;
         int cjkWords = 0, cjkOff = 0, decodedMismatch = 0, words = 0, textMismatch = 0, boundaryMismatch = 0, ctcMismatch = 0, clips = 0, clipsWithError = 0;
         double worst = 0;
         foreach (JsonElement sample in samples.RootElement.GetProperty("samples").EnumerateArray())
@@ -40,12 +43,32 @@ public sealed class CohereAsrWordTimestampTests(ITestOutputHelper output)
             JsonElement verbatim = sample.GetProperty("outputs").GetProperty("verbatim");
             // The transcript decides the words; the full model must produce the repo's transcript, the nano's may differ, so the nano aligns the repo's text.
             string text = verbatim.GetProperty("transcript").GetString()!;
+            // Times of the same clip three ways, to say what the timestamps cost: the plain decode, and the heads alone on the known text (the word timestamp
+            // head with and without the boundary head). Every call here runs the encoder once; the first clip warms the kernels and is not counted.
+            Stopwatch clock = Stopwatch.StartNew();
+            _ = model.Transcribe(backend, audio, language);
+            double plainSeconds = clock.Elapsed.TotalSeconds;
+            clock.Restart();
             CohereAsrTranscript refined = model.TranscribeWithWords(backend, audio, language, text: text);
+            double refinedSeconds = clock.Elapsed.TotalSeconds;
+            clock.Restart();
             CohereAsrTranscript ctcOnly = model.TranscribeWithWords(backend, audio, language, text: text, refineWithBoundaryHead: false);
+            double ctcSeconds = clock.Elapsed.TotalSeconds;
+            if (counted++ > 0)
+            {
+                plain += plainSeconds;
+                withBoundary += refinedSeconds;
+                ctcAlone += ctcSeconds;
+            }
             if (full)
             {
                 // The whole path, decoding included: the same text and the same words as aligning the repo's transcript.
+                clock.Restart();
                 CohereAsrTranscript decoded = model.TranscribeWithWords(backend, audio, language);
+                if (counted > 1)
+                {
+                    decodeWithWords += clock.Elapsed.TotalSeconds;
+                }
                 if (decoded.Text != text || decoded.Words.Count != refined.Words.Count)
                 {
                     decodedMismatch++;
@@ -94,6 +117,8 @@ public sealed class CohereAsrWordTimestampTests(ITestOutputHelper output)
                 }
             }
         }
+        output.WriteLine($"timing over {counted - 1} clips (the first is a warm-up): plain decode {plain:0.0} s; decode and words (word timestamp and boundary heads) {decodeWithWords:0.0} s; "
+            + $"heads alone on known text: {withBoundary:0.0} s with the boundary head, {ctcAlone:0.0} s without");
         output.WriteLine($"{clips} clips, {words} words: {textMismatch} text mismatches, {boundaryMismatch} boundary-head times off by a frame or more (worst {worst:0.00} s), {ctcMismatch} CTC-only times off, {clipsWithError} clips with an alignment error; {cjkWords} Japanese/Chinese words with extra out-of-vocabulary characters compared by position, {cjkOff} of them off by a frame or more ({(full ? "2B" : "nano")}).");
         if (full)
         {

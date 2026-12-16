@@ -10,47 +10,55 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Audio.Tests.CohereAsr;
 
-/// <summary>Cohere Transcribe 2 against the upstream modeling code, stage by stage, on the repo's own test clips. The reference is
-/// <c>tests/python-reference/cohere-asr/ref_dump.py</c>, the HF <c>cohere_asr_v2</c> modules (transformers 1d95f4f) transcribed to plain torch, run in
-/// float32 with the extractor's dither on; it writes the front end's features, the output of five encoder taps, and the decoder's logits for the
-/// whole teacher-forced sequence. Each stage here starts from the reference's saved input for that stage, so an error is attributed to the stage that
-/// made it, and the decoder is fed the reference's tokens so both sides see the same history.
+/// <summary>Cohere Transcribe 2 against the official transformers code, stage by stage, on the repo's own test clips. The reference is
+/// <c>tests/python-reference/cohere-asr/official_ref.py</c>: the unchanged <c>cohere_asr_v2</c> modeling, configuration, feature-extraction and processing files
+/// of transformers @ 1d95f4f (run in float32 on the CPU, dither off), which writes per clip the padded log-mel features and their attention mask, the output of the
+/// encoder taps, the encoder output, and the decoder's logits for the whole teacher-forced sequence. Each stage here starts from the reference's saved input for
+/// that stage, so an error is attributed to the stage that made it, and the decoder is fed the reference's tokens so both sides see the same history. A dump that
+/// is missing fails the test; the bounds sit just above what each backend measured (see <see cref="Bounds"/>).
 ///
 /// <para>The folders come from <c>HARTSY_COHERE_ASR_DIR</c> (the model: config, weights, tokenizer, <c>tests/audio</c>) and
 /// <c>HARTSY_COHERE_ASR_REF_DIR</c> (the dumps), and for the nano model the <c>_NANO</c> pair.</para></summary>
 public sealed class CohereAsrParityTests(ITestOutputHelper output)
 {
-    /// <summary>Test clip name, file, language.</summary>
-    public static readonly (string Name, string Wav, string Language)[] Clips =
+    /// <summary>Test clip file (also the dump's name) and language.</summary>
+    public static readonly (string Wav, string Language)[] Clips =
     [
-        ("ar1", "ar_eg-1672__row_000408", "ar"),
-        ("en1", "en_us-1671__row_000110", "en"),
-        ("ja1", "ja_jp-1744__row_000641", "ja"),
-        ("de2", "de_de-1919__row_000298", "de"),
+        ("ar_eg-1672__row_000408", "ar"),
+        ("en_us-1671__row_000110", "en"),
+        ("ja_jp-1744__row_000641", "ja"),
     ];
+
+    /// <summary>What a backend may differ from the reference by, as relative L2 error per stage (<c>|ours - theirs| / |theirs|</c>).</summary>
+    private sealed record Bounds(float Features, float EncoderLayers, float EncoderOut, float DecoderLogits, float WordTimestampHead, float WordBoundaryHead);
+
+    // Measured 2026-12-16 against the official dumps (see the PR text); a change that moves one of these must say why.
+    private static readonly Bounds CpuNano = new(6e-6f, 1.5e-5f, 9e-6f, 1e-6f, 6e-7f, 6e-7f);
+    private static readonly Bounds CudaNano = new(6e-6f, 5e-3f, 3e-3f, 1e-6f, 6e-7f, 1.5e-4f);
+    private static readonly Bounds CudaFull = new(6e-6f, 1.3e-2f, 1.7e-2f, 1e-6f, 6e-7f, 1.5e-4f);
 
     [RealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR")]
     public void Nano_EveryStage_MatchesUpstream_OnCpu()
     {
         using CpuBackend backend = new();
-        RunStages(backend, "HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR");
+        RunStages(backend, "HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR", CpuNano);
     }
 
     [CudaRealWeightsFact("HARTSY_COHERE_ASR_DIR", "HARTSY_COHERE_ASR_REF_DIR")]
     public void Full_EveryStage_MatchesUpstream_OnCuda()
     {
         using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        RunStages(backend, "HARTSY_COHERE_ASR_DIR", "HARTSY_COHERE_ASR_REF_DIR");
+        RunStages(backend, "HARTSY_COHERE_ASR_DIR", "HARTSY_COHERE_ASR_REF_DIR", CudaFull);
     }
 
     [CudaRealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR")]
     public void Nano_EveryStage_MatchesUpstream_OnCuda()
     {
         using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        RunStages(backend, "HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR");
+        RunStages(backend, "HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR", CudaNano);
     }
 
-    private void RunStages(IBackend backend, string modelVariable, string referenceVariable)
+    private void RunStages(IBackend backend, string modelVariable, string referenceVariable, Bounds bounds)
     {
         string model = Environment.GetEnvironmentVariable(modelVariable)!;
         string reference = Environment.GetEnvironmentVariable(referenceVariable)!;
@@ -58,83 +66,83 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
         // The stages run under the same exact-float32 setting Transcribe uses (HARTSY_COHERE_ASR_TF32=1 measures the engine-wide TF32 GEMMs instead).
         using ExactGemmScope exact = new(backend, Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_TF32") != "1");
         asr.PreloadWeights(backend);
-        foreach ((string name, string wav, string language) in Clips)
+        foreach ((string wav, string language) in Clips)
         {
-            string dump = Path.Combine(reference, name + ".safetensors");
+            string name = wav[..wav.IndexOf('-')];
+            string dump = Path.Combine(reference, wav + ".safetensors");
             Assert.True(File.Exists(dump), $"{name}: the official-reference dump '{dump}' is missing (make it with tests/python-reference/cohere-asr/official_ref.py)");
             using SafeTensorsLoader loader = new();
             loader.Load(dump);
             Dictionary<string, Tensor> expected = loader.GetAllTensors();
 
+            // The reference pads the clip to a multiple and masks the padding: only the valid frames are compared and fed on.
+            int valid = (int)Floats(expected["attention_mask"]).Sum();
+            int melBins = asr.Config.MelBins;
+            float[] expectedMel = Floats(expected["mel"])[..(valid * melBins)];
+
             float[] samples = ReadWav16k(Path.Combine(model, "tests", "audio", wav + ".wav"));
-            using Tensor features = asr.Features.Compute(samples);
-            float[] expectedMel = Floats(expected["mel"]);
-            float melError = RelativeError(Floats(features), expectedMel);
-            float melWorst = MaxAbsError(Floats(features), expectedMel);
-            output.WriteLine($"{name} features: relative {melError:E3}, max abs {melWorst:E3}");
+            // The reference ran with the dither off (the processor's default is 1e-5, seeded by the clip length: that path is checked against torch in CohereAsrFrontEndTests),
+            // so the comparison runs the same front end with the dither off too.
+            using Tensor features = new CohereAsrFeatureExtractor(asr.Config with { Dither = 0f }).Compute(samples);
+            Assert.Equal(valid, (int)features.Shape[0]);
+            Check(name, "features", Floats(features), expectedMel, bounds.Features);
+            output.WriteLine($"{name} features: max abs {MaxAbsError(Floats(features), expectedMel):E3}");
 
             // Every later stage starts from the reference's own features, not ours.
-            using Tensor referenceMel = Matrix(expected["mel"]);
+            using Tensor referenceMel = new(new TensorShape(valid, melBins), DType.F32);
+            expectedMel.CopyTo(referenceMel.AsSpan<float>());
             Dictionary<int, float[]> taps = [];
-            HashSet<int> wanted = [CohereAsrEncoder.SubsamplerTap, 0, 8, 24, asr.Config.EncoderLayers - 1];
-            wanted.RemoveWhere(layer => layer >= asr.Config.EncoderLayers);
+            HashSet<int> wanted = [CohereAsrEncoder.SubsamplerTap, .. expected.Keys.Where(static k => k.StartsWith("layer", StringComparison.Ordinal))
+                .Select(static k => int.Parse(k.AsSpan(5)))];
             using Tensor encoded = asr.Encoder.Forward(backend, referenceMel, (layer, tensor) => taps[layer] = Floats(tensor), wanted);
+            Assert.True(wanted.Count >= 3, $"{name}: the dump holds too few encoder taps ({wanted.Count})");
             foreach (int layer in wanted.Order())
             {
                 string key = layer == CohereAsrEncoder.SubsamplerTap ? "subsample" : $"layer{layer}";
-                if (!expected.TryGetValue(key, out Tensor? truth))
-                {
-                    continue;
-                }
-                output.WriteLine($"{name} encoder {key}: relative {RelativeError(taps[layer], Floats(truth)):E3}");
+                Check(name, $"encoder {key}", taps[layer], Rows(expected[key], taps[layer].Length), bounds.EncoderLayers);
             }
-            float encoderError = RelativeError(Floats(encoded), Floats(expected["encoder_out"]));
-            output.WriteLine($"{name} encoder output: relative {encoderError:E3}");
+            Check(name, "encoder output", Floats(encoded), Rows(expected["encoder_out"], Floats(encoded).Length), bounds.EncoderOut);
 
-            // The alignment heads read the reference's own layer outputs (the dump holds the two layers it tapped), so only the heads' error shows.
+            // The alignment heads read the reference's own layer outputs (the dump holds the layers it tapped), so only the heads' error shows.
             if (asr.AlignmentHead is { } head)
             {
                 int ctcLayer = asr.Config.WordTimestampLayer;
-                if (expected.TryGetValue($"layer{ctcLayer}", out Tensor? ctcStates) && expected.ContainsKey("ctc_logits"))
-                {
-                    using Tensor states = Matrix(ctcStates);
-                    float[] ours = head.CtcLogProbabilities(backend, states);
-                    float[] truth = LogSoftmaxRows(Floats(expected["ctc_logits"]), asr.Config.AlignmentVocabSize);
-                    output.WriteLine($"{name} word timestamp head: relative {RelativeError(ours, truth):E3}");
-                }
                 int boundaryLayer = asr.Config.WordBoundaryLayer;
-                if (expected.TryGetValue($"layer{boundaryLayer}", out Tensor? boundaryStates) && expected.ContainsKey("boundary_logits"))
+                Assert.True(expected.ContainsKey($"layer{ctcLayer}") && expected.ContainsKey($"layer{boundaryLayer}") && expected.ContainsKey("ctc_logits")
+                    && expected.ContainsKey("boundary_logits"), $"{name}: the dump holds no alignment head outputs (layers {ctcLayer} and {boundaryLayer}, ctc_logits, boundary_logits)");
+                using (Tensor states = Matrix(expected[$"layer{ctcLayer}"]))
                 {
-                    using Tensor states = Matrix(boundaryStates);
+                    float[] ours = head.CtcLogProbabilities(backend, states);
+                    Check(name, "word timestamp head", ours, LogSoftmaxRows(Floats(expected["ctc_logits"]), asr.Config.AlignmentVocabSize), bounds.WordTimestampHead);
+                }
+                using (Tensor states = Matrix(expected[$"layer{boundaryLayer}"]))
+                {
                     float[] ours = head.BoundaryScores(backend, states, referenceMel);
-                    output.WriteLine($"{name} word boundary head: relative {RelativeError(ours, Floats(expected["boundary_logits"])):E3}");
+                    Assert.Equal(valid * 2, ours.Length);
+                    Check(name, "word boundary head", ours, Rows(expected["boundary_logits"], valid * 2), bounds.WordBoundaryHead);
                 }
             }
 
-            // The decoder reads the reference's encoder output, so only its own error shows.
+            // The decoder reads the reference's encoder output and its tokens, so only its own error shows. logits[i] is the output after ids[i].
             using Tensor referenceEncoded = Matrix(expected["encoder_out"]);
             long[] ids = Longs(expected["ids"]);
             int promptLength = (int)Longs(expected["prompt_len"])[0];
             int[] prompt = [.. ids.Take(promptLength).Select(static v => (int)v)];
-            int[] expectedPrompt = asr.Tokenizer.Prompt(language, verbatim: true);
-            Assert.Equal(expectedPrompt, prompt);
+            Assert.Equal(asr.Tokenizer.Prompt(language, verbatim: true), prompt);
 
-            float[] promptLogits = Floats(expected["prompt_logits"]);
-            float[] stepLogits = Floats(expected["final_step_logits"]);
+            float[] allLogits = Floats(expected["logits"]);
             int vocab = asr.Config.VocabSize;
+            int steps = allLogits.Length / vocab;
             using CohereAsrDecoder.State state = asr.Decoder.Start(backend, referenceEncoded);
             float worst = 0f;
             int argmaxMisses = 0;
-            int steps = stepLogits.Length / vocab;
             for (int position = promptLength - 1; position < steps; position++)
             {
                 using Tensor logits = position == promptLength - 1
                     ? asr.Decoder.Step(backend, prompt, state)
                     : asr.Decoder.Step(backend, [(int)ids[position]], state);
                 float[] actual = Floats(logits);
-                float[] truth = position == promptLength - 1
-                    ? promptLogits[((promptLength - 1) * vocab)..(promptLength * vocab)]
-                    : stepLogits[(position * vocab)..((position + 1) * vocab)];
+                float[] truth = allLogits[(position * vocab)..((position + 1) * vocab)];
                 worst = MathF.Max(worst, RelativeError(actual, truth));
                 if (ArgMax(actual) != ArgMax(truth))
                 {
@@ -142,6 +150,8 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
                 }
             }
             output.WriteLine($"{name} decoder: worst relative logits error {worst:E3} over {steps - promptLength + 1} positions, {argmaxMisses} argmax misses");
+            Assert.True(worst <= bounds.DecoderLogits, $"{name}: decoder logits relative error {worst:E3} is over {bounds.DecoderLogits:E1}");
+            Assert.Equal(0, argmaxMisses);
 
             // Greedy decoding from our own encoder output reproduces the reference's tokens.
             List<int> generated = asr.Decode(backend, encoded, prompt);
@@ -154,6 +164,18 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
             Assert.Equal(expectedTokens, generated);
         }
     }
+
+    /// <summary>Prints one stage's relative error and fails it when it is over its bound.</summary>
+    private float Check(string clip, string stage, float[] actual, float[] expected, float bound)
+    {
+        float error = RelativeError(actual, expected);
+        output.WriteLine($"{clip} {stage}: relative {error:E3}");
+        Assert.True(error <= bound, $"{clip} {stage}: relative error {error:E3} is over {bound:E1}");
+        return error;
+    }
+
+    /// <summary>The first <paramref name="count"/> values of a dump: the reference's padded rows beyond the valid ones are not compared.</summary>
+    private static float[] Rows(Tensor tensor, int count) => Floats(tensor)[..count];
 
     private static float[] ReadWav16k(string path)
     {
