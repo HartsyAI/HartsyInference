@@ -52,8 +52,23 @@ DEFAULT_THRESHOLDS = {
     "vram_pct": 3.0,                   # every card within +-3% of its reading after the first turn
     "rss_growth_mib": 1024.0,          # server VmRSS growth over the session
     "min_compactions": 2,              # the soak must cross at least this many compactions
-    "warmup_tasks": 3,                 # memory baselines are taken after this many main-arm tasks (control arm included before them)
-    "warmup_requests": 0,              # or, when > 0, after this many requests
+    "warmup_tasks": 3,                 # (legacy, reported only) the old warm-up: this many main-arm tasks
+    "warmup_requests": 0,              # (legacy, reported only) or this many requests
+    # Memory over the session, from the S3 box run: RssAnon climbs for ~45 min then oscillates (a plateau), and a card's
+    # allocator high-water mark steps up (+64 MiB at a time) and stays. The session is cut in thirds by time; the first
+    # third is warm-up, and the high-water mark (maximum) of the last third is compared with that of the middle third.
+    # A plateau, an oscillation whose period is under a third of the run, and allocator steps under the limit pass; a
+    # steady leak fails. The limits assume a run of about 3 hours (thirds an hour apart): see the README.
+    # A leak on an oscillation raises the last third's peak by rate x the time between the two thirds' last peaks, which
+    # for periods up to a third (60 min) is at least 30 min: a 300 MiB/h leak adds >= 150 MiB, a plateau ~0.
+    "rss_highwater_growth_mib": 100.0,
+    "vram_highwater_growth_mib": 80.0,   # S3 steps add +64 MiB per third; a 100 MiB/h leak adds ~100 MiB
+    "vram_highwater_growth_pct": 3.0,    # and at most 3% of the card's middle-third high-water mark
+    "memory_min_hours": 1.5,             # a shorter run (by its samples) is too short to judge memory: NO DATA
+    "memory_min_samples_per_third": 30,
+    # Task turns that ran out of max_tokens with no tool call (likely a long write_file call cut off): above this share
+    # of task turns, budget_truncation fails (a real agent client would see the same empty replies).
+    "budget_truncation_fraction": 0.01,
 }
 
 SYSTEM_PROMPT = """You are an autonomous coding agent working in a sandboxed workspace on small Python projects.
@@ -76,6 +91,8 @@ NEEDLE_PROMPT = ("Quick check (no tools needed): what sprint codename was given 
                  "Reply with only the codename.")
 NO_TOOLS_RESULT = "Tools are not available for this question. Answer from memory, without tools."
 NUDGE_PROMPT = "Your last reply was cut off at the token limit. Continue where you stopped."
+TRUNCATED_CALL_PROMPT = ("Your last reply ran out of tokens while writing a tool call, so the call was lost. Send it again; "
+                         "for a large file, use edit_file for the part that changes or write it in smaller pieces.")
 DROPPED_CALL_PROMPT = ("Your last reply looks like a tool call, but no call was received (it could not be parsed). "
                        "Send the call again as a proper tool call.")
 
@@ -636,6 +653,27 @@ def _token_run(text):
     return False
 
 
+_OPEN_CALL = re.compile(r"<\s*tool_call\b|<\s*function\s*=")
+_CLOSE_CALL = re.compile(r"<\s*/\s*tool_call\s*>|<\s*/\s*function\s*>")
+
+
+def unclosed_call_markup(content):
+    """Call markup that opens and never closes: what the engine returns as content when max_tokens cuts a tool call."""
+    content = content or ""
+    return len(_OPEN_CALL.findall(content)) > len(_CLOSE_CALL.findall(content))
+
+
+def tool_call_truncated(purpose, finish_reason, completion_tokens, max_tokens, n_tool_calls, content_chars, unclosed=False):
+    """A task turn that ran out of max_tokens without a tool call: with empty or reasoning-only content (the engine drops an
+    unclosed call), or with an unclosed call header in its content (the engine returns the partial call as text). The
+    likely cause is a long write_file cut off; a reply with real content or a closed tool call is judged as before."""
+    if purpose != "task" or finish_reason != "length" or n_tool_calls:
+        return False
+    if unclosed:
+        return True
+    return bool(max_tokens) and (completion_tokens or 0) >= max_tokens - 1 and not content_chars
+
+
 def integrity_flags(content, reasoning, finish_reason, tool_calls, decode_errors=0):
     """Heuristic flags for one reply; an empty list is a clean reply."""
     flags = []
@@ -859,15 +897,13 @@ class Session:
         """Room the end of a conversation needs: the needle and the summary request with their full budgets, and up to two
         more probes (ticket, decision) with at least min(1024, probe budget) each; fit_reply gives them what is left, and a
         probe whose thinking a smaller budget cuts short is flagged probe_truncated, not scored as wrong."""
-        cfg = self.cfg
-        probe, floor = cfg["probe_max_tokens"], min(1024, cfg["probe_max_tokens"])
-        return (probe + PROBE_QUESTION_TOKENS) + 2 * (floor + PROBE_QUESTION_TOKENS) + cfg["summary_max_tokens"] + PROBE_QUESTION_TOKENS
+        return compaction_reserve_for(self.cfg)
 
     def soft_limit(self):
-        """Compact before a request whose projected prompt passes this: the turn that crosses it still has max_tokens for its
-        reply, and after it the probes and the summary request fit the reservation."""
+        """Compact before a request whose projected prompt passes this: the turn that crosses it still has --min-task-reply
+        for its reply (earlier turns get up to --max-tokens), and after it the probes and the summary fit the reservation."""
         ctx = self.cfg["context_limit"]
-        return min(self.cfg["compact_at"] * ctx, ctx - self.cfg["max_tokens"] - self.compaction_reserve())
+        return min(self.cfg["compact_at"] * ctx, ctx - self.cfg.get("min_task_reply", self.cfg["max_tokens"]) - self.compaction_reserve())
 
     def must_compact(self, extra_text=""):
         conv = self.state["conv"]
@@ -935,7 +971,13 @@ class Session:
         """Sends the conversation; records every try. Returns the last result (check res['error'])."""
         conv, cfg = self.state["conv"], self.cfg
         side = purpose in ("probe", "needle", "compaction")
-        want = {"probe": cfg["probe_max_tokens"], "needle": cfg["probe_max_tokens"], "compaction": cfg["summary_max_tokens"]}.get(purpose, cfg["max_tokens"])
+        if purpose == "task":
+            # A task turn gets up to --max-tokens, but never eats into the room the end of the conversation needs; the
+            # trigger keeps at least --min-task-reply available.
+            room = cfg["context_limit"] - self.projected() - self.compaction_reserve() - 64
+            want = max(cfg.get("min_task_reply", cfg["max_tokens"]), min(cfg["max_tokens"], room))
+        else:
+            want = {"probe": cfg["probe_max_tokens"], "needle": cfg["probe_max_tokens"], "compaction": cfg["summary_max_tokens"]}.get(purpose, cfg["max_tokens"])
         max_tokens, stubbed = self.fit_reply(want)
         body = {"model": cfg["model"], "messages": conv["messages"], "stream": True,
                 "stream_options": {"include_usage": True}, "tools": TOOLS, "max_tokens": max_tokens}
@@ -954,6 +996,14 @@ class Session:
             rec = self.request_record(res, purpose, attempt, projected, attempt_no)
             rec.update({"max_tokens": max_tokens, "stubbed_results": stubbed, "thinking_off": "chat_template_kwargs" in body,
                         "over_reservation": projected + max_tokens > cfg["context_limit"]})
+            if not res["error"]:
+                rec["unclosed_call_markup"] = unclosed_call_markup(res["content"])
+                rec["tool_call_truncated"] = tool_call_truncated(purpose, res["finish_reason"], rec["completion_tokens"], max_tokens,
+                                                                 len(res["tool_calls"]), len(res["content"].strip()), rec["unclosed_call_markup"])
+                if rec["tool_call_truncated"]:
+                    rec["integrity"] = [f for f in rec["integrity"] if f not in ("empty_reply", "thinking_unclosed")]
+                    rec["flagged_text"] = rec["flagged_text"] or {"content_tail": res["content"][-600:], "reasoning_tail": res["reasoning"][-600:]}
+            res["truncated_call"] = bool(rec.get("tool_call_truncated"))
             self.record(rec)
             if res["error"] and res["status"] is None:
                 self.state["consecutive_errors"] = self.state.get("consecutive_errors", 0) + 1
@@ -1105,7 +1155,16 @@ class Session:
                 self.compact("mid task", continue_prompt=prompt)
                 continue
             last = conv["messages"][-1]
+            if cur.get("truncated_streak", 0) >= self.cfg.get("spiral_turns", 3):
+                # The model keeps running out of max_tokens mid-call: stop this task instead of burning the session on it.
+                reason = "truncation_spiral"
+                break
             if last["role"] == "assistant" and not last.get("tool_calls"):
+                if cur.get("last_truncated"):
+                    cur["last_truncated"] = False
+                    conv["messages"].append({"role": "user", "content": TRUNCATED_CALL_PROMPT})
+                    self.save()
+                    continue
                 if (cur["last_finish"] == "length" or cur.get("last_suspect")) and cur["nudges"] < 2:
                     cur["nudges"] += 1
                     conv["messages"].append({"role": "user", "content": DROPPED_CALL_PROMPT if cur.get("last_suspect") else NUDGE_PROMPT})
@@ -1151,6 +1210,10 @@ class Session:
         conv["msgs_at_last"] = len(conv["messages"])
         cur["last_finish"] = res["finish_reason"]
         cur["last_suspect"] = suspected_dropped_call(res["content"], res["tool_calls"], res["finish_reason"])
+        cur["last_truncated"] = bool(res.get("truncated_call"))
+        cur["truncated_streak"] = cur.get("truncated_streak", 0) + 1 if cur["last_truncated"] else 0
+        if cur["last_truncated"]:
+            cur["last_suspect"] = False
         for call in msg.get("tool_calls", []):
             cur["tool_calls"] += 1
             if call["id"] in bad:
@@ -1165,7 +1228,12 @@ class Session:
     def finish_task(self, task, cur, reason):
         incomplete = reason == "session_budget"
         project = self.workspace.resolve(cur["folder"])
-        result = {"passed": False} if incomplete else grade(task, project, self.grade_root, self.cfg["test_timeout"])
+        if incomplete:
+            result = {"passed": False}
+        elif reason == "truncation_spiral":
+            result = {"passed": False, "reason": f"{cur.get('truncated_streak')} task turns in a row ran out of max_tokens mid-call"}
+        else:
+            result = grade(task, project, self.grade_root, self.cfg["test_timeout"])
         conv = self.state["conv"]
         self.record({"kind": "task_result", "arm": cur["arm"], "round": cur["round"], "conv": conv["index"], "task_id": task["id"],
                      "attempt": cur["attempt"], "reason": reason, "incomplete": incomplete, "passed": bool(result.get("passed")),
@@ -1342,7 +1410,88 @@ def _verdict(name, status, value, threshold, detail=""):
     return {"name": name, "status": status, "value": value, "threshold": threshold, "detail": detail}
 
 
-def build_summary(out_dir, events_path=None):
+def _median(values):
+    return statistics.median(values) if values else None
+
+
+def _theil_sen_per_hour(points, cap=300):
+    """Theil-Sen slope of (seconds, value) points in units per hour (subsampled to about cap points); None below 3 points."""
+    if len(points) < 3:
+        return None
+    pts = points[::max(1, len(points) // cap)]
+    slopes = [(v2 - v1) / (t2 - t1) for i, (t1, v1) in enumerate(pts) for t2, v2 in pts[i + 1:] if t2 > t1]
+    return statistics.median(slopes) * 3600.0 if slopes else None
+
+
+def _sample_time(s):
+    """A reading's time on the session clock (the mock supplies a simulated clock, sim_t)."""
+    return s.get("sim_t", s.get("t"))
+
+
+def memory_verdicts(samples, th, legacy):
+    """vram_flat and rss_growth over the whole session, cut in thirds by time: the first third is warm-up (experts load on
+    first use, the allocator's high-water mark steps up), and the maximum of the last third is compared with the maximum
+    of the middle third. Allocator memory is a high-water mark that steps and then stays, and an oscillation with a period
+    under a third of the run reaches the same peak in both thirds, so both pass; a steady leak raises the last third's
+    peak by its rate times the time between thirds and fails. A run shorter than memory_min_hours, or with fewer than
+    memory_min_samples_per_third readings in a third, reads NO DATA. Medians per third, the band after warm-up and a
+    Theil-Sen slope over the last half are reported and do not gate; so are the previous verdict's numbers.
+    Returns (verdicts, judged)."""
+    timed = sorted((s for s in samples if _sample_time(s) is not None), key=_sample_time)
+    old = {v["name"]: v for v in legacy}
+    need_h, need_n = th["memory_min_hours"], int(th["memory_min_samples_per_third"])
+    vram_limit = f"last-third high-water < middle-third high-water + {th['vram_highwater_growth_mib']:.0f} MiB and + {th['vram_highwater_growth_pct']}%"
+    rss_limit = f"last-third high-water < middle-third high-water + {th['rss_highwater_growth_mib']:.0f} MiB"
+    span = (_sample_time(timed[-1]) - _sample_time(timed[0])) if len(timed) > 1 else 0.0
+    if span < need_h * 3600:
+        why = f"run too short to judge memory: {span / 3600:.2f} h of readings, at least {need_h} h needed"
+        return [_verdict("vram_flat", "NO DATA", why, vram_limit), _verdict("rss_growth", "NO DATA", why, rss_limit)], False
+    t0 = _sample_time(timed[0])
+    b1, b2, half = t0 + span / 3.0, t0 + 2 * span / 3.0, t0 + span / 2.0
+
+    def judge(series, label):
+        first = [v for t, v in series if t < b1]
+        mid = [v for t, v in series if b1 <= t < b2]
+        last = [v for t, v in series if t >= b2]
+        if len(mid) < need_n or len(last) < need_n:
+            return None, None, f"{label}: too few readings ({len(mid)} middle, {len(last)} last; {need_n} per third needed)"
+        hm, hl = max(mid), max(last)
+        slope = _theil_sen_per_hour([(t - t0, v) for t, v in series if t >= half])
+        text = (f"{label}: high-water {hm:.0f} -> {hl:.0f} MiB ({hl - hm:+.0f}); medians by third "
+                f"{_median(first) if first else float('nan'):.0f} / {_median(mid):.0f} / {_median(last):.0f}; "
+                f"band after warm-up {min(mid + last):.0f}-{max(mid + last):.0f}; Theil-Sen slope of the last half "
+                + (f"{slope:+.0f} MiB/h (information)" if slope is not None else "n/a"))
+        return hm, hl, text
+
+    out, judged = [], True
+    cards = sorted({g["index"] for s in timed for g in (s.get("gpus") or [])})
+    oks, texts, nodata = [], [], not cards
+    for idx in cards:
+        hm, hl, text = judge([(_sample_time(s), g["mem_used_mib"]) for s in timed for g in (s.get("gpus") or []) if g["index"] == idx], f"gpu{idx}")
+        texts.append(text)
+        if hm is None:
+            nodata = True
+            continue
+        oks.append(hl - hm < th["vram_highwater_growth_mib"] and (hl - hm) / hm * 100 < th["vram_highwater_growth_pct"])
+    legacy_text = f"previous verdict: {old['vram_flat']['status']} ({old['vram_flat']['value']})" if "vram_flat" in old else ""
+    out.append(_verdict("vram_flat", "NO DATA" if nodata else ("PASS" if all(oks) else "FAIL"),
+                        "; ".join(texts) or "no GPU readings", vram_limit, legacy_text))
+    judged = judged and not nodata
+    series = [(_sample_time(s), s["rss_anon_mib"]) for s in timed if s.get("rss_anon_mib") is not None]
+    legacy_text = f"previous verdict: {old['rss_growth']['status']} ({old['rss_growth']['value']})" if "rss_growth" in old else ""
+    vm = [s["rss_mib"] for s in timed if s.get("rss_mib") is not None]
+    if vm:
+        legacy_text += f"; VmRSS {min(vm):.0f}-{max(vm):.0f} MiB"
+    if series:
+        hm, hl, text = judge(series, "RssAnon")
+        status = "NO DATA" if hm is None else ("PASS" if hl - hm < th["rss_highwater_growth_mib"] else "FAIL")
+    else:
+        status, text = "NO DATA", "no RssAnon readings (pass --server-pid)"
+    out.append(_verdict("rss_growth", status, text, rss_limit, legacy_text))
+    return out, judged and status != "NO DATA"
+
+
+def build_summary(out_dir, events_path=None, overrides=None):
     """The verdicts of a run, from its events.jsonl and samples.jsonl (events_path may name another events file; its
     samples.jsonl is read from the same folder)."""
     events_path = events_path or os.path.join(out_dir, "events.jsonl")
@@ -1352,6 +1501,7 @@ def build_summary(out_dir, events_path=None):
     if start is None:
         raise SystemExit(f"{events_path}: no session_start record")
     th = dict(DEFAULT_THRESHOLDS, **start["thresholds"])
+    th.update(overrides or {})
     cfg = start["config"]
     requests = [e for e in events if e["kind"] == "request"]
     ok = [r for r in requests if not r["error"]]
@@ -1466,6 +1616,32 @@ def build_summary(out_dir, events_path=None):
     else:
         verdicts.append(_verdict("tool_call_json", "NO DATA", "no tool calls", f"<= {allowed}"))
 
+    # Truncated tool calls, from the record or (older files) from finish_reason, completion and max_tokens.
+    for r in ok:
+        if "tool_call_truncated" not in r:
+            content = ((r.get("flagged_text") or {}).get("content_tail") or "")
+            r["tool_call_truncated"] = tool_call_truncated(r.get("purpose"), r.get("finish_reason"), r.get("completion_tokens"),
+                                                           r.get("max_tokens"), r.get("tool_calls", 0), r.get("content_chars", 0),
+                                                           unclosed_call_markup(content))
+        if r["tool_call_truncated"]:
+            r["integrity"] = [f for f in r["integrity"] if f not in ("empty_reply", "thinking_unclosed")]
+    task_turns = [r for r in ok if r.get("purpose") == "task"]
+    truncated = [r for r in task_turns if r["tool_call_truncated"]]
+    per_conv = {}
+    for r in truncated:
+        per_conv[r["conv"]] = per_conv.get(r["conv"], 0) + 1
+    spirals = [e for e in results if e.get("reason") == "truncation_spiral"]
+    if task_turns:
+        share = len(truncated) / len(task_turns)
+        verdicts.append(_verdict("budget_truncation", "PASS" if share <= th["budget_truncation_fraction"] else "FAIL",
+                                 f"{len(truncated)} of {len(task_turns)} task turns ran out of max_tokens with no tool call ({share:.1%})",
+                                 f"<= {th['budget_truncation_fraction']:.0%}",
+                                 (f"by conversation: {per_conv}; " if per_conv else "") + f"tasks stopped by a truncation spiral: {len(spirals)}; "
+                                 f"length stops with no call and a short preamble (under 400 characters, not counted; possibly a call "
+                                 f"dropped after some text): {sum(1 for r in task_turns if not r['tool_call_truncated'] and r.get('finish_reason') == 'length' and not r.get('tool_calls') and 0 < r.get('content_chars', 0) < 400)}"))
+    else:
+        verdicts.append(_verdict("budget_truncation", "NO DATA", "no task turns", f"<= {th['budget_truncation_fraction']:.0%}"))
+
     # 6. Output integrity.
     flagged = [r for r in ok if [f for f in r["integrity"] if f != "probe_truncated"]]
     kinds = {}
@@ -1490,6 +1666,7 @@ def build_summary(out_dir, events_path=None):
     # cache fills the same way), so memory rises during the first part of a session by design. The baseline is the first
     # reading after the warm-up: the Nth request when warmup_requests is set, else the end of the warmup_tasks-th main-arm
     # task. The reading after the first turn is reported beside it.
+    legacy = []
     first_seq = min((r["seq"] for r in ok), default=None)
     if th["warmup_requests"]:
         nth = [r["seq"] for r in requests][int(th["warmup_requests"]) - 1:int(th["warmup_requests"])]
@@ -1512,13 +1689,13 @@ def build_summary(out_dir, events_path=None):
             worst = max(worst, dev)
             vram_rows.append({"gpu": idx, "first_turn_mib": first.get(idx), "baseline_mib": b, "min_mib": min(vals), "max_mib": max(vals),
                               "max_dev_pct": round(dev, 2)})
-        verdicts.append(_verdict("vram_flat", "PASS" if worst <= th["vram_pct"] else "FAIL",
+        legacy.append(_verdict("vram_flat", "PASS" if worst <= th["vram_pct"] else "FAIL",
                                  ", ".join(f"gpu{r['gpu']} {r['baseline_mib']:.0f}->{r['max_mib']:.0f} MiB ({r['max_dev_pct']}%)" for r in vram_rows),
                                  f"within {th['vram_pct']}% after warm-up",
                                  f"warm-up ends at {warm_what} (seq {warm_seq}); after the first turn: "
                                  + ", ".join(f"gpu{r['gpu']} {r['first_turn_mib']:.0f} MiB" for r in vram_rows if r["first_turn_mib"] is not None)))
     else:
-        verdicts.append(_verdict("vram_flat", "NO DATA", f"no GPU samples after the warm-up ({warm_what})", f"within {th['vram_pct']}%"))
+        legacy.append(_verdict("vram_flat", "NO DATA", f"no GPU samples after the warm-up ({warm_what})", f"within {th['vram_pct']}%"))
 
     # The gate is RssAnon (heap and other anonymous memory): VmRSS also counts the mapped GGUF pages the experts touch.
     key = "rss_anon_mib"
@@ -1530,14 +1707,17 @@ def build_summary(out_dir, events_path=None):
         vm = [s["rss_mib"] for s in rss if s.get("rss_mib") is not None]
         rss_detail = {"first_turn_rss_anon_mib": first_rss[key] if first_rss else None, "warm_rss_anon_mib": rss[0][key],
                       "max_rss_anon_mib": max(s[key] for s in rss), "warm_vmrss_mib": vm[0] if vm else None, "max_vmrss_mib": max(vm) if vm else None}
-        verdicts.append(_verdict("rss_growth", "PASS" if growth < th["rss_growth_mib"] else "FAIL",
+        legacy.append(_verdict("rss_growth", "PASS" if growth < th["rss_growth_mib"] else "FAIL",
                                  f"RssAnon {rss[0][key]:.0f} -> max {max(s[key] for s in rss):.0f} MiB (+{growth:.0f}) after warm-up",
                                  f"< {th['rss_growth_mib']:.0f} MiB",
                                  f"warm-up ends at {warm_what}; RssAnon after the first turn {first_rss[key] if first_rss else float('nan'):.0f} MiB; "
                                  + (f"VmRSS {vm[0]:.0f} -> max {max(vm):.0f} MiB" if vm else "")))
     else:
-        verdicts.append(_verdict("rss_growth", "NO DATA", f"no RssAnon samples after the warm-up ({warm_what}; pass --server-pid)",
+        legacy.append(_verdict("rss_growth", "NO DATA", f"no RssAnon samples after the warm-up ({warm_what}; pass --server-pid)",
                                  f"< {th['rss_growth_mib']:.0f} MiB"))
+
+    memory, memory_judged = memory_verdicts(samples, th, legacy)
+    verdicts.extend(memory)
 
     # Server alive: the run stopped because requests kept getting no answer.
     died = [e for e in events if e["kind"] == "server_died"]
@@ -1577,9 +1757,22 @@ def build_summary(out_dir, events_path=None):
         c["requests"] += 1
         c["max_prompt_tokens"] = max(c["max_prompt_tokens"], r["prompt_tokens"] or 0)
     end = next((e for e in reversed(events) if e["kind"] == "session_end"), None)
-    overall = "PASS" if all(v["status"] == "PASS" for v in verdicts) else "FAIL"
+    # FAIL when a verdict failed; INCOMPLETE when nothing failed but something could not be judged (a short or partial run).
+    if any(v["status"] == "FAIL" for v in verdicts):
+        overall = "FAIL"
+    elif any(v["status"] != "PASS" for v in verdicts):
+        overall = "INCOMPLETE"
+    else:
+        overall = "PASS"
+    notes = []
+    if end is None:
+        died = any(e["kind"] == "server_died" for e in events)
+        notes.append("partial run: it stopped early (" + ("the server died" if died else "STOP file, signal or interruption")
+                     + ") and was not resumed to its end")
+    if not memory_judged:
+        notes.append("too short to judge memory: " + "; ".join(v["value"] for v in memory if v["status"] == "NO DATA"))
     return {
-        "overall": overall, "verdicts": verdicts, "thresholds": th, "config": cfg,
+        "overall": overall, "notes": notes, "verdicts": verdicts, "thresholds": th, "config": cfg,
         "totals": {"requests": len(requests), "ok_requests": len(ok), "elapsed_h": round(events[-1]["elapsed_s"] / 3600, 3) if events else 0,
                    "conversations": len(convs), "compactions": len(compactions), "tool_calls": calls,
                    "main_pass_rate": (sum(r["passed"] for r in main_done) / len(main_done)) if main_done else None,
@@ -1598,7 +1791,7 @@ def build_summary(out_dir, events_path=None):
 def write_report(summary, out_dir, suffix=""):
     write_text(os.path.join(out_dir, f"summary{suffix}.json"), json.dumps(summary, indent=2))
     t, cfg = summary["totals"], summary["config"]
-    lines = [f"# Qwen4 long-session soak: {summary['overall']}", "",
+    lines = [f"# Qwen4 long-session soak: {summary['overall']}", ""] + [f"> {n}" for n in summary.get("notes", [])] + ["",
              f"- Server `{cfg['base_url']}`, model `{cfg['model']}`, context limit {cfg['context_limit']}, max_tokens {cfg['max_tokens']}",
              f"- {t['requests']} requests ({t['ok_requests']} ok) over {t['elapsed_h']} h, {t['conversations']} conversations, "
              f"{t['compactions']} compactions, {t['tool_calls']} tool calls; finished: {t['finished']} ({t['stop_reason']})",
@@ -1651,6 +1844,8 @@ def write_report(summary, out_dir, suffix=""):
 
 def print_verdicts(summary):
     print(f"\n=== soak verdicts: {summary['overall']} ===")
+    for note in summary.get("notes", []):
+        print(f"  note: {note}")
     for v in summary["verdicts"]:
         print(f"  {v['status']:<8} {v['name']:<24} {v['value']}  (threshold {v['threshold']})")
     t = summary["totals"]
@@ -1665,6 +1860,33 @@ def print_verdicts(summary):
 # ----------------------------------------------------------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------------------------------------------------------
+
+def compaction_reserve_for(cfg):
+    probe, floor = cfg["probe_max_tokens"], min(1024, cfg["probe_max_tokens"])
+    return (probe + PROBE_QUESTION_TOKENS) + 2 * (floor + PROBE_QUESTION_TOKENS) + cfg["summary_max_tokens"] + PROBE_QUESTION_TOKENS
+
+
+def check_config(cfg):
+    """Refuses (exit 2) a configuration that cannot run: a reply floor outside 1..max_tokens, a spiral limit under 1, or a
+    compaction trigger with no room for a task after the system prompt and the tools."""
+    problems = []
+    if not 1 <= cfg["min_task_reply"] <= cfg["max_tokens"]:
+        problems.append(f"--min-task-reply {cfg['min_task_reply']} must be between 1 and --max-tokens {cfg['max_tokens']}")
+    if cfg["spiral_turns"] < 1:
+        problems.append(f"--spiral-turns {cfg['spiral_turns']} must be at least 1")
+    reserve = compaction_reserve_for(cfg)
+    trigger = min(cfg["compact_at"] * cfg["context_limit"], cfg["context_limit"] - cfg["min_task_reply"] - reserve)
+    floor = est_tokens(TOOLS, cfg["chars_per_token"]) + est_tokens(SYSTEM_PROMPT, cfg["chars_per_token"]) + 4096
+    if trigger < floor:
+        problems.append(f"the compaction trigger would be {trigger:.0f} tokens (context {cfg['context_limit']} - min task reply "
+                        f"{cfg['min_task_reply']} - end-of-conversation reserve {reserve}), under the {floor} a conversation needs "
+                        "for the system prompt, the tools and one task; raise --context-limit or lower the budgets")
+    if problems:
+        print("refused: " + "; ".join(problems), flush=True)
+        sys.exit(2)
+    print(f"compaction trigger {trigger:.0f} of {cfg['context_limit']} tokens ({trigger / cfg['context_limit']:.0%}); "
+          f"task replies {cfg['min_task_reply']}-{cfg['max_tokens']}, end-of-conversation reserve {reserve}", flush=True)
+
 
 def precheck_server(cfg):
     """Refuses a soak whose --context-limit is more than the server reserves (vram.textContextTokens): every compaction
@@ -1711,8 +1933,13 @@ def parse_args(argv):
     p.add_argument("--base-url", default="http://127.0.0.1:5077")
     p.add_argument("--model", help="the model string the server resolves (the GGUF path for the HartsyInference API)")
     p.add_argument("--context-limit", type=int, default=32768, help="the server's reserved context (vram.textContextTokens)")
-    p.add_argument("--compact-at", type=float, default=0.9, help="compact when the projected prompt passes this share of the context")
-    p.add_argument("--max-tokens", type=int, default=4096, help="max_tokens per request; compaction also keeps this much room")
+    p.add_argument("--compact-at", type=float, default=0.9, help="compact at most at this share of the context; with the default budgets at 32,768 the reply floor and the reserve set a lower trigger, so this only binds at larger contexts")
+    p.add_argument("--max-tokens", type=int, default=12288,
+                   help="largest max_tokens of a task turn (a long write_file call plus its reasoning needs room)")
+    p.add_argument("--min-task-reply", type=int, default=8192,
+                   help="a task turn always gets at least this much reply room; the compaction trigger keeps it free")
+    p.add_argument("--spiral-turns", type=int, default=3,
+                   help="stop a task as failed after this many task turns in a row ran out of max_tokens mid-call")
     p.add_argument("--chars-per-token", type=float, default=3.0, help="estimate for text not yet counted by the server")
     p.add_argument("--max-hours", type=float, default=3.0)
     p.add_argument("--max-turns", type=int, default=0, help="stop after this many requests (0: no limit)")
@@ -1759,9 +1986,21 @@ def main(argv=None):
         events_path = os.path.abspath(args.rescore)
         target = os.path.abspath(args.out or os.path.dirname(events_path))
         os.makedirs(target, exist_ok=True)
-        summary = build_summary(target, events_path)
+        overrides = {k: getattr(args, "t_" + k) for k in DEFAULT_THRESHOLDS if getattr(args, "t_" + k) != DEFAULT_THRESHOLDS[k]}
+        summary = build_summary(target, events_path, overrides)
+        print("thresholds used: " + ", ".join(f"{k}={v}" for k, v in summary["thresholds"].items())
+              + (f"\n  (overridden on the command line: {', '.join(sorted(overrides))})" if overrides else ""), flush=True)
         write_report(summary, target, suffix="-rescored")
         print_verdicts(summary)
+        previous = os.path.join(os.path.dirname(events_path), "summary.json")
+        if os.path.exists(previous):
+            before = {v["name"]: v for v in json.loads(read_text(previous)).get("verdicts", [])}
+            print("\n=== verdicts: the run's own summary vs rescored ===")
+            names = list(dict.fromkeys([v["name"] for v in summary["verdicts"]] + list(before)))
+            now = {v["name"]: v for v in summary["verdicts"]}
+            for name in names:
+                b, a = before.get(name), now.get(name)
+                print(f"  {name:<24} {(b or {}).get('status', '-'):<8} -> {(a or {}).get('status', '-'):<8} {(a or {}).get('value', '')}")
         print(f"rescored {events_path}: {target}/summary-rescored.json, report-rescored.md", flush=True)
         return 0 if summary["overall"] == "PASS" else 1
     if not args.out:
@@ -1796,7 +2035,8 @@ def main(argv=None):
             if t not in ids:
                 raise SystemExit(f"unknown task {t!r}; known: {', '.join(ids)}")
         cfg = {"out": out, "base_url": args.base_url, "model": args.model, "context_limit": args.context_limit,
-               "compact_at": args.compact_at, "max_tokens": args.max_tokens, "chars_per_token": args.chars_per_token,
+               "compact_at": args.compact_at, "max_tokens": args.max_tokens, "min_task_reply": args.min_task_reply,
+               "spiral_turns": args.spiral_turns, "chars_per_token": args.chars_per_token,
                "max_hours": args.max_hours, "max_turns": args.max_turns, "max_rounds": args.max_rounds, "main_tasks": main_tasks,
                "control_tasks": control, "recall_after": args.recall_after, "task_max_requests": args.task_max_requests,
                "task_max_compactions": args.task_max_compactions, "task_max_failures": args.task_max_failures,
@@ -1808,6 +2048,7 @@ def main(argv=None):
                "probe_thinking": args.probe_thinking, "compact_every": args.compact_every, "seed": args.seed, "server_pid": args.server_pid,
                "sample_interval": args.sample_interval, "sample_source": args.sample_source,
                "thresholds": {k: getattr(args, "t_" + k) for k in DEFAULT_THRESHOLDS}}
+        check_config(cfg)
         precheck_server(cfg)
         precheck_sampler(cfg)
         os.makedirs(out, exist_ok=True)
