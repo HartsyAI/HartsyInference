@@ -106,6 +106,11 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   (`TextStreamPump`, alpha.220). Buffering is unbounded by decision: the sink runs on the decode thread inside
   the slot lock and device gate, so a blocking writer would stall decode while holding the GPU.
 - [ ] SSM recurrence profiling and long-context/quantized quality checks; per-architecture gaps are in LLM status.
+- [ ] Qwen4-35B-A3B (`qwen4exp`) open items; the evidence is in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) and
+  [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md): the llama.cpp comparison re-run on the series head with all four prompts, and the
+  Hugging Face comparison (the runbook's `hf-reference`); the `split` and `offload` stages and the CLI and API stages as one gated pod
+  run; speed on a split, under expert offload and on consumer cards; first-image latency and VRAM with the lazy tower; the 4090 + 3060
+  pair for the stage pipeline; MTP and speculative decoding, Vulkan, LoRA (refused by name).
 - [ ] Voice session (`HartsyInference.Voice`) follow-ups: partial transcripts need a streaming recognizer
   (`PartialTranscripts` is rejected until then); after a barge-in the history keeps the generated text rather than
   what the caller heard.

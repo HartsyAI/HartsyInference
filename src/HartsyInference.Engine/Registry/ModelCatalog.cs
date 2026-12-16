@@ -805,9 +805,10 @@ public static class ModelCatalog
                         TargetSubdir = "LLM/qwen35moe", Role = "mmproj" },
                 },
             },
-            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. It runs through the CLI and the API
-            // (text, image chat, tools). ValidationPending until every gate of docs/Checklists/QWEN4_POD_RUNBOOK.md holds: its llama.cpp and
-            // Hugging Face logit comparisons have not run. Status in MODEL_STATUS_LLM.md.
+            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0 (the repository's card; the sha256 pins
+            // are the Hugging Face LFS ids). It runs through the CLI and the API (text, image chat, tools). ValidationPending until every gate of
+            // docs/Checklists/QWEN4_POD_RUNBOOK.md holds: one llama.cpp comparison exists, on a pre-series engine, and the Hugging Face comparison
+            // has not run. Status in MODEL_STATUS_LLM.md.
             new CatalogEntry
             {
                 Id = "qwen4exp", Modality = txt, DisplayName = "Qwen4-35B-A3B (Q4_K_M)",

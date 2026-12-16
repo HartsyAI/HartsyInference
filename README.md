@@ -57,6 +57,12 @@ Bria models. On an RTX 3060 a `birefnet` cutout takes about 0.6 s with the defau
 12 to 22 s, depending on the CPU.
 See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
 
+Text covers chat models and vision-language models from GGUF and safetensors checkpoints. `hartsy text "Why is the sky blue?" -m qwen4exp`
+runs Qwen4-35B-A3B (Apache-2.0, official Q4_K_M GGUF plus its mmproj) on CUDA, with thinking and image questions through the CLI and
+the API and tool calls through the API; it splits layers across two cards and offloads experts to host memory when VRAM is short. Its logits have been compared
+with llama.cpp on one prompt only, so read
+[LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
+
 ## CLI and HTTP
 
 ```bash
