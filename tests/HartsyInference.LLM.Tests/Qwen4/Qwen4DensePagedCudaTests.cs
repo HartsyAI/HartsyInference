@@ -44,7 +44,8 @@ public sealed class Qwen4DensePagedCudaTests(ITestOutputHelper output)
         {
             KnobStore.Set(EngineKnobs.Qwen4DensePaged, densePaged);
             using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-            using Qwen4Model model = Qwen4RealShapeModel.Build(cuda, Layers, budget: 4096);
+            // A reserved cache of whole pages, as a generation reserves its prompt and steps: every pass's pages lie whole in the buffer.
+            using Qwen4Model model = Qwen4RealShapeModel.Build(cuda, Layers, budget: 4096, reservedContext: 512);
             using Qwen4DecodeState st = model.NewState();
             List<float> rows = [.. model.Advance(st, ids[..200], null)];
             rows.AddRange(model.Advance(st, ids[200..298], null));

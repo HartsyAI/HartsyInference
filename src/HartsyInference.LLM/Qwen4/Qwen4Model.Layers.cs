@@ -193,7 +193,8 @@ public sealed partial class Qwen4Model
             AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pass.Pages, pass.Lengths, causal: true,
                 scale);
             // The first attention layer of the pass asks the backend once whether its paged union row takes the call; the rest reuse that.
-            pass.Admitted ??= (P + T) / G + 1 <= cache.Keys.Shape[2] / G && be.PlanAttention(in call).Row?.Capability is
+            // Every page a row reads (from its length) must lie whole in the buffer: the kernel's page union is sized by whole pages.
+            pass.Admitted ??= (P + T + G - 1) / G <= cache.Keys.Shape[2] / G && be.PlanAttention(in call).Row?.Capability is
                 { PagedKv: true, SequenceLengths: true, MaxQueryTokens: 1, UsesQueryKey: AttentionFormats.F16 };
             if (pass.Admitted != true)
             {
