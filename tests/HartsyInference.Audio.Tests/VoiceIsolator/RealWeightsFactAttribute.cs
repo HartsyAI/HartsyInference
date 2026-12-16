@@ -9,10 +9,7 @@ public class RealWeightsFactAttribute : FactAttribute
 {
     public RealWeightsFactAttribute(params string[] environmentVariables)
     {
-        if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1")
-        {
-            return;
-        }
+        if (Required) return;
         foreach (string name in environmentVariables)
         {
             string? path = Environment.GetEnvironmentVariable(name);
@@ -22,5 +19,16 @@ public class RealWeightsFactAttribute : FactAttribute
                 return;
             }
         }
+    }
+
+    /// <summary>True under <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c>, where a missing resource or device is a failure and not a skip.</summary>
+    public static bool Required => Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1";
+
+    /// <summary>The file or folder a variable names. Fails the test when there is none.</summary>
+    public static string Resource(string name)
+    {
+        string? path = Environment.GetEnvironmentVariable(name);
+        Assert.True(File.Exists(path) || Directory.Exists(path), $"{name} is unset or names no existing file or folder.");
+        return path!;
     }
 }

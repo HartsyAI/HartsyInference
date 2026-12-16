@@ -11,8 +11,19 @@ public sealed class ConsoleStepProgress : IProgress<StepPreview>
 {
     private readonly string _label;
     private readonly string? _previewOutput;
+    private readonly TextWriter? _writer;
+    private readonly bool? _redirected;
+    private string? _stage;
     private long _previousTick;
     private bool _wrote;
+
+    /// <summary>Creates a counter that writes to <paramref name="writer"/> and treats the output as redirected or not as given, for tests.</summary>
+    internal ConsoleStepProgress(string label, TextWriter writer, bool redirected)
+        : this(label)
+    {
+        _writer = writer;
+        _redirected = redirected;
+    }
 
     /// <summary>Creates a counter labelled <paramref name="label"/> (e.g. "denoise", "mesh", "rollout").</summary>
     /// <param name="previewOutput">Optional PNG path for the latest static preview. Temporal previews are written
@@ -26,16 +37,50 @@ public sealed class ConsoleStepProgress : IProgress<StepPreview>
     /// <inheritdoc/>
     public void Report(StepPreview value)
     {
+        if (value.Stage is not null)
+        {
+            ReportStage(value);
+            return;
+        }
         long now = Stopwatch.GetTimestamp();
         // Interval since the previous tick, so a benchmark harness can read per-step cost off the log.
         string step = _previousTick == 0 ? "" : $" {Stopwatch.GetElapsedTime(_previousTick, now).TotalMilliseconds:F0} ms";
         _previousTick = now;
         string counter = value.TotalSteps > 0 ? $"{value.Step}/{value.TotalSteps}" : value.Step.ToString();
         string line = $"  {_label} [{counter}]{step}";
-        int width = Console.IsOutputRedirected ? line.Length : Math.Min(Console.WindowWidth - 1, 120);
-        Console.Write("\r" + line.PadRight(Math.Max(width, line.Length)));
+        int width = Redirected ? line.Length : LineWidth;
+        Out.Write("\r" + line.PadRight(Math.Max(width, line.Length)));
         _wrote = true;
         WritePreview(value);
+    }
+
+    private int LineWidth => _writer is null ? Math.Min(Console.WindowWidth - 1, 120) : 120;
+
+    private bool Redirected => _redirected ?? Console.IsOutputRedirected;
+
+    private TextWriter Out => _writer ?? Console.Out;
+
+    /// <summary>A staged tick: stage name, stage position, step and overall percent on one line. Redirected output gets one line when a stage starts and one when the run ends, not one per tick.</summary>
+    private void ReportStage(StepPreview value)
+    {
+        string counter = value.TotalSteps > 0 ? $"{value.Step}/{value.TotalSteps}" : value.Step.ToString();
+        string position = value.StageCount > 0 ? $" {value.StageIndex}/{value.StageCount}" : "";
+        string percent = value.OverallFraction is float fraction ? $" {fraction * 100:F0}%" : "";
+        string line = $"  {_label} {value.Stage}{position} [{counter}]{percent}";
+        if (Redirected)
+        {
+            bool stageStart = !string.Equals(_stage, value.Stage, StringComparison.Ordinal);
+            if (stageStart || value.OverallFraction >= 1f)
+            {
+                Out.WriteLine(line);
+            }
+            _stage = value.Stage;
+            return;
+        }
+        int width = LineWidth;
+        Out.Write("\r" + line.PadRight(Math.Max(width, line.Length)));
+        _stage = value.Stage;
+        _wrote = true;
     }
 
     /// <summary>Terminates the counter line if anything was ever reported.</summary>
@@ -43,11 +88,15 @@ public sealed class ConsoleStepProgress : IProgress<StepPreview>
     {
         if (_wrote)
         {
-            AnsiConsole.WriteLine();
+            if (_writer is null)
+                AnsiConsole.WriteLine();
+            else
+                _writer.WriteLine();
             _wrote = false;
         }
 
         _previousTick = 0;
+        _stage = null;
     }
 
     /// <summary>Writes an opt-in preview snapshot for terminals that cannot display pixels inline.</summary>

@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using HartsyInference.Audio.Io;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
@@ -27,6 +29,19 @@ namespace HartsyInference.Cli.Dispatch;
 /// per branch.</remarks>
 public static class GenerationDispatch
 {
+
+    /// <summary>Checks the request the run will build, before the model is fetched: a modality whose service can refuse a request without a
+    /// model throws here, so a refusal costs no download. The other modalities have no pre-check and return.</summary>
+    public static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(spec);
+        ArgumentNullException.ThrowIfNull(parameters);
+        if (spec.Modality == Modality.Music)
+        {
+            engine.Music.Validate(spec, BuildMusicRequest(prompt, parameters), parameters.GetBool("score-only", false));
+        }
+    }
 
     /// <summary>Runs one generation for <paramref name="spec"/>.</summary>
     /// <remarks><paramref name="prompt"/> is the text prompt for the generative modalities and an input file path for
@@ -449,13 +464,64 @@ public static class GenerationDispatch
         return StemsArtifact(stems, outputDir, Path.GetFileNameWithoutExtension(prompt.Trim().Trim('"')));
     }
 
+    private static WavSampleFormat? ParseWavFormat(string? value)
+        => MusicArtifact.TryParseWavFormat(value, out WavSampleFormat? format, out string? error)
+            ? format
+            : throw new ArgumentException(error);
+
     /// <summary>Text-to-music through <see cref="IMusicService"/>.</summary>
     private static async Task<GeneratedArtifact> MusicAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
     {
-        // Everything past the first four is optional: a null means "the model applies its own default", so an
-        // unset flag must NOT be materialised into a value here.
-        MusicRequest request = new MusicRequest
+        MusicRequest request = BuildMusicRequest(prompt, parameters);
+        // The score is the editable half of the song and costs seconds against minutes for the render, so it is worth
+        // asking for alone: write it out, edit it, feed it back with --abc.
+        if (parameters.GetBool("score-only", false))
+        {
+            ConsoleStepProgress? scoreProgress = quiet ? null : new ConsoleStepProgress("score");
+            ScorePlanResult plan;
+            try
+            {
+                plan = await engine.Music.PlanScoreAsync(spec, request, cancel, scoreProgress).ConfigureAwait(false);
+            }
+            finally
+            {
+                scoreProgress?.Finish();
+            }
+            GeneratedArtifact score = new GeneratedArtifact
+            {
+                Kind = ArtifactKind.Text,
+                Text = plan.Abc,
+                Extension = "abc",
+            };
+            score.Meta["score tokens"] = plan.ScoreTokens.ToString(CultureInfo.InvariantCulture);
+            score.Meta["prefix tokens"] = plan.PrefixTokens.ToString(CultureInfo.InvariantCulture);
+            score.Meta["audio budget"] = $"{plan.BudgetSeconds:0.0}s";
+            if (plan.Truncated)
+            {
+                score.Meta["truncated"] = "the score hit its token ceiling";
+            }
+            return score;
+        }
+        ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("generate");
+        AudioResult result;
+        Stopwatch clock = Stopwatch.StartNew();
+        try
+        {
+            result = await engine.Music.GenerateAsync(spec, request, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
+        return MusicArtifact.Build(result, clock.Elapsed);
+    }
+
+    /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
+    /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
+    private static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
+    {
+        return new MusicRequest
         {
             Vram = ParseVramOverrides(parameters),
             Prompt = prompt,
@@ -477,38 +543,8 @@ public static class GenerationDispatch
             Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
+            WavFormat = ParseWavFormat(parameters.Get("wav-format")),
         };
-        // The score is the editable half of the song and costs seconds against minutes for the render, so it is
-        // worth asking for alone: write it out, edit it, feed it back with --abc.
-        if (parameters.GetBool("score-only", false))
-        {
-            ScorePlanResult plan = await engine.Music.PlanScoreAsync(spec, request, cancel).ConfigureAwait(false);
-            GeneratedArtifact score = new GeneratedArtifact
-            {
-                Kind = ArtifactKind.Text,
-                Text = plan.Abc,
-                Extension = "abc",
-            };
-            score.Meta["score tokens"] = plan.ScoreTokens.ToString(CultureInfo.InvariantCulture);
-            score.Meta["prefix tokens"] = plan.PrefixTokens.ToString(CultureInfo.InvariantCulture);
-            score.Meta["audio budget"] = $"{plan.BudgetSeconds:0.0}s";
-            if (plan.Truncated)
-            {
-                score.Meta["truncated"] = "the score hit its token ceiling";
-            }
-            return score;
-        }
-        ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("generate");
-        AudioResult result;
-        try
-        {
-            result = await engine.Music.GenerateAsync(spec, request, progress, cancel).ConfigureAwait(false);
-        }
-        finally
-        {
-            progress?.Finish();
-        }
-        return AudioArtifact(result, "music");
     }
 
     /// <summary>Speech-to-text through <see cref="ITranscribeService"/>; "prompt" is the audio path, loaded into <see cref="AudioClip"/>.</summary>

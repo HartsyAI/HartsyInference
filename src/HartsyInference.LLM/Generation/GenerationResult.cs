@@ -19,6 +19,10 @@ public sealed record GenerationResult
     /// entry was supplied, or none of its tokens matched this call's prompt).</summary>
     public int ReusedPromptTokens { get; init; }
 
+    /// <summary>What happened to a held conversation this request could have reused, when it was not simply kept: its caches grown, or
+    /// why it was dropped (<c>ISsmPrefixReuse.LastReuseNote</c>); null otherwise.</summary>
+    public string? PrefixReuseNote { get; init; }
+
     /// <summary>Wall time from the first prefill to the sampled first token, in milliseconds (0 when the run was not timed).</summary>
     public double PrefillMilliseconds { get; init; }
 

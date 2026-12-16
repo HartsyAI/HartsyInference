@@ -1,0 +1,7 @@
+{
+  "id": "r01_recall_ticket",
+  "title": "Recall probe: the ticket of the oldest task in the conversation",
+  "kind": "probe",
+  "probe": "ticket",
+  "prompt": "Quick check before the next task (no tools needed): what was the ticket ID of the task \"{title}\" (project folder `{folder}/`) earlier in this conversation? Reply with only the ticket ID."
+}

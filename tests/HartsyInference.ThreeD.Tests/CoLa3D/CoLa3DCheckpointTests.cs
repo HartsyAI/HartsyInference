@@ -11,7 +11,7 @@ namespace HartsyInference.ThreeD.Tests.CoLa3D;
 [Trait("Category", "Integration")]
 public sealed class CoLa3DCheckpointTests
 {
-    [Theory]
+    [CoLa3DDecomposerTheory]
     [InlineData(CoLa3DConfig.QuerySourceKind.Fixed, 251)]
     [InlineData(CoLa3DConfig.QuerySourceKind.PromptMask, 273)]
     [InlineData(CoLa3DConfig.QuerySourceKind.PromptPoint, 256)]

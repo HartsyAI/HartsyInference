@@ -1,0 +1,13 @@
+# Weekend breakfast
+[recipe Pancakes]
+serves = 4
+ingredient: flour, 200 g
+ingredient: milk, 300 ml
+ingredient: eggs, 2
+step: Whisk everything into a smooth batter.
+step: Fry ladlefuls in a hot pan.
+
+[recipe Lemon tea]
+ingredient: black tea, 1 bag
+ingredient: lemon juice, 0.5 tbsp
+step: Steep for three minutes.
