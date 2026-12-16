@@ -30,6 +30,22 @@ public sealed class VggtOmegaTokens : IDisposable
     /// <summary>Camera and register tokens before the patches of a view; the camera token is the first.</summary>
     public int PatchStart { get; }
 
+    /// <summary>The last tap's camera token of every view, <c>[views * 2 * dim]</c> view-major: what Grog3D's flows embed as each view's camera
+    /// (upstream <c>camera_and_register_tokens[0, :, 0]</c>).</summary>
+    public float[] CameraTokens()
+    {
+        Tensor last = Taps[^1];
+        int width = (int)last.Shape[2], tokens = (int)last.Shape[1];
+        ReadOnlySpan<float> data = last.AsReadOnlySpan<float>();
+        float[] result = new float[Views * width];
+        for (int v = 0; v < Views; v++)
+        {
+            data.Slice(v * tokens * width, width).CopyTo(result.AsSpan(v * width, width));
+        }
+
+        return result;
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {

@@ -71,6 +71,7 @@ public sealed class VggtOmegaAggregatorTests(ITestOutputHelper output)
 
         List<string> failures = [];
         Compare("ref.pose_enc", pose, weights, failures);
+        Compare("ref.camera_token", tokens.CameraTokens(), weights, failures);
         Compare("ref.dense_fused", seen["dense_fused"], weights, failures);
         Compare("ref.depth", output.Depth, weights, failures);
         Compare("ref.depth_conf", output.Confidence, weights, failures);

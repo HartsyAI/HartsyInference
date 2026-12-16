@@ -34,7 +34,8 @@ from vggt_omega.utils.pose_enc import encoding_to_camera  # noqa: E402
 
 def tiny_config(embed_dim=64, depth=4):
     # head width 64 like the released model: one head
-    return dict(embed_dim=embed_dim, depth=depth, vit_depth=2, heads=1, registers=3, register_blocks=[1], taps=(0, 1, 2, 3))
+    return dict(embed_dim=embed_dim, depth=depth, vit_depth=2, heads=1, registers=3, register_blocks=[1], taps=(0, 1, 2, 3),
+                features=8, out_channels=[4, 8, 8, 8])
 
 
 def build(config, cuda_free=True):
@@ -60,7 +61,8 @@ def build(config, cuda_free=True):
     if config.get("aggregator_only"):
         return aggregator, None, None
     camera = CameraHead(dim_in=2 * embed_dim)
-    dense = DenseHead(dim_in=2 * embed_dim, patch_size=16, features=8, out_channels=[4, 8, 8, 8], intermediate_layer_idx=list(config["taps"]))
+    dense = DenseHead(dim_in=2 * embed_dim, patch_size=16, features=config["features"], out_channels=config["out_channels"],
+                      intermediate_layer_idx=list(config["taps"]))
     return aggregator, camera, dense
 
 
@@ -156,7 +158,8 @@ def main():
     else:
         checkpoint, out_path, *image_paths = rest
         from PIL import Image
-        config = dict(embed_dim=1024, depth=24, vit_depth=24, heads=16, registers=16, register_blocks=[2, 6, 9, 14, 20], taps=(4, 11, 17, 23))
+        config = dict(embed_dim=1024, depth=24, vit_depth=24, heads=16, registers=16, register_blocks=[2, 6, 9, 14, 20], taps=(4, 11, 17, 23),
+                      features=256, out_channels=[256, 512, 1024, 1024])
         aggregator, camera, dense = build(config)
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
         agg_state = {k[len("aggregator."):]: v for k, v in state.items() if k.startswith("aggregator.")}

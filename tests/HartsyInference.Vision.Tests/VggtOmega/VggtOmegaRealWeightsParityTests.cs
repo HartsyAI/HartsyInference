@@ -60,6 +60,7 @@ public sealed class VggtOmegaRealWeightsParityTests(ITestOutputHelper output)
         }
 
         Compare("ref.pose_enc", pose, reference, failures);
+        Compare("ref.camera_token", tokens.CameraTokens(), reference, failures);
         Compare("ref.depth", maps.Depth, reference, failures);
         Compare("ref.depth_conf", maps.Confidence, reference, failures);
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
