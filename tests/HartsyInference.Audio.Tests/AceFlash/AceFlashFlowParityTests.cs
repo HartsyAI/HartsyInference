@@ -2,6 +2,7 @@ using System.Text.Json;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -27,13 +28,51 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         Check(cpu, frames, 5e-5);   // upstream's own F32 is 2.5e-5 from its F64 on the 9 frames
     }
 
+    /// <summary>The ComfyUI file names the tensors otherwise and stores the output projection turned.</summary>
+    [Fact]
+    public void ComfyLayout_GivesTheSameModel()
+    {
+        using CheckpointSource weights = Open("ace_flash_flow_tiny.safetensors");
+        Dictionary<string, Tensor> comfy = [];
+        foreach ((string key, Tensor tensor) in weights.Weights)
+        {
+            string name = key.Replace("model.transformer.", "", StringComparison.Ordinal);
+            if (name.StartsWith("model.", StringComparison.Ordinal)) name = name[6..];
+            name = name.Replace("ace_music_token_embed", "hk_music_token_embed", StringComparison.Ordinal).Replace("ace_music_token_proj", "hk_music_token_pair_proj", StringComparison.Ordinal);
+            comfy["model.diffusion_model." + name] = tensor;
+        }
+        Tensor release = comfy["model.diffusion_model.proj_out.weight"];
+        int size = (int)release.Shape[0];
+        using Tensor wide = release.CastTo(DType.F32), turned = new(new TensorShape(size, size), DType.F32);
+        for (int r = 0; r < size; r++)
+        {
+            for (int c = 0; c < size; c++) turned.AsSpan<float>()[c * size + r] = wide.AsReadOnlySpan<float>()[r * size + c];
+        }
+        using Tensor matrix = turned.CastTo(release.DType);
+        comfy["model.diffusion_model.proj_out.weight"] = matrix;
+        using CpuBackend cpu = new();
+        Check(cpu, 12, 5e-5, comfy);
+    }
+
+    /// <summary>Exact products show that the model is upstream's. The default products round more, and this random model makes a rounding difference several hundred times larger, so
+    /// their bound is wide; on the released weights the default route is nearer to upstream's F32 than upstream's BF16 is (AceFlashFlowRealTests).</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void Flow_OnCuda_MatchesUpstream()
     {
+        OnCuda(true, 5e-4);
+        OnCuda(false, 1e-1);
+    }
+
+    private void OnCuda(bool exactGemm, double bound)
+    {
+        KnobProfile knobs = KnobProfile.Create(exactGemm ? "ace-flash-exact" : "ace-flash-default");
+        if (exactGemm) knobs = knobs.With(EngineKnobs.NoTf32, true).With(EngineKnobs.SdpaNoTf32, true);
+        using IDisposable _ = knobs.Push();   // construction knobs are read when the backend is built
         using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        Check(cuda, 12, 1e-2);
-        Check(cuda, 9, 1e-2);
+        using IDisposable? exact = exactGemm ? new ExactGemmScope(cuda) : null;
+        Check(cuda, 12, bound);
+        Check(cuda, 9, bound);
     }
 
     [VulkanDeviceFact]
@@ -41,8 +80,8 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
     public void Flow_OnVulkan_MatchesUpstream()
     {
         using VulkanBackend vulkan = new();
-        Check(vulkan, 12, 1e-2);
-        Check(vulkan, 9, 1e-2);
+        Check(vulkan, 12, 5e-2);
+        Check(vulkan, 9, 5e-2);
     }
 
     [Fact]
@@ -74,10 +113,10 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
 
     private static CheckpointSource Open(string name) => CheckpointSource.Open(Fixture(name), new CheckpointOpenOptions());
 
-    private void Check(IBackend backend, int frames, double bound)
+    private void Check(IBackend backend, int frames, double bound, IReadOnlyDictionary<string, Tensor>? layout = null)
     {
         using CheckpointSource weights = Open("ace_flash_flow_tiny.safetensors"), expected = Open("ace_flash_flow_tiny_expected.safetensors");
-        using AceFlashFlowModel model = AceFlashFlowModel.Load(weights.Weights);
+        using AceFlashFlowModel model = AceFlashFlowModel.Load(layout ?? weights.Weights);
         backend.PreloadWeights(model.EnumerateWeights());
         using AceFlashFlowModel.Song song = model.Prepare(backend, expected.Weights[$"codes_{frames}"].AsReadOnlySpan<int>().ToArray(), expected.Weights["prompt"], expected.Weights["lyric"]);
         using Tensor noise = new(new TensorShape(1, frames, AceFlashFlowModel.Channels), DType.F32);

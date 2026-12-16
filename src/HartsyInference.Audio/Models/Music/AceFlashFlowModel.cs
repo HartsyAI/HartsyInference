@@ -45,7 +45,9 @@ public sealed class AceFlashFlowModel : IDisposable
         // The input projection reads [latent, silence, mask, mark]; only the latent changes from step to step, so it is two projections here.
         _targetIn = Columns(Get("proj_in.weight"), 0, Hidden);
         _fixedIn = Columns(Get("proj_in.weight"), Hidden, 3 * Hidden);
-        _projectOut = Transposed(Get("proj_out.weight"));
+        // The release keeps the output projection as the transposed convolution it was trained as, the ComfyUI file as a matrix that is already turned.
+        Tensor projectOut = Get("proj_out.weight");
+        _projectOut = projectOut.Shape.Rank == 3 ? Transposed(projectOut) : Columns(projectOut, 0, Hidden);
     }
 
     private int Hidden => _trunk.DModel;
