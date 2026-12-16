@@ -101,7 +101,8 @@ public sealed class SsmGenerationPipeline
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
             && GraphDecodeFits(_model, promptIds.Length, maxTokens);
-        if (useGraph && !_graphTablesRefused && !GraphTablesStayResident((ISsmGraphDecodable)_model, Math.Min(promptIds.Length + maxTokens + 8, _model is Qwen35Model built ? built.BuiltContext : 8192)))
+        int graphTokens = Math.Min(promptIds.Length + maxTokens + 8, _model is Qwen35Model built ? built.BuiltContext : 8192);
+        if (useGraph && !_graphTablesRefused && !GraphTablesStayResident((ISsmGraphDecodable)_model, graphTokens))
         {
             _graphTablesRefused = true;
             useGraph = false;

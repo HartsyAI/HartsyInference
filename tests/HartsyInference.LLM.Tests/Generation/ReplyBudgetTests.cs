@@ -34,7 +34,8 @@ public sealed class ReplyBudgetTests
         Assert.Contains("this model's 4,096-token context", refused.Message, StringComparison.Ordinal);
     }
 
-    /// <summary>Where the engine holds fewer tokens per sequence than the checkpoint declares (Qwen4-35B: 262,143 of 262,144), both are named.</summary>
+    /// <summary>Where the engine holds fewer tokens per sequence than the checkpoint declares (Qwen4-35B: 262,143 of 262,144), both are
+    /// named.</summary>
     [Fact]
     public void AnEngineLimitUnderTheDeclaredContext_IsNamedBesideIt()
     {

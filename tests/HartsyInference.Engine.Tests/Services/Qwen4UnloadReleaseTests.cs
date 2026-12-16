@@ -82,7 +82,8 @@ public sealed class Qwen4UnloadReleaseTests : IDisposable
         byte[] rgb = new byte[8 * 8 * 3];
         for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)(i * 37);
         TextResult image = await engine.Text.GenerateAsync(spec, Request(
-            [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [new ImageData { Rgb = rgb, Width = 8, Height = 8 }] }], "unload-image"));
+            [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [new ImageData { Rgb = rgb, Width = 8, Height = 8 }] }],
+            "unload-image"));
         Assert.True(image.CompletionTokens >= 1, "the image turn produced no reply token");
     }
 

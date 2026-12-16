@@ -220,7 +220,7 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced?.Count ?? parameters.GetInt("max-tokens", 256),
+            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetInt("max-tokens", 256),
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,

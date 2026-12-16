@@ -84,8 +84,8 @@ public sealed class Qwen4VlGenerator
         int[] positions = MRopePositions.Build(prompt.Ids, _layout.ImagePad, [features.Grid], out _);
         int fitted = ReplyBudget.Fit(maxTokens, prompt.Ids.Length, _model.ContextWindow, _model.DeclaredContext);
         if (fitted < maxTokens)
-            Logs.Info($"[Qwen4VlGenerator] max_tokens {maxTokens:N0} cut to {fitted:N0}: the {prompt.Ids.Length:N0}-token prompt and the reply must fit "
-                + $"{ReplyBudget.Describe(_model.ContextWindow, _model.DeclaredContext)}.");
+            Logs.Info($"[Qwen4VlGenerator] max_tokens {maxTokens:N0} cut to {fitted:N0}: the {prompt.Ids.Length:N0}-token prompt and the reply "
+                + $"must fit {ReplyBudget.Describe(_model.ContextWindow, _model.DeclaredContext)}.");
         maxTokens = fitted;
         reasoningOpen = prompt.InitialParserState.ReasoningOpen;
         Logs.Info($"[Qwen4VlGenerator] image grid {features.Grid.H}x{features.Grid.W} ({features.Tokens} tokens); prompt {prompt.Ids.Length} tokens; "

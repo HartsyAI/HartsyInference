@@ -20,7 +20,8 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// <list type="bullet">
 /// <item><c>QWEN4_UNLOAD_CYCLES</c>: load, answer, unload cycles, default 3.</item>
 /// <item><c>QWEN4_UNLOAD_TOKENS</c>: the reply length of each answer, default 48.</item>
-/// <item><c>QWEN4_UNLOAD_FOLLOWUP</c>: 1 sends a second turn on the same conversation key, so the retained prefix cache is filled before the unload.</item>
+/// <item><c>QWEN4_UNLOAD_FOLLOWUP</c>: 1 sends a second turn on the same conversation key, so the retained prefix cache is filled before
+/// the unload.</item>
 /// <item><c>QWEN4_UNLOAD_IMAGE</c>: 1 adds an image turn to each cycle (the model's mmproj sidecar must sit beside it).</item>
 /// <item><c>QWEN4_UNLOAD_DROP_CACHE</c>: 1 advises the model files' clean page cache away before each load, so a container whose memory limit
 /// counts the page cache admits the load on what processes hold.</item>
@@ -48,8 +49,9 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         bool image = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_IMAGE") == "1";
         List<Snapshot> records = [];
         StringBuilder log = new();
-        log.AppendLine(CultureInfo.InvariantCulture, $"model {Path.GetFileName(path)} device {device} placement {placement ?? "(auto)"} cycles {cycles} "
-            + $"tokens {tokens} followUp {followUp} image {image} serverGC {GCSettings.IsServerGC} knobs '{Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")}'");
+        string knobs = Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS") ?? "";
+        log.AppendLine(CultureInfo.InvariantCulture, $"model {Path.GetFileName(path)} device {device} placement {placement ?? "(auto)"} "
+            + $"cycles {cycles} tokens {tokens} followUp {followUp} image {image} serverGC {GCSettings.IsServerGC} knobs '{knobs}'");
         records.Add(Snapshot.Take("start"));
         Exception? failure = null;
         using (InferenceEngine engine = new(device))
@@ -60,7 +62,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             {
                 Stopwatch clock = Stopwatch.StartNew();
                 string key = $"unload-bench-{cycle}";
-                if (dropCache) log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: dropped {DropFilePages(path) >> 20} MB of the model's page cache");
+                if (dropCache)
+                    log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: dropped {DropFilePages(path) >> 20} MB of the model's page cache");
                 try
                 {
                     TextResult first = await engine.Text.GenerateAsync(spec, Request(device, placement, tokens, key,
@@ -82,7 +85,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                             [new TextMessage { Role = TextRole.User, Content = "Describe this picture in one sentence.", Images = [Gradient()] }]));
                         Assert.True(seen.CompletionTokens > 0, $"Cycle {cycle}: the image answer is empty.");
                     }
-                    log.AppendLine(CultureInfo.InvariantCulture, $"cycle {cycle}: loaded and answered in {clock.Elapsed.TotalSeconds:F1} s ({first.CompletionTokens} tokens)");
+                    log.AppendLine(CultureInfo.InvariantCulture,
+                        $"cycle {cycle}: loaded and answered in {clock.Elapsed.TotalSeconds:F1} s ({first.CompletionTokens} tokens)");
                 }
                 catch (Exception ex)
                 {
@@ -118,7 +122,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             Snapshot before = records.Find(static r => r.Label == "engine")!;
             Snapshot after = records.FindLast(static r => r.Label.EndsWith(" unloaded", StringComparison.Ordinal))!;
             Assert.True(after.RssKb - before.RssKb <= limitKb,
-                $"The resident set after the last unload is {(after.RssKb - before.RssKb) >> 10} MB above the one before the first load; the limit is {limitKb >> 10} MB.");
+                $"The resident set after the last unload is {(after.RssKb - before.RssKb) >> 10} MB above the one before the first load; "
+                + $"the limit is {limitKb >> 10} MB.");
         }
     }
 
@@ -173,21 +178,23 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
     {
         StringBuilder sb = new(header);
         sb.AppendLine();
-        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | malloc free | mmapped | "
-            + "pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies");
+        sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | "
+            + "malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies");
         foreach (Snapshot r in records)
         {
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"{r.Label,-15}| {r.RssKb >> 10,7} | {r.RssAnonKb >> 10,8} | {r.RssFileKb >> 10,8} | {r.RssShmemKb >> 10,8} | {r.VmLckKb >> 10,7} | "
-                + $"{r.GcHeapBytes >> 20,8} | {r.GcCommittedBytes >> 20,9} | {r.MallocUsedBytes >> 20,11} | {r.MallocFreeBytes >> 20,11} | {r.MallocMappedBytes >> 20,7} | "
-                + $"{r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,11} | {r.CgroupAnonBytes >> 20,7} | {r.CgroupFileBytes >> 20,7} | {r.Threads,7} | "
+                + $"{r.GcHeapBytes >> 20,8} | {r.GcCommittedBytes >> 20,9} | {r.MallocUsedBytes >> 20,11} | {r.MallocFreeBytes >> 20,11} | "
+                + $"{r.MallocMappedBytes >> 20,7} | {r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,11} | {r.CgroupAnonBytes >> 20,7} | "
+                + $"{r.CgroupFileBytes >> 20,7} | {r.Threads,7} | "
                 + $"{r.NativeBufferBytes >> 20,10} | {r.MappedBytes >> 20,4} | {r.HostCopyBytes >> 20,11}");
         }
         foreach (Snapshot r in records)
         {
             sb.AppendLine();
             sb.AppendLine(CultureInfo.InvariantCulture, $"[{r.Label}] largest mappings by Rss (MB rss / anon / size, name):");
-            foreach (Mapping m in r.Top) sb.AppendLine(CultureInfo.InvariantCulture, $"  {m.RssKb >> 10,7} {m.AnonKb >> 10,7} {m.SizeKb >> 10,8}  {m.Name}");
+            foreach (Mapping m in r.Top)
+                sb.AppendLine(CultureInfo.InvariantCulture, $"  {m.RssKb >> 10,7} {m.AnonKb >> 10,7} {m.SizeKb >> 10,8}  {m.Name}");
             sb.AppendLine(CultureInfo.InvariantCulture, $"  mappings by kind (MB rss): {r.Kinds}");
             sb.AppendLine(CultureInfo.InvariantCulture, $"  threads: {r.ThreadNames}");
         }
@@ -198,8 +205,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
 
     private sealed record Snapshot(string Label, long RssKb, long RssAnonKb, long RssFileKb, long RssShmemKb, long VmLckKb, long GcHeapBytes,
         long GcCommittedBytes, long MallocUsedBytes, long MallocFreeBytes, long MallocMappedBytes, long EnginePinnedBytes, long MemAvailableKb,
-        long CgroupAnonBytes, long CgroupFileBytes, int Threads, long NativeBufferBytes, long MappedBytes, long HostCopyBytes, IReadOnlyList<Mapping> Top,
-        string Kinds, string ThreadNames)
+        long CgroupAnonBytes, long CgroupFileBytes, int Threads, long NativeBufferBytes, long MappedBytes, long HostCopyBytes,
+        IReadOnlyList<Mapping> Top, string Kinds, string ThreadNames)
     {
         /// <summary>One line for the progress log.</summary>
         public string Brief() =>
@@ -218,8 +225,9 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             long fileKb = status.TryGetValue("RssFile", out long file) ? file : smapsRssKb - smapsAnonKb;
             return new Snapshot(label, rssKb, anonKb, fileKb, status.GetValueOrDefault("RssShmem"),
                 status.GetValueOrDefault("VmLck"), GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes, used, free, mapped,
-                PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"), cgroup.GetValueOrDefault("file"),
-                self.Threads.Count, NativeBuffer.LiveBytes, MmapHandle.LiveMappedBytes, StreamedWeightHostCopies.ProcessBytesHeld, top, kinds, ReadThreadNames());
+                PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"),
+                cgroup.GetValueOrDefault("file"), self.Threads.Count, NativeBuffer.LiveBytes, MmapHandle.LiveMappedBytes,
+                StreamedWeightHostCopies.ProcessBytesHeld, top, kinds, ReadThreadNames());
         }
 
         private static Dictionary<string, long> ReadKeyed(string file)
@@ -231,7 +239,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                 int colon = line.IndexOf(':');
                 if (colon <= 0) continue;
                 string[] parts = line[(colon + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length > 0 && long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out long v)) values[line[..colon]] = v;
+                if (parts.Length > 0 && long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out long v))
+                    values[line[..colon]] = v;
             }
             return values;
         }
@@ -243,7 +252,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
             foreach (string line in File.ReadAllLines(file))
             {
                 string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length == 2 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long v)) values[parts[0]] = v;
+                if (parts.Length == 2 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long v))
+                    values[parts[0]] = v;
             }
             return values;
         }
@@ -314,7 +324,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                 catch (IOException) { continue; }
                 names[comm] = names.GetValueOrDefault(comm) + 1;
             }
-            return string.Join(", ", names.OrderBy(static n => n.Key, StringComparer.Ordinal).Select(static n => n.Value == 1 ? n.Key : $"{n.Key} x{n.Value}"));
+            return string.Join(", ", names.OrderBy(static n => n.Key, StringComparer.Ordinal)
+                .Select(static n => n.Value == 1 ? n.Key : $"{n.Key} x{n.Value}"));
         }
     }
 
