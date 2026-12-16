@@ -128,9 +128,11 @@ public sealed class Qwen4StateGrowthTests
     public void Cuda_StepGraphs_AfterAGrowth_RecaptureAndMatch()
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4Model model = Load(cuda, reserve: 32, budget: 4096);
+        // The packed real-shape trunk (the step-graph tests' model): the tiny F32 checkpoint's host matrices do not take a captured step.
+        using Qwen4Model model = Qwen4RealShapeModel.Build(cuda, [true, false], fileTypes: true, reservedContext: 32);
         model.UseStepGraph = true;
-        int[] ids = Ids(40);
+        Random random = new(5);
+        int[] ids = [.. Enumerable.Range(0, 40).Select(_ => random.Next(model.Config.VocabSize))];
         using Qwen4DecodeState grown = model.NewState(32), sized = model.NewState(256);
         List<float> got = [.. model.Advance(grown, ids[..24], null)], want = [.. model.Advance(sized, ids[..24], null)];
         for (int t = 24; t < 30; t++)
