@@ -13,10 +13,12 @@ using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Audio;
 
-/// <summary>ACE Music V1 Flash: a description and lyrics to a full song, 48 kHz stereo, up to ten minutes. Another architecture than <see cref="AceStepMusicModel">ACE-Step</see>: a looped
-/// Qwen3.5 language model writes a plan, a score if asked, and 25 music tokens a second, and a Qwen3.5 flow stage and a spectral decoder render them.</summary>
-/// <remarks>The weights are ComfyUI's INT8 ConvRot file, which holds every stage and both tokenizers. A path to a folder with the original release (<c>lm/</c>, <c>dit/</c>,
-/// <c>decoder/</c>) loads that in BF16. Licence: ACE Music v1 Flash Community License; a service whose main purpose is making music from users' prompts needs a separate one.</remarks>
+/// <summary>ACE Music V1 Flash: a description and lyrics to a full song, 48 kHz stereo, up to ten minutes. Another architecture than
+/// <see cref="AceStepMusicModel">ACE-Step</see>: a looped Qwen3.5 language model writes a plan, a score if asked, and 25 music tokens a second, and a
+/// Qwen3.5 flow stage and a spectral decoder render them.</summary>
+/// <remarks>The weights are ComfyUI's INT8 ConvRot file, which holds every stage and both tokenizers. A path to a folder with the original release
+/// (<c>lm/</c>, <c>dit/</c>, <c>decoder/</c>) loads that in BF16. Licence: ACE Music v1 Flash Community License; a service whose main purpose is
+/// making music from users' prompts needs a separate one.</remarks>
 internal static class AceFlashMusicModel
 {
     /// <summary>The family's id on the command line and in the API.</summary>
@@ -37,7 +39,8 @@ internal static class AceFlashMusicModel
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
-        if (context.Loras is { Entries.Count: > 0 }) throw new NotSupportedException("ACE Music V1 Flash does not take LoRAs yet; remove them from the request.");
+        if (context.Loras is { Entries.Count: > 0 })
+            throw new NotSupportedException("ACE Music V1 Flash does not take LoRAs yet; remove them from the request.");
         if (!string.IsNullOrEmpty(selector.Variant) && !selector.Variant.Equals(Id, StringComparison.OrdinalIgnoreCase) && selector.LocalPath is null)
             throw new NotSupportedException($"ACE Music V1 Flash has no variant '{selector.Variant}'; use '{Id}'.");
         string path = selector.LocalPath is { Length: > 0 } local ? local : Placed() ?? await FetchAsync(cancel).ConfigureAwait(false);
@@ -47,7 +50,8 @@ internal static class AceFlashMusicModel
         {
             AceFlashPipeline pipeline = Directory.Exists(path) ? LoadRelease(path, context.Backend, held) : LoadComfy(path, context.Backend, held);
             held.Reverse();
-            return new MusicRunner(AceFlashDecoder.SampleRate, (backend, request, ct) => Generate(pipeline, backend, request, ct), pipeline, new CompositeDisposable([.. held]));
+            return new MusicRunner(AceFlashDecoder.SampleRate, (backend, request, ct) => Generate(pipeline, backend, request, ct), pipeline,
+                new CompositeDisposable([.. held]));
         }
         catch
         {
@@ -68,19 +72,22 @@ internal static class AceFlashMusicModel
     private static AceFlashPipeline LoadComfy(string path, IBackend backend, List<IDisposable> held)
     {
         CheckpointSource source = Open(path, held);
-        if (!source.Weights.ContainsKey($"{LanguageModelPrefix}.initial_state.weight") || !source.Weights.ContainsKey("model.diffusion_model.target_proj.weight"))
-            throw new NotSupportedException($"'{path}' is not an ACE Music V1 Flash checkpoint: expected ComfyUI's single file, or a folder with the release's lm, dit and decoder folders.");
+        if (!source.Weights.ContainsKey($"{LanguageModelPrefix}.initial_state.weight")
+            || !source.Weights.ContainsKey("model.diffusion_model.target_proj.weight"))
+            throw new NotSupportedException($"'{path}' is not an ACE Music V1 Flash checkpoint: expected ComfyUI's single file, "
+                + "or a folder with the release's lm, dit and decoder folders.");
         Dictionary<string, Tensor> weights = new(source.Weights, StringComparer.Ordinal);
         held.Add(QuantizedWeightPolicy.PrepareForBackend(weights, backend, DType.BF16));
-        AceFlashLanguageModel writer = AceFlashLanguageModel.Load(weights, LanguageModelPrefix, AceFlashLoopWeights.FromComfy(weights, LanguageModelPrefix),
-            weights["text_encoders.ace_lm_tokenizer_json"].AsReadOnlySpan<byte>());
+        AceFlashLanguageModel writer = AceFlashLanguageModel.Load(weights, LanguageModelPrefix,
+            AceFlashLoopWeights.FromComfy(weights, LanguageModelPrefix), weights["text_encoders.ace_lm_tokenizer_json"].AsReadOnlySpan<byte>());
         return AceFlashPipeline.Load(writer, weights, weights, weights["text_encoders.ace_dit_tokenizer_json"].AsReadOnlySpan<byte>());
     }
 
     private static AceFlashPipeline LoadRelease(string folder, IBackend backend, List<IDisposable> held)
     {
         string lm = Path.Combine(folder, "lm"), dit = Path.Combine(folder, "dit");
-        CheckpointSource trunk = Open(Path.Combine(lm, "model.safetensors"), held), loop = Open(Path.Combine(lm, "loop", "weights.safetensors"), held),
+        CheckpointSource trunk = Open(Path.Combine(lm, "model.safetensors"), held),
+            loop = Open(Path.Combine(lm, "loop", "weights.safetensors"), held),
             flow = Open(Path.Combine(dit, "weights.safetensors"), held), decoder = Open(Path.Combine(folder, "decoder", "weights.safetensors"), held);
         // The release has no start table: upstream draws it from this seed at every load.
         const int positions = AceFlashSongWriter.MaxContext, width = 2048;
@@ -91,7 +98,8 @@ internal static class AceFlashMusicModel
         AceFlashLoopWeights boundary = AceFlashLoopWeights.FromRelease(loop.Weights, table);
         held.Add(boundary.Scale);
         held.Add(boundary.Decay);
-        AceFlashLanguageModel writer = AceFlashLanguageModel.Load(trunk.Weights, "model.language_model", boundary, File.ReadAllBytes(Path.Combine(lm, "tokenizer.json")));
+        AceFlashLanguageModel writer = AceFlashLanguageModel.Load(trunk.Weights, "model.language_model", boundary,
+            File.ReadAllBytes(Path.Combine(lm, "tokenizer.json")));
         return AceFlashPipeline.Load(writer, flow.Weights, decoder.Weights, File.ReadAllBytes(Path.Combine(dit, "tokenizer", "tokenizer.json")));
     }
 
@@ -117,21 +125,26 @@ internal static class AceFlashMusicModel
         return MusicAudio.Stereo(result.Left, result.Right) with { Meta = meta };
     }
 
-    /// <summary>Maps the engine's music request: <see cref="MusicRequest.Genre"/> is the description and <see cref="MusicRequest.Prompt"/> the lyrics, as for the other song models.
-    /// The shared sampling fields are the music tokens', the <c>Lm*</c> fields the plan's and the
-    /// <c>Yue2Abc*</c> fields the score's, which <see cref="MusicRequest.Yue2Cot"/> <c>full</c> asks for. What the model cannot do is refused by name.</summary>
+    /// <summary>Maps the engine's music request: <see cref="MusicRequest.Genre"/> is the description and <see cref="MusicRequest.Prompt"/> the
+    /// lyrics, as for the other song models. The shared sampling fields are the music tokens', the <c>Lm*</c> fields the plan's and the
+    /// <c>Yue2Abc*</c> fields the score's, which <see cref="MusicRequest.Yue2Cot"/> <c>full</c> asks for. What the model cannot do is refused by
+    /// name.</summary>
     internal static AceFlashSongRequest BuildRequest(MusicRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Genre))
-            throw new ArgumentException("ACE Music V1 Flash needs a description of the song in the genre field; the prompt holds the lyrics, or [Instrumental].", nameof(request));
+            throw new ArgumentException("ACE Music V1 Flash needs a description of the song in the genre field; "
+                + "the prompt holds the lyrics, or [Instrumental].", nameof(request));
         Refuse(request.CfgScale is { } cfg && cfg != 1, "guidance", "leave the guidance scale unset or at 1");
-        Refuse(request.InferMethod is { Length: > 0 } method && !method.Equals("midpoint", StringComparison.OrdinalIgnoreCase), "another solver than midpoint", "leave the method unset");
-        Refuse(request.ReferenceAudio is not null || request.ReferenceVocal is not null || request.ReferenceInstrumental is not null, "reference audio", "remove it");
+        Refuse(request.InferMethod is { Length: > 0 } method && !method.Equals("midpoint", StringComparison.OrdinalIgnoreCase),
+            "another solver than midpoint", "leave the method unset");
+        Refuse(request.ReferenceAudio is not null || request.ReferenceVocal is not null || request.ReferenceInstrumental is not null,
+            "reference audio", "remove it");
         Refuse(!string.IsNullOrWhiteSpace(request.Yue2Abc), "a given ABC score", "remove it; the model writes its own");
         bool score = string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
         Refuse(!score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("off", StringComparison.OrdinalIgnoreCase), "that score mode",
             "use full or off");
-        Refuse(!string.IsNullOrWhiteSpace(request.NegativePrompt) || !string.IsNullOrWhiteSpace(request.LmNegativePrompt), "negative prompts", "remove them");
+        Refuse(!string.IsNullOrWhiteSpace(request.NegativePrompt) || !string.IsNullOrWhiteSpace(request.LmNegativePrompt),
+            "negative prompts", "remove them");
         AceFlashSampling plan = AceFlashSampling.Plan, music = AceFlashSampling.Music;
         return new AceFlashSongRequest
         {

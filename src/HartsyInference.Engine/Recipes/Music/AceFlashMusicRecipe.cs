@@ -2,7 +2,8 @@ using HartsyInference.Audio.Models.Music;
 
 namespace HartsyInference.Engine.Recipes.Music;
 
-/// <summary>ACE Music V1 Flash at the release's own settings: sixteen midpoint intervals without guidance. The length is the model's choice, as in upstream's program; ComfyUI's node asks for 30 s.</summary>
+/// <summary>ACE Music V1 Flash at the release's own settings: sixteen midpoint intervals without guidance. The length is the model's choice, as in
+/// upstream's program; ComfyUI's node asks for 30 s.</summary>
 public sealed class AceFlashMusicRecipe : IMusicRecipe
 {
     /// <inheritdoc/>

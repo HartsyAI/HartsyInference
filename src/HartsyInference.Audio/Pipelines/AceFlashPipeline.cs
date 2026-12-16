@@ -127,7 +127,8 @@ public sealed class AceFlashPipeline : IDisposable
         {
             int[] ids = _conditionTokenizer.Encode(text, addSpecial: true);
             if (ids.Length > encoder.Limit)
-                Logs.Warning($"[ACE Music Flash] a condition text has {ids.Length} tokens and the flow stage reads {encoder.Limit}; the rest is left out.");
+                Logs.Warning($"[ACE Music Flash] a condition text has {ids.Length} tokens and the flow stage "
+                    + $"reads {encoder.Limit}; the rest is left out.");
             return Stage(backend, encoder.EnumerateWeights(), () => OnHost(backend, encoder.Encode(backend, ids)));
         }
 
