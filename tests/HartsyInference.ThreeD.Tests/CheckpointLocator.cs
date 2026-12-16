@@ -4,6 +4,9 @@ namespace HartsyInference.ThreeD.Tests;
 /// that was looked in) instead of failed.</summary>
 internal static class CheckpointLocator
 {
+    /// <summary>True under <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> (a mandatory campaign): a missing checkpoint must fail the test, not skip it.</summary>
+    public static bool Required => Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1";
+
     /// <summary>The UniRig checkpoint at <paramref name="relativePath"/> under <c>HARTSY_UNIRIG_DIR</c>, or under <c>Models/3D/unirig</c> above the test directory; null when it is not there.</summary>
     public static string? UniRig(string relativePath)
     {
