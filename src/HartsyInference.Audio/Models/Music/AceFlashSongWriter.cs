@@ -52,25 +52,26 @@ public sealed partial class AceFlashSongWriter
         string chat = AceFlashPrompt.Chat(request.Caption, lyrics, request.WriteScore);
         (AceFlashPlan plan, double duration) = WritePlan(request, chat, given, progress, cancel);
         string opened = $"{chat}{plan.Text}\n{AceFlashScore.Start}\n";
-        string? score = request.WriteScore ? WriteScore(request, _model.Encode(opened), progress, cancel) : null;
+        (string? score, bool truncated) = request.WriteScore ? WriteScore(request, _model.Encode(opened), progress, cancel) : (null, false);
         string prefix = score is null ? $"{AceFlashPrompt.Chat(request.Caption, lyrics, score: false)}{plan.Text}"
             : $"{opened}{score}{AceFlashScore.End}";
         int[] codes = WriteMusic(request, _model.Encode($"{prefix}\n\n"), budget, progress, cancel);
-        return new AceFlashSong(plan, duration, score, codes);
+        return new AceFlashSong(plan, duration, score, truncated, codes);
     }
 
     /// <summary>The score up to its end marker. One that does not end keeps its complete bars; null when it has none.</summary>
-    private string? WriteScore(AceFlashSongRequest request, int[] prefix, Action<AceFlashStage, int, int>? progress, CancellationToken cancel)
+    private (string? Score, bool Truncated) WriteScore(AceFlashSongRequest request, int[] prefix, Action<AceFlashStage, int, int>? progress,
+        CancellationToken cancel)
     {
         List<int> ids = [];
         Continue(AceFlashStage.Score, prefix, ids, request.ScoreSampling, request.Seed, ScoreTokens, progress, cancel);
         string written = _model.Decode(ids);
         int end = written.IndexOf(AceFlashScore.End, StringComparison.Ordinal);
-        if (end >= 0) return written[..end];
+        if (end >= 0) return (written[..end], false);
         string? bars = AceFlashScore.CompleteBars(written);
         Logs.Warning($"ACE Music V1 Flash: the score was not closed; "
             + $"{(bars is null ? "it has no complete bar and is left out" : "its complete bars are kept")}.");
-        return bars is null ? null : $"{bars}\n";
+        return (bars is null ? null : $"{bars}\n", true);
     }
 
     private (AceFlashPlan Plan, double Duration) WritePlan(AceFlashSongRequest request, string chat, Dictionary<string, string> given,
