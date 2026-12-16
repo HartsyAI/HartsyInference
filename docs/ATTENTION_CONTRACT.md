@@ -61,7 +61,20 @@ and the rows past that are never read. It is then one call per sequence. Under t
 the sequence's last positions, so row `j` sits at `lengths[b] − Sq + j`; a row below position zero attends nothing.
 Without the causal rule every row attends all `lengths[b]` keys. Such a call leaves the shared positions unset and
 carries no other position-dependent or additive term: a window, a block size, a bias, a softcap, sinks and ALiBi are
-refused, and so are paged keys and values. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
+refused.
+
+A call with sequence lengths may also be **paged** (`AttentionCall.FromPagedDecodeWithLengths`): its `B` sequences share
+one layer's page buffers (key and value batch 1, whatever `B` is), and the I32 page table holds one line of equal width
+per sequence, `[B, pages per line]`. Row `r` of sequence `b` is buffer row `table[b, r / pageSize] × pageSize + r mod
+pageSize`; a line must reach its sequence's length, entries past it are never read, and a length longer than the page
+buffers' `Skv` rows is refused (so the line's reach and `Skv` never clamp it differently). The stated highest page bounds the entries that are read. This is how a
+sparse selection reads only its chosen keys: each query row is a sequence of one row whose line lists the pages it
+selected (Qwen4's indexer groups, its own incomplete group last). The host reference gathers each sequence's rows through
+its line and runs the contiguous call; CUDA's `flash.decode.lengths.paged` (F.10) reads them in place. An owner may state
+`AttentionKvPages.DistinctPages`: no line lists a page twice among the pages its length reads, so each key counts once per
+sequence in any reading order. Only then may a backend attend several sequences against the union of their pages; CUDA's
+`flash.prefill.lengths.paged` (F.11, F16 tensor cores) takes 16 one-row sequences at a time that way and declines a call
+that does not state it. The flag changes no result the contract defines; it only admits that row. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
 `[B, Hq, Sq]`, §3). Only a row that declares `SequenceLengths`, or `Lse`, takes a call that uses it; every other row
 excludes the call, and a GPU backend without such a row refuses it. The host reference runs both, and the CPU backend
 takes such a call through it. On CUDA and on Vulkan one row declares both, `flash.decode.lengths`: F32 head-major Q and
@@ -279,7 +292,9 @@ The planner reproduces these until the row that owns each is rewritten.
   whatever the knob says later. No model sets the knob.
 - CUDA runs F32 attention GEMMs in TF32 unless `numerics.sdpaNoTf32` is set (read when the backend is constructed; the
   `reference` profile sets it; `numerics.noTf32` does not reach them), and `FlashAttention`'s F32 prefill narrows to F16
-  without a permission.
+  without a permission. The exception is a query tile of 256 rows or more, whose GEMMs run strided-batched over every head in plain FP32
+  (cuBLAS takes TF32 for a batched call where the per-head one ran FP32); the diagnostic `numerics.sdpaTiledGemmForm` (`perhead`,
+  `batched`) forces one form for every tile.
 - CUDA's materialized F32→F16 cast does not saturate; cuDNN's does.
 - CUDA chooses between the materialized and tiled paths, the tile height, and cuDNN or FA2 prefill from free VRAM. The tile holds about a
   quarter of free VRAM in F32 scores and never fewer than 128 MB (unless `numerics.sdpaTile` or the query length asks for less, or the 128 MB

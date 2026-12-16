@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Prompting;
 
@@ -14,19 +16,27 @@ namespace HartsyInference.Engine.Features;
 /// <c>summary.caption</c> is the untagged prompt and whose <c>items</c> are the regions, boxed in pixels about the canvas
 /// centre (<c>abs_centralized</c>, <c>yxyx</c>).</item>
 /// </list></summary>
-public static class LayoutPromptBuilder
+public static partial class LayoutPromptBuilder
 {
     private const int Grid = 1000;
 
     /// <summary>Decimals a pixel edge is rounded to before it is floored or ceiled (see <see cref="CenteredPixelBox"/>).</summary>
     private const int EdgeDecimals = 3;
 
-    /// <summary>Splits <paramref name="rawPrompt"/> into its untagged text and the layout table its region parts describe
-    /// (null when it has none). Each region's emphasis grammar is dropped from its description, because the table is
-    /// read as literal text. Cite box N in the prompt as <c>&lt;obj_N&gt;</c>.</summary>
+    /// <summary>Splits <paramref name="rawPrompt"/> into its untagged text and its layout table (null when it has none). The
+    /// table is either written out at the end of the prompt (see <see cref="TrySplitWrittenTable"/>) and kept as typed, or
+    /// built from the prompt's region parts. Each region's emphasis grammar is dropped from its description, because the
+    /// table is read as literal text. Cite box N in the prompt as <c>&lt;obj_N&gt;</c>.</summary>
+    /// <exception cref="ArgumentException">The prompt has both region parts and a written table.</exception>
     public static (string Prompt, string? Table) Split(string rawPrompt)
     {
         ArgumentNullException.ThrowIfNull(rawPrompt);
+        if (TrySplitWrittenTable(rawPrompt, out string caption, out string written))
+        {
+            if (RegionalPromptResolver.HasRegionParts(caption))
+                throw new ArgumentException("The prompt has both region tags and a box table. Put every box in one of them.", nameof(rawPrompt));
+            return (caption, written);
+        }
         if (!RegionalPromptResolver.HasRegionParts(rawPrompt))
             return (rawPrompt, null);
         PromptRegionParser parsed = new PromptRegionParser(rawPrompt);
@@ -51,6 +61,75 @@ public static class LayoutPromptBuilder
         table.Append(']');
         return (parsed.GlobalPrompt.TrimEnd(), table.ToString());
     }
+
+    /// <summary>Whether <paramref name="prompt"/> ends in a FLUX.3 box table, BFL's <c>bbox.detect</c>: a JSON list whose every
+    /// row has an <c>id</c> and at least one valid box on the 0–1000 grid, <c>bbox</c> for a new element or <c>src_bbox</c> /
+    /// <c>tgt_bbox</c> (with <c>from</c>) for an edit, where a null box removes or adds the element. A caption that only
+    /// ends in a bracket, such as <c>[SALE]</c>, is not a table.</summary>
+    public static bool TrySplitWrittenTable(string prompt, out string caption, out string table)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        caption = prompt;
+        table = "";
+        if (!prompt.AsSpan().TrimEnd().EndsWith("]"))
+            return false;
+        // The last '[' the rest of the prompt parses from. Not a plain search: descriptions may hold brackets of their own.
+        for (int start = prompt.LastIndexOf('['); start >= 0; start = start == 0 ? -1 : prompt.LastIndexOf('[', start - 1))
+        {
+            JsonDocument document;
+            try
+            {
+                document = JsonDocument.Parse(prompt.AsMemory(start));
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+            using (document)
+            {
+                if (document.RootElement.GetArrayLength() == 0 || !document.RootElement.EnumerateArray().All(IsBoxRow))
+                    return false;
+            }
+            caption = prompt[..start].TrimEnd();
+            table = prompt[start..].TrimEnd();
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsBoxRow(JsonElement row) => row.ValueKind == JsonValueKind.Object
+        && row.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String && IsRowId(id.GetString()!)
+        && (HasGridBox(row, "bbox") || HasGridBox(row, "src_bbox") || HasGridBox(row, "tgt_bbox"));
+
+    private static bool HasGridBox(JsonElement row, string name) => row.TryGetProperty(name, out JsonElement box) && TryReadGridBox(box, out _);
+
+    /// <summary>Reads a <c>[ymin, xmin, ymax, xmax]</c> with positive area on the grid. No edge above 1 means fractions, not the grid.</summary>
+    internal static bool TryReadGridBox(JsonElement element, out double[] box)
+    {
+        box = [];
+        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() != 4
+            || element.EnumerateArray().Any(edge => edge.ValueKind != JsonValueKind.Number))
+        {
+            return false;
+        }
+        return TryReadGridBox(element[0].GetDouble(), element[1].GetDouble(), element[2].GetDouble(), element[3].GetDouble(), out box);
+    }
+
+    /// <inheritdoc cref="TryReadGridBox(JsonElement, out double[])"/>
+    internal static bool TryReadGridBox(double ymin, double xmin, double ymax, double xmax, out double[] box)
+    {
+        box = [];
+        if (!(ymin >= 0 && xmin >= 0 && ymax > ymin && xmax > xmin && ymax <= Grid && xmax <= Grid && Math.Max(ymax, xmax) > 1))
+            return false;
+        box = [ymin, xmin, ymax, xmax];
+        return true;
+    }
+
+    /// <summary>Whether <paramref name="id"/> can name a box row: a letter, then letters, digits and underscores.</summary>
+    internal static bool IsRowId(string id) => RowId().IsMatch(id);
+
+    [GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9_]*\z", RegexOptions.CultureInvariant)]
+    private static partial Regex RowId();
 
     /// <summary>The ComfyUI <c>Flux3LayoutPrompt</c> string: the untagged prompt, a space, then the table; the prompt
     /// unchanged when it has no region parts.</summary>
@@ -131,7 +210,7 @@ public static class LayoutPromptBuilder
     private static int ToGrid(float value) => Math.Clamp((int)Math.Round((double)value * Grid, MidpointRounding.ToEven), 0, Grid);
 
     /// <summary>Python <c>json.dumps</c> string escaping with <c>ensure_ascii=False</c>.</summary>
-    private static void AppendJsonString(StringBuilder sb, string value)
+    internal static void AppendJsonString(StringBuilder sb, string value)
     {
         sb.Append('"');
         foreach (char c in value)

@@ -31,7 +31,10 @@ public static unsafe class StridedCopyReference
         if (output.DType == DType.F32)
         {
             float* o = (float*)output.DataPointer, i = (float*)input.DataPointer;
-            Walk(g, (d, s) => o[d] += i[s]);
+            WalkRows(g, (d, s, count, dStep, sStep) =>
+            {
+                for (long n = 0; n < count; n++) o[d + n * dStep] += i[s + n * sStep];
+            });
         }
         else if (output.DType == DType.F16)
         {
@@ -83,7 +86,15 @@ public static unsafe class StridedCopyReference
     }
 
     private static void Copy<T>(T* output, T* input, in StridedCopyGeometry g) where T : unmanaged
-        => Walk(g, (d, s) => output[d] = input[s]);
+        => WalkRows(g, (d, s, count, dStep, sStep) =>
+        {
+            if (dStep == 1 && sStep == 1)
+            {
+                Buffer.MemoryCopy(input + s, output + d, count * sizeof(T), count * sizeof(T));
+                return;
+            }
+            for (long n = 0; n < count; n++) output[d + n * dStep] = input[s + n * sStep];
+        });
 
     private static void Pad<T>(T* output, T* input, in PadGeometry g) where T : unmanaged
     {
@@ -115,16 +126,26 @@ public static unsafe class StridedCopyReference
         }
     }
 
+    /// <summary>One run along the innermost axis: where it starts in the destination and the source, its length and its two steps.</summary>
+    private delegate void RowVisitor(long destination, long source, long count, long destinationStep, long sourceStep);
+
     /// <summary>Visits every (destination, source) element offset pair of the geometry in row-major order of its extents.</summary>
-    private static void Walk(in StridedCopyGeometry g, Action<long, long> visit)
+    private static void Walk(in StridedCopyGeometry g, Action<long, long> visit) => WalkRows(g, (d, s, count, dStep, sStep) =>
     {
-        int rank = g.Rank;
+        for (long n = 0; n < count; n++) visit(d + n * dStep, s + n * sStep);
+    });
+
+    /// <summary>Visits the geometry's innermost runs in row-major order of its outer extents.</summary>
+    private static void WalkRows(in StridedCopyGeometry g, RowVisitor visit)
+    {
+        int rank = g.Rank, inner = rank - 1;
+        if (g.ElementCount == 0) return;
         Span<long> index = stackalloc long[rank];
-        long d = g.DestinationOffset, s = g.SourceOffset;
-        for (long n = 0; n < g.ElementCount; n++)
+        long d = g.DestinationOffset, s = g.SourceOffset, count = g.Dim(inner), dStep = g.DestinationStride(inner), sStep = g.SourceStride(inner);
+        for (long row = g.ElementCount / count; row > 0; row--)
         {
-            visit(d, s);
-            for (int axis = rank - 1; axis >= 0; axis--)
+            visit(d, s, count, dStep, sStep);
+            for (int axis = inner - 1; axis >= 0; axis--)
             {
                 index[axis]++;
                 d += g.DestinationStride(axis);

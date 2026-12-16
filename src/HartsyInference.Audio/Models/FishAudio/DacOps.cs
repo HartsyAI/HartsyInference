@@ -227,7 +227,7 @@ internal static unsafe class DacOps
         return x;
     }
 
-    private static double Erf(double x)
+    internal static double Erf(double x)
     {
         double ax = Math.Abs(x), r;
         if (ax < 2.5)

@@ -1,0 +1,80 @@
+[
+{
+"plan": {
+"bpm": "120",
+"timesignature": "4/4 time signature",
+"keyscale": "C major",
+"vocal_language": "no,en"
+},
+"lyrics": "[Intro]\n[Outro]",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: 120\n- timesignature: 4/4\n- keyscale: C major\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzxx\n\n# Lyric\n[Intro]\n[Outro]<|endoftext|>\n"
+},
+{
+"plan": {
+"bpm": "120",
+"timesignature": "4/4 time signature",
+"keyscale": "C major",
+"vocal_language": "no,en"
+},
+"lyrics": "[Verse]\nla la\n",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: 120\n- timesignature: 4/4\n- keyscale: C major\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nno\n\n# Lyric\n[Verse]\nla la\n<|endoftext|>\n"
+},
+{
+"plan": {
+"bpm": "120",
+"timesignature": "4/4 time signature",
+"keyscale": "C major",
+"vocal_language": "no,en"
+},
+"lyrics": "",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: 120\n- timesignature: 4/4\n- keyscale: C major\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzxx\n\n# Lyric\n<|endoftext|>\n"
+},
+{
+"plan": {
+"timesignature": "time signature",
+"bpm": "-1"
+},
+"lyrics": "[Intro]\n[Outro]",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzxx\n\n# Lyric\n[Intro]\n[Outro]<|endoftext|>\n"
+},
+{
+"plan": {
+"timesignature": "time signature",
+"bpm": "-1"
+},
+"lyrics": "",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzxx\n\n# Lyric\n<|endoftext|>\n"
+},
+{
+"plan": {
+"keyscale": "None",
+"vocal_language": "zh"
+},
+"lyrics": "[Intro]\n[Outro]",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzxx\n\n# Lyric\n[Intro]\n[Outro]<|endoftext|>\n"
+},
+{
+"plan": {
+"keyscale": "None",
+"vocal_language": "zh"
+},
+"lyrics": "[Verse]\nla la\n",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzh\n\n# Lyric\n[Verse]\nla la\n<|endoftext|>\n"
+},
+{
+"plan": {
+"keyscale": "None",
+"vocal_language": "zh"
+},
+"lyrics": "",
+"prompt": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA song\n\n# Metas\n- bpm: N/A\n- timesignature: N/A\n- keyscale: N/A\n- duration: 62 seconds\n<|endoftext|>\n",
+"lyric": "# Languages\nzxx\n\n# Lyric\n<|endoftext|>\n"
+}
+]

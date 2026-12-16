@@ -222,6 +222,11 @@ public static class Resample
     public static void BicubicPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
         ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 2.0, static x => CubicKernel(x, -0.5));
 
+    /// <summary>PIL's <c>Image.resize(..., BILINEAR)</c> (the triangle filter, support 1, widened when shrinking) for interleaved 8-bit pixels, in the
+    /// same integer arithmetic as <see cref="LanczosPil8"/>. torchvision's <c>Resize</c> resizes a PIL image this way.</summary>
+    public static void BilinearPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 1.0, TriangleKernel);
+
     private static void ResizePil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
         (float Left, float Top, float Right, float Bottom) box, double supportRadius, Func<double, double> kernel)
     {

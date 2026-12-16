@@ -16,21 +16,21 @@ namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>A constructed FLUX.3 Klein pipeline driven against the native <see cref="ImageRequest"/>: renders the
 /// Qwen3-VL chat template (no think block) right-padded to a multiple of 80, turns regional prompt parts into the
-/// model's layout table, sizes reference images to about one megapixel in <c>&lt;ref_image_N&gt;</c> order (the init
-/// image first when <see cref="Img2ImgMode.Reference"/> asks for it), and calls <see cref="Flux3Pipeline.Generate"/>.
+/// model's layout table, prepares reference images as BFL does (<see cref="Flux3References"/>) in <c>&lt;ref_image_N&gt;</c>
+/// order (the init image first when <see cref="Img2ImgMode.Reference"/> asks for it), and calls <see cref="Flux3Pipeline.Generate"/>.
 /// Owns every disposable the recipe created.</summary>
 public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer tokenizer, Flux3Config config,
     ResolvedModelVariant variant, IReadOnlyList<IDisposable> owned) : IRecipePipeline
 {
-    /// <summary>ComfyUI <c>ReferenceMultiLatent</c>'s default reference size: one megapixel.</summary>
-    private const int ReferenceArea = 1024 * 1024;
-
     private readonly Flux3Pipeline _pipeline = pipeline;
     private readonly Qwen3Tokenizer _tokenizer = tokenizer;
     private readonly Flux3Config _config = config;
     private readonly ResolvedModelVariant _variant = variant;
     private readonly IReadOnlyList<IDisposable> _owned = owned;
     private int _disposed;
+
+    /// <inheritdoc/>
+    public (int Width, int Height)? DefaultSize(ImageRequest request) => Flux3References.OutputSize(request);
 
     /// <inheritdoc/>
     public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
@@ -40,10 +40,6 @@ public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer t
         cancel.ThrowIfCancellationRequested();
         int steps = settings.Steps;
         float cfg = _config.FlowMap ? 1f : settings.CfgScale;
-        (int reqWidth, int reqHeight) = (settings.Width, settings.Height);
-        int width = Math.Max(_config.VaeDownscaleFactor, reqWidth / _config.VaeDownscaleFactor * _config.VaeDownscaleFactor);
-        int height = Math.Max(_config.VaeDownscaleFactor, reqHeight / _config.VaeDownscaleFactor * _config.VaeDownscaleFactor);
-
         Img2ImgMode mode = request.Img2Img?.Mode ?? Img2ImgMode.Auto;
         bool initIsReference = mode == Img2ImgMode.Reference && request.Img2Img is not null;
         if (initIsReference && request.Inpaint is not null)
@@ -51,7 +47,8 @@ public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer t
             throw new InvalidOperationException("FLUX.3 cannot inpaint an init image sent in Reference mode: it conditions "
                 + "on the image instead of denoising it, so the mask would be ignored. Use Auto or Denoise mode to inpaint.");
         }
-        List<ImageData> references = CollectReferences(request, initIsReference);
+        Flux3References.Prepared references = Flux3References.Prepare(Flux3References.Collect(request));
+        (int width, int height, (int X, int Y, int Width, int Height)? crop) = references.Canvas(request, settings.Width, settings.Height);
 
         (string prompt, string? layoutTable) = LayoutPromptBuilder.Split(PromptTagFlattening.Flatten(request.Prompt));
         Flux3PromptTokens promptTokens = Tokenize(prompt, layoutTable);
@@ -77,13 +74,21 @@ public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer t
             },
             img2img);
 
-        List<Tensor> referenceTensors = new List<Tensor>(references.Count);
+        List<Tensor> referenceTensors = new List<Tensor>(references.Images.Count);
         try
         {
-            foreach (ImageData reference in references)
-                referenceTensors.Add(ToReferenceTensor(reference));
+            foreach (ImageData reference in references.Images)
+            {
+                Logs.Debug($"[Flux3] reference {referenceTensors.Count}: {reference.Width}x{reference.Height}");
+                referenceTensors.Add(FeatureImaging.RgbToTensorMinusOneOne(reference.Rgb, reference.Width, reference.Height));
+            }
             Action<GenerationProgress> bridge = RecipeProgressAdapter.Create(progress, cancel, totalSteps: steps);
             (byte[] rgb, int outW, int outH, int seed) = _pipeline.Generate(promptTokens, negativeTokens, inner, referenceTensors, bridge);
+            if (crop is { } inset)
+            {
+                ImageData cut = FeatureImaging.CropRgb24(new ImageData { Rgb = rgb, Width = outW, Height = outH }, inset.X, inset.Y, inset.Width, inset.Height);
+                (rgb, outW, outH) = (cut.Rgb, cut.Width, cut.Height);
+            }
             return new ImageResult
             {
                 Rgb = rgb,
@@ -105,27 +110,6 @@ public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer t
         {
             foreach (Tensor tensor in referenceTensors) tensor.Dispose();
         }
-    }
-
-    /// <summary>The init image (when it is a reference) followed by every reference, refusing more than the model reads.</summary>
-    private List<ImageData> CollectReferences(ImageRequest request, bool initIsReference)
-    {
-        List<ImageData> references = new List<ImageData>(_config.MaxReferenceImages);
-        if (initIsReference)
-            references.Add(request.Img2Img!.InitImage);
-        if (request.ReferenceImages is not null)
-        {
-            foreach (ImageData reference in request.ReferenceImages)
-            {
-                if (reference is not null) references.Add(reference);
-            }
-        }
-        if (references.Count > _config.MaxReferenceImages)
-        {
-            throw new InvalidOperationException(
-                $"FLUX.3 conditions on at most {_config.MaxReferenceImages} reference images; {references.Count} were supplied.");
-        }
-        return references;
     }
 
     /// <summary>The Qwen3-VL chat template (no think block, no system turn) around the prompt, the layout table appended
@@ -154,24 +138,6 @@ public sealed class Flux3RecipePipeline(Flux3Pipeline pipeline, Qwen3Tokenizer t
         if (valid == 0)
             throw new InvalidOperationException("FLUX.3 prompt tokenized to nothing before the first pad token.");
         return new Flux3PromptTokens(sequence.PadToMultiple(_config.TextPadMultiple, _tokenizer.PadTokenId), valid);
-    }
-
-    /// <summary>ReferenceMultiLatent's sizing: aspect-preserving rescale to one megapixel, then the VAE's centre crop to
-    /// multiples of 16, as RGB in [-1, 1].</summary>
-    private Tensor ToReferenceTensor(ImageData reference)
-    {
-        (int scaledW, int scaledH) = FeatureImaging.ScaleToArea(reference.Width, reference.Height, ReferenceArea, multiple: 1);
-        ImageData scaled = new ImageData { Rgb = FeatureImaging.ResizeRgb24(reference, scaledW, scaledH), Width = scaledW, Height = scaledH };
-        int unit = _config.VaeDownscaleFactor;
-        int cropW = scaledW / unit * unit;
-        int cropH = scaledH / unit * unit;
-        if (cropW == 0 || cropH == 0)
-            throw new InvalidOperationException($"FLUX.3 reference {reference.Width}x{reference.Height} is too small to encode.");
-        ImageData cropped = cropW == scaledW && cropH == scaledH
-            ? scaled
-            : FeatureImaging.CropRgb24(scaled, (scaledW % unit) / 2, (scaledH % unit) / 2, cropW, cropH);
-        Logs.Debug($"[Flux3] reference {reference.Width}x{reference.Height} → {cropW}x{cropH}");
-        return FeatureImaging.RgbToTensorMinusOneOne(cropped.Rgb, cropW, cropH);
     }
 
     /// <inheritdoc/>

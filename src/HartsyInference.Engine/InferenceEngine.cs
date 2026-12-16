@@ -475,6 +475,39 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>Test seam: runs before a held pipeline's activations are copied to the host; an exception here stands for a failed copy.</summary>
+    internal Action? ActivationCopyFailureForTests { get; set; }
+
+    /// <summary>As <see cref="GenerateWithVramCleanup"/>, for work that needs the card to itself: the cached image and video pipelines no request
+    /// holds are disposed first, and a later request builds them again. A pipeline a request still holds keeps its weights on the device, and its
+    /// activations are copied to the host, so a sweep inside <paramref name="generate"/> cannot lose them.</summary>
+    internal T GenerateWithIdlePipelinesReleased<T>(Func<T> generate, CancellationToken cancel)
+    {
+        // The turn comes before the device gate, as in a construction. It keeps a pipeline that is built but not cached yet out of the sweep.
+        using IDisposable turn = AcquireConstructionTurn(cancel);
+        return GenerateWithVramCleanup(() =>
+        {
+            EvictedPipelines idle;
+            // One lock section for the check, the copy and the removal, so no lease can be taken in between. A held pipeline's device-only activations
+            // reach the host before any idle pipeline is released (disposing one can sweep the device; a Z-Image pipeline's does). If the copy throws,
+            // nothing has been removed and every pipeline stays cached.
+            lock (_pipelineCacheLock)
+            {
+                bool anyHeld = _recipePipelines.Keys.Any(IsLeasedUnderLock) || _videoRecipePipelines.Keys.Any(IsLeasedUnderLock);
+                if (anyHeld)
+                {
+                    ActivationCopyFailureForTests?.Invoke();
+                    _backend?.OffloadActivations(long.MaxValue);
+                }
+                idle = RemoveVictims([.. _recipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))],
+                    [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
+            }
+            ReleaseEvicted(idle);
+            turn.Dispose();
+            return generate();
+        });
+    }
+
     /// <summary>An out-of-VRAM failure, alone or as one branch of two concurrent ones (<c>CfgBranchRunner</c>).</summary>
     internal static bool IsOutOfVram(Exception error)
     {
@@ -564,6 +597,13 @@ public sealed class InferenceEngine : IInferenceEngine
         return recipe.InputLimitsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec));
     }
 
+    /// <summary>Why the recipe for <paramref name="spec"/> cannot run <paramref name="prompt"/>, or null when it can.</summary>
+    internal string? PromptRefusalFor(ModelSpec spec, string prompt)
+    {
+        IArchitectureRecipe recipe = ResolveRecipe(spec);
+        return recipe.PromptRefusalFor(RecipeResolution.ResolveVariant(recipe.Variants, spec), prompt);
+    }
+
     /// <summary>The weighting mechanism the recipe for <paramref name="spec"/> applies, resolved through the same
     /// registry lookup the construction path uses.</summary>
     internal Diffusion.Prompting.PromptWeightingMode PromptWeightingFor(ModelSpec spec)
@@ -585,6 +625,9 @@ public sealed class InferenceEngine : IInferenceEngine
         IArchitectureRecipe recipe = ResolveRecipe(spec);
         return recipe.DefaultsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec));
     }
+
+    /// <summary>The recipe registered for <paramref name="spec"/>.</summary>
+    internal IArchitectureRecipe RecipeFor(ModelSpec spec) => ResolveRecipe(spec);
 
     /// <summary>The family id (catalog slug) that <paramref name="spec"/> resolves to, for diagnostics.</summary>
     internal static string FamilyIdFor(ModelSpec spec) => ResolveFamilyId(spec);

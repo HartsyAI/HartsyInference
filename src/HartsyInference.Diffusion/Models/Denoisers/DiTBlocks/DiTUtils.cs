@@ -284,24 +284,31 @@ public static unsafe class DiTUtils
     {
         TensorShape outShape = new TensorShape(batch, numHeads, seqLen, headDim);
         Tensor output = new Tensor(outShape, DType.F32);
-
-        float* inPtr = (float*)input.DataPointer;
-        float* outPtr = (float*)output.DataPointer;
-
-        for (int b = 0; b < batch; b++)
+        try
         {
-            for (int s = 0; s < seqLen; s++)
+            float* inPtr = (float*)input.DataPointer;
+            float* outPtr = (float*)output.DataPointer;
+
+            for (int b = 0; b < batch; b++)
             {
-                for (int h = 0; h < numHeads; h++)
+                for (int s = 0; s < seqLen; s++)
                 {
-                    int srcOffset = (b * seqLen + s) * numHeads * headDim + h * headDim;
-                    int dstOffset = ((b * numHeads + h) * seqLen + s) * headDim;
-                    Buffer.MemoryCopy(inPtr + srcOffset, outPtr + dstOffset, headDim * sizeof(float), headDim * sizeof(float));
+                    for (int h = 0; h < numHeads; h++)
+                    {
+                        int srcOffset = (b * seqLen + s) * numHeads * headDim + h * headDim;
+                        int dstOffset = ((b * numHeads + h) * seqLen + s) * headDim;
+                        Buffer.MemoryCopy(inPtr + srcOffset, outPtr + dstOffset, headDim * sizeof(float), headDim * sizeof(float));
+                    }
                 }
             }
+            return output;
         }
-
-        return output;
+        catch
+        {
+            // A fault while the output materializes or fills must not leave it behind.
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Reshapes [B, numHeads, S, headDim] → [B, S, numHeads * headDim] from multi-head attention back to flat hidden dim.</summary>
@@ -310,24 +317,31 @@ public static unsafe class DiTUtils
         int hiddenSize = numHeads * headDim;
         TensorShape outShape = new TensorShape(batch, seqLen, hiddenSize);
         Tensor output = new Tensor(outShape, DType.F32);
-
-        float* inPtr = (float*)input.DataPointer;
-        float* outPtr = (float*)output.DataPointer;
-
-        for (int b = 0; b < batch; b++)
+        try
         {
-            for (int s = 0; s < seqLen; s++)
+            float* inPtr = (float*)input.DataPointer;
+            float* outPtr = (float*)output.DataPointer;
+
+            for (int b = 0; b < batch; b++)
             {
-                for (int h = 0; h < numHeads; h++)
+                for (int s = 0; s < seqLen; s++)
                 {
-                    int srcOffset = ((b * numHeads + h) * seqLen + s) * headDim;
-                    int dstOffset = (b * seqLen + s) * hiddenSize + h * headDim;
-                    Buffer.MemoryCopy(inPtr + srcOffset, outPtr + dstOffset, headDim * sizeof(float), headDim * sizeof(float));
+                    for (int h = 0; h < numHeads; h++)
+                    {
+                        int srcOffset = ((b * numHeads + h) * seqLen + s) * headDim;
+                        int dstOffset = (b * seqLen + s) * hiddenSize + h * headDim;
+                        Buffer.MemoryCopy(inPtr + srcOffset, outPtr + dstOffset, headDim * sizeof(float), headDim * sizeof(float));
+                    }
                 }
             }
+            return output;
         }
-
-        return output;
+        catch
+        {
+            // A fault while the output materializes or fills must not leave it behind.
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Concatenates two pooled tensors [B, D1] and [B, D2] along the last dimension → [B, D1+D2].</summary>

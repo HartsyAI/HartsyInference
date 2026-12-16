@@ -76,7 +76,7 @@ public sealed unsafe class SwinBackbone : IDisposable
     {
         int ps = _cfg.SwinPatchSize;
         // maybe_pad pixel_values so H,W divisible by patch size (bottom/right, zeros).
-        Tensor padded = SwinOps.PadToMultiple(pixelValues, ps, out int pH, out int pW);
+        Tensor padded = SwinOps.PadToMultiple(backend, pixelValues, ps, out int pH, out int pW);
         int gH = pH / ps, gW = pW / ps, embed = _cfg.SwinEmbedDim;
 
         Tensor conv = new(new TensorShape(1, embed, gH, gW), DType.F32);
@@ -85,7 +85,7 @@ public sealed unsafe class SwinBackbone : IDisposable
 
         // [1,embed,gH,gW] -> [1, gH*gW, embed]
         int tokens = gH * gW;
-        Tensor x = SwinOps.ChannelsToTokens(conv, embed, tokens);
+        Tensor x = SwinOps.ChannelsToTokens(backend, conv, embed, tokens);
         conv.Dispose();
         Tensor xn = new(x.Shape, DType.F32);
         backend.LayerNorm(xn, x, _embNormW!, _embNormB!, _cfg.SwinLayerNormEps);
@@ -98,10 +98,11 @@ public sealed unsafe class SwinBackbone : IDisposable
         {
             int heads = _cfg.SwinNumHeads[s];
             SwinOps.BlockWeights[] blocks = _stages[s].Blocks;
+            using SwinWindowLayout regular = new(curH, curW, _cfg.SwinWindowSize, shift: 0);
+            using SwinWindowLayout shifted = new(curH, curW, _cfg.SwinWindowSize, _cfg.SwinWindowSize / 2);
             for (int b = 0; b < blocks.Length; b++)
             {
-                int shift = (b % 2 == 1) ? _cfg.SwinWindowSize / 2 : 0;
-                Tensor next = SwinOps.Block(backend, x, curH, curW, dim, heads, _cfg.SwinWindowSize, shift, _cfg.SwinLayerNormEps, blocks[b]);
+                Tensor next = SwinOps.Block(backend, x, dim, heads, _cfg.SwinWindowSize, b % 2 == 1 ? shifted : regular, _cfg.SwinLayerNormEps, blocks[b]);
                 x.Dispose();
                 x = next;
             }

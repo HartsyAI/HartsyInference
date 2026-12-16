@@ -20,36 +20,50 @@ public static unsafe class AudioWeightNorm
         }
         allocated = true;
         Tensor g = AsF32(gSrc, out bool ownG);
-        Tensor v = AsF32(weights[$"{prefix}.weight_v"], out bool ownV);
-        int axis0 = (int)v.Shape[0];
-        long inner = v.ElementCount / axis0;
-        if (g.ElementCount != axis0)
+        Tensor? v = null, fused = null;
+        bool ownV = false;
+        // The casts are released in the finally and the fused copy on a fault, so a failure partway through leaks neither.
+        try
         {
-            throw new ArgumentException($"{prefix}.weight_g has {g.ElementCount} elements, expected {axis0}.");
-        }
+            v = AsF32(weights[$"{prefix}.weight_v"], out ownV);
+            int axis0 = (int)v.Shape[0];
+            long inner = v.ElementCount / axis0;
+            if (g.ElementCount != axis0)
+            {
+                throw new ArgumentException($"{prefix}.weight_g has {g.ElementCount} elements, expected {axis0}.");
+            }
 
-        Tensor fused = new Tensor(v.Shape, DType.F32);
-        float* gp = (float*)g.DataPointer;
-        float* vp = (float*)v.DataPointer;
-        float* fp = (float*)fused.DataPointer;
-        for (int i = 0; i < axis0; i++)
-        {
-            long row = i * inner;
-            double sumSq = 0d;
-            for (long k = 0; k < inner; k++)
+            fused = new Tensor(v.Shape, DType.F32);
+            float* gp = (float*)g.DataPointer;
+            float* vp = (float*)v.DataPointer;
+            float* fp = (float*)fused.DataPointer;
+            for (int i = 0; i < axis0; i++)
             {
-                sumSq += (double)vp[row + k] * vp[row + k];
+                long row = i * inner;
+                double sumSq = 0d;
+                for (long k = 0; k < inner; k++)
+                {
+                    sumSq += (double)vp[row + k] * vp[row + k];
+                }
+                float norm = MathF.Sqrt((float)sumSq);
+                float scale = norm > 0f ? gp[i] / norm : 0f;
+                for (long k = 0; k < inner; k++)
+                {
+                    fp[row + k] = vp[row + k] * scale;
+                }
             }
-            float norm = MathF.Sqrt((float)sumSq);
-            float scale = norm > 0f ? gp[i] / norm : 0f;
-            for (long k = 0; k < inner; k++)
-            {
-                fp[row + k] = vp[row + k] * scale;
-            }
+            return fused;
         }
-        if (ownG) { g.Dispose(); }
-        if (ownV) { v.Dispose(); }
-        return fused;
+        catch
+        {
+            fused?.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (ownG) { g.Dispose(); }
+            if (ownV) { v?.Dispose(); }
+        }
     }
 
     /// <summary>The tensor as F32, casting only when it is not already.</summary>

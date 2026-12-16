@@ -12,4 +12,8 @@ public interface IRecipePipeline : IDisposable
     /// reporting step progress.</summary>
     ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
         CancellationToken cancel);
+
+    /// <summary>The size of an image whose request names neither side, when it follows from the request's input images; null leaves it to the
+    /// family's <see cref="ImageDefaults"/>. A client that always sends a size (SwarmUI does) has to send the input image's own size to get it.</summary>
+    (int Width, int Height)? DefaultSize(ImageRequest request) => null;
 }

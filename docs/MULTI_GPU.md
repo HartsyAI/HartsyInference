@@ -21,7 +21,7 @@ DiT sharding, CFG parallelism and context parallelism are mutually exclusive. Ex
 ## Contracts and limits
 
 - Layer/block sharding places contiguous ranges using available memory or explicit ratios. It pools weights, but sequential boundaries add transfers. LLM final norm/head/sampler live on the final stage; stage-local KV follows layer placement.
-- Staged LM decode disables graphs/speculation. SSM/Mamba and Gemma-4 per-layer embeddings are excluded, except `qwen4exp`: its Qwen4 trunk splits layers across devices (full-recompute decode keeps no cross-stage state), and its routed experts may additionally offload per stage through `MoeExpertOffload`.
+- Staged LM decode disables graphs/speculation. SSM/Mamba and Gemma-4 per-layer embeddings are excluded, except `qwen4exp`: its Qwen4 trunk splits layers across devices (cached decode carries each stage's own layer state in `Qwen4DecodeState`, and long prompts pipeline their passes across two stages while `numerics.qwen4StagePipeline` is on; its step graph is captured per segment and replayed across a stage boundary, while the graph-disabling rule above applies to every other staged LM), and its routed experts may additionally offload per stage through `MoeExpertOffload`.
 - Most diffusion families use two stages. Qwen-Image supports N stages; three backend instances on two physical cards do not verify three physical GPUs. Sharding disables step graphs/cache/streaming; inspect family-specific fallback logs for unsupported compositions.
 - CFG replicas must fit both cards with operating headroom. Exception-only preload success can still leave the secondary thrashing; an active log alone does not prove a speed benefit.
 - Wan context parallelism has two-rank/no-dual-expert/no-step-cache restrictions. Qwen-Image CP exists, but the documented unequal-VRAM pair verified fallback, not active two-card execution. LLM tensor parallelism has exact-token correctness coverage; expert parallelism remains open.
@@ -31,6 +31,39 @@ DiT sharding, CFG parallelism and context parallelism are mutually exclusive. Ex
 - Same-GPU engines serialize by default. Concurrent mode is opt-in pending soak; the historical capture-abort allocation leak was fixed. Re-run capacity/cancellation tests for changes.
 - Mesh and most world-model placement remain limited; Oasis VAE overlap is implemented. Frame-paced worlds need latency validation before adding boundary transfers.
 - Precision differences across SM generations require controls. Same-device split parity does not establish cross-device equality; matched-SM physical pairs still need testing.
+
+### Qwen4 (`qwen4exp`): the context a load reserves
+
+A Qwen4 load allocates each sequence's attention caches on the device stage that holds the layer, sized for one context. `vram.textContextTokens`
+(llama.cpp's `-c`) sets that context; 0, the default, plans it from the loading request: about one token per three prompt characters, plus
+`max_tokens` counted up to 32,768 (a larger limit does not size the whole load), at least 8,192. The placement charges the caches before it sizes the expert cache, so a larger setting can move experts to host
+offload. A request whose prompt and `max_tokens` fit the setting runs in the reserved caches and never re-plans, grows or is refused. A
+longer one gets caches of its own size when every stage has room, and is otherwise refused by name with the numbers. A follow-up turn whose
+prompt starts with the last conversation (its prompt, or its prompt and reply as generated) keeps that state and prefills only the new
+tokens, when it fits the caches the state already has. A conversation past the reserve is sized with room for its next turns (4,096
+tokens or a quarter of the prompt) so it keeps reusing; that room is allocated with the caches and held for the conversation's life,
+so a model loaded on the same card later sees it as used, and when a stage has no room for it the conversation is sized without it. A request without a `PrefixCacheKey` reuses its tenant's last conversation, so on a
+server shared by callers in one tenant the time to first token shows whether another caller's conversation began with the same tokens (no
+content is shared); `vram.textPrefixReuse=false` turns reuse off. The load log prints one line with the context, each stage's reserve in MB, and what a longer request
+does. Set it with `hartsy settings set vram.textContextTokens 32768`, for one run with `--set vram.textContextTokens=32768`, through the API
+with `PUT /settings/engine/vram.textContextTokens` (`{"value": "32768"}`), or in SwarmUI through the engine settings file or `KnobStore.Set`
+from the extension. The setting is `Construction`: restart, or load the model again, to apply it.
+
+Cost per full-attention layer (10 of the 40 trunk layers on Qwen4-35B-A3B; the Gated DeltaNet layers keep a fixed state):
+
+- K and V: 2 KV heads × 256 head dim × 2 × F32 = 4,096 B per token.
+- Device indexer keys: a 128-wide raw key per token plus a pooled key per 4-token group, F32 = 640 B per token.
+- Waiting hidden rows: at most 2,051 rows × 2,048 × F32 = 16 MiB, fixed.
+
+| context | K/V | indexer | waiting rows | all 10 layers |
+|---|---|---|---|---|
+| 32,768 | 1,280 MiB | 200 MiB | 160 MiB | 1,640 MiB |
+| 65,536 | 2,560 MiB | 400 MiB | 160 MiB | 3,120 MiB |
+| 131,072 | 5,120 MiB | 800 MiB | 160 MiB | 6,080 MiB |
+
+On a 24 GB + 12 GB split, each card holds the share of its own attention layers. With the 10 attention layers split 6 and 4, the 24 GB card
+holds 984 / 1,872 / 3,648 MiB at 32k / 64k / 128k and the 12 GB card holds 656 / 1,248 / 2,432 MiB. The expert cache gets what is left, so
+check the load log's per-stage line, then the placement line, before a long-context run.
 
 YuE/CosyVoice use shared LM placement. The historical audio-LM policy chooses Q4_K for single-card fit and unquantized weights when sharded; inspect the resolved family policy and settings before comparing quality. Current settings and defaults are declared by EngineKnobs; see [Settings](SETTINGS.md).
 

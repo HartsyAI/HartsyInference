@@ -15,6 +15,7 @@ public sealed partial class TextService
     private static GenOutcome RunKimiVision(KimiK31TextModel kimi, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        RequireNoStopStrings(request, "the Kimi K3.1 image route");
         int lastUser = request.Messages.Count - 1;
         while (lastUser >= 0 && request.Messages[lastUser].Role != TextRole.User) lastUser--;
         for (int i = 0; i < request.Messages.Count; i++)
@@ -47,7 +48,7 @@ public sealed partial class TextService
         List<RawRgbFrame> frames = [.. images.Select(image => new RawRgbFrame(image.Rgb, image.Width, image.Height))];
         // The generator loads the tower here, after every refusal above, so a refused request never reads the tower.
         KimiK31VisionGenerator generator = new(kimi.Generation, kimi.Tokenizer, kimi.Vision);
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         KimiK31VisionReply reply = generator.Generate(promptIds, frames, BuildVisionSampling(request), maxTokens,
             sink is null ? null : delta => sink(new TextChunk { Kind = TextChunkKind.Chunk, Text = delta }), cancel);
         return new GenOutcome(reply.Text, reply.HitTokenLimit ? StopReason.Length : StopReason.Stop, reply.PromptTokens, reply.Tokens);

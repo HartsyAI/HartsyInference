@@ -12,8 +12,8 @@ using Xunit;
 
 namespace HartsyInference.Engine.Tests.Flux2Memory;
 
-/// <summary>What the FLUX.2 recipe declares about memory, per variant, and that the memory planner reads that declaration: only the Open Vision
-/// Banana builds place their DiT through the streaming scope, so only they may be planned as streamable.</summary>
+/// <summary>What the FLUX.2 recipe declares about memory, per variant, and that the memory planner reads that declaration: only the Klein 9B
+/// and Open Vision Banana builds place their DiT through the streaming scope, so only they may be planned as streamable.</summary>
 public sealed class Flux2RecipeMemoryTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "flux2-memory-" + Guid.NewGuid().ToString("N"));
@@ -33,9 +33,10 @@ public sealed class Flux2RecipeMemoryTests : IDisposable
     [InlineData("open-vision-banana-4b", MemoryCapabilities.BlockStreaming)]
     [InlineData("open-vision-banana-9b", MemoryCapabilities.BlockStreaming)]
     [InlineData("klein-4b", MemoryCapabilities.None)]
-    [InlineData("klein-9b", MemoryCapabilities.None)]
+    [InlineData("klein-9b", MemoryCapabilities.BlockStreaming)]
+    [InlineData("klein-base-9b", MemoryCapabilities.BlockStreaming)]
     [InlineData("dev", MemoryCapabilities.None)]
-    public void OnlyTheOpenVisionBananaBuildsDeclareBlockStreaming(string variant, MemoryCapabilities expected)
+    public void OnlyTheEditPipelineBuildsDeclareBlockStreaming(string variant, MemoryCapabilities expected)
     {
         IArchitectureRecipe recipe = new Flux2Recipe();
 
@@ -82,6 +83,20 @@ public sealed class Flux2RecipeMemoryTests : IDisposable
         Assert.Equal(Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * 64 * 64, Flux2Config.Klein9B,
             EngineKnobs.DitF16.Value), capped);
         Assert.True(Activation(profile, 512, 512) < capped);
+    }
+
+    /// <summary>Klein's text-to-image runs one grid at the size asked for, uncapped, where a reference edit runs two at a capped size: the plan
+    /// holds whichever is larger.</summary>
+    [Theory]
+    [InlineData(1024, 1024, 2 * 64 * 64)]
+    [InlineData(2048, 2048, 128 * 128)]
+    public void KleinNineBPlansTheLargerOfAnEditAndAnUncappedGeneration(int width, int height, long imageTokens)
+    {
+        string path = WriteTinyFp32Transformer(out _);
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(Spec(path, "flux2:klein-9b"));
+
+        Assert.Equal(Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, imageTokens, Flux2Config.Klein9B,
+            EngineKnobs.DitF16.Value), Activation(profile, width, height));
     }
 
     /// <summary>The activation reserve against what the denoise loop was measured to hold beside its weights on an RTX 3060 12 GB

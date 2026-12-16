@@ -1,11 +1,13 @@
 # Expert residency policy
 
-`IAdaptiveResidencyPolicy` (`src/HartsyInference.Core/Moe/Residency/`) chooses which resident expert to evict. It is
+`IRankedResidencyPolicy` (`src/HartsyInference.Core/Moe/Residency/`) chooses which resident expert to evict. It is
 standalone: it never reads or writes the cache. `ExpertCacheBase` reports every routed access, every insert after it
 lands and every eviction to an attached policy, and asks it for a victim when a slot is needed; with no policy attached
-the cache falls back to its own segmented LRU. `DecayedLfuHysteresisPolicy` is the one implementation. `MoeExpertOffload`
-attaches it to the cache and also reads its scores to decide whether a miss is worth an upload; the CUDA offload path
-constructs it with the decay and hysteresis constants in `CudaMoeOffload`.
+the cache falls back to its own segmented LRU. A ranked policy gives each expert a rank that orders its score until its
+next access, so the cache keeps its residents in rank order and finds the weakest candidates without scoring them all.
+`DecayedLfuHysteresisPolicy` is the policy the offload uses: `MoeExpertOffload` attaches it to the cache and also reads its
+scores to decide whether a miss is worth an upload, and the CUDA offload path constructs it with the decay and hysteresis
+constants in `CudaMoeOffload`.
 
 - The clock advances by one per routed access. Every score decays by `decayPerStep` per step, kept lazily as
   (value, epoch) so no pass over all experts is needed. An access adds 1 to the expert's decayed score.

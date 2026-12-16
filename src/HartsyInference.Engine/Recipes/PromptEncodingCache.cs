@@ -64,6 +64,15 @@ internal sealed class PromptEncodingCache
 
     internal long MaxBytes => _maxBytes;
 
+    /// <summary>Whether an entry is stored under <paramref name="key"/>. Copies nothing and leaves the recency order as it is.</summary>
+    internal bool Contains(PromptEncodingKey key)
+    {
+        lock (_gate)
+        {
+            return _byKey.ContainsKey(key);
+        }
+    }
+
     /// <summary>A new copy of the states stored under <paramref name="key"/>, or null on a miss. A hit becomes the most
     /// recently used entry.</summary>
     internal MiniMaxH3TextEncoder.Result? Get(PromptEncodingKey key)

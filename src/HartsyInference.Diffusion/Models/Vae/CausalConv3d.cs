@@ -76,10 +76,23 @@ public sealed unsafe class CausalConv3d : IVaeModule
         _padTLeft = causal ? 2 * padT : padT;     // non-causal splits the temporal pad symmetrically
         _padTRight = causal ? 0 : padT;
         // An owned copy in every case: the layer's tensors are its own, so Dispose can release them without touching the loader's.
-        _bias = bias?.CastTo(DType.F32);
-        _zero = new Tensor(new TensorShape(1), _computeDtype);
-        _zero.AsSpan<byte>().Clear();
-        _weight5d = weight5d.CastTo(_computeDtype);   // an owned copy either way
+        // A copy made before a later one fails is released here: the constructor never returns, so no Dispose can reach it.
+        Tensor? ownedBias = null, zero = null;
+        try
+        {
+            ownedBias = bias?.CastTo(DType.F32);
+            zero = new Tensor(new TensorShape(1), _computeDtype);
+            zero.AsSpan<byte>().Clear();
+            _weight5d = weight5d.CastTo(_computeDtype);   // an owned copy either way
+        }
+        catch
+        {
+            ownedBias?.Dispose();
+            zero?.Dispose();
+            throw;
+        }
+        _bias = ownedBias;
+        _zero = zero;
     }
 
     /// <summary>Output channel count.</summary>

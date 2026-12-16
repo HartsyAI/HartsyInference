@@ -322,7 +322,7 @@ public sealed class VaeDecoder
         // Fast path: latent already fits in one tile. Match the latent dtype to the VAE weight
         // dtype (callers now pass an F32 latent; Decode's per-op dispatch needs the input to match
         // the weights — F32 latent on BF16 weights would read garbage). No-op when already equal.
-        DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        DType weightDtype = Utilities.DtypeCastHelper.ActivationDtype(backend, EnumerateWeights());
         if (latentH <= tileLatentSize && latentW <= tileLatentSize)
         {
             Tensor single = Utilities.DtypeCastHelper.EnsureDtype(backend, latent, weightDtype, disposeSourceOnCast: false);
@@ -376,9 +376,11 @@ public sealed class VaeDecoder
                     Logs.Warning($"[vae-phase] full-res decode failed after {fullSw.ElapsedMilliseconds}ms — " +
                         $"falling back to tiled for {latentH}x{latentW} latents and larger this session: {ex.Message}");
                     if (single is not null && !ReferenceEquals(single, latent)) single.Dispose();
-                    // FreeActivations drops device copies without a sync-back and the tiles slice the latent on
-                    // the host, so a device-resident latent would otherwise decode as zeros (a flat gray image).
+                    // FreeActivations drops device copies without a sync-back, and the tiles slice the latent on the host, so a
+                    // device-resident latent would otherwise decode as zeros (a flat gray image). Whatever the caller still holds is
+                    // not this method's to drop either, so everything is read back first. That costs transfers, on a failure path only.
                     backend.OffloadActivation(latent);
+                    backend.OffloadActivations(long.MaxValue);
                     backend.FreeActivations();
                 }
             }
@@ -418,7 +420,7 @@ public sealed class VaeDecoder
         ArgumentNullException.ThrowIfNull(backend);
         if (latentH <= tileLatentSize && latentW <= tileLatentSize)
             return false;
-        DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        DType weightDtype = Utilities.DtypeCastHelper.ActivationDtype(backend, EnumerateWeights());
         long workspace = FullResolutionWorkspaceBytes(backend, weightDtype, latentH, latentW);
         if (!FullResEnabled || (long)batch * latentH * latentW >= _fullResFailedArea || workspace > FullResWorkspaceCapBytes)
             return false;

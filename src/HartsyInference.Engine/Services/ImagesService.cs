@@ -29,6 +29,8 @@ public sealed class ImagesService : IImagesService
         request = ResolveAutoInitMode(request, supported);
         RejectUnsupported(spec, request, supported);
         BackgroundRemovalStage.ModelIdFor(request);
+        if (PromptUpsamplingStage.IsRequested(request))
+            PromptUpsamplingStage.Validate(_engine.RecipeFor(spec), request);
         long diagnosticId = _engine.StartDiagnostics();
         return Task.Run(
             () =>
@@ -43,6 +45,7 @@ public sealed class ImagesService : IImagesService
                 // Same lifetime as the VRAM scope, and for the same reason: settings read DURING the
                 // generation would otherwise answer from the machine's configuration, since the pipeline is cached.
                 using IDisposable settingsScope = KnobProfileScope.Push(request.Settings?.Resolve());
+                request = PromptUpsamplingStage.Apply(_engine, spec, request, cancel);
                 string? keepRefiner = request.Refiner?.Model;
                 LeasedRecipe leased = _engine.GetOrConstructRecipeLeased(spec, request, alsoKeepPath: keepRefiner, cancel: cancel);
                 // Held to the end of this block, so the refiner and segment passes below run on a pipeline nothing evicts.
@@ -50,7 +53,9 @@ public sealed class ImagesService : IImagesService
                 IRecipePipeline pipeline = leased.Pipeline;
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.ModelReady, backend: _engine.Backend);
                 ImageDefaults defaults = _engine.DefaultsFor(spec);
-                ImageRequest resolved = defaults.Apply(request);
+                (int Width, int Height)? inputSize = request.Width is null && request.Height is null ? pipeline.DefaultSize(request) : null;
+                ImageRequest resolved = defaults.Apply(
+                    inputSize is { } size ? request with { Width = size.Width, Height = size.Height } : request);
 
                 // Upstream of every pipeline AND of the segment/region parsing below, so no pipeline sees a raw
                 // tag; what survives is whatever the resolved recipe declares it can act on.
@@ -202,12 +207,17 @@ public sealed class ImagesService : IImagesService
             ? request with { Img2Img = img2img with { Mode = Img2ImgMode.Reference } }
             : request;
 
-    /// <summary>Throws for features the family cannot apply, then for input images past its declared limits.</summary>
+    /// <summary>Throws for a prompt tag the model refuses, then for features the family cannot apply, then for input images past its declared
+    /// limits.</summary>
     private void RejectUnsupported(ModelSpec spec, ImageRequest request, ImageFeatures supported)
     {
         if ((supported & ImageFeatures.LayeredOutput) != 0 && LayeredImage.Violation(request) is { } layered)
         {
             throw new NotSupportedException($"Model family '{InferenceEngine.FamilyIdFor(spec)}' returns layers. {layered}");
+        }
+        if (_engine.PromptRefusalFor(spec, request.Prompt) is { } refusal)
+        {
+            throw new NotSupportedException(refusal);
         }
         ImageFeatures requested = RequestedFeatures(request, supported);
         if (requested == ImageFeatures.None)

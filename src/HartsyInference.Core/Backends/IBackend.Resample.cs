@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Backends;
@@ -32,6 +34,13 @@ public partial interface IBackend
         SliceLastDim(narrow, full, 0);
         SliceLastDim(output, narrow, 0);
     }
+
+    /// <summary>Bilinear sampling of an NCHW tensor at free positions: <c>output[n, c, i, j]</c> is <paramref name="input"/>'s plane <c>(n, c)</c> read at
+    /// <c>(x, y) = grid[n, i, j]</c>, times <c>weights[n, i, j]</c> when <paramref name="weights"/> is given (a deformable convolution's mask). F32. PyTorch
+    /// <c>F.grid_sample(mode="bilinear")</c>, with pixel positions as a third coordinate form. Contract: <see cref="Contracts.GridSampleContract"/>; reference:
+    /// <see cref="GridSampleReference"/>.</summary>
+    void GridSample2D(Tensor output, Tensor input, Tensor grid, in GridSampleSpec spec, Tensor? weights = null) =>
+        GridSampleReference.Apply(output, input, grid, spec, weights);
 
     /// <summary>Bilinear 2D resize of an NCHW tensor to output's size, matching PyTorch <c>F.interpolate(mode="bilinear")</c> mapping.</summary>
     /// <param name="alignCorners">True: <c>src=dst·(in−1)/(out−1)</c>; false: <c>src=(dst+0.5)·in/out−0.5</c> (DPT fusion: true).</param>

@@ -125,12 +125,42 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
 
             // Learned absolute position embedding: [P, hidden] over a √P×√P grid, bilinearly interpolated per image.
             Tensor? posEmbd = w.TryGetValue("v.position_embd.weight", out Tensor? pe) ? pe : null;
-            int posGrid = posEmbd is not null ? (int)MathF.Round(MathF.Sqrt(posEmbd.Shape[0])) : 0;
+            int posGrid = posEmbd is not null ? PositionGrid(posEmbd.ElementCount, hidden) : 0;
 
             return new Qwen3VlEncoder(handle, w, wSum, patchBias, posEmbd, posGrid,
                 hidden, layers, heads, inter, patch, merge, image, projDim, mean, std, eps);
         }
         catch { handle.Dispose(); throw; }
+    }
+
+    /// <summary>The side of the learned square position grid: the table holds <c>side² · hidden</c> values. The GGUF keeps it in ggml order
+    /// (<c>[hidden, side²]</c> as labelled), so its first dimension is the width, not the row count.</summary>
+    /// <exception cref="InvalidDataException">The table is not a square grid of <paramref name="hidden"/>-wide rows.</exception>
+    internal static int PositionGrid(long elements, int hidden)
+    {
+        long rows = hidden > 0 && elements % hidden == 0 ? elements / hidden : -1;
+        int side = rows > 0 ? (int)Math.Round(Math.Sqrt(rows)) : 0;
+        if (side <= 0 || (long)side * side != rows)
+            throw new InvalidDataException($"v.position_embd.weight holds {elements} values, not a square grid of {hidden}-wide rows.");
+        return side;
+    }
+
+    /// <summary>The tensors <see cref="Encode"/> reads on a backend, for a caller that places the tower on a device and frees it: the summed
+    /// patch embedding and every block, norm and merger tensor. The fused QKV they were split from, the two patch frames and the position
+    /// table (read on the host) are left out.</summary>
+    public IEnumerable<Tensor> DeviceWeights
+    {
+        get
+        {
+            yield return _patchWSum;
+            foreach (KeyValuePair<string, Tensor> kv in _w)
+            {
+                if (kv.Key.Contains("attn_qkv", StringComparison.Ordinal) || kv.Key.StartsWith("v.patch_embd.weight", StringComparison.Ordinal)
+                    || kv.Key == "v.position_embd.weight")
+                    continue;
+                yield return kv.Value;
+            }
+        }
     }
 
     private Tensor W(string key) => _w[key];
@@ -165,6 +195,35 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
     /// merged grid (<see cref="MergedGrid"/>) and the number of image tokens. Pass <see cref="CheckpointMaxPixels"/> only to match the processor's output; the default keeps <c>Encode</c> in memory.</summary>
     public Tensor PreprocessImage(ReadOnlySpan<byte> rgb, int width, int height, int maxPixels = DefaultMaxPixels) =>
         VlmImagePreprocessor.PreprocessAspect(rgb, width, height, PatchSize * Merge, MinPixels, maxPixels, ImageMean, ImageStd);
+
+    /// <summary>Device bytes the tower takes on a GPU backend to encode one image of up to <paramref name="maxPixels"/>, from the mmproj header
+    /// alone: the tensors the device keeps as F32 (the load dequantizes them; see <see cref="DeviceWeights"/>), plus the attention scores and MLP
+    /// activations of that many patches. A placement charges it to the stage the tower runs on.</summary>
+    public static long EstimateDeviceBytes(string mmprojPath, int maxPixels = DefaultMaxPixels)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(mmprojPath);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPixels);
+        using GgufLoader header = new();
+        header.Load(mmprojPath);
+        long weights = 0;
+        GgufMetadata m = header.Metadata;
+        // The tensors DeviceWeights yields: the two patch frames upload as one summed [hidden, 3 * patch * patch] matrix, and the position table stays on the host.
+        // The fused QKV counts in full: its q, k and v slices are what upload.
+        foreach (GgufTensorDescriptor d in header.Descriptors.Values)
+        {
+            if (d.Name.StartsWith("v.patch_embd.weight", StringComparison.Ordinal) || d.Name == "v.position_embd.weight") continue;
+            weights += d.Shape.ElementCount * sizeof(float);
+        }
+        long patchSide = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u));
+        weights += m.GetUInt32("clip.vision.embedding_length") * 3 * patchSide * patchSide * sizeof(float);
+        long patch = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u)), heads = m.GetUInt32("clip.vision.attention.head_count");
+        long hidden = m.GetUInt32("clip.vision.embedding_length"), inter = m.GetUInt32("clip.vision.feed_forward_length");
+        long merge = m.GetUInt32("clip.vision.spatial_merge_size", 2u);
+        long np = maxPixels / (patch * patch);
+        // The scores of every head plus the additive mask, and a dozen [np, width] buffers alive in one block.
+        long activations = (heads + 1) * np * np * sizeof(float) + 12 * np * Math.Max(inter, hidden * merge * merge) * sizeof(float);
+        return weights + activations;
+    }
 
     /// <summary>Largest patch count <see cref="Encode"/> accepts. Full attention allocates an <c>[np, np]</c> F32 mask, so 8192 patches is a 256 MiB
     /// mask; the default 768×768 budget is 2304 patches.</summary>

@@ -173,6 +173,10 @@ public sealed record MoeConfig
     /// <summary>Whether each routed expert is gated, <c>down(act(gate(x)) * up(x))</c>; false (Ergo) runs <c>down(act(up(x)))</c> and the checkpoint carries no gate projection.</summary>
     public bool GatedRoutedExperts { get; init; } = true;
 
+    /// <summary>Runs a decode-sized batch on the device-routed path as one fused expert stage where the backend has one
+    /// (<see cref="HartsyInference.Core.Backends.IBackend.MoeExpertsFused"/>). Opt-in per model: its sums differ from the separate ops in rounding.</summary>
+    public bool FusedDecode { get; init; }
+
     /// <summary>Whether the shared expert is gated like <see cref="GatedRoutedExperts"/> says of the routed ones; false (Ergo) runs <c>down(act(up(x)))</c>.</summary>
     public bool GatedSharedExpert { get; init; } = true;
 

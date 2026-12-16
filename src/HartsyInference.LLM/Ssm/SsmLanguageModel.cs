@@ -66,6 +66,12 @@ public sealed class SsmLanguageModel : IDisposable
     private static SsmLanguageModel LoadQwen4Gguf(string path, IBackend backend) =>
         FinishQwen4(Qwen4SsmModel.Load(path, backend));
 
+    /// <summary>The Qwen4 trunk from a <c>qwen4exp</c> GGUF on one backend with <paramref name="options"/>: with <see cref="Qwen4LoadOptions.ResidentWeights"/> and
+    /// <see cref="Qwen4LoadOptions.PreloadExperts"/> every weight, routed experts included, is uploaded during the load, so the MoE layers can run device-routed.</summary>
+    /// <exception cref="NotSupportedException">The weights exceed the device's budget; nothing is left on the device.</exception>
+    public static SsmLanguageModel LoadQwen4Gguf(string path, IBackend backend, Qwen4LoadOptions options) =>
+        FinishQwen4(Qwen4SsmModel.Load(path, backend, options));
+
     /// <summary>The Qwen4 trunk from a <c>qwen4exp</c> GGUF across the stages of <paramref name="placement"/>: each stage's decoder layers run on its backend and the
     /// last stage runs lm_head. The engine plans the split (layer ranges, backends) and passes it here; a split needs <see cref="Qwen4LoadOptions.ResidentWeights"/>.
     /// The chat pipeline drives the last stage's backend.</summary>

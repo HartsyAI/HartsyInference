@@ -5,6 +5,26 @@ namespace HartsyInference.Vision.Tests.Matting;
 
 public sealed unsafe class BiRefNetMattingMathTests
 {
+    private const int InputSize = 1024;
+
+    [Theory]
+    [InlineData(640, 480, 640, 480)]      // already a multiple of 32
+    [InlineData(1000, 663, 992, 672)]     // each side to the nearest multiple
+    [InlineData(100, 300, 256, 768)]      // scaled up to the smallest trained side
+    [InlineData(4000, 3000, 2304, 1728)]  // scaled down to the largest
+    [InlineData(5000, 300, 2304, 256)]    // too long for both: the long side fits and the short one is clamped
+    public void NativeInput_FollowsTheImageInsideTheTrainedRange(int width, int height, int expectedWidth, int expectedHeight)
+    {
+        Assert.Equal((expectedWidth, expectedHeight), BiRefNetInputSize.Native.For(width, height));
+    }
+
+    [Fact]
+    public void FixedInput_IgnoresTheImageAndNeedsMultiplesOf32()
+    {
+        Assert.Equal((2560, 1440), BiRefNetInputSize.Fixed(2560, 1440).For(33, 4000));
+        Assert.Throws<ArgumentException>(() => BiRefNetInputSize.Fixed(1000, 1024));
+    }
+
     private const float Tolerance = 1e-5f;
     private static readonly float[] Mean = [0.485f, 0.456f, 0.406f];
     private static readonly float[] Std = [0.229f, 0.224f, 0.225f];
@@ -16,11 +36,11 @@ public sealed unsafe class BiRefNetMattingMathTests
         byte[] white = Enumerable.Repeat((byte)255, size * size * 3).ToArray();
         byte[] black = new byte[size * size * 3];
 
-        using Tensor whiteT = BiRefNetMatter.Preprocess(white, size, size);
-        using Tensor blackT = BiRefNetMatter.Preprocess(black, size, size);
+        using Tensor whiteT = BiRefNetMatter.Preprocess(white, size, size, InputSize, InputSize);
+        using Tensor blackT = BiRefNetMatter.Preprocess(black, size, size, InputSize, InputSize);
 
-        Assert.Equal(new long[] { 1, 3, BiRefNetMatter.InputSize, BiRefNetMatter.InputSize }, Dims(whiteT));
-        int plane = BiRefNetMatter.InputSize * BiRefNetMatter.InputSize;
+        Assert.Equal(new long[] { 1, 3, InputSize, InputSize }, Dims(whiteT));
+        int plane = InputSize * InputSize;
         float* w = (float*)whiteT.DataPointer, b = (float*)blackT.DataPointer;
         for (int c = 0; c < 3; c++)
         {
@@ -41,9 +61,9 @@ public sealed unsafe class BiRefNetMattingMathTests
             rgb[i * 3 + 2] = 128;
         }
 
-        using Tensor t = BiRefNetMatter.Preprocess(rgb, size, size);
+        using Tensor t = BiRefNetMatter.Preprocess(rgb, size, size, InputSize, InputSize);
 
-        int plane = BiRefNetMatter.InputSize * BiRefNetMatter.InputSize;
+        int plane = InputSize * InputSize;
         float* p = (float*)t.DataPointer;
         Assert.Equal((1f - Mean[0]) / Std[0], p[0], 4);
         Assert.Equal((0f - Mean[1]) / Std[1], p[plane], 4);
@@ -53,7 +73,7 @@ public sealed unsafe class BiRefNetMattingMathTests
     [Fact]
     public void Postprocess_ZeroLogitsGiveHalfCoverageAtSourceSize()
     {
-        using Tensor logits = Filled(new TensorShape(1, 1, BiRefNetMatter.InputSize, BiRefNetMatter.InputSize), 0f);
+        using Tensor logits = Filled(new TensorShape(1, 1, InputSize, InputSize), 0f);
 
         float[] matte = BiRefNetMatter.Postprocess(logits, 5, 3);
 
@@ -68,8 +88,8 @@ public sealed unsafe class BiRefNetMattingMathTests
     [Fact]
     public void Postprocess_SaturatedLogitsGiveFullAndEmptyCoverage()
     {
-        const int plane = BiRefNetMatter.InputSize * BiRefNetMatter.InputSize;
-        using Tensor logits = Filled(new TensorShape(1, 1, BiRefNetMatter.InputSize, BiRefNetMatter.InputSize), 0f);
+        const int plane = InputSize * InputSize;
+        using Tensor logits = Filled(new TensorShape(1, 1, InputSize, InputSize), 0f);
         float* lp = (float*)logits.DataPointer;
         for (int i = 0; i < plane; i++) lp[i] = i < plane / 2 ? 30f : -30f;
 

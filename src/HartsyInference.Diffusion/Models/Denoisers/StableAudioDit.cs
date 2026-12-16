@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Layers.Attention;
@@ -25,7 +26,7 @@ public sealed unsafe class StableAudioDit : IDisposable
     private Tensor? _preprocessConvW, _postprocessConvW, _timestepFeaturesW, _projInW, _projOutW;
     private Tensor? _condEmbed0W, _condEmbed2W, _globalEmbed0W, _globalEmbed2W;
     private Tensor? _timestepEmbed0W, _timestepEmbed0B, _timestepEmbed2W, _timestepEmbed2B;
-    private float[]? _invFreq;
+    private StableAudioRope? _rope;
 
     public StableAudioDit(StableAudioDitConfig config) => _config = config;
 
@@ -36,8 +37,7 @@ public sealed unsafe class StableAudioDit : IDisposable
         _preprocessConvW = Pick(w, "preprocess_conv.weight");
         _postprocessConvW = Pick(w, "postprocess_conv.weight");
         _timestepFeaturesW = PickF32(w, "timestep_features.weight");
-        // Open Small projects the T5 tokens to the model width (project_cond_tokens); Open 1.0 does not, and its
-        // cross-attention reads the raw 768-wide tokens.
+        // Open Small's to_cond_embed widens the T5 tokens to the model width (project_cond_tokens); Open 1.0's keeps them 768 wide.
         _condEmbed0W = PickOpt(w, "to_cond_embed.0.weight");
         _condEmbed2W = PickOpt(w, "to_cond_embed.2.weight");
         if ((_condEmbed0W is null) != (_condEmbed2W is null))
@@ -52,8 +52,8 @@ public sealed unsafe class StableAudioDit : IDisposable
         _projOutW = Pick(w, "transformer.project_out.weight");
 
         Tensor invFreqT = PickF32(w, "transformer.rotary_pos_emb.inv_freq");
-        _invFreq = new float[invFreqT.Shape.ElementCount];
-        new ReadOnlySpan<float>((float*)invFreqT.DataPointer, _invFreq.Length).CopyTo(_invFreq);
+        _rope?.Dispose();
+        _rope = new StableAudioRope(invFreqT.AsReadOnlySpan<float>().ToArray(), _config.HeadDim);
 
         _blocks = new Block[_config.NumLayers];
         for (int i = 0; i < _config.NumLayers; i++)
@@ -82,7 +82,9 @@ public sealed unsafe class StableAudioDit : IDisposable
     /// for Open Small), summed internally with the projected timestep embedding to form the single prepended
     /// global token. <paramref name="timestep"/> is the rectified-flow time in <c>[0,1]</c> (Open Small's sampler
     /// passes <c>sigma = t</c> directly — no v-prediction alpha/sigma transform).</summary>
-    public Tensor Forward(IBackend backend, Tensor latent, Tensor condTokens, Tensor globalCond, float timestep)
+    /// <remarks>A null <paramref name="condTokens"/> is the null conditioning, all zeros. Every layer those zeros pass through is
+    /// free of bias, so each cross-attention would add exactly zero, and it is skipped.</remarks>
+    public Tensor Forward(IBackend backend, Tensor latent, Tensor? condTokens, Tensor globalCond, float timestep)
     {
         int t = (int)latent.Shape[2];
         int io = _config.IoChannels, dim = _config.HiddenSize;
@@ -98,9 +100,9 @@ public sealed unsafe class StableAudioDit : IDisposable
         backend.Linear(tokens, chLast, _projInW!, null);
         chLast.Dispose();
 
-        int lc = (int)condTokens.Shape[1];
-        bool projectCond = _condEmbed0W is not null;
-        Tensor cond = projectCond ? MlpProj(backend, condTokens, _condEmbed0W!, _condEmbed2W!, lc) : condTokens;
+        int lc = condTokens is null ? 0 : (int)condTokens.Shape[1];
+        bool projectCond = condTokens is not null && _condEmbed0W is not null;
+        Tensor? cond = projectCond ? MlpProj(backend, condTokens!, _condEmbed0W!, _condEmbed2W!, lc) : condTokens;
         Tensor globalProj = MlpProj(backend, globalCond, _globalEmbed0W!, _globalEmbed2W!, 1);
         Tensor timeEmb = TimestepEmbed(backend, timestep, dim);
         backend.Add(globalProj, globalProj, timeEmb);
@@ -112,22 +114,35 @@ public sealed unsafe class StableAudioDit : IDisposable
         globalProj.Dispose();
         tokens.Dispose();
 
-        int headDim = _config.HeadDim;
-        Tensor cosTable = StableAudioRope.BuildCosTable(_invFreq!, rows, headDim);
-        Tensor sinTable = StableAudioRope.BuildSinTable(_invFreq!, rows, headDim);
+        using RopeTableLease rope = _rope!.Acquire(backend, rows);
+        Tensor cosTable = rope.DeviceCos!, sinTable = rope.DeviceSin!;
 
-        Tensor cur = hidden;
+        // The blocks run in F16 where the config and the backend allow it; everything before and after them stays F32.
+        DType act = _config.AllowF16Blocks && backend.SupportsF16Activations ? DitDtype.Act : DType.F32;
+        Tensor cur = act == DType.F16 ? DitDtype.CastStreamToAct(backend, hidden) : hidden;
+        Tensor? blockCond = cond;
+        if (act == DType.F16 && cond is not null)
+        {
+            blockCond = new Tensor(cond.Shape, act);
+            backend.CastToF16(blockCond, cond);
+        }
         foreach (Block b in _blocks)
         {
-            Tensor next = b.Forward(backend, cur, cond, rows, lc, cosTable, sinTable);
+            Tensor next = b.Forward(backend, cur, blockCond, rows, lc, cosTable, sinTable);
             cur.Dispose();
             cur = next;
         }
+        if (!ReferenceEquals(blockCond, cond))
+            blockCond!.Dispose();
         if (projectCond)
-            cond.Dispose();
-        cosTable.Dispose();
-        sinTable.Dispose();
-
+            cond!.Dispose();
+        if (act == DType.F16)
+        {
+            Tensor widened = new(cur.Shape, DType.F32);
+            backend.CastToF32(widened, cur);
+            cur.Dispose();
+            cur = widened;
+        }
         Tensor projected = new Tensor(new TensorShape(1, rows, io), DType.F32);
         backend.Linear(projected, cur, _projOutW!, null);
         cur.Dispose();
@@ -212,7 +227,11 @@ public sealed unsafe class StableAudioDit : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0) _blocks = [];
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _blocks = [];
+            _rope?.Dispose();
+        }
         GC.SuppressFinalize(this);
     }
 
@@ -220,7 +239,7 @@ public sealed unsafe class StableAudioDit : IDisposable
     private sealed class Block
     {
         private readonly StableAudioDitConfig _c;
-        private readonly AttentionLayer _attention;
+        private readonly AttentionLayer _attention, _attentionF16;
         private Tensor? _preNormW, _preNormB, _crossNormW, _crossNormB, _ffNormW, _ffNormB;
         private Tensor? _selfQkvW, _selfQNormW, _selfQNormB, _selfKNormW, _selfKNormB, _selfOutW;
         private Tensor? _crossQW, _crossKvW, _crossQNormW, _crossQNormB, _crossKNormW, _crossKNormB, _crossOutW;
@@ -229,7 +248,9 @@ public sealed unsafe class StableAudioDit : IDisposable
         public Block(StableAudioDitConfig c)
         {
             _c = c;
-            _attention = new(new AttentionLayerConfig { Heads = c.NumHeads, KvHeads = c.NumHeads, HeadDim = c.HeadDim });
+            AttentionLayerConfig attention = new() { Heads = c.NumHeads, KvHeads = c.NumHeads, HeadDim = c.HeadDim };
+            _attention = new(attention);
+            _attentionF16 = new(attention with { AllowF16 = true });
         }
 
         public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string p)
@@ -276,26 +297,29 @@ public sealed unsafe class StableAudioDit : IDisposable
                 if (t is not null) yield return t;
         }
 
-        public Tensor Forward(IBackend backend, Tensor x, Tensor cond, int rows, int condLen, Tensor cosTable, Tensor sinTable)
+        public Tensor Forward(IBackend backend, Tensor x, Tensor? cond, int rows, int condLen, Tensor cosTable, Tensor sinTable)
         {
             int dim = _c.HiddenSize, heads = _c.NumHeads, hd = _c.HeadDim, rotDim = _c.RopeDim;
 
-            Tensor n1 = new Tensor(x.Shape, DType.F32);
+            Tensor n1 = new Tensor(x.Shape, x.DType);
             backend.LayerNorm(n1, x, _preNormW!, _preNormB!, _c.LayerNormEps);
             Tensor selfOut = SelfAttention(backend, n1, rows, heads, hd, dim, rotDim, cosTable, sinTable);
             n1.Dispose();
-            Tensor cur = new Tensor(x.Shape, DType.F32);
+            Tensor cur = new Tensor(x.Shape, x.DType);
             backend.Add(cur, x, selfOut);
             selfOut.Dispose();
 
-            Tensor n2 = new Tensor(cur.Shape, DType.F32);
-            backend.LayerNorm(n2, cur, _crossNormW!, _crossNormB!, _c.LayerNormEps);
-            Tensor crossOut = CrossAttention(backend, n2, cond, rows, condLen, heads, hd, dim);
-            n2.Dispose();
-            backend.Add(cur, cur, crossOut);
-            crossOut.Dispose();
+            if (cond is not null)
+            {
+                Tensor n2 = new Tensor(cur.Shape, x.DType);
+                backend.LayerNorm(n2, cur, _crossNormW!, _crossNormB!, _c.LayerNormEps);
+                Tensor crossOut = CrossAttention(backend, n2, cond, rows, condLen, heads, hd, dim);
+                n2.Dispose();
+                backend.Add(cur, cur, crossOut);
+                crossOut.Dispose();
+            }
 
-            Tensor n3 = new Tensor(cur.Shape, DType.F32);
+            Tensor n3 = new Tensor(cur.Shape, x.DType);
             backend.LayerNorm(n3, cur, _ffNormW!, _ffNormB!, _c.LayerNormEps);
             Tensor ffOut = Ffn(backend, n3, rows, dim);
             n3.Dispose();
@@ -307,101 +331,63 @@ public sealed unsafe class StableAudioDit : IDisposable
         private Tensor SelfAttention(IBackend backend, Tensor n, int rows, int heads, int hd, int dim, int rotDim,
             Tensor cosTable, Tensor sinTable)
         {
-            Tensor qkv = new Tensor(new TensorShape(1, rows, 3 * dim), DType.F32);
+            Tensor qkv = new Tensor(new TensorShape(1, rows, 3 * dim), n.DType);
             backend.Linear(qkv, n, _selfQkvW!, null);
-
-            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            Tensor kFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            Tensor vFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            backend.SliceLastDim(qFlat, qkv, 0);
-            backend.SliceLastDim(kFlat, qkv, dim);
-            backend.SliceLastDim(vFlat, qkv, 2 * dim);
+            Tensor q = CutHeads(backend, qkv, rows, 0, heads, hd, 1, _selfQNormW, _selfQNormB);
+            Tensor k = CutHeads(backend, qkv, rows, 1, heads, hd, 1, _selfKNormW, _selfKNormB);
+            Tensor v = CutHeads(backend, qkv, rows, 2, heads, hd, 1, null, null);
             qkv.Dispose();
-
-            Tensor q = HeadsNormRope(backend, qFlat, rows, heads, hd, _selfQNormW, _selfQNormB, rotDim, cosTable, sinTable);
-            Tensor k = HeadsNormRope(backend, kFlat, rows, heads, hd, _selfKNormW, _selfKNormB, rotDim, cosTable, sinTable);
-            qFlat.Dispose(); kFlat.Dispose();
-            Tensor v = new Tensor(new TensorShape(1, heads, rows, hd), DType.F32);
-            backend.Permute0213(v, vFlat, rows, heads, hd);
-            vFlat.Dispose();
-
-            Tensor attn = _attention.AttendHeadMajorOperands(backend, q, k, v, default);
-
-            Tensor merged = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            backend.Permute0213(merged, attn, heads, rows, hd);
-            attn.Dispose();
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            backend.Linear(outT, merged, _selfOutW!, null);
-            merged.Dispose();
-            return outT;
+            backend.Rotary(RotaryCall.HeadMajor(q, cosTable, sinTable, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
+            backend.Rotary(RotaryCall.HeadMajor(k, cosTable, sinTable, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
+            return AttendAndProject(backend, q, k, v, rows, heads, hd, dim, _selfOutW!);
         }
 
         private Tensor CrossAttention(IBackend backend, Tensor n, Tensor cond, int rows, int condLen, int heads,
             int hd, int dim)
         {
-            int kvHeads = _c.CrossKvHeads, kvDim = kvHeads * hd;
+            int kvHeads = _c.CrossKvHeads;
+            Tensor qRows = new Tensor(new TensorShape(1, rows, dim), n.DType);
+            backend.Linear(qRows, n, _crossQW!, null);
+            Tensor q = CutHeads(backend, qRows, rows, 0, heads, hd, 1, _crossQNormW, _crossQNormB);
+            qRows.Dispose();
 
-            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            backend.Linear(qFlat, n, _crossQW!, null);
-            Tensor q = HeadsNormRope(backend, qFlat, rows, heads, hd, _crossQNormW, _crossQNormB, 0, null, null);
-            qFlat.Dispose();
-
-            Tensor kv = new Tensor(new TensorShape(1, condLen, 2 * kvDim), DType.F32);
+            Tensor kv = new Tensor(new TensorShape(1, condLen, 2 * kvHeads * hd), n.DType);
             backend.Linear(kv, cond, _crossKvW!, null);
-            Tensor kFlat = new Tensor(new TensorShape(1, condLen, kvDim), DType.F32);
-            Tensor vFlat = new Tensor(new TensorShape(1, condLen, kvDim), DType.F32);
-            backend.SliceLastDim(kFlat, kv, 0);
-            backend.SliceLastDim(vFlat, kv, kvDim);
+            Tensor k = CutHeads(backend, kv, condLen, 0, kvHeads, hd, heads / kvHeads, _crossKNormW, _crossKNormB);
+            Tensor v = CutHeads(backend, kv, condLen, 1, kvHeads, hd, heads / kvHeads, null, null);
             kv.Dispose();
-
-            Tensor kHeads = HeadsNormRope(backend, kFlat, condLen, kvHeads, hd, _crossKNormW, _crossKNormB, 0, null, null);
-            kFlat.Dispose();
-            Tensor vHeads = new Tensor(new TensorShape(1, kvHeads, condLen, hd), DType.F32);
-            backend.Permute0213(vHeads, vFlat, condLen, kvHeads, hd);
-            vFlat.Dispose();
-
-            Tensor kRep, vRep;
-            int group = heads / kvHeads;
-            if (group == 1) { kRep = kHeads; vRep = vHeads; }
-            else
-            {
-                kRep = new Tensor(new TensorShape(1, heads, condLen, hd), DType.F32);
-                vRep = new Tensor(new TensorShape(1, heads, condLen, hd), DType.F32);
-                StridedCopies.RepeatInterleave(backend, kRep, kHeads, 1, group);
-                StridedCopies.RepeatInterleave(backend, vRep, vHeads, 1, group);
-                kHeads.Dispose(); vHeads.Dispose();
-            }
-
-            Tensor attn = _attention.AttendHeadMajorOperands(backend, q, kRep, vRep, default);
-
-            Tensor merged = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            backend.Permute0213(merged, attn, heads, rows, hd);
-            attn.Dispose();
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            backend.Linear(outT, merged, _crossOutW!, null);
-            merged.Dispose();
-            return outT;
+            return AttendAndProject(backend, q, k, v, rows, heads, hd, dim, _crossOutW!);
         }
 
-        /// <summary>flat [1,rows,H·D] → per-head QK-LayerNorm (on the pre-permute [1,rows,H,D] view — LayerNorm
-        /// only reduces over the last dim, so this is identical to normalizing the post-permute layout) → optional
-        /// partial RoPE via <c>RotaryCall.TokenMajor</c> (pass <c>rotDim=0</c>/<c>cosTable=null</c>
-        /// to skip, e.g. cross-attention) → <see cref="Core.Backends.IBackend.Permute0213"/> to heads-first
-        /// [1,H,rows,D]. Order matters: LayerNorm must run BEFORE RoPE (matches <c>stable_audio_tools.Attention</c>).</summary>
-        private Tensor HeadsNormRope(IBackend backend, Tensor flat, int rows, int heads, int hd,
-            Tensor? normW, Tensor? normB, int rotDim, Tensor? cosTable, Tensor? sinTable)
+        /// <summary>Attention over head-major operands, which it consumes, then the output projection.</summary>
+        private Tensor AttendAndProject(IBackend backend, Tensor q, Tensor k, Tensor v, int rows, int heads, int hd, int dim, Tensor outWeight)
         {
-            Tensor headsFlat = flat.Reshape(new TensorShape(1, rows, heads, hd));
-            Tensor normed = new Tensor(headsFlat.Shape, DType.F32);
-            if (normW is not null)
-                backend.LayerNorm(normed, headsFlat, normW, normB!, _c.QkNormEps);
-            else
-                backend.Scale(normed, headsFlat, 1.0f);
-            if (cosTable is not null) backend.Rotary(RotaryCall.TokenMajor(normed, cosTable, sinTable!, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
-            Tensor headsT = new Tensor(new TensorShape(1, heads, rows, hd), DType.F32);
-            backend.Permute0213(headsT, normed, rows, heads, hd);
-            normed.Dispose();
-            return headsT;
+            DType act = q.DType;
+            Tensor attn = (act == DType.F16 ? _attentionF16 : _attention).AttendHeadMajorOperands(backend, q, k, v, default);
+            Tensor merged = new Tensor(new TensorShape(1, rows, dim), act);
+            backend.Permute0213(merged, attn, heads, rows, hd);
+            attn.Dispose();
+            Tensor projected = new Tensor(new TensorShape(1, rows, dim), act);
+            backend.Linear(projected, merged, outWeight, null);
+            merged.Dispose();
+            return projected;
+        }
+
+        /// <summary>Chunk <paramref name="part"/> of a packed projection <c>[1, rows, parts·heads·hd]</c> as head-major
+        /// <c>[1, heads·repeats, rows, hd]</c> in one strided copy: the split, the head permute and the grouped-query repeat.
+        /// Then the per-head QK-LayerNorm, which only reduces over the last dim; it runs before any rotation, as in
+        /// <c>stable_audio_tools.Attention</c>.</summary>
+        private Tensor CutHeads(IBackend backend, Tensor packed, int rows, int part, int heads, int hd, int repeats, Tensor? normW, Tensor? normB)
+        {
+            StridedView chunk = new([heads, repeats, rows, hd], [hd, 0, packed.Shape[2], 1], (long)part * heads * hd);
+            Tensor cut = new Tensor(new TensorShape(1, heads * repeats, rows, hd), packed.DType);
+            backend.CopyStrided(cut, packed, StridedCopySpec.Gather(chunk));
+            if (normW is null)
+                return cut;
+            Tensor normed = new Tensor(cut.Shape, cut.DType);
+            backend.LayerNorm(normed, cut, normW, normB!, _c.QkNormEps);
+            cut.Dispose();
+            return normed;
         }
 
         /// <summary>GLU-SwiGLU FFN: single packed <c>ff.0.proj</c> chunked <c>[value ‖ gate]</c> along the last
@@ -410,20 +396,14 @@ public sealed unsafe class StableAudioDit : IDisposable
         private Tensor Ffn(IBackend backend, Tensor n, int rows, int dim)
         {
             int ffInner = _c.FfInner;
-            Tensor proj = new Tensor(new TensorShape(1, rows, 2 * ffInner), DType.F32);
+            Tensor proj = new Tensor(new TensorShape(1, rows, 2 * ffInner), n.DType);
             backend.Linear(proj, n, _ff0W!, _ff0B);
 
-            Tensor val = new Tensor(new TensorShape(1, rows, ffInner), DType.F32);
-            Tensor gate = new Tensor(new TensorShape(1, rows, ffInner), DType.F32);
-            backend.SliceLastDim(val, proj, 0);
-            backend.SliceLastDim(gate, proj, ffInner);
+            Tensor val = new Tensor(new TensorShape(1, rows, ffInner), n.DType);
+            backend.Glu(val, proj, new GluSpec(GluActivation.Silu, GluGateHalf.Second));
             proj.Dispose();
 
-            backend.Silu(gate, gate);
-            backend.Mul(val, val, gate);
-            gate.Dispose();
-
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Linear(outT, val, _ff2W!, _ff2B);
             val.Dispose();
             return outT;

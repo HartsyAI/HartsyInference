@@ -82,6 +82,18 @@ public sealed class OvbVisionRouteTests : IAsyncLifetime
     [Theory]
     [InlineData("open-vision-banana-4b")]
     [InlineData("open-vision-banana-9b")]
+    public async Task ASegmentRequestWithNoPromptIsA400(string model)
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision",
+            new { model, request = new { image = Image(), mode = "Segment" } });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("comma-separated", await response.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData("open-vision-banana-4b")]
+    [InlineData("open-vision-banana-9b")]
     public async Task ASegmentRequestWithMoreClassesThanThePaletteIsA400(string model)
     {
         // 300 names: above the palette (200) and the 254 classes a label byte can hold, so every build refuses it.

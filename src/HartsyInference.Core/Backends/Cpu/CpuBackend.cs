@@ -53,7 +53,7 @@ public sealed partial class CpuBackend : IBackend
         MatMulKernels.LinearTransB(output, input, weight, bias);
         if (weight.LowRankAdjunct is { IsActive: true } adjunct)
         {
-            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct);
+            LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, weight.OutputDamp);
         }
     }
 
@@ -239,19 +239,21 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void Transpose2D(Tensor output, Tensor input, int d1, int d2)
     {
         ThrowIfDisposed();
+        CpuF32Operands.RequireFourBytes(nameof(Transpose2D), output, input);
         float* inPtr = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
-        int batch = (int)(input.ElementCount / (d1 * d2));
+        long plane = (long)d1 * d2, batch = input.ElementCount / plane;
 
-        for (int b = 0; b < batch; b++)
+        for (long b = 0; b < batch; b++)
         {
-            float* batchIn = inPtr + b * d1 * d2;
-            float* batchOut = outPtr + b * d2 * d1;
+            float* batchIn = inPtr + b * plane;
+            float* batchOut = outPtr + b * plane;
             for (int i = 0; i < d1; i++)
             {
+                float* row = batchIn + (long)i * d2;
                 for (int j = 0; j < d2; j++)
                 {
-                    batchOut[j * d1 + i] = batchIn[i * d2 + j];
+                    batchOut[(long)j * d1 + i] = row[j];
                 }
             }
         }
@@ -261,21 +263,22 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void Permute0213(Tensor output, Tensor input, int s, int h, int d)
     {
         ThrowIfDisposed();
+        CpuF32Operands.RequireFourBytes(nameof(Permute0213), output, input);
         float* inPtr = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
-        int batch = (int)(input.ElementCount / (s * h * d));
+        long batch = input.ElementCount / ((long)s * h * d);
 
-        for (int b = 0; b < batch; b++)
+        for (long b = 0; b < batch; b++)
         {
             for (int si = 0; si < s; si++)
             {
                 for (int hi = 0; hi < h; hi++)
                 {
-                    int inOffset = ((b * s + si) * h + hi) * d;
-                    int outOffset = ((b * h + hi) * s + si) * d;
+                    float* from = inPtr + ((b * s + si) * h + hi) * d;
+                    float* to = outPtr + ((b * h + hi) * s + si) * d;
                     for (int di = 0; di < d; di++)
                     {
-                        outPtr[outOffset + di] = inPtr[inOffset + di];
+                        to[di] = from[di];
                     }
                 }
             }
@@ -286,20 +289,20 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void BroadcastAdd(Tensor hidden, Tensor bias, int channels, int spatial)
     {
         ThrowIfDisposed();
+        CpuF32Operands.Require(nameof(BroadcastAdd), hidden, bias);
         float* hPtr = (float*)hidden.DataPointer;
         float* bPtr = (float*)bias.DataPointer;
-        int total = (int)hidden.ElementCount;
-        int batch = total / (channels * spatial);
+        long batch = hidden.ElementCount / ((long)channels * spatial);
 
-        for (int b = 0; b < batch; b++)
+        for (long b = 0; b < batch; b++)
         {
             for (int c = 0; c < channels; c++)
             {
                 float bVal = bPtr[b * channels + c];
-                int offset = (b * channels + c) * spatial;
+                float* row = hPtr + (b * channels + c) * spatial;
                 for (int s = 0; s < spatial; s++)
                 {
-                    hPtr[offset + s] += bVal;
+                    row[s] += bVal;
                 }
             }
         }
@@ -338,6 +341,7 @@ public sealed partial class CpuBackend : IBackend
     public void Fill(Tensor tensor, float value)
     {
         ThrowIfDisposed();
+        CpuF32Operands.Require(nameof(Fill), tensor, tensor);
         Span<float> span = tensor.AsSpan<float>();
         span.Fill(value);
     }

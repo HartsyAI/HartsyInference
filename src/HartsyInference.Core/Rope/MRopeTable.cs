@@ -44,9 +44,10 @@ public static class MRopeTable
         ReadOnlySpan<double> invFreq, double attentionScaling, ReadOnlySpan<byte> pairAxes, int headDim, int rotaryDim)
     {
         Tensor cos = new(new TensorShape(1, count, headDim), DType.F32);
-        Tensor sin = new(new TensorShape(1, count, headDim), DType.F32);
+        Tensor? sin = null;
         try
         {
+            sin = new(new TensorShape(1, count, headDim), DType.F32);
             BuildRows(positions, tokens, first, count, invFreq, attentionScaling, pairAxes, headDim, rotaryDim,
                 new Span<float>((void*)cos.DataPointer, count * headDim), new Span<float>((void*)sin.DataPointer, count * headDim));
             return (cos, sin);
@@ -54,7 +55,7 @@ public static class MRopeTable
         catch
         {
             cos.Dispose();
-            sin.Dispose();
+            sin?.Dispose();
             throw;
         }
     }

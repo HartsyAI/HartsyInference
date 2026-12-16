@@ -15,11 +15,12 @@ namespace HartsyInference.Core.Moe.Residency;
 /// from flipping between near-equal experts on every miss.
 /// </para>
 /// </summary>
-public sealed class DecayedLfuHysteresisPolicy : IAdaptiveResidencyPolicy
+public sealed class DecayedLfuHysteresisPolicy : IRankedResidencyPolicy
 {
     private readonly Dictionary<ExpertKey, DecayEntry> entries = new();
     private readonly double decayPerStep;
     private readonly double hysteresisMargin;
+    private readonly double decayRate;   // -ln(decayPerStep): a score at step n is exp(rank - n * decayRate)
     private ulong clock;
     private bool hasIncumbent;
     private ExpertKey incumbent;
@@ -34,6 +35,7 @@ public sealed class DecayedLfuHysteresisPolicy : IAdaptiveResidencyPolicy
         if (!(hysteresisMargin >= 0.0 && hysteresisMargin < 1.0)) throw new ArgumentOutOfRangeException(nameof(hysteresisMargin));
         this.decayPerStep = decayPerStep;
         this.hysteresisMargin = hysteresisMargin;
+        decayRate = -Math.Log(decayPerStep);
     }
 
     /// <inheritdoc/>
@@ -46,6 +48,7 @@ public sealed class DecayedLfuHysteresisPolicy : IAdaptiveResidencyPolicy
         ref DecayEntry entry = ref CollectionsMarshal.GetValueRefOrAddDefault(entries, key, out _);
         entry.Score = ScoreAt(entry, clock) + 1.0;
         entry.Epoch = clock;
+        entry.Rank = Math.Log(entry.Score) + clock * decayRate;
         if (hasIncumbent && incumbent == key) hasIncumbent = false;
     }
 
@@ -105,6 +108,18 @@ public sealed class DecayedLfuHysteresisPolicy : IAdaptiveResidencyPolicy
         hasIncumbent = false;
     }
 
+    /// <inheritdoc/>
+    public double RankOf(ExpertKey key) => entries.TryGetValue(key, out DecayEntry entry) && entry.Score != 0.0 ? entry.Rank : double.NegativeInfinity;
+
+    /// <inheritdoc/>
+    public double RankSlack => 1e-6;
+
+    /// <inheritdoc/>
+    public double ZeroScoreRank => clock * decayRate - 700.0;
+
+    /// <inheritdoc/>
+    public ExpertKey? Incumbent => hasIncumbent ? incumbent : null;
+
     /// <summary>The decayed score of one expert at the current step; zero for an expert never routed.</summary>
     public double ScoreOf(ExpertKey key)
     {
@@ -121,5 +136,6 @@ public sealed class DecayedLfuHysteresisPolicy : IAdaptiveResidencyPolicy
     {
         public double Score;
         public ulong Epoch;
+        public double Rank;
     }
 }

@@ -4,17 +4,15 @@ using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Qwen4;
 
-/// <summary>Qwen4 prompt encoder for the engine's chat path: renders the subset <see cref="Qwen4ChatEncoder"/> builds (system, user, assistant turns,
-/// reasoning effort, generation prompt) and tokenizes it with the control tokens recognised.</summary>
-/// <remarks>Thinking maps to reasoning effort <c>high</c>, and no thinking to <c>off</c>. An image block in a user turn becomes
-/// <c>&lt;|vision_start|&gt;</c>, one placeholder per merged token, <c>&lt;|vision_end|&gt;</c>; the placeholders' rows are filled by the model.
-/// Tools and video input are refused by name. Image blocks are refused unless a vision layout was given.</remarks>
+/// <summary>Qwen4 prompt encoder for the engine's chat path: renders what <see cref="Qwen4ChatEncoder"/> builds (system, user, assistant and tool turns,
+/// tools, reasoning effort, generation prompt), tokenizes it with the control tokens recognised, and parses replies into reasoning, content and tool calls.</summary>
+/// <remarks>Reasoning effort comes from <see cref="EffortOf"/>. An image block in a user turn becomes <c>&lt;|vision_start|&gt;</c>, one placeholder per
+/// merged token, <c>&lt;|vision_end|&gt;</c>; the placeholders' rows are filled by the model. Video input and tool namespaces are refused by name.
+/// Image blocks are refused unless a vision layout was given.</remarks>
 public sealed class Qwen4ConversationEncoder : IConversationEncoder
 {
     private const string ReasoningOpen = "<think>";
     private const string ReasoningClose = "</think>";
-    private const string ToolCallOpen = "<tool_call>";
-    private const string ToolCallClose = "</tool_call>";
     private const string EndOfTurn = "<|im_end|>";
     private const string EndOfText = "<|endoftext|>";
 
@@ -47,17 +45,37 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
         new(ReasoningIsOpen(Render(messages, options, _vision).Segments));
 
     /// <inheritdoc />
-    public IOutputParser CreateParser(ILlmTokenizer tokenizer, OutputParserState state)
+    public IOutputParser CreateParser(ILlmTokenizer tokenizer, OutputParserState state) => CreateParser(tokenizer, state, tools: null);
+
+    /// <inheritdoc />
+    public IOutputParser CreateParser(ILlmTokenizer tokenizer, OutputParserState state, IReadOnlyList<ToolSpec>? tools)
     {
         ControlTokenMarkers markers = new()
         {
             ReasoningOpen = ReasoningOpen,
             ReasoningClose = ReasoningClose,
-            ToolCallOpen = ToolCallOpen,
-            ToolCallClose = ToolCallClose,
+            ToolCallOpen = Qwen4ChatEncoder.ToolCallOpen,
+            ToolCallClose = Qwen4ChatEncoder.ToolCallClose,
             Stops = [EndOfTurn, EndOfText],
         };
-        return new ControlTokenOutputParser(tokenizer, markers, state);
+        return new ControlTokenOutputParser(tokenizer, markers, state, new Qwen4ToolCallReader(tools).TryRead);
+    }
+
+    /// <summary>The Qwen4 reasoning effort of a request. An effort asks for thinking even when the thinking switch is unset; the engine's named
+    /// efforts map to Qwen4's (<c>low</c>, <c>high</c>, <c>max</c> = <c>xhigh</c>), and no effort with thinking on is the reference default, <c>high</c>.</summary>
+    /// <exception cref="NotSupportedException">A numeric effort other than the three named ones: Qwen4 has no scale to place it on.</exception>
+    public static string EffortOf(EncodeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return options.ReasoningEffort switch
+        {
+            null => options.Thinking ? "high" : "off",
+            EncodeOptions.LowReasoningEffort => "low",
+            EncodeOptions.HighReasoningEffort => "high",
+            EncodeOptions.MaxReasoningEffort => "xhigh",
+            int other => throw new NotSupportedException(
+                $"Qwen4 reasoning effort {other} is refused by name: Qwen4 takes low, high or max (its xhigh), or thinking off."),
+        };
     }
 
     private static (IReadOnlyList<Qwen4ChatEncoder.Segment> Segments, List<int> ImageOrder) Render(IReadOnlyList<ChatMessage> messages,
@@ -65,14 +83,13 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(options);
-        if (options.Tools is { Count: > 0 }) throw new NotSupportedException("Qwen4 tool calls are not built yet; the chat encoder refuses tools by name.");
         List<int> imageOrder = [];
         List<Qwen4ChatEncoder.Message> turns = [];
         foreach (ChatMessage m in messages)
         {
             if (m.Blocks is null || m.Blocks.All(b => b is TextBlock))
             {
-                turns.Add(new Qwen4ChatEncoder.Message(m.Role, m.Content));
+                turns.Add(Turn(m, m.Content, pieces: null));
                 continue;
             }
             List<Qwen4ChatEncoder.Piece> pieces = [];
@@ -99,11 +116,26 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
                         throw new NotSupportedException($"Qwen4 does not take {block.GetType().Name} input.");
                 }
             }
-            turns.Add(new Qwen4ChatEncoder.Message(m.Role, null, null, pieces));
+            turns.Add(Turn(m, null, pieces));
         }
-        string effort = options.Thinking ? "high" : "off";
-        return (Qwen4ChatEncoder.Encode(turns, effort, options.AddGenerationPrompt, vision: vision), imageOrder);
+        // DropThinking null keeps the reference default (preserve_thinking=True); only an explicit request drops earlier reasoning.
+        bool preserveThinking = options.DropThinking != true;
+        List<string>? tools = options.Tools?.Select(t => t.Json).ToList();
+        return (Qwen4ChatEncoder.Encode(turns, EffortOf(options), options.AddGenerationPrompt, preserveThinking, tools, vision), imageOrder);
     }
+
+    /// <summary>One engine message as a protocol turn: its reasoning, the calls an assistant made, and the call a tool result answers.</summary>
+    private static Qwen4ChatEncoder.Message Turn(ChatMessage m, string? content, IReadOnlyList<Qwen4ChatEncoder.Piece>? pieces) =>
+        new(m.Role, content, m.ReasoningContent, pieces)
+        {
+            ToolCalls = m.ToolCalls?.Select(c => new Qwen4ChatEncoder.ToolCall(c.Id, QualifiedName(c), c.ArgumentsJson)).ToList(),
+            ToolCallId = m.ToolCallId,
+        };
+
+    /// <summary>A call's name; Qwen4 has no tool namespaces, so a namespaced call is refused by name rather than renamed.</summary>
+    private static string QualifiedName(ChatToolCall call) => call.Namespace is { Length: > 0 }
+        ? throw new NotSupportedException($"Qwen4 has no tool namespaces; the call '{call.Name}' in namespace '{call.Namespace}' is refused by name.")
+        : call.Name;
 
     /// <summary>The image spans of the placeholder runs, in the order their images were rendered; marks each run's positions in <paramref name="mask"/>.</summary>
     private static List<ImageSpan> ImageSpansOf(int[] ids, List<int> imageOrder, EncodeOptions options, int imagePad, bool[] mask)

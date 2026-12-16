@@ -11,8 +11,15 @@ public sealed record Qwen3VlChatModelOptions
     /// <summary>Weights elsewhere than the folder's shards: a directory of shards or one safetensors file.</summary>
     public string? WeightsPath { get; init; }
 
+    /// <summary>The model's <c>config.json</c> text, for weights that ship without one; null reads it from the folder.</summary>
+    public string? ConfigJson { get; init; }
+
     /// <summary>An overlay on the text model (vocabulary cut, replaced embedding rows, low-rank deltas); the model takes ownership.</summary>
     public Qwen3VlTextAdapter? TextAdapter { get; init; }
+
+    /// <summary>Low-rank deltas on the vision tower's linear weights, by name below the tower's prefix (<c>blocks.0.attn.qkv.weight</c>); the model takes
+    /// ownership. A name the tower lacks is refused.</summary>
+    public IReadOnlyDictionary<string, LowRankAdjunctTerm>? VisionDeltas { get; init; }
 
     /// <summary>A tokenizer to use in place of the folder's <c>tokenizer.json</c> (an adapter's own tokenizer, for one).</summary>
     public ILlmTokenizer? Tokenizer { get; init; }

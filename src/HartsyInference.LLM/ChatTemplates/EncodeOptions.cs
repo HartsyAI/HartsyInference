@@ -5,7 +5,13 @@ namespace HartsyInference.LLM.ChatTemplates;
 /// <summary>Per-call settings for an <see cref="IConversationEncoder"/>.</summary>
 public sealed record EncodeOptions
 {
-    /// <summary>Highest accepted numeric reasoning effort.</summary>
+    /// <summary>The numeric effort of the name <c>low</c>.</summary>
+    public const int LowReasoningEffort = 50;
+
+    /// <summary>The numeric effort of the name <c>high</c>.</summary>
+    public const int HighReasoningEffort = 75;
+
+    /// <summary>Highest accepted numeric reasoning effort, and the numeric effort of the name <c>max</c>.</summary>
     public const int MaxReasoningEffort = 100;
 
     /// <summary>Appends the assistant header (or task token) after a final user-side message.</summary>
@@ -20,13 +26,13 @@ public sealed record EncodeOptions
     /// <summary>Tool schemas rendered into the first message; overrides tools set on the first message itself.</summary>
     public IReadOnlyList<ToolSpec>? Tools { get; init; }
 
-    /// <summary>Drops earlier assistant reasoning in thinking mode; null means true. Ignored (forced off) when any message defines tools.</summary>
+    /// <summary>Drops earlier assistant reasoning in thinking mode; null takes the encoder's own default (DeepSeek-V4.1 drops, Qwen4 keeps the earlier reasoning). Ignored (forced off) when any message defines tools.</summary>
     public bool? DropThinking { get; init; }
 
     /// <summary>Patch grids of the images referenced by <see cref="ImageBlock"/>s, indexed by <see cref="ImageBlock.ImageIndex"/>.</summary>
     public IReadOnlyList<ImageGrid>? Images { get; init; }
 
-    /// <summary>Parses a reasoning effort: a named effort ("low"/"high"/"max", which are 50/75/100) or an integer in [1, <see cref="MaxReasoningEffort"/>]
+    /// <summary>Parses a reasoning effort: a named effort ("low"/"high"/"max", which are <see cref="LowReasoningEffort"/>/<see cref="HighReasoningEffort"/>/<see cref="MaxReasoningEffort"/>) or an integer in [1, <see cref="MaxReasoningEffort"/>]
     /// written in plain digits. The CLI and the chat API both read effort through it, so they accept and refuse the same values.</summary>
     /// <exception cref="ArgumentException">Any other name, or an integer outside the range, including one too large for an <see cref="int"/>.</exception>
     public static int ParseReasoningEffort(string value)
@@ -34,9 +40,9 @@ public sealed record EncodeOptions
         ArgumentNullException.ThrowIfNull(value);
         switch (value)
         {
-            case "low": return 50;
-            case "high": return 75;
-            case "max": return 100;
+            case "low": return LowReasoningEffort;
+            case "high": return HighReasoningEffort;
+            case "max": return MaxReasoningEffort;
         }
         if (value.Length == 0 || value.AsSpan().ContainsAnyExceptInRange('0', '9'))
             throw new ArgumentException($"Unknown reasoning effort '{value}'; use low, high, max or an integer in [1, {MaxReasoningEffort}].");

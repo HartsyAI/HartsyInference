@@ -155,6 +155,25 @@ public sealed class HighWaterWorkspaceTests
     }
 
     [Fact]
+    public void ResettingTheGrowthFailureLetsALargerSizeTryAgainAndKeepsTheBuffer()
+    {
+        FakeDevice device = new() { Capacity = 512 };
+        HighWaterWorkspace workspace = device.Workspace();
+        object graph = new();
+        ulong captured = workspace.Grow(256);
+        workspace.Use(256, graph);
+        Assert.Throws<OutOfVramException>(() => workspace.Grow(1024));
+        Assert.Equal(0UL, workspace.Grow(1024));
+
+        workspace.ResetGrowthFailure();
+
+        Assert.Equal(long.MaxValue, workspace.GrowthFailedAt);
+        Assert.Equal(captured, workspace.Use(256, lessee: null));
+        Assert.Equal(256, workspace.Bytes);
+        Assert.Throws<OutOfVramException>(() => workspace.Grow(1024));
+    }
+
+    [Fact]
     public void AnUnleasedBufferIsGoneWhenItsReplacementDoesNotFit()
     {
         FakeDevice device = new() { Capacity = 512 };

@@ -14,6 +14,9 @@ public static class QwenImageVariants
     /// <summary>SwarmUI model-class id of Qwen-Image-Edit-2509/2511.</summary>
     public const string EditPlusClassId = "qwen-image-edit-plus";
 
+    /// <summary>Catalog id of Qwen-Image-Layered, accepted as a hint (the registry resolves a catalog entry by its id).</summary>
+    public const string LayeredCatalogId = "qwen-image-layered";
+
     /// <summary>ComfyUI's 2511 marker (the <c>index_timestep_zero</c> reference method).</summary>
     public const string TimestepZeroMarker = "__index_timestep_zero__";
 
@@ -56,8 +59,8 @@ public static class QwenImageVariants
     {
         Id = "layered",
         DisplayName = "Qwen-Image-Layered",
-        HintAliases = ["layered", "qwen-image-layered"],
-        MetadataClassIds = ["qwen-image-layered"],
+        HintAliases = ["layered", LayeredCatalogId],
+        MetadataClassIds = [LayeredCatalogId],
         StructuralMatch = probe => probe.Keys.Any(key => key.EndsWith(AdditionalTCondMarker, StringComparison.Ordinal)),
         FilenameTokenSets = [["layered"]],
     };

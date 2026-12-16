@@ -12,12 +12,7 @@ internal static class Qwen4Host
     internal static void MatVecRows(float[] w, int rows, int cols, ReadOnlySpan<float> x, Span<float> y) =>
         MatVecRows(w.AsSpan(), rows, cols, x, y);
 
-    internal static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
-    {
-        float s = 0;
-        for (int i = 0; i < a.Length; i++) s += a[i] * b[i];
-        return s;
-    }
+    internal static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b) => Transformer.HostMath.Dot(a, b);
 
     internal static void L2Normalize(ReadOnlySpan<float> x, Span<float> y, float eps)
     {

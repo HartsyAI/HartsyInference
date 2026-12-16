@@ -110,7 +110,8 @@ internal static class IrisZTestData
 
     /// <summary>Weights for <see cref="Vae"/>, made on first read of each key: every stage is <see cref="VaeWidth"/> wide,
     /// so a key's name fixes its shape. Norms are identity; convolutions and projections are small random values.</summary>
-    public sealed class VaeWeights : IReadOnlyDictionary<string, Tensor>
+    /// <param name="latentChannels">The VAE's latent width, for a family other than Iris-Z.</param>
+    public sealed class VaeWeights(int latentChannels = LatentChannels) : IReadOnlyDictionary<string, Tensor>
     {
         private readonly Dictionary<string, Tensor> _made = new(StringComparer.Ordinal);
         private readonly Random _rng = new(11);
@@ -150,10 +151,10 @@ internal static class IrisZTestData
             (long outChannels, long[] weightShape) = module switch
             {
                 "encoder.conv_in" => (VaeWidth, new long[] { VaeWidth, 3, 3, 3 }),
-                "encoder.conv_out" => (2 * LatentChannels, new long[] { 2 * LatentChannels, VaeWidth, 3, 3 }),
-                "quant_conv" => (2 * LatentChannels, new long[] { 2 * LatentChannels, 2 * LatentChannels, 1, 1 }),
-                "post_quant_conv" => (LatentChannels, new long[] { LatentChannels, LatentChannels, 1, 1 }),
-                "decoder.conv_in" => (VaeWidth, new long[] { VaeWidth, LatentChannels, 3, 3 }),
+                "encoder.conv_out" => (2 * latentChannels, new long[] { 2 * latentChannels, VaeWidth, 3, 3 }),
+                "quant_conv" => (2 * latentChannels, new long[] { 2 * latentChannels, 2 * latentChannels, 1, 1 }),
+                "post_quant_conv" => (latentChannels, new long[] { latentChannels, latentChannels, 1, 1 }),
+                "decoder.conv_in" => (VaeWidth, new long[] { VaeWidth, latentChannels, 3, 3 }),
                 "decoder.conv_out" => (3, new long[] { 3, VaeWidth, 3, 3 }),
                 _ when module.Contains(".to_", StringComparison.Ordinal) => (VaeWidth, new long[] { VaeWidth, VaeWidth }),
                 _ when module.Contains("norm", StringComparison.Ordinal) => (VaeWidth, new long[] { VaeWidth }),

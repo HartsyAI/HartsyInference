@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -12,9 +13,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
     /// <summary>Options for <c>hartsy text</c>.</summary>
     public sealed class Settings : CommandSettings
     {
-        /// <summary>The prompt to complete.</summary>
-        [CommandArgument(0, "<prompt>")]
-        [Description("The prompt to complete.")]
+        /// <summary>The prompt to complete; with <see cref="MessagesFile"/> it is the next user turn, and may be left out.</summary>
+        [CommandArgument(0, "[prompt]")]
+        [Description("The prompt to complete. With --messages-file it is the next user turn, and may be left out.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
@@ -44,13 +45,13 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>
         [CommandOption("--temperature")]
-        [Description("Sampling temperature; 0 or less means greedy. Default 0.7 (a --realtime run is greedy unless this is given).")]
+        [Description("Sampling temperature; 0 or less means greedy. Unset uses the model recommendation (a --realtime run is greedy unless this is given).")]
         public float? Temperature { get; init; }
 
         /// <summary>Nucleus sampling cutoff.</summary>
         [CommandOption("--top-p")]
-        [Description("Nucleus (top-p) sampling cutoff.")]
-        public float TopP { get; init; } = 0.95f;
+        [Description("Nucleus (top-p) sampling cutoff; unset uses the model recommendation.")]
+        public float? TopP { get; init; }
 
         /// <summary>RNG seed; &lt; 0 uses a reproducible default.</summary>
         [CommandOption("--seed")]
@@ -61,6 +62,13 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--system")]
         [Description("System prompt applied ahead of the user turn.")]
         public string? System { get; init; }
+
+        /// <summary>A JSON conversation to continue: OpenAI-style messages, with tool calls and image parts.</summary>
+        [CommandOption("--messages-file")]
+        [Description("Continue a conversation from a JSON file of OpenAI-style messages (an array, or {\"messages\": [[...]], \"tools\": " +
+            "[[...]]}); text, image_url (data: URI or a path beside the file) and tool_calls parts are read. The prompt, if given, is " +
+            "added as a last user turn.")]
+        public string? MessagesFile { get; init; }
 
         /// <summary>Image(s) to attach to the prompt, for vision-language models. Repeat the flag for more than one.</summary>
         [CommandOption("-i|--image")]
@@ -110,7 +118,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Prints the model's silence markers in a live run.</summary>
         [CommandOption("--show-silence")]
-        [Description("With --realtime: print [silence] when the model stays quiet, and its other control markers (e.g. [response]).")]
+        [Description("With --realtime: print [[silence]] when the model stays quiet, and its other control markers (e.g. [[response]]).")]
         public bool ShowSilence { get; init; }
 
         /// <summary>Top-K sampling cutoff; unset uses the model default.</summary>
@@ -128,6 +136,28 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [Description("Repetition penalty; unset uses the model default.")]
         public float? RepetitionPenalty { get; init; }
 
+        /// <summary>Stop strings: generation ends when one appears in the answer.</summary>
+        [CommandOption("--stop")]
+        [Description("Stop string: generation ends when it appears in the answer, which is cut before it. Repeat for more than one.")]
+        public string[] Stop { get; init; } = [];
+
+        /// <summary>Presence penalty (llama.cpp semantics); unset is off.</summary>
+        [CommandOption("--presence-penalty")]
+        [Description("Presence penalty: subtracted once from the logit of every token already generated (see --repeat-last-n). Unset is off.")]
+        public float? PresencePenalty { get; init; }
+
+        /// <summary>Frequency penalty (llama.cpp semantics); unset is off.</summary>
+        [CommandOption("--frequency-penalty")]
+        [Description("Frequency penalty: subtracted from a token's logit once for each time it was already generated (see " +
+            "--repeat-last-n). Unset is off.")]
+        public float? FrequencyPenalty { get; init; }
+
+        /// <summary>How many of the latest generated tokens the repetition, presence and frequency penalties look at.</summary>
+        [CommandOption("--repeat-last-n")]
+        [Description("How many of the latest generated tokens the repetition, presence and frequency penalties see; negative (the default) " +
+            "is all, 0 turns them off.")]
+        public int? RepeatLastN { get; init; }
+
         /// <summary>Enable the model's reasoning/"thinking" mode (Qwen3-family); unset lets the model/template default apply.</summary>
         [CommandOption("--thinking")]
         [Description("Enable chat-template reasoning/\"thinking\" mode (Qwen3-family). Unset lets the model/template decide.")]
@@ -137,6 +167,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--no-thinking")]
         [Description("Disable chat-template reasoning/\"thinking\" mode.")]
         public bool NoThinking { get; init; }
+
+        /// <summary>Streams the answer without the model's reasoning; the reasoning still runs.</summary>
+        [CommandOption("--hide-thinking")]
+        [Description("Print only the answer of a reasoning model; its thinking still runs but is not shown (streamed runs show it dimmed by default).")]
+        public bool HideThinking { get; init; }
 
         /// <summary>Reasoning effort for models that take one (DeepSeek-V4.1 thinking mode): <c>low</c>, <c>high</c>, <c>max</c>, or an integer in [1, 100]. Unset uses the template default.</summary>
         [CommandOption("--reasoning-effort")]
@@ -200,6 +235,23 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         public bool GraphDecode { get; init; }
     }
 
+    /// <summary>Why <c>--messages-file</c> cannot be combined with the other options given, or null when it can: media flags attach to a
+    /// single prompt, not to a conversation's own turns.</summary>
+    internal static string? MessagesFileConflict(Settings settings)
+    {
+        if (settings.MessagesFile is not { Length: > 0 })
+            return null;
+        if (settings.Realtime)
+            return "--messages-file cannot be combined with --realtime: a live session takes its prompts from stdin.";
+        if (settings.Image.Length > 0 || settings.Video is not null || settings.FramesDir is not null)
+            return "--messages-file cannot be combined with --image, --video or --frames-dir: put images in the file's image_url parts.";
+        if (settings.TeacherForce is { Length: > 0 })
+            return "--messages-file cannot be combined with --teacher-force.";
+        if (!File.Exists(MessagesFile.ResolvePath(settings.MessagesFile)))
+            return $"Messages file not found: {settings.MessagesFile}";
+        return null;
+    }
+
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
@@ -214,8 +266,15 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             prompt = File.ReadAllText(promptFile);
         }
         int exitCode;
-        // A live session may open with an empty prompt (the reference's default) and take its questions from stdin.
-        if (!settings.Realtime && !CommandRunner.RequireNonEmpty(prompt, "A prompt is required.", out exitCode))
+        if (MessagesFileConflict(settings) is { } conflict)
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(conflict)}[/]");
+            return 1;
+        }
+        // A live session may open with an empty prompt (the reference's default) and take its questions from stdin; a conversation file
+        // carries its own turns.
+        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && !CommandRunner.RequireNonEmpty(prompt,
+            "A prompt is required.", out exitCode))
             return exitCode;
         if (settings.Realtime && settings.Video is null && settings.FramesDir is null)
         {
@@ -272,19 +331,20 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             return 1;
         }
 
-        float temperature = settings.Temperature ?? 0.7f;
-        if (settings.GraphDecode && temperature > 0f)
+        float? temperature = settings.Temperature;
+        if (settings.GraphDecode && temperature is not <= 0f)
         {
             AnsiConsole.MarkupLine("[yellow]--graph-decode requires greedy sampling; forcing --temperature to 0.[/]");
             temperature = 0f;
         }
 
         ParamState parameters = new ParamState(Modality.Text) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
+        if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
         parameters.Put("max-tokens", settings.MaxTokens.ToString(CultureInfo.InvariantCulture));
-        // A live run is greedy like the reference unless a temperature is asked for; the one-shot default (0.7) does not apply.
-        if (!settings.Realtime || settings.Temperature is not null || settings.GraphDecode)
-            parameters.Put("temperature", temperature.ToString(CultureInfo.InvariantCulture));
+        // Unset stays unset so the engine applies the model recommendation; a live run is greedy unless a temperature is asked for.
+        if (temperature is { } setTemperature)
+            parameters.Put("temperature", setTemperature.ToString(CultureInfo.InvariantCulture));
         if (settings.Realtime)
         {
             parameters.Put("realtime", "true");
@@ -292,7 +352,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             parameters.PutIfSet("tokens-per-second", settings.TokensPerSecond);
             parameters.Put("show-silence", settings.ShowSilence ? "true" : "false");
         }
-        parameters.Put("top-p", settings.TopP.ToString(CultureInfo.InvariantCulture));
+        parameters.PutIfSet("top-p", settings.TopP);
         parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
         parameters.Put("graph-decode", settings.GraphDecode ? "true" : "false");
         if (settings.System is { Length: > 0 } system)
@@ -310,12 +370,17 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         parameters.PutIfSet("top-k", settings.TopK);
         parameters.PutIfSet("min-p", settings.MinP);
         parameters.PutIfSet("repetition-penalty", settings.RepetitionPenalty);
+        if (settings.Stop.Length > 0) parameters.Put("stop", System.Text.Json.JsonSerializer.Serialize(settings.Stop));
+        parameters.PutIfSet("presence-penalty", settings.PresencePenalty);
+        parameters.PutIfSet("frequency-penalty", settings.FrequencyPenalty);
+        parameters.PutIfSet("repeat-last-n", settings.RepeatLastN);
         if (settings.Thinking is { } thinking)
             parameters.Put("thinking", thinking ? "true" : "false");
         else if (settings.NoThinking)
             parameters.Put("thinking", "false");
         if (settings.ReasoningEffort is { Length: > 0 } effort)
             parameters.Put("reasoning-effort", effort);
+        parameters.Put("hide-thinking", settings.HideThinking ? "true" : "false");
         if (settings.Loops is { } loops)
         {
             if (loops < 1)

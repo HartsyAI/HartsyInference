@@ -24,6 +24,9 @@ internal sealed class ExpertCacheEntry
 
     public long LastTick { get; set; }
 
+    /// <summary>The ranked policy's rank of this expert while it is indexed (<see cref="ExpertCacheBase"/>); negative infinity before its first access.</summary>
+    public double Rank { get; set; }
+
     /// <summary>Fences of released leases that may still be reading.</summary>
     public List<ExpertFence> Fences { get; } = [];
 }

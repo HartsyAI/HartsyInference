@@ -105,7 +105,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly MoeFeedForward?[] _moe;
     private readonly bool _isMoe;
     /// <inheritdoc/>
-    public bool GraphDecodeReady => !_isMoe;
+    public bool GraphDecodeReady => !_isMoe && _injection is null;   // the boundary's initial state is read on the host, one row per position
 
     // Gated DeltaNet per-layer recurrent state (null for regular-attention layers). Carried across calls so
     // ForwardLastLogits can be fed only the NEW tokens each call, same contract as every other ISsmModel.
@@ -572,6 +572,24 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return ForwardFromHidden(backend, h, seq);
     }
 
+    /// <summary>Runs <paramref name="ids"/> on top of the carried state and returns the last position's final-norm hidden state <c>[1, 1, DModel]</c> (caller owns), for a
+    /// caller that projects to part of the vocabulary. It stays on the backend.</summary>
+    public Tensor ForwardLastHidden(IBackend backend, IReadOnlyList<int> ids)
+    {
+        int seq = ids.Count;
+        if (seq == 0) throw new ArgumentException("At least one token is required.", nameof(ids));
+        Tensor h = new(new TensorShape(1, seq, DModel), DType.F32);
+        EmbedLookup(h, ids);
+        Tensor normed = RunTrunk(backend, h, seq);
+        if (seq == 1) return normed;
+        using (normed)
+        {
+            Tensor last = new(new TensorShape(1, 1, DModel), DType.F32);
+            backend.GatherRows(last, normed, [seq - 1]);
+            return last;
+        }
+    }
+
     /// <summary>Shared decode core: consumes an initial hidden state <paramref name="h"/> (owned — disposed here), runs every layer (Gated-DeltaNet or full-attention), final RMSNorm, and projects the last position to vocab logits; the ids-in and embeds-in entry points differ only in how <paramref name="h"/> is seeded.</summary>
     private float[] ForwardFromHidden(IBackend backend, Tensor h, int seq) => ProjectLast(backend, RunTrunk(backend, h, seq), seq);
 
@@ -642,8 +660,14 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             ownsStep = true;
         }
         Tensor? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
+        using InjectionPass? boundary = _injection is null ? null : new InjectionPass();
         for (int i = 0; i < NumLayers; i++)
         {
+            if (boundary is not null && _injection!.Plan.StartsVisit(i))
+            {
+                Tensor input = Inject(backend, h, seq, boundary);
+                h.Dispose(); h = input;
+            }
             if (_loop is { } loop && loop.IsMhcSlot(i))
             {
                 Tensor? left = MhcBlock(backend, h, ref streams, i, seq, ropeCos, ropeSin);
@@ -792,8 +816,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return result;
     }
 
-    /// <summary>The full-attention sublayer on <paramref name="x"/> (<c>[1, seq, DModel]</c>): attention norm, fused query+gate projection, QK-norm, partial RoPE, GQA over slot <paramref name="i"/>'s KV cache, sigmoid gate and output projection. Returns the sublayer output (caller owns); the residual add belongs to the caller. <paramref name="ropeCos"/>/<paramref name="ropeSin"/> are multimodal rows, or null to rotate by sequence position.</summary>
-    private Tensor FullAttnCore(IBackend backend, Tensor x, int i, int seq, Tensor? ropeCos, Tensor? ropeSin)
+    /// <summary>The full-attention sublayer on <paramref name="x"/> (<c>[1, seq, DModel]</c>): attention norm, fused query+gate projection, QK-norm, partial RoPE, GQA over slot <paramref name="i"/>'s KV cache, sigmoid gate and output projection. Returns the sublayer output (caller owns); the residual add belongs to the caller. <paramref name="ropeCos"/>/<paramref name="ropeSin"/> are multimodal rows, or null to rotate by sequence position. With <paramref name="whole"/> every row attends every other and no cache is read or written.</summary>
+    private Tensor FullAttnCore(IBackend backend, Tensor x, int i, int seq, Tensor? ropeCos, Tensor? ropeSin, WholeSequenceTap? whole = null)
     {
         int d = DModel, hq = NumHeads, hkv = NumKvHeads, hd = AttnHeadDim;
         string p = $"blk.{i}";
@@ -843,19 +867,28 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             cos.Dispose(); sin.Dispose();
         }
 
-        Tensor qMh = new(new TensorShape(1, hq, seq, hd), DType.F32);
-        Tensor kMh = new(new TensorShape(1, hkv, seq, hd), DType.F32);
-        Tensor vMh = new(new TensorShape(1, hkv, seq, hd), DType.F32);
-        backend.Permute0213(qMh, qN, seq, hq, hd);
-        backend.Permute0213(kMh, kN, seq, hkv, hd);
-        backend.Permute0213(vMh, v, seq, hkv, hd);
-        qN.Dispose(); kN.Dispose(); v.Dispose();
+        Tensor attnFlat;
+        if (whole is not null)
+        {
+            whole.TakeQuery(backend, qN, seq, hq, hd);
+            attnFlat = _attn!.Attend(backend, qN, kN, v, new TensorShape(1, seq, hq * hd), default);
+        }
+        else
+        {
+            Tensor qMh = new(new TensorShape(1, hq, seq, hd), DType.F32);
+            Tensor kMh = new(new TensorShape(1, hkv, seq, hd), DType.F32);
+            Tensor vMh = new(new TensorShape(1, hkv, seq, hd), DType.F32);
+            backend.Permute0213(qMh, qN, seq, hq, hd);
+            backend.Permute0213(kMh, kN, seq, hkv, hd);
+            backend.Permute0213(vMh, v, seq, hkv, hd);
+            qN.Dispose(); kN.Dispose(); v.Dispose();
 
-        Tensor attn = _attn!.AttendOverKvHeadMajor(backend, qMh, kMh, vMh, _kvCache, i, i, new KvAttentionCall { KvLength = _pos + seq, QueryOffset = _pos });
+            Tensor attn = _attn!.AttendOverKvHeadMajor(backend, qMh, kMh, vMh, _kvCache, i, i, new KvAttentionCall { KvLength = _pos + seq, QueryOffset = _pos });
 
-        Tensor attnFlat = new(new TensorShape(1, seq, hq * hd), DType.F32);
-        backend.Permute0213(attnFlat, attn, hq, seq, hd);
-        attn.Dispose();
+            attnFlat = new Tensor(new TensorShape(1, seq, hq * hd), DType.F32);
+            backend.Permute0213(attnFlat, attn, hq, seq, hd);
+            attn.Dispose();
+        }
 
         Tensor gateFlat = gate.IntoShape(new TensorShape(1, seq, hq * hd));   // same layout; the device buffer moves, no readback
         Tensor gateSig = new(gateFlat.Shape, DType.F32);
@@ -939,6 +972,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     public void ForwardGraphDecodeStep(IBackend backend, Tensor embedTable, Tensor cosTable, Tensor sinTable,
         ulong devicePos, ulong deviceTokenId)
     {
+        if (_injection is not null) throw new NotSupportedException("A model with a learned loop boundary decodes eagerly; see GraphDecodeReady.");
         int d = DModel;
         Tensor h = new(new TensorShape(1, 1, d), DType.F32);
         backend.EmbedGatherDecodeStep(h, embedTable, deviceTokenId);
@@ -1163,6 +1197,12 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private Tensor LinearAttnCore(IBackend backend, Tensor x, int i, int seq)
     {
         EnsureStateOnDevice(i);
+        return LinearAttnCore(backend, x, i, seq, _convHistT[i]!, _deltaStateT[i]!, null);
+    }
+
+    /// <summary><see cref="LinearAttnCore(IBackend, Tensor, int, int)"/> against a given conv history and recurrent state, both advanced in place.</summary>
+    private Tensor LinearAttnCore(IBackend backend, Tensor x, int i, int seq, Tensor history, Tensor state, WholeSequenceTap? whole)
+    {
         int d = DModel;
         string p = $"blk.{i}";
         TensorShape flat = new(1, seq, d);
@@ -1179,6 +1219,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 backend.Linear(alphaRaw, xn, W($"{p}.ssm_alpha.weight"), null);
             }
 
+            whole?.TakeLinearQuery(backend, qkvMixed, W($"{p}.ssm_conv1d.weight"), seq, NumKHeads, HeadKDim, ConvKernel);
+
             // q *= 1/sqrt(S_k) after the L2 norm — llama.cpp's build_delta_net_autoregressive applies it right before the
             // recurrence. Missing it scales the readout ~sqrt(HeadKDim)x too large, compounding across every linear layer.
             using Tensor q = new(new TensorShape(seq, KeyDim), DType.F32);
@@ -1187,16 +1229,16 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             float qScale = 1f / MathF.Sqrt(HeadKDim);
             if (EngineKnobs.SsmDevicePrefill.Value)
             {
-                backend.SsmConvSplitPrefill(q, k, v, qkvMixed, _convHistT[i]!, W($"{p}.ssm_conv1d.weight"),
+                backend.SsmConvSplitPrefill(q, k, v, qkvMixed, history, W($"{p}.ssm_conv1d.weight"),
                     ConvKernel, NumKHeads, HeadKDim, NumVHeads, HeadVDim, Eps, qScale);
-                backend.SsmDeltaPrefill(oT, _deltaStateT[i]!, q, k, v, z, alphaRaw, betaRaw, W($"{p}.ssm_dt.bias"), W($"{p}.ssm_a"),
+                backend.SsmDeltaPrefill(oT, state, q, k, v, z, alphaRaw, betaRaw, W($"{p}.ssm_dt.bias"), W($"{p}.ssm_a"),
                     W($"{p}.ssm_norm.weight"), NumVHeads, HeadVDim, HeadKDim, KHeadsPerVHead, Eps);
             }
             else
             {
-                GatedDeltaNetReference.ConvSplit(q, k, v, qkvMixed, _convHistT[i]!, W($"{p}.ssm_conv1d.weight"),
+                GatedDeltaNetReference.ConvSplit(q, k, v, qkvMixed, history, W($"{p}.ssm_conv1d.weight"),
                     ConvKernel, NumKHeads, HeadKDim, NumVHeads, HeadVDim, Eps, qScale);
-                GatedDeltaNetReference.DeltaScan(oT, _deltaStateT[i]!, q, k, v, z, alphaRaw, betaRaw, W($"{p}.ssm_dt.bias"), W($"{p}.ssm_a"),
+                GatedDeltaNetReference.DeltaScan(oT, state, q, k, v, z, alphaRaw, betaRaw, W($"{p}.ssm_dt.bias"), W($"{p}.ssm_a"),
                     W($"{p}.ssm_norm.weight"), NumVHeads, HeadVDim, HeadKDim, KHeadsPerVHead, Eps);
             }
         }

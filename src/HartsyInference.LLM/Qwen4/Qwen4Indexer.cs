@@ -142,10 +142,7 @@ internal sealed class Qwen4IndexerCache
         if (pos.Length != 0 && pos.Length != 3) throw new ArgumentException("An M-RoPE position is three axis values.", nameof(pos));
         int outDim = (_Hi + 1) * _Di;
         MatVecRows(_qkW, outDim, _d, h, _qk);
-        _rawKeys.Add(_qk.AsSpan(_Hi * _Di, _Di));
-        _pos.Add(pos.Length == 3 ? pos[0] : t);
-        _pos.Add(pos.Length == 3 ? pos[1] : t);
-        _pos.Add(pos.Length == 3 ? pos[2] : t);
+        AddKey(_qk.AsSpan(_Hi * _Di, _Di), pos);
 
         // Query: per-head RMSNorm, then partial rotary at the token's position.
         Array.Copy(_qk, 0, _q, 0, _Hi * _Di);
@@ -158,9 +155,7 @@ internal sealed class Qwen4IndexerCache
             for (int hh = 0; hh < _Hi; hh++) RotatePair(_q, hh * _Di, j, _half, cs, sn);
         }
 
-        // A token that completes a group pools it: the mean of the raw keys, k_layernorm, rope at the group's first token.
         int complete = (t + 1) / _G;
-        if ((t + 1) % _G == 0) AddPooledKey(complete - 1);
 
         // Selection: top budget/G complete groups by score (stable, ties to the lower group), then the tail of the incomplete group.
         float[] score = new float[complete];
@@ -179,6 +174,28 @@ internal sealed class Qwen4IndexerCache
             int tok = complete * _G + j;
             if (tok <= t) visible[tok] = true;
         }
+    }
+
+    /// <summary>Appends the next token's hidden row without selecting for it: its key row only, the same values <see cref="Append"/> computes
+    /// (each output of the projection is its own dot product), so a row taken here and one taken by <see cref="Append"/> are interchangeable.</summary>
+    internal void AppendKeyOnly(ReadOnlySpan<float> h, ReadOnlySpan<int> pos = default)
+    {
+        if (pos.Length != 0 && pos.Length != 3) throw new ArgumentException("An M-RoPE position is three axis values.", nameof(pos));
+        Span<float> key = _qk.AsSpan(_Hi * _Di, _Di);
+        MatVecRows(_qkW.AsSpan(_Hi * _Di * _d, _Di * _d), _Di, _d, h, key);
+        AddKey(key, pos);
+    }
+
+    /// <summary>Records the raw key and positions of the next token; a token that completes a group pools it (the mean of the raw keys,
+    /// k_layernorm, rope at the group's first token).</summary>
+    private void AddKey(ReadOnlySpan<float> rawKey, ReadOnlySpan<int> pos)
+    {
+        int t = _rawKeys.Count;
+        _rawKeys.Add(rawKey);
+        _pos.Add(pos.Length == 3 ? pos[0] : t);
+        _pos.Add(pos.Length == 3 ? pos[1] : t);
+        _pos.Add(pos.Length == 3 ? pos[2] : t);
+        if ((t + 1) % _G == 0) AddPooledKey((t + 1) / _G - 1);
     }
 
     private void AddPooledKey(int g)

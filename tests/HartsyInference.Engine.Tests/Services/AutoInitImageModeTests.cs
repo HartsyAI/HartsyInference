@@ -32,7 +32,7 @@ public sealed class AutoInitImageModeTests
         ImageRequest request = WithInit(Img2ImgMode.Auto);
         ImageRequest resolved = ImagesService.ResolveAutoInitMode(request, supported);
 
-        Assert.Equal(Flux2Recipe.OpenVisionBananaSupports, supported);
+        Assert.Equal(Flux2Recipe.EditPipelineSupports, supported);
         Assert.Equal(Img2ImgMode.Reference, resolved.Img2Img!.Mode);
         Assert.Same(Photo, resolved.Img2Img.InitImage);
         Assert.Equal(0.4, resolved.Img2Img.Creativity);
@@ -71,7 +71,7 @@ public sealed class AutoInitImageModeTests
     {
         ImageRequest request = WithInit(mode);
 
-        Assert.Same(request, ImagesService.ResolveAutoInitMode(request, Flux2Recipe.OpenVisionBananaSupports));
+        Assert.Same(request, ImagesService.ResolveAutoInitMode(request, Flux2Recipe.EditPipelineSupports));
     }
 
     [Theory]
@@ -90,13 +90,13 @@ public sealed class AutoInitImageModeTests
     {
         ImageRequest request = new() { Prompt = "a cat" };
 
-        Assert.Same(request, ImagesService.ResolveAutoInitMode(request, Flux2Recipe.OpenVisionBananaSupports));
+        Assert.Same(request, ImagesService.ResolveAutoInitMode(request, Flux2Recipe.EditPipelineSupports));
     }
 
     /// <summary>Through <see cref="IImagesService.GenerateAsync"/>: the request the pipeline receives carries Reference for a
     /// family with OVB's feature set, and Auto for one that also denoises.</summary>
     [Theory]
-    [InlineData(Flux2Recipe.OpenVisionBananaSupports, Img2ImgMode.Reference)]
+    [InlineData(Flux2Recipe.EditPipelineSupports, Img2ImgMode.Reference)]
     [InlineData(ImageFeatures.Img2Img | ImageFeatures.RefEdit | ImageFeatures.Lora, Img2ImgMode.Auto)]
     public async Task ThePipelineReceivesTheModeTheServiceResolved(ImageFeatures supports, Img2ImgMode expected)
     {

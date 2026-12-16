@@ -54,6 +54,8 @@ and `video.mp4`, and beside them:
 - `cameras.json`: the nominal camera of each frame. Azimuth runs 0 to 360 evenly from the input view, passing the
   subject's right side at 90; elevation is 0. These are the angles the prompt asks for, not cameras solved from the
   frames. Upstream solves them with VGGT.
+  On the recorded orbit the video does not turn evenly, so they are not
+  usable as training poses ([pose check](H3_SPLAT_HALF_PLAN.md#p0-pose-check-failed-2026-12-09)).
 
 Explicit flags (`--steps`, `--frames`, `--width` with `--height`, a prompt) override the preset. `--no-void-prep` uses the
 input as the still, for a subject that is already on a plain grey background.
@@ -83,6 +85,8 @@ input as the still, for a subject that is already on a plain grey background.
 | BiRefNet-general | BiRefNet-matting (`ZhengPeng7/BiRefNet-matting`, already in the catalog) | No new checkpoint. Same architecture family; not compared. |
 
 ## Not ported
+
+The plan for this half, its failed first step and why it is on hold: [H3_SPLAT_HALF_PLAN.md](H3_SPLAT_HALF_PLAN.md).
 
 Everything after ring 1: VGGT-1B, a Gaussian-splat rasteriser, splat training (forward and backward passes, MCMC
 relocation, pose refinement), the guided rings 2 to 4 (they need splat renders), RelayVSR, the Stage 2 polish and its

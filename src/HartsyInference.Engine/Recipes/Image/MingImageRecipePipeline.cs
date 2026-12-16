@@ -29,6 +29,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private readonly string _ditPath;
     private readonly string? _variantName;
     private readonly string? _textEncoderOverride;
+    private readonly string? _vaeOverride;
     private readonly IBackend _backend;
     private readonly IBackend _textBackend;
     private readonly IBackend[] _transformerBackends;
@@ -43,13 +44,15 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private bool _denoiserResident;
     private int _disposed;
 
-    /// <summary>Holds the DiT path, the variant, the Ling override and the backends. Nothing is fetched or loaded here.</summary>
+    /// <summary>Holds the DiT path, the variant, the Ling and VAE overrides and the backends. Nothing is fetched or loaded here.</summary>
+    /// <param name="vaeOverride">The caller's VAE file, refused on the first generation unless it is the pinned build; null takes the pinned VAE from the models root.</param>
     public MingImageRecipePipeline(string ditPath, string? variantName, string? textEncoderOverride, IBackend backend, IBackend textBackend,
-        IBackend[] transformerBackends)
+        IBackend[] transformerBackends, string? vaeOverride = null)
     {
         _ditPath = ditPath ?? throw new ArgumentNullException(nameof(ditPath));
         _variantName = variantName;
         _textEncoderOverride = textEncoderOverride;
+        _vaeOverride = vaeOverride;
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _textBackend = textBackend ?? throw new ArgumentNullException(nameof(textBackend));
         _transformerBackends = transformerBackends ?? throw new ArgumentNullException(nameof(transformerBackends));
@@ -64,9 +67,9 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         cancel.ThrowIfCancellationRequested();
 
         // Every refusal runs before anything is downloaded or loaded.
-        MingImageRecipe.RefuseUnsupported(request);
+        string? acceptedVae = MingImageRecipe.RefuseUnsupported(request, cancel: cancel);
         MingImageSizing.Plan plan = MingImageSizing.PlanFor(settings.Width, settings.Height);
-        MingImagePackage package = EnsurePackage(cancel);
+        MingImagePackage package = EnsurePackage(acceptedVae, cancel);
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
         (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt, package);
@@ -126,16 +129,19 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         }
     }
 
-    /// <summary>Fetches the Ling encoder (or the caller's override) and the VAE, then resolves the package with them. Runs once, from the
+    /// <summary>Fetches the VAE and the Ling encoder (or the caller's overrides), then resolves the package with them. Runs once, from the
     /// first generation that passed every refusal.</summary>
-    private MingImagePackage EnsurePackage(CancellationToken cancel)
+    /// <param name="acceptedVae">The request's VAE, already checked to be the pinned build, so it is not checked again; null when the request names none.</param>
+    private MingImagePackage EnsurePackage(string? acceptedVae, CancellationToken cancel)
     {
         if (_package is not null) return _package;
+        // The VAE comes first: a wrong one is refused before the multi-gigabyte text encoder is fetched.
+        string vaePath = acceptedVae ?? (_vaeOverride is null
+            ? ModelFileLocator.RequireOrEnsure(null, SideModels.MingImageVae, "Ming-Image VAE", cancel, "VAE")
+            : MingImageRecipe.PinnedVaeOverride(_vaeOverride, MingImageManifest.Vae, cancel));
         string textEncoderPath = _textEncoderOverride
             ?? ModelDownloader.EnsureSideModelAsync(SideModels.MingImageTextEncoder02Int8ConvRot, onProgress: null, cancel)
                 .GetAwaiter().GetResult();
-        string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.MingImageVae, onProgress: null, cancel)
-            .GetAwaiter().GetResult();
         MingImagePackage package = MingImagePackageResolver.ResolveAsync(
             new MingImageRequest(_ditPath, _variantName, textEncoderPath, vaePath), cancel).GetAwaiter().GetResult();
         MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage);

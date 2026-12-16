@@ -60,12 +60,11 @@ public sealed class Qwen4ChatParityTests
     }
 
     [Fact]
-    public void Refuses_ToolsAndUnbuiltOptionsByName()
+    public void Refuses_UnknownRolesAndEfforts()
     {
         Qwen4ChatEncoder.Message[] msgs = [new Qwen4ChatEncoder.Message("user", "x")];
-        Assert.Throws<NotSupportedException>(() => Qwen4ChatEncoder.Encode(msgs, "high", false, hasTools: true));
-        Assert.Throws<NotSupportedException>(() => Qwen4ChatEncoder.Encode(msgs, "high", false, preserveThinking: false));
-        Assert.Throws<NotSupportedException>(() => Qwen4ChatEncoder.Encode([new Qwen4ChatEncoder.Message("tool", "r")], "high", false));
+        Assert.Throws<ArgumentException>(() => Qwen4ChatEncoder.Encode(msgs, "medium", false));
+        Assert.Throws<ArgumentException>(() => Qwen4ChatEncoder.Encode([new Qwen4ChatEncoder.Message("narrator", "r")], "high", false));
     }
 
     private static Qwen4ChatEncoder.Message[] ReadMessages(JsonElement arr) =>

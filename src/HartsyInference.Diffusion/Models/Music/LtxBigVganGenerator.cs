@@ -322,9 +322,10 @@ public sealed unsafe class LtxBigVganGenerator : IDisposable
 
         public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string p, List<IDisposable> owned)
         {
+            // Each joins owned as soon as it exists, so a failure loading the second still releases the first.
             _alphaExp = ExpLoad(w[$"{p}.act.alpha"]);
-            _betaExp = ExpLoad(w[$"{p}.act.beta"]);
             owned.Add(_alphaExp);
+            _betaExp = ExpLoad(w[$"{p}.act.beta"]);
             owned.Add(_betaExp);
         }
 
@@ -348,13 +349,25 @@ public sealed unsafe class LtxBigVganGenerator : IDisposable
         private static Tensor ExpLoad(Tensor src)
         {
             Tensor f = AudioWeightNorm.AsF32(src, out bool owned);
-            int n = (int)f.ElementCount;
-            Tensor o = new(new TensorShape(n), DType.F32);
-            float* sp = (float*)f.DataPointer;
-            float* op = (float*)o.DataPointer;
-            for (int i = 0; i < n; i++) op[i] = MathF.Exp(sp[i]);
-            if (owned) f.Dispose();
-            return o;
+            Tensor? o = null;
+            try
+            {
+                int n = (int)f.ElementCount;
+                o = new(new TensorShape(n), DType.F32);
+                float* sp = (float*)f.DataPointer;
+                float* op = (float*)o.DataPointer;
+                for (int i = 0; i < n; i++) op[i] = MathF.Exp(sp[i]);
+                return o;
+            }
+            catch
+            {
+                o?.Dispose();
+                throw;
+            }
+            finally
+            {
+                if (owned) f.Dispose();
+            }
         }
     }
 

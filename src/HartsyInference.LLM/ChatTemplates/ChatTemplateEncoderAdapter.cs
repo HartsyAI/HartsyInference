@@ -33,19 +33,24 @@ public sealed class ChatTemplateEncoderAdapter : IChatTemplate
         bool? enableThinking, IReadOnlyList<ToolSpec>? tools, int? reasoningEffort)
         => _encoder.Encode(tokenizer, messages, Options(addGenerationPrompt, enableThinking, tools, reasoningEffort)).Ids;
 
-    /// <summary>Builds the parser for completions of the prompt these <paramref name="messages"/> render to (with <paramref name="tools"/> offered, when any).</summary>
+    /// <summary>Builds the parser for completions of the prompt these <paramref name="messages"/> render to (with <paramref name="tools"/> offered, when any).
+    /// <paramref name="reasoningEffort"/> must be the one the prompt was encoded with, since an effort can open the think block.</summary>
     public IOutputParser CreateParser(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool? enableThinking,
-        IReadOnlyList<ToolSpec>? tools = null)
+        IReadOnlyList<ToolSpec>? tools = null, int? reasoningEffort = null)
     {
-        ParserInitialState initial = _encoder.ResolveParserState(messages, Options(addGenerationPrompt: true, enableThinking, tools));
-        return _encoder.CreateParser(tokenizer, initial.ToParserState());
+        EncodeOptions options = Options(addGenerationPrompt: true, enableThinking, tools, reasoningEffort);
+        ParserInitialState initial = _encoder.ResolveParserState(messages, options);
+        return _encoder.CreateParser(tokenizer, initial.ToParserState(), options.Tools);
     }
 
-    private static EncodeOptions Options(bool addGenerationPrompt, bool? enableThinking, IReadOnlyList<ToolSpec>? tools, int? reasoningEffort = null) => new()
+    /// <summary>The options a chat request encodes with: thinking from <paramref name="enableThinking"/> (off when unset), tools when any, and the effort
+    /// unless thinking is explicitly off. Shared by every route that renders a request, so none reads the effort differently.</summary>
+    // An explicit thinking-off wins over an effort: an encoder reads an effort as asking for thinking when the switch is unset.
+    public static EncodeOptions Options(bool addGenerationPrompt, bool? enableThinking, IReadOnlyList<ToolSpec>? tools, int? reasoningEffort = null) => new()
     {
         AddGenerationPrompt = addGenerationPrompt,
         Thinking = enableThinking ?? false,
         Tools = tools is { Count: > 0 } ? tools : null,
-        ReasoningEffort = reasoningEffort,
+        ReasoningEffort = enableThinking == false ? null : reasoningEffort,
     };
 }

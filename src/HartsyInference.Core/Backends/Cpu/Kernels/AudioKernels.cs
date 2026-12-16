@@ -58,6 +58,7 @@ public static class AudioKernels
     /// <summary>Short-time Fourier transform. Applies windowed FFT to overlapping frames of the input signal. Input: [T] (time-domain signal). Output: [NumFrames, FftSize] (complex interleaved).</summary>
     public static unsafe void Stft(Tensor output, Tensor input, int fftSize, int hopLength, Tensor window)
     {
+        CpuF32Operands.Require(nameof(Stft), output, input, window);
         float* signal = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
         float* windowPtr = (float*)window.DataPointer;

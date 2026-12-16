@@ -36,8 +36,8 @@ public sealed class VisionService : IVisionService, IDisposable
     /// <summary>Aux key a caller may set on <see cref="ModelSpec"/> to point at a specific SAM 2 checkpoint.</summary>
     public const string Sam2AuxKey = "sam2-path";
 
-    /// <summary>Catalog id of the BiRefNet matting checkpoint, the only model <see cref="VisionMode.Matting"/> runs.</summary>
-    public const string BiRefNetMattingId = "birefnet-matting";
+    /// <summary>Catalog id of the BiRefNet matting checkpoint.</summary>
+    public const string BiRefNetMattingId = BiRefNetCatalog.MattingId;
 
     /// <summary>Aux key a caller may set on <see cref="ModelSpec"/> to point at a specific Depth Pro 2 focal estimator checkpoint.</summary>
     public const string DepthPro2FocalAuxKey = "focal-path";
@@ -73,6 +73,7 @@ public sealed class VisionService : IVisionService, IDisposable
     private readonly Dictionary<string, UpscalePipeline> _upscaleCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DepthPro2Model> _depthPro2Cache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Da3Model> _da3Cache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Da3SingleViewModel> _da3SingleViewCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DepthPro2FocalEstimator> _depthPro2FocalCache = new(StringComparer.Ordinal);
     // All five load via PytorchPickleLoader (raw .pth/.pt), whose Dispose() also disposes its tensors — the
     // loader must stay open for as long as the cached model is used, same as _embedLoaders above.
@@ -113,6 +114,7 @@ public sealed class VisionService : IVisionService, IDisposable
                     VisionMode.Matting => Matting(spec, request),
                     VisionMode.Upscale => Upscale(spec, request, cancel),
                     VisionMode.MetricDepth when IsDepthPro2(spec) => MetricDepth(spec, request, cancel),
+                    VisionMode.MetricDepth when IsDepthAnything3SingleView(spec) => DepthAnything3Metric(spec, request, cancel),
                     _ => throw NoModelFor(request.Mode, spec),
                 };
             },
@@ -127,6 +129,11 @@ public sealed class VisionService : IVisionService, IDisposable
     {
         ArgumentNullException.ThrowIfNull(spec);
         CheckBatch(request, VisionSequenceKind.Views);
+        if (IsDepthAnything3SingleView(spec))
+        {
+            throw new NotSupportedException($"Depth Anything 3 mono/metric large ('{spec.Requested}') runs one image at a time and has no camera or cross-view attention; send the images as separate requests, "
+                + "or use da3-s / da3-b for views of one scene.");
+        }
         if (request.Mode == VisionMode.Depth && IsDepthAnything3(spec))
         {
             if (request.Images.Count > Da3Model.MaxViews)
@@ -296,6 +303,13 @@ public sealed class VisionService : IVisionService, IDisposable
     private VisionResult Depth(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         if (IsDepthAnything3(spec)) return RunDepthAnything3(spec, [request.Image], cancel)[0];
+        if (IsDepthAnything3SingleView(spec))
+        {
+            // The metric row's depth is canonical until a focal length makes it metres, and a focal length only travels with MetricDepth: Depth is the mono model's mode.
+            if (spec.Catalog?.Id == Da3Catalog.MetricLargeId)
+                throw new NotSupportedException("Depth Anything 3 metric large (da3-metric-l) gives metres: ask for MetricDepth with the image's focal length (FocalLengthPx), or use da3-mono-l for relative depth.");
+            return RunDepthAnything3SingleView(spec, request.Image, focalLengthPx: null, cancel);
+        }
         string path = RequirePath(spec, "depth-anything");
         DepthAnythingV2Model model = GetOrLoad(_depthCache, path, () =>
         {
@@ -365,7 +379,104 @@ public sealed class VisionService : IVisionService, IDisposable
         if (processedWidth == width && processedHeight == height) plane.CopyTo(depth);
         else Resample.BilinearPlaneF32(plane, processedWidth, processedHeight, depth, width, height);
 
-        // Preview: inverse depth min-max normalised over the view, so the nearest surface is white.
+        Da3Camera camera = prediction.Cameras[view];
+        double scaleX = (double)width / processedWidth, scaleY = (double)height / processedHeight;
+        return new VisionResult
+        {
+            Image = GrayscaleResult(NearBrightPreview(depth), width, height),
+            DepthMap = new VisionDepthMap { Values = new VisionArray(depth, height, width), Kind = VisionDepthKind.Relative },
+            Camera = new VisionCamera
+            {
+                Fx = camera.Fx * scaleX, Fy = camera.Fy * scaleY, Cx = camera.Cx * scaleX, Cy = camera.Cy * scaleY,
+                Width = width, Height = height, WorldToCamera = camera.WorldToCamera,
+            },
+        };
+    }
+
+    /// <summary>Depth Anything 3 mono or metric large on one image: the network's depth at the source size with the sky filled in as far (<see cref="Da3SkyFill"/>), the sky as
+    /// <see cref="VisionDepthMap.ValidMask"/> (0 where the sky logit is at least 0.5, upstream's exported threshold), a near-bright preview, and no camera (the model predicts none).
+    /// With <paramref name="focalLengthPx"/> (the source image's focal length in pixels) the depth is metric: upstream's <c>focal·depth/300</c> at the processed size.</summary>
+    private VisionResult RunDepthAnything3SingleView(ModelSpec spec, ImageData image, double? focalLengthPx, CancellationToken cancel)
+    {
+        string path = RequirePath(spec, spec.Catalog?.Id ?? Da3Catalog.MonoLargeId);
+        Da3SingleViewModel model = GetOrLoad(_da3SingleViewCache, path, () => LoadDepthAnything3SingleView(path));
+        cancel.ThrowIfCancellationRequested();
+        using Tensor pixels = new Da3Preprocessor().Preprocess([(image.Rgb, image.Width, image.Height)]);
+        Da3SingleViewPrediction prediction = model.Forward(Backend, pixels);
+        cancel.ThrowIfCancellationRequested();
+        return DepthAnything3SingleViewResult(prediction, image.Width, image.Height, focalLengthPx);
+    }
+
+    /// <summary>MetricDepth with Depth Anything 3 metric large: canonical depth needs the focal length to become metres, and the model predicts none, so the caller must give it (a missing, zero or non-finite one is refused).</summary>
+    private VisionResult DepthAnything3Metric(ModelSpec spec, VisionRequest request, CancellationToken cancel)
+    {
+        if (spec.Catalog?.Id != Da3Catalog.MetricLargeId)
+        {
+            throw new NotSupportedException($"Metric depth needs the da3-metric-l row; '{spec.Requested}' is the mono model (relative depth only), or a file whose tensors do not say which model it is.");
+        }
+        if (request.FocalLengthPx is not { } focal || !(focal > 0) || !double.IsFinite(focal))
+        {
+            throw new ArgumentException("Depth Anything 3 metric large predicts no camera, so its depth needs the image's focal length in pixels (FocalLengthPx, for the image as given) to become metres; "
+                + "use da3-mono-l for depth without one.");
+        }
+        return RunDepthAnything3SingleView(spec, request.Image, focal, cancel);
+    }
+
+    private Da3SingleViewModel LoadDepthAnything3SingleView(string path)
+    {
+        SafeTensorsLoader loader = new SafeTensorsLoader();
+        loader.Load(path);
+        _embedLoaders.Add(loader);
+        IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
+        Da3Preset preset = Da3Preset.FromWeights(weights);
+        Da3SingleViewModel model = new Da3SingleViewModel(preset);
+        model.LoadWeights(weights);
+        Logs.Info($"[Vision] Depth Anything 3 single-view large loaded from {path}");
+        return model;
+    }
+
+    // One image of a single-view prediction at the source size.
+    internal static VisionResult DepthAnything3SingleViewResult(Da3SingleViewPrediction prediction, int width, int height, double? focalLengthPx)
+    {
+        int processedWidth = prediction.Width, processedHeight = prediction.Height;
+        float[] canonical = Da3SkyFill.Fill(prediction.DepthOf(0), prediction.SkyOf(0));
+        float[] depth = new float[width * height], sky = new float[width * height];
+        if (processedWidth == width && processedHeight == height)
+        {
+            canonical.CopyTo(depth, 0);
+            prediction.SkyOf(0).CopyTo(sky);
+        }
+        else
+        {
+            Resample.BilinearPlaneF32(canonical, processedWidth, processedHeight, depth, width, height);
+            Resample.BilinearPlaneF32(prediction.SkyOf(0), processedWidth, processedHeight, sky, width, height);
+        }
+
+        VisionCamera? camera = null;
+        VisionDepthKind kind = VisionDepthKind.Relative;
+        if (focalLengthPx is { } focal)
+        {
+            // Metres = focal · depth / 300 with the focal length at the size the network ran at (the image was resized, so its focal length scales with it).
+            double processedFocal = focal * ((double)processedWidth / width + (double)processedHeight / height) / 2;
+            float scale = (float)(processedFocal / 300.0);
+            for (int i = 0; i < depth.Length; i++) depth[i] *= scale;
+            kind = VisionDepthKind.MetricMeters;
+            camera = new VisionCamera { Fx = focal, Fy = focal, Cx = width / 2.0, Cy = height / 2.0, Width = width, Height = height };
+        }
+
+        float[] valid = new float[sky.Length];
+        for (int i = 0; i < valid.Length; i++) valid[i] = sky[i] < Da3SkyFill.ExportedSkyAt ? 1f : 0f;
+        return new VisionResult
+        {
+            Image = GrayscaleResult(NearBrightPreview(depth), width, height),
+            DepthMap = new VisionDepthMap { Values = new VisionArray(depth, height, width), Kind = kind, ValidMask = new VisionArray(valid, height, width) },
+            Camera = camera,
+        };
+    }
+
+    // Preview: inverse depth min-max normalised over the image, so the nearest surface is white.
+    private static float[] NearBrightPreview(float[] depth)
+    {
         float[] unit = new float[depth.Length];
         float low = float.MaxValue, high = float.MinValue;
         for (int i = 0; i < depth.Length; i++)
@@ -376,20 +487,14 @@ public sealed class VisionService : IVisionService, IDisposable
         }
         float range = Math.Max(high - low, 1e-12f);
         for (int i = 0; i < unit.Length; i++) unit[i] = (unit[i] - low) / range;
-
-        Da3Camera camera = prediction.Cameras[view];
-        double scaleX = (double)width / processedWidth, scaleY = (double)height / processedHeight;
-        return new VisionResult
-        {
-            Image = GrayscaleResult(unit, width, height),
-            DepthMap = new VisionDepthMap { Values = new VisionArray(depth, height, width), Kind = VisionDepthKind.Relative },
-            Camera = new VisionCamera
-            {
-                Fx = camera.Fx * scaleX, Fy = camera.Fy * scaleY, Cx = camera.Cx * scaleX, Cy = camera.Cy * scaleY,
-                Width = width, Height = height, WorldToCamera = camera.WorldToCamera,
-            },
-        };
+        return unit;
     }
+
+    /// <summary>True when <paramref name="spec"/> names a Depth Anything 3 single-view row (mono or metric large) or, with no catalog row, a checkpoint whose tensors are one (it runs as
+    /// the mono model; a file cannot say it is the metric one).</summary>
+    private static bool IsDepthAnything3SingleView(ModelSpec spec) =>
+        spec.Catalog?.Id is { } id && Da3Catalog.SingleViewIds.Contains(id, StringComparer.Ordinal)
+        || spec.Catalog is null && spec.LocalPath is { } path && File.Exists(path) && Da3Checkpoints.IsSingleViewDepthAnything3(CheckpointProbe.Read(path));
 
     /// <summary>True when <paramref name="spec"/> names a Depth Anything 3 catalog row or, with no catalog row, a checkpoint whose tensors are one. A file under another model's row is
     /// that model's request and is not re-routed by its structure.</summary>
@@ -686,14 +791,14 @@ public sealed class VisionService : IVisionService, IDisposable
         };
     }
 
-    /// <summary>RMBG-1.4: foreground cutout composited onto neutral gray-0.5 in <see cref="ImageData.Rgb"/> (what the
+    /// <summary>RMBG-1.4, or BiRefNet when its row is named: foreground cutout composited onto neutral gray-0.5 in <see cref="ImageData.Rgb"/> (what the
     /// image→3D pipelines — TripoSR / Hunyuan3D — expect from their background-removal step) plus the same matte as an
     /// 8-bit <see cref="ImageData.Alpha"/> plane, so a caller that wants a real cutout composites it against whatever
     /// it likes. One forward pass feeds both.</summary>
     private VisionResult BackgroundRemoval(ModelSpec spec, VisionRequest request)
     {
         ImageData image = request.Image;
-        float[] alpha = RmbgAlpha(spec, image);
+        float[] alpha = IsBiRefNet(spec) ? BiRefNetAlpha(spec, image) : RmbgAlpha(spec, image);
         byte[] cutout = RmbgBackgroundRemover.CompositeOnGray(alpha, image.Rgb, image.Width, image.Height);
         return new VisionResult
         {
@@ -733,25 +838,14 @@ public sealed class VisionService : IVisionService, IDisposable
         return new RmbgBackgroundRemover(model).Alpha(Backend, image.Rgb, image.Width, image.Height);
     }
 
-    /// <summary>BiRefNet-matting: the foreground in <see cref="VisionResult.Image"/> with straight alpha (the source RGB
-    /// untouched) and the soft matte as a float map in <see cref="VisionResult.Matte"/>. Wired for the
-    /// <c>birefnet-matting</c> catalog id only; any other matting checkpoint is refused by name.</summary>
+    /// <summary>BiRefNet: the foreground in <see cref="VisionResult.Image"/> with straight alpha (the source RGB untouched) and the
+    /// soft matte as a float map in <see cref="VisionResult.Matte"/>. Any model outside <see cref="BiRefNetCatalog"/> is refused by name.</summary>
     private VisionResult Matting(ModelSpec spec, VisionRequest request)
     {
-        if (spec.Catalog?.Id != BiRefNetMattingId)
+        if (!IsBiRefNet(spec))
             throw NoModelFor(request.Mode, spec);
-        string path = RequirePath(spec, BiRefNetMattingId);
-        BiRefNetMatter matter = GetOrLoad(_birefnetCache, path, () =>
-        {
-            SafeTensorsLoader loader = new SafeTensorsLoader();
-            loader.Load(path);
-            _embedLoaders.Add(loader);
-            BiRefNetMatter m = new BiRefNetMatter();
-            m.LoadWeights(BiRefNetCheckpointConverter.Convert(loader.GetAllTensors()));
-            return m;
-        });
         ImageData image = request.Image;
-        float[] matte = matter.Matte(Backend, image.Rgb, image.Width, image.Height);
+        float[] matte = BiRefNetAlpha(spec, image);
         return new VisionResult
         {
             Image = new ImageData
@@ -763,6 +857,26 @@ public sealed class VisionService : IVisionService, IDisposable
             },
             Matte = new VisionArray(matte, image.Height, image.Width),
         };
+    }
+
+    /// <summary>True when <paramref name="spec"/> names a BiRefNet catalog row.</summary>
+    private static bool IsBiRefNet(ModelSpec spec) =>
+        spec.Catalog?.Id is { } id && BiRefNetCatalog.Ids.Contains(id, StringComparer.Ordinal);
+
+    /// <summary>Loads (or reuses) the BiRefNet checkpoint of <paramref name="spec"/> and runs it: the [0,1] foreground matte at the image's own resolution.</summary>
+    private float[] BiRefNetAlpha(ModelSpec spec, ImageData image)
+    {
+        string path = RequirePath(spec, spec.Catalog?.Id ?? BiRefNetMattingId);
+        BiRefNetMatter matter = GetOrLoad(_birefnetCache, path, () =>
+        {
+            SafeTensorsLoader loader = new SafeTensorsLoader();
+            loader.Load(path);
+            _embedLoaders.Add(loader);
+            BiRefNetMatter m = new BiRefNetMatter(BiRefNetCatalog.InputSizeOf(spec.Catalog!.Id));
+            m.LoadWeights(BiRefNetCheckpointConverter.Convert(loader.GetAllTensors()));
+            return m;
+        });
+        return matter.Matte(Backend, image.Rgb, image.Width, image.Height);
     }
 
     /// <summary>Real-ESRGAN: pixel-space super-resolution by the checkpoint's own factor (4 for x4plus / anime6b,

@@ -129,11 +129,14 @@ internal sealed class HighWaterWorkspace(Func<long, ulong> allocate, Action<ulon
         FreeUnleasedRetired();
     }
 
+    /// <summary>Lets a size that did not fit try again; the buffers stay as they are.</summary>
+    public void ResetGrowthFailure() => GrowthFailedAt = long.MaxValue;
+
     /// <summary>Gives the current buffer back (activations are being freed) and lets a size that did not fit try again.
     /// A leased buffer is retired until its lessees release it.</summary>
     public void ReleaseCurrent()
     {
-        GrowthFailedAt = long.MaxValue;
+        ResetGrowthFailure();
         Block? old = _current;
         if (old is not null)
         {

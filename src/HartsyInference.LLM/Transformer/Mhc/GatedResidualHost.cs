@@ -41,19 +41,14 @@ public static class GatedResidualHost
             float inv = (float)(1.0 / Math.Sqrt(ss / d + eps));
             for (int c = 0; c < d; c++) xn[g * d + c] = x[g * d + c] * inv * (1f + hcNorm[g * d + c]);
         }
+        // The two low-rank products are the cost of a read (2 * r * D multiply-adds); each element is one HostMath.Dot.
         for (int j = 0; j < r; j++)
         {
-            float s = 0;
-            for (int k = 0; k < D; k++) s += down[j * D + k] * xn[k];
-            float z = s / n;
+            float z = HostMath.Dot(xn, down.Slice(j * D, D)) / n;
             lowRank[j] = z / (1f + MathF.Exp(-z));
         }
         for (int j = 0; j < D; j++)
-        {
-            float s = 0;
-            for (int k = 0; k < r; k++) s += up[j * r + k] * lowRank[k];
-            gate[j] = 1f / (1f + MathF.Exp(-s));
-        }
+            gate[j] = 1f / (1f + MathF.Exp(-HostMath.Dot(lowRank, up.Slice(j * r, r))));
         for (int c = 0; c < d; c++)
         {
             float s = 0;
@@ -63,11 +58,7 @@ public static class GatedResidualHost
         if (inject.Length > 0)
         {
             for (int g = 0; g < n; g++)
-            {
-                float s = 0;
-                for (int k = 0; k < D; k++) s += injectWeight[g * D + k] * xn[k];
-                inject[g] = 2f / (1f + MathF.Exp(-(s / n)));
-            }
+                inject[g] = 2f / (1f + MathF.Exp(-(HostMath.Dot(xn, injectWeight.Slice(g * D, D)) / n)));
         }
     }
 

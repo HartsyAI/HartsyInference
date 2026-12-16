@@ -18,8 +18,15 @@ public static unsafe class CheckpointConvertUtils
     /// <c>{p}.qkv.weight</c> and renames <c>to_out.0</c>, <c>norm_q</c> and <c>norm_k</c> to <c>out</c>, <c>q_norm</c> and
     /// <c>k_norm</c>, the fused layout <c>ZImageTransformer</c> loads. Every key ending in <c>.attention.to_q.weight</c> is
     /// fused, so pass a dictionary that holds only the transformer's layers. Quantized or mixed-dtype Q/K/V are refused here.</summary>
-    public static void FuseSplitAttention(Dictionary<string, Tensor> weights)
+    /// <param name="weights">The transformer's weights, rewritten in place.</param>
+    /// <param name="outputName">What the fused layout calls the output projection.</param>
+    /// <param name="queryNormName">What the fused layout calls the query norm.</param>
+    /// <param name="keyNormName">What the fused layout calls the key norm.</param>
+    /// <returns>The fused weights this allocated, for the caller to dispose.</returns>
+    public static IReadOnlyList<Tensor> FuseSplitAttention(Dictionary<string, Tensor> weights, string outputName = "out",
+        string queryNormName = "q_norm", string keyNormName = "k_norm")
     {
+        List<Tensor> created = new();
         List<string> qKeys = new();
         foreach (string key in weights.Keys)
             if (key.EndsWith(".attention.to_q.weight", StringComparison.Ordinal))
@@ -61,20 +68,24 @@ public static unsafe class CheckpointConvertUtils
             Tensor fused = new Tensor(new TensorShape(q.Shape[0] + k.Shape[0] + v.Shape[0], q.Shape[1]), q.DType);
             fused.Fp8ScaleFactor = q.Fp8ScaleFactor;
             fused.Fp8InputScaleFactor = q.Fp8InputScaleFactor;
+            // One fused weight takes one route: if any part is kept off the native fp8 GEMM, all of it is.
+            fused.SkipNativeFp8Gemm = q.SkipNativeFp8Gemm || k.SkipNativeFp8Gemm || v.SkipNativeFp8Gemm;
             long fusedBytes = SliceByteCount(fused, fused.ElementCount);
             byte* dst = (byte*)fused.DataPointer;
             Buffer.MemoryCopy((void*)q.DataPointer, dst, fusedBytes, qBytes);
             Buffer.MemoryCopy((void*)k.DataPointer, dst + qBytes, fusedBytes - qBytes, kBytes);
             Buffer.MemoryCopy((void*)v.DataPointer, dst + qBytes + kBytes, fusedBytes - qBytes - kBytes, vBytes);
+            created.Add(fused);
             weights[prefix + "qkv.weight"] = fused;
             weights.Remove(qKey);
             weights.Remove(prefix + "to_k.weight");
             weights.Remove(prefix + "to_v.weight");
 
-            if (weights.Remove(prefix + "to_out.0.weight", out Tensor? outW)) weights[prefix + "out.weight"] = outW;
-            if (weights.Remove(prefix + "norm_q.weight", out Tensor? nq)) weights[prefix + "q_norm.weight"] = nq;
-            if (weights.Remove(prefix + "norm_k.weight", out Tensor? nk)) weights[prefix + "k_norm.weight"] = nk;
+            if (weights.Remove(prefix + "to_out.0.weight", out Tensor? outW)) weights[$"{prefix}{outputName}.weight"] = outW;
+            if (weights.Remove(prefix + "norm_q.weight", out Tensor? nq)) weights[$"{prefix}{queryNormName}.weight"] = nq;
+            if (weights.Remove(prefix + "norm_k.weight", out Tensor? nk)) weights[$"{prefix}{keyNormName}.weight"] = nk;
         }
+        return created;
     }
 
     // ── UNet Shared ──────────────────────────────────────────
@@ -468,6 +479,7 @@ public static unsafe class CheckpointConvertUtils
     {
         slice.Fp8ScaleFactor = fused.Fp8ScaleFactor;
         slice.Fp8InputScaleFactor = fused.Fp8InputScaleFactor;
+        slice.SkipNativeFp8Gemm = fused.SkipNativeFp8Gemm;
         slice.QuantInfo = narrowed;
     }
 
@@ -644,6 +656,7 @@ public static unsafe class CheckpointConvertUtils
         {
             using Tensor twin = UnpackResidentNvfp4(input, dense);
             twin.Fp8ScaleFactor = input.Fp8ScaleFactor;
+            twin.SkipNativeFp8Gemm = input.SkipNativeFp8Gemm;
             return SwapScaleShiftHalves(twin, castToF32);
         }
 
@@ -666,6 +679,7 @@ public static unsafe class CheckpointConvertUtils
             {
                 swapped.Fp8ScaleFactor = input.Fp8ScaleFactor;
                 swapped.Fp8InputScaleFactor = input.Fp8InputScaleFactor;
+                swapped.SkipNativeFp8Gemm = input.SkipNativeFp8Gemm;
             }
             byte* src = (byte*)source.DataPointer;
             byte* dst = (byte*)swapped.DataPointer;
@@ -981,7 +995,7 @@ public static unsafe class CheckpointConvertUtils
     /// <list type="bullet">
     /// <item>ComfyUI <c>fp8_scaled</c>: <c>.scale_weight</c>/<c>.scale_input</c> (F32 scalar).</item>
     /// <item>BFL Mistral / Flux.2 Dev mixed-fp8: <c>.weight_scale</c>/<c>.input_scale</c> (F32 scalar).</item>
-    /// <item>ComfyUI <c>comfy_quant</c>: <c>.comfy_quant</c> (U8 JSON blob like <c>{"format":"float8_e4m3fn"}</c>) — newer format used by Chroma1-HD-fp8mixed and similar. There's no separately-stored scalar; fp8 values are used at identity scale (the model is trained with the natural fp8 dynamic range). The companion is purely a format declaration and must still be dropped or it pollutes the weight dictionary.</item>
+    /// <item>ComfyUI <c>comfy_quant</c>: <c>.comfy_quant</c> (U8 JSON blob like <c>{"format":"float8_e4m3fn"}</c>) — newer format used by Chroma1-HD-fp8mixed and similar. There's no separately-stored scalar; fp8 values are used at identity scale (the model is trained with the natural fp8 dynamic range). The companion is dropped so it does not pollute the weight dictionary; when the caller opts in, a <c>full_precision_matrix_mult</c> in it first marks the weight <see cref="Tensor.SkipNativeFp8Gemm"/>.</item>
     /// </list>
     /// The input-side scale is folded into <see cref="Tensor.Fp8InputScaleFactor"/> so the backend can quantize the activation with a constant rather than a per-call absmax; weights without one keep 0 and take the dynamic path. Marker tensors like <c>scaled_fp8</c> are also dropped.</summary>
     /// <param name="source">Raw checkpoint dictionary (mutated; companion keys removed).</param>
@@ -990,12 +1004,33 @@ public static unsafe class CheckpointConvertUtils
     /// <param name="residentNvfp4">Keep nvfp4 weights PACKED — relabelled <c>F4E2M1 [N, K]</c> with their scales on <see cref="Tensor.QuantInfo"/> — instead of unpacking them here. Opt-in, unlike int8: the eager path works and is what the CPU/Vulkan backends need, so only a caller that knows a CUDA backend will consume the weights should ask for it. AWQ layers carrying <c>pre_quant_scale</c> refuse and take the eager path regardless.</param>
     /// <param name="keepNvfp4Companions">Leave nvfp4 weights packed AND leave their <c>.weight_scale</c>/<c>.weight_scale_2</c> companions in the dictionary, for a consumer that dequantizes the format itself rather than reading <see cref="Tensor.QuantInfo"/>. Unlike <paramref name="residentNvfp4"/> this also covers AWQ layers, which is the point: <see cref="Tensor.QuantInfo"/> cannot express <c>pre_quant_scale</c>, so those layers have no resident representation and would otherwise be widened. Everything else — fp8, int8, NF4 — folds exactly as it does with this off.</param>
     /// <param name="nvfp4DenseDType">With <paramref name="residentNvfp4"/>, the <see cref="QuantWeightInfo.DenseDType"/> each resident weight carries — the dtype it stands in for.</param>
+    /// <param name="honourFullPrecisionPolicy">Whether a layer's <c>full_precision_matrix_mult</c> mark keeps a resident nvfp4 group off the native block-scaled GEMM.</param>
+    /// <param name="honourFp8FullPrecision">Whether the same mark keeps a per-tensor fp8 weight off the native fp8 GEMM (<see cref="Tensor.SkipNativeFp8Gemm"/>). Off by default; see <see cref="HartsyInference.ModelAssets.Checkpoints.CheckpointOpenOptions.HonourFp8FullPrecision"/>.</param>
     public static unsafe Dictionary<string, Tensor> ApplyFp8ScaledDequant(Dictionary<string, Tensor> source,
         bool nvfp4ToFp8 = false, bool residentNvfp4 = false, bool keepNvfp4Companions = false,
         Action<Tensor, Tensor>? onNvfp4Unpacked = null, DType? nvfp4DenseDType = null,
-        IReadOnlyDictionary<string, string>? fileMetadata = null, bool honourFullPrecisionPolicy = true)
+        IReadOnlyDictionary<string, string>? fileMetadata = null, bool honourFullPrecisionPolicy = true,
+        bool honourFp8FullPrecision = false)
     {
         Lazy<HashSet<string>?> fileFullPrecision = new(() => Nvfp4LayoutNormalizer.FileLevelFullPrecisionLayers(fileMetadata));
+        // The fp8 branch reads the same file-level config, but an unreadable one must not stop an fp8 file loading: the
+        // nvfp4 layout decision keeps its refusal, while here the layers are treated as undeclared, with one warning.
+        Lazy<HashSet<string>?> fp8FileFullPrecision = new(() =>
+        {
+            try
+            {
+                return fileFullPrecision.Value;
+            }
+            // Parse refusals arrive as HartsyInferenceException; materializing the JsonNode can still throw its own types
+            // (a duplicate layer key is an ArgumentException, a non-object entry an InvalidOperationException).
+            catch (Exception error) when (error is HartsyInferenceException or System.Text.Json.JsonException
+                or ArgumentException or InvalidOperationException)
+            {
+                Logs.Warning($"The checkpoint's file-level quantization config is unreadable, so no fp8 layer is read as "
+                    + $"full_precision_matrix_mult from it: {error.Message}");
+                return null;
+            }
+        });
         // W4A8/W6A8 layers decode to dense BF16 first: their .comfy_quant names a format the passes below do not
         // know, and their companions would otherwise be dropped as unknown scales.
         source = DequantW4A8(source);
@@ -1054,7 +1089,7 @@ public static unsafe class CheckpointConvertUtils
 
         // Which way each nvfp4 group went, reported once below: the native block-scaled GEMM can only ever see a
         // group that stayed resident, so "the knob was on and nothing engaged" is usually answered right here.
-        int nvfp4Resident = 0, nvfp4Fp8 = 0, nvfp4F16 = 0, nvfp4Kept = 0;
+        int nvfp4Resident = 0, nvfp4Fp8 = 0, nvfp4F16 = 0, nvfp4Kept = 0, fp8RowScaled = 0;
 
         Dictionary<string, Tensor> result = new(source.Count);
         foreach (KeyValuePair<string, Tensor> kvp in source)
@@ -1089,7 +1124,18 @@ public static unsafe class CheckpointConvertUtils
                 // silently DROP the scale → the raw fp8 weight (±448) ran ~5× hot → the block activations exploded
                 // and every token collapsed to the dominant direction (the Wan-Animate checkerboard). Read the scalar
                 // as F32 for any real-valued scalar companion (F32 pass-through, else cast).
-                // A block/row scale is not a scalar: folding it away would run the raw fp8 weight unscaled.
+                // One F32 scale per row (Ideogram 4.6's fp8 release): no backend has an fp8 GEMM with row scales, so it widens here. The shape has to
+                // say so, [rows] or [rows, 1]: a grid of block scales can hold as many values as the weight has rows.
+                if (weightScales.TryGetValue(baseKey, out Tensor? rowScaleT) && rowScaleT.DType == DType.F32
+                    && kvp.Value.DType == DType.F8E4M3 && kvp.Value.Shape.Rank == 2
+                    && rowScaleT.ElementCount > 1 && rowScaleT.Shape[0] == kvp.Value.Shape[0]
+                    && (rowScaleT.Shape.Rank == 1 || (rowScaleT.Shape.Rank == 2 && rowScaleT.Shape[1] == 1)))
+                {
+                    result[key] = DequantFp8RowScaledToBf16(kvp.Value, rowScaleT);
+                    fp8RowScaled++;
+                    continue;
+                }
+                // A block scale is not a scalar: folding it away would run the raw fp8 weight unscaled.
                 if (weightScales.TryGetValue(baseKey, out Tensor? blockScaleT)
                     && blockScaleT.Shape.ElementCount > 1)
                     throw new HartsyInferenceException(
@@ -1106,10 +1152,14 @@ public static unsafe class CheckpointConvertUtils
                         kvp.Value.Fp8ScaleFactor = ((float*)scaleF32.DataPointer)[0];
                     }
                 }
+                // A layer whose comfy_quant (or the file-level config) declares "full_precision_matrix_mult" stores
+                // its weight in fp8 but multiplies with an unquantized input, as ComfyUI does: keep it off the native
+                // fp8 GEMM, which would quantize that input to e4m3. MiniMax-H3's mlp.fc2 is the known case.
+                if (honourFp8FullPrecision && FullPrecisionPolicy(source, baseKey, fp8FileFullPrecision))
+                    kvp.Value.SkipNativeFp8Gemm = true;
                 // The activation-side scalar, when the file ships one. Carrying it lets the backend quantize with a
-                // constant instead of computing a per-call absmax over the whole activation. Note not every fp8
-                // Linear has one: MiniMax-H3's mlp.fc2 ships none, because its comfy_quant declares
-                // "full_precision_matrix_mult" and its input is never quantized at all.
+                // constant instead of computing a per-call absmax over the whole activation. A full-precision layer
+                // ships none, since its input is never quantized.
                 if (inputScales.TryGetValue(baseKey, out Tensor? inScaleT) && inScaleT.Shape.ElementCount == 1
                     && (inScaleT.DType == DType.F32 || inScaleT.DType == DType.F16 || inScaleT.DType == DType.BF16))
                 {
@@ -1164,6 +1214,8 @@ public static unsafe class CheckpointConvertUtils
 
             result[key] = kvp.Value;
         }
+        if (fp8RowScaled > 0)
+            Logs.Info($"Fp8: widened {fp8RowScaled} weights with per-row scales to BF16 (2 bytes per parameter in host memory).");
         int nvfp4Total = nvfp4Resident + nvfp4Fp8 + nvfp4F16 + nvfp4Kept;
         if (nvfp4Total > 0)
         {
@@ -1173,6 +1225,38 @@ public static unsafe class CheckpointConvertUtils
                     : " Every group was unpacked at open, so a backend's native block-scaled GEMM cannot see this "
                       + "checkpoint at all — CheckpointOpenOptions.ResidentNvfp4 is what leaves them packed."));
         }
+        return result;
+    }
+
+    /// <summary>An e4m3 weight <c>[rows, cols]</c> with one F32 scale per row as BF16, each value the BF16 product of the stored value and
+    /// the scale rounded to BF16, which is what the reference's <c>Fp8Linear</c> multiplies by on every call.</summary>
+    public static Tensor DequantFp8RowScaledToBf16(Tensor weight, Tensor rowScale)
+    {
+        ArgumentNullException.ThrowIfNull(weight);
+        ArgumentNullException.ThrowIfNull(rowScale);
+        long rows = weight.Shape[0], columns = weight.Shape[1];
+        if (weight.DType != DType.F8E4M3 || rowScale.DType != DType.F32 || rowScale.ElementCount != rows)
+            throw new ArgumentException($"Expected an F8_E4M3 matrix and {rows} F32 row scales; got {weight.DType.Name} and {rowScale.ElementCount} {rowScale.DType.Name}.");
+        float[] decoded = new float[256];
+        using (Tensor codes = new(new TensorShape(256), DType.F8E4M3))
+        {
+            Span<byte> bytes = codes.AsSpan<byte>();
+            for (int i = 0; i < 256; i++) bytes[i] = (byte)i;
+            using Tensor values = codes.CastTo(DType.F32);
+            values.AsReadOnlySpan<float>().CopyTo(decoded);
+        }
+        Tensor result = new(weight.Shape, DType.BF16);
+        nint source = (nint)weight.DataPointer, scales = (nint)rowScale.DataPointer, target = (nint)result.DataPointer;
+        CpuParallel.ForRanges(rows, 64, 1, (start, length) =>
+        {
+            for (long row = start; row < start + length; row++)
+            {
+                float scale = BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(((float*)scales)[row]));
+                byte* from = (byte*)source + row * columns;
+                ushort* to = (ushort*)target + row * columns;
+                for (long column = 0; column < columns; column++) to[column] = BFloat16Bits.FromFloat(decoded[from[column]] * scale);
+            }
+        });
         return result;
     }
 
@@ -1647,6 +1731,8 @@ public static unsafe class CheckpointConvertUtils
         Buffer.MemoryCopy((void*)a.DataPointer, (void*)fused.DataPointer, aBytes + bBytes, aBytes);
         Buffer.MemoryCopy((void*)b.DataPointer, (byte*)fused.DataPointer + aBytes, bBytes, bBytes);
         fused.Fp8ScaleFactor = a.Fp8ScaleFactor;
+        // One fused weight takes one route: if either part is kept off the native fp8 GEMM, all of it is.
+        fused.SkipNativeFp8Gemm = a.SkipNativeFp8Gemm || b.SkipNativeFp8Gemm;
         return fused;
     }
 

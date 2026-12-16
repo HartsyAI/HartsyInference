@@ -26,7 +26,8 @@ public sealed class MiniMaxH3ChainCarryLatentsTests(ITestOutputHelper output)
     private const int Size = 64, SegmentFrames = 73, TwoSegments = 107, ThreeSegments = 141, Context = 39;
 
     /// <summary>Tensor events of the two-segment chain on main: 11160 at <c>00c35f682</c>, 16 fewer since each DiT block's RMS norm
-    /// runs inside its modulate launch (<c>numerics.h3NormModulateFusion</c>) and no longer allocates the normed tensor.</summary>
+    /// runs inside its modulate launch (<c>numerics.h3NormModulateFusion</c>) and no longer allocates the normed tensor. Recounted
+    /// at 11144 after merging main <c>92ae33d38</c>, without the head norm fusion (#1757), which changes the count again.</summary>
     private const int MainTwoSegmentEvents = 11144;
 
     /// <summary>Each later segment's head is bit for bit the previous segment's final video latent, last 12 latent frames

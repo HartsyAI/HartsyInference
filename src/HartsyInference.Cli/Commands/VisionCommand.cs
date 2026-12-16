@@ -21,7 +21,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Model id: clip (embed) or yolo8 / yolo11 (detect).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), or da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene).")]
+        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
@@ -91,7 +91,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Metric depth: the camera's focal length in pixels.</summary>
         [CommandOption("--focal-px")]
-        [Description("metric-depth only: the camera's focal length in pixels (shared by every view of a folder). Omit it to estimate it (Depth Pro 2's focal estimator).")]
+        [Description("metric-depth only: the camera's focal length in pixels (shared by every view of a folder). Omit it to estimate it (Depth Pro 2's focal estimator); Depth Anything 3 metric large (da3-metric-l) has no estimator and needs it.")]
         public double? FocalPx { get; init; }
 
         /// <summary>Text query for open-vocabulary detect/segment (Grounding DINO, CLIPSeg).</summary>
@@ -184,9 +184,13 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
     internal static bool IsDepthPro2File(string? path) =>
         !string.IsNullOrWhiteSpace(path) && File.Exists(path) && DepthPro2Variants.IsDepthPro2(CheckpointProbe.Read(path));
 
-    /// <summary>True when <paramref name="path"/> is an existing file whose tensors are an any-view Depth Anything 3 network.</summary>
-    internal static bool IsDepthAnything3File(string? path) =>
-        !string.IsNullOrWhiteSpace(path) && File.Exists(path) && Da3Checkpoints.IsAnyViewDepthAnything3(CheckpointProbe.Read(path));
+    /// <summary>True when <paramref name="path"/> is an existing file whose tensors are a Depth Anything 3 network (any-view, or a single-view large that runs as the mono model).</summary>
+    internal static bool IsDepthAnything3File(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        CheckpointProbe probe = CheckpointProbe.Read(path);
+        return Da3Checkpoints.IsAnyViewDepthAnything3(probe) || Da3Checkpoints.IsSingleViewDepthAnything3(probe);
+    }
 
     /// <summary>Picks the operation a model id implies: detect, segment, embed, or one of the single-image annotator modes.</summary>
     internal static string InferMode(string model)
@@ -195,6 +199,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         if (id.Contains("depthpro2") || id.Contains("depth-pro-2"))
         {
             return "metric-depth";
+        }
+        if (id == "da3-metric-l")
+        {
+            return "metric-depth";   // the metric model's point is metres; --mode depth gives its canonical depth
         }
         if (id.StartsWith("da3", StringComparison.Ordinal) || id.Contains("depth-anything-3"))
         {
@@ -232,6 +240,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         if (id.Contains("upernet") || id.Contains("segmap"))
         {
             return "segmap";
+        }
+        if (id.StartsWith("birefnet", StringComparison.Ordinal))
+        {
+            return "matting";
         }
         if (id.Contains("rmbg"))
         {

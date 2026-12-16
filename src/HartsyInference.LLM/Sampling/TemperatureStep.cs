@@ -16,9 +16,6 @@ public sealed class TemperatureStep(float temperature) : ISamplerStep
             return;
         }
         float inv = 1.0f / _temperature;
-        for (int i = 0; i < logits.Length; i++)
-        {
-            logits[i] *= inv;
-        }
+        SamplerMath.Scale(logits, inv);
     }
 }

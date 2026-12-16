@@ -3,10 +3,15 @@
 The tiny fixture (dump_longcat_image_tiny.py) checks the DiT, the position ids, the CFG renorm and the sigma schedule against
 diffusers' Flux blocks. This script covers what that cannot: the Qwen2.5-VL prompt path (per-character quoted text, 512-token
 padding, mid-sequence padding rows, the post-norm last hidden state) and the released weights, through diffusers' own
-`LongCatImagePipeline` (diffusers main, `pip install git+https://github.com/huggingface/diffusers transformers accelerate`).
+`LongCatImagePipeline`.
 
-It needs the original `meituan-longcat/LongCat-Image` repo (about 29 GB: the 12.5 GB bf16 transformer and the 16.6 GB Qwen2.5-VL) and
-either a 24 GB GPU (model CPU offload) or about 40 GB of RAM. Run on the GPU box:
+Pinned versions: the numbers in the docs come from diffusers 0.39.0 with transformers 4.57.1 and torch 2.6.0
+(`pip install "transformers==4.57.1" "huggingface_hub<1.0" diffusers accelerate sentencepiece`). transformers 5.x is a different
+convention for the padding rows (padding tokens get sequential rotary positions where 4.57 puts them at position 1), so its rows
+are not comparable with the engine's; do not use it for this comparison.
+
+It needs the original `meituan-longcat/LongCat-Image` repo (about 29 GB: the 12.5 GB bf16 transformer and the 16.6 GB Qwen2.5-VL), torch, the pinned transformers and diffusers above and accelerate (a venv with --system-site-packages is enough), and
+either about 40 GB of free RAM (--device cpu, the default) or a 24 GB GPU (--device cuda, model CPU offload):
 
     python -I tests/python-reference/dump_longcat_image_reference.py --repo meituan-longcat/LongCat-Image --out <folder>
 
@@ -57,48 +62,73 @@ def template_ids(pipe, prompt: str):
     ids = torch.cat([torch.tensor([prefix]), padded.input_ids, torch.tensor([suffix])], dim=-1)
     mask = torch.cat([torch.ones(1, len(prefix), dtype=padded.attention_mask.dtype), padded.attention_mask,
                       torch.ones(1, len(suffix), dtype=padded.attention_mask.dtype)], dim=-1)
-    return ids, mask
+    return ids, mask, len(prefix), len(suffix)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", default="meituan-longcat/LongCat-Image")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="cpu needs about 40 GB of RAM; cuda offloads and needs a 24 GB card")
+    parser.add_argument("--steps", type=int, default=STEPS)
+    parser.add_argument("--te-only", action="store_true",
+                        help="only the Qwen2.5-VL prompt path (ids, prompt rows, negative rows): loads the encoder alone, spread over the GPU, "
+                             "host RAM and --offload-dir, so a 12 GB card and 8 GB of free RAM are enough")
+    parser.add_argument("--max-gpu-gib", type=float, default=9.0)
+    parser.add_argument("--max-cpu-gib", type=float, default=5.0)
+    parser.add_argument("--offload-dir", type=Path, default=None)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     from diffusers import LongCatImagePipeline
 
-    pipe = LongCatImagePipeline.from_pretrained(args.repo, torch_dtype=torch.bfloat16)
-    pipe.enable_model_cpu_offload()
+    if args.te_only:
+        from transformers import Qwen2_5_VLForConditionalGeneration
 
-    ids, mask = template_ids(pipe, PROMPT)
+        text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            str(Path(args.repo) / "text_encoder"), torch_dtype=torch.bfloat16, device_map="auto",
+            max_memory={0: f"{args.max_gpu_gib}GiB", "cpu": f"{args.max_cpu_gib}GiB"},
+            offload_folder=str(args.offload_dir or args.out / "offload"),
+            **({"use_kernels": False} if int(transformers.__version__.split(".")[0]) >= 5 else {}))
+        pipe = LongCatImagePipeline.from_pretrained(args.repo, text_encoder=text_encoder, transformer=None, vae=None,
+                                                    torch_dtype=torch.bfloat16)
+    else:
+        pipe = LongCatImagePipeline.from_pretrained(args.repo, torch_dtype=torch.bfloat16)
+        if args.device == "cuda":
+            pipe.enable_model_cpu_offload()
+        else:
+            pipe.to("cpu")
+
+    ids, mask, prefix_len, suffix_len = template_ids(pipe, PROMPT)
+    tensors = {"input_ids": ids.float(), "attention_mask": mask.float()}
     with torch.no_grad():
         prompt_embeds, text_ids = pipe.encode_prompt(prompt=PROMPT)
         negative_embeds, negative_ids = pipe.encode_prompt(prompt=NEGATIVE)
+        tensors["prompt_embeds"] = prompt_embeds
+        tensors["negative_embeds"] = negative_embeds
 
-        generator = torch.Generator("cpu").manual_seed(SEED)
-        latents, image_ids = pipe.prepare_latents(1, 16, SIZE, SIZE, torch.float32, "cpu", generator, None)
-        timestep = torch.tensor([SIGMA])
-        velocity = pipe.transformer(hidden_states=latents.to(pipe.transformer.dtype).to(pipe.transformer.device),
-                                    timestep=timestep.to(pipe.transformer.device).to(pipe.transformer.dtype),
-                                    encoder_hidden_states=prompt_embeds, txt_ids=text_ids, img_ids=image_ids,
-                                    return_dict=False)[0]
+        if not args.te_only:
+            generator = torch.Generator("cpu").manual_seed(SEED)
+            latents, image_ids = pipe.prepare_latents(1, 16, SIZE, SIZE, torch.float32, "cpu", generator, None)
+            timestep = torch.tensor([SIGMA])
+            velocity = pipe.transformer(hidden_states=latents.to(pipe.transformer.dtype).to(pipe.transformer.device),
+                                        timestep=timestep.to(pipe.transformer.device).to(pipe.transformer.dtype),
+                                        encoder_hidden_states=prompt_embeds, txt_ids=text_ids, img_ids=image_ids,
+                                        return_dict=False)[0]
+            tensors["latents"] = latents
+            tensors["velocity"] = velocity
 
-    final = pipe(prompt=PROMPT, negative_prompt=NEGATIVE, height=SIZE, width=SIZE, num_inference_steps=STEPS,
-                 guidance_scale=GUIDANCE, enable_prompt_rewrite=False, output_type="latent",
-                 generator=torch.Generator("cpu").manual_seed(SEED)).images
+    if not args.te_only:
+        tensors["final_latents"] = pipe(prompt=PROMPT, negative_prompt=NEGATIVE, height=SIZE, width=SIZE,
+                                        num_inference_steps=args.steps, guidance_scale=GUIDANCE, enable_prompt_rewrite=False,
+                                        output_type="latent", generator=torch.Generator("cpu").manual_seed(SEED)).images
 
-    def f32(t):
-        return t.detach().float().cpu().contiguous()
-
-    save_file({"input_ids": ids.float(), "attention_mask": mask.float(), "prompt_embeds": f32(prompt_embeds),
-               "negative_embeds": f32(negative_embeds), "latents": f32(latents), "velocity": f32(velocity),
-               "final_latents": f32(final)}, str(args.out / "reference.safetensors"))
+    save_file({name: t.detach().float().cpu().contiguous() for name, t in tensors.items()}, str(args.out / "reference.safetensors"))
     (args.out / "meta.json").write_text(json.dumps({
         "torch": torch.__version__, "diffusers": diffusers.__version__, "transformers": transformers.__version__,
-        "repo": args.repo, "prompt": PROMPT, "negative": NEGATIVE, "size": SIZE, "steps": STEPS, "guidance": GUIDANCE,
-        "seed": SEED, "sigma": SIGMA, "prompt_rewrite": False,
+        "repo": args.repo, "prompt": PROMPT, "negative": NEGATIVE, "size": SIZE, "steps": args.steps, "device": args.device,
+        "te_only": args.te_only, "guidance": GUIDANCE, "seed": SEED, "sigma": SIGMA, "prompt_rewrite": False,
+        "prefix_len": prefix_len, "suffix_len": suffix_len,
     }, indent=2), encoding="utf-8")
     print(f"wrote {args.out}")
 

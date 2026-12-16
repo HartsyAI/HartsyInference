@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Vision.Dinov2;
 using HartsyInference.Vision.Matting.BiRefNet;
 using HartsyInference.Vision.Swin;
 
@@ -16,7 +17,7 @@ public sealed unsafe class BiRefNetLayerTests
         using IBackend backend = new CpuBackend();
         Dictionary<string, Tensor> w = DeformWeights(offsetBias: 0f, regularSeed: 1);
         BiRefNetDeformConv layer = new(Kernel, Pad);
-        layer.LoadWeights(w, "layer", []);
+        layer.LoadWeights(w, "layer", new BiRefNetWeights());
         Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
 
         using Tensor actual = layer.Forward(backend, x);
@@ -34,7 +35,7 @@ public sealed unsafe class BiRefNetLayerTests
         Tensor offsetBias = w["layer.atrous_conv.offset_conv.bias"];
         for (int k = 0; k < Kernel * Kernel; k++) offsetBias.AsSpan<float>()[2 * k + 1] = 1f;
         BiRefNetDeformConv layer = new(Kernel, Pad);
-        layer.LoadWeights(w, "layer", []);
+        layer.LoadWeights(w, "layer", new BiRefNetWeights());
         Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
 
         using Tensor actual = layer.Forward(backend, x);
@@ -43,12 +44,37 @@ public sealed unsafe class BiRefNetLayerTests
         AssertClose(expected, actual, 1e-4f);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void DeformConv_InSeveralPassesMatchesOnePass(int tapsPerPass)
+    {
+        using IBackend backend = new CpuBackend();
+        Dictionary<string, Tensor> w = DeformWeights(offsetBias: 0f, regularSeed: 3);
+        // Shifts and masks that differ per tap and position, and a bias: the passes must take each tap's own, and add the bias once.
+        w["layer.atrous_conv.offset_conv.weight"] = Pseudo(new TensorShape(2 * Kernel * Kernel, Channels, Kernel, Kernel), 4);
+        w["layer.atrous_conv.modulator_conv.weight"] = Pseudo(new TensorShape(Kernel * Kernel, Channels, Kernel, Kernel), 5);
+        w["layer.bn.bias"] = Filled(new TensorShape(OutChannels), 0.75f);
+        using BiRefNetWeights weights = new();
+        BiRefNetDeformConv whole = new(Kernel, Pad), split = new(Kernel, Pad, maxPassElements: tapsPerPass * Channels * Size * Size);
+        whole.LoadWeights(w, "layer", weights);
+        split.LoadWeights(w, "layer", weights);
+        Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
+
+        using Tensor expected = whole.Forward(backend, x);
+        using Tensor actual = split.Forward(backend, x);
+
+        AssertClose(expected, actual, 1e-6f);
+    }
+
     [Fact]
     public void Patchify_TilesImageIntoChannelsInUpstreamOrder()
     {
         Tensor image = Ramp(new TensorShape(1, 3, 4, 4));
 
-        using Tensor patches = BiRefNetOps.Patchify(image, 2);
+        using IBackend backend = new CpuBackend();
+        using Tensor patches = BiRefNetOps.Patchify(backend, image, 2);
 
         Assert.Equal(new long[] { 1, 12, 2, 2 }, Dims(patches));
         float* p = (float*)patches.DataPointer;
@@ -65,6 +91,99 @@ public sealed unsafe class BiRefNetLayerTests
                         }
     }
 
+    [Theory]
+    [InlineData(2, 5, 7)]
+    [InlineData(3, 6, 4)]
+    public void V2DilatedConvolution_MatchesSamplingEveryNthPixel(int dilation, int height, int width)
+    {
+        using IBackend backend = new CpuBackend();
+        Tensor x = Pseudo(new TensorShape(1, Channels, height, width), 3), weight = Pseudo(new TensorShape(OutChannels, Channels, Kernel, Kernel), 4);
+        Dictionary<string, Tensor> w = new() { ["conv.weight"] = weight, ["conv.bias"] = Pseudo(new TensorShape(OutChannels), 5) };
+        using BiRefNetWeights weights = new();
+
+        using Tensor actual = new BiRefNetV2Conv(dilation: dilation).Load(w, "conv", null, weights).Forward(backend, x);
+
+        Assert.Equal(new long[] { 1, OutChannels, height, width }, Dims(actual));
+        for (int oc = 0; oc < OutChannels; oc++)
+            for (int y = 0; y < height; y++)
+                for (int column = 0; column < width; column++)
+                {
+                    float sum = w["conv.bias"].AsReadOnlySpan<float>()[oc];
+                    for (int tap = 0; tap < Channels * Kernel * Kernel; tap++)
+                    {
+                        int c = tap / (Kernel * Kernel), sy = y + (tap / Kernel % Kernel - 1) * dilation, sx = column + (tap % Kernel - 1) * dilation;
+                        if (sy < 0 || sy >= height || sx < 0 || sx >= width) continue;
+                        sum += weight.AsReadOnlySpan<float>()[oc * Channels * Kernel * Kernel + tap] * x.AsReadOnlySpan<float>()[(c * height + sy) * width + sx];
+                    }
+                    Assert.Equal(sum, actual.AsReadOnlySpan<float>()[(oc * height + y) * width + column], 1e-5f);
+                }
+    }
+
+    /// <summary>Upstream's timm backbones divide each position axis by its own length. On a square input the long-side rule gives the same, so only a wide one shows a change.</summary>
+    [Theory]
+    [InlineData(1024, false)]
+    [InlineData(384, true)]
+    public void V2Backbone_NormalizesEachPositionAxisByItsOwnLength(int width, bool gated)
+    {
+        Dictionary<string, Tensor> weights = new() { ["bb.embeddings.cls_token"] = Zeros(new TensorShape(1, 1, width)) };
+        if (gated) weights["bb.layer.0.mlp.gate_proj.weight"] = Zeros(new TensorShape(1, 1));
+
+        (Dinov2Preset preset, int[] taps) = BiRefNetV2Model.Backbone(weights);
+
+        Assert.Equal(width, preset.HiddenSize);
+        Assert.False(preset.RopeNormalizesByLongSide);
+        Assert.Equal(preset.NumLayers - 1, taps[^1]);
+    }
+
+    [Fact]
+    public void V2DilatedDepthwiseConvolution_KeepsEachChannelToItsOwnKernel()
+    {
+        const int dilation = 3, height = 7, width = 8;
+        using IBackend backend = new CpuBackend();
+        Tensor x = Pseudo(new TensorShape(1, OutChannels, height, width), 7), weight = Pseudo(new TensorShape(OutChannels, 1, Kernel, Kernel), 8);
+        using BiRefNetWeights weights = new();
+
+        using Tensor actual = new BiRefNetV2Conv(dilation: dilation).Load(new Dictionary<string, Tensor> { ["conv.weight"] = weight }, "conv", null, weights).Forward(backend, x);
+
+        Assert.Equal(new long[] { 1, OutChannels, height, width }, Dims(actual));
+        for (int i = 0; i < actual.ElementCount; i++)
+        {
+            int c = i / (height * width), y = i / width % height, column = i % width;
+            float sum = 0f;
+            for (int tap = 0; tap < Kernel * Kernel; tap++)
+            {
+                int sy = y + (tap / Kernel - 1) * dilation, sx = column + (tap % Kernel - 1) * dilation;
+                if (sy < 0 || sy >= height || sx < 0 || sx >= width) continue;
+                sum += weight.AsReadOnlySpan<float>()[c * Kernel * Kernel + tap] * x.AsReadOnlySpan<float>()[(c * height + sy) * width + sx];
+            }
+            Assert.Equal(sum, actual.AsReadOnlySpan<float>()[i], 1e-5f);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(4, 0)]
+    [InlineData(8, 1)]
+    public void V2Patches_OverlapByAFifthAndReflectAtTheBorder(int cell, int margin)
+    {
+        const int grid = 2;
+        int size = grid * cell, side = cell + 2 * margin;
+        Tensor image = Pseudo(new TensorShape(1, 3, size, size), 6);
+
+        using IBackend backend = new CpuBackend();
+        using Tensor patches = BiRefNetV2InwardReference.Patches(backend, image, cell);
+
+        Assert.Equal(new long[] { 1, 3 * side * side, grid, grid }, Dims(patches));
+        for (int i = 0; i < patches.ElementCount; i++)
+        {
+            int cx = i % grid, cy = i / grid % grid, channel = i / (grid * grid);
+            int y = Reflect(cy * cell - margin + channel / side % side, size), x = Reflect(cx * cell - margin + channel % side, size);
+            Assert.Equal(image.AsReadOnlySpan<float>()[(channel / (side * side) * size + y) * size + x], patches.AsReadOnlySpan<float>()[i]);
+        }
+
+        static int Reflect(int position, int length) => position < 0 ? -position : position >= length ? 2 * length - 2 - position : position;
+    }
+
     [Fact]
     public void MulBroadcastGate_ScalesEveryChannelByTheSameMap()
     {
@@ -73,7 +192,8 @@ public sealed unsafe class BiRefNetLayerTests
         float[] g = [0f, 0.5f, 2f, -1f];
         g.AsSpan().CopyTo(gate.AsSpan<float>());
 
-        using Tensor product = BiRefNetOps.MulBroadcastGate(x, gate);
+        using IBackend backend = new CpuBackend();
+        using Tensor product = BiRefNetOps.MulBroadcastGate(backend, x, gate);
 
         float* p = (float*)product.DataPointer, xp = (float*)x.DataPointer;
         for (int c = 0; c < 2; c++)

@@ -18,6 +18,7 @@ using HartsyInference.Vision.Codec;
 using HartsyInference.WorldViewer;
 using HartsyInference.WorldViewer.Avalonia;
 using HartsyInference.Core.Memory.Vram;
+using Spectre.Console;
 
 namespace HartsyInference.Cli.Dispatch;
 
@@ -165,18 +166,35 @@ public static class GenerationDispatch
         File.WriteAllText(path, sb.ToString());
     }
 
-    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path.</summary>
+    /// <summary>Turns a stream's failed end into the exception the one-shot path would have thrown, so the CLI reports it and exits non-zero:
+    /// an error (a refusal included) as <see cref="InvalidOperationException"/> with the engine's message, a cancellation as <see cref="OperationCanceledException"/>.</summary>
+    internal static void ThrowIfFailed(StopReason stop, string? message)
+    {
+        if (stop == StopReason.Error) throw new InvalidOperationException(string.IsNullOrEmpty(message) ? "Text generation failed." : message);
+        if (stop == StopReason.Cancelled) throw new OperationCanceledException();
+    }
+
+    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path. A streamed reply prints the
+    /// model's reasoning dimmed under a <c>thinking</c> rule, then the answer under an <c>answer</c> rule; <c>--hide-thinking</c> prints the answer only.</summary>
     private static async Task<GeneratedArtifact> TextAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
     {
         if (parameters.GetBool("realtime", false))
             return await RealtimeDispatch.RunAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false);
-        float temperature = parameters.GetFloat("temperature", 0.7f);
+        double? temperature = parameters.GetDoubleOrNull("temperature");
         List<ImageData> images = [];
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
         {
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 images.Add(LoadImage(path));
+        }
+        IReadOnlyList<TextMessage>? conversation = null;
+        IReadOnlyList<ToolDefinition>? conversationTools = null;
+        if (parameters.GetStringOrNull("messages-file") is { Length: > 0 } messagesFile)
+        {
+            (conversation, conversationTools) = MessagesFile.Load(messagesFile, prompt);
+            if (parameters.GetStringOrNull("system") is { Length: > 0 } && conversation[0].Role == TextRole.System)
+                throw new ArgumentException("--system cannot be combined with a conversation that opens with its own system message.");
         }
         string? scoresOut = parameters.GetStringOrNull("scores-out");
         IReadOnlyList<int>? forced = parameters.GetStringOrNull("teacher-force") is { Length: > 0 } forcePath ? ReadScoredTokenIds(forcePath) : null;
@@ -185,7 +203,8 @@ public static class GenerationDispatch
             // "cuda:0" pins an ordinal; the composite "cuda:0+cuda:1" form requests the LLM layer split
             // (TextService.LoadSharded) — layers pooled across both cards by free VRAM.
             Device = parameters.GetStringOrNull("device"),
-            Messages =
+            Tools = conversationTools,
+            Messages = conversation ??
             [
                 new TextMessage
                 {
@@ -201,16 +220,20 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced?.Count ?? parameters.GetInt("max-tokens", 256),
+            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetInt("max-tokens", 256),
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
-            TopP = parameters.GetFloat("top-p", 0.95f),
+            TopP = parameters.GetDoubleOrNull("top-p"),
             TopK = parameters.GetIntOrNull("top-k"),
             MinP = parameters.GetDoubleOrNull("min-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            StopSequences = parameters.GetStringOrNull("stop") is { Length: > 0 } stopJson ? System.Text.Json.JsonSerializer.Deserialize<string[]>(stopJson) : null,
+            PresencePenalty = parameters.GetDoubleOrNull("presence-penalty"),
+            FrequencyPenalty = parameters.GetDoubleOrNull("frequency-penalty"),
+            PenaltyLastN = parameters.GetIntOrNull("repeat-last-n"),
             Seed = parameters.GetInt("seed", -1),
-            Greedy = temperature <= 0f,
+            Greedy = temperature is <= 0,
             GraphDecode = parameters.GetBool("graph-decode", false) ? true : null,
             EnableThinking = parameters.GetStringOrNull("thinking") is { Length: > 0 } thinking ? bool.Parse(thinking) : null,
             ReasoningEffort = ParseReasoningEffort(parameters.GetStringOrNull("reasoning-effort")),
@@ -225,7 +248,8 @@ public static class GenerationDispatch
 
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
-        // Decode rate over the streamed pieces after the first (the first carries prefill), for the regression gate.
+        TextUsage? usage = null;
+        // A path that does not time its decode still gets a rate: streamed pieces after the first (the first carries the prefill).
         System.Diagnostics.Stopwatch decodeClock = new();
         int pieces = 0;
         if (quiet || scoresOut is not null)
@@ -234,16 +258,34 @@ public static class GenerationDispatch
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             stop = result.Stop;
+            usage = result.Usage;
             if (scoresOut is not null)
                 WriteTokenScores(scoresOut, result.TokenScores ?? []);
         }
         else
         {
+            // Piped output carries the answer only, so the reasoning never mixes into it.
+            bool showThinking = !parameters.GetBool("hide-thinking", false) && !Console.IsOutputRedirected;
+            bool inThinking = false;
             await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, request, cancel).ConfigureAwait(false))
             {
                 switch (chunk.Kind)
                 {
+                    case TextChunkKind.Reasoning when chunk.Text is { Length: > 0 } thought:
+                        if (pieces++ == 0) decodeClock.Start();
+                        if (!showThinking) break;
+                        if (!inThinking) AnsiConsole.Write(new Rule("[grey]thinking[/]").LeftJustified().RuleStyle("grey"));
+                        inThinking = true;
+                        // Model text goes through Spectre escaped: a bracket in it is not markup.
+                        AnsiConsole.Markup($"[dim]{Markup.Escape(thought)}[/]");
+                        break;
                     case TextChunkKind.Chunk when chunk.Text is { Length: > 0 } piece:
+                        if (inThinking)
+                        {
+                            Console.WriteLine();
+                            AnsiConsole.Write(new Rule("[grey]answer[/]").LeftJustified().RuleStyle("grey"));
+                            inThinking = false;
+                        }
                         text.Append(piece);
                         Console.Write(piece);
                         if (pieces++ == 0) decodeClock.Start();
@@ -253,12 +295,18 @@ public static class GenerationDispatch
                         text.Append(chunk.Text);
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
+                        ThrowIfFailed(reason, chunk.Text);
                         stop = reason;
+                        break;
+                    case TextChunkKind.Usage when chunk.Usage is { } counted:
+                        usage = counted;
                         break;
                     default:
                         break;
                 }
             }
+            // A stream that ends inside the reasoning leaves the line open.
+            if (inThinking) Console.WriteLine();
         }
 
         GeneratedArtifact artifact = new GeneratedArtifact
@@ -267,9 +315,23 @@ public static class GenerationDispatch
             Text = text.ToString(),
             Extension = "txt",
             Streamed = !quiet,
+            SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
-        if (pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
+        if (usage is { } u)
+        {
+            artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.CachedPromptTokens > 0) artifact.Meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.PrefillMilliseconds > 0)
+            {
+                // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
+                artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
+                artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+            }
+            if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        }
+        if (!artifact.Meta.ContainsKey("decode_tok_s") && pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
             artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
         return artifact;
     }
@@ -1606,6 +1668,22 @@ public static class GenerationDispatch
             {
                 extra[key] = value;
             }
+        }
+        if (parameters.GetStringOrNull("prompt-upsampler") is { Length: > 0 } upsampler)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsampler] = upsampler;
+        }
+        if (parameters.GetStringOrNull("prompt-upsampler-precision") is { Length: > 0 } upsamplerPrecision)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsamplerPrecision] = upsamplerPrecision;
+        }
+        if (parameters.GetStringOrNull("snapback") is { Length: > 0 } snapback)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.EditSnapback] = snapback;
+        }
+        if (parameters.GetStringOrNull("magic-prompt") is { Length: > 0 } magicPrompt)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.MagicPromptAdapter] = Path.GetFullPath(magicPrompt);
         }
         if (parameters.GetStringOrNull("reference-kv-cache") is { Length: > 0 } kvCache)
         {

@@ -1,15 +1,24 @@
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Quant;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>The ComfyUI attention hints in the Fibo 2.0 Comfy-Org int8 builds (see <see cref="ComfyAttentionHint"/>). The engine runs
-/// float attention by default; INT8 attention is an opt-in knob (<c>numerics.int8AttnV2</c>, CUDA), numerically unverified against
-/// ComfyUI. A malformed hint is refused; a hint naming a backend is accepted with a warning (see <see cref="Describe"/>).</summary>
-internal static class Fibo2AttentionHints
+/// <summary>The ComfyUI attention hints in an image checkpoint (see <see cref="ComfyAttentionHint"/>); the Fibo 2.0, RMBG 3.0 and FLUX.3
+/// int8 builds carry them. The engine runs float attention by default; INT8 attention is an opt-in knob (<c>numerics.int8AttnV2</c>,
+/// CUDA), numerically unverified against ComfyUI. A malformed hint is refused; a hint naming a backend is accepted with a warning
+/// (see <see cref="Describe"/>).</summary>
+internal static class CheckpointAttentionHints
 {
-    /// <summary>ComfyUI's int8 attention backend, the one the Fibo 2.0 and RMBG 3.0 int8 builds name.</summary>
+    /// <summary>ComfyUI's int8 attention backend, the one every build seen so far names.</summary>
     public const string ComfyKitchenInt8 = "comfy_kitchen_int8";
+
+    /// <summary>Validates every hint in <paramref name="weights"/> and logs one warning per backend they name, for <paramref name="recipe"/>.</summary>
+    public static void Warn(IReadOnlyDictionary<string, Tensor> weights, string recipe)
+    {
+        foreach (string backend in Requested(weights))
+            Logs.Warning($"[{recipe}] {Describe(backend)}");
+    }
 
     /// <summary>Validates every hint in <paramref name="weights"/> and returns the distinct backend names they name, in file order.
     /// Hints are not weights; the caller drops them.</summary>
@@ -34,9 +43,9 @@ internal static class Fibo2AttentionHints
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(backend);
         return backend == ComfyKitchenInt8
-            ? $"[Fibo2Recipe] The checkpoint names {ComfyKitchenInt8} attention. The engine runs float attention by default; INT8 "
+            ? $"The checkpoint names {ComfyKitchenInt8} attention. The engine runs float attention by default; INT8 "
                 + "attention is an opt-in knob (numerics.int8AttnV2), numerically unverified against Comfy."
-            : $"[Fibo2Recipe] The checkpoint names attention backend '{backend}'. The engine runs float attention by default; outputs "
+            : $"The checkpoint names attention backend '{backend}'. The engine runs float attention by default; outputs "
                 + "may differ from ComfyUI.";
     }
 
@@ -46,10 +55,10 @@ internal static class Fibo2AttentionHints
         ArgumentNullException.ThrowIfNull(blob);
         if (blob.DType != DType.U8 || blob.Shape.Rank != 1 || blob.ElementCount is <= 0 or > 4096)
         {
-            throw new InvalidDataException($"Fibo 2.0 tensor '{key}' must be a one-dimensional U8 blob of 1 to 4096 bytes; got {blob.DType} {blob.Shape}.");
+            throw new InvalidDataException($"Checkpoint tensor '{key}' must be a one-dimensional U8 blob of 1 to 4096 bytes; got {blob.DType} {blob.Shape}.");
         }
         string? backend = ComfyAttentionHint.TryParseBackend(blob.AsReadOnlySpan<byte>());
         return backend ?? throw new InvalidDataException(
-            $"Fibo 2.0 tensor '{key}' is not an attention hint of the form {{\"attention\": \"<backend>\"}}.");
+            $"Checkpoint tensor '{key}' is not an attention hint of the form {{\"attention\": \"<backend>\"}}.");
     }
 }

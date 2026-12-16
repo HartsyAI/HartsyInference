@@ -1,5 +1,5 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Rope;
-using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
@@ -10,61 +10,41 @@ namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 /// <c>d + rotDim/2</c>), NOT interleaved adjacent pairs. Self-attention only — Stable Audio's cross-attention
 /// never receives <c>rotary_pos_emb</c>.
 ///
-/// <para>Applied via <c>RotaryCall.TokenMajor</c> (GPU-resident on CUDA) rather than a
-/// host loop — that op expects the pre-multi-head-permute <c>[B, L, H, D]</c> layout and a cos/sin table
-/// <b>duplicated</b> across the rotated half (<c>table[pos, i] == table[pos, i + half]</c> for
-/// <c>i in [0, half)</c>), which is what <see cref="BuildCosTable"/> below produces. The rows come from
-/// <see cref="RopeTableExpander"/> in <see cref="RopeTableLayout.RotateHalf"/> with zero padding, so the trailing channels
-/// are zero, as before.</para></summary>
-public static unsafe class StableAudioRope
+/// <para>Applied via <c>RotaryCall.TokenMajor</c>, before the head permute, from rotate-half rows whose trailing
+/// <c>[rotDim, headDim)</c> channels are never read. The rows live in a <see cref="RopeTableCache"/>: every attention of every
+/// step reads the same two tables, and a host tensor would be uploaded again for each read.</para></summary>
+public sealed class StableAudioRope : IDisposable
 {
-    /// <summary>Builds <c>[1, seqLen, headDim]</c> cos/sin tables for <c>RotaryCall.TokenMajor</c>
-    /// from the checkpoint's <c>inv_freq</c> (loaded, not recomputed from theta — Stable Audio ships it verbatim as
-    /// <c>transformer.rotary_pos_emb.inv_freq</c>). Only the leading <c>2 * invFreq.Length</c> channels are filled
-    /// (duplicated across the two halves, per <c>the rotate-half rotary (RotaryCall.TokenMajor)</c>'s expected layout); the trailing
-    /// <c>[rotDim, headDim)</c> channels are left zero and are never read (partial rotary passthrough). Position 0
-    /// is the prepended global token (rotation is identity there since angle = 0·inv_freq = 0).</summary>
-    public static Tensor BuildCosTable(ReadOnlySpan<float> invFreq, int seqLen, int headDim) =>
-        BuildTable(invFreq, seqLen, headDim, sine: false);
+    private readonly RopeTableCache _tables;
 
-    /// <summary>The sine counterpart of <see cref="BuildCosTable"/>.</summary>
-    public static Tensor BuildSinTable(ReadOnlySpan<float> invFreq, int seqLen, int headDim) =>
-        BuildTable(invFreq, seqLen, headDim, sine: true);
-
-    private static Tensor BuildTable(ReadOnlySpan<float> invFreq, int seqLen, int headDim, bool sine)
+    /// <param name="invFreq">The checkpoint's <c>transformer.rotary_pos_emb.inv_freq</c>, used as shipped, not recomputed from theta.</param>
+    public StableAudioRope(float[] invFreq, int headDim)
     {
-        int half = invFreq.Length;
-        if (2 * half > headDim)
-            throw new ArgumentOutOfRangeException(nameof(invFreq), half, "Stable Audio RoPE rotates 2 × invFreq.Length channels, which must fit in headDim.");
-        Tensor table = new(new TensorShape(1, seqLen, headDim), DType.F32);
-        if (half == 0)
-            return table;   // No rotated channels. RopeTableExpander treats rotaryDim 0 as full width, so skip it.
-
-        float[] frequencies = invFreq.ToArray();
-        float[] positions = new float[seqLen];
-        for (int pos = 0; pos < seqLen; pos++)
-            positions[pos] = pos;
-        RopeHostTableWriter writer = (p, tokens, cos, sin) => WriteHostPairs(frequencies, p, tokens, cos, sin);
-        float[] cosPairs = new float[checked(seqLen * half)];
-        float[] sinPairs = new float[cosPairs.Length];
-        writer(positions, seqLen, cosPairs, sinPairs);
-
-        try
+        ArgumentNullException.ThrowIfNull(invFreq);
+        if (invFreq.Length == 0 || 2 * invFreq.Length > headDim)
+            throw new ArgumentOutOfRangeException(nameof(invFreq), invFreq.Length, "Stable Audio RoPE rotates 2 × invFreq.Length channels, which must fit in headDim.");
+        // The plan only carries the head width: the host writer below supplies every pair from the checkpoint's frequencies.
+        RopeFrequencyPlan plan = RopeFrequencyPlan.Create(new RopeSpec { AxisDims = [headDim], Theta = 10_000.0 });
+        RopeTableSettings settings = new()
         {
-            int count = checked(seqLen * headDim);
-            float[] scratch = new float[count];
-            Span<float> tableRows = new((void*)table.DataPointer, count);
-            Span<float> scratchRows = scratch;
-            RopeTableExpander.Expand(cosPairs, sinPairs, seqLen, headDim, RopeTableLayout.RotateHalf, 2 * half, RopeTablePadding.Zero,
-                sine ? scratchRows : tableRows, sine ? tableRows : scratchRows);
-            return table;
-        }
-        catch
-        {
-            table.Dispose();
-            throw;
-        }
+            AngleOrder = RopeAngleOrder.MultiplyByInverse, Layout = RopeTableLayout.RotateHalf, RotaryDim = 2 * invFreq.Length,
+            Padding = RopeTablePadding.Zero, Preload = true, RetainedSignatures = 1,
+        };
+        _tables = new RopeTableCache(plan, settings, hostWriter: (positions, tokens, cos, sin) => WriteHostPairs(invFreq, positions, tokens, cos, sin));
     }
+
+    /// <summary>The <c>[tokens, headDim]</c> rows for positions 0 to <paramref name="tokens"/> − 1; position 0 is the prepended global
+    /// token. Hold the lease while the blocks read them.</summary>
+    internal RopeTableLease Acquire(IBackend backend, int tokens)
+    {
+        float[] positions = new float[tokens];
+        for (int i = 0; i < tokens; i++)
+            positions[i] = i;
+        return _tables.Acquire(backend, 0, tokens, positions);
+    }
+
+    /// <inheritdoc/>
+    public void Dispose() => _tables.Dispose();
 
     /// <summary>Checkpoint frequencies in F32: <c>angle = position × invFreq[i]</c>, then <c>cos</c> and <c>sin</c> in F32.
     /// Positions are the sequence index, exact as floats.</summary>

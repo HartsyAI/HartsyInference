@@ -163,6 +163,7 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
 
     [Theory]
     [InlineData("klein-9b")]
+    [InlineData("klein-base-9b")]
     [InlineData("open-vision-banana-9b")]
     public void TheRecipeGivesTheNineBillionBuildsTheFp8EncoderUnlessTheSettingNamesAnother(string variantId)
     {

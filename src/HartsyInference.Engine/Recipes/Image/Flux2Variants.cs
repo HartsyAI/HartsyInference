@@ -6,7 +6,7 @@ using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>FLUX.2 Klein 4B, Klein 9B and Dev, and the Iris-Z fine-tunes of the last two. The transformer's input
+/// <summary>FLUX.2 Klein 4B, Klein 9B (distilled and base) and Dev, and the Iris-Z fine-tunes of the last two. The transformer's input
 /// projection width is the hidden size, which names the build; Iris-Z adds a modality embedding. Only the names the converter's detection reads are structural: a checkpoint prefixed
 /// <c>model.diffusion_model.</c> carries no such name, so it resolves from its hints, metadata or file name, as before.</summary>
 public static class Flux2Variants
@@ -34,6 +34,18 @@ public static class Flux2Variants
         MetadataClassIds = ["flux.2-klein-9b"],
         StructuralMatch = probe => HiddenSize(probe) == 4096,
         FilenameTokenSets = [["klein", "9b"], ["klein9b"]],
+    };
+
+    /// <summary>Klein 9B before step and guidance distillation: many steps and true CFG. Its tensors have Klein 9B's names and shapes
+    /// exactly, so nothing in the weights tells the two apart: a caller hint, or a file name carrying <c>base</c>, selects it.</summary>
+    public static ModelVariant KleinBase9B { get; } = new ModelVariant
+    {
+        Id = "klein-base-9b",
+        DisplayName = "FLUX.2 Klein Base 9B",
+        HintAliases = ["flux.2-klein-base-9b", "flux2-klein-base-9b"],
+        MetadataClassIds = ["flux.2-klein-base-9b"],
+        FilenameTokenSets = [["klein", "base", "9b"], ["klein9b", "base"]],
+        FineTuneOf = "klein-9b",
     };
 
     /// <summary>The guidance-embedded Dev build with the Mistral text encoder.</summary>
@@ -102,12 +114,20 @@ public static class Flux2Variants
     /// <summary>The catalog <see cref="Flux2Recipe"/> declares. The Iris-Z builds come first: structure is tried in order,
     /// and their hidden sizes are also Klein 9B's and Dev's.</summary>
     public static ModelVariantCatalog Catalog { get; } =
-        new ModelVariantCatalog("flux2", Klein4B, [IrisZSmall, IrisZBig, OpenVisionBanana4B, OpenVisionBanana9B, Klein4B, Klein9B, Dev]);
+        new ModelVariantCatalog("flux2", Klein4B, [IrisZSmall, IrisZBig, OpenVisionBanana4B, OpenVisionBanana9B, Klein4B, KleinBase9B, Klein9B, Dev]);
 
     /// <summary>True for the Iris-Z builds, which run <c>IrisZPipeline</c> instead of the FLUX.2 pipeline.</summary>
     public static bool IsIrisZ(ResolvedModelVariant? variant) => variant is not null && (variant.Is(IrisZSmall) || variant.Is(IrisZBig));
 
-    /// <summary>True for the Open Vision Banana builds, which run <c>Flux2EditPipeline</c> (reference edit, true CFG).</summary>
+    /// <summary>True for the two Klein 9B builds, distilled and base.</summary>
+    public static bool IsKlein9B(ResolvedModelVariant? variant) =>
+        variant is not null && (variant.Is(Klein9B) || variant.Is(KleinBase9B));
+
+    /// <summary>True for the builds that run <c>Flux2EditPipeline</c> (diffusers' <c>Flux2KleinPipeline</c>: text-to-image or one
+    /// reference, true CFG, block streaming) instead of the plain FLUX.2 pipeline, which uploads the whole DiT.</summary>
+    public static bool RunsEditPipeline(ResolvedModelVariant? variant) => IsOpenVisionBanana(variant) || IsKlein9B(variant);
+
+    /// <summary>True for the Open Vision Banana builds, which take a task prompt verbatim.</summary>
     public static bool IsOpenVisionBanana(ResolvedModelVariant? variant) =>
         variant is not null && (variant.Is(OpenVisionBanana4B) || variant.Is(OpenVisionBanana9B));
 
@@ -127,7 +147,7 @@ public static class Flux2Variants
         {
             return Flux2Config.Dev;
         }
-        return variant.Is(Klein9B) || variant.Is(OpenVisionBanana9B) ? Flux2Config.Klein9B : Flux2Config.Klein4B;
+        return IsKlein9B(variant) || variant.Is(OpenVisionBanana9B) ? Flux2Config.Klein9B : Flux2Config.Klein4B;
     }
 
     /// <summary>The leading dimension of the first projection tensor present, or null when none is or its rank is 0.</summary>

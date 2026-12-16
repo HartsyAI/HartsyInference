@@ -13,7 +13,7 @@ public sealed record Ideogram4SamplerPreset
     /// <summary>Number of Euler steps.</summary>
     public required int NumSteps { get; init; }
 
-    /// <summary>Per-step guidance weights in loop-index order (index 0 = last/polish step). Length equals <see cref="NumSteps"/>.</summary>
+    /// <summary>Per-step guidance weights in loop-index order (index 0 = last/polish step). Length equals <see cref="NumSteps"/>, or 0 for a preset without guidance.</summary>
     public required float[] GuidanceSchedule { get; init; }
 
     /// <summary>Base mean of the logit-normal schedule (before resolution adjust).</summary>
@@ -21,6 +21,12 @@ public sealed record Ideogram4SamplerPreset
 
     /// <summary>Standard deviation of the logit-normal schedule.</summary>
     public required float Std { get; init; }
+
+    /// <summary>Strength of the resolution adjust: the mean shifts by <c>Alpha · ln(pixels / 512²)</c>.</summary>
+    public float Alpha { get; init; } = 0.5f;
+
+    /// <summary>Whether the preset runs classifier-free guidance; Ideogram 4.6 dev does not.</summary>
+    public bool UsesGuidance => GuidanceSchedule.Length > 0;
 
     private static float[] Polish(int polishSteps, int mainSteps, float polishGw = 3.0f, float mainGw = 7.0f)
     {
@@ -60,12 +66,24 @@ public sealed record Ideogram4SamplerPreset
         Std = 1.75f,
     };
 
+    /// <summary>Ideogram 4.6 dev's only preset: 12 steps without guidance.</summary>
+    public static Ideogram4SamplerPreset V46Turbo12 => new()
+    {
+        Name = "V4_6_TURBO_12",
+        NumSteps = 12,
+        GuidanceSchedule = [],
+        Mu = 1.25f,
+        Std = 2.25f,
+        Alpha = 0.25f,
+    };
+
     /// <summary>Looks up a preset by name (case-insensitive). Throws if unknown.</summary>
     public static Ideogram4SamplerPreset ByName(string name) => name.ToUpperInvariant() switch
     {
         "V4_QUALITY_48" => Quality48,
         "V4_DEFAULT_20" => Default20,
         "V4_TURBO_12" => Turbo12,
-        _ => throw new ArgumentException($"Unknown Ideogram 4 sampler preset '{name}'. Valid: V4_QUALITY_48, V4_DEFAULT_20, V4_TURBO_12.", nameof(name)),
+        "V4_6_TURBO_12" => V46Turbo12,
+        _ => throw new ArgumentException($"Unknown Ideogram 4 sampler preset '{name}'. Valid: V4_QUALITY_48, V4_DEFAULT_20, V4_TURBO_12, V4_6_TURBO_12.", nameof(name)),
     };
 }

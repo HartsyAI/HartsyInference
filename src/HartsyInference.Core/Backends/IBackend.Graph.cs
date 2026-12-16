@@ -16,4 +16,8 @@ public partial interface IBackend
 
     /// <summary>Disposes a graph handle from <see cref="CaptureGraph"/>.</summary>
     void DisposeGraph(object graphHandle) { }
+
+    /// <summary>Kernel launches this process has issued on backends of this kind, for diagnostics (a captured launch is counted once, when
+    /// recorded); -1 when the backend does not count them.</summary>
+    long KernelLaunches => -1;
 }

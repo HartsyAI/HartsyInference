@@ -8,7 +8,7 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 /// branch, three deformable branches of kernel 1/3/7, and a global-average-pool branch, each 256 channels after
 /// BatchNorm and ReLU; concatenated to 1280 channels and projected back to the input width by a 1×1 conv. Eval-mode
 /// dropout is the identity.</summary>
-internal sealed unsafe class BiRefNetAspp
+internal sealed class BiRefNetAspp
 {
     private const int BranchChannels = 256;
     private const float BatchNormEps = 1e-5f;
@@ -18,16 +18,16 @@ internal sealed unsafe class BiRefNetAspp
     private Tensor? _poolW, _poolB, _projW, _projB;
 
     /// <summary>Loads the branches and folds their BatchNorms; <paramref name="prefix"/> is the module's own prefix (e.g. <c>...dec_att</c>).</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor> owned)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, BiRefNetWeights weights)
     {
-        _aspp1.LoadWeights(w, $"{prefix}.aspp1", owned);
+        _aspp1.LoadWeights(w, $"{prefix}.aspp1", weights);
         for (int i = 0; i < _deforms.Length; i++)
-            _deforms[i].LoadWeights(w, $"{prefix}.aspp_deforms.{i}", owned);
+            _deforms[i].LoadWeights(w, $"{prefix}.aspp_deforms.{i}", weights);
 
         (Tensor poolW, Tensor poolB) = ConvBnFold.Fold(w, $"{prefix}.global_avg_pool.1", $"{prefix}.global_avg_pool.2", BatchNormEps);
         (Tensor projW, Tensor projB) = ConvBnFold.Fold(w, $"{prefix}.conv1", $"{prefix}.bn1", BatchNormEps);
-        owned.Add(poolW); owned.Add(poolB); owned.Add(projW); owned.Add(projB);
-        _poolW = poolW; _poolB = poolB; _projW = projW; _projB = projB;
+        _poolW = weights.Own(poolW.IntoShape(new TensorShape(poolW.Shape[0], poolW.Shape[1])));   // the 1×1 conv runs on one position: a linear
+        _poolB = weights.Own(poolB); _projW = weights.Own(projW); _projB = weights.Own(projB);
     }
 
     public Tensor Forward(IBackend backend, Tensor x)
@@ -57,29 +57,14 @@ internal sealed unsafe class BiRefNetAspp
         return activated;
     }
 
-    /// <summary>Global-average-pool → 1×1 conv → BN → ReLU, broadcast back to <c>[1,256,H,W]</c>.
-    /// Bilinear resize of a 1×1 map with align-corners is a constant, so the branch is computed once and filled.</summary>
+    /// <summary>Global-average-pool → 1×1 conv → BN → ReLU, broadcast back to <c>[1,256,H,W]</c>: the align-corners resize of a 1×1 map is a
+    /// constant.</summary>
     private Tensor GlobalPoolBranch(IBackend backend, Tensor x, int h, int w)
     {
-        int channels = (int)x.Shape[1], hw = h * w;
-        float* xp = (float*)x.DataPointer;
-        float* wp = (float*)_poolW!.DataPointer, bp = (float*)_poolB!.DataPointer;
-        float[] mean = new float[channels];
-        for (int c = 0; c < channels; c++)
-        {
-            float acc = 0f;
-            for (int i = 0; i < hw; i++) acc += xp[(long)c * hw + i];
-            mean[c] = acc / hw;
-        }
-        Tensor pooled = new(new TensorShape(1, BranchChannels, h, w), DType.F32);
-        float* op = (float*)pooled.DataPointer;
-        for (int o = 0; o < BranchChannels; o++)
-        {
-            float acc = bp[o];
-            for (int c = 0; c < channels; c++) acc += wp[(long)o * channels + c] * mean[c];
-            float v = MathF.Max(acc, 0f);
-            new Span<float>(op + (long)o * hw, hw).Fill(v);
-        }
-        return pooled;
+        using Tensor mean = BiRefNetOps.GlobalMean(backend, x);
+        using Tensor projected = new(new TensorShape(1, BranchChannels), DType.F32);
+        backend.Linear(projected, mean, _poolW!, _poolB);
+        using Tensor activated = BiRefNetOps.Relu(backend, projected);
+        return BiRefNetOps.Spread(backend, activated, h, w);
     }
 }

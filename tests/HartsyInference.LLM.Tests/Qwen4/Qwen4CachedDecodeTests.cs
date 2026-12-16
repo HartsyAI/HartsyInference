@@ -1,6 +1,8 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
@@ -47,6 +49,126 @@ public sealed class Qwen4CachedDecodeTests
         using Qwen4DecodeState fresh = model.NewState();
         float[] again = model.Advance(fresh, ids[..20], null);
         AssertClose(model.Hidden(ids[..20]), again, 20, Tolerance);
+    }
+
+    /// <summary>The placement planner charges <see cref="Qwen4Config.AttentionCacheBytesPerToken"/> per token for each full-attention layer;
+    /// that must be what the attention cache allocates per row, and the Gated DeltaNet layers must have no such cache.</summary>
+    [Fact]
+    public void Cpu_AttentionCache_BytesPerRow_MatchThePlannerCharge()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        using Qwen4DecodeState st = model.NewState();
+        model.Advance(st, ids[..10], null);
+        model.Advance(st, ids[10..11], null);
+
+        long perToken = Qwen4Config.AttentionCacheBytesPerToken(model.Config.NumKvHeads, model.Config.HeadDim);
+        int attention = 0;
+        for (int i = 0; i < st.Layers.Length; i++)
+        {
+            Qwen4AttentionCache? cache = st.Layers[i].Attention;
+            Assert.Equal(model.Config.IsLinear(i), cache is null);
+            if (cache is null) continue;
+            attention++;
+            long rows = cache.Keys.Shape[2];
+            Assert.Equal(rows, cache.Values.Shape[2]);
+            long bytes = Tensor.ComputeByteSize(cache.Keys.Shape, cache.Keys.DType) + Tensor.ComputeByteSize(cache.Values.Shape, cache.Values.DType);
+            Assert.Equal(perToken * rows, bytes);
+        }
+        Assert.True(attention > 0, "the fixture has no full-attention layer");
+    }
+
+    /// <summary>A state preallocated for its context holds exactly what placement charges a full-attention layer
+    /// (<see cref="Qwen4Config.AttentionLayerReserveBytes"/>), never grows within it, and gives the same rows as the full recompute, also
+    /// across the sparse budget.</summary>
+    [Theory]
+    [InlineData("tiny")]
+    [InlineData("tiny_sparse")]
+    public void Cpu_ReservedContext_AllocatesThePlannedBytesOnce_AndMatchesFullRecompute(string fixture)
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, fixture);
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        string modelDir = Path.Combine(dir, "model");
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(modelDir, "config.json"))).NumLayers;
+        using Qwen4Model model = Qwen4Model.Load(modelDir, LlmPlacement.Single(cpu, layers),
+            new Qwen4LoadOptions { ReservedContextTokens = ids.Length });
+        Qwen4Config cfg = model.Config;
+        long reserve = Qwen4Config.AttentionLayerReserveBytes(ids.Length, cfg.NumKvHeads, cfg.HeadDim, cfg.HiddenSize, cfg.IndexerBudget,
+            cfg.IndexerCompressRatio);
+        using Qwen4DecodeState st = model.NewState();
+        model.Advance(st, ids[..1], null);
+        int[] generations = [.. st.Layers.Select(l => l.Attention?.Generation ?? -1)];
+        foreach (Qwen4LayerState layer in st.Layers)
+            if (layer.Attention is { } cache) Assert.Equal(reserve, cache.AllocatedBytes);
+
+        AssertCachedMatchesFull(model, ids, ChunksFor("uneven-chunks", ids.Length));
+        for (int t = 1; t < ids.Length; t++) model.Advance(st, ids[t..(t + 1)], null);
+        Assert.Equal(generations, st.Layers.Select(l => l.Attention?.Generation ?? -1));
+    }
+
+    /// <summary>Rows appended with and without M-RoPE positions in one state wait for the indexer in step: a row without positions is at its text
+    /// position, so the mixed state gives the rows of a state given every text position explicitly, across the budget.</summary>
+    [Fact]
+    public void Cpu_MixedPositionCalls_MatchExplicitTextPositions()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny_sparse");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        int[] Text(int from, int count) => [.. Enumerable.Range(0, 3).SelectMany(_ => Enumerable.Range(from, count))];
+        int[] chunks = [3, 2, 1, 4, 1, 1];
+
+        using Qwen4DecodeState explicitState = model.NewState();
+        using Qwen4DecodeState mixed = model.NewState();
+        int at = 0;
+        List<float> want = [], got = [];
+        for (int c = 0; c < chunks.Length; c++)
+        {
+            int[] chunk = ids[at..(at + chunks[c])];
+            want.AddRange(model.Advance(explicitState, chunk, null, positions: Text(at, chunk.Length)));
+            got.AddRange(model.Advance(mixed, chunk, null, positions: c % 2 == 0 ? null : Text(at, chunk.Length)));
+            at += chunks[c];
+        }
+        // The call that crosses the budget hands every waiting row, with the positions recorded for it, to the indexer.
+        want.AddRange(model.Advance(explicitState, ids[at..], null, positions: Text(at, ids.Length - at)));
+        got.AddRange(model.Advance(mixed, ids[at..], null));
+        Assert.All(mixed.Layers, l => Assert.True(l.Attention is null || l.Attention.IndexerLive, "the sequence never crossed the budget"));
+        AssertFiniteClose([.. want], [.. got], "mixed against explicit positions", 1e-5f);
+    }
+
+    /// <summary>A failed capture can be transient, so the step graphs stay on until the shared failure budget is spent.</summary>
+    [Fact]
+    public void StepGraph_TurnsOffOnlyAfterTheSharedFailureBudget()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(FixtureRoot, "tiny", "model"), cpu);
+
+        for (int i = 1; i < StepGraphFailureBudget.MaxFailures; i++) Assert.False(model.RecordCaptureFailure(), $"off after {i} failures");
+        Assert.True(model.RecordCaptureFailure());
+    }
+
+    /// <summary>A captured step is re-captured when its key changes, so the key must change whenever an attention cache moves and stay put
+    /// otherwise.</summary>
+    [Fact]
+    public void Cpu_StepGraphKey_ChangesExactlyWhenACacheGrows()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        using Qwen4DecodeState st = model.NewState();
+        int layers = model.Config.NumLayers;
+
+        model.Advance(st, ids[..2], null);
+        int first = model.Generations(st, 0, layers).Key;
+        model.Advance(st, ids[2..3], null);
+        Assert.Equal(first, model.Generations(st, 0, layers).Key);
+        // Past the 64-row first allocation every attention cache doubles and moves.
+        model.Advance(st, [.. Enumerable.Range(0, 64).Select(i => ids[i % ids.Length])], null);
+        Assert.True(model.Generations(st, 0, layers).Key > first);
     }
 
     /// <summary>A prefill longer than one pass runs as even passes; its rows and per-layer streams must match the one-pass run.</summary>

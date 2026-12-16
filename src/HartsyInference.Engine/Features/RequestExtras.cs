@@ -79,6 +79,14 @@ public static class RequestExtras
     /// <summary>Pixel budget of each reference's copy for the text encoder's vision tower (scaled down only).</summary>
     public const string ReferenceVisionPixels = "reference.vision_pixels";
 
+    /// <summary>The folder of a prompt upsampler to rewrite the prompt with first, or <c>default</c> for the family's own under the models
+    /// root. Absent sends the prompt as typed. FLUX.3 only (see <see cref="Flux3PromptUpsampler"/>).</summary>
+    public const string PromptUpsampler = "prompt.upsampler";
+
+    /// <summary>The precision the upsampler's projections load at: <c>native</c>, <c>q8_0</c>, <c>q6_k</c>, <c>q5_k</c> or <c>q4_k</c>. Absent
+    /// picks the widest that fits.</summary>
+    public const string PromptUpsamplerPrecision = "prompt.upsampler_precision";
+
     /// <summary>The edit layout a reference-trained adapter expects: <c>ostris</c> (default, ai-toolkit's edit LoRAs, kv cache
     /// or joint) or <c>colorize</c> (one page between the image and the text, <c>sorryhyun/moss-image-colorize</c>).</summary>
     public const string ReferenceLayout = "reference.layout";
@@ -111,6 +119,14 @@ public static class RequestExtras
 
     /// <summary>What steps outside the window do: <c>keep</c> (the reference stays in both branches) or <c>drop</c> (plain CFG on the base).</summary>
     public const string ReferenceOutside = "reference.outside";
+
+    /// <summary>Restore the pixels an edit did not change from the image it edited (boolean, default true). Ideogram 4.6 only, and only when the
+    /// output has that image's size. Turn it off for an edit that changes the whole image slightly, which it can partly revert.</summary>
+    public const string EditSnapback = "edit.snapback";
+
+    /// <summary>Expand the prompt into a JSON caption first (a folder: Ideogram's <c>magic_prompt_lora</c>, as its 4.6 repositories ship it).
+    /// Absent or blank sends the prompt as written. Ideogram 4.6 only.</summary>
+    public const string MagicPromptAdapter = "magic_prompt.adapter";
 
     /// <summary>The Iris-Z task: <c>image</c> (prompt to image), <c>rgbd</c> (prompt to image and depth), <c>depth</c> (the init
     /// image to its depth map) or <c>paint</c> (the init image is a depth map to generate from). Absent means <c>depth</c> when an

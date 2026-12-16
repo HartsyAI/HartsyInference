@@ -11,17 +11,20 @@ namespace HartsyInference.LLM.Ssm;
 /// so does this reader.</remarks>
 public sealed class SenseNovaLoopConfig
 {
+    /// <summary>The layer order without the hyper-connections.</summary>
+    public LoopLayerPlan Layers { get; }
+
     /// <summary>First physical layer of the repeated block.</summary>
-    public int Start { get; }
+    public int Start => Layers.Start;
 
     /// <summary>One past the last physical layer of the repeated block.</summary>
-    public int End { get; }
+    public int End => Layers.End;
 
     /// <summary>Visits to the repeated block.</summary>
-    public int Count { get; }
+    public int Count => Layers.Count;
 
     /// <summary>Physical layers in the checkpoint.</summary>
-    public int PhysicalLayers { get; }
+    public int PhysicalLayers => Layers.PhysicalLayers;
 
     /// <summary>First physical layer with hyper-connections.</summary>
     public int MhcStart { get; }
@@ -39,19 +42,16 @@ public sealed class SenseNovaLoopConfig
     public float PreScale { get; }
 
     /// <summary>Execution slots: the physical layer each slot runs, in order.</summary>
-    public IReadOnlyList<int> Plan { get; }
+    public IReadOnlyList<int> Plan => Layers.Order;
 
     /// <summary>Plan length (56 for SenseNova-Loop-9B).</summary>
-    public int Slots => Plan.Count;
+    public int Slots => Layers.Slots;
 
     /// <summary>Validates the settings exactly as the reference does and builds the plan.</summary>
     /// <exception cref="InvalidDataException">The settings describe something the reference does not run.</exception>
     public SenseNovaLoopConfig(int start, int end, int count, int physicalLayers, int mhcStart, int mhcEnd, int streams, int iterations, float preScale = 1f)
     {
-        if (!(0 <= start && start < end && end <= physicalLayers && count >= 1))
-        {
-            throw new InvalidDataException($"Invalid Loop interval [{start}, {end}) x {count} over {physicalLayers} layers.");
-        }
+        Layers = new LoopLayerPlan(start, end, count, physicalLayers);
         if (streams is not (2 or 4) || iterations < 1 || !(0 <= mhcStart && mhcStart < mhcEnd && mhcEnd <= physicalLayers))
         {
             throw new InvalidDataException("Invalid mHC range, stream count or iteration count.");
@@ -70,21 +70,11 @@ public sealed class SenseNovaLoopConfig
         {
             throw new InvalidDataException("The mHC range cannot cross a Loop phase boundary.");
         }
-        Start = start;
-        End = end;
-        Count = count;
-        PhysicalLayers = physicalLayers;
         MhcStart = mhcStart;
         MhcEnd = mhcEnd;
         Streams = streams;
         Iterations = iterations;
         PreScale = preScale;
-        List<int> plan = [];
-        for (int p = 0; p < start; p++) plan.Add(p);
-        for (int c = 0; c < count; c++)
-            for (int p = start; p < end; p++) plan.Add(p);
-        for (int p = end; p < physicalLayers; p++) plan.Add(p);
-        Plan = plan;
     }
 
     /// <summary>True when execution slot <paramref name="slot"/> runs a layer with hyper-connections.</summary>
@@ -97,14 +87,7 @@ public sealed class SenseNovaLoopConfig
     public bool LeavesStreams(int slot) => Plan[slot] == MhcEnd - 1;
 
     /// <summary>The slot that first runs physical layer <paramref name="physical"/> (where a GGUF stores its tensors).</summary>
-    public int FirstSlot(int physical)
-    {
-        for (int s = 0; s < Plan.Count; s++)
-        {
-            if (Plan[s] == physical) return s;
-        }
-        throw new ArgumentOutOfRangeException(nameof(physical), physical, "No slot runs this layer.");
-    }
+    public int FirstSlot(int physical) => Layers.FirstSlot(physical);
 
     /// <summary>The hyper-connection formula of the checkpoint: no epsilons and no scales, the RMS epsilon inside the square root, post gates
     /// doubled, and the mix applied as <c>out[i] = sum_j mix[i, j] * stream[j]</c> (the reference's <c>matmul(mix, residual)</c>).</summary>

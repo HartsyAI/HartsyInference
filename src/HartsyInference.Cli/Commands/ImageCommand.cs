@@ -163,6 +163,16 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [Description("Path to an extra reference image for an edit family; repeatable. The init image is the first reference.")]
         public string[]? ReferenceImages { get; init; }
 
+        /// <summary>Whether an edit restores the pixels it did not change.</summary>
+        [CommandOption("--snapback")]
+        [Description("on (default): an edit restores the pixels it did not change from the first reference; off: the raw output. Ideogram 4.6 only.")]
+        public string? Snapback { get; init; }
+
+        /// <summary>The folder of the magic prompt adapter that expands the prompt first.</summary>
+        [CommandOption("--magic-prompt")]
+        [Description("Expand the prompt into a JSON caption first, with the magic_prompt_lora folder of an Ideogram 4.6 repository. Ideogram 4.6 only. Loads the 8B text encoder as a language model for each image, so the run takes longer.")]
+        public string? MagicPrompt { get; init; }
+
         /// <summary>How edit references attend: cached keys/values (on) or in the live sequence (off).</summary>
         [CommandOption("--reference-kv-cache")]
         [Description("on (default): references attend through cached keys/values, ai-toolkit's kv_cache default; off: they ride "
@@ -189,6 +199,18 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [CommandOption("--reference-scale")]
         [Description("Colorize layout only: the page's VAE copy is the size divided by this per side (default 2, the trained scale).")]
         public int? ReferenceScale { get; init; }
+
+        /// <summary>Rewrites the prompt with the family's prompt upsampler first.</summary>
+        [CommandOption("--prompt-upsampler")]
+        [Description("Rewrite the prompt into a full caption first: 'default' for the family's upsampler under the models root, or its folder. "
+            + "FLUX.3 only; BFL recommends it for every prompt that is not already a caption. It loads before the image model and leaves before "
+            + "it, so every run pays for both loads, and the first run also converts the weights.")]
+        public string? PromptUpsampler { get; init; }
+
+        /// <summary>The precision the prompt upsampler loads at.</summary>
+        [CommandOption("--prompt-upsampler-precision")]
+        [Description("native, q8_0, q6_k, q5_k or q4_k. The default is the widest that fits the device.")]
+        public string? PromptUpsamplerPrecision { get; init; }
 
         /// <summary>The reference adapter a reference request uses (a file name in the LoRA folders).</summary>
         [CommandOption("--reference-adapter")]
@@ -380,6 +402,10 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         parameters.PutIfSet("iris-depth-steps", settings.IrisDepthSteps);
         parameters.PutIfSet("iris-depth-seeds", settings.IrisDepthSeeds);
         parameters.PutIfSet("iris-joint-depth", settings.IrisJointDepth);
+        parameters.PutIfSet("prompt-upsampler", settings.PromptUpsampler);
+        parameters.PutIfSet("prompt-upsampler-precision", settings.PromptUpsamplerPrecision);
+        parameters.PutIfSet("snapback", settings.Snapback);
+        parameters.PutIfSet("magic-prompt", settings.MagicPrompt);
         parameters.PutIfSet("reference-kv-cache", settings.ReferenceKvCache);
         parameters.PutIfSet("reference-max-pixels", settings.ReferenceMaxPixels);
         parameters.PutIfSet("reference-vision-pixels", settings.ReferenceVisionPixels);

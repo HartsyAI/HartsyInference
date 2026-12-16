@@ -74,6 +74,28 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
         AssertKept(source, cast, "second");
     }
 
+    /// <summary>A split of a quantized fused weight is a fresh copy of the rows whose scales are still views of the source's: with every other
+    /// weight narrowed, those scales are all that reads the file.</summary>
+    [Fact]
+    public void ASplitQuantizedWeightHoldsTheMappingOpenForItsScales()
+    {
+        CheckpointSource source = CheckpointSource.Open(Write("split-quant", DType.BF16, DType.F32));
+        Tensor scales = source.Weights["second"].SliceRows(0, 2);
+        using Tensor split = new(new TensorShape(2, 3), DType.I8)
+        {
+            QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scales },
+        };
+        using Tensor narrowed = Flux2Recipe.NarrowOnLoad(Klein, source.Weights["first"]);
+        using CompositeDisposable prepared = new();
+
+        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, [narrowed, split], prepared);
+
+        Assert.NotSame(prepared, owner);
+        Assert.False(MappedTensorReads.IsMappingClosed(scales));
+        Assert.Equal(Second[..2], scales.AsReadOnlySpan<float>().ToArray());
+        owner.Dispose();
+    }
+
     [Fact]
     public void ACastDictionaryClearedBeforeTheCheckIsRefused()
     {
@@ -82,7 +104,7 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
         Dictionary<string, Tensor> cleared = [];
         using CompositeDisposable prepared = new();
 
-        Assert.Throws<InvalidOperationException>(() => Flux2Recipe.ReleaseUnborrowedSource(source, cleared, prepared));
+        Assert.Throws<InvalidOperationException>(() => Flux2Recipe.ReleaseUnborrowedSource(source, cleared.Values, prepared));
         Assert.All(source.Weights.Values, weight => Assert.False(MappedTensorReads.IsMappingClosed(weight)));
         DisposeCopies(source, cast);
     }
@@ -91,7 +113,7 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
     {
         using CompositeDisposable prepared = new();
 
-        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast, prepared);
+        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast.Values, prepared);
 
         Assert.Same(prepared, owner);
         Assert.All(source.Weights.Values, weight => Assert.True(MappedTensorReads.IsMappingClosed(weight)));
@@ -107,7 +129,7 @@ public sealed class Flux2RecipeSourceReleaseTests : IDisposable
         byte[] expected = cast[borrowed].AsReadOnlySpan<byte>().ToArray();
         using CompositeDisposable prepared = new();
 
-        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast, prepared);
+        IDisposable owner = Flux2Recipe.ReleaseUnborrowedSource(source, cast.Values, prepared);
 
         Assert.NotSame(prepared, owner);
         // A closed mapping here would leave the borrowed weight reading freed pages.

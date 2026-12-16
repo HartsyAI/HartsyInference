@@ -55,6 +55,8 @@ public static class KnobDeprecations
     {
         // The attention kernels and switches retired in alpha.386.
         const int Attention386 = 386 + Window;
+        // The expert-offload admission experiment removed after alpha.478 (it was off by default and never measured to help).
+        const int Admission479 = 479 + Window;
         return
         [
             new("numerics.sdpaV2", null, null, Attention386,
@@ -66,6 +68,8 @@ public static class KnobDeprecations
             new("numerics.sageUnsafeF32VNarrow", null, null, Attention386,
                 "F32 operands no longer reach SageAttention, so there is no V narrowing to accept."),
             new("numerics.sagePv", null, null, Attention386, "the native-F16 SageAttention path always accumulates PV in F16 per key step."),
+            new("numerics.moeAdmitAfterMisses", null, null, Admission479,
+                "admission after K misses with least-recently-used eviction is gone; expert offload admits by the decayed-frequency score."),
         ];
     }
 

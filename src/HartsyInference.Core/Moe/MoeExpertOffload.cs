@@ -13,6 +13,10 @@ namespace HartsyInference.Core.Moe;
 /// <param name="Admitted">Experts queued for upload into the cache after a miss.</param>
 public readonly record struct MoeOffloadStats(long ResidentRows, long StreamedRows, long HostRows, long Admitted)
 {
+    /// <summary>Large batches (prefill passes) a layer would have run as one grouped device call but ran on the host-routed loop, because the
+    /// device had no room for the experts it would upload.</summary>
+    public long GroupedDeclines { get; init; }
+
     /// <summary>Share of routed pairs served from the device cache.</summary>
     public double ResidentShare => ResidentRows + StreamedRows + HostRows == 0 ? 0 : (double)ResidentRows / (ResidentRows + StreamedRows + HostRows);
 
@@ -43,20 +47,21 @@ public readonly record struct MoeOffloadStats(long ResidentRows, long StreamedRo
 /// </remarks>
 public sealed class MoeExpertOffload : IDisposable
 {
-    private readonly DecayedLfuHysteresisPolicy _scores;
+    private readonly DecayedLfuHysteresisPolicy? _scores;
     private readonly IDisposable? _owned;
     private readonly List<ExpertKey> _admit = [];
     private readonly Dictionary<int, Func<ExpertKey, ExpertWeights>> _layers = [];
     private readonly Dictionary<int, long> _expertBytes = [];
-    private long _residentRows, _streamedRows, _hostRows, _admitted;
+    private long _residentRows, _streamedRows, _hostRows, _admitted, _groupedDeclines;
     private int _disposed;
 
     /// <summary>Creates the offload over <paramref name="cache"/>, which must not have been used yet.</summary>
     /// <param name="cache">The device expert cache; its budget is the offload's expert budget.</param>
     /// <param name="host">Runs experts on the CPU; null runs every miss on the device from a copy uploaded for that call.</param>
-    /// <param name="scores">Recent-use scores: attached to <paramref name="cache"/> to choose eviction victims, and read for admission.</param>
+    /// <param name="scores">The eviction policy, attached to <paramref name="cache"/>; a <see cref="DecayedLfuHysteresisPolicy"/>'s recent-use scores
+    /// are also what the admission rule reads.</param>
     /// <param name="owned">Disposed with the offload after the cache, for whatever else the caller built for it.</param>
-    public MoeExpertOffload(ExpertCacheBase cache, IExpertHostRunner? host, DecayedLfuHysteresisPolicy scores, IDisposable? owned = null)
+    public MoeExpertOffload(ExpertCacheBase cache, IExpertHostRunner? host, IRankedResidencyPolicy scores, IDisposable? owned = null)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(scores);
@@ -66,7 +71,7 @@ public sealed class MoeExpertOffload : IDisposable
         CacheBase = cache;
         Cache = residency;
         Host = host;
-        _scores = scores;
+        _scores = scores as DecayedLfuHysteresisPolicy;
         _owned = owned;
     }
 
@@ -96,7 +101,11 @@ public sealed class MoeExpertOffload : IDisposable
 
     /// <summary>Where routed pairs have run so far.</summary>
     public MoeOffloadStats Stats => new(Interlocked.Read(ref _residentRows), Interlocked.Read(ref _streamedRows),
-        Interlocked.Read(ref _hostRows), Interlocked.Read(ref _admitted));
+        Interlocked.Read(ref _hostRows), Interlocked.Read(ref _admitted)) { GroupedDeclines = Interlocked.Read(ref _groupedDeclines) };
+
+    /// <summary>Counts a large batch that ran on the host-routed loop because the grouped device call had no room
+    /// (<see cref="MoeOffloadStats.GroupedDeclines"/>).</summary>
+    public void RecordGroupedDecline() => Interlocked.Increment(ref _groupedDeclines);
 
     /// <summary>Makes <paramref name="layer"/>'s experts resolvable; call once per MoE layer before its first forward.</summary>
     public void RegisterLayer(int layer, int expertCount, Func<ExpertKey, ExpertWeights> resolve)
@@ -160,10 +169,9 @@ public sealed class MoeExpertOffload : IDisposable
     private void SelectAdmissions(List<ExpertKey> misses, List<ExpertKey> into)
     {
         into.Clear();
-        ExpertCacheStats stats = CacheBase.Stats;
         // Free room is whole experts that fit without evicting anything; past that, only a hot miss may displace a resident one.
         long expertBytes = ExpertBytes(misses[0]);
-        long free = stats.BudgetBytes - stats.ResidentBytes;
+        long free = CacheBase.BudgetBytes - CacheBase.ResidentBytes;
         int fills = expertBytes > 0 ? (int)Math.Min(MaxFillsPerLayer, Math.Max(0, free / expertBytes)) : 0;
         int swaps = MaxSwapsPerLayer;
         foreach (ExpertKey key in misses)
@@ -173,7 +181,7 @@ public sealed class MoeExpertOffload : IDisposable
                 into.Add(key);
                 fills--;
             }
-            else if (swaps > 0 && _scores.ScoreOf(key) >= AdmitMinScore)
+            else if (swaps > 0 && (_scores?.ScoreOf(key) ?? 0.0) >= AdmitMinScore)
             {
                 into.Add(key);
                 swaps--;

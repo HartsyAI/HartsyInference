@@ -13,6 +13,53 @@ public sealed record Qwen4Config
     /// <summary>The PLE head count for an n-gram order and heads per order: <c>(ngram_size - 1) * heads_per_ngram</c>.</summary>
     public static int PleHeadsOf(int ngramSize, int headsPerNgram) => (ngramSize - 1) * headsPerNgram;
 
+    /// <summary>Device bytes one token adds to a full-attention layer's cache (<c>Qwen4AttentionCache</c>): an F32 key row and an F32
+    /// value row, each <paramref name="kvHeads"/> × <paramref name="headDim"/>.</summary>
+    public static long AttentionCacheBytesPerToken(long kvHeads, long headDim) => 2 * kvHeads * headDim * sizeof(float);
+
+    /// <summary>The most rows a full-attention layer holds for the indexer while every key is still visible: past this count the selection
+    /// drops a group, the indexer goes live and the waiting rows are freed.</summary>
+    public static int PendingRowsBound(int indexerBudget, int compressRatio) => (indexerBudget / compressRatio + 1) * compressRatio - 1;
+
+    /// <summary>Device bytes one full-attention layer's cache holds when preallocated for <paramref name="contextTokens"/>
+    /// (<c>Qwen4Model.ReservedContextTokens</c>): the K/V rows for the whole context, the F32 hidden rows waiting for the indexer, at
+    /// most <see cref="PendingRowsBound"/> of them; no device indexer keys.</summary>
+    public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio) =>
+        AttentionLayerReserveBytes(contextTokens, kvHeads, headDim, hidden, indexerBudget, compressRatio, indexerHeadDim: 0);
+
+    /// <summary><see cref="AttentionLayerReserveBytes(long, int, int, int, int, int)"/> with the device indexer's keys of the whole context,
+    /// <paramref name="indexerHeadDim"/> wide (the waiting rows and the keys are both held at the moment the indexer goes live).</summary>
+    public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio,
+        int indexerHeadDim) =>
+        contextTokens * AttentionCacheBytesPerToken(kvHeads, headDim) + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio)
+        + IndexerReserveBytes(contextTokens, indexerHeadDim, compressRatio);
+
+    /// <summary>Bytes one Gated DeltaNet layer's carried state holds: its F32 conv history (<c>kernel - 1</c> rows of the conv width) and its
+    /// recurrent state (value heads x value dim x key dim).</summary>
+    public static long DeltaNetStateBytes(int convKernel, int keyHeads, int keyHeadDim, int valueHeads, int valueHeadDim) =>
+        ((long)(convKernel - 1) * DeltaNetConvDim(keyHeads, keyHeadDim, valueHeads,
+            valueHeadDim) + (long)valueHeads * valueHeadDim * keyHeadDim) * sizeof(float);
+
+    /// <summary>The width of a Gated DeltaNet layer's causal conv: its query and key heads and its value heads side by side.</summary>
+    public static int DeltaNetConvDim(int keyHeads, int keyHeadDim, int valueHeads, int valueHeadDim) =>
+        2 * keyHeads * keyHeadDim + valueHeads * valueHeadDim;
+
+    /// <summary><see cref="DeltaNetStateBytes(int, int, int, int, int)"/> of this config's Gated DeltaNet layers.</summary>
+    public long DeltaNetStateBytes() =>
+        DeltaNetStateBytes(LinearConvKernel, LinearNumKeyHeads, LinearKeyHeadDim, LinearNumValueHeads, LinearValueHeadDim);
+
+    /// <summary>The device indexer's share of <see cref="AttentionLayerReserveBytes"/>: an F32 raw key per token and a pooled key per group.</summary>
+    public static long IndexerReserveBytes(long contextTokens, int indexerHeadDim, int compressRatio) =>
+        (contextTokens + contextTokens / Math.Max(1, compressRatio)) * indexerHeadDim * sizeof(float);
+
+    /// <summary>The waiting hidden rows' share of <see cref="AttentionLayerReserveBytes"/>: F32 rows for the context, at most
+    /// <see cref="PendingRowsBound"/>.</summary>
+    public static long PendingReserveBytes(long contextTokens, int hidden, int indexerBudget, int compressRatio) =>
+        Math.Min(contextTokens, PendingRowsBound(indexerBudget, compressRatio)) * hidden * sizeof(float);
+
+    /// <summary>The indexer group size a <c>qwen4exp</c> GGUF declares for its trunk's full-attention layers.</summary>
+    public static int GgufIndexerCompressRatio(ModelAssets.Gguf.GgufMetadata metadata) => Qwen4GgufConfig.CompressRatio(metadata);
+
     /// <summary>The PLE layer's heads. Each writes one table row of <c>PleEmbedDim / PleHeads</c> values into the embedding.</summary>
     public int PleHeads => PleHeadsOf(NgramSize, HeadsPerNgram);
 

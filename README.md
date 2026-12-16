@@ -35,11 +35,38 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
 
+Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
+[audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
 timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
+
+Images cover text-to-image, editing and inpainting across the families in
+[image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`
+runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistilled build; both are under the FLUX Non-Commercial
+License and must not be hosted commercially. `-m flux3` runs FLUX.3 Klein (FLUX Kommunity License: non-commercial, with limited
+commercial use of the outputs) and edits with up to ten `--reference-image` files; `--prompt-upsampler default` first turns a short
+prompt into the full caption the model expects (`hartsy pull flux3-klein-upsampler`, 18.8 GB).
+`-m ideogram4.6-dev` runs Ideogram 4.6 for text-to-image, and for editing with `--reference-image photo.png`. Its weights are gated and
+non-commercial, and serving the model to others needs an agreement with Ideogram.
+
+Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
+subject with a soft alpha channel. There are 20 BiRefNet checkpoints, among them `birefnet-matting`, `birefnet-portrait`,
+`birefnet-hr` (2048 px), the small `birefnet-lite` and the newer `birefnet-v2-dis5k` (DINOv3 License); `rmbg` and `rmbg3` are the
+Bria models. On an RTX 3060 a `birefnet` cutout takes about 0.6 s with the default settings (TF32), close to PyTorch; Vulkan takes
+12 to 22 s, depending on the CPU.
+See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
+
+Text covers chat models and vision-language models from GGUF and safetensors checkpoints. `hartsy text "Why is the sky blue?" -m qwen4exp`
+fetches Qwen4-35B-A3B (Apache-2.0: the official ggml-org Q4_K_M GGUF plus its mmproj) and runs it on CUDA. The catalog files loaded and ran
+on an RTX 3060 and were compared with llama.cpp on one prompt; image questions, the two-card layer split, expert offload to host memory, tool
+calls and the SwarmUI chat ran on the owner's `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` fine-tune of the same model (also Apache-2.0), not on the
+catalog files. Read
+[LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
 
 ## CLI and HTTP
 
@@ -72,11 +99,28 @@ features remain subject to their individual
 `hartsy video --preset h3-splat-orbit --init-image subject.png -m minimax-h3` runs ring 1 of H3-Image-to-Splat: a matted
 360-degree orbit of the subject (frames, `rgba/` mattes, nominal `cameras.json`), not a splat.
 
+## Bernini-R: video and picture editing
+
+Bernini-R (ByteDance, Apache-2.0) generates and edits clips on Wan weights, conditioned by source videos and reference pictures.
+`-m bernini-r-1.3b` is the small build; `-m bernini-r-a14b` is the Wan 2.2 expert pair, which
+fills a 24 GB card at the default size and has not been compared with ByteDance's code. What you pass picks the task:
+
+```
+hartsy video "add a snowman beside the dog" -m bernini-r-1.3b --ref-video dog.mp4
+hartsy video "put the shirt from the picture on the person" -m bernini-r-1.3b --ref-video person.mp4 --ref-image shirt.png
+hartsy video "the statue from image0 sits on the bench from image1" -m bernini-r-1.3b --ref-image statue.png --ref-image bench.png
+hartsy video "delete the bicycle" -m bernini-r-1.3b --init-image street.png --frames 1
+```
+
+An edit takes the size of its source, and its length up to `--frames`. A second `--ref-video` is put into the first. The API takes
+the same fields (`referenceVideos`, `referenceImages`, `initImage`) at `POST /v1/native/video/stream`. Reading a source video needs
+ffmpeg. Status and evidence: [video models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#bernini-r).
+
 ## HairDeck: hair cards from one image
 
 HairDeck (`hairdeck`) turns one character image into a GLB of hair cards, with per-card colours and optional spring-bone
-chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck
-(its BiRefNet-matting preprocessing needs `LeakyRelu`, which the Vulkan backend does not implement). Weights are from
+chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck,
+because none of it has been checked there. Weights are from
 [`hyz317/HairDeck`](https://huggingface.co/hyz317/HairDeck) (Apache-2.0). Output is static (hair cards and chain tubes) or
 rigged (the cards skinned to the spring chains, with head-motion clips). VRM packaging is not implemented.
 

@@ -19,7 +19,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>Model id, optionally with a variant (e.g. acestep:turbo, yue:en-cot).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model: musicgen, audiogen, acestep, yue, yue2, stableaudio, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen.")]
+        [Description("Model: musicgen, audiogen, acestep, yue, yue2, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen.")]
         public string Model { get; init; } = "musicgen";
 
         /// <summary>Optional override to a local checkpoint; every catalog model otherwise self-downloads.</summary>

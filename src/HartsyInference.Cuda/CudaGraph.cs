@@ -46,12 +46,16 @@ public sealed class CudaGraph : IDisposable
     }
 
     /// <summary>Captures the device work issued by <paramref name="recordWork"/> on this graph's stream and instantiates it. The delegate must issue only capturable (asynchronous) work — see the type remarks. Replaces any previously captured graph.</summary>
-    public void Capture(Action recordWork)
+    public void Capture(Action recordWork) => Capture(recordWork, CudaDriverApi.CU_STREAM_CAPTURE_MODE_GLOBAL);
+
+    /// <summary><see cref="Capture(Action)"/> in the driver capture <paramref name="mode"/>
+    /// (<c>CU_STREAM_CAPTURE_MODE_*</c>), which decides whose potentially unsafe calls the capture refuses.</summary>
+    internal void Capture(Action recordWork, int mode)
     {
         if (recordWork is null) throw new ArgumentNullException(nameof(recordWork));
         ThrowIfDisposed();
 
-        CudaDriverApi.cuStreamBeginCapture(_stream, CudaDriverApi.CU_STREAM_CAPTURE_MODE_GLOBAL).ThrowOnError();
+        CudaDriverApi.cuStreamBeginCapture(_stream, mode).ThrowOnError();
         nint graph = 0;
         try
         {

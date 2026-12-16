@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Sampling;
@@ -27,7 +29,10 @@ public sealed class SamplerChain
         _rngState = state == 0 ? DefaultSeed : state;
     }
 
-    /// <summary>Builds the ordered chain (JSON grammar, repetition penalty, temperature, top-k, top-p, min-p), including only the steps active for the given options; the grammar step goes FIRST as a hard structural constraint (though order doesn't actually affect correctness here). <paramref name="tokenizer"/>/<paramref name="vocabSize"/> are required only when <see cref="SamplingOptions.JsonMode"/> or <see cref="SamplingOptions.JsonModeSentinel"/> is set.</summary>
+    /// <summary>Builds the ordered chain (JSON grammar, repetition penalty, presence and frequency penalties, temperature, top-k, top-p,
+    /// min-p), including only the steps active for the given options; the grammar step goes FIRST as a hard structural constraint (though
+    /// order doesn't actually affect correctness here). <paramref name="tokenizer"/>/<paramref name="vocabSize"/> are required only when
+    /// <see cref="SamplingOptions.JsonMode"/> or <see cref="SamplingOptions.JsonModeSentinel"/> is set.</summary>
     /// <remarks>Every caller in this repo builds a fresh chain per generation (<c>TextGenerationPipeline.Generate</c>
     /// calls this once per request) and drives it from one thread only. <see cref="TopPStep"/>/<see cref="TopKStep"/>/
     /// <see cref="MinPStep"/> and this chain's own final-draw scratch buffer rely on that: each is sized once and
@@ -55,7 +60,11 @@ public sealed class SamplerChain
         }
         if (options.RepetitionPenalty != 1.0f)
         {
-            steps.Add(new RepetitionPenaltyStep(options.RepetitionPenalty));
+            steps.Add(new RepetitionPenaltyStep(options.RepetitionPenalty, options.PenaltyLastN));
+        }
+        if (options.PresencePenalty != 0.0f || options.FrequencyPenalty != 0.0f)
+        {
+            steps.Add(new CountPenaltyStep(options.PresencePenalty, options.FrequencyPenalty, options.PenaltyLastN));
         }
         if (options.Temperature != 1.0f && options.Temperature > 0.0f)
         {
@@ -111,30 +120,16 @@ public sealed class SamplerChain
         }
         float[] probs = _drawProbs;
         SamplerMath.Softmax(logits, probs);
-        float sum = 0.0f;
-        for (int i = 0; i < count; i++)
-        {
-            sum += probs[i];
-        }
+        float sum = SamplerMath.SumSequential(probs.AsSpan(0, count));
         if (sum <= 0.0f)
         {
             return Argmax(logits);
         }
         float r = NextFloat() * sum;
-        float acc = 0.0f;
-        int last = -1;
-        for (int i = 0; i < count; i++)
+        int drawn = Draw(probs.AsSpan(0, count), r, out int last);
+        if (drawn >= 0)
         {
-            if (probs[i] <= 0.0f)
-            {
-                continue;
-            }
-            last = i;
-            acc += probs[i];
-            if (r <= acc)
-            {
-                return i;
-            }
+            return drawn;
         }
         // Floating-point drift can leave r just past the accumulated mass; fall back to the last survivor.
         return last >= 0 ? last : Argmax(logits);
@@ -159,11 +154,7 @@ public sealed class SamplerChain
         if (!_greedy)
         {
             SamplerMath.Softmax(logits, probs);
-            float sum = 0.0f;
-            for (int i = 0; i < probs.Length; i++)
-            {
-                sum += probs[i];
-            }
+            float sum = SamplerMath.SumSequential(probs);
             if (sum > 0.0f)
             {
                 return;
@@ -173,19 +164,50 @@ public sealed class SamplerChain
         probs[Argmax(logits)] = 1.0f;
     }
 
-    private static int Argmax(ReadOnlySpan<float> logits)
+    private static int Argmax(ReadOnlySpan<float> logits) => SamplerMath.ArgMax(logits);
+
+    /// <summary>The first index whose running sum reaches <paramref name="r"/>, or -1 with <paramref name="last"/> set to the last positive entry; blocks of zeros add nothing and are skipped.</summary>
+    private static int Draw(ReadOnlySpan<float> probs, float r, out int last)
     {
-        int best = 0;
-        float bestValue = logits[0];
-        for (int i = 1; i < logits.Length; i++)
+        int width = Vector<float>.Count;
+        float acc = 0.0f;
+        last = -1;
+        ReadOnlySpan<Vector<float>> vectors = MemoryMarshal.Cast<float, Vector<float>>(probs);
+        int end = vectors.Length * width;
+        for (int start = 0; start < end; start += width)
         {
-            if (logits[i] > bestValue)
+            if (Vector.LessThanOrEqualAll(vectors[start / width], Vector<float>.Zero))
             {
-                bestValue = logits[i];
-                best = i;
+                continue;
+            }
+            for (int i = start; i < start + width; i++)
+            {
+                if (probs[i] <= 0.0f)
+                {
+                    continue;
+                }
+                last = i;
+                acc += probs[i];
+                if (r <= acc)
+                {
+                    return i;
+                }
             }
         }
-        return best;
+        for (int i = end; i < probs.Length; i++)
+        {
+            if (probs[i] <= 0.0f)
+            {
+                continue;
+            }
+            last = i;
+            acc += probs[i];
+            if (r <= acc)
+            {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private float NextFloat()

@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
@@ -377,6 +380,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 ToolCalls = outcome.ToolCalls,
                 PrefillMilliseconds = outcome.PrefillMilliseconds,
                 DecodeMilliseconds = outcome.DecodeMilliseconds,
+                CachedPromptTokens = outcome.CachedPromptTokens,
                 Reasoning = outcome.Reasoning,
                 TokenScores = outcome.TokenScores,
             };
@@ -403,7 +407,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 [
                     new TextChunk { Kind = TextChunkKind.Result, Text = outcome.Text },
                     new TextChunk { Kind = TextChunkKind.StopReason, Stop = outcome.Stop },
-                    new TextChunk { Kind = TextChunkKind.Usage, Usage = new TextUsage(outcome.PromptTokens, outcome.CompletionTokens) },
+                    new TextChunk { Kind = TextChunkKind.Usage, Usage = outcome.Usage },
                 ];
             },
             cancel);
@@ -448,7 +452,9 @@ public sealed partial class TextService : ITextService, IDisposable
     private async Task<GenOutcome> RunAsync(ModelSpec spec, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         RequireValidRawTokenIds(request);
+        ReplyBudget.RequirePositive(request.MaxTokens);
         ValidateForcedTool(request);
+        ValidatePenalties(request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
         request = request with { TenantId = TenantContext.Resolve(request.TenantId) };
         long diagnosticId = _engine.StartDiagnostics();
@@ -460,10 +466,12 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // Loads the model under the lock and, for a request the scheduler takes, leases the scheduler before the lock is released.
             scheduler = await Task.Run(() => PrepareSlot(slot, deviceKey, spec, request, diagnosticId, cancel), cancel).ConfigureAwait(false);
+            // The loaded model decides what an unset thinking switch means; the text and image routes both render the request filled in here.
+            request = TextSamplingDefaults.WithDefaultThinking(request, TextSamplingDefaults.ArchitectureOf(slot));
             if (scheduler is null)
             {
                 // The pipeline route generates under the lock, as it always has.
-                return await Task.Run(() => RunPipeline(slot, deviceKey, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false);
+                return LogStats(await Task.Run(() => RunPipeline(slot, deviceKey, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false));
             }
         }
         finally
@@ -473,12 +481,25 @@ public sealed partial class TextService : ITextService, IDisposable
         // The scheduled route runs without the slot lock, so concurrent requests join the same batch.
         try
         {
-            return await RunScheduledAsync(scheduler, slot, request, sink, diagnosticId, cancel).ConfigureAwait(false);
+            return LogStats(await RunScheduledAsync(scheduler, slot, request, sink, diagnosticId, cancel).ConfigureAwait(false));
         }
         finally
         {
             slot.ExitLease();
         }
+    }
+
+    /// <summary>Logs one line per finished request: its prompt tokens, time to first token and prompt and decode rates (the figures the
+    /// usage frame and the non-streamed reply carry), or only the token counts on a route that does not time them.</summary>
+    private static GenOutcome LogStats(GenOutcome outcome)
+    {
+        TextUsage usage = outcome.Usage;
+        Logs.Info(usage.PrefillMilliseconds > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens} (cached {usage.CachedPromptTokens}), "
+                + $"ttft_ms {usage.PrefillMilliseconds:F0} (on the model), prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, "
+                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}.")
+            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} (this route does not time its prefill).");
+        return outcome;
     }
 
     /// <summary>Loads the request's model onto <paramref name="slot"/>. Returns the scheduler when the request takes the scheduled route, with a lease on it already taken; null when it takes the pipeline route. Caller holds <see cref="TextDeviceSlot.Lock"/>.</summary>
@@ -516,6 +537,9 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
         GenOutcome outcome = default;
+        // The per-request free releases the model under the device gate, inside the lambda; its collection runs after the lambda has returned,
+        // since a frame that touched the model can still hold it (see UnloadSlot).
+        bool freed = false;
         Action generate = () =>
         {
             // The round gate (when the server sets one) is taken before the device gate, the order scheduled rounds take them in, so the two cannot deadlock.
@@ -523,33 +547,47 @@ public sealed partial class TextService : ITextService, IDisposable
             try
             {
                 ImageData? image = LastImage(request);
-                // The Qwen4 trunk has no image path yet; the text route would drop the image silently, so the request is refused by name.
-                if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture)
-                    throw new NotSupportedException("Qwen4 (qwen4exp) image input is not built yet; the text path refuses images by name.");
+                // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
+                // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
+                if (image is null) slot.Qwen4Tower?.ReleaseIfIdle();
+                // Without its tower the text route would drop the image silently, so the request is refused by name.
+                if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
+                    throw new NotSupportedException(Qwen4NoVisionMessage);
+                if (image is not null && slot.HostReference is Qwen4TextModel)
+                    throw new NotSupportedException(Qwen4HostReferenceNoVisionMessage);
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
                 outcome = slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
-                    : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null)
+                    : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
                     ? RunVision(slot, request, image, sink, cancel)
                     : RunText(slot, request, sink, diagnosticId, cancel);
             }
             finally
             {
-                // UnloadSlot throws while scheduled requests hold leases. None can here: this method drained them above, and none start while the caller holds the slot lock.
+                // ReleaseSlotModel throws while scheduled requests hold leases. None can here: this method drained them above, and none start while
+                // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
-                    UnloadSlot(slot);
+                    freed = ReleaseSlotModel(slot);
             }
         };
         // With continuous batching on, the API does not queue text requests itself, so a pipeline request takes the engine's pipeline gate here: the same
         // server-wide queue that image work and the scheduled rounds use.
         // Blocking is safe: RunAsync runs this method on a thread-pool worker (Task.Run) with no synchronization context for the gate's continuation to need.
-        if (EngineKnobs.ContinuousBatching.Value && _engine.PipelineGate is { } pipelineGate)
-            pipelineGate(generate).GetAwaiter().GetResult();
-        else
-            generate();
+        try
+        {
+            if (EngineKnobs.ContinuousBatching.Value && _engine.PipelineGate is { } pipelineGate)
+                pipelineGate(generate).GetAwaiter().GetResult();
+            else
+                generate();
+        }
+        finally
+        {
+            // Aggressive, as an explicit unload: the next request reloads the whole model anyway.
+            if (freed) CollectReleased(reclaim: true);
+        }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
     }
@@ -740,6 +778,113 @@ public sealed partial class TextService : ITextService, IDisposable
         return (offloaded, expertBudgets);
     }
 
+    /// <summary>Device bytes the plan keeps back from every stage's budget: the checkpoint's own sizes undercount what a load uploads (a packed
+    /// matrix the trunk widens, the backend's scratch), so a stage that only just fits would be refused at placement instead of caching.</summary>
+    private const long Qwen4PlanSlackBytes = 512L << 20;
+
+    /// <summary>The device bytes of a qwen4exp checkpoint, split into each layer's dense weights, each layer's routed experts and lm_head. Skips what never
+    /// goes to a device (the token embedding, read by row, and the per-layer table). The gated-residual tensors (<c>hc_*</c>, <c>output_hc_*</c>) are
+    /// counted at F32, the width the trunk widens them to before they upload; <c>output_hc_*</c> belongs to the last stage with lm_head.</summary>
+    internal static (long[] Dense, long[] Expert, long Head) Qwen4ByteSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers)
+    {
+        long[] dense = new long[layers], expert = new long[layers];
+        long head = 0;
+        foreach (GgufTensorDescriptor d in descriptors)
+        {
+            if (d.Name is "token_embd.weight" or "per_layer_token_embd.weight") continue;
+            bool gatedResidual = d.Name.StartsWith("output_hc_", StringComparison.Ordinal) || d.Name.Contains(".hc_", StringComparison.Ordinal);
+            long bytes = Tensor.ComputeByteSize(d.Shape, gatedResidual ? DType.F32 : d.DType);
+            if (d.Name == "output.weight" || d.Name.StartsWith("output_hc_", StringComparison.Ordinal))
+            {
+                head += bytes;
+                continue;
+            }
+            if (!d.Name.StartsWith("blk.", StringComparison.Ordinal)) continue;
+            int dot = d.Name.IndexOf('.', 4);
+            if (dot > 4 && int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
+            {
+                // The stacked routed experts (ffn_*_exps) are the spillable part; everything else in the layer is dense.
+                if (d.Name.Contains("_exps.", StringComparison.Ordinal)) expert[layer] += bytes;
+                else dense[layer] += bytes;
+            }
+        }
+        return (dense, expert, head);
+    }
+
+    /// <summary>Device bytes one qwen4exp full-attention layer preallocates for <paramref name="contextTokens"/>
+    /// (<see cref="Qwen4Config.AttentionLayerReserveBytes"/>), read from the GGUF header.</summary>
+    internal static long Qwen4AttentionReserveBytes(GgufMetadata m, int contextTokens)
+    {
+        string arch = Qwen4GgufArchitecture;
+        return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"),
+            m.GetInteger($"{arch}.attention.key_length"), m.GetInteger($"{arch}.embedding_length"),
+            m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m), m.GetInteger($"{arch}.attention.indexer.key_length"));
+    }
+
+    /// <summary>Device bytes one qwen4exp Gated DeltaNet layer holds for the conversation marks a follow-up turn goes back to
+    /// (<c>Qwen4Model.MarksKept</c> copies of its state, <see cref="Qwen4Config.DeltaNetStateBytes"/>), read from the GGUF header.</summary>
+    internal static long Qwen4StateMarkBytes(GgufMetadata m)
+    {
+        string arch = Qwen4GgufArchitecture;
+        int valueHeads = (int)m.GetInteger($"{arch}.ssm.time_step_rank"), inner = (int)m.GetInteger($"{arch}.ssm.inner_size");
+        int keyDim = (int)m.GetInteger($"{arch}.ssm.state_size"), keyHeads = (int)m.GetInteger($"{arch}.ssm.group_count");
+        return Qwen4Model.MarksKept * Qwen4Config.DeltaNetStateBytes((int)m.GetInteger($"{arch}.ssm.conv_kernel"), keyHeads, keyDim,
+            valueHeads, inner / Math.Max(1, valueHeads));
+    }
+
+    /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
+    /// projection), <paramref name="linearBytesPerLayer"/> for a Gated DeltaNet layer (its conversation marks).</summary>
+    internal static long[] Qwen4KvSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers, long kvBytesPerLayer, long linearBytesPerLayer = 0)
+    {
+        long[] kv = new long[layers];
+        Array.Fill(kv, linearBytesPerLayer);
+        foreach (GgufTensorDescriptor d in descriptors)
+        {
+            if (!TextPlacementDemandReader.IsQwen4AttentionKey(d.Name)) continue;
+            int dot = d.Name.IndexOf('.', 4);
+            if (int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
+                kv[layer] = kvBytesPerLayer;
+        }
+        return kv;
+    }
+
+    /// <summary>Decides every stage's routed experts from that stage's own budget: the layer ranges, which stages cache their experts
+    /// (<see cref="PlanQwen4ExpertOffload"/>), and each such stage's cache budget. A split whose every stage fits all its weights keeps all experts resident;
+    /// otherwise the dense weights decide the ranges and each stage keeps its experts resident when they fit the room after its dense share, else caches them.
+    /// Pure: budgets and the checkpoint's byte split are the inputs. Refuses, naming the stage, when even a stage's dense weights do not fit.</summary>
+    internal static (IReadOnlyList<LlmStagePlan> Plan, bool[] Offloaded, long[] ExpertBudgets) PlanQwen4Residency(IReadOnlyList<string> devices,
+        IReadOnlyList<long> budgetBytes, IReadOnlyList<long> perLayerDense, IReadOnlyList<long> perLayerExpert, long headBytes)
+    {
+        long[] usable = [.. budgetBytes.Select(static b => b <= 0 ? 0 : Math.Max(1, b - Qwen4PlanSlackBytes))];
+        long[] perLayerTotal = [.. perLayerDense.Select((d, i) => d + perLayerExpert[i])];
+        try
+        {
+            return (PlanQwen4Split(devices, usable, perLayerTotal, headBytes), new bool[devices.Count], new long[devices.Count]);
+        }
+        catch (NotSupportedException)
+        {
+            // The dense weights alone decide the ranges then; each stage's expert bytes are what its leftover room cannot hold.
+            IReadOnlyList<LlmStagePlan> plan = PlanQwen4Split(devices, usable, perLayerDense, headBytes);
+            (bool[] offloaded, long[] expertBudgets) = PlanQwen4ExpertOffload(plan, usable, perLayerDense, perLayerExpert, headBytes);
+            return (plan, offloaded, expertBudgets);
+        }
+    }
+
+    /// <summary>The split plan of the qwen4exp checkpoint whose header is <paramref name="header"/> over <paramref name="devices"/>: each layer's
+    /// dense, attention-cache and expert bytes from the header, lm_head on the last stage, then <see cref="PlanQwen4Residency"/>. Reads nothing
+    /// but the header, so a sidecar mmproj beside the model changes nothing here (the image tower loads on the first image).</summary>
+    internal static (IReadOnlyList<LlmStagePlan> Plan, bool[] Offloaded, long[] ExpertBudgets, long[] PerLayerDense, long[] PerLayerExpert,
+        long HeadBytes) PlanQwen4SplitFor(GgufLoader header, int layers, IReadOnlyList<string> devices, IReadOnlyList<long> budgets, int contextTokens)
+    {
+        (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens),
+            Qwen4StateMarkBytes(header.Metadata));
+        long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
+        (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] expertBudgets) =
+            PlanQwen4Residency(devices, budgets, perLayerResident, perLayerExpert, headBytes);
+        return (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes);
+    }
+
     /// <summary>Architectures that load on one device only: the state-space models without a layer split and the looped decoders,
     /// neither of which has a layer-split or tensor-parallel path. <c>qwen4exp</c> is an SSM architecture but splits its layers
     /// (<see cref="SsmLanguageModel.SupportsLayerSplit"/>), so it is not single-device-only.</summary>
@@ -779,15 +924,17 @@ public sealed partial class TextService : ITextService, IDisposable
         RetainedSequence? reuse = PrefixCacheScope.TryKey(slot, request, out string? scopedKey)
             ? (slot.PrefixCache ??= NewPrefixCacheStore()).Checkout(scopedKey) ?? new RetainedSequence()
             : null;
+        // A recurrent model that keeps its own last conversation (Qwen4) reuses it under the request's scope instead of the store.
+        string? ssmKey = slot.SsmPipeline is not null && PrefixCacheScope.TrySsmKey(slot, request, out string? scoped) ? scoped : null;
         GenerationResult result;
         try
         {
-            result = slot.SsmPipeline is not null ? slot.SsmPipeline.Generate(run.Request, run.OnToken, run.Generation)
+            result = slot.SsmPipeline is not null ? slot.SsmPipeline.Generate(run.Request, ssmKey, run.OnToken, run.Generation)
                 : slot.Pipeline!.Generate(run.Request, reuse, run.OnToken, run.Generation);
         }
-        catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
-            return run.FilterStopOutcome();
+            return run.HaltedOutcome(null);
         }
         finally
         {
@@ -810,9 +957,9 @@ public sealed partial class TextService : ITextService, IDisposable
             GenerationResult result = await scheduler.SubmitAsync(run.Request, run.OnToken, run.Generation).ConfigureAwait(false);
             outcome = run.Finish(result);
         }
-        catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
-            outcome = run.FilterStopOutcome();
+            outcome = run.HaltedOutcome(null);
         }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
@@ -831,15 +978,12 @@ public sealed partial class TextService : ITextService, IDisposable
             : slot.TpCheckpoint is not null ? slot.TpCheckpoint.Template : slot.Model!.Template;
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
-        GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt);
+        GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
+        Logs.Info($"[TextService] Sampling: {DescribeSampling(genRequest.Sampling)}");
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
-        // Muse Spark frames every reply in message headers with a reasoning channel, so its parser runs even without a stream.
-        bool museSpark = !rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer);
-        // A model whose tokenizer_config names its reply markers is parsed on them by token id, whatever the markers are called.
-        bool controlTokens = !rawCompletion && genRequest.EffectiveMessages() is not null && ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer);
-        bool structured = (!rawCompletion && template is ChatTemplateEncoderAdapter) || museSpark || controlTokens;
+        bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
         ITextStreamFilter? filter = _engine.CreateTextStreamFilter(new TextStreamFilterContext
         {
             Request = request,
@@ -854,9 +998,11 @@ public sealed partial class TextService : ITextService, IDisposable
         });
         IReadOnlySet<int>? literalIds = ResolveLiteralIds(filter, tokenizer);
         // A filter stops generation through its own linked source so the stop maps to ToolCall, not Cancelled.
-        CancellationTokenSource? stopSource = filter is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        // A stop string uses the same source: its match ends decoding before the next token.
+        IReadOnlyList<string> stopStrings = StopStrings(request);
+        CancellationTokenSource? stopSource = filter is null && stopStrings.Count == 0 ? null : CancellationTokenSource.CreateLinkedTokenSource(cancel);
         GenerationRequestWiring run = new() { Request = genRequest, Generation = stopSource?.Token ?? cancel, StopSource = stopSource, ForcedToolName = request.ForceToolId };
-        if (diagnosticId != 0 || filter is not null)
+        if (diagnosticId != 0 || filter is not null || stopStrings.Count > 0)
         {
             run.Request = genRequest with { OnPrefillCompleted = count =>
             {
@@ -864,18 +1010,20 @@ public sealed partial class TextService : ITextService, IDisposable
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.PrefillCompleted, count);
             } };
         }
+        if (filter is not null || stopStrings.Count > 0)
+        {
+            // The route ends a halted reply as at a stop token, so its outcome keeps the timings, cached tokens and scores (see Finish).
+            run.Request = run.Request with { Halted = () => run.Halted };
+        }
         if (scheduled && sink is { } emitStatus)
         {
             // A request that waits behind others says where it stands, as a status chunk.
             run.Request = run.Request with { OnQueued = position => emitStatus(new TextChunk { Kind = TextChunkKind.Status, Status = new TextStatus("queued", position) }) };
         }
-        // A structured parser also runs without a stream when the request offers tools: its tool calls are the only way a non-streaming reply can end on a call.
-        bool structuredTools = structured && request.Tools is { Count: > 0 };
-        // A prompt that ends inside a think block needs the parser without a stream too, or the reasoning would come back merged into the answer.
-        int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, run.Request, request, rawCompletion);
-        if (sink is not null || filter is not null || structuredTools || museSpark || controlTokens || reasoningClose is not null)
+        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null || stopStrings.Count > 0, literalIds);
+        if (parser is not null)
         {
-            run.Parser = CreateParser(template, tokenizer, run.Request, request, rawCompletion, literalIds, reasoningClose);
+            run.Parser = parser;
             Action<TextChunk> chunkSink = sink ?? (_ => { });
             if (filter is not null)
             {
@@ -884,6 +1032,11 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             run.Translator = new ParsedEventTranslator(chunkSink, requestId);
             run.Emit = run.Translator.Handle;
+            if (stopStrings.Count > 0)
+            {
+                run.Stops = new StopSequenceGate(stopStrings, run.Translator.Handle, stopSource!.Cancel);
+                run.Emit = run.Stops.Handle;
+            }
             run.OnToken = id =>
             {
                 if (run.Generation.IsCancellationRequested)
@@ -894,8 +1047,6 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.TokenGenerated, ++run.Count);
                 run.Parser!.Push(id, run.Emit!);
-                // A filter stop takes effect on this token, before the next decode step runs.
-                if (!scheduled && run.FilterSink is { Stopped: true }) run.Generation.ThrowIfCancellationRequested();
             };
         }
         else if (diagnosticId != 0)
@@ -905,6 +1056,17 @@ public sealed partial class TextService : ITextService, IDisposable
         return run;
     }
 
+    /// <summary>The request's non-empty stop strings.</summary>
+    internal static IReadOnlyList<string> StopStrings(TextRequest request) => request.StopSequences is { Count: > 0 } stops ? [.. stops.Where(static s => s.Length > 0)] : [];
+
+    /// <summary>Refuses stop strings on a route that does not search for them, by name, instead of generating past them.</summary>
+    /// <exception cref="NotSupportedException">The request has stop strings.</exception>
+    internal static void RequireNoStopStrings(TextRequest request, string route)
+    {
+        if (StopStrings(request).Count > 0)
+            throw new NotSupportedException($"Stop strings are not supported on {route} yet; remove 'stop'.");
+    }
+
     /// <summary>One text request's wiring, shared by the pipeline and scheduler routes (see <see cref="BeginText"/>). Disposes its filter's linked cancellation source.</summary>
     private sealed class GenerationRequestWiring : IDisposable
     {
@@ -912,7 +1074,11 @@ public sealed partial class TextService : ITextService, IDisposable
         public CancellationToken Generation { get; init; }
         public CancellationTokenSource? StopSource { get; init; }
         public TextFilterSink? FilterSink { get; set; }
+        public StopSequenceGate? Stops { get; set; }
         public ParsedEventTranslator? Translator { get; set; }
+
+        /// <summary>True once the filter or a stop string has ended the reply.</summary>
+        public bool Halted => FilterSink is { Stopped: true } || Stops is { Matched: true };
         public IOutputParser? Parser { get; set; }
         public Action<ParsedEvent>? Emit { get; set; }
         public Action<int>? OnToken { get; set; }
@@ -925,8 +1091,10 @@ public sealed partial class TextService : ITextService, IDisposable
         /// <summary>The outcome of a completed request: the parser is flushed, then the filter's text and any tool call replace the raw decode when a filter is present.</summary>
         public GenOutcome Finish(GenerationResult result)
         {
+            if (Halted) return HaltedOutcome(result);
             if (Parser is not null) Parser.Finish(Emit!);
-            StopReason stop = result.StoppedOnStopToken ? StopReason.Stop : StopReason.Length;
+            Stops?.Flush();
+            StopReason stop = result.StoppedOnStopToken || Stops is { Matched: true } ? StopReason.Stop : StopReason.Length;
             // End drains calls the filter still queues, so the call list is read after it.
             FilterSink?.End();
             // Calls from the filter, else from a structured parser (DeepSeek-V4.1): either one ends the turn as a tool call.
@@ -936,27 +1104,55 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
             if (FilterSink is null)
             {
-                return new GenOutcome(FinalText(Parser, calls.Count, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
-                    result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
+                return new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
+                    result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
+                    { CachedPromptTokens = result.ReusedPromptTokens };
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
-                result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
+                result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
+                { CachedPromptTokens = result.ReusedPromptTokens };
         }
 
-        /// <summary>The outcome of a request the filter stopped: ToolCall only when a call was completed; a bare filter stop is a natural end of the turn.</summary>
-        public GenOutcome FilterStopOutcome()
+        /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
+        /// The parser is not flushed, so nothing after the stop is reported. <paramref name="result"/> is the route's own result, whose timings, cached tokens
+        /// and scores it keeps; null from a route that ended the reply by cancelling it, which reports none of them.</summary>
+        public GenOutcome HaltedOutcome(GenerationResult? result)
         {
-            IReadOnlyList<NativeToolCall> calls = FilterSink!.ToolCalls;
+            IReadOnlyList<NativeToolCall> calls = FilterSink?.ToolCalls ?? Translator?.Calls ?? Array.Empty<NativeToolCall>();
+            if (ForcedToolName is { Length: > 0 } forced) calls = calls.Where(c => c.Name == forced).ToList();
             StopReason stop = calls.Count == 0 ? StopReason.Stop : StopReason.ToolCall;
-            return new GenOutcome(FilterSink.Text, stop, PromptTokens, Count, calls, Reasoning: Parser?.Result.Reasoning ?? "");
+            return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, result?.PromptTokens ?? PromptTokens, result?.TokenIds.Count ?? Count, calls,
+                result?.PrefillMilliseconds ?? 0, result?.DecodeMilliseconds ?? 0, Parser?.Result.Reasoning ?? "", ToLogProbs(result?.TokenScores))
+                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0 };
         }
 
         public void Dispose() => StopSource?.Dispose();
     }
 
-    /// <summary>The terminal text of a request without a filter. A structured parser's content is the visible text once it has reported calls (the raw decode still holds the markup); the passthrough parser's content is exactly what streamed, including the special literals it was asked to show (reasoning tags), which the raw decode skips. A Muse Spark parser's content is always the visible text, since its raw decode also holds the message headers and the reasoning.</summary>
-    internal static string FinalText(IOutputParser? parser, int callCount, string decoded)
-        => parser is PassthroughOutputParser or MuseSparkOutputParser or ControlTokenOutputParser || (parser is not null && callCount > 0) ? parser.Result.Content : decoded;
+    /// <summary>The terminal text of a request without a filter: the parser's content, which is what streamed and holds no reasoning or call markup; the raw decode only when no parser ran.</summary>
+    internal static string FinalText(IOutputParser? parser, string decoded) => parser is null ? decoded : parser.Result.Content;
+
+    /// <summary>The parser a request's tokens go through, or null when the raw decode is the answer. A structured parser always runs, streamed or not:
+    /// it is what splits reasoning from the answer (a prompt that ends inside a think block starts the reply in reasoning) and what reports tool calls.
+    /// A plain template runs the passthrough parser for a stream, or without one when its prompt ends inside a think block.</summary>
+    internal static IOutputParser? ParserFor(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest, TextRequest request,
+        bool rawCompletion, bool streamed, IReadOnlySet<int>? literalIds)
+    {
+        bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
+        int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, genRequest, request, rawCompletion);
+        if (!streamed && !structured && reasoningClose is null) return null;
+        return CreateParser(template, tokenizer, genRequest, request, rawCompletion, literalIds, reasoningClose);
+    }
+
+    /// <summary>True when the template's replies have a structured parser: an encoder's own format, Muse Spark's message headers, or the control
+    /// tokens a model's <c>tokenizer_config.json</c> names. A raw completion has none.</summary>
+    private static bool HasStructuredParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest, bool rawCompletion)
+    {
+        if (rawCompletion) return false;
+        if (template is ChatTemplateEncoderAdapter) return true;
+        return genRequest.EffectiveMessages() is not null
+            && (MuseSparkOutputParser.Handles(template, tokenizer) || ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer));
+    }
 
     /// <summary>The structured parser when the model's template exposes one, else the passthrough that keeps plain-decode streaming.</summary>
     private static IOutputParser CreateParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest,
@@ -978,9 +1174,10 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             try
             {
-                return adapter.CreateParser(tokenizer, messages, request.EnableThinking, genRequest.Tools);
+                return adapter.CreateParser(tokenizer, messages, request.EnableThinking, genRequest.Tools, request.ReasoningEffort);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // With tools offered, plain text would drop every call the model makes: the failure stands instead.
+            catch (Exception ex) when (ex is not OperationCanceledException && genRequest.Tools is not { Count: > 0 })
             {
                 Logs.Warning($"Structured output parser unavailable, streaming plain text: {ex.Message}");
             }
@@ -1036,9 +1233,11 @@ public sealed partial class TextService : ITextService, IDisposable
     private static GenOutcome RunVision(TextDeviceSlot slot, TextRequest request, ImageData image, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (slot.SsmModel?.Model is not Qwen4SsmModel || slot.Qwen4Tower is null)
+            RequireNoStopStrings(request, "this model's image route");
         string question = VisionQuestion(request);
         SamplingOptions sampling = BuildVisionSampling(request);
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         VisionGeneration gen;
         bool reasoningOpen = false;   // only the SSM template path can open a reasoning block the answer is split on
         if (slot.MllamaVision is not null)
@@ -1046,6 +1245,33 @@ public sealed partial class TextService : ITextService, IDisposable
             using Tensor px = VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height,
                 slot.MllamaVision.ImageSize, MllamaMean, MllamaStd);
             gen = new MllamaGenerator(slot.Model!, slot.MllamaVision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
+        }
+        else if (slot.SsmModel?.Model is Qwen4SsmModel qwen4 && slot.Qwen4Tower is { } tower)
+        {
+            // The tower loads and is placed here, on the first image. Single-threaded by construction: this runs inside RunPipeline, under
+            // slot.Lock (taken in RunAsync, TextService.cs:457) and the device gate, the same lock every generation on the slot holds.
+            IReadOnlyList<ChatMessage> messages = Qwen4VisionMessages(request);
+            // The tower runs before the generator, so its time is added to the generator's prefill: the image's encoding is part of it.
+            long encodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
+            double encodeMs = System.Diagnostics.Stopwatch.GetElapsedTime(encodeStarted).TotalMilliseconds;
+            // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
+            ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
+            IReadOnlyList<string> stopStrings = StopStrings(request);
+            StopSequenceGate? gate = stopStrings.Count > 0 ? new StopSequenceGate(stopStrings, translator.Handle) : null;
+            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
+                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen,
+                    ToToolSpecs(request.Tools), gate is null ? translator.Handle : gate.Handle, gate is null ? null : () => gate.Matched, cancel);
+            gen = gen with { PrefillMilliseconds = encodeMs + gen.PrefillMilliseconds };
+            if (gate is not null)
+            {
+                gate.Flush();
+                gen = gen with { Text = gate.Text };
+            }
+            // A call the reply made ends the turn as a tool call, as on the text route; a forced tool keeps only its own calls.
+            IReadOnlyList<NativeToolCall> calls = request.ForceToolId is { Length: > 0 } forced ? [.. translator.Calls.Where(c => c.Name == forced)] : translator.Calls;
+            GenOutcome parsed = VisionOutcome(gen, reasoningOpen, sink);
+            return calls.Count == 0 ? parsed : parsed with { ToolCalls = calls, Stop = StopReason.ToolCall };
         }
         else if (slot.SsmModel is not null)
         {
@@ -1073,12 +1299,23 @@ public sealed partial class TextService : ITextService, IDisposable
                 : VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd);
             gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
         }
+        return VisionOutcome(gen, reasoningOpen, sink);
+    }
+
+    /// <summary>The turn's outcome for a finished vision generation: the reply split into reasoning and content (<see cref="SplitVisionReasoning"/>),
+    /// the reasoning in <see cref="GenOutcome.Reasoning"/> for a non-streamed caller and as a reasoning chunk, then the content chunk, for a streamed one.
+    /// Completion tokens are everything generated, reasoning included. The generator's prefill and decode times carry over, so the usage reports rates.</summary>
+    internal static GenOutcome VisionOutcome(VisionGeneration gen, bool reasoningOpen, Action<TextChunk>? sink)
+    {
+        // A generator that parsed its reply streamed it as it decoded; the split and the chunks below are for the ones that return raw text.
+        if (gen.Reasoning is { } parsed)
+            return new GenOutcome(gen.Text, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens,
+                PrefillMilliseconds: gen.PrefillMilliseconds, DecodeMilliseconds: gen.DecodeMilliseconds, Reasoning: parsed);
         (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
         if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
-        // Completion tokens are everything generated, reasoning included (counted from the text the model produced, not the answer).
-        int completion = (slot.SsmModel is not null ? slot.SsmModel.Tokenizer : slot.Looped is not null ? slot.Looped.Tokenizer : slot.Model!.Tokenizer).EncodeOrdinary(gen.Text).Length;
-        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), 0, completion);
+        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens,
+            PrefillMilliseconds: gen.PrefillMilliseconds, DecodeMilliseconds: gen.DecodeMilliseconds, Reasoning: reasoning);
     }
 
     /// <summary>Maps a vision generator's stop flag to the turn's stop reason: a stop token is a natural stop, a spent token budget is a length stop.</summary>
@@ -1129,7 +1366,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool ergoCheckpoint = HfTextDirectoryLoader.IsErgo(checkpoint);
         bool slotOccupied = slot.LoadedPath is not null;
         ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
-        UnloadSlot(slot);
+        UnloadSlot(slot, reclaim: true);
         if (ergoCheckpoint && ergoPlan is null) ergoPlan = PlanErgo(deviceKey, checkpoint);
         if (ergoPlan is not null)
         {
@@ -1282,98 +1519,77 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Loads a qwen4exp GGUF across <paramref name="shardDevices"/>. The engine reads the layer count and each layer's bytes from the header —
-    /// dense and routed-expert bytes apart — charges lm_head to the last stage, takes each device's budget from its free memory, and plans the ranges
-    /// (<see cref="PlanQwen4Split"/>). When every stage's weights fit, the trunk loads with all of them resident. When they do not, the split keeps
-    /// each stage's dense weights resident and attaches one <see cref="MoeExpertOffload"/> per stage whose routed experts do not fit: the experts fill
-    /// the VRAM the dense weights leave, the rest run on the host from the mapped checkpoint (page cache, so host RAM first, then storage).</summary>
-    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices)
+    /// dense and routed-expert bytes apart — charges lm_head to the last stage, takes each device's budget from its backend's free memory, and plans the
+    /// ranges and every stage's experts from that stage's own budget (<see cref="PlanQwen4Residency"/>). A stage whose weights all fit uploads them,
+    /// routed experts grouped per projection, during the load and keeps them for the model's lifetime. A stage whose experts do not fit keeps its dense
+    /// weights resident and attaches one <see cref="MoeExpertOffload"/> sized from its budget: the experts fill the VRAM the dense weights leave, the rest
+    /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
+    /// keeps room for its full-attention layers' caches, which every new sequence preallocates for <paramref name="contextTokens"/>.</summary>
+    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens)
     {
         DisposeStageBackends(slot);
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
-        int layers = header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.block_count");
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
+        int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
-        long[] perLayerDense = new long[layers], perLayerExpert = new long[layers];
-        long headBytes = 0;
-        foreach (GgufTensorDescriptor d in header.Descriptors.Values)
-        {
-            // Host-side tensors take no device budget: the token embedding and the per-layer table stay packed on the host,
-            // and the output_hc_* mixer weights widen to small F32 host arrays. lm_head (output.weight) is the only
-            // non-layer device weight; it is charged to the last stage.
-            if (d.Name is "token_embd.weight" or "per_layer_token_embd.weight") continue;
-            long bytes = Tensor.ComputeByteSize(d.Shape, d.DType);
-            if (d.Name == "output.weight")
-            {
-                headBytes += bytes;
-                continue;
-            }
-            if (!d.Name.StartsWith("blk.", StringComparison.Ordinal)) continue;
-            int dot = d.Name.IndexOf('.', 4);
-            if (dot > 4 && int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
-            {
-                // The stacked routed experts (ffn_*_exps) are the spillable part; everything else in the layer is dense.
-                if (d.Name.Contains("_exps.", StringComparison.Ordinal)) perLayerExpert[layer] += bytes;
-                else perLayerDense[layer] += bytes;
-            }
-        }
-        long[] perLayerTotal = new long[layers];
-        for (int i = 0; i < layers; i++) perLayerTotal[i] = perLayerDense[i] + perLayerExpert[i];
-        IReadOnlyList<long> budgets = BudgetsFor(shardDevices);
-
-        // Every weight resident first; only when a stage would not fit do the routed experts spill to the expert caches.
+        // The budgets come from live backends, so a context's own memory is already out of the free figure the plan reads.
+        List<IBackend> backends = new(shardDevices.Length);
         IReadOnlyList<LlmStagePlan> plan;
-        bool expertsOffloaded = false;
+        bool[] offloaded;
+        long[] expertBudgets, budgets, perLayerDense, perLayerExpert;
+        long headBytes;
         try
         {
-            plan = PlanQwen4Split(shardDevices, budgets, perLayerTotal, headBytes);
-        }
-        catch (NotSupportedException)
-        {
-            // The dense weights alone decide the layer ranges then; each stage's expert bytes are what its leftover room cannot hold.
-            plan = PlanQwen4Split(shardDevices, budgets, perLayerDense, headBytes);
-            expertsOffloaded = true;
-        }
-
-        // A stage offloads when its routed experts exceed the room its budget leaves after the dense weights and lm_head.
-        (bool[] offloaded, long[] expertBudgets) = expertsOffloaded
-            ? PlanQwen4ExpertOffload(plan, budgets, perLayerDense, perLayerExpert, headBytes)
-            : (new bool[plan.Count], new long[plan.Count]);
-        expertsOffloaded = expertsOffloaded && offloaded.Any(static b => b);
-
-        if (expertsOffloaded)
-        {
-            // Fail before any backend exists: the planner's route refuses this combination, and an explicit device
-            // list must not discover it at the first host miss, after a multi-GB load across every card.
-            string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
-                header.Descriptors.Values.Where(static d => d.Name.Contains("_exps.", StringComparison.Ordinal)).Select(static d => d.DType),
-                header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length"),
-                header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.expert_feed_forward_length"));
-            if (hostReason is not null)
-                throw new NotSupportedException($"Qwen4 expert offload on '{path}': {hostReason}");
-            for (int s = 0; s < plan.Count; s++)
+            foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
+            budgets = BudgetsFor(backends);
+            (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = PlanQwen4SplitFor(header, layers, shardDevices, budgets, contextTokens);
+            if (offloaded.Any(static b => b))
             {
-                if (offloaded[s] && !string.Equals(BackendFactory.Kind(plan[s].Device), "cuda", StringComparison.Ordinal))
-                    throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {plan[s].Device} is "
-                        + $"{BackendFactory.Kind(plan[s].Device)}. The offload caches experts on the device and runs misses on the host.");
+                // Fail before any weight is read: the planner's route refuses this combination, and an explicit device
+                // list must not discover it at the first host miss, after a multi-GB load across every card.
+                string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
+                    header.Descriptors.Values.Where(static d => d.Name.Contains("_exps.", StringComparison.Ordinal)).Select(static d => d.DType),
+                    header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length"),
+                    header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.expert_feed_forward_length"));
+                if (hostReason is not null)
+                    throw new NotSupportedException($"Qwen4 expert offload on '{path}': {hostReason}");
+                for (int s = 0; s < plan.Count; s++)
+                {
+                    if (offloaded[s] && backends[s] is not CudaBackend)
+                        throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {plan[s].Device} is "
+                            + $"{BackendFactory.Kind(plan[s].Device)}. The offload caches experts on the device and runs misses on the host.");
+                }
             }
         }
+        catch
+        {
+            foreach (IBackend backend in backends) backend.Dispose();
+            throw;
+        }
+        bool expertsOffloaded = offloaded.Any(static b => b);
 
         List<LlmStage> stages = new(plan.Count);
-        foreach (LlmStagePlan stagePlan in plan)
-            stages.Add(new LlmStage(CreateBackendFor(stagePlan.Device), stagePlan.StartLayer, stagePlan.EndLayer));
+        for (int s = 0; s < plan.Count; s++) stages.Add(new LlmStage(backends[s], plan[s].StartLayer, plan[s].EndLayer));
         LlmPlacement placement = new([.. stages]);
         slot.Placement = placement;
         slot.Backend = placement.LastBackend;
         slot.ExtraStageBackends = [.. stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
-        Qwen4LoadOptions options = new() { ResidentWeights = true, OffloadedStages = expertsOffloaded ? offloaded : null };
+        // PreloadExperts uploads each resident stage's weights now, the experts grouped per projection so the MoE layers route on the device.
+        Qwen4LoadOptions options = new()
+        {
+            ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null,
+            ReservedContextTokens = contextTokens, ContextSetByUser = ContextSetByUser,
+        };
         try
         {
             SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, placement, options);
             slot.SsmModel = ssm;
+            Logs.Info($"[TextService] {((Qwen4SsmModel)ssm.Model).Trunk.DescribeContextReserve()}");
             slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
 
+            MoeExpertOffload?[] stageOffloads = new MoeExpertOffload?[plan.Count];
             if (expertsOffloaded)
             {
                 Qwen4Model trunk = ((Qwen4SsmModel)ssm.Model).Trunk;
@@ -1382,25 +1598,21 @@ public sealed partial class TextService : ITextService, IDisposable
                     if (!offloaded[s]) continue;
                     LlmStagePlan stagePlan = plan[s];
                     LlmStage stage = stages[s];
-                    if (stage.Backend is not CudaBackend)
-                        throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {stagePlan.Device} is {stage.Backend.Device}.");
                     if (expertBudgets[s] < TextPlacementPlanner.MinExpertBudgetBytes)
                         Logs.Warning($"[TextService] Qwen4 stage {stagePlan.Device} expert cache is {expertBudgets[s] >> 20} MB, under the "
                             + $"{TextPlacementPlanner.MinExpertBudgetBytes >> 20} MB floor; cache misses all run on the host.");
-                    long denseGb = DenseStageBytes(plan, perLayerDense, headBytes, s) >> 30;
-                    Logs.Info($"[TextService] Qwen4 stage {stagePlan.Device} layers [{stagePlan.StartLayer},{stagePlan.EndLayer}): "
-                        + $"{denseGb} GB dense resident.");
-                    slot.ExpertOffloads.Add(ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
+                    stageOffloads[s] = ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
                         trunk.EnumerateStageDenseGroups(stagePlan.StartLayer, stagePlan.EndLayer, s == plan.Count - 1),
-                        Math.Max(HostOnlyExpertCacheBytes, expertBudgets[s]), stagePlan.StartLayer, stagePlan.EndLayer,
-                        $"[TextService] Qwen4 stage {stagePlan.Device}"));
+                        Math.Max(HostOnlyExpertCacheBytes, StableExpertBudget(expertBudgets[s])), stagePlan.StartLayer, stagePlan.EndLayer,
+                        $"[TextService] Qwen4 stage {stagePlan.Device}");
+                    slot.ExpertOffloads.Add(stageOffloads[s]!);
                 }
                 slot.CacheWeightCastsApplied = false;
             }
 
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            // No LoadVisionInto: the text route refuses qwen4exp images by name, so an mmproj sidecar would only sit resident.
+            AttachQwen4Tower(slot, path, [.. stages.Select((stage, s) => TowerDevice(stage.Backend, stageOffloads[s]))]);
         }
         catch
         {
@@ -1410,33 +1622,49 @@ public sealed partial class TextService : ITextService, IDisposable
             throw;
         }
 
+        string[] stageLines = Qwen4StageLines(plan, offloaded, expertBudgets, budgets, perLayerDense, perLayerExpert, headBytes, out long cacheBytes,
+            out long requiredBytes);
+        foreach (string line in stageLines) Logs.Info($"[TextService] Qwen4 {line}");
+        slot.PlannedPlacement = new TextPlacement(TextPlacementMode.Split, Feasible: true, shardDevices, cacheBytes, requiredBytes, budgets.Sum(),
+            $"Split across {string.Join(" and ", shardDevices)}: {string.Join("; ", stageLines)}.");
         string ranges = string.Join(", ", plan.Select(s => $"{s.Device} [{s.StartLayer},{s.EndLayer})"));
         Logs.Info($"[TextService] Loaded GGUF Qwen4 '{Path.GetFileName(path)}' split across {ranges}"
-            + (expertsOffloaded ? ", dense resident with per-stage expert offload." : ", weights resident."));
+            + (expertsOffloaded ? ", resident stages routed on the device, others with per-stage expert offload." : ", every routed expert resident."));
     }
 
-    /// <summary>The dense (non-expert, non-head) bytes a planned stage holds, for the load log.</summary>
-    private static long DenseStageBytes(IReadOnlyList<LlmStagePlan> plan, long[] perLayerDense, long headBytes, int stage)
+    /// <summary>One line per planned stage for the load log and the slot's placement: its layers, the dense bytes it holds, and either the routed-expert
+    /// bytes resident on the device or the expert cache's size, with the bytes that stay on the host. <paramref name="cacheBytes"/> sums the caches;
+    /// <paramref name="requiredBytes"/> sums what the stages keep on their devices.</summary>
+    internal static string[] Qwen4StageLines(IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] expertBudgets, long[] deviceBudgets,
+        long[] perLayerDense, long[] perLayerExpert, long headBytes, out long cacheBytes, out long requiredBytes)
     {
-        LlmStagePlan p = plan[stage];
-        long bytes = stage == plan.Count - 1 ? headBytes : 0;
-        for (int l = p.StartLayer; l < p.EndLayer; l++) bytes += perLayerDense[l];
-        return bytes;
-    }
-
-    /// <summary>Each device's budget for resident weights, from its free and total memory (<see cref="LlmPlacement.DeviceBudget"/>). A device the probe
-    /// does not report gets zero, which the planner refuses by name. <see cref="GpuTopologyInfo"/> is a struct, so <c>FirstOrDefault</c> yields a
-    /// zeroed record rather than null for an ordinal the probe did not see.</summary>
-    private static long[] BudgetsFor(string[] devices)
-    {
-        IReadOnlyList<GpuTopologyInfo> topology = CudaTopology.Probe();
-        return [.. devices.Select(device =>
+        string[] lines = new string[plan.Count];
+        cacheBytes = 0;
+        requiredBytes = 0;
+        for (int s = 0; s < plan.Count; s++)
         {
-            int ordinal = BackendFactory.ParseOrdinal(device);
-            GpuTopologyInfo gpu = topology.FirstOrDefault(g => g.Ordinal == ordinal);
-            return LlmPlacement.DeviceBudget(gpu.FreeMemoryBytes, gpu.TotalMemoryBytes);
-        })];
+            LlmStagePlan stage = plan[s];
+            long dense = s == plan.Count - 1 ? headBytes : 0, expert = 0;
+            for (int l = stage.StartLayer; l < stage.EndLayer; l++) { dense += perLayerDense[l]; expert += perLayerExpert[l]; }
+            long cache = offloaded[s] ? Math.Min(expert, StableExpertBudget(expertBudgets[s])) : expert;
+            if (offloaded[s]) cacheBytes += cache;
+            requiredBytes += dense + cache;
+            lines[s] = $"stage {stage.Device} layers [{stage.StartLayer},{stage.EndLayer}): {dense >> 20} MB dense, "
+                + (offloaded[s] ? $"expert cache {cache >> 20} MB" : $"{expert >> 20} MB of experts resident")
+                + $", {(expert - cache) >> 20} MB on the host (device budget {deviceBudgets[s] >> 20} MB)";
+        }
+        return lines;
     }
+
+    /// <summary>Each backend's budget for weights that all upload during the load, from its live free and total memory
+    /// (<see cref="LlmPlacement.DeviceBudget"/> with every weight preloaded — the same figure the trunk checks). A device that reports none gets zero,
+    /// which the planner refuses by name.</summary>
+    private static long[] BudgetsFor(IReadOnlyList<IBackend> backends) =>
+        [.. backends.Select(static backend =>
+        {
+            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            return LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, allWeights: true);
+        })];
 
     /// <summary>Loads a glm5_next directory (Sage S2.1 Flash) on the one device the request names. Weights are mapped and read per layer, so host memory
     /// and VRAM are not checked before the load.</summary>
@@ -1730,7 +1958,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     LogMossVlLowVramMismatch(slot, deviceKey, request);
                     return;
                 }
-                UnloadSlot(slot);
+                UnloadSlot(slot, reclaim: true);
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
@@ -1747,7 +1975,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         string[] shardDevices = ResolveShardDevices(deviceKey);
         ValidateShardDevices(shardDevices);
-        UnloadSlot(slot);
+        UnloadSlot(slot, reclaim: true);
         string architecture0 = PeekArchitecture(path);
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
@@ -1771,7 +1999,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (shardDevices.Length >= 2 && qwen4)
         {
-            LoadQwen4Split(slot, path, shardDevices);
+            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request));
             return;
         }
         if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly)
@@ -1793,7 +2021,7 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 if (qwen4)
                 {
-                    LoadQwen4Split(slot, path, [.. placement.Devices]);
+                    LoadQwen4Split(slot, path, [.. placement.Devices], PlannedContextTokens(request));
                 }
                 else
                 {
@@ -1857,14 +2085,29 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ssm)
         {
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
-            slot.SsmModel = SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
+            // A device load preallocates each sequence's attention caches for the planned context; the CPU grows them as it goes.
+            int reservedContext = qwen4 && !backend.Device.IsCpu ? PlannedContextTokens(request) : 0;
+            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext) : null;
+            bool qwen4Resident = residentQwen4 is not null;
+            slot.SsmModel = residentQwen4 ?? (qwen4
+                ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser })
+                : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend));
+            if (slot.SsmModel.Model is Qwen4SsmModel qwen4Model) Logs.Info($"[TextService] {qwen4Model.Trunk.DescribeContextReserve()}");
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
-            if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
-            if (qwen4) AttachQwen4ExpertOffload(slot, backend, placement);
+            // qwen35 ships a Qwen3-VL mmproj sidecar it loads now; qwen4exp's loads on the first image, so its placement is the text-only one.
+            if (qwen4)
+            {
+                if (!qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
+                MoeExpertOffload? towerOffload = slot.ExpertOffloads.Count > 0 ? slot.ExpertOffloads[^1] : null;
+                AttachQwen4Tower(slot, path, [TowerDevice(backend, towerOffload)]);
+            }
+            else
+            {
+                LoadVisionInto(slot, path, ssmBackbone: true);
+            }
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
             slot.PlannedPlacement = placement;
@@ -1970,12 +2213,23 @@ public sealed partial class TextService : ITextService, IDisposable
         TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true);
 
-    /// <summary>Tokens the plan sizes the KV cache for: this request's prompt (about three characters a token) and output, and
-    /// never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer requests too.</summary>
-    private static int PlannedContextTokens(TextRequest request)
+    /// <summary>Whether the load's context is the user's <c>vram.textContextTokens</c> rather than planned from the loading request.</summary>
+    private static bool ContextSetByUser => EngineKnobs.TextContextTokens.Value > 0;
+
+    /// <summary>The most of a loading request's <c>max_tokens</c> that sizes the load's reserve. Every common client default (4,096 to 32,768)
+    /// plans exactly as the request asks; past it, one request's reply limit would size what the whole load keeps for every later request.
+    /// A longer reply still runs: its sequence gets caches of its own size when the devices have the room, or is refused by name.</summary>
+    internal const int PlannedReplyAllowance = 32_768;
+
+    /// <summary>Tokens the plan sizes the KV cache for: <c>vram.textContextTokens</c> when set; otherwise this request's prompt (about three
+    /// characters a token) and its reply limit up to <see cref="PlannedReplyAllowance"/>, never less than
+    /// <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer requests too.</summary>
+    internal static int PlannedContextTokens(TextRequest request)
     {
+        int set = EngineKnobs.TextContextTokens.Value;
+        if (set > 0) return set;
         long chars = (request.SystemPrompt?.Length ?? 0) + request.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
-        long tokens = chars / 3 + 64 + Math.Max(0, request.MaxTokens);
+        long tokens = chars / 3 + 64 + Math.Clamp(request.MaxTokens, 0, PlannedReplyAllowance);
         return (int)Math.Clamp(tokens, TextPlacementPlanner.MinContextTokens, 1 << 20);
     }
 
@@ -2053,21 +2307,94 @@ public sealed partial class TextService : ITextService, IDisposable
             placement.ExpertBudgetBytes, "[TextService]");
     }
 
+    /// <summary>Rounds an expert cache size down to a multiple of 256 MiB so two loads of one model split experts between device and host alike.</summary>
+    internal static long StableExpertBudget(long bytes)
+    {
+        const long Step = 256L << 20;
+        return bytes < Step ? bytes : bytes - bytes % Step;
+    }
+
+    /// <summary>Whether a single-device qwen4exp load keeps every weight, routed experts included, resident on the device with no expert offload: the planner
+    /// chose <see cref="TextPlacementMode.Gpu"/> (the whole model fits) on a CUDA device and <c>vram.qwen4ExpertCacheMb</c> is unset (negative). Without an offload the
+    /// MoE layers route on the device and run the expert-indexed kernels. A null placement, <see cref="TextPlacementMode.Offload"/> and a fixed cache size keep the offload.</summary>
+    internal static bool UsesResidentQwen4Experts(TextPlacementMode? mode, int fixedCacheMb, bool cuda) =>
+        cuda && mode == TextPlacementMode.Gpu && fixedCacheMb < 0;
+
+    /// <summary>The options of a single-device resident qwen4exp load: every weight resident and preloaded, the attention caches reserved for
+    /// <paramref name="reservedContext"/>. Nothing for the image tower, which loads on the first image.</summary>
+    internal static Qwen4LoadOptions Qwen4ResidentLoadOptions(int reservedContext) =>
+        new() { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser };
+
+    /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
+    /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
+    /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
+    /// model when the resident load took.</summary>
+    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext)
+    {
+        if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
+        try
+        {
+            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, Qwen4ResidentLoadOptions(reservedContext));
+            Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
+            return model;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logs.Warning($"[TextService] Qwen4 resident load refused ({ex.Message}); loading with the expert offload instead.");
+            return null;
+        }
+    }
+
+    /// <summary>The single-device qwen4exp expert cache size from the planner's or the trunk's live figure (<paramref name="plannedBytes"/>):
+    /// <paramref name="fixedCacheMb"/> when the knob fixes it (0 or more), else the figure rounded down to 256 MiB; a one-byte host-only
+    /// cache when nothing is left. The image tower takes no part: it loads on the first image (<see cref="Qwen4ImageTower"/>).</summary>
+    internal static long Qwen4ExpertCacheBudget(long plannedBytes, int fixedCacheMb)
+    {
+        long budget = fixedCacheMb >= 0 ? (long)fixedCacheMb << 20 : StableExpertBudget(plannedBytes);
+        return budget > 0 ? budget : HostOnlyExpertCacheBytes;
+    }
+
+    /// <summary>Records the qwen4exp model's Qwen3-VL sidecar, when there is one, as a tower that loads on the first image
+    /// (<see cref="Qwen4ImageTower"/>) on one of <paramref name="devices"/> (stage 0 first). Nothing is read past the sidecar's header and
+    /// nothing is placed now. Another projector leaves the model text-only, as <see cref="LoadVisionInto"/> does for the SSM backbone.</summary>
+    private static void AttachQwen4Tower(TextDeviceSlot slot, string textPath, IReadOnlyList<Qwen4ImageTower.Device> devices)
+    {
+        string? mmproj = FindMmproj(textPath);
+        if (mmproj is null) return;
+        if (!IsQwen3Vl(mmproj))
+        {
+            Logs.Warning($"[TextService] '{Path.GetFileName(mmproj)}' is not a Qwen3-VL projector, which the Qwen4 trunk needs. Model stays text-only.");
+            return;
+        }
+        List<Qwen4ImageTower.Device> distinct = [];
+        foreach (Qwen4ImageTower.Device device in devices)
+            if (!distinct.Exists(d => ReferenceEquals(d.Backend, device.Backend))) distinct.Add(device);
+        slot.Qwen4Tower = new Qwen4ImageTower(mmproj, distinct);
+        slot.VisionPath = mmproj;
+    }
+
+    /// <summary>A device for the image tower. With an expert offload, the tower recomputes that offload's miss host-copy cap whenever it changes the
+    /// cache's budget.</summary>
+    private static Qwen4ImageTower.Device TowerDevice(IBackend backend, MoeExpertOffload? offload) =>
+        new(backend, offload, offload is null ? null : () => CudaMoeOffload.RefreshMissHostCopies(offload));
+
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
     /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
     /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
     private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
+        Logs.Info("[TextService] Qwen4 load: expert offload (dense weights resident, routed experts cached on the device with host fallback).");
         Qwen4Model trunk = qwen4Model.Trunk;
-        long budget = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
-        if (budget <= 0)
-        {
-            // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an
-            // out-of-memory mid-generation. A one-byte cache holds nothing and runs every expert on the host instead.
+        long planned = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
+        // vram.qwen4ExpertCacheMb fixes the size: the one read from free VRAM moves between loads, and the card/host split of experts with it.
+        int fixedMb = EngineKnobs.Qwen4ExpertCacheMb.Value;
+        if (fixedMb >= 0) Logs.Info($"[TextService] Qwen4 expert cache fixed at {fixedMb} MiB (vram.qwen4ExpertCacheMb).");
+        long budget = Qwen4ExpertCacheBudget(planned, fixedMb);
+        // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an out-of-memory mid-generation.
+        // A one-byte cache holds nothing and runs every expert on the host instead.
+        if (budget == HostOnlyExpertCacheBytes)
             Logs.Warning("[TextService] Qwen4 expert offload has no device memory for a cache; every routed expert runs on the host.");
-            budget = HostOnlyExpertCacheBytes;
-        }
         try
         {
             MoeExpertOffload offload = ExpertOffloadSetup.Attach(backend, trunk,
@@ -2335,7 +2662,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 + $"'{slot.LoadedPath}' stays resident.");
             return false;
         }
-        freed = UnloadSlot(slot);
+        freed = UnloadSlot(slot, reclaim: true);
         if (slot.ExtraStageBackends is not null)
         {
             foreach (IBackend stage in slot.ExtraStageBackends)
@@ -2375,13 +2702,14 @@ public sealed partial class TextService : ITextService, IDisposable
         return $"{stats.ResidentShare:P1} of routed rows from the GPU cache, {stats.DeviceShare:P1} on the GPU including streamed "
             + $"({stats.ResidentRows} resident, {stats.StreamedRows} streamed, "
             + $"{stats.HostRows} on the CPU); {stats.Admitted} experts admitted; cache {ByteFormat.GbF1(cache.ResidentBytes)} of "
-            + $"{ByteFormat.GbF1(cache.BudgetBytes)} ({cache.ResidentExperts} experts).";
+            + $"{ByteFormat.GbF1(cache.BudgetBytes)} ({cache.ResidentExperts} experts)"
+            + (stats.GroupedDeclines > 0 ? $"; {stats.GroupedDeclines} prefill batches ran the host-routed loop for want of device memory." : ".");
     }
 
     /// <summary>Logs once per slot when a request asks for a different placement than the loaded model was given; the
     /// placement is decided at load, so it applies from the next load.</summary>
-    /// <remarks>Only a model the planner placed has a placement to compare against. A model loaded another way (an SSM, an
-    /// explicit split key, a non-GGUF checkpoint) was never planned, so a requested placement is not compared to it.</remarks>
+    /// <remarks>Only a model with a recorded placement has one to compare against: the planner's, or a qwen4exp split's own. A model loaded another way (an SSM, an
+    /// other explicit split key, a non-GGUF checkpoint) has none, so a requested placement is not compared to it.</remarks>
     private static void LogPlacementMismatch(TextDeviceSlot slot, string deviceKey, string? requested)
     {
         if (slot.PlannedPlacement is not { } loaded || string.IsNullOrWhiteSpace(requested)) return;
@@ -2463,8 +2791,44 @@ public sealed partial class TextService : ITextService, IDisposable
         }
     }
 
-    /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds <c>slot.Lock</c>. Returns whether a model was actually resident.</summary>
-    private bool UnloadSlot(TextDeviceSlot slot)
+    /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds
+    /// <c>slot.Lock</c>. Returns whether a model was actually resident. With <paramref name="reclaim"/> (an explicit unload, or a model switch
+    /// whose next load is checked against free RAM) the freed memory also goes back to the OS (<see cref="CollectReleased"/>); a failed load
+    /// collects only.</summary>
+    private bool UnloadSlot(TextDeviceSlot slot, bool reclaim = false)
+    {
+        if (!ReleaseSlotModel(slot)) return false;
+        // Collected here, after the frame that released the model has returned: a temporary there can still hold it, and a collection
+        // inside that frame keeps every managed weight array alive.
+        CollectReleased(reclaim);
+        return true;
+    }
+
+    /// <summary>Collects after a model's release, from a frame that no longer references it. With <paramref name="reclaim"/> the last
+    /// collection is aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions, and glibc's arenas are trimmed of the
+    /// pages they keep after the native buffers are freed; without both, the process keeps GBs after an unload and the next load's RAM check
+    /// refuses it. Every model gets it, whatever its size: its host memory is spread over managed arrays, native buffers, mappings and
+    /// page-locked copies, and the pause is small beside the load that follows (UnloadCollectionPauseBenchmark).</summary>
+    private static void CollectReleased(bool reclaim)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        if (!reclaim)
+        {
+            GC.Collect();
+            return;
+        }
+        long started = Stopwatch.GetTimestamp();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        double collectMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        HostMemory.TrimAndLog("text model unload");
+        Logs.Info($"[TextService] Unload returned the freed host memory: aggressive collection {collectMs:F0} ms, with the arena trim "
+            + $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms.");
+    }
+
+    /// <summary>The release half of <see cref="UnloadSlot"/>: disposes what the slot holds and records the deployments it served.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool ReleaseSlotModel(TextDeviceSlot slot)
     {
         // A scheduled request runs on the scheduler without the slot lock. Every caller that frees a model drains those first
         // (see PrepareSlot, UnloadDeviceSlot and RunPipeline), so one still running here is a bug, not a wait.
@@ -2485,6 +2849,9 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         slot.SpliceVision?.Dispose();
         slot.SpliceVision = null;
+        // Frees the tower's device copies while its backend is still alive.
+        slot.Qwen4Tower?.Dispose();
+        slot.Qwen4Tower = null;
         slot.MllamaVision?.Dispose();
         slot.MllamaVision = null;
         slot.VisionPath = null;
@@ -2543,15 +2910,6 @@ public sealed partial class TextService : ITextService, IDisposable
         // Every path that frees a model comes here (an unload, a reload, AlwaysFreeMemory), so the deployments it served are recorded once, here.
         if (hadModel)
             RetireDeploymentsOn(slot);
-        // A GGUF load leaves multi-GB dequantized host buffers (and the closed mmap's pages) reachable only via
-        // finalizers; without forcing a collection here, free host RAM shrinks monotonically across sequential
-        // model loads until the process restarts. Ported verbatim from the provider — measured, not defensive.
-        if (hadModel)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-        }
         return hadModel;
     }
 
@@ -2595,13 +2953,17 @@ public sealed partial class TextService : ITextService, IDisposable
         return packedBytes * QuantizedResidentHeadroomMultiplier + expandedBytes;
     }
 
+    /// <summary>The tensors a qwen4exp load reads: the file's, without a bundled draft (MTP) block's.</summary>
+    internal static IEnumerable<GgufTensorDescriptor> Qwen4TrunkDescriptors(IEnumerable<GgufTensorDescriptor> tensors, int trunkLayers) =>
+        tensors.Where(d => !Qwen4MtpLayout.IsDraftTensor(d.Name, trunkLayers));
+
     /// <summary>Refuses a qwen4exp CUDA load that would not fit the host's free RAM (<see cref="Qwen4HostRamBytes"/>). The packed size is summed across
     /// every shard, so the message reports the whole checkpoint rather than the first shard alone.</summary>
     private static void EnsureRamHeadroomForQwen4(string path)
     {
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
     }
 
     /// <summary><see cref="EnsureRamHeadroomForQwen4(string)"/> over an already-read header, so a caller that parsed one does not read it twice.</summary>
@@ -2637,6 +2999,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     : dequantizesEverything
                         ? $" ({RamHeadroomMultiplier}x the file for dequantization). "
                         : $" ({QuantizedResidentHeadroomMultiplier}x the file plus {expandedBytes / 1024 / 1024 / 1024:0.0} GB of tensors expanded to F32). ")
+                + $"Free RAM is read as {HostMemoryInfo.LoadRoomSource}. "
                 + "Free RAM or use a smaller quant, then retry — loading anyway risks crashing the whole process.");
         }
     }
@@ -2674,10 +3037,10 @@ public sealed partial class TextService : ITextService, IDisposable
         return bytes;
     }
 
-    /// <summary>Free host memory in KiB (<see cref="HostMemoryInfo.AvailableBytes"/>: on Linux the smaller of MemAvailable and the cgroup's room),
+    /// <summary>Free host memory in KiB (<see cref="HostMemoryInfo.LoadRoomBytes"/>: on Linux the smaller of MemAvailable and the cgroup's limit less its anonymous memory, so the model file's page cache is not counted),
     /// or -1 when unknown. Zero is a known, exhausted budget (a full cgroup), so callers refuse on it rather than skip their check.</summary>
     private static long ReadAvailableMemoryKb()
-        => HostMemoryInfo.AvailableBytes() is { } bytes ? bytes / 1024 : -1;
+        => HostMemoryInfo.LoadRoomBytes() is { } bytes ? bytes / 1024 : -1;
 
     /// <summary>Cheap <c>general.architecture</c> read (metadata only) to route a GGUF to the transformer or SSM loader.</summary>
     private static string PeekArchitecture(string path)
@@ -2690,7 +3053,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>What the model at <paramref name="localPath"/> takes besides text, from its file or folder alone (nothing is loaded and
     /// no device is touched). A GGUF is read by its header; a Hugging Face checkpoint folder by its <c>config.json</c>. A MOSS-VL
     /// model (<c>moss_vl</c>) takes images, video and live sessions with no sidecar; any other GGUF takes images when a sidecar
-    /// <c>mmproj</c> sits beside it (<see cref="FindMmproj"/>). A Kimi K3.1 folder takes images when its vision tower checks out from its files
+    /// <c>mmproj</c> sits beside it (<see cref="FindMmproj"/>), a Qwen3-VL one for an SSM backbone. A Kimi K3.1 folder takes images when its vision tower checks out from its files
     /// (<see cref="KimiVisionInput.RefusalFromFiles"/>). A missing, unreadable or unknown path is
     /// <see cref="TextInputCapabilities.None"/>; this never throws.</summary>
     public static TextInputCapabilities InputCapabilities(string? localPath)
@@ -2711,11 +3074,13 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             if (!File.Exists(localPath) || !localPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
                 return TextInputCapabilities.None;
-            if (PeekArchitecture(localPath) == LLM.Models.MossVl.MossVlConfig.ModelType)
-                return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
-            // A qwen4exp sidecar loads, but the trunk's text route has no image path yet (refused by name at generation), so it takes no images.
             string architecture = PeekArchitecture(localPath);
-            return new TextInputCapabilities(Images: architecture != Qwen4GgufArchitecture && FindMmproj(localPath) is not null, Video: false, RealtimeSession: false);
+            if (architecture == LLM.Models.MossVl.MossVlConfig.ModelType)
+                return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
+            // The SSM backbones load only a Qwen3-VL tower (LoadVisionInto), so another projector leaves them text-only.
+            string? mmproj = FindMmproj(localPath);
+            bool images = mmproj is not null && (!SsmLanguageModel.IsSsmArchitecture(architecture) || IsQwen3Vl(mmproj));
+            return new TextInputCapabilities(Images: images, Video: false, RealtimeSession: false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -2866,12 +3231,12 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Builds the engine's <see cref="GenerationRequest"/> from the native request; raw-completion feeds the last user message's plain text through <see cref="GenerationRequest.RawTokenIds"/>. With <paramref name="injectToolPrompt"/> the tools go into the conversation (see <see cref="ShouldInjectToolPrompt"/>) and the template gets none.</summary>
-    internal static GenerationRequest BuildRequest(TextRequest request, bool rawCompletion, ILlmTokenizer tokenizer, bool injectToolPrompt = false)
+    internal static GenerationRequest BuildRequest(TextRequest request, bool rawCompletion, ILlmTokenizer tokenizer, bool injectToolPrompt = false, string? architecture = null)
     {
-        SamplingOptions sampling = BuildSampling(request);
+        SamplingOptions sampling = BuildSampling(request, architecture);
         GenerationRequest genRequest = new GenerationRequest
         {
-            MaxTokens = request.MaxTokens > 0 ? request.MaxTokens : 4096,
+            MaxTokens = request.MaxTokens,
             ForcedTokenIds = request.ForcedTokenIds,
             RecordTokenScores = request.ReturnTokenScores,
             Sampling = sampling,
@@ -2956,28 +3321,68 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Per-request sampler: temperature/top-p/seed from the request; top-k/min-p/repetition-penalty are the request's backend-tuning knobs (null → filter off).</summary>
-    private static SamplingOptions BuildSampling(TextRequest request) => SamplingOptions.Default with
+    internal static SamplingOptions BuildSampling(TextRequest request, string? architecture = null)
     {
-        Temperature = (float)Math.Max(0, request.Temperature),
-        TopP = (float)(request.TopP > 0 ? request.TopP : 1.0),
-        TopK = Math.Max(0, request.TopK ?? 0),
-        MinP = (float)Math.Max(0, request.MinP ?? 0),
-        RepetitionPenalty = (float)(request.RepetitionPenalty is > 0 ? request.RepetitionPenalty.Value : 1.0),
-        Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
-        Greedy = request.Temperature <= 0 || request.Greedy,
-    };
+        TextSamplingDefaults.Resolved s = TextSamplingDefaults.Resolve(request, architecture);
+        return SamplingOptions.Default with
+        {
+            Temperature = (float)Math.Max(0, s.Temperature),
+            TopP = (float)(s.TopP > 0 ? s.TopP : 1.0),
+            TopK = Math.Max(0, s.TopK),
+            MinP = (float)Math.Max(0, s.MinP),
+            RepetitionPenalty = (float)(s.RepetitionPenalty > 0 ? s.RepetitionPenalty : 1.0),
+            PresencePenalty = (float)(request.PresencePenalty ?? 0),
+            FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+            PenaltyLastN = request.PenaltyLastN ?? -1,
+            Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
+            Greedy = s.Temperature <= 0 || request.Greedy,
+        };
+    }
 
-    /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
-    private static SamplingOptions BuildVisionSampling(TextRequest request) => SamplingOptions.Default with
+    /// <summary>Refuses a presence or frequency penalty that is not a finite float, as llama.cpp does, before any model work.</summary>
+    /// <exception cref="ArgumentException">A penalty is NaN or infinite.</exception>
+    internal static void ValidatePenalties(TextRequest request)
     {
-        Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature),
-        TopP = (float)(request.TopP > 0 ? request.TopP : 0.9),
-        TopK = 0,
+        if (request.PresencePenalty is { } presence && !float.IsFinite((float)presence))
+            throw new ArgumentException("presence_penalty must be a finite number.");
+        if (request.FrequencyPenalty is { } frequency && !float.IsFinite((float)frequency))
+            throw new ArgumentException("frequency_penalty must be a finite number.");
+    }
+
+    /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed, uses a top-k only when the request sets one, and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
+    private static SamplingOptions BuildVisionSampling(TextRequest request)
+    {
+        SamplingOptions sampling = VisionSampling(request);
+        Logs.Info($"[TextService] Sampling: {DescribeSampling(sampling)}");
+        return sampling;
+    }
+
+    /// <summary>The effective sampling values of a request, for its log line: greedy, or each filter's value (off when disabled).</summary>
+    internal static string DescribeSampling(SamplingOptions s)
+    {
+        if (s.Greedy) return "greedy";
+        System.Globalization.CultureInfo c = System.Globalization.CultureInfo.InvariantCulture;
+        string text = string.Create(c, $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(c) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(c) : "off")} ")
+            + string.Create(c, $"min_p={(s.MinP > 0f ? s.MinP.ToString(c) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(c) : "off")}");
+        if (s.PresencePenalty != 0f) text += string.Create(c, $" presence_penalty={s.PresencePenalty}");
+        if (s.FrequencyPenalty != 0f) text += string.Create(c, $" frequency_penalty={s.FrequencyPenalty}");
+        if (s.PenaltyLastN >= 0) text += string.Create(c, $" penalty_last_n={s.PenaltyLastN}");
+        return text + string.Create(c, $" seed={s.Seed}");
+    }
+
+    private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
+    {
+        Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
+        TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
+        TopK = Math.Max(0, request.TopK ?? 0),
         MinP = (float)Math.Max(0, request.MinP ?? 0),
         // 1.1 (not 1.0/off) matches MultimodalGenerator's own intended fallback — its doc comment says small
         // quantized VLMs are repetition-prone, but that fallback (`sampling ?? new SamplingOptions { ... 1.1 }`)
         // is unreachable since this method always supplies a non-null SamplingOptions, short-circuiting it.
         RepetitionPenalty = (float)(request.RepetitionPenalty is > 0 ? request.RepetitionPenalty.Value : 1.1),
+        PresencePenalty = (float)(request.PresencePenalty ?? 0),
+        FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+        PenaltyLastN = request.PenaltyLastN ?? -1,
         Seed = request.Seed >= 0 ? (ulong)request.Seed : 1,
         Greedy = request.Temperature <= 0 || request.Greedy,
     };
@@ -3010,6 +3415,38 @@ public sealed partial class TextService : ITextService, IDisposable
                 return m.Images[^1];
         }
         return null;
+    }
+
+    /// <summary>The refusal of a Qwen4 image request on a slot that holds no Qwen3-VL tower.</summary>
+    internal const string Qwen4NoVisionMessage = "Qwen4 (qwen4exp) image input needs its Qwen3-VL mmproj sidecar (an mmproj-*.gguf in the "
+        + "model's folder, as the catalog places it); none is loaded, so the image is refused rather than dropped. See the load log for why.";
+
+    /// <summary>The refusal of an image request on a Qwen4 safetensors directory, which runs on the host reference: its text route would drop the image.</summary>
+    internal const string Qwen4HostReferenceNoVisionMessage = "A Qwen4 safetensors directory runs on the host reference, which takes text only on the Text path, "
+        + "so the image is refused rather than dropped. Image input runs on the qwen4exp GGUF with its Qwen3-VL mmproj sidecar.";
+
+    /// <summary>The conversation of a Qwen4 image request: the system prompt, every turn, and the one image as an <see cref="ImageBlock"/>
+    /// ahead of its turn's text, with tool calls and results as on the text route. A second image is refused by name rather than dropped.</summary>
+    internal static IReadOnlyList<ChatMessage> Qwen4VisionMessages(TextRequest request)
+    {
+        int images = request.Messages.Sum(static m => m.Images?.Count ?? 0);
+        if (images != 1)
+            throw new NotSupportedException($"Qwen4 image input takes one image per request; this request carries {images}.");
+        ValidateForcedTool(request);
+        List<ChatMessage> messages = [];
+        bool ownSystem = request.Messages.Count > 0 && request.Messages[0].Role == TextRole.System;
+        if (!ownSystem && WithForceDirective(request.SystemPrompt, request.ForceToolId) is { Length: > 0 } system)
+            messages.Add(ChatMessage.System(system));
+        foreach (TextMessage m in request.Messages)
+        {
+            ChatMessage message = ToChatMessage(m);
+            if (ownSystem && ReferenceEquals(m, request.Messages[0]))
+                message = message with { Content = WithForceDirective(message.Content, request.ForceToolId) ?? message.Content };
+            if (m.Images is { Count: > 0 })
+                message = message with { Blocks = string.IsNullOrEmpty(m.Content) ? [new ImageBlock(0)] : [new ImageBlock(0), new TextBlock(m.Content)] };
+            messages.Add(message);
+        }
+        return messages;
     }
 
     private static string VisionQuestion(TextRequest request)
@@ -3068,10 +3505,19 @@ public sealed partial class TextService : ITextService, IDisposable
         scores?.Select(s => new TokenLogProb(s.TokenId, s.LogProb, s.TopTokenId, s.TopLogProb)).ToList();
 
     /// <summary>The outcome of one generation: full text, stop reason, token counts, and the tool call a stream filter completed (null without one).</summary>
-    private readonly record struct GenOutcome(string Text, StopReason Stop, int PromptTokens, int CompletionTokens, IReadOnlyList<NativeToolCall>? ToolCalls = null,
+    internal readonly record struct GenOutcome(string Text, StopReason Stop, int PromptTokens, int CompletionTokens, IReadOnlyList<NativeToolCall>? ToolCalls = null,
         double PrefillMilliseconds = 0, double DecodeMilliseconds = 0, string Reasoning = "", IReadOnlyList<TokenLogProb>? TokenScores = null)
     {
         /// <summary>The last tool call the generation completed, or null.</summary>
         public NativeToolCall? ToolCall => ToolCalls is { Count: > 0 } calls ? calls[^1] : null;
+
+        /// <summary>Prompt tokens a reused prefix supplied, so the prefill did not run them (<see cref="GenerationResult.ReusedPromptTokens"/>).</summary>
+        public int CachedPromptTokens { get; init; }
+
+        /// <summary>The request's usage with its timings: the one place its rates are defined from.</summary>
+        public TextUsage Usage => new(PromptTokens, CompletionTokens, CachedPromptTokens)
+        {
+            PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds,
+        };
     }
 }

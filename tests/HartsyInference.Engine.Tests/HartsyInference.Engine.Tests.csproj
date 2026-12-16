@@ -25,6 +25,7 @@
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.Diffusion.Tests\Fixtures\bernini_tiny\meta.json" Link="Fixtures\bernini_tiny\meta.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- The tiny Qwen4 vision checkpoint and its transformers dump (tests/python-reference/qwen4/dump_tiny_vision.py). -->
     <None Include="Fixtures\Qwen4\tiny_vision\**" CopyToOutputDirectory="PreserveNewest" />
     <!-- One spoken sentence (16 kHz mono) and Whisper-base's word times for it; the user-speech stand-in tests stream it. -->
@@ -81,6 +82,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
     <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
+    <Compile Include="..\Shared\CaseSensitiveFactAttribute.cs" Link="Shared\CaseSensitiveFactAttribute.cs" />
     <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
     <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
   </ItemGroup>
@@ -90,5 +92,6 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
+    <Compile Include="..\Shared\BiRefNetStageParity.cs" Link="Shared\BiRefNetStageParity.cs" />
   </ItemGroup>
 </Project>
