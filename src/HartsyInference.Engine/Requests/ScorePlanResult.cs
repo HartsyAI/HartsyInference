@@ -27,4 +27,7 @@ public sealed record ScorePlanResult
     /// <summary>Seconds of audio <see cref="BudgetTokens"/> buys. Less than the duration asked for means the
     /// prompt and score ate the context, which is otherwise indistinguishable from a model ending early.</summary>
     public double BudgetSeconds { get; init; }
+
+    /// <summary>The request settings the family does not read; null when it read them all.</summary>
+    public IReadOnlyList<string>? IgnoredInputs { get; init; }
 }
