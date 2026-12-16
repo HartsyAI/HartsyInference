@@ -416,7 +416,6 @@ public sealed class WanVideoRecipe : IVideoRecipe
         return shift * frac / (1f + (shift - 1f) * frac);
     }
 
-    /// <summary>Maps a Wan compat class (+ the DiT's CLIP-image-embedder presence and patch-embed in_channels) to the engine config preset; falls back to the weight-derived <see cref="WanConfigDetector"/> when the caller supplied the coarse catalog slug rather than a compat class.</summary>
     /// <summary>Refuses a low-noise file of another Wan variant than the pair it is given for.</summary>
     /// <param name="inContext">The pair is Bernini-R's, whose low-noise file must be its own.</param>
     internal static void RequireFittingExpert(string lowNoisePath, bool inContext)
@@ -428,6 +427,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
                 $"Wan low-noise expert '{lowNoisePath}' is a {variant.Variant.DisplayName} variant — {(inContext ? "Bernini-R's pair needs its own low-noise file" : "the Wan 2.2 expert pair needs plain T2V/I2V checkpoints")}.");
     }
 
+    /// <summary>Maps a Wan compat class (+ the DiT's CLIP-image-embedder presence and patch-embed in_channels) to the engine config preset; falls back to the weight-derived <see cref="WanConfigDetector"/> when the caller supplied the coarse catalog slug rather than a compat class.</summary>
     private static WanVideoConfig ResolveConfig(string? familyId, bool isClipI2V, int inChannels, IReadOnlyDictionary<string, Tensor> weights)
     {
         if (string.Equals(familyId, Wan21_1_3BCompatClassId, StringComparison.OrdinalIgnoreCase))

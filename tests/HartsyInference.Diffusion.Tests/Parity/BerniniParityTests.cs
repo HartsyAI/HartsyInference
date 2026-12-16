@@ -192,6 +192,30 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         Assert.Empty(loads.Resident);
     }
 
+    /// <summary>A plain Wan 2.2 swap whose preload of the low-noise expert fails must not count the freed high-noise expert as loaded: the next
+    /// swap back to it has to preload it again, and nothing of the failed load may stay on the card.</summary>
+    [Fact]
+    public void AFailedSwapDoesNotCountTheFreedExpertAsLoaded()
+    {
+        using Fixture fixture = new();
+        IBackend proxy = DispatchProxy.Create<IBackend, FailingLoads>();
+        FailingLoads loads = (FailingLoads)(object)proxy;
+        loads.FailAt = 2;
+        IBackend backend = ForwardingBackend.Create(fixture.Backend, intercept: proxy,
+            intercepted: new HashSet<string> { nameof(IBackend.PreloadWeights), nameof(IBackend.FreeWeights) });
+        using WanVideoPipeline pipeline = OpenPipeline(fixture, backend, pair: true);
+        MethodInfo swap = typeof(WanVideoPipeline).GetMethod("SwapToExpert", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        swap.Invoke(pipeline, [fixture.High]);
+        TargetInvocationException failed = Assert.Throws<TargetInvocationException>(() => swap.Invoke(pipeline, [fixture.Low]));
+        Assert.IsType<OutOfMemoryException>(failed.InnerException);
+        Assert.Empty(loads.Resident);
+
+        swap.Invoke(pipeline, [fixture.High]);
+        Assert.Equal(3, loads.Loads);
+        Assert.NotEmpty(loads.Resident);
+    }
+
     /// <summary>Uploads half of the load it is told to fail, then throws.</summary>
     public class FailingLoads : DispatchProxy
     {
