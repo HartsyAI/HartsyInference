@@ -44,6 +44,7 @@ public sealed class VggtOmegaDenseHead
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "dense_head.")
     {
         ArgumentNullException.ThrowIfNull(weights);
+        VggtOmegaKeys.RequireNoOthers(weights.Keys, prefix, VggtOmegaKeys.DenseHead());
         int width = 2 * _config.Dim, shuffled = ShuffleFactor * ShuffleFactor, features = _config.Features;
         Tensor Get(string key, params long[] shape)
         {
@@ -82,8 +83,12 @@ public sealed class VggtOmegaDenseHead
         }
     }
 
-    /// <summary>Depth and confidence for the aggregator's tokens of an image of <paramref name="imageHeight"/> x <paramref name="imageWidth"/>.
-    /// <paramref name="tap"/> receives <c>dense_layer1</c> (the first level after its resize) and <c>dense_fused</c> (the neck's output, before the last position embedding).</summary>
+    /// <summary>Views the head runs at once, as upstream's <c>frames_chunk_size</c>: every view goes through the neck on its own, so a chunk changes the peak memory and no value.</summary>
+    public const int ViewsPerChunk = 8;
+
+    /// <summary>Depth and confidence for the aggregator's tokens of an image of <paramref name="imageHeight"/> x <paramref name="imageWidth"/>, <see cref="ViewsPerChunk"/> views
+    /// at a time. <paramref name="tap"/> receives <c>dense_layer1</c> (the first level after its resize) and <c>dense_fused</c> (the neck's output, before the last position
+    /// embedding) of every chunk, with that chunk's views.</summary>
     public VggtOmegaDense Forward(IBackend backend, VggtOmegaTokens tokens, int imageHeight, int imageWidth, Action<string, Tensor>? tap = null)
     {
         ArgumentNullException.ThrowIfNull(tokens);
@@ -92,14 +97,39 @@ public sealed class VggtOmegaDenseHead
             throw new InvalidOperationException("Call LoadWeights first.");
         }
 
-        int views = tokens.Views, gridH = tokens.GridHeight, gridW = tokens.GridWidth, patches = gridH * gridW, width = 2 * _config.Dim;
+        int views = tokens.Views, mapHeight = imageHeight, mapWidth = imageWidth;
+        float[]? depth = null, confidence = null;
+        for (int first = 0; first < views; first += ViewsPerChunk)
+        {
+            int count = Math.Min(ViewsPerChunk, views - first);
+            (float[] chunkDepth, float[] chunkConfidence, int height, int columns) = ForwardChunk(backend, tokens, first, count, imageHeight, imageWidth, tap);
+            if (depth is null)
+            {
+                (mapHeight, mapWidth) = (height, columns);
+                depth = new float[(long)views * height * columns];
+                confidence = new float[depth.Length];
+            }
+
+            chunkDepth.CopyTo(depth, (long)first * height * columns);
+            chunkConfidence.CopyTo(confidence!, (long)first * height * columns);
+        }
+
+        return new VggtOmegaDense(views, mapHeight, mapWidth, depth ?? [], confidence ?? []);
+    }
+
+    private (float[] Depth, float[] Confidence, int Height, int Width) ForwardChunk(
+        IBackend backend, VggtOmegaTokens tokens, int first, int count, int imageHeight, int imageWidth, Action<string, Tensor>? tap)
+    {
+        int gridH = tokens.GridHeight, gridW = tokens.GridWidth, patches = gridH * gridW, width = 2 * _config.Dim;
         Tensor[] normed = new Tensor[tokens.Taps.Length];
         try
         {
             for (int i = 0; i < normed.Length; i++)
             {
-                using Tensor patchRows = new(new TensorShape(views, patches, width), DType.F32);
-                StridedCopies.SliceAxis(backend, patchRows, tokens.Taps[i], 1, tokens.PatchStart, patches);
+                // The chunk's views and the patch rows of each, in one strided copy.
+                using Tensor patchRows = new(new TensorShape(count, patches, width), DType.F32);
+                StridedView window = StridedView.Of(tokens.Taps[i].Shape).Slice(0, first, count).Slice(1, tokens.PatchStart, patches);
+                backend.CopyStrided(patchRows, tokens.Taps[i], StridedCopySpec.Gather(window));
                 normed[i] = new Tensor(patchRows.Shape, DType.F32);
                 backend.LayerNorm(normed[i], patchRows, _normW!, _normB!, _config.Eps);
             }
@@ -122,7 +152,7 @@ public sealed class VggtOmegaDenseHead
                 confidence[i] = 1f + MathF.Exp(c[i]);
             }
 
-            return new VggtOmegaDense(views, height, columns, depth, confidence);
+            return (depth, confidence, height, columns);
         }
         finally
         {
@@ -133,16 +163,15 @@ public sealed class VggtOmegaDenseHead
         }
     }
 
-    // A 1x1 convolution to patch^2/16 channels, then torch's pixel shuffle: [views, f^2, h, w] to [views, 1, h * f, w * f].
+    // A 1x1 convolution to patch^2/16 channels, then torch's pixel shuffle: [views, f^2, h, w] to [views, 1, h * f, w * f]. The shuffle takes the two tensors as they
+    // are (it checks element counts): a Reshape view would be read back from a device for the host copy below to see a result.
     private Tensor Decode(IBackend backend, Tensor fused, Tensor weight, Tensor bias)
     {
         int views = (int)fused.Shape[0], h = (int)fused.Shape[2], w = (int)fused.Shape[3], f = ShuffleFactor;
         using Tensor packed = new(new TensorShape(views, (long)f * f, h, w), DType.F32);
         backend.Conv2D(packed, fused, weight, bias, 1, 1, 0, 0);
-        using Tensor packed5 = packed.Reshape(new TensorShape([views, (long)f * f, 1, h, w]));
         Tensor output = new(new TensorShape(views, 1, (long)h * f, (long)w * f), DType.F32);
-        using Tensor output5 = output.Reshape(new TensorShape([views, 1, 1, (long)h * f, (long)w * f]));
-        PixelShuffles.DepthToSpace(backend, output5, packed5, ShuffleSpec.ChannelsFirst(views, 1, h, w, 1, 1, f, f, ChannelOrder.CTHW));
+        PixelShuffles.DepthToSpace(backend, output, packed, ShuffleSpec.ChannelsFirst(views, 1, h, w, 1, 1, f, f, ChannelOrder.CTHW));
         return output;
     }
 }

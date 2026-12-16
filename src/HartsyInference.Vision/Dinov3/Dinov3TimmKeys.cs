@@ -13,7 +13,7 @@ public static class Dinov3TimmKeys
 {
     private static readonly string[] QkvNames = ["q_proj", "k_proj", "v_proj"];
 
-    /// <summary>The names timm and VGGT-Omega give the same DINOv3 parts: the learned storage (register) tokens and the two LayerScale vectors.</summary>
+    /// <summary>The names checkpoints give the same DINOv3 parts: the learned storage (register) tokens and the two LayerScale vectors.</summary>
     /// <param name="RegisterTokens">The storage tokens, <c>[1, n, hidden]</c>.</param>
     /// <param name="LayerScale1">The attention LayerScale under a block, <c>[hidden]</c>.</param>
     /// <param name="LayerScale2">The MLP LayerScale under a block, <c>[hidden]</c>.</param>
@@ -22,8 +22,6 @@ public static class Dinov3TimmKeys
         /// <summary>timm's names (Depth Pro 2's encoder).</summary>
         public static Names Timm { get; } = new("reg_token", "gamma_1", "gamma_2");
 
-        /// <summary>VGGT-Omega's own DINOv3 code: <c>storage_tokens</c>, <c>ls1.gamma</c>, <c>ls2.gamma</c>.</summary>
-        public static Names VggtOmega { get; } = new("storage_tokens", "ls1.gamma", "ls2.gamma");
     }
 
     /// <summary>The encoder's weights by HF name.</summary>
@@ -35,8 +33,10 @@ public static class Dinov3TimmKeys
     /// file with the flag off is ignored: it changes no output).</param>
     /// <exception cref="InvalidOperationException">A weight is missing or has the wrong shape.</exception>
     /// <exception cref="NotSupportedException">A weight is quantized, or a q/k/v bias does not match the preset.</exception>
-    /// <param name="names">The tensor names that differ between timm and VGGT-Omega; timm's by default.</param>
-    public static Dictionary<string, Tensor> ToHuggingFace(IReadOnlyDictionary<string, Tensor> weights, string prefix, Dinov2Preset preset, Names? names = null)
+    /// <param name="names">The tensor names a checkpoint family gives these parts; timm's by default.</param>
+    /// <param name="owned">Receives the tensors made for a bias the file's mask scales or zeroes; the caller frees them with the weights (see <see cref="AddBlock"/>).</param>
+    public static Dictionary<string, Tensor> ToHuggingFace(IReadOnlyDictionary<string, Tensor> weights, string prefix, Dinov2Preset preset, Names? names = null,
+        ICollection<Tensor>? owned = null)
     {
         ArgumentNullException.ThrowIfNull(weights);
         ArgumentNullException.ThrowIfNull(prefix);
@@ -59,7 +59,7 @@ public static class Dinov3TimmKeys
         }
 
         for (int i = 0; i < preset.NumLayers; i++)
-            AddBlock(result, weights, $"{prefix}blocks.{i}.", $"layer.{i}.", d, preset.IntermediateSize, preset.GatedMlp, preset.AttentionQkvBias, false, names);
+            AddBlock(result, weights, $"{prefix}blocks.{i}.", $"layer.{i}.", d, preset.IntermediateSize, preset.GatedMlp, preset.AttentionQkvBias, false, names, owned);
         return result;
     }
 
@@ -70,9 +70,10 @@ public static class Dinov3TimmKeys
     /// <param name="target">The HF prefix of the block, ending in a dot.</param>
     /// <param name="qkvBias">Whether the query and value projections have a bias; a file's bias with this off is refused.</param>
     /// <exception cref="InvalidOperationException">A weight is missing or has the wrong shape.</exception>
-    /// <exception cref="NotSupportedException">A weight is quantized, a bias does not match <paramref name="qkvBias"/>, or the file masks the key bias differently.</exception>
+    /// <param name="owned">Receives the tensors this call makes (a bias the file's mask scales or zeroes); the caller frees them with the weights. Needed only for such a file.</param>
+    /// <exception cref="NotSupportedException">A weight is quantized, a bias does not match <paramref name="qkvBias"/>, or the file's mask leaves a key bias.</exception>
     public static void AddBlock(IDictionary<string, Tensor> result, IReadOnlyDictionary<string, Tensor> weights, string source, string target, int d, int ff,
-        bool gated, bool qkvBias, bool qkNorm, Names names)
+        bool gated, bool qkvBias, bool qkNorm, Names names, ICollection<Tensor>? owned = null)
     {
         ArgumentNullException.ThrowIfNull(result);
         ArgumentNullException.ThrowIfNull(weights);
@@ -127,11 +128,12 @@ public static class Dinov3TimmKeys
         }
         else if (fusedBias)
         {
-            // The key bias is masked in the reference and the HF layout has none, so only the query and value slices are kept.
+            // The reference multiplies the fused bias by the stored mask, and the HF layout has no key bias: the query and value thirds are the bias times the mask
+            // (a view of the bias when the mask is 1 there), and the key third must come out zero.
             Tensor qkvBiasTensor = Get("attn.qkv.bias", 3 * d);
-            RequireKeyBiasMasked(weights, timm + "attn.qkv.bias_mask", d);
-            result[hf + "attention.q_proj.bias"] = qkvBiasTensor.SliceRows(0, d);
-            result[hf + "attention.v_proj.bias"] = qkvBiasTensor.SliceRows(2L * d, d);
+            (Tensor queryBias, Tensor valueBias) = MaskedQueryValueBias(weights, timm + "attn.qkv.bias_mask", qkvBiasTensor, d, owned);
+            result[hf + "attention.q_proj.bias"] = queryBias;
+            result[hf + "attention.v_proj.bias"] = valueBias;
         }
         else
         {
@@ -155,20 +157,39 @@ public static class Dinov3TimmKeys
         return tensor;
     }
 
-    // VGGT-Omega stores the key-bias mask as a buffer (1 for the query and value thirds, 0 for the key third). The HF layout drops the key bias, which is
-    // only the same computation when the mask is exactly that.
-    private static unsafe void RequireKeyBiasMasked(IReadOnlyDictionary<string, Tensor> weights, string maskKey, int d)
+    // The released files store the key-bias mask as a buffer and multiply the fused bias by it. The camera trunk's mask is 1/0/1 (query and value biases kept, key
+    // bias off); the 72 aggregator blocks' masks are all zero, so those blocks run without any q, k or v bias. A bias whose key third the mask does not zero cannot
+    // be expressed in the HF layout.
+    private static unsafe (Tensor Query, Tensor Value) MaskedQueryValueBias(
+        IReadOnlyDictionary<string, Tensor> weights, string maskKey, Tensor bias, int d, ICollection<Tensor>? owned)
     {
         if (!weights.TryGetValue(maskKey, out Tensor? mask))
-            return;
+            return (bias.SliceRows(0, d), bias.SliceRows(2L * d, d));
         if (mask.DType != DType.F32 || mask.ElementCount != 3L * d)
             throw new NotSupportedException($"'{maskKey}' is not a float32 mask of {3 * d} values.");
-        float* m = (float*)mask.DataPointer;
-        for (int i = 0; i < 3 * d; i++)
+        float* m = (float*)mask.DataPointer, b = (float*)bias.DataPointer;
+        for (int i = d; i < 2 * d; i++)
         {
-            float want = i >= d && i < 2 * d ? 0f : 1f;
-            if (m[i] != want)
-                throw new NotSupportedException($"'{maskKey}' is not the query/key/value mask 1/0/1 (value {m[i]} at {i}); the key bias cannot be dropped.");
+            if (m[i] * b[i] != 0f)
+                throw new NotSupportedException($"'{maskKey}' leaves a key bias (value {m[i] * b[i]} at {i}); the HF layout has none, so the bias cannot be dropped.");
         }
+
+        Tensor Part(int part)
+        {
+            bool ones = true;
+            for (int i = part * d; i < (part + 1) * d && ones; i++)
+                ones = m[i] == 1f;
+            if (ones)
+                return bias.SliceRows((long)part * d, d);
+            ArgumentNullException.ThrowIfNull(owned, nameof(owned));
+            Tensor scaled = new(new TensorShape(d), DType.F32);
+            float* target = (float*)scaled.DataPointer;
+            for (int i = 0; i < d; i++)
+                target[i] = b[part * d + i] * m[part * d + i];
+            owned.Add(scaled);
+            return scaled;
+        }
+
+        return (Part(0), Part(2));
     }
 }
