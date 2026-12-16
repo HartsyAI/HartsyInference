@@ -1,0 +1,288 @@
+using System.Security.Cryptography;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.Tests.Shared;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.LLM.Tests;
+
+/// <summary>Pins the three linear helpers <c>CudaBackend</c> shares since #1801 (<c>RunInt8GemmDequant</c>, <c>LaunchDp4aGemv</c>,
+/// <c>LinearOnHostDequant</c>) on small synthetic weights: every route is checked to have run, to repeat bit for bit, and (where a route has a
+/// twin) to match it bit for bit. Each output's SHA-256 prefix is logged as a <c>HASH</c> line; no hash is asserted, so on its own the test
+/// shows only that every route ran, repeats bit for bit, and that the dp4a sidecar equals the own-quantize GEMV.</summary>
+/// <remarks>To check a change to these helpers, run this class at the change and at its parent commit on the same card, driver and cuBLAS
+/// (a diff across cards or drivers means nothing), then diff the sorted <c>HASH</c> lines:
+/// <c>dotnet test tests/HartsyInference.LLM.Tests/HartsyInference.LLM.Tests.csproj --filter FullyQualifiedName~CudaBackendSharedHelperHashTests --logger "console;verbosity=detailed"</c>.
+/// A changed <c>HASH</c> line means the change moved the numerics of the route that line names; find that route and decide whether
+/// the move was intended. On a card without the W8A8 kernels or the cuBLASLt int8 GEMM (pre-Turing), the W8A8 case fails with "did not run"
+/// rather than skipping, deliberately: a pin test must not pass without running its route.</remarks>
+[Trait("Category", "GpuIntegration")]
+public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
+{
+    private const int Rows = 64;
+
+    /// <summary>The W8A8 branch of <c>LinearCore</c> (a 16-bit weight, m &gt;= 32, <c>EnableW8A8</c>): without a bias, with an F32 bias, and
+    /// with an F16 bias (the transient cast). Then the resident int8 chain, whose GEMM+dequant is the same helper, with and without bias.</summary>
+    [CudaDeviceFact]
+    public void Int8GemmDequant_W8A8AndResidentInt8_RunAndRepeat()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.EnableW8A8 = true;
+        const int k = 128, m = 64;
+        using Tensor input = RandomF32(new TensorShape(m, k), 11);
+        using Tensor weight = ToDType(RandomF32(new TensorShape(Rows, k), 12, 0.05f), DType.F16);
+        using Tensor biasF32 = RandomF32(new TensorShape(Rows), 13);
+        using Tensor biasF16 = ToDType(RandomF32(new TensorShape(Rows), 13), DType.F16);
+        foreach ((string name, Tensor? bias) in new[] { ("w8a8-nobias", (Tensor?)null), ("w8a8-biasF32", biasF32), ("w8a8-biasF16", biasF16) })
+        {
+            float[] first = Repeat(name, () =>
+            {
+                bool captured = false;
+                CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, _) => captured = true;
+                float[] values = RunLinear(backend, input, weight, bias, m);
+                CudaBackend.CaptureW8A8Operands = null;
+                Assert.True(captured, $"{name}: the W8A8 branch did not run");
+                return values;
+            });
+            Log(name, first);
+        }
+        backend.EnableW8A8 = false;
+
+        // The resident chain's other two GEMM routes must not run: no N tiling (vram.int8NChunk pinned to 0, which disables it), and
+        // no fused mma kernel (FusedInt8MmaCount unchanged; it takes only F16 outputs, and these are F32).
+        using IDisposable knobs = KnobProfileScope.Push(KnobProfile.Create("helper-hash").With(EngineKnobs.Int8NChunk, (int?)0));
+        using Tensor int8 = Int8Weight(Rows, k, 14, out Tensor rowScale);
+        using Tensor scale = rowScale;
+        using Tensor residentInput = RandomF32(new TensorShape(16, k), 15);
+        long before = backend.HostDequantCount;
+        long fusedBefore = backend.FusedInt8MmaCount;
+        foreach ((string name, Tensor? bias) in new[] { ("int8-resident-nobias", (Tensor?)null), ("int8-resident-biasF32", biasF32) })
+            Log(name, Repeat(name, () => RunLinear(backend, residentInput, int8, bias, 16)));
+        Assert.Equal(before, backend.HostDequantCount);
+        Assert.Equal(fusedBefore, backend.FusedInt8MmaCount);
+    }
+
+    /// <summary>The dp4a decode GEMV for every dtype it admits: m = 1 fed by an <c>RmsNormEmitQ8</c> sidecar (the producer's Q8_1 bytes),
+    /// m = 1 quantized by the GEMV's own pass from the same values, and m = 4. The sidecar and the own-quantize outputs must be identical.</summary>
+    [CudaDeviceFact]
+    public void Dp4aGemv_SidecarAndQuantizePaths_MatchAndRepeat()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.EnableDp4aGemv = true;
+        const int k = 256;
+        using Tensor normWeight = RandomF32(new TensorShape(k), 21, 0.5f, 1f);
+        using Tensor bias = RandomF32(new TensorShape(Rows), 22);
+        using Tensor batch = RandomF32(new TensorShape(4, k), 23);
+        int seed = 30;
+        foreach (DType dtype in new[] { DType.Q4_K, DType.Q5_K, DType.Q6_K, DType.Q2_K, DType.Q3_K, DType.Q4_0, DType.Q5_0, DType.Q8_0 })
+        {
+            using Tensor weight = QuantWeight(dtype, Rows, k, seed++);
+            foreach ((string suffix, Tensor? b) in new[] { ("bias", bias), ("nobias", (Tensor?)null) })
+            {
+                string name = $"dp4a-{dtype.Name}-{suffix}";
+                float[] sidecar = Repeat($"{name}-sidecar", () =>
+                {
+                    using Tensor x = RandomF32(new TensorShape(1, k), 24);
+                    using Tensor normed = new(new TensorShape(1, k), DType.F32);
+                    backend.RmsNormEmitQ8(normed, x, normWeight, 1e-6f);
+                    Assert.True(GpuTransferHelper.TryGetSidecar(normed, k, out _, out _, out _), $"{name}: RmsNormEmitQ8 left no sidecar");
+                    return RunLinear(backend, normed, weight, b, 1);
+                });
+                // The same activation as plain host values: no sidecar, so the GEMV quantizes it itself.
+                float[] normedHost;
+                using (Tensor x = RandomF32(new TensorShape(1, k), 24))
+                using (Tensor normed = new(new TensorShape(1, k), DType.F32))
+                {
+                    backend.RmsNormEmitQ8(normed, x, normWeight, 1e-6f);
+                    normedHost = normed.AsReadOnlySpan<float>().ToArray();
+                }
+                using Tensor plain = FromValues(new TensorShape(1, k), normedHost);
+                float[] quantized = Repeat($"{name}-quantize", () =>
+                {
+                    Assert.False(GpuTransferHelper.TryGetSidecar(plain, k, out _, out _, out _), $"{name}: the plain input has a sidecar");
+                    return RunLinear(backend, plain, weight, b, 1);
+                });
+                Assert.True(sidecar.AsSpan().SequenceEqual(quantized), $"{name}: the sidecar GEMV differs from the own-quantize GEMV");
+                Log($"{name}-m1", sidecar);
+                Log($"{name}-m4", Repeat($"{name}-m4", () => RunLinear(backend, batch, weight, b, 4)));
+            }
+        }
+    }
+
+    /// <summary>The host-dequant fallback for block-scaled weights: an nvfp4 weight (dense twin none, F16 and F32) and an mxfp8 weight whose
+    /// scale tensor is not padded to 128 rows, so the resident unpack refuses it and <c>LinearOnHostDequant</c> runs on the host copy.</summary>
+    [CudaDeviceFact]
+    public void HostDequant_Nvfp4AndMxfp8Fallbacks_RunAndRepeat()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.EnableW8A8 = false;
+        const int m = 16;
+        using Tensor input64 = RandomF32(new TensorShape(m, 64), 41);
+        using Tensor input128 = RandomF32(new TensorShape(m, 128), 42);
+        using Tensor bias = RandomF32(new TensorShape(Rows), 43);
+        foreach (DType? dense in new DType?[] { null, DType.F16, DType.F32 })
+        {
+            using Tensor weight = Nvfp4Weight(Rows, 64, 44, dense, out Tensor blockScale, out Tensor globalScale);
+            using Tensor bs = blockScale;
+            using Tensor gs = globalScale;
+            string name = $"nvfp4-dense{dense?.Name ?? "None"}";
+            Log(name, RunFallback(backend, name, input64, weight, bias, m));
+        }
+        using (Tensor weight = Mxfp8Weight(Rows, 128, 45, out Tensor blockScale))
+        using (blockScale)
+        {
+            Log("mxfp8", RunFallback(backend, "mxfp8", input128, weight, bias, m));
+            Log("mxfp8-nobias", RunFallback(backend, "mxfp8-nobias", input128, weight, null, m));
+        }
+        // The int8 call site: a BF16 activation sends a resident int8 weight to the host dequant.
+        using Tensor int8 = Int8Weight(Rows, 128, 46, out Tensor rowScale);
+        using Tensor scale = rowScale;
+        using Tensor inputBf16 = ToDType(RandomF32(new TensorShape(m, 128), 47), DType.BF16);
+        using Tensor biasBf16 = ToDType(RandomF32(new TensorShape(Rows), 48), DType.BF16);
+        long before = backend.HostDequantCount;
+        float[] int8Values = Repeat("int8-hostdequant-bf16", () =>
+        {
+            using Tensor result = new(new TensorShape(m, Rows), DType.BF16);
+            backend.Linear(result, inputBf16, int8, biasBf16);
+            using Tensor wide = result.CastTo(DType.F32);
+            return wide.AsReadOnlySpan<float>().ToArray();
+        });
+        Assert.Equal(before + 2, backend.HostDequantCount);
+        Log("int8-hostdequant-bf16", int8Values);
+    }
+
+    private float[] RunFallback(CudaBackend backend, string name, Tensor input, Tensor weight, Tensor? bias, int m)
+    {
+        long before = backend.HostDequantCount;
+        float[] values = Repeat(name, () => RunLinear(backend, input, weight, bias, m));
+        Assert.Equal(before + 2, backend.HostDequantCount);
+        Assert.All(values, v => Assert.True(float.IsFinite(v), $"{name}: a non-finite output"));
+        return values;
+    }
+
+    private static float[] RunLinear(CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m)
+    {
+        using Tensor result = new(new TensorShape(m, weight.Shape[0]), DType.F32);
+        backend.Linear(result, input, weight, bias);
+        return result.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>Runs a route twice and requires the same bits.</summary>
+    private static float[] Repeat(string name, Func<float[]> run)
+    {
+        float[] first = run();
+        float[] second = run();
+        Assert.True(first.AsSpan().SequenceEqual(second), $"{name}: two calls differ");
+        return first;
+    }
+
+    private void Log(string name, float[] values)
+    {
+        byte[] bytes = new byte[values.Length * sizeof(float)];
+        Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
+        double sumSq = 0;
+        foreach (float v in values) sumSq += (double)v * v;
+        output.WriteLine(FormattableString.Invariant(
+            $"HASH {name} {Convert.ToHexString(SHA256.HashData(bytes))[..16]} rms={Math.Sqrt(sumSq / values.Length):E4}"));
+    }
+
+    private static Tensor RandomF32(TensorShape shape, int seed, float scale = 1f, float offset = 0f)
+    {
+        Random rng = new(seed);
+        Tensor tensor = new(shape, DType.F32);
+        Span<float> span = tensor.AsSpan<float>();
+        for (int i = 0; i < span.Length; i++)
+            span[i] = offset + scale * (float)(rng.NextDouble() * 2 - 1);
+        return tensor;
+    }
+
+    private static Tensor FromValues(TensorShape shape, float[] values)
+    {
+        Tensor tensor = new(shape, DType.F32);
+        values.CopyTo(tensor.AsSpan<float>());
+        return tensor;
+    }
+
+    private static Tensor ToDType(Tensor wide, DType dtype)
+    {
+        using (wide)
+            return wide.CastTo(dtype);
+    }
+
+    private static Tensor Int8Weight(int rows, int columns, int seed, out Tensor scale)
+    {
+        Random rng = new(seed);
+        Tensor weight = new(new TensorShape(rows, columns), DType.I8);
+        Span<byte> levels = weight.AsSpan<byte>();
+        for (int i = 0; i < levels.Length; i++)
+            levels[i] = unchecked((byte)(sbyte)rng.Next(-127, 128));
+        scale = new Tensor(new TensorShape(rows), DType.F32);
+        Span<float> scales = scale.AsSpan<float>();
+        for (int i = 0; i < scales.Length; i++)
+            scales[i] = (float)(0.001 + 0.01 * rng.NextDouble());
+        weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale };
+        return weight;
+    }
+
+    /// <summary>Random GGUF blocks with every F16 scale field set to a small finite value, so no block decodes to NaN or infinity.</summary>
+    private static Tensor QuantWeight(DType dtype, int rows, int columns, int seed)
+    {
+        Random rng = new(seed);
+        Tensor weight = new(new TensorShape(rows, columns), dtype);
+        Span<byte> bytes = weight.AsSpan<byte>();
+        rng.NextBytes(bytes);
+        (int blockBytes, int[] halfOffsets) = dtype.Name switch
+        {
+            "Q4_0" => (18, new[] { 0 }),
+            "Q5_0" => (22, new[] { 0 }),
+            "Q8_0" => (34, new[] { 0 }),
+            "Q2_K" => (84, new[] { 80, 82 }),
+            "Q3_K" => (110, new[] { 108 }),
+            "Q4_K" => (144, new[] { 0, 2 }),
+            "Q5_K" => (176, new[] { 0, 2 }),
+            "Q6_K" => (210, new[] { 208 }),
+            _ => throw new ArgumentOutOfRangeException(nameof(dtype), dtype.Name),
+        };
+        Assert.Equal(0, bytes.Length % blockBytes);
+        for (int block = 0; block < bytes.Length; block += blockBytes)
+            foreach (int offset in halfOffsets)
+                BitConverter.TryWriteBytes(bytes.Slice(block + offset, 2), (Half)(0.002 + 0.004 * rng.NextDouble()));
+        return weight;
+    }
+
+    /// <summary>An nvfp4 weight whose scale tensor has only <paramref name="rows"/> rows (the resident layout pads to 128), so the
+    /// resident unpack refuses it. At most 64 rows with at most four block columns stay inside that smaller tensor's swizzled index.</summary>
+    private static Tensor Nvfp4Weight(int rows, int columns, int seed, DType? dense, out Tensor blockScale, out Tensor globalScale)
+    {
+        Random rng = new(seed);
+        Tensor weight = new(new TensorShape(rows, columns), DType.F4E2M1);
+        rng.NextBytes(weight.AsSpan<byte>());
+        blockScale = new Tensor(new TensorShape(rows, 8), DType.F8E4M3);
+        Span<byte> scales = blockScale.AsSpan<byte>();
+        for (int i = 0; i < scales.Length; i++)
+            scales[i] = (byte)rng.Next(0x28, 0x40); // E4M3 0.0625 .. 1.75: finite and positive
+        globalScale = new Tensor(new TensorShape(1), DType.F32);
+        globalScale.AsSpan<float>()[0] = 0.5f;
+        weight.QuantInfo = new QuantWeightInfo { Format = "nvfp4", BlockScale = blockScale, GlobalScale = globalScale, DenseDType = dense };
+        return weight;
+    }
+
+    /// <summary>An mxfp8 weight with the same short scale tensor as <see cref="Nvfp4Weight"/>.</summary>
+    private static Tensor Mxfp8Weight(int rows, int columns, int seed, out Tensor blockScale)
+    {
+        Random rng = new(seed);
+        Tensor weight = new(new TensorShape(rows, columns), DType.F8E4M3);
+        Span<byte> bytes = weight.AsSpan<byte>();
+        rng.NextBytes(bytes);
+        for (int i = 0; i < bytes.Length; i++)
+            if ((bytes[i] & 0x7F) == 0x7F) bytes[i] ^= 1; // no NaN
+        blockScale = new Tensor(new TensorShape(rows, 8), DType.U8);
+        Span<byte> scales = blockScale.AsSpan<byte>();
+        for (int i = 0; i < scales.Length; i++)
+            scales[i] = (byte)rng.Next(118, 126); // E8M0 2^-9 .. 2^-2
+        weight.QuantInfo = new QuantWeightInfo { Format = "mxfp8", BlockScale = blockScale };
+        return weight;
+    }
+}

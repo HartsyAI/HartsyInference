@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
@@ -236,8 +237,9 @@ public sealed partial class Qwen4Model
 
     /// <summary>One text token through the trunk from captured segments: each segment's input row is written in place, its graph replayed (or
     /// captured and launched the first time), and the host parts between segments run as in the eager step.</summary>
-    private float[] AdvanceGraphed(Qwen4DecodeState st, int id)
+    private float[] AdvanceGraphed(Qwen4DecodeState st, int id, long started, long prepareTicks)
     {
+        long handOffBefore = _handOffTicks, finalBefore = _finalReadTicks;
         int segments;
         long eagerBefore = StepGraphStats.EagerSegments, launchesBefore = _outBackend.KernelLaunches;
         long capturesBefore = StepGraphStats.Captures + StepGraphStats.Recaptures;
@@ -258,6 +260,10 @@ public sealed partial class Qwen4Model
             return rows;
         }
         StepGraphStats.GraphSteps++;
+        StepGraphStats.StepTicks += Stopwatch.GetTimestamp() - started;
+        StepGraphStats.PrepareTicks += prepareTicks;
+        StepGraphStats.HandOffTicks += _handOffTicks - handOffBefore;
+        StepGraphStats.FinalReadTicks += _finalReadTicks - finalBefore;
         // Counted on a pure replay: a step that captured also counted the launches it recorded.
         if (launchesBefore >= 0 && StepGraphStats.Captures + StepGraphStats.Recaptures == capturesBefore)
         {
@@ -271,6 +277,9 @@ public sealed partial class Qwen4Model
         }
         return rows;
     }
+
+    // Host time of the hand-off reads and the final read, summed over the steps (StepGraphCounters takes a graph step's share).
+    private long _handOffTicks, _finalReadTicks;
 
     private float[] AdvanceGraphedCore(Qwen4DecodeState st, int id, out int segments)
     {
@@ -310,7 +319,10 @@ public sealed partial class Qwen4Model
                 segments++;
                 if (!last || owned)
                 {
+                    long read = Stopwatch.GetTimestamp();
                     float[] rows = last ? FinalOutput(output) : ReadSegmentOutput(be, output);
+                    if (last) _finalReadTicks += Stopwatch.GetTimestamp() - read;
+                    else _handOffTicks += Stopwatch.GetTimestamp() - read;
                     if (owned) output.Dispose();
                     output = null;
                     if (last) return rows;
@@ -326,7 +338,10 @@ public sealed partial class Qwen4Model
                 using (finalRows) return FinalOutput(finalRows);
             }
             // The output belongs to the captured segment: read it, never dispose it.
-            return _logitsOut ? FinalOutput(output) : ReadSegmentOutput(_outBackend, output);
+            long finalRead = Stopwatch.GetTimestamp();
+            float[] result = _logitsOut ? FinalOutput(output) : ReadSegmentOutput(_outBackend, output);
+            _finalReadTicks += Stopwatch.GetTimestamp() - finalRead;
+            return result;
         }
         catch
         {

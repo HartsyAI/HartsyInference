@@ -1256,8 +1256,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             // The step graph and the device position place the row at st.Length and rotate it at st.Length plus the image's offset.
             if (deviceStep)
             {
+                long started = Stopwatch.GetTimestamp();
                 PrepareDecodeStep(st);
-                if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+                long prepared = Stopwatch.GetTimestamp();
+                if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0], started, prepared - started);
             }
             if (textAfterImage) StepGraphStats.PositionOffsetSteps++;
             StepGraphStats.EagerSteps++;
