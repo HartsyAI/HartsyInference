@@ -7,29 +7,43 @@ namespace HartsyInference.ModelAssets.Tokenizers;
 public static class SpecialSplitEncoder
 {
     /// <summary>The ids of <paramref name="text"/> as plain text, cut at every literal in <see cref="ILlmTokenizer.SpecialLiterals"/>. Text without a literal is one
-    /// <see cref="ILlmTokenizer.EncodeOrdinary"/> run.</summary>
-    public static int[] EncodeAsText(ILlmTokenizer tokenizer, string text)
+    /// <see cref="ILlmTokenizer.EncodeOrdinary"/> run. <paramref name="cancel"/> is checked about every 4,096 characters and before each piece is encoded.</summary>
+    public static int[] EncodeAsText(ILlmTokenizer tokenizer, string text, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(text);
         IReadOnlyList<string> literals = tokenizer.SpecialLiterals;
         if (literals.Count == 0 || text.Length == 0) return tokenizer.EncodeOrdinary(text);
+        // A character that starts no literal is skipped with one set lookup, not compared with every literal.
+        HashSet<char> starts = [];
+        foreach (string literal in literals)
+        {
+            if (literal.Length > 0) starts.Add(literal[0]);
+        }
         List<int> ids = new(text.Length / 3 + 8);
         int start = 0;
         int i = 0;
         while (i < text.Length)
         {
+            if ((i & 4095) == 0) cancel.ThrowIfCancellationRequested();
+            if (!starts.Contains(text[i]))
+            {
+                i++;
+                continue;
+            }
             string? literal = LiteralAt(text, i, literals);
             if (literal is null)
             {
                 i++;
                 continue;
             }
+            cancel.ThrowIfCancellationRequested();
             Append(tokenizer, text.AsSpan(start, i - start), ids);
             Append(tokenizer, literal, ids);
             i += literal.Length;
             start = i;
         }
+        cancel.ThrowIfCancellationRequested();
         Append(tokenizer, text.AsSpan(start), ids);
         return [.. ids];
     }
@@ -39,7 +53,7 @@ public static class SpecialSplitEncoder
     {
         foreach (string literal in literals)
         {
-            if (literal.Length > 0 && string.CompareOrdinal(text, at, literal, 0, literal.Length) == 0) return literal;
+            if (literal.Length > 0 && literal.Length <= text.Length - at && string.CompareOrdinal(text, at, literal, 0, literal.Length) == 0) return literal;
         }
         return null;
     }

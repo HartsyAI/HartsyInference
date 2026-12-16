@@ -18,6 +18,7 @@ internal static class NemotronDecisionRequest
             throw new ArgumentException("A decision request must contain state and questions");
         }
         CheckEnvelope(request);
+        PythonJson.RejectDuplicateKeys(request);
         return ParseQuestions(questions, config);
     }
 

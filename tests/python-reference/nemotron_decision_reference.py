@@ -1,8 +1,7 @@
 """Reference for NVIDIA Nemotron 3.5 Decision 8B (NVFP4 file), computed from saved requests with plain torch.
 
-Why not the upstream class: NemotronForDecision needs transformers >= 5.23 (Ministral3, `transformers.decision`), which this PC does not
-have and no packages are installed here. So the small parts it needs are transcribed, each from a pinned upstream source, and the weights
-are dequantised from the very NVFP4 file the C# engine loads:
+This is a transcription of the upstream parts, run on the very NVFP4 file the C# engine loads. Upstream's own NemotronForDecision (transformers >= 5.23;
+5.25.1 is in the hartsy-ref:cpu container) is run separately by nemotron_decision_upstream.py, on the BF16 release. The transcribed parts, each from a pinned source:
 
   * Prompting      : decision_utils.prepare_decisions (BF16 repo nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 @ 23d5cfcf), accuracy layout.
   * Trunk          : transformers modeling_ministral3.py + modeling_rope_utils._compute_yarn_parameters (main @ bdc94eee, 2026-11-25), bidirectional.

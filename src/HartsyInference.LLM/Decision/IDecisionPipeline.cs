@@ -8,6 +8,6 @@ public interface IDecisionPipeline : IDisposable
 {
     /// <summary>Answers a <c>/v1/systemone</c> request body with the matching response body.</summary>
     /// <exception cref="ArgumentException">The request is malformed (the API reports it as a 400).</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancel"/> was cancelled; a pipeline checks it between questions and between layers.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancel"/> was cancelled; Nemotron checks it before each question and between layers; Clef is one forward pass and checks it once, before it starts.</exception>
     string Decide(IBackend backend, string requestJson, CancellationToken cancel = default);
 }

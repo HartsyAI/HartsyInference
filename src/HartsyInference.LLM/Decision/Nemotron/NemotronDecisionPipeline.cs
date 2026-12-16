@@ -62,6 +62,12 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             {
                 if (!w.ContainsKey(key)) throw new InvalidDataException($"Nemotron Decision checkpoint '{weights}' has no '{key}'.");
             }
+            // The 99 per-tensor FP8 projections stay off the native FP8 GEMM, which would round every activation to e4m3 (with the file's static input_scale): that path has not been measured
+            // on a card that has it (SM 8.9 and newer), so every device takes the weight-widening route the CPU and the RTX 3060 runs were checked on.
+            foreach (Tensor weight in w.Values)
+            {
+                if (weight.DType == DType.F8E4M3) weight.SkipNativeFp8Gemm = true;
+            }
             trunk = new GenericTransformer(config.Trunk);
             trunk.LoadWeightsHeadless(w, "model");
             return new NemotronDecisionPipeline(config, trunk, tokenizer, w["model.embed_tokens.weight"], w["lm_head.weight"], source);
@@ -74,25 +80,20 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         }
     }
 
-    /// <summary>True when <paramref name="configJson"/> names the <see cref="NemotronDecisionConfig.Architecture"/> architecture.</summary>
-    public static bool IsNemotronDecision(string configJson)
-    {
-        using JsonDocument doc = JsonDocument.Parse(configJson);
-        return doc.RootElement.TryGetProperty("architectures", out JsonElement arch) && arch.ValueKind == JsonValueKind.Array
-            && arch.EnumerateArray().Any(a => a.ValueKind == JsonValueKind.String && a.GetString() == NemotronDecisionConfig.Architecture);
-    }
-
     /// <summary>The decision contract the pipeline reads.</summary>
     public NemotronDecisionConfig Config => _config;
 
     /// <inheritdoc/>
-    public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default)
+    public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default) => Decide(backend, requestJson, cancel, afterQuestion: null);
+
+    /// <summary><see cref="Decide(IBackend, string, CancellationToken)"/> that reports each question's index once it is scored, so a test can act between two questions.</summary>
+    internal string Decide(IBackend backend, string requestJson, CancellationToken cancel, Action<int>? afterQuestion)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         using JsonDocument doc = JsonDocument.Parse(requestJson);
         JsonElement request = doc.RootElement;
         NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(request, _config, out JsonElement state);
-        int[] stateIds = _prompt.StateIds(state);
+        int[] stateIds = _prompt.StateIds(state, cancel);
 
         // Every question is rendered and measured before the first read, as upstream's prepare_decisions does, so a request that is too long fails at once and not after
         // the early questions have been scored. Ministral 3 scales each query by 1 + beta * ln(1 + floor(position / original_max_position_embeddings)); the shared
@@ -102,7 +103,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         for (int i = 0; i < questions.Length; i++)
         {
             NemotronDecisionQuestion q = questions[i];
-            int[] ids = [.. stateIds, .. _prompt.QuestionIds(q)];
+            int[] ids = [.. stateIds, .. _prompt.QuestionIds(q, cancel)];
             if (ids.Length > _config.MaxInputTokens)
                 throw new ArgumentException($"{q.Name}: {ids.Length} tokens exceed max_input_tokens={_config.MaxInputTokens}; input is not truncated");
             if (ids.Length > limit)
@@ -121,6 +122,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
                 inputTokens += reads[i].Length;
                 writer.WritePropertyName(q.Name);
                 NemotronDecisionAnswers.Write(writer, q, DecisionMath.Softmax(logits, _config.Temperature[q.Type]));
+                afterQuestion?.Invoke(i);
             }
             return inputTokens;
         });

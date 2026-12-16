@@ -58,4 +58,23 @@ public sealed class SpecialSplitEncoderTests
         Assert.Equal([1006], SpecialSplitEncoder.EncodeAsText(new RunTokenizer(), "a<b>cd"));
         Assert.Empty(SpecialSplitEncoder.EncodeAsText(new RunTokenizer("<x>"), ""));
     }
+
+    [Fact]
+    public void ACancelledToken_StopsTheScan()
+    {
+        using CancellationTokenSource cts = new();
+        cts.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() => SpecialSplitEncoder.EncodeAsText(new RunTokenizer("<a>"), "x<a>y", cts.Token));
+    }
+
+    [Fact]
+    public void ALongTextWithOneLiteral_IsCutOnlyThere()
+    {
+        string text = new string('q', 200_000) + "<a>" + new string('r', 3);
+
+        int[] ids = SpecialSplitEncoder.EncodeAsText(new RunTokenizer("<a>", "<b>", "<c>d"), text);
+
+        Assert.Equal([1000 + 200_000, 1003, 1003], ids);
+    }
 }

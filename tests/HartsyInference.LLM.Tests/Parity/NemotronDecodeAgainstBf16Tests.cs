@@ -10,23 +10,22 @@ namespace HartsyInference.LLM.Tests.Parity;
 /// The NVFP4 file is not a plain rounding of the BF16 one (it was calibrated or tuned: some FP8 elements are beyond half a step of their BF16 value), so this is a check of the decode,
 /// not of the model: a nibble, block scale or tensor scale read wrongly moves whole blocks or rows and lands at tens of percent of relative RMS error, while the file's own difference
 /// is a few percent (measured and printed per run). Norms (two of the 68 differ by at most 3.1e-5), embeddings and the output head are BF16 in both files and must match.
-/// Needs both releases: NEMOTRON_DECISION_MODEL is the NVFP4 <c>model.safetensors</c>, NEMOTRON_BF16_DIR the BF16 folder.</summary>
+/// Needs both releases: NEMOTRON_DECISION_MODEL is the NVFP4 <c>model.safetensors</c>, NEMOTRON_BF16_MODEL the first <c>model-0000N-of-0000M.safetensors</c> of the BF16 release.</summary>
 public sealed class NemotronDecodeAgainstBf16Tests
 {
     private const string Nvfp4Var = "NEMOTRON_DECISION_MODEL";
-    private const string Bf16Var = "NEMOTRON_BF16_DIR";
+    private const string Bf16Var = "NEMOTRON_BF16_MODEL";
 
     private readonly ITestOutputHelper _output;
 
     public NemotronDecodeAgainstBf16Tests(ITestOutputHelper output) => _output = output;
 
-    [RealWeightsFact(Nvfp4Var)]
+    [RealWeightsFact(Nvfp4Var, Bf16Var)]
     [Trait("Category", "Integration")]
     public void DecodedProjections_AreWithinTheRoundingOfTheirFormat_OfTheBf16Weights()
     {
-        string? nvfp4 = Environment.GetEnvironmentVariable(Nvfp4Var);
-        string? bf16 = Environment.GetEnvironmentVariable(Bf16Var);
-        if (string.IsNullOrEmpty(nvfp4) || string.IsNullOrEmpty(bf16) || !File.Exists(nvfp4) || !Directory.Exists(bf16)) return;
+        string nvfp4 = Environment.GetEnvironmentVariable(Nvfp4Var)!;
+        string bf16 = Path.GetDirectoryName(Environment.GetEnvironmentVariable(Bf16Var)!)!;
 
         using CheckpointSource source = CheckpointSource.Open(nvfp4, new CheckpointOpenOptions());
         List<SafeTensorsLoader> shards = [];

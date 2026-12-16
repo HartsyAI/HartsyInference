@@ -34,18 +34,18 @@ internal sealed class NemotronDecisionPrompt
     }
 
     /// <summary>The shared part of every read of one request: <paramref name="state"/> closed by the state-end token.</summary>
-    internal int[] StateIds(JsonElement state)
+    internal int[] StateIds(JsonElement state, CancellationToken cancel = default)
     {
         List<int> ids = [.. _tokenizer.Encode(SystemTurn, addSpecial: true)];
         // json.dumps({"state": state})[:-1]: the state value is written, the outer object is left open.
-        ids.AddRange(SpecialSplitEncoder.EncodeAsText(_tokenizer, UserOpening + "{\"state\": " + PythonJson.Dumps(state)));
+        ids.AddRange(SpecialSplitEncoder.EncodeAsText(_tokenizer, UserOpening + "{\"state\": " + PythonJson.Dumps(state), cancel));
         ids.Add(_config.StateEndTokenId);
         return [.. ids];
     }
 
     /// <summary>The tokens that follow the state: the question and its options, then the assistant turn ending at the readout token.</summary>
     /// <exception cref="InvalidDataException">The rendering does not end in exactly one readout token.</exception>
-    internal int[] QuestionIds(NemotronDecisionQuestion q)
+    internal int[] QuestionIds(NemotronDecisionQuestion q, CancellationToken cancel = default)
     {
         StringBuilder fields = new();
         fields.Append("{\"question\": ").Append(PythonJson.Dumps(q.Instructions)).Append(", \"options\": [");
@@ -60,7 +60,7 @@ internal sealed class NemotronDecisionPrompt
         }
         fields.Append("]}");
         // The state's object is still open, so the question's fields continue it after ", " and drop their own opening brace.
-        int[] ids = [.. SpecialSplitEncoder.EncodeAsText(_tokenizer, ", " + fields.ToString()[1..]), .. _tokenizer.Encode(AssistantTurn, addSpecial: true)];
+        int[] ids = [.. SpecialSplitEncoder.EncodeAsText(_tokenizer, ", " + fields.ToString()[1..], cancel), .. _tokenizer.Encode(AssistantTurn, addSpecial: true)];
         if (ids[^1] != _config.ReadoutTokenId || ids.Count(t => t == _config.ReadoutTokenId) != 1)
             throw new InvalidDataException("The decision template must produce exactly one trailing trained mask.");
         return ids;

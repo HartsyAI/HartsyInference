@@ -22,6 +22,28 @@ internal static class PythonJson
     }
 
     /// <summary><c>json.dumps(value, ensure_ascii=False)</c>: <c>", "</c> and <c>": "</c> separators, keys in request order. A string is quoted.</summary>
+    /// <summary>Refuses an object that names a key twice, at any depth. Python's <c>json.loads</c> keeps the last value of a repeated key and <see cref="JsonDocument"/> keeps both, so a
+    /// request with a repeated key would render another prompt than the reference does, and write the key twice in the answer.</summary>
+    /// <exception cref="ArgumentException">A key is repeated.</exception>
+    internal static void RejectDuplicateKeys(JsonElement value, string where = "request")
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                HashSet<string> seen = new(StringComparer.Ordinal);
+                foreach (JsonProperty p in value.EnumerateObject())
+                {
+                    if (!seen.Add(p.Name)) throw new ArgumentException($"{where} names the key '{p.Name}' twice; a JSON object must not repeat a key");
+                    RejectDuplicateKeys(p.Value, $"{where}.{p.Name}");
+                }
+                break;
+            case JsonValueKind.Array:
+                int index = 0;
+                foreach (JsonElement item in value.EnumerateArray()) RejectDuplicateKeys(item, $"{where}[{index++}]");
+                break;
+        }
+    }
+
     internal static string Dumps(JsonElement value)
     {
         StringBuilder sb = new();

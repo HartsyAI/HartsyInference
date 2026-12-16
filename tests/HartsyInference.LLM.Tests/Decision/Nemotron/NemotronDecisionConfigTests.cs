@@ -112,12 +112,4 @@ public sealed class NemotronDecisionConfigTests
         string json = Edited(DecisionJson(), r => r["state_end_token_id"] = 100);
         Assert.Throws<HartsyInferenceException>(() => NemotronDecisionConfig.FromJson(ConfigJson(), json));
     }
-
-    [Fact]
-    public void TheArchitectureProbe_FindsOnlyTheDecisionModel()
-    {
-        Assert.True(NemotronDecisionPipeline.IsNemotronDecision(ConfigJson()));
-        Assert.False(NemotronDecisionPipeline.IsNemotronDecision("""{"architectures":["Qwen3_5ForConditionalGeneration"]}"""));
-        Assert.False(NemotronDecisionPipeline.IsNemotronDecision("{}"));
-    }
 }

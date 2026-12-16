@@ -203,6 +203,8 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
 - [ ] T5/seq2seq generation in TextService; implementation inside a model is not catalog/CLI reachability.
 - [ ] Audit catalog assets, hashes, and real consumer-path coverage against per-model evidence; avoid stale entry counts.
 - [ ] Per-provider audio unload endpoint.
+- [ ] Typed decisions (`POST /v1/systemone`, Clef and Nemotron 3.5 Decision): take `DeviceGate` and evict a cached decision model when another model loads (`DecisionService` keeps its own cache and has neither).
+- [ ] Nemotron Decision: the packed layouts (`state_sees_no_questions`, `state_sees_all_questions`), reads past 16,384 tokens (`llama_4_scaling_beta`), and a measured native-FP8 run on SM 8.9+ (its 99 FP8 projections are kept off that route until then).
 
 ## 10. Release / production hardening
 
