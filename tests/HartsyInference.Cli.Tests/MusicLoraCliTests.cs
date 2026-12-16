@@ -26,8 +26,10 @@ public sealed class MusicLoraCliTests
             Assert.NotNull(settings.GetProperty("Loras")!.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>());
             Assert.NotNull(settings.GetProperty("LoraWeights")!.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>());
         }
-        // The music command has no text-encoder strength option, as image has none.
-        Assert.DoesNotContain(typeof(MusicCommand.Settings).GetProperties(), p => p.Name.Contains("TextEncoder", StringComparison.Ordinal));
+        // Only those two LoRA options: no text-encoder strength option, as image has none.
+        Assert.Equal(["lora", "lora-weight"], typeof(MusicCommand.Settings).GetProperties()
+            .SelectMany(p => p.GetCustomAttributes<CommandOptionAttribute>()).SelectMany(a => a.LongNames)
+            .Where(n => n.Contains("lora", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
     }
 
     [Fact]
