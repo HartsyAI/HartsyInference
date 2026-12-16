@@ -594,8 +594,9 @@ internal static class LongCatRecipeSupport
     /// (LongCat's DiT zeroes and masks them itself).</summary>
     internal static (LongCatPrompt Positive, LongCatPrompt Negative) EncodePrompts(IBackend backend, LongCatParts parts, string prompt, string negative)
     {
-        int[] positiveTokens = parts.Tokenizer.Encode(prompt);
-        int[] negativeTokens = parts.Tokenizer.Encode(negative);
+        // Upstream prompt_clean (ftfy, HTML unescape, whitespace) runs on both prompts before tokenizing.
+        int[] positiveTokens = parts.Tokenizer.Encode(PythonTextClean.PromptClean(prompt));
+        int[] negativeTokens = parts.Tokenizer.Encode(PythonTextClean.PromptClean(negative));
         Tensor[] embeds = VideoRecipeUtils.EncodeUmT5PromptBatchKeepingPadding(backend, parts.Umt5, parts.CaptionChannels,
             parts.Tokenizer.MaxLength, positiveTokens, negativeTokens);
         try
