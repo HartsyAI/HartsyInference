@@ -1,3 +1,5 @@
+using HartsyInference.ThreeD.Models.Grog3D;
+
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
 /// <summary>Enumerates the tensors a TRELLIS.2 flow checkpoint holds for a <see cref="Trellis2FlowConfig"/>, under the upstream
@@ -18,6 +20,8 @@ public static class Trellis2FlowKeyMap
         AddLinear(specs, "out_layer", config.OutChannels, c);
         for (int i = 0; i < config.NumBlocks; i++)
             AddBlock(specs, config, $"blocks.{i}");
+        if (config.Grog3D is { } grog)
+            AddGrog3D(specs, grog, c, config.CondChannels);
         return specs;
     }
 
@@ -41,6 +45,40 @@ public static class Trellis2FlowKeyMap
             AddLinear(specs, $"{p}.cross_attn.proj_linear", c, config.ProjInChannels);
         AddLinear(specs, $"{p}.mlp.mlp.0", config.MlpHidden, c);
         AddLinear(specs, $"{p}.mlp.mlp.2", c, config.MlpHidden);
+    }
+
+    // Grog3D's per-view camera MLP and its per-voxel point branch (a Perceiver of cross-attention blocks and one adapter per residual block), under
+    // the checkpoint's own names; nn.MultiheadAttention keeps its packed in_proj tensors.
+    private static void AddGrog3D(List<ShapeVaeKeyMap.TensorSpec> specs, Grog3DConditioningConfig g, int modelChannels, int condChannels)
+    {
+        int w = g.PointChannels;
+        AddLinear(specs, "view_camera.mlp.0", g.CameraHiddenChannels, g.CameraChannels);
+        AddLinear(specs, "view_camera.mlp.2", condChannels, g.CameraHiddenChannels);
+        string a = "point_conditioning.aggregator";
+        Add(specs, $"{a}.input_projection.weight", w, Grog3DConditioningConfig.PointFeatureChannels);
+        AddLinear(specs, $"{a}.query_embedding.linear", w, 3 * (2 * g.QueryFrequencies + 1));
+        for (int i = 0; i < g.PerceiverBlocks; i++)
+        {
+            string b = $"{a}.cross_blocks.{i}";
+            foreach (string norm in new[] { "norm_q", "norm_kv", "norm_mlp" })
+            {
+                Add(specs, $"{b}.{norm}.weight", w);
+                Add(specs, $"{b}.{norm}.bias", w);
+            }
+
+            Add(specs, $"{b}.attn.in_proj_weight", 3 * w, w);
+            Add(specs, $"{b}.attn.in_proj_bias", 3 * w);
+            AddLinear(specs, $"{b}.attn.out_proj", w, w);
+            AddLinear(specs, $"{b}.mlp.0", 4 * w, w);
+            AddLinear(specs, $"{b}.mlp.2", w, 4 * w);
+        }
+
+        for (int i = 0; i < g.ResidualBlocks; i++)
+        {
+            Add(specs, $"point_conditioning.block_adapters.{i}.1.weight", g.ConditioningWidth, w);
+            Add(specs, $"point_conditioning.block_adapters.{i}.3.weight", g.AdapterRank, g.ConditioningWidth);
+            Add(specs, $"point_conditioning.block_adapters.{i}.5.weight", modelChannels, g.AdapterRank);
+        }
     }
 
     private static void AddGammas(List<ShapeVaeKeyMap.TensorSpec> specs, string p, Trellis2FlowConfig config)
