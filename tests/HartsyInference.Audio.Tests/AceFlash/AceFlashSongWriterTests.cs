@@ -161,6 +161,7 @@ public sealed class AceFlashSongWriterTests
             AceFlashSong song = new AceFlashSongWriter(model, vocabulary).Write(request, (_, _, limit) => model.Limit = limit);
             Assert.Equal(Text(c, "plan"), song.Plan.Text);
             Assert.Equal(Text(c, "score"), song.Score);
+            Assert.Equal(name is "a score that ends too soon" or "a score without an end" or "a score without a bar", song.ScoreTruncated);
             Assert.Equal(c.GetProperty("duration").GetDouble(), song.Duration);
             Assert.Equal(c.GetProperty("codes").EnumerateArray().Select(v => v.GetInt32()), song.Codes);
             List<(AceFlashStage, string, long, int)> want = [.. c.GetProperty("calls").EnumerateArray().Select(call =>
