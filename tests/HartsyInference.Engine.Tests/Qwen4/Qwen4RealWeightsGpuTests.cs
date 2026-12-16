@@ -746,7 +746,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     /// reply and the next <c>QWEN4_GROWTH_MORE</c> characters, past the reserve. <c>QWEN4_GROWTH_MODE</c>:
     /// <list type="bullet">
     /// <item><c>grow</c> (default): turn 2 grows the caches and reuses turn 1; a third turn grows again.</item>
-    /// <item><c>refuse</c>: the growth has no room (the trunk's test hook), so turn 2 drops the conversation by name; turn 3 reuses turn 2.</item>
+    /// <item><c>refuse</c>: the growth has no room (the trunk's test hook; with <c>QWEN4_GROWTH_REFUSE_DEVICE</c>, on that stage's device
+    /// only), so turn 2 drops the conversation by name; turn 3 reuses turn 2.</item>
     /// <item><c>image</c>: turn 1 also carries <c>QWEN4_IMAGE</c>; turn 2, its follow-up past the reserve, prefills in full on the image
     /// generator (no reuse) and equals the full prefill.</item>
     /// <item><c>old-routes</c>: the profile is applied before the load; turn 2 prefills in full with no reuse note.</item>
@@ -810,13 +811,19 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         // A one-token turn 1 leaves a state built by prefill alone, so the reused turn 2 can equal the full prefill; a longer reply's state
         // is built by decode steps, whose summation order differs from a prefill's and can tip a long-context near-tie.
         TextResult one = await Turn("turn 1", Ask(history) with { MaxTokens = 1 });
-        if (mode == "refuse") model.Trunk.GrowRoomForTest = 0;
+        string? refuseOn = Environment.GetEnvironmentVariable("QWEN4_GROWTH_REFUSE_DEVICE") is { Length: > 0 } d ? d : null;
+        if (mode == "refuse")
+        {
+            model.Trunk.GrowRoomForTest = 0;
+            model.Trunk.GrowRoomForTestDevice = refuseOn;
+        }
         string more = text[Math.Min(firstChars, text.Length)..Math.Min(firstChars + moreChars, text.Length)];
         List<TextMessage> second = [.. history, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
             new TextMessage { Role = TextRole.User, Content = more + "\n\nAnd this part? One sentence." }];
         TextResult two = await Turn("turn 2", Ask(second));
         string? note = model.LastReuseNote;
         model.Trunk.GrowRoomForTest = null;
+        model.Trunk.GrowRoomForTestDevice = null;
         TextResult full = await Turn("turn 2, full prefill (other tenant)", Ask(second) with { TenantId = "qwen4-growth-cold" });
         lines.Add($"turn 2 replies equal: {two.Text == full.Text}");
         if (two.Text != full.Text) lines.Add($"  reused: {two.Text}\n  full:   {full.Text}");
@@ -829,6 +836,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             case "refuse":
                 if (two.CachedPromptTokens != 0) failures.Add($"turn 2 reused {two.CachedPromptTokens} with no room");
                 if (note is null || !note.Contains("growing the attention caches", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                if (refuseOn is not null && note?.Contains($"on {refuseOn} ", StringComparison.Ordinal) != true)
+                    failures.Add($"turn 2's refusal does not name {refuseOn}: {note}");
                 break;
             case "image":
                 // An image prompt runs on the image generator, which prefills in full and never offers the held state for reuse.

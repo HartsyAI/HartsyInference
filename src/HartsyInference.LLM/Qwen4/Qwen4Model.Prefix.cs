@@ -42,6 +42,10 @@ public sealed partial class Qwen4Model
     /// device.</summary>
     internal long? GrowRoomForTest { get; set; }
 
+    /// <summary>Test hook: with <see cref="GrowRoomForTest"/>, the one device (as it prints, e.g. <c>cuda:1</c>) whose stage reports that room;
+    /// the other stages read their device. Null: every stage.</summary>
+    internal string? GrowRoomForTestDevice { get; set; }
+
     /// <summary>Grows the attention caches of <paramref name="st"/> to <paramref name="toTokens"/> in place, keeping every row held (keys,
     /// values, the device indexer's keys and pooled groups; the waiting hidden rows are bounded and stay where they are): a held
     /// conversation that outgrows its context keeps being reused. Each stage is checked first against its room as
@@ -81,7 +85,7 @@ public sealed partial class Qwen4Model
             }
             long room;
             bool check;
-            if (GrowRoomForTest is long forced)
+            if (GrowRoomForTest is long forced && (GrowRoomForTestDevice is null || GrowRoomForTestDevice == be.Device.ToString()))
             {
                 room = forced;
                 check = true;
