@@ -2,7 +2,8 @@ using System.Text.Json;
 
 namespace HartsyInference.Tests.Shared;
 
-/// <summary>A Hugging Face <c>tokenizer.json</c> with one token for each byte and no merges, then the given special tokens.</summary>
+/// <summary>A Hugging Face <c>tokenizer.json</c> with one token for each byte, then the given special tokens. The
+/// loader refuses a file without merges, so there is one that no test text uses.</summary>
 internal static class TinyTokenizerJson
 {
     /// <summary>The ids of the bytes; the first special token has this id.</summary>
@@ -20,7 +21,7 @@ internal static class TinyTokenizerJson
         }
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
-            model = new { type = "BPE", vocab, merges = Array.Empty<string>() },
+            model = new { type = "BPE", vocab, merges = (string[])["~ ~"] },
             added_tokens = specials.Select((content, i) => new { id = Bytes + i, content, special = true }),
         });
     }
