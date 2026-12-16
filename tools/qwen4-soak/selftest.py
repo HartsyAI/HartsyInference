@@ -131,6 +131,55 @@ def check_detectors():
                                ("", "tool_calls", True), ("Done, the tests pass.", "stop", False),
                                ("The function `parse_when` returns UTC.", "stop", False)]:
         check(ls.suspected_dropped_call(text, [], finish) == want, f"dropped-call detector on {text[:30]!r}/{finish}: {want}")
+    # Truncated tool calls: a task turn out of max_tokens with no call and empty content, or with an unclosed call header.
+    for args, want, what in [
+            (("task", "length", 4096, 4096, 0, 0), True, "empty content at max_tokens"),
+            (("task", "length", 4095, 4096, 0, 0), True, "one token short of max_tokens (counting slack)"),
+            (("task", "length", 4096, 4096, 0, 120), False, "real content is judged as before"),
+            (("task", "length", 4096, 4096, 1, 0), False, "a closed tool call is judged as before"),
+            (("task", "stop", 4096, 4096, 0, 0), False, "a stop finish is not a truncation"),
+            (("probe", "length", 3072, 3072, 0, 0), False, "a probe cut is probe_truncated, not this"),
+            (("task", "length", 900, 4096, 0, 0), False, "length below max_tokens with nothing is not this")]:
+        check(ls.tool_call_truncated(*args) == want, f"truncated-call classifier: {what}")
+    partial = "<tool_call>\n<function=write_file>\n<parameter=path>\nx.py\n<parameter=content>\nimport os\n"
+    check(ls.unclosed_call_markup(partial) and ls.tool_call_truncated("task", "length", 100, 4096, 0, len(partial), True),
+          "an unclosed call header in the content (the engine's coming fix) is a truncated call")
+    check(not ls.unclosed_call_markup("<tool_call>\n<function=x>\n</function>\n</tool_call>"), "a closed call header is not unclosed")
+    # The box defaults: an early task turn gets the full 12,288; the trigger keeps 8,192 plus the end-of-conversation reserve.
+    with tempfile.TemporaryDirectory() as tmp:
+        session = ls.Session({"out": tmp, "test_timeout": 60, "python_timeout": 10, "context_limit": 32768, "max_tokens": 12288,
+                              "min_task_reply": 8192, "compact_at": 0.9, "probe_max_tokens": 3072, "summary_max_tokens": 3072,
+                              "chars_per_token": 3.0}, ls.load_suite())
+        soft = session.soft_limit()
+        end = soft + 8192 + session.compaction_reserve()
+        check(end <= 32768, f"compaction budget at 32,768 with max_tokens 12,288 / min task reply 8,192: trigger {soft:.0f} "
+                            f"({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
+    # Memory verdicts on synthetic readings (one per minute over three hours): plateau passes, leaks fail.
+    def series(fn):
+        return [{"t": i * 60.0, "seq": i, "gpus": [{"index": 0, "mem_used_mib": 20000.0}, {"index": 1, "mem_used_mib": fn(i)[1]}],
+                 "rss_mib": fn(i)[0] + 1500, "rss_anon_mib": fn(i)[0]} for i in range(180)]
+    import math
+    shapes = {
+        "S3 plateau (RssAnon up 1.8 GB in 45 min then +-800 MiB; GPU 1 steps +416 MiB, last step at 85 min)":
+            (lambda i: (4900 + 1800 * min(i, 45) / 45 + (800 * math.sin(i / 2.0) if i > 45 else 0),
+                        7625 + 104 * sum(1 for step in (20, 45, 70, 85) if i >= step)), "PASS", "PASS"),
+        "linear RSS leak 400 MiB/h": (lambda i: (5000 + i * 400 / 60, 8000), "FAIL", "PASS"),
+        "slow RSS leak 150 MiB/h (medians move under 512 MiB)": (lambda i: (5000 + i * 150 / 60, 8000), "FAIL", "PASS"),
+        "linear VRAM leak 120 MiB/h on GPU 1": (lambda i: (5000, 8000 + i * 2), "PASS", "FAIL"),
+    }
+    th = dict(ls.DEFAULT_THRESHOLDS)
+    # Reported, not asserted: how much a slow oscillation or a late allocator step moves the slope (the risks to read
+    # against the real S3 samples).
+    for name, fn in [("+-800 MiB RSS oscillation with a 44-minute period", lambda i: (6700 + 800 * math.sin(i / 7.0), 8000)),
+                     ("one 104 MiB VRAM step at 110 minutes", lambda i: (6700, 8000 + (104 if i >= 110 else 0)))]:
+        got = {v["name"]: v for v in ls.memory_verdicts(series(fn), [], th, [])}
+        print(f"  info memory verdicts on {name}: rss {got['rss_growth']['status']} ({got['rss_growth']['value']}); "
+              f"vram {got['vram_flat']['status']} ({got['vram_flat']['value']})", flush=True)
+    for name, (fn, want_rss, want_vram) in shapes.items():
+        got = {v["name"]: v for v in ls.memory_verdicts(series(fn), [], th, [])}
+        check(got["rss_growth"]["status"] == want_rss and got["vram_flat"]["status"] == want_vram,
+              f"memory verdicts on {name}: rss {got['rss_growth']['status']} (want {want_rss}), vram {got['vram_flat']['status']} "
+              f"(want {want_vram}); {got['rss_growth']['value']}")
     # Model code is bounded: output capped, wall time, memory (POSIX only).
     with tempfile.TemporaryDirectory() as tmp:
         ws = ls.Workspace(tmp, test_timeout=10, python_timeout=4)
@@ -226,8 +275,14 @@ FAULTS = [
     ("loop_reply", "loop_reply", "output_integrity", 1, [], [], {}, 0.5),
     ("refusal", "refusal", "http_errors", 1, [], [], {}, 0.5),
     ("slow_turn", "slow_turn", "timeouts", 1, [], ["--stall-timeout", "1"], {"slow_seconds": 2.5}, 0.5),
-    ("vram_growth", "vram_growth", "vram_flat", 1, [], [], {}, 0.65),
-    ("rss_growth", "rss_growth", "rss_growth", 1, [], [], {}, 0.65),
+    ("vram_leak", "vram_leak", "vram_flat", 1, [], [], {}, 0.5),
+    ("rss_leak", "rss_leak", "rss_growth", 1, [], [], {}, 0.5),
+    # Too slow to move the quarter medians past 512 MiB: only the slope catches it.
+    ("rss_slow_leak", "rss_slow_leak", "rss_growth", 1, [], [], {}, 0.5),
+    # One call cut with empty content, one with the unclosed call as text: 2 of about 90 task turns, over 1%.
+    ("truncated_call", "truncated_call", "budget_truncation", 1, [], [], {}, 0.5),
+    # A task whose every turn is cut: stopped after 3 as a failed task (which can be a late control task).
+    ("spiral", "spiral", "budget_truncation", 1, ["quality_vs_control"], [], {}, 0.5),
     ("wrong_recall", "wrong_recall", "recall", 1, [], [], {}, 0.5),
     # Without a compaction there are no late attempts to compare with the control arm.
     ("context limit 1,000,000 (no compaction)", None, "compactions", 1, ["quality_vs_control"], ["--context-limit", "1000000"], {"context_limit": 0}, 0.5),
@@ -258,6 +313,15 @@ def check_faults(scratch, clean_requests):
         if allowed is not None:
             stray = [n for n in others if n not in allowed]
             check(not stray, f"fault {label} leaves the other verdicts passing (not passing: {others or 'none'}; allowed: {allowed or 'none'})")
+        if fault == "spiral":
+            events = ls._read_jsonl(os.path.join(out, "events.jsonl"))
+            stopped = [e for e in events if e["kind"] == "task_result" and e["reason"] == "truncation_spiral"]
+            finished = any(e["kind"] == "session_end" for e in events)
+            after = [e for e in events if e["kind"] == "task_result" and stopped and e["seq"] > stopped[0]["seq"]]
+            check(len(stopped) == 1 and not stopped[0]["passed"] and finished and after,
+                  f"the spiral stopped one task as failed after 3 cut turns and the session went on ({len(after)} tasks after it)")
+        if fault == "rss_slow_leak":
+            check("slope" in v[target]["value"], f"the slow leak fails on its slope: {v[target]['value']}")
         if fault == "bad_tool_json":
             # The engine refuses non-JSON arguments in the history; the harness must send them back as {} and go on.
             check(v["http_errors"]["status"] == "PASS", f"malformed calls did not wedge the conversation (http_errors {v['http_errors']['value']})")
@@ -269,9 +333,9 @@ def check_guards(scratch):
     """Behaviours that are not verdicts: each is shown to trigger."""
     print("5. guards", flush=True)
     rows = []
-    # Memory that grows only during the warm-up (experts loading on first use) must not fail.
+    # The S3 memory shape (RssAnon plateau after a climb, GPU 1 allocator steps) must not fail.
     out = os.path.join(scratch, "guard-warmup")
-    server, _, url = mock_server.start(faults=["warmup_growth"], context_limit=CONTEXT)
+    server, _, url = mock_server.start(faults=["memory_plateau"], context_limit=CONTEXT)
     try:
         code, _ = run_harness(url, out)
     finally:
@@ -279,7 +343,7 @@ def check_guards(scratch):
     v = statuses(load_summary(out))
     ok = v["vram_flat"]["status"] == "PASS" and v["rss_growth"]["status"] == "PASS"
     check(ok, f"growth during the warm-up only passes: vram {v['vram_flat']['value']}; rss {v['rss_growth']['value']}")
-    rows.append({"guard": "memory grows during warm-up only (warmup_growth)", "expected": "vram_flat and rss_growth PASS",
+    rows.append({"guard": "S3 memory plateau (memory_plateau)", "expected": "vram_flat and rss_growth PASS",
                  "got": f"{v['vram_flat']['status']} / {v['rss_growth']['status']}", "ok": ok})
     # A thinking-mode switch inside a conversation (probes with thinking off after thinking task turns): the mock, like the
     # engine, starts the prompt with the reasoning mode, so the switch re-prefills everything. It must be counted as a mode
@@ -348,6 +412,34 @@ def check_guards(scratch):
               f"output_integrity {v['output_integrity']['status']}")
     rows.append({"guard": "probe replies cut inside their reasoning (truncate_probes)", "expected": "probe_truncated, recall not FAIL, integrity PASS",
                  "got": f"{n_trunc} truncated, recall {v['recall']['status']}, integrity {v['output_integrity']['status']}", "ok": ok})
+    # --rescore of an S3-format file: before the classification existed, a cut call was recorded as thinking_unclosed /
+    # empty_reply with no tool_call_truncated field; the new logic must reclassify it and print both verdict sets.
+    src = os.path.join(scratch, "fault-truncated_call")
+    legacy = os.path.join(scratch, "guard-rescore-s3")
+    os.makedirs(legacy)
+    rows_in = [json.loads(line) for line in ls.read_text(os.path.join(src, "events.jsonl")).splitlines()]
+    cut = 0
+    for r in rows_in:
+        if r.get("tool_call_truncated"):
+            cut += 1
+            r["integrity"] = ["thinking_unclosed"] if cut % 2 else ["empty_reply"]
+        r.pop("tool_call_truncated", None)
+        r.pop("unclosed_call_markup", None)
+    ls.write_text(os.path.join(legacy, "events.jsonl"), "".join(json.dumps(r) + "\n" for r in rows_in))
+    shutil.copyfile(os.path.join(src, "samples.jsonl"), os.path.join(legacy, "samples.jsonl"))
+    old = load_summary(src)
+    for v in old["verdicts"]:
+        if v["name"] == "output_integrity":
+            v["status"] = "FAIL"            # what the old harness said about these replies
+    ls.write_text(os.path.join(legacy, "summary.json"), json.dumps(old))
+    proc = subprocess.run([sys.executable, HARNESS, "--rescore", os.path.join(legacy, "events.jsonl")], capture_output=True, text=True, timeout=120)
+    new = statuses(json.loads(ls.read_text(os.path.join(legacy, "summary-rescored.json"))))
+    ok = (cut >= 2 and new["budget_truncation"]["status"] == "FAIL" and new["output_integrity"]["status"] == "PASS"
+          and "own summary vs rescored" in proc.stdout and "output_integrity" in proc.stdout)
+    check(ok, f"--rescore reclassifies old-format cut calls ({cut}) and prints old vs new verdicts: budget_truncation "
+              f"{new['budget_truncation']['status']}, output_integrity FAIL -> {new['output_integrity']['status']}")
+    rows.append({"guard": "--rescore of an S3-format file", "expected": "cut calls reclassified, old vs new printed",
+                 "got": f"budget_truncation {new['budget_truncation']['status']}, output_integrity {new['output_integrity']['status']}", "ok": ok})
     # A server that sends no usage frame: the wire check aborts with exit 2.
     out = os.path.join(scratch, "guard-no-usage")
     server, _, url = mock_server.start(faults=["no_usage"], context_limit=CONTEXT)
