@@ -716,6 +716,39 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True((await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens > 0);
     }
 
+    /// <summary>An ordinary request plans the load exactly as before the reply allowance existed (prompt, reply limit and the floor), for every
+    /// prompt size and every common reply limit; only a reply limit past the allowance is cut, so it cannot size the whole load.</summary>
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(6_000)]
+    [InlineData(30_000)]
+    public void PlannedContext_OrdinaryRequests_MatchThePlanBeforeTheAllowance(int promptTokens)
+    {
+        KnobStore.Set(EngineKnobs.TextContextTokens, 0);
+        try
+        {
+            TextMessage[] prompt = [new TextMessage { Role = TextRole.User, Content = new string('a', promptTokens * 3) }];
+            foreach (int maxTokens in new[] { 256, 4096, 32_768 })
+            {
+                TextRequest request = new() { Messages = prompt, MaxTokens = maxTokens };
+                Assert.Equal(PlanBeforeAllowance(request), TextService.PlannedContextTokens(request));
+            }
+            TextRequest extreme = new() { Messages = prompt, MaxTokens = 1_000_000 };
+            Assert.True(TextService.PlannedContextTokens(extreme) < PlanBeforeAllowance(extreme), "an extreme reply limit still sizes the load");
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextContextTokens);
+        }
+
+        // The planned context as main computed it (prompt at three characters a token, 64 tokens of template, the whole reply limit, the floor).
+        static int PlanBeforeAllowance(TextRequest r)
+        {
+            long chars = r.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
+            return (int)Math.Clamp(chars / 3 + 64 + Math.Max(0, r.MaxTokens), TextPlacementPlanner.MinContextTokens, 1 << 20);
+        }
+    }
+
     /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default, and one over the model's context window is refused
     /// naming the window, before anything is reserved for it.</summary>
     [Qwen4TinyFact]
@@ -879,8 +912,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
     }
 
-    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt decides it, at
-    /// least 8,192 tokens. The request's reply limit takes no part, so one huge <c>max_tokens</c> cannot size the whole load.</summary>
+    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply limit
+    /// decide it, at least 8,192 tokens, the reply limit counting up to <see cref="TextService.PlannedReplyAllowance"/>.</summary>
     [Fact]
     public void PlannedContext_IsTheSettingWhenSet()
     {
@@ -888,10 +921,9 @@ public sealed class Qwen4TextPathTests : IDisposable
         KnobStore.Set(EngineKnobs.TextContextTokens, 0);
         try
         {
-            Assert.Equal(10_064, TextService.PlannedContextTokens(request));
-            Assert.Equal(10_064, TextService.PlannedContextTokens(request with { MaxTokens = int.MaxValue }));
+            Assert.Equal(10_364, TextService.PlannedContextTokens(request));
+            Assert.Equal(10_064 + TextService.PlannedReplyAllowance, TextService.PlannedContextTokens(request with { MaxTokens = int.MaxValue }));
             Assert.Equal(8192, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));
-            Assert.Equal(8192, TextService.PlannedContextTokens(new TextRequest { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }], MaxTokens = 1_000_000 }));
             KnobStore.Set(EngineKnobs.TextContextTokens, 32768);
             Assert.Equal(32768, TextService.PlannedContextTokens(request));
             Assert.Equal(32768, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));

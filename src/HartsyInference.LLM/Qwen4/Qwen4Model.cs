@@ -171,8 +171,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
                     + $"caches of layers [{start},{end}), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB "
-                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or reload the "
-                    + "model for the longer context.");
+                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or set "
+                    + "vram.textContextTokens to the longer context and reload the model.");
             }
             start = end;
         }

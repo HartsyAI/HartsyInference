@@ -233,10 +233,11 @@ public static partial class EngineKnobs
 
     /// <summary>The context, in tokens, a text model's load reserves memory for (llama.cpp's <c>-c</c>): the GGUF placement plan sizes the KV
     /// cache for it, and a <c>qwen4exp</c> load allocates each sequence's attention caches for it, so a request whose prompt and reply fit it
-    /// never re-plans, grows or is refused. 0 (the default) plans from the loading request: its prompt and <c>max_tokens</c>, at least 8,192.</summary>
+    /// never re-plans, grows or is refused. 0 (the default) plans from the loading request: its prompt and <c>max_tokens</c> (counted up to
+    /// 32,768, so one request cannot size the whole load), at least 8,192.</summary>
     public static readonly Knob<int> TextContextTokens =
         Int("vram.textContextTokens", 0, KnobScope.Construction, KnobDomain.Vram,
-            "Context in tokens a text model's load reserves memory for (llama.cpp's -c): the GGUF placement and Qwen4's attention caches are sized for it. 0 plans from the loading request (at least 8,192).",
+            "Context in tokens a text model's load reserves memory for (llama.cpp's -c): the GGUF placement and Qwen4's attention caches are sized for it. 0 plans from the loading request: its prompt and max_tokens up to 32,768, at least 8,192.",
             v => Math.Clamp(v, 0, 1 << 20));
 
     /// <summary>Streaming/eviction posture when nothing else specifies one: <c>auto</c>, <c>on</c>, or <c>off</c>.</summary>

@@ -2203,15 +2203,20 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Whether the load's context is the user's <c>vram.textContextTokens</c> rather than planned from the loading request.</summary>
     private static bool ContextSetByUser => EngineKnobs.TextContextTokens.Value > 0;
 
+    /// <summary>The most of a loading request's <c>max_tokens</c> that sizes the load's reserve. Every common client default (4,096 to 32,768)
+    /// plans exactly as the request asks; past it, one request's reply limit would size what the whole load keeps for every later request.
+    /// A longer reply still runs: its sequence gets caches of its own size when the devices have the room, or is refused by name.</summary>
+    internal const int PlannedReplyAllowance = 32_768;
+
     /// <summary>Tokens the plan sizes the KV cache for: <c>vram.textContextTokens</c> when set; otherwise this request's prompt (about three
-    /// characters a token), never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer
-    /// requests too. The request's <c>max_tokens</c> takes no part: one request's limit must not size what the whole load reserves.</summary>
+    /// characters a token) and its reply limit up to <see cref="PlannedReplyAllowance"/>, never less than
+    /// <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer requests too.</summary>
     internal static int PlannedContextTokens(TextRequest request)
     {
         int set = EngineKnobs.TextContextTokens.Value;
         if (set > 0) return set;
         long chars = (request.SystemPrompt?.Length ?? 0) + request.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
-        long tokens = chars / 3 + 64;
+        long tokens = chars / 3 + 64 + Math.Clamp(request.MaxTokens, 0, PlannedReplyAllowance);
         return (int)Math.Clamp(tokens, TextPlacementPlanner.MinContextTokens, 1 << 20);
     }
 
