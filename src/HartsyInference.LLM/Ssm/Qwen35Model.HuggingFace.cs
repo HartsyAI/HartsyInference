@@ -14,8 +14,11 @@ public sealed unsafe partial class Qwen35Model
     /// hidden states itself (<see cref="ProjectLogits"/> then refuses).</summary>
     /// <param name="loop">A SenseNova-Loop plan: the model then has one layer per execution slot, a repeated physical layer's tensors are
     /// shared by every slot that runs it, and its hyper-connection routers (<c>mhc_attn</c>, <c>mhc_ffn</c>) are read from <paramref name="hf"/>.</param>
+    /// <param name="injection">A learned boundary in front of every visit to a looped block without hyper-connections, with the plan of that loop. Its tensors must
+    /// outlive the model, as <paramref name="hf"/> must.</param>
     public static Qwen35Model FromHuggingFace(IReadOnlyDictionary<string, Tensor> hf, Qwen35HfConfig cfg, int maxSequenceLength,
-        string prefix = "model.language_model", string? lmHeadKey = "lm_head.weight", SenseNovaLoopConfig? loop = null)
+        string prefix = "model.language_model", string? lmHeadKey = "lm_head.weight", SenseNovaLoopConfig? loop = null,
+        LoopInjection? injection = null)
     {
         ArgumentNullException.ThrowIfNull(hf);
         ArgumentNullException.ThrowIfNull(cfg);
@@ -23,11 +26,20 @@ public sealed unsafe partial class Qwen35Model
         {
             throw new ArgumentException("Value heads must be a multiple of key heads.", nameof(cfg));
         }
-        if (loop is not null && (cfg.IsMoe || loop.PhysicalLayers != cfg.NumLayers))
+        if (loop is not null && injection is not null)
         {
-            throw new ArgumentException("A Loop plan needs a dense checkpoint whose layer count the plan was made for.", nameof(loop));
+            throw new ArgumentException("A model has either a hyper-connection Loop or a loop with a learned boundary.", nameof(injection));
         }
-        int slots = loop?.Slots ?? cfg.NumLayers;
+        if (injection is not null && injection.Width != cfg.HiddenSize)
+        {
+            throw new ArgumentException($"The loop boundary is {injection.Width} channels wide; the model has {cfg.HiddenSize}.", nameof(injection));
+        }
+        LoopLayerPlan? plan = loop?.Layers ?? injection?.Plan;
+        if (plan is not null && (cfg.IsMoe || plan.PhysicalLayers != cfg.NumLayers))
+        {
+            throw new ArgumentException("A Loop plan needs a dense checkpoint whose layer count the plan was made for.", loop is null ? nameof(injection) : nameof(loop));
+        }
+        int slots = plan?.Slots ?? cfg.NumLayers;
         List<Tensor> owned = [];
         MoeFeedForward?[] moe = new MoeFeedForward?[slots];
         try
@@ -44,10 +56,10 @@ public sealed unsafe partial class Qwen35Model
             bool[] linear = new bool[slots];
             for (int i = 0; i < slots; i++)
             {
-                int physical = loop?.Plan[i] ?? i;
+                int physical = plan?.Order[i] ?? i;
                 string src = $"{prefix}.layers.{physical}", dst = $"blk.{i}";
                 linear[i] = cfg.IsLinearLayer(physical);
-                if (loop is not null && loop.FirstSlot(physical) is int first && first != i)
+                if (plan is not null && plan.FirstSlot(physical) is int first && first != i)
                 {
                     // A later visit of a repeated layer: the same tensors, its own slot (so its own cache and recurrent state).
                     string firstPrefix = $"blk.{first}.";
@@ -93,6 +105,10 @@ public sealed unsafe partial class Qwen35Model
                     w[$"{dst}.attn_k_norm.weight"] = OnePlus(Require(hf, $"{sa}.k_norm.weight"), owned);
                 }
             }
+            if (injection is not null)
+            {
+                AddInjectionWeights(w, injection, owned);
+            }
             Qwen35Model model = new(null, w, cfg.HiddenSize, slots, cfg.VocabSize, cfg.RmsNormEps, cfg.FullAttentionInterval,
                 linear, cfg.NumHeads, cfg.NumKvHeads, cfg.HeadDim, cfg.RotaryDim, cfg.RopeTheta, cfg.LinearConvKernel,
                 cfg.LinearKeyHeadDim, cfg.LinearValueHeadDim, cfg.LinearNumKeyHeads, cfg.LinearNumValueHeads, moe, maxSequenceLength);
@@ -107,6 +123,8 @@ public sealed unsafe partial class Qwen35Model
             else
             {
                 model.ConfigureRope(cfg.RopeScaling);
+                model._injection = injection;
+                if (injection is not null) model.ContextLimit = injection.Positions;
             }
             return model;
         }
