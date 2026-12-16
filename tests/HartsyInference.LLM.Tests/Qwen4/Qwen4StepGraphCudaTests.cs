@@ -333,6 +333,9 @@ public sealed class Qwen4StepGraphCudaTests
         try
         {
             ((IBackend)backend).Sync();
+            // The pool keeps freed blocks (an earlier arena among them); handed back to the driver, they are what the ballast takes.
+            CudaDriverApi.cuDeviceGetDefaultMemPool(out nint pool, 0).ThrowOnError();
+            CudaDriverApi.cuMemPoolTrimTo(pool, 0).ThrowOnError();
             foreach (nuint chunk in new nuint[] { 256u << 20, 16u << 20, 1u << 20 })
             {
                 while (CudaDriverApi.cuMemGetInfo(out nuint free, out _) == 0 && (long)free - (long)chunk > slackBytes
