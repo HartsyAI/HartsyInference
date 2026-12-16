@@ -26,6 +26,12 @@ public interface ISsmModel : IDisposable
 {
     int VocabSize { get; }
 
+    /// <summary>The most tokens one sequence (prompt and reply) may hold; a model with no fixed window reports <see cref="int.MaxValue"/>.</summary>
+    int ContextWindow => int.MaxValue;
+
+    /// <summary>The context the checkpoint declares, for messages; at least <see cref="ContextWindow"/> unless the engine holds less.</summary>
+    int DeclaredContext => ContextWindow;
+
     /// <summary>The GGUF metadata (for building the tokenizer + chat template the same way a transformer model does).</summary>
     GgufMetadata Metadata { get; }
 
