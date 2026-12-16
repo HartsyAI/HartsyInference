@@ -11,24 +11,7 @@ public static class Sam3WindowOrder
         if (grid <= 0 || window <= 0 || grid % window != 0)
             throw new ArgumentException($"Grid {grid} must be a positive multiple of window {window}.");
 
-        int perSide = grid / window;
-        int[] gather = new int[grid * grid];
-        int row = 0;
-        for (int wy = 0; wy < perSide; wy++)
-        {
-            for (int wx = 0; wx < perSide; wx++)
-            {
-                for (int r = 0; r < window; r++)
-                {
-                    for (int c = 0; c < window; c++)
-                    {
-                        gather[row++] = (wy * window + r) * grid + wx * window + c;
-                    }
-                }
-            }
-        }
-
-        return gather;
+        return Vit.VitWindowOrder.Indices(grid, grid, grid, window).Gather;
     }
 
     /// <summary>Returns the inverse permutation: for each row-major token, the window-major row holding it.</summary>

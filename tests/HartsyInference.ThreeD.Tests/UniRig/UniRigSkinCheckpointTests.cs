@@ -5,13 +5,13 @@ using HartsyInference.ThreeD.Models.UniRig;
 
 namespace HartsyInference.ThreeD.Tests.UniRig;
 
-/// <summary>Real-weight checks of the skin checkpoint. Integration lane: set HARTSY_UNIRIG_DIR or place Models/3D/unirig beside the repo; a missing file fails the test.</summary>
+/// <summary>Real-weight checks of the skin checkpoint. Integration lane: set HARTSY_UNIRIG_DIR or place Models/3D/unirig beside the repo; a missing file is reported as skipped.</summary>
 [Trait("Category", "Integration")]
 public sealed class UniRigSkinCheckpointTests
 {
     private const string RelativePath = "skin/articulation-xl/model.ckpt";
 
-    [Fact]
+    [UniRigCheckpointFact(RelativePath)]
     public void Checkpoint_KeysMatchTheModelExactly()
     {
         using UniRigCheckpoint checkpoint = UniRigCheckpoint.Load(CheckpointPath());
@@ -24,7 +24,7 @@ public sealed class UniRigSkinCheckpointTests
         Assert.Equal(new TensorShape(12288, 768), checkpoint.Tensors["qmesh.weight"].Shape);
     }
 
-    [Fact]
+    [UniRigCheckpointFact(RelativePath)]
     public void Model_BuildsFromTheRealCheckpoint_AndSkinsACubeWithValidWeights()
     {
         using UniRigCheckpoint checkpoint = UniRigCheckpoint.Load(CheckpointPath());

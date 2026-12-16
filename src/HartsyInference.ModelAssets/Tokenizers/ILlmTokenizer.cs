@@ -21,6 +21,10 @@ public interface ILlmTokenizer
     /// <summary>Id of a special/control token by its literal string, or null if not a known special token.</summary>
     int? SpecialId(string token);
 
+    /// <summary>Id of an added token by its literal whether or not the vocabulary calls it special, or null. A model whose <c>tokenizer.json</c> lists <c>&lt;think&gt;</c> as an ordinary added
+    /// token (Nanbeige) has no <see cref="SpecialId"/> for it; reasoning markers are looked up here. The default is <see cref="SpecialId"/>.</summary>
+    int? AddedTokenId(string literal) => SpecialId(literal);
+
     /// <summary>Every special/control literal this tokenizer maps to an id, longest first. Empty when the tokenizer cannot report them, in which case content is not escaped.</summary>
     IReadOnlyList<string> SpecialLiterals => Array.Empty<string>();
 

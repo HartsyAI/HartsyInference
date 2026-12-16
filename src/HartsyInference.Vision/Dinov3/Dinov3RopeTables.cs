@@ -13,13 +13,16 @@ internal static class Dinov3RopeTables
     private const float TwoPi = 6.2831855f;
 
     /// <summary>Builds <c>[batch, prefix + gridH·gridW, headDim]</c> cos and sin tables; the caller disposes both.
-    /// <paramref name="roundPeriodsToBf16"/> follows the reference the checkpoint is compared with, see <see cref="Periods"/>.</summary>
+    /// <paramref name="roundPeriodsToBf16"/> follows the reference the checkpoint is compared with, see <see cref="Periods"/>; <paramref name="storedPeriods"/>, when a
+    /// checkpoint carries its own (a <c>rope_embed.periods</c> buffer), are used as they are.</summary>
     public static unsafe (Tensor Cos, Tensor Sin) Build(int batch, int prefix, int gridH, int gridW, int headDim, bool roundPeriodsToBf16 = true,
-        bool normalizeByLongSide = false)
+        bool normalizeByLongSide = false, float[]? storedPeriods = null)
     {
         int tokens = prefix + gridH * gridW;
         int half = headDim / 2, quarter = headDim / 4;
-        float[] periods = Periods(headDim, roundPeriodsToBf16);
+        float[] periods = storedPeriods ?? Periods(headDim, roundPeriodsToBf16);
+        if (periods.Length != quarter)
+            throw new ArgumentException($"Head size {headDim} takes {quarter} rope periods; got {periods.Length}.", nameof(storedPeriods));
         int normH = normalizeByLongSide ? Math.Max(gridH, gridW) : gridH, normW = normalizeByLongSide ? normH : gridW;
         float[] coordH = AxisCoords(gridH, normH), coordW = AxisCoords(gridW, normW);
 

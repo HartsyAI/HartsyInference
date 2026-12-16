@@ -58,6 +58,11 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     private readonly AddedIndex _rawIndex, _normalizedIndex, _rawOrdinaryIndex, _normalizedOrdinaryIndex;
     private readonly string[] _specialLiterals;
     private readonly IReadOnlyList<int> _stopIds;
+    // Metaspace pre-tokenizer (Nanbeige): a leading ▁ is put in front of the text (First: of the first piece only; Always: of every ordinary piece), and the decoder strips the one space it made.
+    // With First the prefix goes on the first piece of a whole-prompt Encode only; EncodeOrdinary is a piece of a prompt a template is assembling, so it never starts one.
+    private MetaspacePrefix _prefix = MetaspacePrefix.None;
+
+    private enum MetaspacePrefix { None, First, Always }
 
     private sealed record AddedToken(string Content, int Id, bool Special, bool Normalized);
 
@@ -174,6 +179,7 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
         string? type = model.TryGetProperty("type", out JsonElement t) ? t.GetString() : null;
         if (!string.Equals(type, "BPE", StringComparison.Ordinal))
             throw new NotSupportedException($"SentencePieceBpeTokenizer expects model.type 'BPE'; got '{type}'.");
+        MetaspacePrefix metaspace = options.Strict ? ReadMetaspace(root) : MetaspacePrefix.None;
         if (options.Strict)
         {
             if (!(model.TryGetProperty("byte_fallback", out JsonElement bf) && bf.ValueKind == JsonValueKind.True))
@@ -185,9 +191,9 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
                     throw new NotSupportedException($"SentencePieceBpeTokenizer does not implement model.{unsupported}.");
             if (model.TryGetProperty("dropout", out JsonElement dropout) && dropout.ValueKind == JsonValueKind.Number && dropout.GetDouble() != 0)
                 throw new NotSupportedException("SentencePieceBpeTokenizer does not implement BPE dropout.");
-            ValidateNormalizer(root);
+            if (metaspace == MetaspacePrefix.None) ValidateNormalizer(root);
         }
-        if (options.Strict && root.TryGetProperty("pre_tokenizer", out JsonElement pre) && pre.ValueKind != JsonValueKind.Null && !IsVestigialSplit(pre))
+        if (options.Strict && metaspace == MetaspacePrefix.None && root.TryGetProperty("pre_tokenizer", out JsonElement pre) && pre.ValueKind != JsonValueKind.Null && !IsVestigialSplit(pre))
             throw new NotSupportedException("SentencePieceBpeTokenizer expects no pre-tokenizer (or the vestigial Split on a space that follows the Replace normalizer).");
 
         Dictionary<string, int> tokenToId = new(StringComparer.Ordinal);
@@ -235,7 +241,27 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
 
         string? unkToken = model.TryGetProperty("unk_token", out JsonElement unk) && unk.ValueKind == JsonValueKind.String ? unk.GetString() : null;
         int unkId = unkToken is not null && tokenToId.TryGetValue(unkToken, out int u) ? u : -1;
-        return new SentencePieceBpeTokenizer(tokens, tokenToId, ReadMerges(model), byteToId, unkId, [.. added], options);
+        return new SentencePieceBpeTokenizer(tokens, tokenToId, ReadMerges(model), byteToId, unkId, [.. added], options) { _prefix = metaspace };
+    }
+
+    /// <summary>The prefix rule of a <c>Metaspace</c> pre-tokenizer that replaces space with <c>▁</c> and does not split, with no normalizer in front of it (<c>prepend_scheme</c> <c>first</c> or <c>always</c>);
+    /// <see cref="MetaspacePrefix.None"/> for any other file, which the Replace-normalizer check then judges.</summary>
+    private static MetaspacePrefix ReadMetaspace(JsonElement root)
+    {
+        if (root.TryGetProperty("normalizer", out JsonElement normalizer) && normalizer.ValueKind == JsonValueKind.Object) return MetaspacePrefix.None;
+        if (!root.TryGetProperty("pre_tokenizer", out JsonElement pre) || pre.ValueKind != JsonValueKind.Object
+            || !pre.TryGetProperty("type", out JsonElement type) || type.GetString() != "Metaspace") return MetaspacePrefix.None;
+        if (!pre.TryGetProperty("replacement", out JsonElement replacement) || replacement.GetString() != "▁")
+            throw new NotSupportedException("SentencePieceBpeTokenizer reads a Metaspace pre-tokenizer only with replacement '▁'.");
+        if (pre.TryGetProperty("split", out JsonElement split) && split.ValueKind == JsonValueKind.True)
+            throw new NotSupportedException("SentencePieceBpeTokenizer does not implement a Metaspace pre-tokenizer that splits.");
+        string scheme = pre.TryGetProperty("prepend_scheme", out JsonElement s) && s.ValueKind == JsonValueKind.String ? s.GetString()! : "always";
+        return scheme switch
+        {
+            "first" => MetaspacePrefix.First,
+            "always" => MetaspacePrefix.Always,
+            _ => throw new NotSupportedException($"SentencePieceBpeTokenizer does not implement Metaspace prepend_scheme '{scheme}'."),
+        };
     }
 
     private int Require(string literal, string what) =>
@@ -244,7 +270,7 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     /// <inheritdoc/>
     public int? SpecialId(string token) => _addedByContent.TryGetValue(token, out AddedToken? added) && added.Special ? added.Id : null;
 
-    /// <summary>The id of any added token (special or not) by its literal, or null.</summary>
+    /// <inheritdoc/>
     public int? AddedTokenId(string literal) => _addedByContent.TryGetValue(literal, out AddedToken? added) ? added.Id : null;
 
     /// <inheritdoc/>
@@ -255,18 +281,23 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     }
 
     /// <summary>Encodes text to ids the way <c>tokenizers</c> does with no special tokens added: added tokens found in the text resolve to their ids, the rest is BPE.</summary>
-    public int[] Encode(string text) => EncodeWith(text, _rawIndex, _normalizedIndex);
+    public int[] Encode(string text) => EncodeWith(text, _rawIndex, _normalizedIndex, textStartsPrompt: true);
 
-    private int[] EncodeWith(string text, AddedIndex rawIndex, AddedIndex normalizedIndex)
+    private int[] EncodeWith(string text, AddedIndex rawIndex, AddedIndex normalizedIndex, bool textStartsPrompt)
     {
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length == 0) return [];
         List<int> ids = new(text.Length / 3 + 8);
+        bool atStart = textStartsPrompt;
         foreach ((string piece, AddedToken? token) in Split(text, rawIndex))
         {
-            if (token is not null) { ids.Add(token.Id); continue; }
-            if (Matching == AddedTokenMatching.RawText) { ids.AddRange(EncodeBpe(Normalize(piece))); continue; }
-            foreach ((string inner, AddedToken? innerToken) in Split(Normalize(piece), normalizedIndex))
+            if (token is not null) { ids.Add(token.Id); atStart = false; continue; }
+            string normalizedPiece = Normalize(piece);
+            // tokenizers prepends ▁ only when the piece does not already start with one.
+            if ((_prefix == MetaspacePrefix.Always || (_prefix == MetaspacePrefix.First && atStart)) && !normalizedPiece.StartsWith(SpaceMeta)) normalizedPiece = SpaceMeta + normalizedPiece;
+            atStart = false;
+            if (Matching == AddedTokenMatching.RawText) { ids.AddRange(EncodeBpe(normalizedPiece)); continue; }
+            foreach ((string inner, AddedToken? innerToken) in Split(normalizedPiece, normalizedIndex))
             {
                 if (innerToken is not null) ids.Add(innerToken.Id);
                 else ids.AddRange(EncodeBpe(inner));
@@ -282,7 +313,7 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     {
         ArgumentNullException.ThrowIfNull(text);
         if (Matching == AddedTokenMatching.RawText) return text.Length == 0 ? [] : EncodeBpe(Normalize(text));
-        return EncodeWith(text, _rawOrdinaryIndex, _normalizedOrdinaryIndex);
+        return EncodeWith(text, _rawOrdinaryIndex, _normalizedOrdinaryIndex, textStartsPrompt: false);
     }
 
     /// <summary>Splits <paramref name="text"/> into the added tokens <paramref name="index"/> finds (leftmost, longest) and the text between them.</summary>
@@ -407,6 +438,8 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
             text.Append(_tokens[id].Replace(SpaceMeta, ' '));
         }
         Flush();
+        // The Metaspace decoder strips the one space its prefix made.
+        if (_prefix != MetaspacePrefix.None && text.Length > 0 && text[0] == ' ') text.Remove(0, 1);
         return text.ToString();
     }
 

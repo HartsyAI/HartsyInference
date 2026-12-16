@@ -1,0 +1,47 @@
+{
+  "upstream": "478cfe80aa6c299253788284b335cde2497bab7b",
+  "torch": "2.7.1+cpu",
+  "config": {
+    "patch_size": 4,
+    "pool": 1,
+    "dim": 256,
+    "dim_mlp": 64,
+    "dim_freq": 256,
+    "dim_text": 32,
+    "num_heads": 2,
+    "num_layers": 2,
+    "text_len": 8,
+    "eps": 1e-06,
+    "head_channels": [
+      8,
+      6
+    ],
+    "head_kernel_t": 3,
+    "head_chunk": 21,
+    "sigma_min": 0.05,
+    "height": 8,
+    "width": 12,
+    "num_frames": 4,
+    "shift": 15.0
+  },
+  "timesteps": {
+    "uniform": [
+      600,
+      600,
+      600,
+      600
+    ],
+    "frames": [
+      900,
+      400,
+      600,
+      20
+    ],
+    "low": [
+      20,
+      20,
+      20,
+      20
+    ]
+  }
+}

@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Text;
 using HartsyInference.Audio.Models.CosyVoice;
 using HartsyInference.Audio.Preprocessing;
 using HartsyInference.Core.Backends;
@@ -206,7 +207,7 @@ internal sealed class SpeakerDiarizer : IDisposable
                 last++;
             }
             IEnumerable<string> pieces = spans.Skip(first).Take(last - first + 1).Select(span => span.Text.Trim());
-            string text = string.Join(" ", pieces.Where(piece => piece.Length > 0));
+            string text = TranscriptJoiner.Join(pieces);
             joined.Add(new SttSegment { Text = text, Start = spans[first].Start, End = spans[last].End });
             first = last + 1;
         }
@@ -321,7 +322,7 @@ internal sealed class SpeakerDiarizer : IDisposable
             {
                 continue;
             }
-            string text = string.Join(" ", spans.GetRange(start, i - start).Select(s => s.Text).Where(t => t.Length > 0)).Trim();
+            string text = TranscriptJoiner.Join(spans.GetRange(start, i - start).Select(s => s.Text));
             result.Add(new DiarizedSegment
             {
                 Speaker = labels[start],

@@ -1,0 +1,7 @@
+{
+  "id": "t05_todo_priority",
+  "title": "Add priorities to the todo app (store and CLI)",
+  "ticket": "TODO-8812",
+  "prompt": "Add priorities to the todo app. This touches both `todo/store.py` and `todo/cli.py`.\n\n1. `TodoStore.add(title, priority=\"normal\")`: priority is one of `low`, `normal`, `high`; anything else raises ValueError. Each item dict gets a `\"priority\"` key.\n2. `TodoStore.items(...)` returns items ordered by priority (high, then normal, then low) and, within one priority, by id. Keep the existing `include_done` parameter working.\n3. CLI `add`: an option `--priority <p>` may appear anywhere after `add`; the remaining words are the title. Example: `run([\"add\", \"--priority\", \"high\", \"pay\", \"rent\"], store)` adds `pay rent` with priority high and still returns `[\"added 1\"]`.\n4. CLI `list` lines become `\"<mark> <id>: <title> (<priority>)\"`, for example `\"x 2: buy milk (low)\"` or `\"  1: pay rent (high)\"` (mark is `x` when done, a space otherwise).\n5. CLI `list --priority <p>` shows only items of that priority.\n\nUpdate the existing tests in `tests/` if their expected output changes.",
+  "grading": {"kind": "unittest"}
+}

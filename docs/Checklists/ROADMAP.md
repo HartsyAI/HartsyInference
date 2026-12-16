@@ -112,6 +112,9 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   Hugging Face comparison (the runbook's `hf-reference`); the `split` and `offload` stages and the CLI and API stages as one gated pod
   run; speed on a split and under expert offload on the 4090 + 3060 pair and on consumer cards; first-image latency and VRAM with the lazy tower; the 4090 + 3060
   pair for the stage pipeline; MTP and speculative decoding, Vulkan, LoRA (refused by name).
+- [ ] Unlimited-SVG (`unlimited-svg`) open items ([Unlimited-SVG](../Research/UNLIMITED_SVG_ARCHITECTURE.md)): speed against upstream on a
+  card where upstream's 2048 px attention fits, a repeated-20-gram guard (upstream's `no_repeat_ngram_size=20`), the released decoder in
+  F32, Vulkan end to end, repeated requests on 12 GB, and a reply that reaches the token limit.
 - [ ] Voice session (`HartsyInference.Voice`) follow-ups: partial transcripts need a streaming recognizer
   (`PartialTranscripts` is rejected until then); after a barge-in the history keeps the generated text rather than
   what the caller heard.
@@ -304,6 +307,7 @@ with its first consumer and is removed here once it ships.
 
 ## 14. Audio front ends
 
+- [ ] Universal Brain ([note](../Research/UNIVERSAL_BRAIN_ARCHITECTURE.md)): the MEG, iEEG, fMRI and fNIRS tokenizers, EDF and FIF readers, an electrode-name to position table, and a comparison with upstream's CUDA BF16 flash attention. EEG runs; the rest is refused by name.
 - [ ] Re-run Chatterbox and IndexTTS-2 reference-conditioning parity on real weights. Their recorded `soxr_hq` stand-in figures ([PARITY_VERIFICATION](PARITY_VERIFICATION.md))
   predate the 2026-11-26 filter, which was measured at the resampler only ([KIM_VOCAL2_SEPARATOR](../Research/KIM_VOCAL2_SEPARATOR.md)). The parity tests and dump
   scripts they cite are no longer in the tree. `AudioClipCodec.DecodeStereoSoxrHq`, the separator's input resampling from any source rate, uses the same filter and

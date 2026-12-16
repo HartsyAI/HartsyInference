@@ -53,7 +53,8 @@ public sealed class GgufLanguageModel : IDisposable
     /// <summary>Architectures that are NOT <see cref="GenericTransformer"/> decoders — dense/MoE-transformer config inference (head_count etc.) is meaningless and throws for these (e.g. mamba2's <c>attention.head_count</c> is 0, so head_dim = hidden/heads divides by zero); route them through <see cref="Ssm.SsmLanguageModel"/> instead.</summary>
     internal static readonly HashSet<string> SsmArchitectures = ["mamba", "mamba2", "rwkv6", "rwkv", "rwkv7", "qwen35", "qwen35moe", "sensenova_loop", "qwen4exp"];
 
-    internal static ILlmTokenizer BuildTokenizer(GgufMetadata meta)
+    /// <summary>The tokenizer a GGUF carries in its own metadata (<c>tokenizer.ggml.*</c>), with the split and ignore-merges rules its <c>tokenizer.ggml.pre</c> names.</summary>
+    public static ILlmTokenizer BuildTokenizer(GgufMetadata meta)
     {
         string[]? tokens = meta.GetStringArray("tokenizer.ggml.tokens");
         if (tokens is null) throw new NotSupportedException("GGUF has no embedded tokenizer (tokenizer.ggml.tokens missing).");

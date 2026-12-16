@@ -214,6 +214,8 @@ public sealed unsafe partial class CudaBackend
     {
         if (_kernels is null || !_kernels.HasMoePrefillKernels || !_kernels.HasMoeKernels) return false;
         if (!expertType.IsQuantized || !_kernels.GgufDequantTypes.Contains(expertType)) return false;
+        // An NVFP4 expert carries its own output scale on its view, which the grouped GEMMs over a stack do not read.
+        if (expertType == DType.NVFP4) return false;
         DType gemm = ResolveGemmDtype(DType.F32, expertType);
         return gemm == DType.BF16 || gemm == DType.F16;
     }
