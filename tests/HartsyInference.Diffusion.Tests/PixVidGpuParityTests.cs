@@ -12,16 +12,16 @@ namespace HartsyInference.Diffusion.Tests;
 public sealed class PixVidGpuParityTests(ITestOutputHelper output)
 {
     [CudaDeviceFact]
-    public void Cuda_MatchesUpstream() => Compare(GpuDevices.OpenCuda, exact: true, 1e-4);
+    public void Cuda_MatchesUpstream() => Compare(GpuDevices.OpenCuda, exact: true, 2e-5);
 
     [CudaDeviceFact]
     public void Cuda_WithDefaultArithmetic_StaysWithinItsTolerance() => Compare(GpuDevices.OpenCuda, exact: false, 5e-3);
 
     [VulkanDeviceFact]
-    public void Vulkan_MatchesUpstream() => Compare(GpuDevices.OpenVulkan, exact: true, 1e-4);
+    public void Vulkan_MatchesUpstream() => Compare(GpuDevices.OpenVulkan, exact: true, 2e-5);
 
     [VulkanDeviceFact]
-    public void Vulkan_WithDefaultArithmetic_StaysWithinItsTolerance() => Compare(GpuDevices.OpenVulkan, exact: false, 5e-3);
+    public void Vulkan_WithDefaultArithmetic_StaysWithinItsTolerance() => Compare(GpuDevices.OpenVulkan, exact: false, 1e-3);
 
     private void Compare(Func<IBackend> open, bool exact, double tolerance)
     {

@@ -38,7 +38,7 @@ public sealed class PixVidRealWeightParityTests(ITestOutputHelper output)
     public void EveryStageMatchesUpstreamOnVulkan()
     {
         using VulkanBackend backend = GpuDevices.OpenVulkan();
-        Compare(backend, 1e-2);
+        Compare(backend, 5e-3);
     }
 
     private void Compare(IBackend backend, double tolerance)
