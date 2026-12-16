@@ -169,6 +169,52 @@ public sealed class Qwen4StateGrowthTests
         Assert.Equal(want, got);
     }
 
+    /// <summary>A follow-up past the reserve through <see cref="Qwen4SsmModel.ReusePrefix"/> on CUDA with step graphs on: turn 1 decodes on
+    /// captured graphs, the follow-up grows the caches in place and holds no captured segment once the reuse returns (the graphs over the old
+    /// buffers are released before the room check and the copies, as a replaced state's are), and the steps after it capture and replay
+    /// again. Every logit equals the same calls on a trunk that steps eagerly.</summary>
+    [CudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_AReuseThatGrows_ReleasesTheStepGraphs_AndReplaysAfter()
+    {
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        bool[] layers = [true, true, true, false];
+        using Qwen4SsmModel graphed = Qwen4SsmModel.ForTrunkForTest(Qwen4RealShapeModel.Build(cuda, layers, fileTypes: true, reservedContext: 64));
+        using Qwen4SsmModel eager = Qwen4SsmModel.ForTrunkForTest(Qwen4RealShapeModel.Build(cuda, layers, fileTypes: true, reservedContext: 64));
+        graphed.Trunk.UseStepGraph = true;
+        eager.Trunk.UseStepGraph = false;
+        Random random = new(9);
+        int[] ids = [.. Enumerable.Range(0, 80).Select(_ => random.Next(graphed.VocabSize))];
+        const int reply = 8;
+
+        void Turn(int[] prompt, int expectKept, int steps)
+        {
+            Assert.Equal(expectKept, graphed.ReusePrefix(prompt, reply, "conversation"));
+            Assert.Equal(expectKept, eager.ReusePrefix(prompt, reply, "conversation"));
+            if (expectKept > 0)
+            {
+                Assert.StartsWith("grew", graphed.LastReuseNote);
+                Assert.Equal(0, graphed.Trunk.CapturedStepSegments);
+            }
+            Assert.Equal(eager.ForwardLastLogits(cuda, prompt[expectKept..]), graphed.ForwardLastLogits(cuda, prompt[expectKept..]));
+            for (int s = 0; s < steps; s++)
+            {
+                int[] next = [ids[prompt.Length + s]];
+                Assert.True(eager.ForwardLastLogits(cuda, next).AsSpan().SequenceEqual(graphed.ForwardLastLogits(cuda, next)),
+                    $"step {s} after a prompt of {prompt.Length}");
+            }
+        }
+
+        // Turn 1: 24 prompt tokens and 8 decode steps fit the 64-token reserve.
+        Turn(ids[..24], 0, reply);
+        long replays = graphed.Trunk.StepGraphReplays;
+        Assert.True(replays > 0 && graphed.Trunk.CapturedStepSegments > 0, "turn 1 replayed no graph; the case is not exercised");
+        // Turn 2 extends what the state holds (32 tokens) past the reserve: 62 prompt tokens and 8 more for the reply.
+        Turn(ids[..62], 32, reply);
+        Assert.True(graphed.Trunk.StepGraphReplays > replays, "no step after the growth replayed a graph");
+        Assert.Equal(0, graphed.Trunk.StepGraphStats.OutOfMemoryBackoffs);
+    }
+
     /// <summary>Growth that does not fit a stage's room is refused by name with the numbers, and the caches keep their size.</summary>
     [Fact]
     public void Cpu_AGrowthWithoutRoom_IsRefusedByName_AndChangesNothing()

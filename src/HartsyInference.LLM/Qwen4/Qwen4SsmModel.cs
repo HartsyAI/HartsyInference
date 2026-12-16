@@ -85,6 +85,10 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         }
     }
 
+    /// <summary>Test hook: a model over a trunk built in memory (no GGUF), so a test can drive <see cref="ReusePrefix"/> on a trunk whose
+    /// decode steps capture graphs. The model owns <paramref name="trunk"/>.</summary>
+    internal static Qwen4SsmModel ForTrunkForTest(Qwen4Model trunk) => new(trunk, new GgufMetadata());
+
     private static Qwen4Config ReadConfig(string path, int? vocabSize, out GgufMetadata metadata)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
