@@ -5,6 +5,7 @@ using HartsyInference.LLM.Ssm;
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>One of the two causal Qwen3.5 text encoders of the ACE Music V1 Flash flow stage. Its token table stays on the host.</summary>
+/// <remarks>Follows <c>acemusic/backend/pytorch/dit.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 public sealed class AceFlashTextEncoder : IDisposable
 {
     private readonly Qwen35Model _trunk;

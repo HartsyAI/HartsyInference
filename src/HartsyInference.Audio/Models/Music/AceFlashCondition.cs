@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The two texts that condition the flow stage of ACE Music V1 Flash, in the form it was trained with.</summary>
+/// <remarks>Follows <c>acemusic/lm/conditions.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 /// <param name="Prompt">The instruction, the caption and the song's metadata.</param>
 /// <param name="Lyrics">The language code and the lyrics.</param>
 public sealed partial record AceFlashCondition(string Prompt, string Lyrics)
