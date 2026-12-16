@@ -16,6 +16,9 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
     /// <summary>Optional timestamped-decode delegate; left null by models with no timestamp tokens.</summary>
     internal Func<IBackend, float[], AudioRequest, IReadOnlyList<SttSegment>>? Timed { get; init; }
 
+    /// <summary>Optional timestamped decode that returns the transcript text beside the spans; when null, <see cref="Timed"/>'s spans are joined.</summary>
+    internal Func<IBackend, float[], AudioRequest, (string Text, IReadOnlyList<SttSegment> Segments)>? TimedWithText { get; init; }
+
     /// <summary>Optional score-transcription delegate; left null by every model but SheetSage2.</summary>
     internal Func<IBackend, float[], AudioRequest, ScoreTranscriptResult>? Scored { get; init; }
 
@@ -35,6 +38,17 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
     /// <inheritdoc/>
     public IReadOnlyList<SttSegment>? TranscribeTimed(IBackend backend, float[] audioMono, AudioRequest request)
         => Timed?.Invoke(backend, audioMono, request);
+
+    /// <inheritdoc/>
+    public (string Text, IReadOnlyList<SttSegment> Segments)? TranscribeTimedWithText(IBackend backend, float[] audioMono, AudioRequest request)
+    {
+        if (TimedWithText is not null)
+        {
+            return TimedWithText(backend, audioMono, request);
+        }
+        IReadOnlyList<SttSegment>? segments = TranscribeTimed(backend, audioMono, request);
+        return segments is null ? null : (SttSegment.Join(segments), segments);
+    }
 
     /// <inheritdoc/>
     public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request)

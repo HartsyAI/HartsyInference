@@ -106,7 +106,7 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
                 if (expected.TryGetValue($"layer{boundaryLayer}", out Tensor? boundaryStates) && expected.ContainsKey("boundary_logits"))
                 {
                     using Tensor states = Matrix(boundaryStates);
-                    float[] ours = head.BoundaryScores(states, referenceMel);
+                    float[] ours = head.BoundaryScores(backend, states, referenceMel);
                     output.WriteLine($"{name} word boundary head: relative {RelativeError(ours, Floats(expected["boundary_logits"])):E3}");
                 }
             }

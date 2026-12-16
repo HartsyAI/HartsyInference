@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Dsp.Alignment;
 using System.Text.Json;
 using HartsyInference.Audio.Models.CohereAsr;
 using Xunit;
@@ -18,7 +19,7 @@ public sealed class CohereAsrWordAlignerTests
             double[] starts = [.. c.GetProperty("starts").EnumerateArray().Select(static v => v.GetDouble())];
             double[] ends = [.. c.GetProperty("ends").EnumerateArray().Select(static v => v.GetDouble())];
             (double, double)[] anchors = [.. c.GetProperty("anchors").EnumerateArray().Select(static a => (a[0].GetDouble(), a[1].GetDouble()))];
-            (int Start, int End)[]? actual = CohereAsrWordAligner.PlaceBoundaries(starts, ends, anchors, c.GetProperty("window").GetInt32(),
+            (int Start, int End)[]? actual = WordBoundaryPlacer.Place(starts, ends, anchors, c.GetProperty("window").GetInt32(),
                 c.GetProperty("penalty").GetDouble(), c.GetProperty("minDuration").GetInt32());
             JsonElement placed = c.GetProperty("placed");
             if (placed.ValueKind == JsonValueKind.Null)
@@ -54,7 +55,20 @@ public sealed class CohereAsrWordAlignerTests
         Assert.Equal(2, aligned.Words.Count);
         // "a" holds encoder frames 1-2 (spectrogram frames 8-24 at 10 ms), "b" frames 3-5 (24-48).
         Assert.Equal(("a", 0.08, 0.24), (aligned.Words[0].Text, Math.Round(aligned.Words[0].Start, 2), Math.Round(aligned.Words[0].End, 2)));
-        Assert.Equal(("b", 0.24, 0.48), (aligned.Words[1].Text, Math.Round(aligned.Words[1].Start, 2), Math.Round(aligned.Words[1].End, 2)));
+        // The lone "!" has no labels and no time of its own: it stays with the word before it, so no text is lost.
+        Assert.Equal(("b !", 0.24, 0.48), (aligned.Words[1].Text, Math.Round(aligned.Words[1].Start, 2), Math.Round(aligned.Words[1].End, 2)));
+    }
+
+    [Fact]
+    public void AttachUnlabelled_JoinsPunctuationToTheWordBefore_OrAfterIfItComesFirst()
+    {
+        IReadOnlyList<(string Word, int[] Labels)> spaced = CohereAsrWordAligner.AttachUnlabelled([("¿", []), ("qué", [1]), ("?", []), ("sí", [2]), ("!", []), ("?", [])], " ");
+        Assert.Equal(["¿ qué ?", "sí ! ?"], spaced.Select(static w => w.Word));
+        IReadOnlyList<(string Word, int[] Labels)> unspaced = CohereAsrWordAligner.AttachUnlabelled([("今", [1]), ("日", [2]), ("、", []), ("は", [3]), ("。", [])], string.Empty);
+        Assert.Equal(["今", "日、", "は。"], unspaced.Select(static w => w.Word));
+        // Text of punctuation alone is left as it is, and so is text with no punctuation.
+        Assert.Equal(["?", "!"], CohereAsrWordAligner.AttachUnlabelled([("?", []), ("!", [])], " ").Select(static w => w.Word));
+        Assert.Equal(["a", "b"], CohereAsrWordAligner.AttachUnlabelled([("a", [1]), ("b", [2])], " ").Select(static w => w.Word));
     }
 
     [Fact]

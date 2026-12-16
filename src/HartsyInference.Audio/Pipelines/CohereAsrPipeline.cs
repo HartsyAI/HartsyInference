@@ -76,10 +76,11 @@ public sealed class CohereAsrPipeline : IAudioPipeline
 
     /// <summary>Transcribes mono 16 kHz audio of any length and times every word (see <see cref="CohereAsrModel.TranscribeWithWords"/>).</summary>
     /// <param name="text">Words to time instead of a transcript; the clip must fit one window.</param>
-    public CohereAsrTranscript TranscribeWithWords(IBackend backend, float[] audio, string? language = null, bool verbatim = true, string? text = null)
+    public CohereAsrTranscript TranscribeWithWords(IBackend backend, float[] audio, string? language = null, bool verbatim = true, string? text = null,
+        CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        return _model.TranscribeWithWords(backend, audio, language, verbatim, text);
+        return _model.TranscribeWithWords(backend, audio, language, verbatim, text, cancel: cancel);
     }
 
     /// <summary>Every tensor the backend should preload.</summary>

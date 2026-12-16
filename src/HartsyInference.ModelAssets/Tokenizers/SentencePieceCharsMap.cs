@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 
 namespace HartsyInference.ModelAssets.Tokenizers;
@@ -27,22 +28,22 @@ public sealed class SentencePieceCharsMap
     public static SentencePieceCharsMap FromBase64(string base64) => FromBytes(Convert.FromBase64String(base64));
 
     /// <summary>Reads a charsmap from its bytes.</summary>
-    /// <exception cref="InvalidDataException">The blob is shorter than its header says.</exception>
+    /// <exception cref="InvalidDataException">The blob is shorter than its header says, or holds no trie.</exception>
     public static SentencePieceCharsMap FromBytes(ReadOnlySpan<byte> blob)
     {
         if (blob.Length < 4)
         {
             throw new InvalidDataException("A charsmap starts with the 4-byte size of its trie.");
         }
-        uint trieBytes = BitConverter.ToUInt32(blob[..4]);
-        if (trieBytes % 4 != 0 || trieBytes > blob.Length - 4)
+        uint trieBytes = BinaryPrimitives.ReadUInt32LittleEndian(blob[..4]);
+        if (trieBytes < 4 || trieBytes % 4 != 0 || trieBytes > blob.Length - 4)
         {
             throw new InvalidDataException($"The charsmap names a {trieBytes}-byte trie in a {blob.Length}-byte blob.");
         }
         uint[] units = new uint[trieBytes / 4];
         for (int i = 0; i < units.Length; i++)
         {
-            units[i] = BitConverter.ToUInt32(blob.Slice(4 + i * 4, 4));
+            units[i] = BinaryPrimitives.ReadUInt32LittleEndian(blob.Slice(4 + i * 4, 4));
         }
         return new SentencePieceCharsMap(units, blob[(4 + (int)trieBytes)..].ToArray());
     }
@@ -79,6 +80,10 @@ public sealed class SentencePieceCharsMap
         if (!TryShortestMatch(bytes, out int poolOffset))
         {
             return false;
+        }
+        if (poolOffset < 0 || poolOffset >= _pool.Length)
+        {
+            throw new InvalidDataException($"The charsmap points at pool offset {poolOffset} in a {_pool.Length}-byte pool.");
         }
         int end = poolOffset;
         while (end < _pool.Length && _pool[end] != 0)

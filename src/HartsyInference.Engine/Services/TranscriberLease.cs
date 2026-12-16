@@ -111,7 +111,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         if (segments is null)
         {
             throw new NotSupportedException($"'{ModelKey}' emits no timestamp tokens, so it cannot time words; "
-                + "only the Whisper family can.");
+                + "only the Whisper family and Cohere Transcribe can.");
         }
         List<WordSegment> words = new List<WordSegment>(segments.Count);
         foreach (SttSegment segment in segments)

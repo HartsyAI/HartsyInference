@@ -17,6 +17,14 @@ internal interface ISttRunner : IDisposable
     /// <summary>Transcribes into timestamped spans, or returns null when the architecture has no timestamp mechanism (Moonshine and Kyutai emit no timestamp tokens, so they always return null here).</summary>
     IReadOnlyList<SttSegment>? TranscribeTimed(IBackend backend, float[] audioMono, AudioRequest request);
 
+    /// <summary>Transcribes into timestamped spans together with the transcript text itself, for a model whose spans cannot spell the text back (punctuation,
+    /// spaces and words the alignment could not time are not in them). The default joins the spans.</summary>
+    (string Text, IReadOnlyList<SttSegment> Segments)? TranscribeTimedWithText(IBackend backend, float[] audioMono, AudioRequest request)
+    {
+        IReadOnlyList<SttSegment>? segments = TranscribeTimed(backend, audioMono, request);
+        return segments is null ? null : (SttSegment.Join(segments), segments);
+    }
+
     /// <summary>Longest audio one call decodes whole, in seconds; null means the model handles any length itself.</summary>
     double? MaxInputSeconds { get; }
 

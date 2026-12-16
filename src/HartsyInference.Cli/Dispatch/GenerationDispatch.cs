@@ -530,6 +530,7 @@ public static class GenerationDispatch
             Language = parameters.Get("language") is { Length: > 0 } language ? language : "en",
             Translate = parameters.GetBool("translate", false),
             WordTimestamps = parameters.GetBool("timestamps", false),
+            AlignText = await KnownTextAsync(parameters.Get("align-text"), cancel).ConfigureAwait(false),
         };
         TranscriptResult result = await engine.Transcribe.RunAsync(spec, request, cancel).ConfigureAwait(false);
 
@@ -570,6 +571,22 @@ public static class GenerationDispatch
     /// <summary>Embed / detect / segment through <see cref="IVisionService"/>; the CLI's "prompt" is the image path.</summary>
     /// <remarks>Segment masks have no meaningful text form, so they self-write as PNGs under <paramref name="outputDir"/>
     /// (mirroring the video frame-sequence pattern) — otherwise the mask is invisible to inspection.</remarks>
+    /// <summary>The text of <c>--align-text</c>: the value itself, or the contents of the file when it starts with <c>@</c>; null when not given.</summary>
+    private static async Task<string?> KnownTextAsync(string? value, CancellationToken cancel)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        if (!value.StartsWith('@'))
+        {
+            return value;
+        }
+        string path = value[1..];
+        return File.Exists(path) ? await File.ReadAllTextAsync(path, cancel).ConfigureAwait(false)
+            : throw new FileNotFoundException($"The --align-text file was not found: {path}");
+    }
+
     private static async Task<GeneratedArtifact> VisionAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, string? outputDir, CancellationToken cancel)
     {

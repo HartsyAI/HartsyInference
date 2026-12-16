@@ -147,14 +147,16 @@ public sealed class CohereAsrModel : IDisposable
     /// <param name="refineWithBoundaryHead">Move each word's start and end to where the word boundary head scores them highest (the default); false keeps the
     /// word timestamp head's frame-level times, which skips the boundary head's convolutions.</param>
     /// <exception cref="NotSupportedException">The checkpoint has no alignment heads, or <paramref name="text"/> is given for a clip longer than one window.</exception>
-    public CohereAsrTranscript TranscribeWithWords(IBackend backend, ReadOnlySpan<float> audio, string? language = null, bool verbatim = true, string? text = null, bool refineWithBoundaryHead = true)
+    public CohereAsrTranscript TranscribeWithWords(IBackend backend, ReadOnlySpan<float> audio, string? language = null, bool verbatim = true, string? text = null, bool refineWithBoundaryHead = true,
+        CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
         CohereAsrAlignmentHead head = _alignmentHead
             ?? throw new NotSupportedException("This Cohere Transcribe checkpoint has no word timestamp heads (aux_ctc.*).");
         CohereAsrAlignmentTokenizer words = _alignmentTokenizer ??= CohereAsrAlignmentTokenizer.FromFolder(_folder);
-        PreloadWeights(backend);
+        using ExactGemmScope exact = new(backend, ExactGemms);
+        PreloadWeights(backend, withAlignmentHeads: true);
         int[] prompt = Tokenizer.Prompt(language, verbatim);
         bool single = audio.Length / (double)CohereAsrConfig.SampleRate <= LongAudioThresholdSeconds;
         if (text is not null && !single)
@@ -179,6 +181,7 @@ public sealed class CohereAsrModel : IDisposable
             {
                 continue;
             }
+            cancel.ThrowIfCancellationRequested();
             using Tensor features = _features.Compute(chunk);
             Dictionary<int, Tensor> states = [];
             try
@@ -189,16 +192,17 @@ public sealed class CohereAsrModel : IDisposable
                     tensor.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
                     states[layer] = copy;
                 }, taps);
-                string chunkText = text ?? Tokenizer.Decode(Decode(backend, encoded, prompt));
+                cancel.ThrowIfCancellationRequested();
+                string chunkText = text ?? Tokenizer.Decode(Decode(backend, encoded, prompt, cancel));
                 int frames = (int)features.Shape[0];
                 if (chunkText.Length > 0)
                 {
                     texts.Add(chunkText);
                     bool noSpace = language is not null ? CohereAsrAlignmentTokenizer.IsNoSpaceLanguage(language) : CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(chunkText);
                     float[] ctc = head.CtcLogProbabilities(backend, states[Config.WordTimestampLayer]);
-                    float[]? boundary = refineWithBoundaryHead ? head.BoundaryScores(states[Config.WordBoundaryLayer], features) : null;
+                    float[]? boundary = refineWithBoundaryHead ? head.BoundaryScores(backend, states[Config.WordBoundaryLayer], features) : null;
                     CohereAsrAlignment aligned = CohereAsrWordAligner.Align(words.Words(chunkText, noSpace), ctc, (int)states[Config.WordTimestampLayer].Shape[0],
-                        Config.AlignmentVocabSize, words.BlankId, frames, boundary, Config);
+                        Config.AlignmentVocabSize, words.BlankId, frames, boundary, Config, noSpace ? string.Empty : " ");
                     int before = allWords.Count + unaligned.Count;
                     // Times are whole 10 ms frames: rounding only removes float noise.
                     allWords.AddRange(aligned.Words.Select(w => new CohereAsrWord(w.Text, Math.Round(offset + w.Start, 2), Math.Round(offset + w.End, 2))));
@@ -276,11 +280,11 @@ public sealed class CohereAsrModel : IDisposable
     }
 
     /// <summary>Keeps the weights resident on <paramref name="backend"/>; a card that cannot hold them streams them per use instead, with one warning.</summary>
-    internal void PreloadWeights(IBackend backend)
+    internal void PreloadWeights(IBackend backend, bool withAlignmentHeads = false)
     {
         Tensor[] encoder = [.. _encoder.EnumerateWeights()];
         Tensor[] decoder = [.. _decoder.EnumerateWeights()];
-        Tensor[] heads = [.. _alignmentHead?.EnumerateWeights() ?? []];
+        Tensor[] heads = withAlignmentHeads ? [.. _alignmentHead?.EnumerateWeights() ?? []] : [];
         try
         {
             backend.PreloadWeights(encoder);

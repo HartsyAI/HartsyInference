@@ -123,14 +123,15 @@ public sealed class CohereAsrAlignmentTokenizer
         return result;
     }
 
-    private static IEnumerable<string> SplitBySpace(string text) =>
-        text.Normalize(NormalizationForm.FormKC).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+    private static IEnumerable<string> SplitBySpace(string text) => text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
 
     /// <summary>The decoder tokenizer's pieces of the text, one word each, with the run of byte-fallback pieces that spells one character joined and
     /// that character taken as a word of its own.</summary>
     private List<string> SplitByPiece(string text)
     {
-        string prepared = WordStart + string.Join(' ', text.Normalize(NormalizationForm.FormKC).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        // The decoder tokenizer's own normalizer (the same character map as the alignment tokenizer's: zero-width characters dropped, decomposed Vietnamese
+        // composed, compatibility forms mapped), then its word-start mark.
+        string prepared = WordStart + string.Join(' ', _charsMap.Normalize(text).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         List<string> words = [];
         List<byte> pending = [];
         foreach (int id in _text.EncodeOrdinary(prepared))
@@ -240,29 +241,6 @@ public sealed class CohereAsrAlignmentTokenizer
         return normalized.Length == 0 ? [] : _alignment.EncodeOrdinary(normalized);
     }
 
-    /// <summary>Python's <c>str.casefold</c> for the characters that differ from lower-casing in the languages the model speaks.</summary>
-    internal static string CaseFold(string text)
-    {
-        StringBuilder result = new(text.Length);
-        foreach (char c in text)
-        {
-            switch (c)
-            {
-                case 'ß':
-                case 'ẞ':
-                    result.Append("ss");
-                    break;
-                case 'ς':
-                    result.Append('σ');
-                    break;
-                case 'ſ':
-                    result.Append('s');
-                    break;
-                default:
-                    result.Append(char.ToLowerInvariant(c));
-                    break;
-            }
-        }
-        return result.ToString();
-    }
+    /// <summary>Python's <c>str.casefold</c> (see <see cref="PythonCaseFold"/>).</summary>
+    internal static string CaseFold(string text) => PythonCaseFold.Apply(text);
 }

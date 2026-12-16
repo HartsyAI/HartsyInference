@@ -82,6 +82,23 @@ public sealed class CohereAsrAlignmentTokenizerTests(ITestOutputHelper output)
         Assert.DoesNotContain(tokenizer.BlankId, spoken.SelectMany(static w => w.Labels));
     }
 
+    /// <summary>The ids of the 27 strings the <c>tokenizers</c> library (0.23.3, see <c>make_charsmap_cases.py</c>) encoded: the normalizer and the BPE together.</summary>
+    [RealWeightsFact("HARTSY_COHERE_ASR_DIR")]
+    public void Encode_GivesTheIdsTheTokenizersLibraryGave_OnEveryFixtureCase()
+    {
+        CohereAsrAlignmentTokenizer tokenizer = CohereAsrAlignmentTokenizer.FromFolder(Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_DIR")!);
+        using JsonDocument cases = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "CohereAsr", "charsmap_cases.json")));
+        int count = 0;
+        foreach (JsonElement c in cases.RootElement.EnumerateArray())
+        {
+            string text = c.GetProperty("text").GetString()!;
+            int[] expected = [.. c.GetProperty("ids").EnumerateArray().Select(static id => id.GetInt32())];
+            Assert.True(expected.SequenceEqual(tokenizer.Encode(text)), $"ids differ for \"{text}\"");
+            count++;
+        }
+        Assert.Equal(27, count);
+    }
+
     [Fact]
     public void ChineseOrJapaneseScript_NeedsMostLettersToBeHanOrKana()
     {

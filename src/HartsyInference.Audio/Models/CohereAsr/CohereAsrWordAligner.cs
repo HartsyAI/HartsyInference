@@ -18,7 +18,6 @@ public sealed record CohereAsrAlignment(IReadOnlyList<CohereAsrWord> Words, IRea
 public static class CohereAsrWordAligner
 {
     private const double HopSeconds = 0.01;
-    private const double Unreachable = -1e18;
 
     /// <summary>Times <paramref name="words"/> on one chunk of audio.</summary>
     /// <param name="words">Each word with its CTC labels (<see cref="CohereAsrAlignmentTokenizer.Words"/>).</param>
@@ -29,9 +28,12 @@ public static class CohereAsrWordAligner
     /// <param name="spectrogramFrames">Valid spectrogram frames of the chunk.</param>
     /// <param name="boundaryScores">Raw word-start and word-end scores per spectrogram frame, row-major <c>[spectrogramFrames, 2]</c>, or null to keep the CTC times.</param>
     /// <param name="config">The boundary constants.</param>
+    /// <param name="separator">What stood between two words in the text (a space, or nothing for Chinese and Japanese): a word with no labels (a lone
+    /// <c>?</c> or <c>、</c>) joins the word before it with this between them, or the word after it if it comes first, so no text is lost.</param>
     public static CohereAsrAlignment Align(IReadOnlyList<(string Word, int[] Labels)> words, float[] ctcLogProbabilities, int encoderFrames, int classes, int blank,
-        int spectrogramFrames, float[]? boundaryScores, CohereAsrConfig config)
+        int spectrogramFrames, float[]? boundaryScores, CohereAsrConfig config, string separator = " ")
     {
+        words = AttachUnlabelled(words, separator);
         int[] labels = [.. words.SelectMany(static w => w.Labels)];
         if (labels.Length == 0)
         {
@@ -71,21 +73,10 @@ public static class CohereAsrWordAligner
         }
 
         // Each word runs from its first label's start to its last label's end, on spectrogram frames; the head's last frame can pass the end of the audio.
-        List<(string Word, int Start, int End)> spanned = [];
-        int next = 0;
-        foreach ((string word, int[] wordLabels) in words)
-        {
-            if (wordLabels.Length == 0)
-            {
-                continue;
-            }
-            int start = spans[next].Start * step;
-            int end = spans[next + wordLabels.Length - 1].End * step;
-            next += wordLabels.Length;
-            spanned.Add((word, start, end));
-        }
+        List<(string Word, int Start, int End)> spanned =
+            [.. CtcWordSpans.Group(spans, [.. words.Select(static w => w.Labels.Length)]).Select(w => (words[w.Word].Word, w.Start * step, w.End * step))];
 
-        List<CohereAsrWord> ctcTimed = [.. spanned.Select(w => new CohereAsrWord(w.Word, w.Start * HopSeconds, Math.Min(w.End, spectrogramFrames) * HopSeconds))];
+        List<CohereAsrWord> ctcTimed = [.. spanned.Select(w => new CohereAsrWord(w.Word, w.Start * HopSeconds, Math.Max(w.Start, Math.Min(w.End, spectrogramFrames)) * HopSeconds))];
         if (boundaryScores is null)
         {
             return new CohereAsrAlignment(ctcTimed, [], null);
@@ -102,7 +93,7 @@ public static class CohereAsrWordAligner
         starts[spectrogramFrames] = starts[spectrogramFrames - 1];
         ends[spectrogramFrames] = ends[spectrogramFrames - 1];
 
-        (int Start, int End)[]? placed = PlaceBoundaries(starts, ends, [.. spanned.Select(static w => ((double)w.Start, (double)w.End))],
+        (int Start, int End)[]? placed = WordBoundaryPlacer.Place(starts, ends, [.. spanned.Select(static w => ((double)w.Start, (double)w.End))],
             config.BoundaryWindowFrames, config.BoundaryPenalty, config.BoundaryMinDurationFrames);
         if (placed is null)
         {
@@ -117,6 +108,35 @@ public static class CohereAsrWordAligner
             timed.Add(new CohereAsrWord(spanned[i].Word, placed[i].Start * HopSeconds, placed[i].End * HopSeconds));
         }
         return new CohereAsrAlignment(timed, [], null);
+    }
+
+    /// <summary>The words that carry labels, each with the unlabelled words around it (punctuation on its own) joined to it.</summary>
+    internal static IReadOnlyList<(string Word, int[] Labels)> AttachUnlabelled(IReadOnlyList<(string Word, int[] Labels)> words, string separator)
+    {
+        if (words.All(static w => w.Labels.Length > 0) || words.All(static w => w.Labels.Length == 0))
+        {
+            return words;
+        }
+        List<(string Word, int[] Labels)> result = [];
+        string leading = string.Empty;
+        foreach ((string word, int[] labels) in words)
+        {
+            if (labels.Length > 0)
+            {
+                result.Add((leading.Length == 0 ? word : leading + separator + word, labels));
+                leading = string.Empty;
+            }
+            else if (result.Count > 0)
+            {
+                (string previous, int[] previousLabels) = result[^1];
+                result[^1] = (previous + separator + word, previousLabels);
+            }
+            else
+            {
+                leading = leading.Length == 0 ? word : leading + separator + word;
+            }
+        }
+        return result;
     }
 
     private static List<CohereAsrUnalignedWord> Unaligned(IReadOnlyList<(string Word, int[] Labels)> words)
@@ -135,116 +155,4 @@ public static class CohereAsrWordAligner
 
     /// <summary>The numerically stable <c>log(1 / (1 + e^-x))</c>, rounded to float32 as the reference computes it.</summary>
     private static double LogSigmoid(float x) => (float)(x >= 0 ? -Math.Log(1.0 + Math.Exp(-(double)x)) : x - Math.Log(1.0 + Math.Exp(x)));
-
-    /// <summary>Places the start and end of every word, <c>start1 &lt; end1 &lt;= start2 &lt; end2 &lt;= ...</c>, each word at least <paramref name="minDuration"/>
-    /// frames long and each boundary within <paramref name="window"/> frames of its anchor, to maximize the boundary scores less <paramref name="penalty"/> per frame
-    /// from the anchors. Null when no placement satisfies the constraints.</summary>
-    internal static (int Start, int End)[]? PlaceBoundaries(double[] startScores, double[] endScores, (double Start, double End)[] anchors, int window, double penalty,
-        int minDuration)
-    {
-        if (anchors.Length == 0)
-        {
-            return [];
-        }
-        int positionsCount = startScores.Length;
-        int boundaries = 2 * anchors.Length;
-        (int Start, int[] Index)[] back = new (int, int[])[boundaries];
-        int previousStart = 0;
-        double[] previousValues = [];
-        double[] previousBest = [];
-        int[] previousBestIndex = [];
-
-        for (int boundary = 0; boundary < boundaries; boundary++)
-        {
-            double anchor = boundary % 2 == 0 ? anchors[boundary / 2].Start : anchors[boundary / 2].End;
-            int low = (int)Math.Max(0, Math.Floor(anchor - window));
-            int high = (int)Math.Min(positionsCount - 1, Math.Ceiling(anchor + window));
-            if (low > high)
-            {
-                return null;
-            }
-            int length = high - low + 1;
-            double[] source = boundary % 2 == 0 ? startScores : endScores;
-            double[] scores = new double[length];
-            for (int i = 0; i < length; i++)
-            {
-                scores[i] = source[low + i] - penalty * Math.Abs(low + i - anchor);
-            }
-
-            double[] values;
-            if (boundary == 0)
-            {
-                values = scores;
-            }
-            else
-            {
-                // An end comes at least minDuration frames after its start, a start no earlier than the previous end.
-                int gap = boundary % 2 == 1 ? minDuration : 0;
-                values = new double[length];
-                int[] pointer = new int[length];
-                for (int i = 0; i < length; i++)
-                {
-                    int latest = Math.Min(low + i - gap, previousStart + previousValues.Length - 1) - previousStart;
-                    bool reachable = latest >= 0;
-                    double best = reachable ? previousBest[latest] : Unreachable;
-                    values[i] = best > Unreachable / 2 ? scores[i] + best : Unreachable;
-                    pointer[i] = reachable ? previousBestIndex[latest] : 0;
-                }
-                back[boundary] = (previousStart, pointer);
-            }
-            double maximum = double.NegativeInfinity;
-            foreach (double v in values)
-            {
-                maximum = Math.Max(maximum, v);
-            }
-            if (maximum < Unreachable / 2)
-            {
-                return null;
-            }
-
-            previousStart = low;
-            previousValues = values;
-            previousBest = new double[length];
-            previousBestIndex = new int[length];
-            double running = double.NegativeInfinity;
-            int runningIndex = 0;
-            for (int i = 0; i < length; i++)
-            {
-                running = Math.Max(running, values[i]);
-                // Among equal running maxima, the latest position.
-                if (values[i] >= running)
-                {
-                    runningIndex = i;
-                }
-                previousBest[i] = running;
-                previousBestIndex[i] = runningIndex;
-            }
-        }
-
-        int argMax = 0;
-        for (int i = 1; i < previousValues.Length; i++)
-        {
-            if (previousValues[i] > previousValues[argMax])
-            {
-                argMax = i;
-            }
-        }
-        int position = previousStart + argMax;
-        int[] path = new int[boundaries];
-        path[boundaries - 1] = position;
-        int windowStart = previousStart;
-        for (int boundary = boundaries - 1; boundary > 0; boundary--)
-        {
-            (int start, int[] index) = back[boundary];
-            position = start + index[position - windowStart];
-            windowStart = start;
-            path[boundary - 1] = position;
-        }
-        (int, int)[] result = new (int, int)[anchors.Length];
-        for (int word = 0; word < anchors.Length; word++)
-        {
-            result[word] = (path[2 * word], path[2 * word + 1]);
-        }
-        return result;
-    }
 }

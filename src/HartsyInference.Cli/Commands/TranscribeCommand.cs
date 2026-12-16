@@ -38,8 +38,13 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 
         /// <summary>Emit segment timestamps.</summary>
         [CommandOption("--timestamps")]
-        [Description("Include segment timestamps.")]
+        [Description("Include segment timestamps (a start and end per word on Whisper and Cohere Transcribe).")]
         public bool Timestamps { get; init; }
+
+        /// <summary>The words spoken, when already known.</summary>
+        [CommandOption("--align-text")]
+        [Description("With --timestamps: time this known text (lyrics, a script) instead of transcribing; '@file.txt' reads it from a file. The clip must fit one model window.")]
+        public string? AlignText { get; init; }
 
         /// <summary>Directory to save the transcript to.</summary>
         [CommandOption("-o|--output")]
@@ -61,7 +66,11 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
         ParamState parameters = new ParamState(Modality.Transcribe) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         parameters.Put("language", settings.Language);
         parameters.Put("translate", settings.Translate ? "true" : "false");
-        parameters.Put("timestamps", settings.Timestamps ? "true" : "false");
+        parameters.Put("timestamps", settings.Timestamps || !string.IsNullOrWhiteSpace(settings.AlignText) ? "true" : "false");
+        if (!string.IsNullOrWhiteSpace(settings.AlignText))
+        {
+            parameters.Put("align-text", settings.AlignText);
+        }
 
         // Transcribe models are HF repo ids resolved by the handler, not local paths.
         ModelSpec spec = new ModelSpec { Requested = settings.Model, Modality = Modality.Transcribe, Catalog = ModelCatalog.Find(settings.Model) };

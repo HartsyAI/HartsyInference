@@ -44,5 +44,17 @@ public sealed class SentencePieceCharsMapTests
     {
         Assert.Throws<InvalidDataException>(() => SentencePieceCharsMap.FromBytes([1, 2]));
         Assert.Throws<InvalidDataException>(() => SentencePieceCharsMap.FromBytes([0xFF, 0xFF, 0, 0, 1, 2, 3, 4]));
+        // A blob of four zero bytes names a trie of no units, which has no root.
+        Assert.Throws<InvalidDataException>(() => SentencePieceCharsMap.FromBytes([0, 0, 0, 0]));
+    }
+
+    [Fact]
+    public void AReplacementOffsetPastThePool_IsRefused_NotRead()
+    {
+        // Cut the pool off the real map: the first key that matches then points past its end.
+        byte[] blob = File.ReadAllBytes(Fixture("alignment_charsmap.bin"));
+        int trie = (int)BitConverter.ToUInt32(blob, 0);
+        SentencePieceCharsMap cut = SentencePieceCharsMap.FromBytes(blob.AsSpan(0, 4 + trie));
+        Assert.Throws<InvalidDataException>(() => cut.Normalize("\uFF46\uFF55\uFF4C\uFF4C"));
     }
 }

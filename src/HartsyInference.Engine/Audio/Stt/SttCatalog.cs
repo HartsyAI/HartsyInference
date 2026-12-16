@@ -106,7 +106,6 @@ internal static class SttCatalog
     private static SttModelDescriptor CohereDescriptor(string? forcedRepo) => new()
     {
         ResolveRepo = variant => forcedRepo ?? ResolveCohereRepo(variant),
-        TimesWords = true,
         ResolveFiles = (variant, _) =>
         {
             string repo = forcedRepo ?? ResolveCohereRepo(variant);
@@ -126,7 +125,8 @@ internal static class SttCatalog
             {
                 TranscribeCancellable = (backend, audio, request, token) => RunCohere(pipeline, backend, audio, request, token),
                 WeightSource = pipeline.EnumerateWeights,
-                Timed = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request),
+                TimedWithText = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request),
+                Timed = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request).Segments,
             };
         },
     };
@@ -155,14 +155,20 @@ internal static class SttCatalog
     }
 
     /// <summary>Cohere Transcribe's timed decode: one span per word from the two alignment heads (chunk by chunk for long audio), aligning the request's known
-    /// text when it has one. The words carry their own leading space (none for Chinese and Japanese, which are written without), so
-    /// <see cref="SttSegment.Join"/> gives the transcript back.</summary>
-    private static IReadOnlyList<SttSegment> TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request)
+    /// text when it has one (only for a request for word timestamps: a diarization-only request decodes the audio). The words carry their own leading space
+    /// (none for Chinese and Japanese, which are written without) and any punctuation of their own; the transcript text comes back beside them, because a word
+    /// the alignment could not time has no span. Known text that cannot be aligned is refused with the reason, not replaced by a fresh decode.</summary>
+    private static (string Text, IReadOnlyList<SttSegment> Segments) TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request)
     {
         CheckCohereRequest(audio, request);
         string? language = CohereLanguage(request.Language);
-        CohereAsrTranscript transcript = pipeline.TranscribeWithWords(backend, audio, language,
-            text: string.IsNullOrWhiteSpace(request.AlignText) ? null : request.AlignText.Trim());
+        string? known = request.WordTimestamps && !string.IsNullOrWhiteSpace(request.AlignText) ? request.AlignText.Trim() : null;
+        CohereAsrTranscript transcript = pipeline.TranscribeWithWords(backend, audio, language, text: known);
+        if (known is not null && transcript.Unaligned.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"The known text could not be aligned to the audio: {transcript.AlignmentError ?? $"{transcript.Unaligned.Count} words found no frames"}");
+        }
         bool spaced = !(language is not null
             ? language.StartsWith("ja", StringComparison.OrdinalIgnoreCase) || language.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
             : CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(transcript.Text));
@@ -175,7 +181,7 @@ internal static class SttCatalog
         {
             Logs.Warning($"[Audio][STT] Cohere Transcribe: {transcript.AlignmentError}");
         }
-        return segments;
+        return (transcript.Text, segments);
     }
 
     /// <summary>Cohere Transcribe variant → repo: the nano for <c>nano</c>, a full repo id or an existing folder as given, else the 2B model.</summary>
@@ -204,7 +210,6 @@ internal static class SttCatalog
     internal static SttModelDescriptor Whisper { get; } = new SttModelDescriptor
     {
         ResolveRepo = ResolveWhisperRepo,
-        TimesWords = true,
         ResolveFiles = (_, _) => Task.FromResult(WhisperPipeline.ModelFiles),
         LoadAsync = async (repo, cancel) =>
         {
@@ -217,7 +222,6 @@ internal static class SttCatalog
     internal static SttModelDescriptor DistilWhisper { get; } = new SttModelDescriptor
     {
         ResolveRepo = ResolveDistilWhisperRepo,
-        TimesWords = true,
         ResolveFiles = (_, _) => Task.FromResult(WhisperPipeline.ModelFiles),
         LoadAsync = async (repo, cancel) =>
         {
@@ -347,10 +351,10 @@ internal static class SttCatalog
         WeightSource = pipeline.EnumerateWeights,
     };
 
-    /// <summary>Whether <paramref name="id"/> is a catalog family that times words (Whisper, distil-whisper, Cohere Transcribe), so it can hear a Duo
-    /// conversation.</summary>
-    internal static bool TimesWords(string id) =>
-        Registry.TryGetValue(id ?? string.Empty, out SttModelDescriptor? descriptor) && descriptor.TimesWords;
+    /// <summary>Whether <paramref name="id"/> is the Whisper or distil-whisper family, the one a Duo conversation can hear through its own Whisper loader
+    /// (Cohere Transcribe also times words but loads another way).</summary>
+    internal static bool IsWhisperFamily(string id) =>
+        Registry.TryGetValue(id ?? string.Empty, out SttModelDescriptor? descriptor) && (descriptor == Whisper || descriptor == DistilWhisper);
 
     /// <summary>The Whisper family's timed decode: one span per word, aligned through cross-attention, when the
     /// request asks for word timestamps (aligning its known text when it has one); otherwise the model's native
