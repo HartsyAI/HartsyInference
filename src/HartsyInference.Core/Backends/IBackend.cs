@@ -81,6 +81,11 @@ public partial interface IBackend : IDisposable
     /// <summary>Linear layer: output = input × weight^T + bias. [M,K]×[N,K]→[M,N], bias [N] optional; leading batch dims also work.</summary>
     void Linear(Tensor output, Tensor input, Tensor weight, Tensor? bias);
 
+    /// <summary><see cref="Linear"/> without a bias, keeping the F32 input as it is: a backend whose quantized decode GEMV would round the
+    /// input to 8 bits first (CUDA's dp4a Q8_1 route) takes a kernel that reads it in F32 instead. Every other backend runs
+    /// <see cref="Linear"/>.</summary>
+    void LinearF32Input(Tensor output, Tensor input, Tensor weight) => Linear(output, input, weight, null);
+
     /// <summary>GEMM against a contiguous ROW RANGE of <paramref name="weight"/> — rows <c>[weightRowOffset,
     /// weightRowOffset + weightRowCount)</c> of a <c>[outDim, inDim]</c> weight, with <paramref name="bias"/> sliced
     /// to match. Exists so a fused projection can be evaluated in parts WITHOUT materializing a sub-tensor: GPU

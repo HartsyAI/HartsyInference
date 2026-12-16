@@ -118,6 +118,17 @@ public sealed class AttentionSequenceLengthsCallTests
     }
 
     [Fact]
+    public void OnlyARowThatDeclaresThemTakesDeviceSequenceLengths()
+    {
+        using Operands operands = new();
+        using Tensor device = new(new TensorShape(Batch), DType.I32);
+        AttentionCall call = operands.Call([7, 2]) with { DeviceSequenceLengths = device };
+        // A row that takes host lengths only would attend up to the host values, which only bound the device ones.
+        Assert.Equal(AttentionExclusion.DeviceSequenceLengths, FlashRow(lengths: true, lse: true).Excludes(in call));
+        Assert.Equal(AttentionExclusion.None, (FlashRow(lengths: true, lse: true) with { DeviceSequenceLengths = true }).Excludes(in call));
+    }
+
+    [Fact]
     public void NoLegacyEntryOrFlashLoweringCarriesThem()
     {
         using Operands operands = new();

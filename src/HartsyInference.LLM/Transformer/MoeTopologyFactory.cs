@@ -21,7 +21,7 @@ public static class MoeTopologyFactory
     /// <param name="routerHasCorrectionBias">
     /// Whether the checkpoint carries <c>e_score_correction_bias</c>. Production uses it when present, and a config cannot say
     /// whether the tensor exists, so the caller that loaded the weights states it. Null uses the convention that
-    /// <see cref="MoeScoring.SigmoidLogitAdd"/> always has one.
+    /// <see cref="MoeScoring.SigmoidLogitAdd"/> always has one, and so does <see cref="MoeScoring.SoftmaxLogitAdd"/>.
     /// </param>
     public static SparseModelTopology FromTransformer(TransformerConfig config, DType? expertDType = null, bool sharedExpertGated = false,
         Func<int, SequenceStateKind>? stateKindForLayer = null, string family = "transformer", bool? routerHasCorrectionBias = null)
@@ -58,9 +58,19 @@ public static class MoeTopologyFactory
         };
     }
 
+    /// <summary>The softmax logit-add mode biases the router logits, while the group-limited path biases its sigmoid scores and scores the groups
+    /// from them, so the two cannot be combined; the config is refused rather than routed through the wrong space.</summary>
+    /// <exception cref="NotSupportedException"><paramref name="moe"/> is group-limited with <see cref="MoeScoring.SoftmaxLogitAdd"/>.</exception>
+    internal static void RejectGroupLimitedLogitAdd(MoeConfig moe)
+    {
+        if (moe.Scoring == MoeScoring.SoftmaxLogitAdd && moe.ExpertGroupCount > 0)
+            throw new NotSupportedException("SoftmaxLogitAdd routing biases the logits; group-limited routing biases its sigmoid scores, so the two cannot be combined.");
+    }
+
     private static MoeLayerDescriptor BuildLayer(TransformerConfig config, MoeConfig moe, DType dtype, bool sharedGated,
             bool? routerHasCorrectionBias)
     {
+        RejectGroupLimitedLogitAdd(moe);
         // Production takes the group-limited path for every positive group count, and a single group is that path with one group.
         bool groupLimited = moe.ExpertGroupCount > 0;
         if (moe.ExpertGroupCount == 1 && moe.ExpertGroupUsedCount != 1)
@@ -69,7 +79,7 @@ public static class MoeTopologyFactory
         int groupCount = moe.ExpertGroupCount > 1 ? moe.ExpertGroupCount : 0;
         int groupsKept = groupCount > 0 ? moe.ExpertGroupUsedCount : 0;
         // The bias exists in flat SigmoidLogitAdd always, and in group-limited routing when the checkpoint carries it.
-        bool logitAdd = moe.Scoring == MoeScoring.SigmoidLogitAdd;
+        bool logitAdd = moe.Scoring is MoeScoring.SigmoidLogitAdd or MoeScoring.SoftmaxLogitAdd;
         bool hasBias = groupLimited ? (routerHasCorrectionBias ?? logitAdd) : logitAdd;
         RouterDescriptor router = new RouterDescriptor(
             NumExperts: moe.NumExperts,
@@ -84,7 +94,7 @@ public static class MoeTopologyFactory
             Scale: moe.RoutedScalingFactor,
             HasSelectionBias: hasBias,
             // Only the flat path biases the logit; the group-limited path biases the score.
-            BiasSpace: moe.Scoring == MoeScoring.SigmoidLogitAdd && !groupLimited ? SelectionBiasSpace.Logit : SelectionBiasSpace.Score,
+            BiasSpace: logitAdd && !groupLimited ? SelectionBiasSpace.Logit : SelectionBiasSpace.Score,
             // Named routers pick a router per row, which no backend kernel takes; the router stays on the host.
             PerRowRouting: moe.RouterNames is not null).Validated();
 
@@ -100,7 +110,7 @@ public static class MoeTopologyFactory
 
     private static MoeRouteScoring ToScoring(MoeScoring scoring) => scoring switch
     {
-        MoeScoring.Softmax => MoeRouteScoring.Softmax,
+        MoeScoring.Softmax or MoeScoring.SoftmaxLogitAdd => MoeRouteScoring.Softmax,
         MoeScoring.Sigmoid or MoeScoring.SigmoidLogitAdd => MoeRouteScoring.Sigmoid,
         _ => throw new ArgumentOutOfRangeException(nameof(scoring), scoring, "Unknown MoE scoring."),
     };
