@@ -110,7 +110,7 @@ public sealed class Grog3DStageStore
             }
 
             Array array = kind == Floats ? new float[length] : kind == Ints ? new int[length] : throw new HartsyInferenceException($"'{path}' holds an unknown array kind at '{name}'.");
-            Span<byte> bytes = kind == Floats ? MemoryMarshal.AsBytes<float>((float[])array) : MemoryMarshal.AsBytes<int>((int[])array);
+            Span<byte> bytes = kind == Floats ? MemoryMarshal.AsBytes(((float[])array).AsSpan()) : MemoryMarshal.AsBytes(((int[])array).AsSpan());
             stream.ReadExactly(bytes);
             arrays[name] = array;
         }

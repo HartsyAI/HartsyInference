@@ -116,7 +116,7 @@ public sealed class Grog3DPipeline
             else
             {
                 (meta, structurePoints, geometryPoints, tokens, camera) = store!.LoadScene();
-                options.Log?.Invoke($"scene, DINOv3 tokens and camera tokens taken from {store.Folder}");
+                options.Log?.Invoke($"scene, DINOv3 tokens and camera tokens taken from {store!.Folder}");
             }
 
             using Tensor tokensOwner = tokens, cameraOwner = camera;
@@ -144,7 +144,7 @@ public sealed class Grog3DPipeline
             else
             {
                 cells = store!.LoadCells();
-                options.Log?.Invoke($"structure ({cells.Length / 4} occupied cells) taken from {store.Folder}");
+                options.Log?.Invoke($"structure ({cells.Length / 4} occupied cells) taken from {store!.Folder}");
             }
 
             Begin(MeshStageNames.ShapeFlow512, geometryParams.Steps);
@@ -155,8 +155,8 @@ public sealed class Grog3DPipeline
         else
         {
             meta = store!.LoadMeta();
-            latent = store.LoadGeometry();
-            options.Log?.Invoke($"shape latent ({latent.Count} cells) taken from {store.Folder}");
+            latent = store!.LoadGeometry();
+            options.Log?.Invoke($"shape latent ({latent.Count} cells) taken from {store!.Folder}");
         }
 
         int geometryCells = latent.Count;
