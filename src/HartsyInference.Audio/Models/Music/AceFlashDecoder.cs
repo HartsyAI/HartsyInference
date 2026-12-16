@@ -1,12 +1,17 @@
+using HartsyInference.Audio.Dsp.Windowing;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Audio.Models.Vocoders;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Layers;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The audio decoder of ACE Music V1 Flash: 25 latents a second to 48 kHz stereo. It predicts the left and the right spectrum with the same weights, and an inverse
 /// Fourier transform turns them into samples.</summary>
-/// <remarks>A song is decoded in chunks that overlap, and a sample always comes from the first chunk that holds it away from its end. The decoder owns copies of its weights.</remarks>
+/// <remarks>A song is decoded in chunks that overlap, and a sample always comes from the first chunk that holds it away from its end. The decoder owns copies of its weights. Follows
+/// <c>audio_decoder.py</c> and <c>audio_decoder_model.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0), whose network is
+/// the decoder of github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE2 (Apache-2.0).</remarks>
 public sealed class AceFlashDecoder : IDisposable
 {
     /// <summary>Output samples a second.</summary>
@@ -20,6 +25,7 @@ public sealed class AceFlashDecoder : IDisposable
     private const int FftSize = 4096, Hop = 480, Bins = FftSize / 2, FirstBins = 8, RowsPerFrame = SamplesPerFrame / Hop;
 
     private readonly Dictionary<string, Tensor> _weights = [];
+    private readonly Dictionary<string, SubpixelConvTranspose2d> _upsamplers = [];
     private readonly Block _first;
     private readonly Block[] _stages;
     private int _disposed;
@@ -32,15 +38,20 @@ public sealed class AceFlashDecoder : IDisposable
         foreach ((string key, Tensor tensor) in weights)
         {
             if (key.EndsWith("weight", StringComparison.Ordinal)) _weights[key] = Convolution(tensor, channelsLast, key);
-            else if (key.EndsWith(InverseBeta, StringComparison.Ordinal)) _weights[key[..^InverseBeta.Length] + "beta"] = Inverted(tensor);
+            else if (key.EndsWith(InverseBeta, StringComparison.Ordinal)) _weights[key[..^InverseBeta.Length] + "beta"] = SnakeLastAxis.BetaFromInverse(F32(tensor));
             else _weights[key] = Copy(tensor, tensor.Shape);
         }
         foreach (Block block in _stages.Prepend(_first))
         {
             string name = block.Name + ".transposed_conv.";
-            using Tensor kernel = _weights[name + "weight"], bias = _weights[name + "bias"];
-            _weights[name + "weight"] = Phases(kernel, block);
-            _weights[name + "bias"] = Repeated(bias, block.Rows * block.Columns);
+            _weights.Remove(name + "weight", out Tensor? kernel);
+            _weights.Remove(name + "bias", out Tensor? bias);
+            using (kernel)
+            using (bias)
+            {
+                if (kernel is null || bias is null) throw new KeyNotFoundException($"The ACE Music V1 Flash audio decoder has no tensors '{name}*'.");
+                _upsamplers[block.Name] = new SubpixelConvTranspose2d(kernel, bias, block.Rows, block.Columns, ((int)kernel.Shape[2] - block.Rows) / 2, ((int)kernel.Shape[3] - block.Columns) / 2);
+            }
         }
     }
 
@@ -67,7 +78,7 @@ public sealed class AceFlashDecoder : IDisposable
     }
 
     /// <summary>The weights, to place on a device first.</summary>
-    public IEnumerable<Tensor> EnumerateWeights() => _weights.Values;
+    public IEnumerable<Tensor> EnumerateWeights() => _weights.Values.Concat(_upsamplers.Values.SelectMany(u => u.EnumerateWeights()));
 
     /// <summary>Decodes latents <c>[1, frames, 128]</c>.</summary>
     public (float[] Left, float[] Right) Decode(IBackend backend, Tensor latents, Action<int, int>? progress = null, CancellationToken cancel = default)
@@ -77,21 +88,22 @@ public sealed class AceFlashDecoder : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (latents.Shape.Rank != 3 || latents.Shape[0] != 1 || latents.Shape[2] != AceFlashFlowModel.Channels)
             throw new ArgumentException($"The decoder takes [1, frames, {AceFlashFlowModel.Channels}] latents, not {latents.Shape}.", nameof(latents));
-        int frames = (int)latents.Shape[1], last = Math.Max(0, frames - ChunkFrames), step = ChunkFrames - OverlapFrames;
+        int frames = (int)latents.Shape[1];
         float[][] output = [new float[frames * SamplesPerFrame], new float[frames * SamplesPerFrame]];
-        int chunks = (last + step - 1) / step + 1, written = 0;
-        for (int i = 0; i < chunks; i++)
+        OverlapChunk[] chunks = OverlapChunk.Plan(frames, ChunkFrames, OverlapFrames);
+        for (int i = 0; i < chunks.Length; i++)
         {
             cancel.ThrowIfCancellationRequested();
-            int start = Math.Min(i * step, last), end = Math.Min(frames, start + ChunkFrames);
-            int stable = (start == last ? end : end - OverlapFrames / 2) * SamplesPerFrame;
-            using Tensor part = new(new TensorShape(end - start, AceFlashFlowModel.Channels), DType.F32);
-            latents.AsReadOnlySpan<float>().Slice(start * AceFlashFlowModel.Channels, (end - start) * AceFlashFlowModel.Channels).CopyTo(part.AsSpan<float>());
+            OverlapChunk chunk = chunks[i];
+            using Tensor part = new(new TensorShape(chunk.End - chunk.Start, AceFlashFlowModel.Channels), DType.F32);
+            latents.AsReadOnlySpan<float>()[(chunk.Start * AceFlashFlowModel.Channels)..(chunk.End * AceFlashFlowModel.Channels)].CopyTo(part.AsSpan<float>());
             float[][] decoded = DecodeChunk(backend, part);
             for (int side = 0; side < 2; side++)
-                decoded[side].AsSpan(written - start * SamplesPerFrame, stable - written).CopyTo(output[side].AsSpan(written));
-            written = stable;
-            progress?.Invoke(i + 1, chunks);
+            {
+                decoded[side].AsSpan((chunk.KeepFrom - chunk.Start) * SamplesPerFrame, (chunk.KeepTo - chunk.KeepFrom) * SamplesPerFrame)
+                    .CopyTo(output[side].AsSpan(chunk.KeepFrom * SamplesPerFrame));
+            }
+            progress?.Invoke(i + 1, chunks.Length);
         }
         return (output[0], output[1]);
     }
@@ -160,58 +172,17 @@ public sealed class AceFlashDecoder : IDisposable
         Tensor hidden = new(small, DType.F32);
         using (Tensor bent = Snake(backend, x, block.Name + ".act", keep: ReferenceEquals(shortcut, x)))
             backend.Conv2D(hidden, bent, convolution, _weights[block.Name + ".conv1.bias"], 1, 1, 1, 1);
-        Tensor phases = new(new TensorShape(1, channels * block.Rows * block.Columns, rows, columns), DType.F32);
-        using (Tensor bent = Snake(backend, hidden, block.Name + ".act", keep: false))
-            backend.Conv2D(phases, bent, _weights[block.Name + ".transposed_conv.weight"], _weights[block.Name + ".transposed_conv.bias"], 1, 1, 1, 1);
-        Tensor grown = Interleave(backend, phases, block, large);
+        Tensor grown;
+        using (Tensor bent = Snake(backend, hidden, block.Name + ".act", keep: false)) grown = _upsamplers[block.Name].Forward(backend, bent);
         backend.Add(grown, grown, shortcut);
         shortcut.Dispose();
         return grown;
     }
 
-    /// <summary>Puts the phases of <see cref="Phases"/> next to each other: <c>[1, channels · phases, rows, columns]</c> to <paramref name="large"/>. Takes <paramref name="phases"/> over.</summary>
-    private static Tensor Interleave(IBackend backend, Tensor phases, Block block, TensorShape large)
-    {
-        int channels = (int)large[1], rows = (int)phases.Shape[2], columns = (int)phases.Shape[3], wide = columns * block.Columns;
-        Tensor result = phases;
-        if (block.Columns > 1)
-        {
-            using Tensor input = result.IntoShape(new TensorShape((long)channels * block.Rows, block.Columns, (long)rows * columns));
-            result = new Tensor(new TensorShape((long)channels * block.Rows, (long)rows * columns, block.Columns), DType.F32);
-            backend.Transpose2D(result, input, block.Columns, rows * columns);
-        }
-        if (block.Rows > 1)
-        {
-            using Tensor input = result.IntoShape(new TensorShape(channels, block.Rows, rows, wide));
-            result = new Tensor(new TensorShape(channels, rows, block.Rows, wide), DType.F32);
-            backend.Permute0213(result, input, block.Rows, rows, wide);
-        }
-        return result.IntoShape(large);
-    }
-
-    /// <summary><c>x + sin²(alpha x) / beta</c> with one alpha and one beta for each element of the last dimension. Takes <paramref name="x"/> over unless
-    /// <paramref name="keep"/>.</summary>
     private Tensor Snake(IBackend backend, Tensor x, string name, bool keep)
     {
-        TensorShape shape = x.Shape;
-        long width = shape[shape.Rank - 1];
-        // The op reads [batch, channel, time] with one alpha a channel, so every row is a batch entry of one time step.
-        TensorShape flat = new(x.ElementCount / width, width, 1);
-        Tensor output = new(flat, DType.F32);
         Tensor alpha = _weights[name + ".alpha"], beta = _weights[name + ".beta"];
-        if (keep)
-        {
-            using Tensor copy = new(shape, DType.F32);
-            backend.Scale(copy, x, 1f);
-            using Tensor input = copy.IntoShape(flat);
-            backend.Snake(output, input, alpha, beta);
-        }
-        else
-        {
-            using Tensor input = x.IntoShape(flat);
-            backend.Snake(output, input, alpha, beta);
-        }
-        return output.IntoShape(shape);
+        return keep ? SnakeLastAxis.Apply(backend, x, alpha, beta) : SnakeLastAxis.Consume(backend, x, alpha, beta);
     }
 
     /// <summary>The inverse transform of one side: <paramref name="spectrum"/> is <c>[2, rows, 2048]</c>, real then imaginary, without the top bin, which is zero.</summary>
@@ -236,11 +207,10 @@ public sealed class AceFlashDecoder : IDisposable
         if (linear || source.Shape.Rank == 2)
             return Copy(source, linear ? new TensorShape(outer, source.ElementCount / outer) : new TensorShape(outer, source.Shape[1], 1, 1));
         if (!channelsLast) return Copy(source, source.Shape);
-        if (source.DType != DType.F32) throw new NotSupportedException($"The audio decoder's weights are F32, not {source.DType.Name}.");
         long rows = source.Shape[1], columns = source.Shape[2], inner = source.Shape[3];
         bool transposed = name.Contains(".transposed_conv.", StringComparison.Ordinal);
         Tensor result = new(transposed ? new TensorShape(inner, outer, rows, columns) : new TensorShape(outer, inner, rows, columns), DType.F32);
-        ReadOnlySpan<float> from = source.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> from = F32(source).AsReadOnlySpan<float>();
         Span<float> to = result.AsSpan<float>();
         long taps = rows * columns;
         for (long o = 0; o < outer; o++)
@@ -254,57 +224,13 @@ public sealed class AceFlashDecoder : IDisposable
         return result;
     }
 
-    /// <summary>A transposed convolution as a plain 3x3 convolution with one output for each of the <c>Rows · Columns</c> samples an input position grows into. The result is the
-    /// same; the plain convolution is the one every backend has a fast route for (CUDA's transposed convolution took 49 s for 12 s of audio).</summary>
-    private static Tensor Phases(Tensor kernel, Block block)
-    {
-        int inner = (int)kernel.Shape[0], outer = (int)kernel.Shape[1], height = (int)kernel.Shape[2], width = (int)kernel.Shape[3];
-        int padRows = (height - block.Rows) / 2, padColumns = (width - block.Columns) / 2;
-        // An input position reaches the output samples of its own step and of one step to either side, so three taps hold every weight.
-        if ((block.Rows - 1 + padRows) / block.Rows > 1 || (height - 1 - padRows) / block.Rows > 1 || (block.Columns - 1 + padColumns) / block.Columns > 1 || (width - 1 - padColumns) / block.Columns > 1)
-            throw new NotSupportedException($"The audio decoder's transposed convolution {block.Name} has an unexpected kernel of {height}x{width}.");
-        Tensor result = new(new TensorShape((long)outer * block.Rows * block.Columns, inner, 3, 3), DType.F32);
-        ReadOnlySpan<float> from = kernel.AsReadOnlySpan<float>();
-        Span<float> to = result.AsSpan<float>();
-        to.Clear();
-        for (int o = 0; o < outer; o++)
-        {
-            for (int phase = 0; phase < block.Rows * block.Columns; phase++)
-            {
-                for (int tap = 0; tap < 9; tap++)
-                {
-                    int y = phase / block.Columns + padRows - block.Rows * (tap / 3 - 1), x = phase % block.Columns + padColumns - block.Columns * (tap % 3 - 1);
-                    if (y < 0 || y >= height || x < 0 || x >= width) continue;
-                    int target = (o * block.Rows * block.Columns + phase) * inner * 9 + tap, source = (o * height + y) * width + x, step = outer * height * width;
-                    for (int i = 0; i < inner; i++) to[target + i * 9] = from[source + i * step];
-                }
-            }
-        }
-        return result;
-    }
-
-    private static Tensor Repeated(Tensor bias, int times)
-    {
-        Tensor result = new(new TensorShape(bias.ElementCount * times), DType.F32);
-        ReadOnlySpan<float> from = bias.AsReadOnlySpan<float>();
-        Span<float> to = result.AsSpan<float>();
-        for (int i = 0; i < from.Length; i++) to.Slice(i * times, times).Fill(from[i]);
-        return result;
-    }
-
-    /// <summary>The divisor of the engine's activation, which adds 1e-8 to it itself.</summary>
-    private static Tensor Inverted(Tensor inverse)
-    {
-        Tensor result = Copy(inverse, inverse.Shape);
-        foreach (ref float value in result.AsSpan<float>()) value = (float)(1.0 / value - 1e-8);
-        return result;
-    }
+    private static Tensor F32(Tensor source) =>
+        source.DType == DType.F32 ? source : throw new NotSupportedException($"The audio decoder's weights are F32, not {source.DType.Name}.");
 
     private static Tensor Copy(Tensor source, TensorShape shape)
     {
-        if (source.DType != DType.F32) throw new NotSupportedException($"The audio decoder's weights are F32, not {source.DType.Name}.");
         Tensor result = new(shape, DType.F32);
-        source.AsReadOnlySpan<float>().CopyTo(result.AsSpan<float>());
+        F32(source).AsReadOnlySpan<float>().CopyTo(result.AsSpan<float>());
         return result;
     }
 
@@ -312,5 +238,6 @@ public sealed class AceFlashDecoder : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         foreach (Tensor tensor in _weights.Values) tensor.Dispose();
+        foreach (SubpixelConvTranspose2d upsampler in _upsamplers.Values) upsampler.Dispose();
     }
 }

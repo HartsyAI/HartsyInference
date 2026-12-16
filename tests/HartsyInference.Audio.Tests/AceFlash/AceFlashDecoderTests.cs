@@ -25,10 +25,12 @@ public sealed class AceFlashDecoderTests(ITestOutputHelper output)
 
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
-    public void Decoder_OnCuda_MatchesUpstream()
+    public void Decoder_OnCudaWithExactProducts_MatchesUpstream()
     {
         using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        Check(cuda, 2e-3);
+        // Without the scope cuDNN's 3x3 convolutions round to TF32, as upstream's do on CUDA: 5.9e-3 on these random weights, 9e-4 on the released ones.
+        using ExactGemmScope exact = new(cuda);
+        Check(cuda, 5e-5);
     }
 
     [VulkanDeviceFact]
@@ -36,7 +38,7 @@ public sealed class AceFlashDecoderTests(ITestOutputHelper output)
     public void Decoder_OnVulkan_MatchesUpstream()
     {
         using VulkanBackend vulkan = new();
-        Check(vulkan, 2e-3);
+        Check(vulkan, 5e-5);
     }
 
     [Theory]
