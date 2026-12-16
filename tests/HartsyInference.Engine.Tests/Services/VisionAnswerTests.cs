@@ -81,7 +81,8 @@ public sealed class VisionAnswerTests
         Assert.Equal((plain.Reasoning, plain.Text), (chunks[0].Text, chunks[1].Text));
     }
 
-    /// <summary>The generator's prefill and decode times reach the usage, raw and parsed replies alike, so an image request reports its rates.</summary>
+    /// <summary>The generator's prefill and decode times reach the usage, raw and parsed replies alike, so an image request reports its
+    /// rates.</summary>
     [Fact]
     public void AnImageReply_CarriesItsPrefillAndDecodeTimes_IntoTheUsage()
     {

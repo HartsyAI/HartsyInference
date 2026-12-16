@@ -1,9 +1,12 @@
 namespace HartsyInference.LLM.Sampling;
 
-/// <summary>llama.cpp's presence and frequency penalties: a token that occurs <c>count</c> times in the penalty window loses <c>count * frequency + presence</c> from its
-/// logit, once per distinct token. It runs after <see cref="RepetitionPenaltyStep"/>, as llama.cpp's single penalties sampler applies the repetition penalty and then this
+/// <summary>llama.cpp's presence and frequency penalties: a token that occurs <c>count</c> times in the penalty window loses <c>count *
+/// frequency + presence</c> from its
+/// logit, once per distinct token. It runs after <see cref="RepetitionPenaltyStep"/>, as llama.cpp's single penalties sampler applies the
+/// repetition penalty and then this
 /// subtraction to each token.</summary>
-/// <remarks>The window and the counts are the same as the repetition penalty's: the last <c>lastN</c> entries of the history the chain is given (the generated tokens, not the
+/// <remarks>The window and the counts are the same as the repetition penalty's: the last <c>lastN</c> entries of the history the chain is
+/// given (the generated tokens, not the
 /// prompt). One instance serves one generation from one thread, so the count array is sized once and reused.</remarks>
 public sealed class CountPenaltyStep(float presence, float frequency, int lastN = -1) : ISamplerStep
 {

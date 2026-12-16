@@ -37,7 +37,8 @@ public sealed partial class CudaKernels
         _hcGatedDequantQ8 = _hcGatedQ8Module.GetFunction("hc_gated_dequant_q8_0_f32");
     }
 
-    /// <summary><paramref name="count"/> values (whole blocks) of the Q8_0 tensor at <paramref name="src"/> decoded to F32 at <paramref name="output"/>.</summary>
+    /// <summary><paramref name="count"/> values (whole blocks) of the Q8_0 tensor at <paramref name="src"/> decoded to F32 at
+    /// <paramref name="output"/>.</summary>
     public unsafe void LaunchHcDequantQ8_0(ulong output, ulong src, long count, nint stream)
     {
         if (!HasHcGatedQ8Kernels) throw new InvalidOperationException("hc_gated_q8_0.ptx not present in the Ptx folder.");
