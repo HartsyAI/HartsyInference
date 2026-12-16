@@ -709,7 +709,7 @@ public sealed partial class CudaBackend
                 {
                     FlashAttentionDeviceDecode(c.Output.Storage, c.Query.Storage, c.Key.Storage, c.Value.Storage, c.Positions.KvLength,
                         c.KvGroup, c.Mask.Causal, c.Positions.QueryOffset, c.Scale, c.Positions.DeviceHandle, c.Logits.Softcap,
-                        c.Mask.LegacySlidingWindow);
+                        c.Mask.LegacySlidingWindow, c.Numerics.FastExp);
                     return true;
                 }),
         ];

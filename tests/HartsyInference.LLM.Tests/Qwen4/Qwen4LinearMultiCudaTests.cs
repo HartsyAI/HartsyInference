@@ -8,25 +8,32 @@ using Xunit;
 namespace HartsyInference.LLM.Tests.Qwen4;
 
 /// <summary>The grouped Q8_0 decode projections (<see cref="IBackend.LinearMulti"/> on CUDA: one activation quantize and one launch over
-/// every weight's rows) against one <see cref="IBackend.Linear"/> per weight, at the Qwen4 Gated DeltaNet and attention widths: the same
-/// bits, for one decode row and for a short verify-shaped block of rows.</summary>
+/// every weight's rows) against one <see cref="IBackend.Linear"/> per weight, at the Qwen4 Gated DeltaNet and attention widths and at the
+/// attention widths of other decoders that reach it through the shared attention layer: the same bits, for one decode row and for a short
+/// verify-shaped block of rows.</summary>
 [Trait("Category", "GpuIntegration")]
 [Collection(ProcessPoolCollection.Name)]
 public sealed class Qwen4LinearMultiCudaTests
 {
+    // Qwen4's widths, then the q/k/v groups the shared AttentionLayer hands LinearMulti for other Q8_0 GGUF decoders (it serves them too):
+    // Qwen3-4B (2560 wide, 32 query and 8 key heads of 128), Gemma-3-1B (1152 wide, 4 query heads and 1 key head of 256) and its k/v pair.
     [CudaTheory]
-    [InlineData(1, new[] { 4096, 4096, 4096 })]
-    [InlineData(3, new[] { 4096, 4096, 4096 })]
-    [InlineData(1, new[] { 8192, 512, 512 })]
-    [InlineData(4, new[] { 8192, 512, 512 })]
-    public void GroupedQ8_0Projections_EqualOneLinearPerWeight_BitForBit(int rows, int[] widths)
+    [InlineData(1, 2048, new[] { 4096, 4096, 4096 })]
+    [InlineData(3, 2048, new[] { 4096, 4096, 4096 })]
+    [InlineData(1, 2048, new[] { 8192, 512, 512 })]
+    [InlineData(4, 2048, new[] { 8192, 512, 512 })]
+    [InlineData(1, 2560, new[] { 4096, 1024, 1024 })]
+    [InlineData(2, 2560, new[] { 4096, 1024, 1024 })]
+    [InlineData(1, 1152, new[] { 1024, 256, 256 })]
+    [InlineData(1, 1152, new[] { 256, 256 })]
+    public void GroupedQ8_0Projections_EqualOneLinearPerWeight_BitForBit(int rows, int k, int[] widths)
     {
-        const int K = 2048;
+        Assert.True(CudaKernels.MulMatVecQ8_0MultiServes(widths, k), "the grouped kernel does not serve these widths; the case is not exercised");
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         Random rng = new(rows * 31 + widths[0]);
-        Tensor[] weights = [.. widths.Select(n => Q8(n, K, rng))];
-        float[] input = [.. Enumerable.Range(0, rows * K).Select(_ => (float)(rng.NextDouble() - 0.5))];
-        using Tensor x = HartsyInference.LLM.Transformer.HostMath.Tensor(input, rows, K);
+        Tensor[] weights = [.. widths.Select(n => Q8(n, k, rng))];
+        float[] input = [.. Enumerable.Range(0, rows * k).Select(_ => (float)(rng.NextDouble() - 0.5))];
+        using Tensor x = HartsyInference.LLM.Transformer.HostMath.Tensor(input, rows, k);
         Tensor[] grouped = [.. widths.Select(n => new Tensor(new TensorShape(rows, n), DType.F32))];
         Tensor[] single = [.. widths.Select(n => new Tensor(new TensorShape(rows, n), DType.F32))];
         try

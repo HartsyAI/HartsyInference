@@ -2114,8 +2114,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>The decode-row Q8_0 projections of one input in one quantize and one launch (mul_mat_vec_q8_0_q8_1_mb_multi), when every op
     /// is a plain packed Q8_0 weight of the input's width with an F32 output and no bias, and each would take the warp-per-row GEMV: the
-    /// outputs are the bits of one <see cref="Linear"/> per op. False leaves every op to the caller. The gate is <see cref="LinearImpl"/>'s
-    /// dp4a decode branch for a Q8_0 weight (m up to 8, F32 in and out, no row range, warp-per-row GEMV): keep the two in step.</summary>
+    /// outputs are the bits of one <see cref="Linear"/> per op. False leaves every op to the caller. The gate is a subset of
+    /// <see cref="LinearImpl"/>'s dp4a decode branch for a Q8_0 weight (F32 in and out, no row range, warp-per-row GEMV): that branch takes up
+    /// to 8 rows, this one up to 4, so 5 to 8 rows take one Linear per op. Keep the two in step.</summary>
     private unsafe bool TryLinearMultiQ8_0(Tensor input, ReadOnlySpan<LinearOp> ops)
     {
         if (ops.Length < 2 || ops.Length > CudaKernels.MulMatVecQ8_0MultiMax || !EnableDp4aGemv || input.DType != DType.F32
@@ -2137,7 +2138,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
         Span<ulong> outputs = stackalloc ulong[ops.Length];
         Span<ulong> weights = stackalloc ulong[ops.Length];
-        int launched = 0, uploaded = 0;
+        int allocated = 0, uploaded = 0;
         ulong pInput = 0;
         try
         {
@@ -2147,7 +2148,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 weights[i] = GpuTransferHelper.CopyToDevice(ops[i].Weight);
                 uploaded = i + 1;
                 outputs[i] = GpuTransferHelper.AllocateDevice(GpuTransferHelper.ByteSize(ops[i].Output));
-                launched = i + 1;
+                allocated = i + 1;
             }
             if (m == 1 && GpuTransferHelper.TryGetSidecar(input, k, out ulong scXq, out ulong scXd, out _))
             {
@@ -2180,13 +2181,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
             for (int i = 0; i < ops.Length; i++)
                 GpuTransferHelper.CacheActivation(ops[i].Output, outputs[i], GpuTransferHelper.ByteSize(ops[i].Output));
-            launched = 0;
+            allocated = 0;
             return true;
         }
         finally
         {
             // A host input or a weight that is not resident came up for this call only, as in Linear; a cached pointer is not freed.
-            for (int i = 0; i < launched; i++) GpuTransferHelper.FreeDevice(outputs[i]);
+            for (int i = 0; i < allocated; i++) GpuTransferHelper.FreeDevice(outputs[i]);
             for (int i = 0; i < uploaded; i++) GpuTransferHelper.FreeDevice(weights[i]);
             GpuTransferHelper.FreeDevice(pInput);
         }
@@ -8790,10 +8791,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>True when a device-position decode of one query row over a grouped F32 cache runs the decode-lengths kernel (V.6): one batch,
     /// causal with the query at the last key (the step's own row, as the position buffer holds it), no soft-cap or window, a head dim and
-    /// group the kernel is built for, and not the exact mode (<c>numerics.sdpaNoTf32</c>: that kernel's fast exponential is not exact).</summary>
-    private bool GroupedDeviceDecodeServes(int b, int tq, int group, int d, bool causal, int kvLen, int qOffset, float softcap, int slidingWindow,
-        DType keyType, DType valueType) =>
-        !EngineKnobs.SdpaNoTf32.Value && b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0
+    /// group the kernel is built for, a call that grants the kernel's fast exponential (<see cref="AttentionNumerics.FastExp"/>), and not the
+    /// exact mode (<c>numerics.sdpaNoTf32</c>).</summary>
+    private bool GroupedDeviceDecodeServes(bool fastExp, int b, int tq, int group, int d, bool causal, int kvLen, int qOffset, float softcap,
+        int slidingWindow, DType keyType, DType valueType) =>
+        fastExp && !EngineKnobs.SdpaNoTf32.Value && b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0
         && keyType == DType.F32
         && valueType == DType.F32 && _kernels is { HasDecodeLengths: true } kernels && kernels.DecodeLengthsSupports(d, group, keyType);
 
@@ -8809,7 +8811,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>The device-position kernels (V.2-V.6) for an F32-query call with a device position buffer.</summary>
     private unsafe void FlashAttentionDeviceDecode(Tensor output, Tensor query, Tensor key, Tensor value, int kvLen, int kvGroup, bool causal,
-        int qOffset, float scale, ulong devicePos, float softcap, int slidingWindow)
+        int qOffset, float scale, ulong devicePos, float softcap, int slidingWindow, bool fastExp)
     {
         bool devF16Kv = key.DType == DType.F16 && value.DType == DType.F16;
         int b = (int)query.Shape[0], hq = (int)query.Shape[1], tq = (int)query.Shape[2], d = (int)query.Shape[3];
@@ -8863,7 +8865,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             int grp = kvGroup <= 0 ? 1 : kvGroup;
             bool gqaDecode = DecodeGqaEligible(b, tq, causal, hq, hkv, grp, d);
-            if (!gqaDecode && GroupedDeviceDecodeServes(b, tq, grp, d, causal, kvLen, qOffset, softcap, slidingWindow, key.DType, value.DType))
+            if (!gqaDecode && GroupedDeviceDecodeServes(fastExp, b, tq, grp, d, causal, kvLen, qOffset, softcap, slidingWindow, key.DType, value.DType))
             {
                 // One query row over a grouped cache the GQA decode kernel is not built for (head dim 256): the decode-lengths kernel reads
                 // each key once per group, where the split kernel below reads it once per query head. Its length is the position buffer's

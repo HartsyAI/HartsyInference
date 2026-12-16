@@ -154,6 +154,7 @@ less precision than F16; INT8 error depends on scales, grouping and clipping).
 | Operand storage | per operand: F32, BF16, F16, INT8 (with a stated scale granularity), FP8 E4M3 |
 | QK and PV multiply format | F32, TF32, BF16, F16, INT8, FP8 |
 | Accumulation and softmax | F32 required unless a lower format is permitted explicitly |
+| Fast exponential | the softmax may use a hardware exponential in F32 (`AttentionNumerics.FastExp`), granted by a caller that measured the kernel for its model; CUDA's grouped device-position decode (V.6) runs only under it |
 | Saturating conversion | permits clipping an out-of-range value to the format's maximum. It prevents an overflow and introduces clipping error; it is an approximation, never a correctness fix |
 | Quantization | INT8/FP8 for Q/K, for P, for V, each separately, with the smoothing it may use |
 | Determinism | bitwise run-to-run on one device and build: required or not |

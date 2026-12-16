@@ -18,6 +18,7 @@ public sealed class Qwen4DeviceDecodeAttentionCudaTests
 {
     private const int Heads = 16, KvHeads = 2, HeadDim = 256, Capacity = 2560;
     private const float Tolerance = 2e-5f;
+    private static readonly AttentionNumerics FastExp = new() { FastExp = true };
 
     [CudaFact]
     public void DevicePositionDecode_MatchesHostLengths_EagerAndReplayed()
@@ -40,9 +41,16 @@ public sealed class Qwen4DeviceDecodeAttentionCudaTests
                 be.WriteDevicePos(pos, length, length - 1);
                 float[] want = HostLengths(be, q, k, v, length, scale);
                 using Tensor eager = new(new TensorShape(1, Heads, 1, HeadDim), DType.F32);
-                be.Attention(AttentionCall.FromFlashAttentionDev(eager, q, k, v, length, causal: true, qOffset: length - 1, scale, pos, 0f, 0));
+                be.Attention(AttentionCall.FromFlashAttentionDev(eager, q, k, v, length, causal: true, qOffset: length - 1, scale, pos, 0f, 0)
+                    with { Numerics = FastExp });
                 Assert.Equal("V.6", CudaBackend.LastAttentionRoute);
                 AssertClose(want, eager.AsReadOnlySpan<float>().ToArray(), $"eager, {length} keys");
+
+                // A call that does not grant the fast exponential (every other model's) keeps the split kernel.
+                using Tensor plain = new(new TensorShape(1, Heads, 1, HeadDim), DType.F32);
+                be.Attention(AttentionCall.FromFlashAttentionDev(plain, q, k, v, length, causal: true, qOffset: length - 1, scale, pos, 0f, 0));
+                Assert.NotEqual("V.6", CudaBackend.LastAttentionRoute);
+                AssertClose(want, plain.AsReadOnlySpan<float>().ToArray(), $"without the grant, {length} keys");
 
                 // One graph captured at the first length replays every later one: the launch must not depend on the position.
                 if (graph is null)
@@ -50,7 +58,8 @@ public sealed class Qwen4DeviceDecodeAttentionCudaTests
                     graph = be.CaptureGraph(() =>
                     {
                         captured = new Tensor(new TensorShape(1, Heads, 1, HeadDim), DType.F32);
-                        be.Attention(AttentionCall.FromFlashAttentionDev(captured, q, k, v, length, causal: true, qOffset: length - 1, scale, pos, 0f, 0));
+                        be.Attention(AttentionCall.FromFlashAttentionDev(captured, q, k, v, length, causal: true, qOffset: length - 1, scale, pos, 0f, 0)
+                            with { Numerics = FastExp });
                     });
                     Assert.NotNull(graph);
                 }
