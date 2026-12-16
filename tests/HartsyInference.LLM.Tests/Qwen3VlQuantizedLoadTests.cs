@@ -454,8 +454,8 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
     }
 
-    /// <summary>A packed INT8 Qwen3-VL with a LoRA adjunct on all four projections of all four layers decodes like the CPU. Both sides are fed the same token: the same LoRA on one projection kind at a time (all layers), and on all, against the
-    /// CPU's widened copy. Prefill and one decode step are compared for each.</summary>
+    /// <summary>A packed INT8 Qwen3-VL with a LoRA adjunct on all four projections of all four layers decodes like the CPU when both sides decode
+    /// the same token. Dropping the k or the v adjunct moves the decode output by more than the bound, so a lost adjunct cannot pass as agreement.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void Cuda_DecodeWithAdapterOnAllProjections_AgreesWithTheCpuForOneForcedToken()
@@ -466,7 +466,6 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         PackInt8(int8, groupSize: 256);
         int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
         using IBackend cuda = GpuDevices.OpenCuda();
-        // The four kinds on the first `layers` layers only: how many adjunct calls one decode step makes decides whether it fails.
         foreach ((string only, bool preload) in new[] { ("all four, all layers, preloaded", true), ("all four, all layers, not preloaded", false) })
         {
             Qwen3VlTextAdapter Make() => new Qwen3VlTextAdapter
@@ -478,8 +477,8 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: Make());
             using Qwen3VlTextDecoder device = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: Make());
             if (preload) device.PreloadWeights(cuda);
-            // The decode step feeds ONE token to both sides: the CPU's argmax. Run() picks each side's own argmax, so a flipped argmax
-            // gives a decode step for a different token on the two sides, which reads as uncorrelated logits.
+            // Both sides decode the CPU's argmax. Run() picks each side's own argmax; a flipped argmax gives a decode step for a different
+            // token on the two sides, which reads as uncorrelated logits (the false alarm this test replaces).
             (float[] wantLogits, _, _) = Run(cpu, prompt, []);
             (float[] logits, _, _) = Run(device, prompt, [], cuda);
             int token = ArgMax(wantLogits), deviceToken = ArgMax(logits);
@@ -487,6 +486,22 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             output.WriteLine($"adapter on {only}: prefill relRMS {RelRms(wantLogits, logits):E3}, argmax cpu {token} cuda {deviceToken}, "
                 + $"forced decode relRMS {RelRms(wantDecode, decode):E3}");
             Assert.True(RelRms(wantDecode, decode) < 3e-2, $"{only}: decode relRMS {RelRms(wantDecode, decode):E3} against the CPU");
+            // A lost adjunct must show: the decode without the k adjunct, and without the v adjunct, each differ from the full adapter by more than the bound.
+            foreach (string kind in new[] { ".k_proj.", ".v_proj." })
+            {
+                Qwen3VlTextAdapter Without() => new Qwen3VlTextAdapter
+                {
+                    Deltas = RandomAdapter(config, 47).Deltas
+                        .Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey && !d.Key.Contains(kind, StringComparison.Ordinal))
+                        .ToDictionary(d => d.Key, d => d.Value, StringComparer.Ordinal),
+                };
+                using Qwen3VlTextDecoder dropped = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: Without());
+                if (preload) dropped.PreloadWeights(cuda);
+                float[] droppedDecode = ForcedDecode(dropped, prompt, cuda, token);
+                double moved = RelRms(decode, droppedDecode);
+                output.WriteLine($"{only}: dropping {kind.Trim('.')} moves the decode by relRMS {moved:E3}");
+                Assert.True(moved > 3e-2, $"{only}: dropping {kind.Trim('.')} moves the decode by only {moved:E3}, within the bound");
+            }
         }
     }
 
@@ -513,33 +528,6 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     {
         Deltas = RandomAdapter(config, seed).Deltas.Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey).ToDictionary(StringComparer.Ordinal),
     };
-
-    /// <summary>A LoRA adjunct on a dense F32 projection on CUDA, one row (the decode step) and twelve rows (prefill), at rank 3 (the magic prompt's)
-    /// and rank 4, against the CPU. Splits the decode mismatch of the INT8 test: if this agrees, the defect is in the packed INT8 route. The bound
-    /// is the TF32 GEMM's own rounding (the device runs TF32 by default), measured here, not the defect's.</summary>
-    [CudaDeviceFact]
-    [Trait("Category", "GpuIntegration")]
-    public void Cuda_AdjunctOnADenseProjection_MatchesTheCpuForDecodeAndPrefill()
-    {
-        const int In = 256, Out = 64;
-        using IBackend cuda = GpuDevices.OpenCuda();
-        foreach (int rank in new[] { 3, 4 })
-        {
-            foreach (int rows in new[] { 1, 12 })
-            {
-                Random random = new(rank * 100 + rows);
-                Tensor weight = RandomTensor(random, Out, In, 0.0625f);
-                Tensor down = RandomTensor(random, rank, In, 0.1f), up = RandomTensor(random, Out, rank, 0.1f);
-                Tensor input = RandomTensor(random, rows, In, 1f);
-                Tensor withAdjunct = weight.WithLowRankAdjunct(new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 2f }] });
-                float[] want = RunLinear(_backend, withAdjunct, input, rows, Out);
-                float[] got = RunLinear(cuda, withAdjunct, input, rows, Out);
-                double error = RelRms(want, got);
-                output.WriteLine($"CUDA F32 adjunct rank {rank}, {rows} row(s): relRMS {error:E3} against the CPU");
-                Assert.True(error < 1e-2, $"rank {rank}, {rows} row(s): relRMS {error:E3} against the CPU");
-            }
-        }
-    }
 
     /// <summary>The projection with its adjunct on <paramref name="backend"/>, copied back to the host.</summary>
     private float[] RunLinear(IBackend backend, Tensor weight, Tensor input, int rows, int outFeatures)
