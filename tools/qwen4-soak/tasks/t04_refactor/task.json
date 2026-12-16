@@ -1,0 +1,7 @@
+{
+  "id": "t04_refactor",
+  "title": "Refactor duplicated pricing code with tests staying green",
+  "ticket": "BIL-3308",
+  "prompt": "`billing/pricing.py` has the same subtotal and discount logic copied into `invoice_total` and `quote_total`. Refactor it: add a module-level function `subtotal(items)` and a module-level function `apply_discounts(amount, discounts)` that returns the discounted amount floored at 0.0 and rounded to 2 decimals, and make both `invoice_total` and `quote_total` call them instead of repeating the loop. Behaviour must not change, and the existing tests in `tests/` must stay green.",
+  "grading": {"kind": "unittest"}
+}

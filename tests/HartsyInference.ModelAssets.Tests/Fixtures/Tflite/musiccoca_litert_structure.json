@@ -1,0 +1,356 @@
+{
+ "litert_version": "2.4.1",
+ "files": {
+  "audio_preprocessor.tflite": {
+   "version": 3,
+   "buffer_count": 55,
+   "subgraphs": [
+    {
+     "name": "main",
+     "tensor_count": 52,
+     "op_count": 25,
+     "inputs": [
+      0
+     ],
+     "outputs": [
+      51
+     ],
+     "constant_count": 26,
+     "constant_bytes": 8722192,
+     "listing_sha256": "25ceac6653b34d1cc4562778ae99cd0868ce4c48b716725cd4347a9cee7936d8",
+     "op_codes_sha256": "3128d87fa8f5590b7f19de456cb219db7b764618aa035edc0fe049a0927e7a48",
+     "while_ops": []
+    }
+   ],
+   "interpreter_inputs": [
+    {
+     "name": "waveform",
+     "index": 0,
+     "shape": [
+      1,
+      160000
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_outputs": [
+    {
+     "name": "Identity",
+     "index": 51,
+     "shape": [
+      1,
+      992,
+      128
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_main_tensor_count": 52,
+   "interpreter_main_op_count": 25
+  },
+  "music_encoder.tflite": {
+   "version": 3,
+   "buffer_count": 207,
+   "subgraphs": [
+    {
+     "name": "main",
+     "tensor_count": 71,
+     "op_count": 42,
+     "inputs": [
+      0
+     ],
+     "outputs": [
+      70
+     ],
+     "constant_count": 27,
+     "constant_bytes": 30674064,
+     "listing_sha256": "a95f204e5e0017d87f4e06098f39dafce6b869233c1bd580c2050862cca91662",
+     "op_codes_sha256": "222a96839649a8624e875302d1338a6b23e6d51bfa1ed5d4fce54d870c1808c1",
+     "while_ops": [
+      [
+       5,
+       [
+        22,
+        32
+       ],
+       [
+        33,
+        34
+       ]
+      ]
+     ]
+    },
+    {
+     "name": "jit(wrapper)/music_coca.apply/music_coca.compute_music_embedding/encoder/transformers_stack/repeat/repeat.call_with_custom_method/while_cond",
+     "tensor_count": 4,
+     "op_count": 1,
+     "inputs": [
+      0,
+      1
+     ],
+     "outputs": [
+      3
+     ],
+     "constant_count": 1,
+     "constant_bytes": 4,
+     "listing_sha256": "0dc5dfa288ff1ccae920b2640830a1882bdb1adec0833effb711de6176c7a4d8",
+     "op_codes_sha256": "6208ef0f7750c111548cf90b6ea1d0d0a66f6bff40dbef07cb45ec436263c7d6",
+     "while_ops": []
+    },
+    {
+     "name": "jit(wrapper)/music_coca.apply/music_coca.compute_music_embedding/encoder/transformers_stack/repeat/repeat.call_with_custom_method/while_body",
+     "tensor_count": 128,
+     "op_count": 86,
+     "inputs": [
+      0,
+      1
+     ],
+     "outputs": [
+      127,
+      126
+     ],
+     "constant_count": 40,
+     "constant_bytes": 340218068,
+     "listing_sha256": "1e58336b94bc63573cced0c17a397934cfd63b2dee4a42e4bc43521bfe7a54b6",
+     "op_codes_sha256": "a8857d25d6c7430c597196357bd21cb87e02b538d9121ef4496381c7e35896dd",
+     "while_ops": []
+    }
+   ],
+   "interpreter_inputs": [
+    {
+     "name": "serving_default_args_0:0",
+     "index": 0,
+     "shape": [
+      1,
+      992,
+      128
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_outputs": [
+    {
+     "name": "StatefulPartitionedCall:0",
+     "index": 70,
+     "shape": [
+      1,
+      768
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_main_tensor_count": 71,
+   "interpreter_main_op_count": 42
+  },
+  "text_encoder.tflite": {
+   "version": 3,
+   "buffer_count": 901,
+   "subgraphs": [
+    {
+     "name": "main",
+     "tensor_count": 897,
+     "op_count": 669,
+     "inputs": [
+      0,
+      1
+     ],
+     "outputs": [
+      896
+     ],
+     "constant_count": 226,
+     "constant_bytes": 418127032,
+     "listing_sha256": "8d9ba56264b5faa39c8c2db3f90d60dd0b87f24a3979cff0e5946a31a9e9e74a",
+     "op_codes_sha256": "563e1173fba4e40e47341ebf3c50b092273f77d956eb8c6a451e3d6c7e233490",
+     "while_ops": []
+    }
+   ],
+   "interpreter_inputs": [
+    {
+     "name": "serving_default_ids:0",
+     "index": 0,
+     "shape": [
+      1,
+      128
+     ],
+     "dtype": "int32"
+    },
+    {
+     "name": "serving_default_paddings:0",
+     "index": 1,
+     "shape": [
+      1,
+      128
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_outputs": [
+    {
+     "name": "StatefulPartitionedCall:0",
+     "index": 896,
+     "shape": [
+      1,
+      768
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_main_tensor_count": 897,
+   "interpreter_main_op_count": 669
+  },
+  "mapper.tflite": {
+   "version": 3,
+   "buffer_count": 244,
+   "subgraphs": [
+    {
+     "name": "main",
+     "tensor_count": 47,
+     "op_count": 11,
+     "inputs": [
+      0,
+      1
+     ],
+     "outputs": [
+      46
+     ],
+     "constant_count": 32,
+     "constant_bytes": 86122108,
+     "listing_sha256": "3cf1d1400e45d27eba3a4be27fb12fe15aafdbd8c8e7e750fa2ec7096f621a4b",
+     "op_codes_sha256": "10f2627910a13956f1e02d76dada9ee643243ef4c526563f20990870f7d343c8",
+     "while_ops": [
+      [
+       4,
+       [
+        27,
+        37,
+        35
+       ],
+       [
+        38,
+        39,
+        40
+       ]
+      ]
+     ]
+    },
+    {
+     "name": "jit(wrapper)/mulan_mapper.sample/architecture.layer/layers_2.layer_with_emits/layers_2._layer_internal/while_cond",
+     "tensor_count": 5,
+     "op_count": 1,
+     "inputs": [
+      0,
+      1,
+      2
+     ],
+     "outputs": [
+      4
+     ],
+     "constant_count": 1,
+     "constant_bytes": 4,
+     "listing_sha256": "8532e71c2ba15ac1e572ec5518cd7da9c5e2835162c087ba19110f92069c8f36",
+     "op_codes_sha256": "6208ef0f7750c111548cf90b6ea1d0d0a66f6bff40dbef07cb45ec436263c7d6",
+     "while_ops": []
+    },
+    {
+     "name": "jit(wrapper)/mulan_mapper.sample/architecture.layer/layers_2.layer_with_emits/layers_2._layer_internal/while_body",
+     "tensor_count": 189,
+     "op_count": 125,
+     "inputs": [
+      0,
+      1,
+      2
+     ],
+     "outputs": [
+      188,
+      187,
+      2
+     ],
+     "constant_count": 61,
+     "constant_bytes": 67232484,
+     "listing_sha256": "75968897d1485520057cbf36c3c3cc57d084d7523db151c004686279c1e45aa0",
+     "op_codes_sha256": "1052e311f6aba3fd5f34847a68cc852a9cb76bb75a061a257b6ec808efa4eb80",
+     "while_ops": []
+    }
+   ],
+   "interpreter_inputs": [
+    {
+     "name": "serving_default_args_0:0",
+     "index": 0,
+     "shape": [
+      1,
+      768
+     ],
+     "dtype": "float32"
+    },
+    {
+     "name": "serving_default_args_1:0",
+     "index": 1,
+     "shape": [
+      1,
+      768
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_outputs": [
+    {
+     "name": "StatefulPartitionedCall:0",
+     "index": 46,
+     "shape": [
+      1,
+      768
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_main_tensor_count": 47,
+   "interpreter_main_op_count": 11
+  },
+  "pretrained_vector_quantizer.tflite": {
+   "version": 3,
+   "buffer_count": 179,
+   "subgraphs": [
+    {
+     "name": "main",
+     "tensor_count": 176,
+     "op_count": 132,
+     "inputs": [
+      0
+     ],
+     "outputs": [
+      175
+     ],
+     "constant_count": 43,
+     "constant_bytes": 72400952,
+     "listing_sha256": "0bc18fc3d9b1da64618a95f322f70541d676c91e071a84444f075e3cc30bb164",
+     "op_codes_sha256": "47a7298248108df985bb8d1063ad117eb71391a7b04d66c4bf62599b919c70ee",
+     "while_ops": []
+    }
+   ],
+   "interpreter_inputs": [
+    {
+     "name": "quantize_inputs:0",
+     "index": 0,
+     "shape": [
+      1,
+      768
+     ],
+     "dtype": "float32"
+    }
+   ],
+   "interpreter_outputs": [
+    {
+     "name": "StatefulPartitionedCall_1:0",
+     "index": 175,
+     "shape": [
+      12,
+      1
+     ],
+     "dtype": "int32"
+    }
+   ],
+   "interpreter_main_tensor_count": 176,
+   "interpreter_main_op_count": 132
+  }
+ }
+}

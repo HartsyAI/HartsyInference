@@ -38,8 +38,11 @@ internal static class ProjectionOps
         if (layerNorm) backend.LayerNorm(output, input, weight, bias!, eps);
         else backend.RmsNorm(output, input, weight, eps);
     }
-    /// <summary>True when every part can be byte-concatenated without losing a quantization companion or a LoRA adjunct.</summary>
-    /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight keeps its dequant scale on <see cref="Tensor.QuantInfo"/>,
+    /// <summary>True when every part can be byte-concatenated without losing a quantization companion, a per-tensor fp8 scale or a LoRA adjunct.</summary>
+    /// <remarks>A per-tensor fp8 weight (<see cref="Tensor.Fp8ScaleFactor"/>, one scale per projection) fuses into a tensor whose factor is 1, so each
+    /// part would run at 1/scale: Nemotron Decision's attention projections hold three different scales, and the fused QKV came out about 5e5 times
+    /// too large. Equal scales are refused too, since the concatenation carries none of them; so is a static <see cref="Tensor.Fp8InputScaleFactor"/>,
+    /// which the fused copy would also drop. A ComfyUI <c>int8_tensorwise</c> weight keeps its dequant scale on <see cref="Tensor.QuantInfo"/>,
     /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale. A weight carrying a
     /// <see cref="Tensor.LowRankAdjunct"/> would lose it the same way: the concatenation copies bytes, not the adjunct, and the LoRA would
     /// silently drop out of the projection. Fusion is a decode-time dispatch saving; the separate projections are already the
@@ -49,6 +52,7 @@ internal static class ProjectionOps
         foreach (Tensor? part in parts)
         {
             if (part?.QuantInfo is not null || part?.LowRankAdjunct is not null) return false;
+            if (part is { Fp8ScaleFactor: not 1f } or { Fp8InputScaleFactor: not 0f }) return false;
         }
         return true;
     }

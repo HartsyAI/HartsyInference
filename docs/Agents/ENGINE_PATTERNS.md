@@ -87,6 +87,16 @@ CudaDriverApi.cuLaunchKernel(func, grid, 1, 1, 256, 1, 1, 0, stream, (nint)args,
 - Music recipes (`IMusicRecipe`) follow the same rules: `MusicRequest` fields are nullable and `MusicService` fills them
   from the recipe before any loader runs. A loader reads a filled field with `Filled()`, which fails by name if the
   recipe was skipped. A placed checkpoint's variant is not trusted for defaults; the loader applies them once it reads the header.
+- Every music recipe declares `Constraints.Inputs`, the `MusicInputs` groups its loader really reads (read them off the loader, not the
+  request); a recipe that declares none skips the check. Before any backend, download or load, `MusicService.Validate` (the one check
+  behind generate, score and budget, which the CLI also runs before fetching a model) refuses an unread source clip, video or LoRA by name,
+  reports every other unread setting once, and refuses a duration past `MaxDurationSeconds`. `ConstraintsFor(variant)` gives a variant its
+  own limits and inputs; `VariantOf(path)` names a placed file's variant from its header alone, never throwing; `ValidateRequest(request, variant)` is the
+  hook for a family's own checks that need neither the source clip nor the loaded model: `ArgumentException` for a bad value,
+  `NotSupportedException` for a combination the model cannot do; the loader and the hook share one rule, never a copy. `Refused` lists inputs
+  outside `Inputs` that are refused by name instead of reported; `LengthFromSource` lists inputs that set the clip's length themselves, so
+  `Duration` is not checked while one is set. `MusicService` resolves the variant once (the selector's, or `VariantOf` for a placed file) and
+  uses it for the limits, the inputs and `ValidateRequest`.
 
 ## GPU Weight Management
 - Preload with `backend.PreloadWeights(model.EnumerateWeights())`; dispose CPU weight tensors afterwards only if

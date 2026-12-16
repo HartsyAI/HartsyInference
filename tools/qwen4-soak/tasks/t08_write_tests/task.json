@@ -1,0 +1,21 @@
+{
+  "id": "t08_write_tests",
+  "title": "Write tests for the tax module",
+  "ticket": "TAX-7350",
+  "prompt": "`pricing/tax.py` has no tests. Write a thorough unittest suite for `compute_tax` and `round_money` in `tests/test_tax.py`, covering every rule in the docstrings (including the boundaries and the error cases). Do not change `pricing/tax.py`. The tests must pass against the current code. Your suite will be judged by how many deliberately introduced bugs it catches.",
+  "grading": {
+    "kind": "mutation",
+    "target": "pricing/tax.py",
+    "min_tests": 3,
+    "min_killed": 5,
+    "mutants": [
+      {"old": "    if amount >= 1000:\n", "new": "    if amount > 1000:\n"},
+      {"old": "rounding=ROUND_HALF_UP", "new": "rounding=\"ROUND_HALF_EVEN\""},
+      {"old": "        rate += 0.02\n", "new": "        rate += 0.2\n"},
+      {"old": "    if exempt:\n", "new": "    if exempt and amount > 10 ** 9:\n"},
+      {"old": "    if amount < 0:\n", "new": "    if amount < -100:\n"},
+      {"old": "\"south\": 0.15", "new": "\"south\": 0.16"},
+      {"old": "    rate = RATES[region]\n", "new": "    rate = RATES.get(region, 0.0)\n"}
+    ]
+  }
+}

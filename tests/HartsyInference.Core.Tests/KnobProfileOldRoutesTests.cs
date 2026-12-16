@@ -35,7 +35,8 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.moeIndexed", "numerics.movieRollAttentionF16", "numerics.movieRollExactGemm", "numerics.movieRollF32Weights",
         "numerics.movieRollStreamBlocks", "numerics.musicgenGraphOff", "numerics.neighborhoodAttentionTiled", "numerics.noTf32",
         "numerics.paintProjectReference", "numerics.paintUpscaleViews", "numerics.qkFusion", "numerics.qkvDecodeFused",
-        "numerics.quantAtProducer", "numerics.qwenImageFullPrecision", "numerics.radianceFp8", "numerics.s2vTextCfg", "numerics.sageAttn",
+        "numerics.quantAtProducer", "numerics.qwen4SsmOutQ8" /* off by default: the old route is its default */,
+        "numerics.qwenImageFullPrecision", "numerics.radianceFp8", "numerics.s2vTextCfg", "numerics.sageAttn",
         "numerics.sageF16MinSkv", "numerics.sandwichFusion", "numerics.sdpaCudnn", "numerics.sdpaF16", "numerics.sdpaNoF16",
         "numerics.sdpaTile", "numerics.sdpaTiledGemmForm", "numerics.seedvr2Packing", "numerics.seedvr2VaeF32",
         "numerics.specDecode", "numerics.ssmDeltaV2", "numerics.ssmDeltaWarprow", "numerics.ssmDevicePrefill", "numerics.ssmDeviceStep",
@@ -43,6 +44,8 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.vkDisableCoopmat", "numerics.vkF16Gemm", "numerics.vkFlashCm2Prefill", "numerics.vkFlashDecodeSplit", "numerics.vkFp8",
         "numerics.vkInt8", "numerics.vkLlmGraph", "numerics.vkPushDescriptors", "numerics.vkSubmitPerOp", "numerics.vkTiledAttention",
         "numerics.w8a8", "numerics.wanF16", "numerics.wanSolverOrder", "numerics.xpartFastDecode",
+        // Qwen4 routes that are off by default (opt-in): at their default the old routes run, so the profile need not (and may not) pin them.
+        "numerics.qwen4DensePaged", "numerics.qwen4SplitPasses",
     };
 
     [Fact]
