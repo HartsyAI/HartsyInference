@@ -818,7 +818,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
         // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
         int? pipeline = imageRows is null && positions is null && streams is null && st.PositionDelta == 0 ? PipelineBoundary() : null;
-        if (pipeline is not null && MaxPassRows == int.MaxValue) rows = Math.Min(rows, PipelinePassRows(ids.Length));
+        // The partition is a function of the call's length and the placement alone: whether the pipeline runs (or the profiler serializes
+        // the passes) never changes the rows a pass holds, so it never changes the results.
+        if (!HostSelection && MaxPassRows == int.MaxValue && SplitPasses) rows = Math.Min(rows, PipelinePassRows(ids.Length));
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
 
         // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
@@ -870,6 +872,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Rows of one pipelined pass for a call of <paramref name="rows"/> rows: smaller passes than <see cref="DevicePassRows"/>, so the
     /// second stage starts sooner and the stages overlap longer (the sizes were chosen by a sweep on two equal cards; see the PR that added
     /// them). Below 1,024 rows the call stays one pass.</summary>
+    /// <summary>True when the device route cuts a call into <see cref="PipelinePassRows"/> passes: <c>numerics.qwen4SplitPasses</c> is on and
+    /// the layers sit on exactly two stages, one run each (the placement the pipeline serves), whether or not the pipeline itself runs.</summary>
+    private bool SplitPasses
+    {
+        get
+        {
+            if (!HartsyInference.Core.Configuration.EngineKnobs.Qwen4SplitPasses.Value) return false;
+            int changes = 0;
+            for (int i = 1; i < _layerBackends.Length; i++)
+                if (!ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) changes++;
+            return changes == 1 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]);
+        }
+    }
+
     internal static int PipelinePassRows(int rows) => rows < 1024 ? DevicePassRows : rows <= 4096 ? 512 : 1024;
 
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>

@@ -361,7 +361,11 @@ public static partial class EngineKnobs
     /// <summary>Pipelines a many-pass Qwen4 prefill across a two-stage layer split: the second stage runs pass N while the first runs
     /// pass N + 1.</summary>
     public static readonly Knob<bool> Qwen4StagePipeline =
-        Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (2,048 rows each) as a pipeline: the second stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order, so the rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
+        Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes as a pipeline: the second stage works on pass N on its own thread while the first stage runs pass N + 1. The passes are the same with the pipeline on or off (their size is numerics.qwen4SplitPasses' choice) and each stage runs them in order, so the rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
+
+    /// <summary>Whether a Qwen4 prompt on a two-stage split is cut into 512- or 1,024-row passes (the pipeline's sizes) instead of 2,048.</summary>
+    public static readonly Knob<bool> Qwen4SplitPasses =
+        Bool("numerics.qwen4SplitPasses", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 placement whose layers sit on exactly two stages, cuts a prompt of 1,024 rows or more into passes of 512 rows (up to 4,096 rows) or 1,024 rows (longer) instead of 2,048, whether or not the passes are pipelined, so the second stage starts sooner. On a device the partition moves rounding (the passes' GEMMs and the selection see different row counts). =0 keeps 2,048-row passes. The exact knobs keep their own pass sizes.");
 
     /// <summary>Whether a Qwen4 pass whose keys are all visible attends through the paged union prefill kernel (F16 tensor cores) instead of
     /// the F32 per-row decode.</summary>
