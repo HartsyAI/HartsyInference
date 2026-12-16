@@ -89,4 +89,20 @@ public sealed class Haru122bCatalogTests
         Assert.Contains("GiB of host memory", error.Message, StringComparison.Ordinal);
         Assert.Contains(cpu.Capabilities.Name, error.Message, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData("160e")]
+    [InlineData("192e")]
+    public void ADeviceTooSmallForTheDensePartIsRefusedWithTheRequirement_AndALargeOneIsNot(string variant)
+    {
+        Haru122bModel.Release release = Haru122bModel.Parse(variant);
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => Haru122bModel.CheckDeviceMemory(release, 12L << 30, "the 3060"));
+
+        Assert.Contains("12 GiB in total", error.Message, StringComparison.Ordinal);
+        Assert.Contains("the minimum is", error.Message, StringComparison.Ordinal);
+        Assert.Contains("dense weights", error.Message, StringComparison.Ordinal);
+        Haru122bModel.CheckDeviceMemory(release, 24L << 30, "the 4090");
+        Assert.InRange(Haru122bModel.MinimumDeviceBytes(release) / (double)(1L << 30), 12.0, 24.0);
+    }
 }

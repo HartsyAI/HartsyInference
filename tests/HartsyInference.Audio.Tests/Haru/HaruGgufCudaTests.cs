@@ -20,8 +20,13 @@ public sealed class HaruGgufCudaTests(ITestOutputHelper output)
     private static string Fixture(string name) => Path.Combine(Dir, name);
 
     /// <summary>The CUDA backend rounds activations to 16 bits for the matmuls (the packed values themselves are exact), so it answers the F32 reference
-    /// to that rounding and not to 5e-5.</summary>
+    /// to that rounding and not to 5e-5. A placeholder until the first device run; it is then set from that measurement.</summary>
     private const float Tolerance = 3e-2f;
+
+    /// <summary>What a cached run may add to the resident run's error: the cache changes where an expert lives, not a value, so the two must agree
+    /// to a tenth of the resident error (and one part in a million, below which the numbers are noise).</summary>
+    private static void AssertAsCloseAsTheResidentRun(string label, float resident, float cached) =>
+        Assert.True(MathF.Abs(cached - resident) <= 0.1f * resident + 1e-6f, $"{label}: resident error {resident:E3}, cached error {cached:E3}");
 
     private enum Cache { None, HoldsEveryExpert, HoldsTwoPerLayer }
 
@@ -62,12 +67,16 @@ public sealed class HaruGgufCudaTests(ITestOutputHelper output)
         (float hiddenAll, float logitsAll, ExpertCacheStats? all, MoeOffloadStats? whereAll) = Run(Cache.HoldsEveryExpert);
         Report("cache holds every expert", hiddenAll, logitsAll, all!.Value, whereAll!.Value);
         Assert.True(hiddenAll < Tolerance && logitsAll < Tolerance, $"cache holds every expert: hidden {hiddenAll:E3}, logits {logitsAll:E3}");
+        AssertAsCloseAsTheResidentRun("cache holds every expert, hidden", hidden, hiddenAll);
+        AssertAsCloseAsTheResidentRun("cache holds every expert, logits", logits, logitsAll);
         Assert.Equal(0, all.Value.Evictions);
         Assert.True(all.Value.Hits > 0, "an expert uploaded once must be found resident the next time it is routed");
 
         (float hiddenTwo, float logitsTwo, ExpertCacheStats? two, MoeOffloadStats? whereTwo) = Run(Cache.HoldsTwoPerLayer);
         Report("cache holds two per layer", hiddenTwo, logitsTwo, two!.Value, whereTwo!.Value);
         Assert.True(hiddenTwo < Tolerance && logitsTwo < Tolerance, $"cache holds two per layer: hidden {hiddenTwo:E3}, logits {logitsTwo:E3}");
+        AssertAsCloseAsTheResidentRun("cache holds two per layer, hidden", hidden, hiddenTwo);
+        AssertAsCloseAsTheResidentRun("cache holds two per layer, logits", logits, logitsTwo);
         Assert.True(two.Value.Evictions > 0, "a cache smaller than the routed set must evict");
         Assert.True(two.Value.Misses > all.Value.Misses, "an evicted expert routed again is uploaded again, so a smaller cache misses more");
     }

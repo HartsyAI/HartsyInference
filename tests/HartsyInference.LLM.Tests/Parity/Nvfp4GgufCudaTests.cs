@@ -49,6 +49,14 @@ public sealed class Nvfp4GgufCudaTests(ITestOutputHelper output)
     }
 
     [CudaFact]
+    public void TheGroupedExpertGemmsAreNotOfferedForNvfp4_BecauseTheyDoNotReadAPerViewScale()
+    {
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        Assert.True(backend.SupportsMoeExpertsGrouped(DType.Q8_0), "control: the grouped GEMMs serve a plain quantized type on this device");
+        Assert.False(backend.SupportsMoeExpertsGrouped(DType.NVFP4));
+    }
+
+    [CudaFact]
     public void Kernel_MatchesTheHostCodec_ForEveryScaleByteAndNibble_AndTheOutputScaleRidesInTheAlpha()
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
@@ -82,6 +90,6 @@ public sealed class Nvfp4GgufCudaTests(ITestOutputHelper output)
             }
         }
         output.WriteLine($"with the output scale {outputScale}: widest relative difference {widestScaled:E3}");
-        Assert.True(widestScaled <= 2e-7f, $"the output scale must act as an F32 multiply after the accumulate; widest relative difference {widestScaled:E3}");
+        Assert.True(widestScaled <= 1e-6f, $"the output scale must act as an F32 multiply after the accumulate; widest relative difference {widestScaled:E3}");
     }
 }

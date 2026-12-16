@@ -2,6 +2,8 @@ using HartsyInference.Audio.Models.VibeVoice;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -192,12 +194,41 @@ public sealed class HaruPipeline : IDisposable
         _weightsOwner.Dispose();
     }
 
+    /// <summary>Largest total of dense weights an expert offload tolerates off the device (a table read by row, small tensors a backend leaves
+    /// on the host); more than this means the card cannot hold the dense part and every step would stream it.</summary>
+    private const long OffloadHostWeightToleranceBytes = 256L << 20;
+
     /// <summary>Keeps every weight resident where it fits; a card that cannot hold them all streams the rest per use. When an expert offload owns
-    /// the routed experts they are left out: it holds the ones it can and uploads the rest as they are routed.</summary>
+    /// the routed experts they are left out, and the dense weights must then fit: without them on the device every step would stream them
+    /// from the host, so a card that cannot hold them is refused.</summary>
     private void Preload(bool expertsOffloaded)
     {
-        IEnumerable<Tensor> trunk = expertsOffloaded ? _lm.Trunk.EnumerateWeightGroups(includeExperts: false).SelectMany(static g => g) : _lm.Trunk.EnumerateWeights();
-        List<Tensor> weights = [.. trunk, .. _lm.EnumerateWeights(), .. _head.EnumerateWeights(), .. _codecModel.EnumerateWeights()];
-        WhisperOps.PreloadOrStream(_backend, [.. weights], "Haru", ref _streamWarned);
+        if (!expertsOffloaded)
+        {
+            List<Tensor> all = [.. _lm.Trunk.EnumerateWeights(), .. _lm.EnumerateWeights(), .. _head.EnumerateWeights(), .. _codecModel.EnumerateWeights()];
+            WhisperOps.PreloadOrStream(_backend, [.. all], "Haru", ref _streamWarned);
+            return;
+        }
+        Tensor[] dense =
+        [
+            .. _lm.Trunk.EnumerateWeightGroups(includeExperts: false).SelectMany(static g => g),
+            .. _lm.EnumerateWeights(), .. _head.EnumerateWeights(), .. _codecModel.EnumerateWeights(),
+        ];
+        long denseBytes = dense.Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
+        try
+        {
+            _backend.PreloadWeights(dense);
+        }
+        catch (OutOfVramException ex)
+        {
+            throw new InvalidOperationException($"The dense weights ({ByteFormat.Mb(denseBytes)}) do not fit on {_backend.Capabilities.Name}: {ex.Message}", ex);
+        }
+        long hostBytes = dense.Where(t => !_backend.IsWeightResident(t)).Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
+        if (hostBytes > OffloadHostWeightToleranceBytes)
+        {
+            throw new InvalidOperationException($"{ByteFormat.Mb(hostBytes)} of the {ByteFormat.Mb(denseBytes)} of dense weights did not become resident on "
+                + $"{_backend.Capabilities.Name}; they would stream from the host on every step.");
+        }
+        Logs.Info($"[Audio][Haru] Dense weights resident: {ByteFormat.Mb(denseBytes - hostBytes)} on the device, {ByteFormat.Mb(hostBytes)} read from the host.");
     }
 }

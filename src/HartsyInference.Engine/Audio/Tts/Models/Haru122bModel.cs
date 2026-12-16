@@ -30,6 +30,9 @@ internal static class Haru122bModel
     private const int Layers = 48, Hidden = 3072, ExpertWidth = 1024;
     private const long NvfpBlockElements = 64, NvfpBlockBytes = 36;
 
+    /// <summary>The audio file (head and projectors) and the codec, which both live on the device.</summary>
+    private const long SpeechFileBytes = 1_083_769_096L + 1_374_843_134L;
+
     /// <summary>Device bytes kept free of the expert cache for the attention caches, the recurrent state, the head and the codec's activations.</summary>
     internal const long ReserveBytes = 2560L << 20;
 
@@ -102,6 +105,24 @@ internal static class Haru122bModel
             + $"and about {Gib(release.GgufBytes)} of host memory to map the GGUF.";
     }
 
+    /// <summary>Device bytes the model needs before any expert cache: the dense trunk (the GGUF without its experts), the head and projectors, the
+    /// codec, the working memory and room for one expert.</summary>
+    internal static long MinimumDeviceBytes(Release release)
+    {
+        long dense = release.GgufBytes - ExpertBytes(release);
+        return dense + SpeechFileBytes + ReserveBytes + ExpertBytes(release) / ((long)Layers * release.Experts);
+    }
+
+    /// <summary>Refuses a device whose total memory cannot hold <see cref="MinimumDeviceBytes"/>, before anything is downloaded.</summary>
+    internal static void CheckDeviceMemory(Release release, long totalBytes, string backendName)
+    {
+        long needed = MinimumDeviceBytes(release);
+        if (totalBytes < needed)
+        {
+            throw new NotSupportedException($"{Requirement(release, backendName)} This device has {Gib(totalBytes)} in total; the minimum is {Gib(needed)}.");
+        }
+    }
+
     private static string Gib(long bytes) => $"{bytes / (double)(1L << 30):0.#} GiB";
 
     private static async Task<ITtsRunner> LoadAsync(TtsLoadContext context, string variant, CancellationToken cancel)
@@ -112,6 +133,7 @@ internal static class Haru122bModel
         {
             throw new NotSupportedException(Requirement(release, backend.Capabilities.Name));
         }
+        CheckDeviceMemory(release, backend.GetVramInfo().TotalBytes, backend.Capabilities.Name);
         IReadOnlyDictionary<string, string> paths = await AudioModelCache.FetchAllAsync(Repo, Files(variant), Category, Revision, ct: cancel).ConfigureAwait(false);
         HaruPipeline pipeline = await Task.Run(() => HaruPipeline.LoadGguf(backend, paths[ConfigFile], paths[TokenizerFile], paths[release.FirstShard.Name],
             [paths[release.Audio.Name], paths[CodecFile]], attachExpertOffload: target => AttachExperts(backend, release, target)), cancel).ConfigureAwait(false);
@@ -130,6 +152,27 @@ internal static class Haru122bModel
             throw new InvalidOperationException($"Haru-122B ({release.Name}) has {Gib(free)} free on {backend.Capabilities.Name} after its dense weights, and needs "
                 + $"{Gib(ReserveBytes)} of working memory and room for at least one expert ({Gib(perExpert)}) beyond that.");
         }
-        return ExpertOffloadSetup.AttachDeviceOnly(backend, target, budget, "[Audio][Haru]");
+        // The dense weights are stored in the type the GEMM takes, so a cached cast would only be an unbudgeted second copy of an expert.
+        bool castsBefore = backend.CacheWeightCasts;
+        backend.CacheWeightCasts = false;
+        try
+        {
+            return new ExpertCacheScope(ExpertOffloadSetup.AttachDeviceOnly(backend, target, budget, "[Audio][Haru]"), backend, castsBefore);
+        }
+        catch
+        {
+            backend.CacheWeightCasts = castsBefore;
+            throw;
+        }
+    }
+
+    /// <summary>The expert cache, and the backend's cast-caching switch put back when it goes.</summary>
+    private sealed class ExpertCacheScope(IDisposable offload, IBackend backend, bool castsBefore) : IDisposable
+    {
+        public void Dispose()
+        {
+            offload.Dispose();
+            backend.CacheWeightCasts = castsBefore;
+        }
     }
 }
