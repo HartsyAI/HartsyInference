@@ -1,6 +1,6 @@
 """Upstream Haru codec (PyTorch, float32, CPU) on speech followed by digital silence: what the user-stream encoder gives for exact zeros.
 
-    python codec_silence_reference.py <haru package dir> <model.safetensors with codec.* keys> <speech.wav> <seconds of zeros> <out dir>
+    python codec_silence_reference.py <haru package dir> <model.safetensors with codec.* keys> <speech.wav> <seconds of zeros> <out dir> [noise dBFS instead of zeros]
 
 Encodes the clip and then the zeros frame by frame with the streaming encoder (as a live session does), prints the RMS of each latent
 mean, and writes the clip and the per-frame means so the engine's streaming encoder can be compared with them on the same input.
@@ -15,7 +15,13 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 package, weights, wav_path, zeros_seconds, out = sys.argv[1:6]
-sys.path.insert(0, package)
+noise_dbfs = float(sys.argv[6]) if len(sys.argv) > 6 else None  # quiet noise in place of exact zeros
+# Import the codec modules without running the package's __init__ (it pulls in the language model and its transformers classes).
+import types  # noqa: E402
+for name, sub in (('haru', ''), ('haru.models', 'models')):
+    stub = types.ModuleType(name)
+    stub.__path__ = [str(Path(package) / 'haru' / sub)]
+    sys.modules[name] = stub
 from haru.config import CodecConfig  # noqa: E402
 from haru.models.vibevoice_codec import CodecStream, VibeVoiceCodec  # noqa: E402
 
@@ -39,6 +45,8 @@ speech = np.interp(t_out, np.arange(len(pcm)), pcm).astype(np.float32)
 frame = 3200
 speech = speech[: len(speech) // frame * frame]
 zeros = np.zeros(int(float(zeros_seconds) * 24000) // frame * frame, np.float32)
+if noise_dbfs is not None:
+    zeros = (np.random.default_rng(1).standard_normal(len(zeros)) * 10 ** (noise_dbfs / 20)).astype(np.float32)
 clip = np.concatenate([speech, zeros])
 print("speech frames", len(speech) // frame, "zero frames", len(zeros) // frame)
 
