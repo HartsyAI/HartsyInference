@@ -24,12 +24,15 @@ Stdlib Python 3.8+ only. No GPU, no model and no installs are needed to test the
    an estimate of what was appended since, at 3 characters per token. When that passes the trigger, it does what real clients do:
    it asks the model for a concise state summary, starts a fresh conversation with only the system prompt, that summary and the
    next task (or "continue the task in progress"), and goes on. The trigger leaves room for the end of a conversation:
-   `min(0.9 x context, context - max_tokens - reserve)`. The reserve is the needle and the summary request with their whole
+   `min(0.9 x context, context - min_task_reply - reserve)`. The reserve is the needle and the summary request with their whole
    replies, plus the ticket and decision probes with at least min(1,024, probe budget) each (each with a 200-token question).
    The budgets follow the thinking mode of those requests:
    - Thinking on (the default `--probe-thinking same`): `--probe-max-tokens` 3,072 and `--summary-max-tokens` 3,072, so a
      reasoning reply has room to finish.
-   - `--probe-thinking off`: 256 and 2,048, trigger 25,056 (76%).
+   - `--probe-thinking off`: 256 and 2,048, trigger 32,768 - 8,192 - 3,616 = 20,960 (64%).
+   - With thinking on (the default): 32,768 - 8,192 - 8,992 = 15,584 (48%). `--compact-at` (0.9) only binds at larger contexts.
+   - A configuration whose trigger leaves no room for the system prompt, the tools and one task (or with `--min-task-reply`
+     outside 1..`--max-tokens`, or `--spiral-turns` under 1) is refused with exit 2 before anything runs.
 
    A probe, needle or summary whose budget runs out inside its reasoning (`finish_reason` `length`, no answer) is flagged
    `probe_truncated`. That flag is a harness budget, not a defect: it is reported, it does not fail `output_integrity`, and
@@ -168,16 +171,18 @@ Fixed before any result; each is a `--t-*` option. A verdict without data is NO 
 | `http_errors` | No HTTP error, pre-stream refusal or mid-stream error frame | |
 | `timeouts` | None (no byte for `--stall-timeout` 900 s, or a request over `--request-timeout` 1,800 s) | |
 | `server_alive` | The run never stopped on `--max-consecutive-errors` (10) unanswered requests in a row | A dead server ends the run cleanly instead of failing every task until `--max-hours` |
-| `vram_flat` | Per card, the median of the last quarter of the session is within +3% of the median of the quarter after the warm-up, and the least-squares slope of the last half is under 50 MiB/h | The device expert cache fills as experts are first routed, and the allocator's high-water mark steps up for a while. The S3 run's 3060 went from 7,625 to 8,041 MiB over about 2 h, while the 4090 stayed flat. Warm-up is the first `--t-warmup-frac` (0.25) of the session, or the time to the `--t-warmup-compactions`-th compaction. The slope catches a steady leak too slow to move the medians. The band after warm-up and the previous verdict's numbers are reported |
-| `rss_growth` | Server `RssAnon`: the last-quarter median is under +512 MiB over the quarter after the warm-up, and the slope of the last half is under 100 MiB/h | Needs `--server-pid`. The S3 run's RssAnon climbed from 4.9 to 6.7 GB in about 45 min, then oscillated between 5.9 and 7.5 GB with no trend: a plateau, which this passes, while a leak fails. `RssAnon` because `VmRSS` also counts the mapped GGUF pages each expert touches on first use. `VmRSS`, the band and the previous numbers are reported |
+| `vram_flat` | Per card, the high-water mark (maximum) of the last third of the session is less than 80 MiB and less than 3% above that of the middle third | The first third is warm-up: the device expert cache fills as experts are first routed. Allocator memory is a high-water mark that steps up and then stays: the S3 3060 went from 7,625 to 8,041 MiB, including +64 MiB steps at about 90 and 135 min, while the 4090 stayed flat. Such a step adds 64 MiB between thirds and passes; a steady 100 MiB/h leak adds about 100 MiB an hour apart and fails. Limitations: a 50 MiB/h leak (150 MiB over 3 h) cannot be told apart from allocator steps in a 3-hour run, and two +64 MiB steps inside the last third would fail. Medians per third, the band, a Theil-Sen slope over the last half and the previous verdict's numbers are reported and do not gate |
+| `rss_growth` | Server `RssAnon`: the high-water mark of the last third is less than 100 MiB above that of the middle third | Needs `--server-pid`. The S3 run's RssAnon climbed from 4.9 to 6.7 GB in about 45 min, then oscillated between 5.9 and 7.5 GB: a plateau. An oscillation reaches the same peak in both thirds when its period is under a third of the run. On a leak, the last third's peak is higher by the rate times the gap between the two thirds' last peaks, which is at least 30 min for periods up to 60 min. So a 300 MiB/h leak adds at least 150 MiB; the self-test measured +183 MiB at the least over 120 random oscillations, against +11 MiB at most without the leak. Slower oscillations (period over a third of the run) cannot be judged; run at least three periods. `RssAnon` because `VmRSS` also counts the mapped GGUF pages each expert touches. `VmRSS`, the medians and the Theil-Sen slope are reported |
 | `recall` | Every probe and the needle answered correctly | |
 | `compactions` | 2 or more | The soak must cross compactions to test them |
 
+A run shorter than `--t-memory-min-hours` (1.5 h of readings), or with fewer than 30 readings in a third, cannot judge memory: both memory verdicts read NO DATA. The overall result is then INCOMPLETE (not FAIL, unless something else failed), and the report says the run was too short to judge memory. The short dry run ends this way by design. A run that stopped early (STOP file, signal, dead server) and was not resumed to its end is labelled partial.
+
 The run writes `summary.json` (machine-readable: verdicts, totals, quarters, per task, per conversation, probes, compactions) and
-`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 2 the reservation or wire check refused the run, 4 the server died,
+`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or the run is INCOMPLETE, 2 the reservation or wire check refused the run, 4 the server died,
 3 stopped (resume it). A flagged reply's record keeps both ends of its content and the tail of its reasoning, so a false positive
 can be judged.
-`--report-only` recomputes both from the records. `--rescore <events.jsonl>` recomputes every verdict offline from any events file (with the `samples.jsonl` beside it), including one written by an earlier version of the harness, and writes `summary-rescored.json` and `report-rescored.md` to `--out` or beside the file, leaving the run's own summary alone. When the run's own `summary.json` is beside the file, it prints the old and the new verdicts side by side. The new logic applies to old files: cut tool calls are reclassified from `finish_reason`, `completion_tokens` and `max_tokens`, and the memory verdicts are recomputed from the samples.
+`--report-only` recomputes both from the records. `--rescore <events.jsonl>` recomputes every verdict offline from any events file (with the `samples.jsonl` beside it), including one written by an earlier version of the harness, and writes `summary-rescored.json` and `report-rescored.md` to `--out` or beside the file, leaving the run's own summary alone. When the run's own `summary.json` is beside the file, it prints the old and the new verdicts side by side. `--t-*` options override the thresholds as in a live run, and the thresholds used are printed. The new logic applies to old files: cut tool calls are reclassified from `finish_reason`, `completion_tokens` and `max_tokens`, and the memory verdicts are recomputed from the samples.
 
 ## Self-test (no model)
 

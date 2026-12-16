@@ -15,6 +15,7 @@ Exit code 0 when every check holds. Results: <out>/selftest.json and <out>/selft
 """
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -154,32 +155,7 @@ def check_detectors():
         end = soft + 8192 + session.compaction_reserve()
         check(end <= 32768, f"compaction budget at 32,768 with max_tokens 12,288 / min task reply 8,192: trigger {soft:.0f} "
                             f"({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
-    # Memory verdicts on synthetic readings (one per minute over three hours): plateau passes, leaks fail.
-    def series(fn):
-        return [{"t": i * 60.0, "seq": i, "gpus": [{"index": 0, "mem_used_mib": 20000.0}, {"index": 1, "mem_used_mib": fn(i)[1]}],
-                 "rss_mib": fn(i)[0] + 1500, "rss_anon_mib": fn(i)[0]} for i in range(180)]
-    import math
-    shapes = {
-        "S3 plateau (RssAnon up 1.8 GB in 45 min then +-800 MiB; GPU 1 steps +416 MiB, last step at 85 min)":
-            (lambda i: (4900 + 1800 * min(i, 45) / 45 + (800 * math.sin(i / 2.0) if i > 45 else 0),
-                        7625 + 104 * sum(1 for step in (20, 45, 70, 85) if i >= step)), "PASS", "PASS"),
-        "linear RSS leak 400 MiB/h": (lambda i: (5000 + i * 400 / 60, 8000), "FAIL", "PASS"),
-        "slow RSS leak 150 MiB/h (medians move under 512 MiB)": (lambda i: (5000 + i * 150 / 60, 8000), "FAIL", "PASS"),
-        "linear VRAM leak 120 MiB/h on GPU 1": (lambda i: (5000, 8000 + i * 2), "PASS", "FAIL"),
-    }
-    th = dict(ls.DEFAULT_THRESHOLDS)
-    # Reported, not asserted: how much a slow oscillation or a late allocator step moves the slope (the risks to read
-    # against the real S3 samples).
-    for name, fn in [("+-800 MiB RSS oscillation with a 44-minute period", lambda i: (6700 + 800 * math.sin(i / 7.0), 8000)),
-                     ("one 104 MiB VRAM step at 110 minutes", lambda i: (6700, 8000 + (104 if i >= 110 else 0)))]:
-        got = {v["name"]: v for v in ls.memory_verdicts(series(fn), [], th, [])}
-        print(f"  info memory verdicts on {name}: rss {got['rss_growth']['status']} ({got['rss_growth']['value']}); "
-              f"vram {got['vram_flat']['status']} ({got['vram_flat']['value']})", flush=True)
-    for name, (fn, want_rss, want_vram) in shapes.items():
-        got = {v["name"]: v for v in ls.memory_verdicts(series(fn), [], th, [])}
-        check(got["rss_growth"]["status"] == want_rss and got["vram_flat"]["status"] == want_vram,
-              f"memory verdicts on {name}: rss {got['rss_growth']['status']} (want {want_rss}), vram {got['vram_flat']['status']} "
-              f"(want {want_vram}); {got['rss_growth']['value']}")
+    check_memory_shapes()
     # Model code is bounded: output capped, wall time, memory (POSIX only).
     with tempfile.TemporaryDirectory() as tmp:
         ws = ls.Workspace(tmp, test_timeout=10, python_timeout=4)
@@ -201,9 +177,99 @@ def check_detectors():
 
 
 HARNESS = os.path.join(HERE, "long_session.py")
+
+
+def three_hours(rss, gpu1, gpu0=None, minutes=180, every_s=10):
+    """Readings every 10 s over `minutes`, like the box sampler; the shapes are functions of minutes."""
+    out = []
+    for k in range(int(minutes * 60 / every_s) + 1):
+        m = k * every_s / 60.0
+        out.append({"t": k * every_s, "seq": k, "rss_anon_mib": rss(m), "rss_mib": rss(m) + 1500,
+                    "gpus": [{"index": 0, "mem_used_mib": gpu0(m) if gpu0 else 20000.0}, {"index": 1, "mem_used_mib": gpu1(m)}]})
+    return out
+
+
+def check_memory_shapes():
+    """The memory verdicts on the shapes the S3 run and its review described, then on 120 seeded random oscillations."""
+    import math
+    import random
+    th = dict(ls.DEFAULT_THRESHOLDS)
+
+    def run(samples):
+        verdicts, judged = ls.memory_verdicts(samples, th, [])
+        return {v["name"]: v for v in verdicts}, judged
+
+    def s3_rss(m, period=37.0, phase=0.0):
+        return 4900 + 1800 * min(m, 45) / 45 + (800 * math.sin(2 * math.pi * m / period + phase) if m > 45 else 0)
+
+    def s3_gpu1(m):   # +416 MiB early, then +64 MiB at 90 and at 135 minutes (allocator high-water steps)
+        return 7625 + 104 * sum(1 for step in (10, 20, 30, 40) if m >= step) + 64 * sum(1 for step in (90, 135) if m >= step)
+
+    def s3_gpu0(m):   # the 4090: flat, a +-40 MiB wobble with a 94-minute period
+        return 20000 + 40 * math.sin(2 * math.pi * m / 94)
+
+    cases = [
+        ("S3 plateau: RssAnon climbs 45 min then +-800 MiB; GPU 1 +416 MiB early, +64 MiB at 90 and 135 min",
+         three_hours(s3_rss, s3_gpu1, s3_gpu0), "PASS", "PASS"),
+        ("the same plateau plus a steady +300 MiB/h RSS leak",
+         three_hours(lambda m: s3_rss(m) + 300 * m / 60, s3_gpu1, s3_gpu0), "FAIL", "PASS"),
+        ("the same plateau plus a steady +100 MiB/h VRAM leak on GPU 1",
+         three_hours(s3_rss, lambda m: s3_gpu1(m) + 100 * m / 60, s3_gpu0), "PASS", "FAIL"),
+        ("a steady +100 MiB/h VRAM leak alone, no steps",
+         three_hours(lambda m: 6700.0, lambda m: 8000 + 100 * m / 60), "PASS", "FAIL"),
+    ]
+    for name, samples, want_rss, want_vram in cases:
+        got, _ = run(samples)
+        check(got["rss_growth"]["status"] == want_rss and got["vram_flat"]["status"] == want_vram,
+              f"memory: {name}: rss {got['rss_growth']['status']} (want {want_rss}), vram {got['vram_flat']['status']} (want {want_vram}); "
+              f"{got['rss_growth']['value'].split(';')[0]}; {got['vram_flat']['value'].split('; ')[1 if len(got['vram_flat']['value'].split('; ')) > 1 else 0].split(';')[0]}")
+    # 120 seeded random plateaus: a climb of random height in the first 45 min, then a sine of random period (5 to 60
+    # minutes, at most a third of the run), phase and amplitude (up to +-900 MiB) with a second harmonic and +-30 MiB of
+    # noise. None may fail; the same shapes with a +300 MiB/h leak must all fail.
+    rng = random.Random(1862)
+    false_fail, missed, plateau_growth, leak_growth = [], [], [], []
+
+    def growth(v):
+        return float(re.search(r"\(([+-]\d+)\)", v["value"]).group(1))
+    for case in range(120):
+        height, period, phase = rng.uniform(1000, 2500), rng.uniform(5, 60), rng.uniform(0, 2 * math.pi)
+        amp, harm, noise_seed = rng.uniform(200, 900), rng.uniform(0, 0.15), rng.randrange(10 ** 6)
+        noise = random.Random(noise_seed)
+
+        def shape(m, leak=0.0):
+            wave = amp * (math.sin(2 * math.pi * m / period + phase) + harm * math.sin(4 * math.pi * m / period + phase)) / (1 + harm)
+            return 5000 + height * min(m, 45) / 45 + (wave if m > 45 else 0) + noise.uniform(-30, 30) + leak * m / 60
+        got, _ = run(three_hours(shape, lambda m: 8000.0))
+        plateau_growth.append(growth(got["rss_growth"]))
+        if got["rss_growth"]["status"] != "PASS":
+            false_fail.append((round(period, 1), got["rss_growth"]["value"].split(";")[0]))
+        got, _ = run(three_hours(lambda m: shape(m, 300.0), lambda m: 8000.0))
+        leak_growth.append(growth(got["rss_growth"]))
+        if got["rss_growth"]["status"] != "FAIL":
+            missed.append((round(period, 1), got["rss_growth"]["value"].split(";")[0]))
+    check(not false_fail, f"120 random RSS plateaus (periods 5-60 min, amplitude up to +-900 MiB): {len(false_fail)} false fails, "
+                          f"largest high-water growth {max(plateau_growth):+.0f} MiB (limit {th['rss_highwater_growth_mib']:.0f}) {false_fail[:3]}")
+    check(not missed, f"the same 120 shapes plus a +300 MiB/h leak: {len(missed)} missed, smallest growth {min(leak_growth):+.0f} MiB {missed[:3]}")
+    # Reported, not asserted: oscillations slower than a third of the run, which the thirds cannot judge.
+    slow = 0
+    for case in range(24):
+        period, phase = 60 + case * 2.5, case * 0.7
+        got, _ = run(three_hours(lambda m: 6000 + 800 * math.sin(2 * math.pi * m / period + phase), lambda m: 8000.0))
+        slow += got["rss_growth"]["status"] == "FAIL"
+    print(f"  info {slow} of 24 oscillations with periods of 60-120 min (longer than a third of a 3-hour run) read FAIL: "
+          "a run must be at least three periods long to judge such an oscillation", flush=True)
+    # Too short to judge: 10 minutes of flat, noisy readings, and a 3-hour plan that stopped at 45 minutes.
+    jitter = random.Random(5)
+    for name, samples in [("10 minutes of flat readings", three_hours(lambda m: 6700 + jitter.uniform(-20, 20), lambda m: 8000 + jitter.uniform(-6, 6), minutes=10)),
+                          ("a run that stopped at 45 minutes, still climbing", three_hours(s3_rss, s3_gpu1, s3_gpu0, minutes=45)),
+                          ("too few readings per third (one every 5 minutes)", three_hours(s3_rss, s3_gpu1, s3_gpu0, every_s=300))]:
+        got, judged = run(samples)
+        check(got["rss_growth"]["status"] == "NO DATA" and got["vram_flat"]["status"] == "NO DATA" and not judged,
+              f"memory NO DATA for {name}: {got['rss_growth']['value'][:90]}")
 CONTEXT = 12000
-BASE_ARGS = ["--model", "mock-qwen4", "--context-limit", str(CONTEXT), "--max-tokens", "1500", "--probe-max-tokens", "128", "--summary-max-tokens", "1024", "--max-rounds", "1", "--max-hours", "1",
-             "--recall-after", "2", "--sample-source", "mock", "--sample-interval", "0.2", "--retry-wait", "0.1", "--stall-timeout", "5"]
+BASE_ARGS = ["--model", "mock-qwen4", "--context-limit", str(CONTEXT), "--max-tokens", "1500", "--min-task-reply", "1500",
+             "--probe-max-tokens", "128", "--summary-max-tokens", "1024", "--max-rounds", "1", "--max-hours", "1",
+             "--recall-after", "2", "--sample-source", "mock", "--sample-interval", "0.05", "--retry-wait", "0.1", "--stall-timeout", "5"]
 
 
 def run_harness(url, out, extra=(), resume=False, timeout=900):
@@ -277,8 +343,6 @@ FAULTS = [
     ("slow_turn", "slow_turn", "timeouts", 1, [], ["--stall-timeout", "1"], {"slow_seconds": 2.5}, 0.5),
     ("vram_leak", "vram_leak", "vram_flat", 1, [], [], {}, 0.5),
     ("rss_leak", "rss_leak", "rss_growth", 1, [], [], {}, 0.5),
-    # Too slow to move the quarter medians past 512 MiB: only the slope catches it.
-    ("rss_slow_leak", "rss_slow_leak", "rss_growth", 1, [], [], {}, 0.5),
     # One call cut with empty content, one with the unclosed call as text: 2 of about 90 task turns, over 1%.
     ("truncated_call", "truncated_call", "budget_truncation", 1, [], [], {}, 0.5),
     # A task whose every turn is cut: stopped after 3 as a failed task (which can be a late control task).
@@ -320,8 +384,6 @@ def check_faults(scratch, clean_requests):
             after = [e for e in events if e["kind"] == "task_result" and stopped and e["seq"] > stopped[0]["seq"]]
             check(len(stopped) == 1 and not stopped[0]["passed"] and finished and after,
                   f"the spiral stopped one task as failed after 3 cut turns and the session went on ({len(after)} tasks after it)")
-        if fault == "rss_slow_leak":
-            check("slope" in v[target]["value"], f"the slow leak fails on its slope: {v[target]['value']}")
         if fault == "bad_tool_json":
             # The engine refuses non-JSON arguments in the history; the harness must send them back as {} and go on.
             check(v["http_errors"]["status"] == "PASS", f"malformed calls did not wedge the conversation (http_errors {v['http_errors']['value']})")
@@ -440,6 +502,28 @@ def check_guards(scratch):
               f"{new['budget_truncation']['status']}, output_integrity FAIL -> {new['output_integrity']['status']}")
     rows.append({"guard": "--rescore of an S3-format file", "expected": "cut calls reclassified, old vs new printed",
                  "got": f"budget_truncation {new['budget_truncation']['status']}, output_integrity {new['output_integrity']['status']}", "ok": ok})
+    # --rescore honours --t-* overrides like a live run, and prints the thresholds it used.
+    src = os.path.join(scratch, "fault-truncated_call")
+    proc = subprocess.run([sys.executable, HARNESS, "--rescore", os.path.join(src, "events.jsonl"), "--out", os.path.join(scratch, "guard-rescore-override"),
+                           "--t-budget-truncation-fraction", "0.5"], capture_output=True, text=True, timeout=120)
+    new = statuses(json.loads(ls.read_text(os.path.join(scratch, "guard-rescore-override", "summary-rescored.json"))))
+    ok = new["budget_truncation"]["status"] == "PASS" and "overridden on the command line: budget_truncation_fraction" in proc.stdout
+    check(ok, f"--rescore applies --t-budget-truncation-fraction 0.5 (budget_truncation {new['budget_truncation']['status']}) and prints the thresholds")
+    rows.append({"guard": "--rescore --t-budget-truncation-fraction 0.5", "expected": "override applied and printed",
+                 "got": f"budget_truncation {new['budget_truncation']['status']}", "ok": ok})
+    # Impossible configurations are refused before anything runs.
+    for args, what in [(["--context-limit", "6000"], "a context too small for the budgets"),
+                       (["--min-task-reply", "4000"], "--min-task-reply above --max-tokens"),
+                       (["--spiral-turns", "0"], "--spiral-turns 0")]:
+        out = os.path.join(scratch, "guard-config-" + args[0].strip("-"))
+        server, _, url = mock_server.start(context_limit=CONTEXT)
+        try:
+            code, log = run_harness(url, out, args)
+        finally:
+            server.shutdown()
+        ok = code == 2 and "refused" in log and not os.path.exists(os.path.join(out, "state.json"))
+        check(ok, f"refused: {what} (exit {code})")
+        rows.append({"guard": f"config: {what}", "expected": "exit 2, nothing run", "got": f"exit {code}", "ok": ok})
     # A server that sends no usage frame: the wire check aborts with exit 2.
     out = os.path.join(scratch, "guard-no-usage")
     server, _, url = mock_server.start(faults=["no_usage"], context_limit=CONTEXT)
@@ -464,13 +548,18 @@ def check_guards(scratch):
     out = os.path.join(scratch, "guard-dry-run")
     server, _, url = mock_server.start(context_limit=CONTEXT)
     try:
-        code, log = run_harness(url, out, ["--tasks", "t01_slugify,t02_stock_bug", "--no-control", "--compact-every", "6", "--max-turns", "30"])
+        code, log = run_harness(url, out, ["--tasks", "t01_slugify,t02_stock_bug", "--no-control", "--compact-every", "6", "--max-turns", "30", "--t-min-compactions", "1"])
     finally:
         server.shutdown()
     s = load_summary(out)
     v = statuses(s)
     ok = (s["totals"]["compactions"] >= 1 and v["http_errors"]["status"] == "PASS" and s["totals"]["over_reservation"] == 0
-          and v["quality_vs_control"]["status"] == "NO DATA" and v["recall"]["status"] == "PASS")
+          and v["quality_vs_control"]["status"] == "NO DATA" and v["recall"]["status"] == "PASS"
+          and v["vram_flat"]["status"] == "NO DATA" and v["rss_growth"]["status"] == "NO DATA"
+          and any("too short to judge memory" in n for n in s["notes"]) and s["overall"] == "INCOMPLETE")
+    # With one compaction accepted (--t-min-compactions 1), nothing fails: the run is INCOMPLETE, not FAIL.
+    check(ok, f"the dry run's memory verdicts read NO DATA and the report says it is too short to judge memory "
+              f"(overall {s['overall']}: {[x for x, y in v.items() if y['status'] == 'FAIL']} failed)")
     check(ok, f"the dry run compacts ({s['totals']['compactions']}), stays inside the reservation, and reads NO DATA without a control arm")
     rows.append({"guard": "dry run: --no-control --compact-every 6 --max-turns 30", "expected": "1+ compaction, no error, quality NO DATA",
                  "got": f"{s['totals']['compactions']} compactions, http_errors {v['http_errors']['status']}, quality {v['quality_vs_control']['status']}", "ok": ok})
