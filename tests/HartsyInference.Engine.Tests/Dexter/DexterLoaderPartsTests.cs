@@ -1,4 +1,3 @@
-using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Dexter1;
 using HartsyInference.LLM.Ssm;
@@ -6,8 +5,8 @@ using Xunit;
 
 namespace HartsyInference.Engine.Tests.Dexter;
 
-/// <summary>The small parts of the Dexter-1 loader that need no checkpoint: the vision settings read from the config, the preparation of a
-/// frame, the gathering of a prefix's rows and the trunk's refusals. The trunk and the tower against upstream are in
+/// <summary>The small parts of the Dexter-1 loader that need no checkpoint: the vision settings read from the config, the gathering of a
+/// prefix's rows and the trunk's refusals. The trunk and the tower against upstream are in
 /// <see cref="DexterTrunkRealWeightsTests"/>.</summary>
 public sealed class DexterLoaderPartsTests
 {
@@ -42,55 +41,6 @@ public sealed class DexterLoaderPartsTests
     [InlineData("{not json")]
     public void VisionSettings_RefuseAnythingElse(string json) =>
         Assert.Throws<InvalidDataException>(() => DexterVisionSettings.FromJson(json));
-
-    [Fact]
-    public void NativeSize_StaysInsideTheCheckpointsPixelLimit()
-    {
-        (int h, int w) = DexterImagePreparation.NativeSize(800, 1280, 32, 65536, 16777216, 518400);
-
-        Assert.Equal(0, h % 32);
-        Assert.Equal(0, w % 32);
-        Assert.InRange((long)h * w, 1, 518400);
-        // The same screen under the processor's own much larger limit keeps its size: the checkpoint's limit is what shrinks it.
-        Assert.Equal((800, 1280), DexterImagePreparation.NativeSize(800, 1280, 32, 65536, 16777216, 1920 * 1080));
-        Assert.True((h, w) != (800, 1280));
-    }
-
-    [Fact]
-    public void Prepare_NormalizesAndCutsPatches_WithoutResizingAnImageOfTheRightSize()
-    {
-        VisionPatchSpec spec = new(PatchSize: 2, MergeSize: 2, TemporalPatchSize: 2);
-        float[] rgb = new float[3 * 4 * 4];
-        for (int i = 0; i < rgb.Length; i++)
-        {
-            rgb[i] = (i % 16) / 15f;
-        }
-
-        using Tensor patches = DexterImagePreparation.Prepare(rgb, 4, 4, 4, 4, [0.5f, 0.5f, 0.5f], [0.5f, 0.5f, 0.5f], spec, alwaysResize: false);
-
-        Assert.Equal(new TensorShape(4, 3 * 2 * 2 * 2), patches.Shape);
-        float[] values = patches.AsReadOnlySpan<float>().ToArray();
-        // Pixel value 0 of each channel normalizes to -1 and the temporal patch repeats it: six values; the largest pixel is +1.
-        Assert.Equal(6, values.Count(v => v == -1f));
-        Assert.Equal(6, values.Count(v => Math.Abs(v - 1f) < 1e-6f));
-    }
-
-    [Fact]
-    public void Prepare_ResizesAConstantImageToAConstant_AndRefusesAWrongBuffer()
-    {
-        VisionPatchSpec spec = new(PatchSize: 2, MergeSize: 2, TemporalPatchSize: 2);
-        float[] rgb = new float[3 * 6 * 10];
-        Array.Fill(rgb, 0.75f);
-
-        using Tensor patches = DexterImagePreparation.Prepare(rgb, 6, 10, 8, 8, [0.5f, 0.5f, 0.5f], [0.25f, 0.25f, 0.25f], spec, alwaysResize: false);
-
-        foreach (float v in patches.AsReadOnlySpan<float>())
-        {
-            Assert.Equal(1f, v, 1e-4f);
-        }
-        Assert.Throws<ArgumentException>(() => DexterImagePreparation.Prepare(rgb[..100], 6, 10, 8, 8, [0f, 0f, 0f], [1f, 1f, 1f], spec, false));
-        Assert.Throws<ArgumentException>(() => DexterImagePreparation.Prepare(rgb, 6, 10, 7, 8, [0f, 0f, 0f], [1f, 1f, 1f], spec, false));
-    }
 
     [Fact]
     public void Gather_TakesEachSlotsRowFromItsSource()

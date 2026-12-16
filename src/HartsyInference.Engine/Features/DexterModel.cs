@@ -19,14 +19,11 @@ public sealed class DexterModel : IDisposable
 
     private readonly CheckpointSource _source;
     private readonly Qwen35VisionTower _tower;
-    private readonly float[] _mean;
-    private readonly float[] _std;
-    private readonly long _minPixels;
-    private readonly long _maxPixels;
+    private readonly Qwen3VlImageProcessor _images;
     private int _disposed;
 
     private DexterModel(CheckpointSource source, DexterConfig config, DexterVisionSettings vision, Qwen35VisionTower tower, DexterTrunk trunk,
-        DexterHeads heads, float[] mean, float[] std, long minPixels, long maxPixels)
+        DexterHeads heads, Qwen3VlImageProcessor images)
     {
         _source = source;
         Config = config;
@@ -34,10 +31,7 @@ public sealed class DexterModel : IDisposable
         _tower = tower;
         Trunk = trunk;
         Heads = heads;
-        _mean = mean;
-        _std = std;
-        _minPixels = minPixels;
-        _maxPixels = maxPixels;
+        _images = images;
     }
 
     /// <summary>The checkpoint's step and layout settings.</summary>
@@ -84,7 +78,10 @@ public sealed class DexterModel : IDisposable
             Qwen35HfConfig text = Qwen35HfConfig.FromJson(visionConfigText);
             trunk = DexterTrunk.FromWeights(source.Weights, text, maxPrefixLength);
             DexterHeads heads = new(config, text.HiddenSize, source.Weights);
-            return new DexterModel(source, config, vision, tower, trunk, heads, mean, std, minPixels, maxPixels);
+            // The frame is capped at the checkpoint's own pixel limit, inside the processor's range; every resize is antialiased, as upstream's is.
+            Qwen3VlImageProcessor images = new(tower.Config, checked((int)minPixels), checked((int)Math.Min(maxPixels, vision.MaxImagePixels)),
+                maxSideLength: 0, mean, std, antialias: true);
+            return new DexterModel(source, config, vision, tower, trunk, heads, images);
         }
         catch
         {
@@ -96,21 +93,20 @@ public sealed class DexterModel : IDisposable
     }
 
     /// <summary>The size a frame of <paramref name="height"/> x <paramref name="width"/> is resized to before the tower reads it.</summary>
-    public (int Height, int Width) FrameSize(int height, int width) =>
-        DexterImagePreparation.NativeSize(height, width, TokenSide, _minPixels, _maxPixels, Vision.MaxImagePixels);
+    public (int Height, int Width) FrameSize(int height, int width) => _images.SmartResize(height, width);
 
     /// <summary>The tower's tokens for a frame (<paramref name="rgb"/> is <c>[3, height, width]</c> F32 in [0, 1], planar): row-major over the
     /// merged grid, <c>[rows * cols, hidden]</c>.</summary>
     public (float[] Tokens, int Rows, int Cols) EncodeFrame(IBackend backend, ReadOnlySpan<float> rgb, int height, int width)
     {
         (int h, int w) = FrameSize(height, width);
-        return Encode(backend, rgb, height, width, h, w, alwaysResize: false);
+        return Encode(backend, rgb, height, width, h, w);
     }
 
     /// <summary>The tower's tokens for the zoomed crop (<paramref name="rgb"/> is <c>[3, height, width]</c>), rendered at the checkpoint's
     /// crop size.</summary>
     public (float[] Tokens, int Rows, int Cols) EncodeCrop(IBackend backend, ReadOnlySpan<float> rgb, int height, int width) =>
-        Encode(backend, rgb, height, width, Vision.FoveaRenderPixels, Vision.FoveaRenderPixels, alwaysResize: true);
+        Encode(backend, rgb, height, width, Vision.FoveaRenderPixels, Vision.FoveaRenderPixels);
 
     /// <summary>The final hidden states of every slot of <paramref name="layout"/>, <c>[1, layout.Length, hidden]</c>, owned by the caller.</summary>
     /// <param name="frameTokens">From <see cref="EncodeFrame"/>.</param>
@@ -138,16 +134,25 @@ public sealed class DexterModel : IDisposable
     }
 
     private (float[] Tokens, int Rows, int Cols) Encode(IBackend backend, ReadOnlySpan<float> rgb, int srcHeight, int srcWidth, int height,
-        int width, bool alwaysResize)
+        int width)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        if (srcHeight < 1 || srcWidth < 1 || rgb.Length != 3 * srcHeight * srcWidth)
+        {
+            throw new ArgumentException($"A [3, {srcHeight}, {srcWidth}] image holds {3L * srcHeight * srcWidth} values, got {rgb.Length}.", nameof(rgb));
+        }
         Qwen3VlVisionConfig tower = _tower.Config;
-        VisionPatchSpec spec = new(tower.PatchSize, tower.SpatialMergeSize, tower.TemporalPatchSize, tower.InChannels);
-        using Tensor pixels = DexterImagePreparation.Prepare(rgb, srcHeight, srcWidth, height, width, _mean, _std, spec, alwaysResize);
+        using Tensor image = new(new TensorShape(3, srcHeight, srcWidth), DType.F32);
+        rgb.CopyTo(image.AsSpan<float>());
+        // A still image fills the temporal patch with itself.
+        Tensor[] frames = new Tensor[tower.TemporalPatchSize];
+        Array.Fill(frames, image);
+        (Tensor pixels, _, _, _) = _images.Preprocess(frames, height, width);
+        using Tensor pixelValues = pixels;
         backend.PreloadWeights(_tower.Encoder.EnumerateWeights());
         try
         {
-            Qwen3VlVisionEncoder.VisionOutput output = _tower.Encoder.Forward(backend, pixels, 1, height / tower.PatchSize, width / tower.PatchSize);
+            Qwen3VlVisionEncoder.VisionOutput output = _tower.Encoder.Forward(backend, pixelValues, 1, height / tower.PatchSize, width / tower.PatchSize);
             foreach (Tensor tap in output.DeepstackFeatures)
             {
                 tap?.Dispose();

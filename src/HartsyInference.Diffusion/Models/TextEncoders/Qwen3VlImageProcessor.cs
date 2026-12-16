@@ -22,6 +22,7 @@ public sealed unsafe class Qwen3VlImageProcessor
     private readonly int _maxSideLength;
     private readonly float[] _mean;
     private readonly float[] _std;
+    private readonly bool _antialias;
 
     /// <summary>Creates an image processor. <paramref name="minPixels"/>/<paramref name="maxPixels"/> bound the resized
     /// pixel count (defaults pick a ~256–1024 token budget at patch 16 / merge 2); <paramref name="maxSideLength"/>
@@ -29,10 +30,14 @@ public sealed unsafe class Qwen3VlImageProcessor
     /// 384·384 pixels with side ≤ 768 (its training-data budget) — callers replicating it pass those here.</summary>
     /// <param name="imageMean">Per-channel normalization mean; null keeps CLIP's. MiniMax-H3 / upstream Qwen3-VL use <c>[0.5, 0.5, 0.5]</c>.</param>
     /// <param name="imageStd">Per-channel normalization std; null keeps CLIP's.</param>
+    /// <param name="antialias">Resize with the antialiased bilinear filter (<c>F.interpolate(mode="bilinear", antialias=True)</c>, the triangle
+    /// filter widened by the downscale factor) instead of plain half-pixel bilinear. Dexter-1's own processor does; off keeps what every other
+    /// caller gets.</param>
     public Qwen3VlImageProcessor(Qwen3VlVisionConfig config, int minPixels = 0, int maxPixels = 0, int maxSideLength = 0,
-        IReadOnlyList<float>? imageMean = null, IReadOnlyList<float>? imageStd = null)
+        IReadOnlyList<float>? imageMean = null, IReadOnlyList<float>? imageStd = null, bool antialias = false)
     {
         _config = config;
+        _antialias = antialias;
         int factor = config.PatchSize * config.SpatialMergeSize;
         _minPixels = minPixels > 0 ? minPixels : factor * factor * 4;
         _maxPixels = maxPixels > 0 ? maxPixels : factor * factor * 1024;
@@ -73,7 +78,7 @@ public sealed unsafe class Qwen3VlImageProcessor
         (int dstH, int dstW) = SmartResize(srcH, srcW);
 
         // Bilinear resize + normalize into a [3, dstH, dstW] buffer; a still image repeats across the temporal patch.
-        float[] img = ResizeAndNormalize(rgb, srcH, srcW, dstH, dstW, _mean, _std);
+        float[] img = ResizeAndNormalize(rgb, srcH, srcW, dstH, dstW, _mean, _std, _antialias);
         float[][] temporal = new float[_config.TemporalPatchSize][];
         Array.Fill(temporal, img);
         Tensor pixelValues = VisionPatchPreprocessor.Patchify(temporal, dstH, dstW, Spec);
@@ -127,7 +132,7 @@ public sealed unsafe class Qwen3VlImageProcessor
         int srcW = (int)first.Shape[2];
         float[][] imgs = new float[temporal][];
         for (int i = 0; i < temporal; i++)
-            imgs[i] = ResizeAndNormalize(frames[i], srcH, srcW, height, width, _mean, _std);
+            imgs[i] = ResizeAndNormalize(frames[i], srcH, srcW, height, width, _mean, _std, _antialias);
         Tensor pixelValues = VisionPatchPreprocessor.Patchify(imgs, height, width, Spec);
         return (pixelValues, 1, height / _config.PatchSize, width / _config.PatchSize);
     }
@@ -163,10 +168,23 @@ public sealed unsafe class Qwen3VlImageProcessor
     }
 
     private static float[] ResizeAndNormalize(Tensor rgb, int srcH, int srcW, int dstH, int dstW,
-        float[] meanPerChannel, float[] stdPerChannel)
+        float[] meanPerChannel, float[] stdPerChannel, bool antialias)
     {
         float* src = (float*)rgb.DataPointer;
         float[] outImg = new float[3 * dstH * dstW];
+        if (antialias)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                Span<float> plane = outImg.AsSpan(c * dstH * dstW, dstH * dstW);
+                Resample.BilinearPlaneAntialias(new ReadOnlySpan<float>(src + ((long)c * srcH * srcW), srcH * srcW), srcW, srcH, plane, dstW, dstH);
+                for (int i = 0; i < plane.Length; i++)
+                {
+                    plane[i] = (plane[i] - meanPerChannel[c]) / stdPerChannel[c];
+                }
+            }
+            return outImg;
+        }
         // Align-corners=false bilinear (PIL/torchvision default scaling).
         double scaleH = (double)srcH / dstH;
         double scaleW = (double)srcW / dstW;

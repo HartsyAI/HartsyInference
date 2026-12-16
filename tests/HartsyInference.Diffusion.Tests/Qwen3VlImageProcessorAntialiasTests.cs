@@ -1,0 +1,78 @@
+using HartsyInference.Core.Imaging;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using Xunit;
+
+namespace HartsyInference.Diffusion.Tests;
+
+/// <summary>The opt-in antialiased resize of <see cref="Qwen3VlImageProcessor"/> (Dexter-1's processor shrinks with
+/// <c>F.interpolate(mode="bilinear", antialias=True)</c>): it equals the shared antialiased plane resize followed by the normalization, differs from
+/// the plain bilinear default on a shrink, and leaves the default as it was.</summary>
+public sealed class Qwen3VlImageProcessorAntialiasTests
+{
+    private static readonly float[] Half = [0.5f, 0.5f, 0.5f];
+
+    private static Tensor Stripes(int height, int width)
+    {
+        Tensor image = new(new TensorShape(3, height, width), DType.F32);
+        Span<float> values = image.AsSpan<float>();
+        for (int c = 0; c < 3; c++)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    values[(((c * height) + y) * width) + x] = ((x + y + c) % 2 == 0 ? 1f : 0f) * (0.5f + (0.1f * c));
+                }
+            }
+        }
+        return image;
+    }
+
+    private static float[] Patches(bool antialias, Tensor image, int height, int width)
+    {
+        Qwen3VlImageProcessor processor = new(Qwen3VlVisionConfig.Qwen3Vl8B, imageMean: Half, imageStd: Half, antialias: antialias);
+        (Tensor pixels, _, _, _) = processor.Preprocess([image, image], height, width);
+        using (pixels)
+        {
+            return pixels.AsReadOnlySpan<float>().ToArray();
+        }
+    }
+
+    [Fact]
+    public void Antialias_EqualsTheSharedPlaneResizeThenTheNormalization()
+    {
+        const int srcH = 96, srcW = 160, dstH = 32, dstW = 64;
+        using Tensor image = Stripes(srcH, srcW);
+        float[] patches = Patches(antialias: true, image, dstH, dstW);
+
+        // The expected patches: each plane resized by the shared resize, normalized, repeated across the temporal patch, cut by the shared patchifier.
+        VisionPatchSpec spec = new(16, 2, 2, 3);
+        float[] plain = new float[3 * dstH * dstW];
+        for (int c = 0; c < 3; c++)
+        {
+            float[] plane = new float[dstH * dstW];
+            Resample.BilinearPlaneAntialias(image.AsReadOnlySpan<float>().Slice(c * srcH * srcW, srcH * srcW), srcW, srcH, plane, dstW, dstH);
+            for (int i = 0; i < plane.Length; i++)
+            {
+                plain[(c * dstH * dstW) + i] = (plane[i] - 0.5f) / 0.5f;
+            }
+        }
+        using Tensor expected = VisionPatchPreprocessor.Patchify([plain, plain], dstH, dstW, spec);
+        Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), patches);
+    }
+
+    [Fact]
+    public void Antialias_DiffersFromPlainBilinearOnAShrink_AndTheDefaultIsPlain()
+    {
+        using Tensor image = Stripes(96, 160);
+
+        float[] smooth = Patches(antialias: true, image, 32, 64);
+        float[] plain = Patches(antialias: false, image, 32, 64);
+
+        Assert.NotEqual(smooth, plain);
+        // A checkerboard shrunk by three averages out: the antialiased values sit near the middle, plain bilinear keeps the extremes.
+        Assert.True(smooth.Max() - smooth.Min() < plain.Max() - plain.Min());
+        Assert.Equal(plain, Patches(antialias: false, image, 32, 64));
+    }
+}
