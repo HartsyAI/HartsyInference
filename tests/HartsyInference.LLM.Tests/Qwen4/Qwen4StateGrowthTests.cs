@@ -72,32 +72,41 @@ public sealed class Qwen4StateGrowthTests
             $"capacity {l.Attention?.Capacity}, indexer {l.Attention?.IndexerCapacity}"));
     }
 
-    /// <summary>A growth whose allocation fails partway (the second buffer of a cache) frees the buffers it made, leaves that cache as it was,
-    /// and names the failure; the next attempt at the target grows every cache and the rows still match a state sized for it.</summary>
-    [Fact]
-    public void Cpu_AFailedGrowth_FreesItsBuffers_AndTheRetryGrows()
+    /// <summary>A growth whose allocation fails partway (the second buffer of a cache: its values; the third: the indexer's raw keys after
+    /// the keys and values) frees every buffer it made and leaves that cache as it was, and names the failure. The next attempt, at the
+    /// target or below it (the fallback to the exact need), grows every cache, indexer included, to what it reports: the following passes
+    /// allocate nothing more, and the rows still match a state sized for the retry's context.</summary>
+    [Theory]
+    [InlineData(2, 256)]
+    [InlineData(3, 64)]
+    public void Cpu_AFailedGrowth_FreesItsBuffers_AndTheRetryGrows(int failAt, int retryTo)
     {
         using IBackend cpu = new CpuBackend();
         using Qwen4Model model = Load(cpu, reserve: 32);
         int[] ids = Ids(55);
-        using Qwen4DecodeState grown = model.NewState(32), sized = model.NewState(256);
+        using Qwen4DecodeState grown = model.NewState(32), sized = model.NewState(retryTo);
         List<float> got = [.. model.Advance(grown, ids[..30], null)], want = [.. model.Advance(sized, ids[..30], null)];
         Qwen4AttentionCache cache = grown.Layers.Select(l => l.Attention).First(c => c is not null)!;
+        Assert.True(cache.IndexerCapacity > 0, "the indexer is not live before the growth; the case is not exercised");
         List<Tensor> made = [];
         cache.GrowAllocationsForTest = made;
-        cache.FailGrowAllocationAtForTest = 2;
+        cache.FailGrowAllocationAtForTest = failAt;
         long before = cache.AllocatedBytes;
         string? refusal = model.TryGrowState(grown, 256, out _);
         Assert.NotNull(refusal);
         Assert.Contains("failed", refusal);
         Assert.Equal(before, cache.AllocatedBytes);
-        Assert.Equal(2, made.Count);
+        Assert.Equal(failAt, made.Count);
         Assert.All(made, t => Assert.Throws<ObjectDisposedException>(() => t.AsSpan<float>()));
         cache.FailGrowAllocationAtForTest = 0;
-        Assert.Null(model.TryGrowState(grown, 256, out _));
-        Assert.All(grown.Layers, l => Assert.True(l.Attention is null || l.Attention.Capacity == 256));
+        Assert.Null(model.TryGrowState(grown, retryTo, out long extra));
+        Assert.All(grown.Layers, l => Assert.True(l.Attention is null || (l.Attention.Capacity == retryTo && l.Attention.IndexerCapacity == retryTo),
+            $"capacity {l.Attention?.Capacity}, indexer {l.Attention?.IndexerCapacity}"));
+        Assert.True(extra > 0, "the retry reported no growth");
+        long[] grownBytes = [.. grown.Layers.Select(l => l.Attention?.AllocatedBytes ?? 0)];
         got.AddRange(model.Advance(grown, ids[30..], null));
         want.AddRange(model.Advance(sized, ids[30..], null));
+        Assert.Equal(grownBytes, grown.Layers.Select(l => l.Attention?.AllocatedBytes ?? 0));
         Assert.Equal(want, got);
     }
 

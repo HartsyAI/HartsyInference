@@ -45,29 +45,32 @@ public sealed partial class Qwen4Model
     /// <summary>Grows the attention caches of <paramref name="st"/> to <paramref name="toTokens"/> in place, keeping every row held (keys,
     /// values, the device indexer's keys and pooled groups; the waiting hidden rows are bounded and stay where they are): a held
     /// conversation that outgrows its context keeps being reused. Each stage is checked first against its room as
-    /// <see cref="PlanSequenceContext"/> checks a new context: what each cache will hold at the larger context less what it holds now (a
-    /// cache an earlier attempt already grew counts as grown), and, while one cache's buffers move, the largest cache's old keys and values.
+    /// <see cref="PlanSequenceContext"/> checks a new context: what its caches' growths allocate less what they free (a buffer an earlier
+    /// attempt already grew counts as grown), and, while one cache's buffers move, the largest set of old buffers one cache replaces.
     /// Returns null when every cache grew, else the reason, with <paramref name="extraBytes"/> the bytes the caches gained or would gain.
-    /// A cache that fails to grow keeps its buffers and frees the new ones; caches grown before it keep their larger size.</summary>
+    /// Each cache grows all or nothing (<see cref="Qwen4AttentionCache.GrowTo"/>); caches grown before a failed one keep their larger size,
+    /// and a retry grows what is still short, its indexer included.</summary>
     internal string? TryGrowState(Qwen4DecodeState st, int toTokens, out long extraBytes)
     {
         st.ThrowIfDisposed();
         extraBytes = 0;
-        long perLayer = Qwen4Config.AttentionLayerReserveBytes(toTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize, _cfg.IndexerBudget,
-            _cfg.IndexerCompressRatio, _cfg.IndexerHeadDim);
         int start = 0;
         while (start < _layerBackends.Length)
         {
             IBackend be = _layerBackends[start];
             int end = start;
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
-            long extra = 0, moving = 0;
+            // extra: what the stage's caches gain now; moving: the most one cache holds twice while its rows move; pending: what the
+            // indexers not yet live take at the grown capacity once they go live, after the moves.
+            long extra = 0, moving = 0, pending = 0;
             int from = int.MaxValue;
             for (int i = start; i < end; i++)
             {
                 if (st.Layers[i].Attention is not { } cache) continue;
-                extra += Math.Max(0, perLayer - cache.AllocatedBytes);
-                moving = Math.Max(moving, cache.KeyValueBytes);
+                (long allocated, long replaced, long later) = cache.GrowthBytes(toTokens);
+                extra += allocated - replaced;
+                pending += later;
+                moving = Math.Max(moving, replaced);
                 from = Math.Min(from, cache.Capacity);
             }
             extraBytes += extra;
@@ -89,9 +92,10 @@ public sealed partial class Qwen4Model
                 room = usage.FreeBytes + usage.PoolIdleBytes - ContextHeadroomBytes;
                 check = !be.Device.IsCpu && usage.FreeBytes > 0;
             }
-            if (check && extra > 0 && extra + moving > room)
+            long need = extra + Math.Max(moving, pending);
+            if (check && extra > 0 && need > room)
             {
-                return $"growing the attention caches from {from:N0} to {toTokens:N0} tokens needs {(extra + moving) >> 20:N0} MB "
+                return $"growing the attention caches from {from:N0} to {toTokens:N0} tokens needs {need >> 20:N0} MB "
                     + $"on {be.Device} (layers [{start},{end})), and {Math.Max(0, room) >> 20:N0} MB is free there "
                     + $"beyond a {ContextHeadroomBytes >> 20} MB headroom";
             }
