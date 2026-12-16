@@ -53,8 +53,10 @@ public sealed class DexterTrunkRealWeightsTests(ITestOutputHelper output)
         (float[] foveaTokens, int foveaRows, int foveaCols) = model.EncodeCrop(backend, crop, cropSide, cropSide);
         Assert.Equal((frameGrid[0], frameGrid[1]), (frameRows, frameCols));
         Assert.Equal((foveaGrid[0], foveaGrid[1]), (foveaRows, foveaCols));
-        Report("frame tokens", reference.Floats("frame_tokens"), frameTokens);
-        Report("crop tokens", reference.Floats("fovea_tokens"), foveaTokens);
+        // Bounds are about ten times the numbers measured on 2026-12-16 (F32, CPU, 1280x800 frame): tokens 6.5e-6 and 4.0e-6,
+        // hidden 1.9e-6, worst row 3.3e-5, gesture 7.6e-6, status 7.2e-7.
+        Assert.True(Report("frame tokens", reference.Floats("frame_tokens"), frameTokens) < 1e-4);
+        Assert.True(Report("crop tokens", reference.Floats("fovea_tokens"), foveaTokens) < 1e-4);
 
         float[] state = reference.Floats("projection_state");
         float[] times = reference.Floats("row_times");
@@ -75,25 +77,29 @@ public sealed class DexterTrunkRealWeightsTests(ITestOutputHelper output)
             FoveaBox = box,
         });
         Assert.Equal(int.Parse(reference.Meta("length")), layout.Length);
-        int[] referenceSegments = reference.Ints("segment"), referenceIds = reference.Ints("token_ids");
-        Assert.Equal(referenceSegments, layout.Segments.Select(s => (int)s).ToArray());
-        Assert.Equal(
-            Enumerable.Range(0, layout.Length).Where(i => referenceSegments[i] == (int)DexterSegment.Text).Select(i => referenceIds[i]),
-            layout.TextIds);
+        // The reference's token_ids hold the text slots' ids in order (our TextIds); segment, index and positions have one entry per slot.
+        Assert.Equal(reference.Ints("token_ids"), layout.TextIds);
+        Assert.Equal(reference.Ints("segment"), layout.Segments.Select(s => (int)s).ToArray());
         Assert.Equal(reference.Ints("index"), layout.Indices);
+        // The reference lists three positions per slot; the engine keeps them axis by axis.
         Assert.Equal(reference.Ints("positions"), AxisMajorToSlotMajor(layout));
 
         using Tensor hidden = model.Hidden(backend, layout, frameTokens, foveaTokens, state);
         ReadOnlySpan<float> ours = hidden.AsReadOnlySpan<float>();
         float[] expected = reference.Floats("hidden");
-        Report("trunk hidden states", expected, ours.ToArray());
-        PerRow("trunk hidden states", expected, ours.ToArray(), model.Trunk.Hidden);
+        Assert.True(Report("trunk hidden states", expected, ours.ToArray()) < 1e-4);
+        Assert.True(PerRow("trunk hidden states", expected, ours.ToArray(), model.Trunk.Hidden) < 1e-3);
 
         DexterHeadReadout read = model.Heads.Read(backend, hidden, layout);
         float[] pointer = reference.Floats("pointer_xy"), status = reference.Floats("status_logits"), gesture = reference.Floats("gesture_logits");
         output.WriteLine($"pointer ours ({read.PointerX:F5}, {read.PointerY:F5}) upstream ({pointer[0]:F5}, {pointer[1]:F5})");
-        output.WriteLine($"gesture logits max |difference| {Worst(gesture, read.GestureLogits):E3}");
-        output.WriteLine($"status probabilities max |difference| {Worst(Softmax(status), read.StatusProbabilities):E3}");
+        float gestureWorst = Worst(gesture, read.GestureLogits), statusWorst = Worst(Softmax(status), read.StatusProbabilities);
+        output.WriteLine($"gesture logits max |difference| {gestureWorst:E3}");
+        output.WriteLine($"status probabilities max |difference| {statusWorst:E3}");
+        Assert.InRange(read.PointerX, pointer[0] - 1e-4f, pointer[0] + 1e-4f);
+        Assert.InRange(read.PointerY, pointer[1] - 1e-4f, pointer[1] + 1e-4f);
+        Assert.True(gestureWorst < 1e-4f);
+        Assert.True(statusWorst < 1e-5f);
     }
 
     private static int[] AxisMajorToSlotMajor(DexterPrefixLayout layout)
@@ -110,7 +116,7 @@ public sealed class DexterTrunkRealWeightsTests(ITestOutputHelper output)
         return slotMajor;
     }
 
-    private void Report(string name, float[] expected, float[] actual)
+    private double Report(string name, float[] expected, float[] actual)
     {
         Assert.Equal(expected.Length, actual.Length);
         double difference = 0, norm = 0, worst = 0;
@@ -121,10 +127,12 @@ public sealed class DexterTrunkRealWeightsTests(ITestOutputHelper output)
             norm += (double)expected[i] * expected[i];
             worst = Math.Max(worst, Math.Abs(d));
         }
-        output.WriteLine($"{name}: relative L2 {Math.Sqrt(difference / norm):E3}, max |difference| {worst:E3}");
+        double relative = Math.Sqrt(difference / norm);
+        output.WriteLine($"{name}: relative L2 {relative:E3}, max |difference| {worst:E3}");
+        return relative;
     }
 
-    private void PerRow(string name, float[] expected, float[] actual, int width)
+    private double PerRow(string name, float[] expected, float[] actual, int width)
     {
         List<double> errors = [];
         for (int row = 0; row < expected.Length / width; row++)
@@ -140,6 +148,7 @@ public sealed class DexterTrunkRealWeightsTests(ITestOutputHelper output)
         }
         errors.Sort();
         output.WriteLine($"{name}, per row relative L2: median {errors[errors.Count / 2]:E3}, worst {errors[^1]:E3}");
+        return errors[^1];
     }
 
     private static float Worst(float[] expected, float[] actual)

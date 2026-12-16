@@ -139,7 +139,8 @@ public sealed class DexterModel : IDisposable
         ArgumentNullException.ThrowIfNull(backend);
         if (srcHeight < 1 || srcWidth < 1 || rgb.Length != 3 * srcHeight * srcWidth)
         {
-            throw new ArgumentException($"A [3, {srcHeight}, {srcWidth}] image holds {3L * srcHeight * srcWidth} values, got {rgb.Length}.", nameof(rgb));
+            throw new ArgumentException(
+                $"A [3, {srcHeight}, {srcWidth}] image holds {3L * srcHeight * srcWidth} values, got {rgb.Length}.", nameof(rgb));
         }
         Qwen3VlVisionConfig tower = _tower.Config;
         using Tensor image = new(new TensorShape(3, srcHeight, srcWidth), DType.F32);
@@ -152,7 +153,8 @@ public sealed class DexterModel : IDisposable
         backend.PreloadWeights(_tower.Encoder.EnumerateWeights());
         try
         {
-            Qwen3VlVisionEncoder.VisionOutput output = _tower.Encoder.Forward(backend, pixelValues, 1, height / tower.PatchSize, width / tower.PatchSize);
+            Qwen3VlVisionEncoder.VisionOutput output = _tower.Encoder.Forward(
+                backend, pixelValues, 1, height / tower.PatchSize, width / tower.PatchSize);
             foreach (Tensor tap in output.DeepstackFeatures)
             {
                 tap?.Dispose();

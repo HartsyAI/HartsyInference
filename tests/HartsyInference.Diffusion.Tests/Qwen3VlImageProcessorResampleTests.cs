@@ -46,7 +46,8 @@ public sealed class Qwen3VlImageProcessorResampleTests
         using Tensor image = Stripes(srcH, srcW);
         float[] patches = Patches(VisionResample.BilinearAntialias, image, dstH, dstW);
 
-        // The expected patches: each plane resized by the shared resize, normalized, repeated across the temporal patch, cut by the shared patchifier.
+        // The expected patches: each plane resized by the shared resize and normalized, repeated across the temporal patch,
+        // then cut by the shared patchifier.
         VisionPatchSpec spec = new(16, 2, 2, 3);
         float[] plain = new float[3 * dstH * dstW];
         for (int c = 0; c < 3; c++)
