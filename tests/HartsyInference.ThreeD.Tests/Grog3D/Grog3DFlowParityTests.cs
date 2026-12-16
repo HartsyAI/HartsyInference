@@ -1,7 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
-using HartsyInference.ThreeD.Models.Grog3D;
 using HartsyInference.ThreeD.Models.TrellisV2;
 using Xunit;
 using Xunit.Abstractions;
@@ -17,10 +16,10 @@ public sealed class Grog3DFlowParityTests
     private const double ContextBound = 1e-6, StateBound = 1e-5, ResidualBound = 1e-5, VelocityBound = 1e-5;
     private const int Resolution = 4;
 
-    private static readonly Grog3DConditioningConfig Conditioning = new()
+    private static readonly Trellis2PointConditioningConfig Conditioning = new()
     {
         PointChannels = 32, PointHeads = 2, PerceiverBlocks = 2, QueryFrequencies = 3, ResidualBlocks = 1, ConditioningWidth = 16, AdapterRank = 12,
-        CameraChannels = 16, CameraHiddenChannels = 24, NumPrefixTokens = 2,
+        CameraChannels = 16, CameraHiddenChannels = 24,
     };
 
     private readonly ITestOutputHelper _output;
@@ -30,7 +29,7 @@ public sealed class Grog3DFlowParityTests
     private static Trellis2FlowConfig Config(bool dense, int inChannels, int outChannels) => new()
     {
         Dense = dense, Resolution = Resolution, InChannels = inChannels, OutChannels = outChannels, ModelChannels = 64, CondChannels = 32, NumBlocks = 2, NumHeads = 2,
-        MlpRatio = 2.0, Grog3D = Conditioning,
+        MlpRatio = 2.0, PointConditioning = Conditioning,
     };
 
     [Fact]
@@ -61,9 +60,41 @@ public sealed class Grog3DFlowParityTests
         (Tensor context, Tensor state, Tensor residual) = fixture.Stages(backend, weights, Resolution);
         using Tensor c = context, s = state, r = residual;
 
-        using Tensor velocity = flow.Forward(backend, fixture["ss.in.x"], fixture["ss.in.t"].AsReadOnlySpan<float>()[0], context);
+        using Tensor none = new(residual.Shape, DType.F32);   // a zero residual: the adapter's contribution taken out
+        none.AsSpan<float>().Clear();
+        using Tensor velocity = flow.Forward(backend, fixture["ss.in.x"], fixture["ss.in.t"].AsReadOnlySpan<float>()[0], context, null, [none]);
 
         Assert.True(MaxAbs(velocity, fixture["ss.ref.velocity"]) > 100 * VelocityBound, "the adapter residual must change the velocity");
+    }
+
+    [Fact]
+    public void AFlowWithAPointBranch_RefusesAMissingOrMisshapenResidual()
+    {
+        using Fixture fixture = Fixture.Open("ss");
+        using Trellis2FlowWeights weights = fixture.Weights(Config(true, 2, 2));
+        using CpuBackend backend = new();
+        using Trellis2SparseStructureFlow flow = new(weights);
+        (Tensor context, Tensor state, Tensor residual) = fixture.Stages(backend, weights, Resolution);
+        using Tensor c = context, s = state, r = residual;
+        float t = fixture["ss.in.t"].AsReadOnlySpan<float>()[0];
+        Assert.Throws<ArgumentException>(() => flow.Forward(backend, fixture["ss.in.x"], t, context, null, null));
+        Assert.Throws<ArgumentException>(() => flow.Forward(backend, fixture["ss.in.x"], t, context, null, []));
+        Assert.Throws<ArgumentException>(() => flow.Forward(backend, fixture["ss.in.x"], t, context, null, [residual, residual]));
+        using Tensor wrong = new(new TensorShape(1, residual.Shape[1] - 1, residual.Shape[2]), DType.F32);
+        Assert.Throws<ArgumentException>(() => flow.Forward(backend, fixture["ss.in.x"], t, context, null, [wrong]));
+    }
+
+    [Fact]
+    public void ThePerceiver_StopsWhenCancelled()
+    {
+        using Fixture fixture = Fixture.Open("ss");
+        using Trellis2FlowWeights weights = fixture.Weights(Config(true, 2, 2));
+        using CpuBackend backend = new();
+        Trellis2PointPerceiver perceiver = new(weights, Resolution);
+        int[] counts = [.. fixture["ss.in.lengths"].AsReadOnlySpan<float>().ToArray().Select(v => (int)v)];
+        using CancellationTokenSource cancelled = new();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => perceiver.Encode(backend, fixture["ss.in.points"].AsReadOnlySpan<float>(), counts, cancelled.Token));
     }
 
     [Fact]
@@ -113,7 +144,7 @@ public sealed class Grog3DFlowParityTests
         using Fixture fixture = Fixture.Open("geo");
         using Trellis2FlowWeights weights = fixture.Weights(Config(false, 3, 3));
         using CpuBackend backend = new();
-        Grog3DViewContext view = new(weights);
+        Trellis2ViewContext view = new(weights);
         Tensor tokens = fixture["geo.in.cond"];
         int views = (int)tokens.Shape[0], count = (int)tokens.Shape[1], width = (int)tokens.Shape[2];
 
@@ -132,7 +163,7 @@ public sealed class Grog3DFlowParityTests
         using Fixture fixture = Fixture.Open("geo");
         using Trellis2FlowWeights weights = fixture.Weights(Config(false, 3, 3));
         using CpuBackend backend = new();
-        Grog3DViewContext view = new(weights);
+        Trellis2ViewContext view = new(weights);
         Tensor tokens = fixture["geo.in.cond"];
         int views = (int)tokens.Shape[0], count = (int)tokens.Shape[1], width = (int)tokens.Shape[2];
         bool[] keep = [.. Enumerable.Range(0, views * count).Select(i => i % 3 != 0)];
@@ -160,8 +191,8 @@ public sealed class Grog3DFlowParityTests
         float[] points = fixture["ss.in.points"].AsReadOnlySpan<float>().ToArray();
         int[] counts = [.. fixture["ss.in.lengths"].AsReadOnlySpan<float>().ToArray().Select(v => (int)v)];
 
-        using Tensor whole = new Grog3DPointPerceiver(weights, Resolution).Encode(backend, points, counts);
-        using Tensor chunked = new Grog3DPointPerceiver(weights, Resolution, chunkPoints: 5).Encode(backend, points, counts);
+        using Tensor whole = new Trellis2PointPerceiver(weights, Resolution).Encode(backend, points, counts);
+        using Tensor chunked = new Trellis2PointPerceiver(weights, Resolution, chunkPoints: 5).Encode(backend, points, counts);
 
         Assert.True(MaxAbs(whole, chunked) < 1e-6, $"chunking changed the features by {MaxAbs(whole, chunked):E2}");
     }
@@ -244,8 +275,8 @@ public sealed class Grog3DFlowParityTests
         /// <paramref name="coords"/>. The caller owns the three tensors.</summary>
         internal (Tensor Context, Tensor State, Tensor Residual) Stages(CpuBackend backend, Trellis2FlowWeights weights, int resolution, int[]? coords = null)
         {
-            Grog3DViewContext view = new(weights);
-            Grog3DPointPerceiver perceiver = new(weights, resolution);
+            Trellis2ViewContext view = new(weights);
+            Trellis2PointPerceiver perceiver = new(weights, resolution);
             Tensor cond = _all[_prefix + ".in.cond"];
             Tensor packed = view.Pack(backend, cond, _all[_prefix + ".in.camera_tokens"]);
             Tensor context = packed;

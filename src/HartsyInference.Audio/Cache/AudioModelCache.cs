@@ -233,29 +233,37 @@ public static class AudioModelCache
         return true;
     }
 
+    /// <summary><see cref="GetAsync"/> for a file with a pin: fetched at <paramref name="revision"/> (a commit, so a later push upstream cannot change it)
+    /// and held to <paramref name="sha256"/>. A file that was just downloaded and fails the pin is removed, so it is neither used nor taken for a cached
+    /// file on the next run; a file already on disk that fails it is left for the user and the call throws.</summary>
+    public static async Task<string> GetPinnedAsync(string hfRepoId, string filename, string category, string revision, string? sha256,
+        IProgress<long>? progress = null, CancellationToken ct = default)
+    {
+        // Only a file found on disk can be a stand-in. The download step says whether it downloaded, so a stand-in linked in while
+        // this call ran counts as on disk, and whatever came from upstream is always held to its pin.
+        (string path, bool downloaded) = await GetWithOriginAsync(hfRepoId, filename, category, revision, progress, ct).ConfigureAwait(false);
+        if (sha256 is not null && PinApplies(wasOnDisk: !downloaded, CacheRoot, path))
+        {
+            try
+            {
+                VerifySha256(path, sha256);
+            }
+            catch (HartsyInference.Core.Exceptions.HartsyInferenceException) when (downloaded)
+            {
+                Logs.Warning($"[AudioCache] '{path}' failed its pinned hash and is removed.");
+                TryDelete(path);
+                throw;
+            }
+        }
+        return path;
+    }
+
     private static async Task<string?> FetchOneAsync(string hfRepoId, AudioModelFile file, string category, string revision,
         CancellationToken ct)
     {
         try
         {
-            // Only a file found on disk can be a stand-in. The download step says whether it downloaded, so a stand-in linked in while
-            // this call ran counts as on disk, and whatever came from upstream is always held to its pin.
-            (string path, bool downloaded) = await GetWithOriginAsync(hfRepoId, file.Name, category, revision, progress: null, ct).ConfigureAwait(false);
-            if (file.Sha256 is not null && PinApplies(wasOnDisk: !downloaded, CacheRoot, path))
-            {
-                try
-                {
-                    VerifySha256(path, file.Sha256);
-                }
-                catch (HartsyInference.Core.Exceptions.HartsyInferenceException) when (downloaded)
-                {
-                    // A download that fails its pin is removed, so it is neither used nor taken for a cached file on the next run.
-                    Logs.Warning($"[AudioCache] '{path}' failed its pinned hash and is removed.");
-                    TryDelete(path);
-                    throw;
-                }
-            }
-            return path;
+            return await GetPinnedAsync(hfRepoId, file.Name, category, revision, file.Sha256, progress: null, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!file.Required && ex is not OperationCanceledException)
         {

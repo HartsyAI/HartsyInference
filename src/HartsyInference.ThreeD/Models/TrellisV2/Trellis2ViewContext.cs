@@ -1,25 +1,23 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
-using HartsyInference.ThreeD.Models.TrellisV2;
-
-namespace HartsyInference.ThreeD.Models.Grog3D;
+namespace HartsyInference.ThreeD.Models.TrellisV2;
 
 /// <summary>
-/// Grog3D's cross-attention context (<c>ViewCameraEmbedding</c> and <c>pack_view_context</c>): the DINOv3 tokens of every view, each view's tokens offset by an embedding of its
+/// The multi-view cross-attention context of a point-conditioned flow (Grog3D's) (<c>ViewCameraEmbedding</c> and <c>pack_view_context</c>): the DINOv3 tokens of every view, each view's tokens offset by an embedding of its
 /// VGGT-Omega camera token (<c>Linear, GELU(tanh), Linear</c>) and packed one view after the other without padding. A view whose tokens are all zero is the null condition of
 /// classifier-free guidance and gets no offset. The weights are borrowed from <see cref="Trellis2FlowWeights"/>, which must outlive this object.
 /// </summary>
-public sealed class Grog3DViewContext
+public sealed class Trellis2ViewContext
 {
     private readonly Trellis2FlowWeights _weights;
-    private readonly Grog3DConditioningConfig _config;
+    private readonly Trellis2PointConditioningConfig _config;
     private readonly int _condChannels;
 
-    /// <summary>Reads the camera MLP of <paramref name="weights"/> (a flow config with <see cref="Trellis2FlowConfig.Grog3D"/>).</summary>
-    public Grog3DViewContext(Trellis2FlowWeights weights)
+    /// <summary>Reads the camera MLP of <paramref name="weights"/> (a flow config with <see cref="Trellis2FlowConfig.PointConditioning"/>).</summary>
+    public Trellis2ViewContext(Trellis2FlowWeights weights)
     {
         ArgumentNullException.ThrowIfNull(weights);
-        _config = weights.Config.Grog3D ?? throw new ArgumentException("The flow has no Grog3D conditioning.", nameof(weights));
+        _config = weights.Config.PointConditioning ?? throw new ArgumentException("The flow has no point conditioning.", nameof(weights));
         _weights = weights;
         _condChannels = weights.Config.CondChannels;
     }

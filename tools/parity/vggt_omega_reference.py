@@ -32,10 +32,10 @@ from vggt_omega.models.layers.vision_transformer import DinoVisionTransformer  #
 from vggt_omega.utils.pose_enc import encoding_to_camera  # noqa: E402
 
 
-def tiny_config(embed_dim=64, depth=4):
-    # head width 64 like the released model: one head
-    return dict(embed_dim=embed_dim, depth=depth, vit_depth=2, heads=1, registers=3, register_blocks=[1], taps=(0, 1, 2, 3),
-                features=8, out_channels=[4, 8, 8, 8])
+def tiny_config(embed_dim=128, depth=4):
+    # head width 64 like the released model, two heads; one ViT block and a camera trunk of two keep the fixture small
+    return dict(embed_dim=embed_dim, depth=depth, vit_depth=1, heads=2, registers=3, register_blocks=[1], taps=(0, 1, 2, 3),
+                features=8, out_channels=[4, 8, 8, 8], camera_depth=2)
 
 
 def build(config, cuda_free=True):
@@ -61,13 +61,17 @@ def build(config, cuda_free=True):
     if config.get("aggregator_only"):
         return aggregator, None, None
     camera = CameraHead(dim_in=2 * embed_dim)
+    if config.get("camera_depth"):
+        camera.trunk = torch.nn.ModuleList(list(camera.trunk)[:config["camera_depth"]])
     dense = DenseHead(dim_in=2 * embed_dim, patch_size=16, features=config["features"], out_channels=config["out_channels"],
                       intermediate_layer_idx=list(config["taps"]))
     return aggregator, camera, dense
 
 
-def randomize(model, generator):
-    """Random weights that keep activations finite; the structure (masks, positions) is the checkpoint's."""
+def randomize(model, generator, zero_masks):
+    """Random weights that keep activations finite, with the released file's constants: the key-bias masks of the aggregator (ViT, frame and inter-frame
+    blocks) are all zero, so those blocks run without any q, k or v bias although the biases are stored; the camera trunk's masks are 1/0/1; the ViT's rope periods
+    are rounded to bfloat16 (a buffer the file stores) and the aggregator's are float32."""
     for name, p in model.named_parameters():
         if p.dim() >= 2:
             fan_in = p.shape[1] * (p[0, 0].numel() if p.dim() > 2 else 1)
@@ -81,7 +85,12 @@ def randomize(model, generator):
     for name, b in model.named_buffers():
         if name.endswith("bias_mask"):
             n = b.numel() // 3
-            b.copy_(torch.cat([torch.ones(n), torch.zeros(n), torch.ones(n)]))  # q and v biases kept, the key bias masked
+            if zero_masks:
+                b.zero_()
+            else:
+                b.copy_(torch.cat([torch.ones(n), torch.zeros(n), torch.ones(n)]))  # q and v biases kept, the key bias masked
+        elif name.endswith("patch_embed.rope_embed.periods"):
+            b.copy_(b.to(torch.bfloat16).float())
 
 
 def forward(aggregator, camera, dense, images, taps):
@@ -139,7 +148,7 @@ def main():
         gen = torch.Generator().manual_seed(seed)
         for module in (aggregator, camera, dense):
             if module is not None:
-                randomize(module, gen)
+                randomize(module, gen, zero_masks=module is aggregator)
                 module.eval()
         # a 2-view scene of 3 x 4 patches (48 x 64 pixels), the second view a shifted copy of a smooth random field plus noise
         h, w = 48, 64

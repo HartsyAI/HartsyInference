@@ -1,8 +1,8 @@
-namespace HartsyInference.ThreeD.Models.Grog3D;
+namespace HartsyInference.ThreeD.Models.TrellisV2;
 
-/// <summary>What Grog3D adds to a TRELLIS.2 flow transformer (<c>grog3d.config</c>, the release model args): a per-view camera embedding that offsets each view's DINOv3 tokens, and a
+/// <summary>What a multi-view, point-conditioned TRELLIS.2 flow adds to the transformer (Grog3D's <c>grog3d.config</c>, the release model args): a per-view camera embedding that offsets each view's DINOv3 tokens, and a
 /// per-voxel point branch, a Perceiver over the VGGT-Omega points of each voxel whose output goes through small adapters into the tokens before the first blocks.</summary>
-public sealed record Grog3DConditioningConfig
+public sealed record Trellis2PointConditioningConfig
 {
     /// <summary>Channels of one packed point: RGB (3), bounded confidence (1), position (3 plus 24 sinusoidal).</summary>
     public const int PointFeatureChannels = 31;
@@ -34,19 +34,16 @@ public sealed record Grog3DConditioningConfig
     /// <summary>Hidden width of the camera embedding MLP (<c>camera_hidden_channels</c>).</summary>
     public int CameraHiddenChannels { get; init; } = 1024;
 
-    /// <summary>Tokens at the front of each view's DINOv3 sequence that are not patches (<c>num_prefix_tokens</c>): the class token and four registers.</summary>
-    public int NumPrefixTokens { get; init; } = 5;
-
     /// <summary>The released models' arguments.</summary>
-    public static Grog3DConditioningConfig Release { get; } = new();
+    public static Trellis2PointConditioningConfig Release { get; } = new();
 
     /// <summary>Throws when the dimensions cannot be realised.</summary>
     public void Validate()
     {
         if (PointChannels <= 0 || PointHeads <= 0 || PointChannels % PointHeads != 0 || PerceiverBlocks <= 0 || QueryFrequencies <= 0 || ResidualBlocks <= 0
-            || ConditioningWidth <= 0 || AdapterRank <= 0 || CameraChannels <= 0 || CameraHiddenChannels <= 0 || NumPrefixTokens < 0)
+            || ConditioningWidth <= 0 || AdapterRank <= 0 || CameraChannels <= 0 || CameraHiddenChannels <= 0)
         {
-            throw new ArgumentException("Grog3D conditioning dimensions must be positive and the point width must divide over its heads.");
+            throw new ArgumentException("Point-conditioning dimensions must be positive and the point width must divide over its heads.");
         }
     }
 }

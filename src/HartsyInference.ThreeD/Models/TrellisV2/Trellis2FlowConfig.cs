@@ -1,5 +1,4 @@
 using System.Text.Json;
-using HartsyInference.ThreeD.Models.Grog3D;
 
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
@@ -72,8 +71,8 @@ public sealed record Trellis2FlowConfig
     /// <summary>Whether every block adds <c>proj_linear(proj)</c> to its cross-attention output.</summary>
     public bool HasProjection => ImageAttentionMode == ProjectionAttentionMode;
 
-    /// <summary>Grog3D's additions (a per-view camera embedding and the per-voxel point branch), or null for a plain TRELLIS.2 or Pixal3D flow.</summary>
-    public Grog3DConditioningConfig? Grog3D { get; init; }
+    /// <summary>The additions of a multi-view, point-conditioned flow such as Grog3D's (a per-view camera embedding and the per-voxel point branch), or null for a plain TRELLIS.2 or Pixal3D flow.</summary>
+    public Trellis2PointConditioningConfig? PointConditioning { get; init; }
 
     /// <summary>Key scope (below <c>blocks.N</c>) of the cross-attention tensors: the projection flows nest them in <c>cross_attn_block</c>.</summary>
     public string CrossAttentionScope => HasProjection ? "cross_attn.cross_attn_block" : "cross_attn";
@@ -106,13 +105,13 @@ public sealed record Trellis2FlowConfig
             throw new NotSupportedException($"Flow position encoding '{PositionEncoding}' is not implemented; only rope is.");
         if (!ShareModulation)
             throw new NotSupportedException("Flows without shared modulation (share_mod=false) are not implemented.");
-        if (Grog3D is not null)
+        if (PointConditioning is not null)
         {
-            Grog3D.Validate();
+            PointConditioning.Validate();
             if (HasProjection)
-                throw new NotSupportedException("A Grog3D flow has no projection branch.");
-            if (Grog3D.ResidualBlocks > NumBlocks)
-                throw new ArgumentException($"{Grog3D.ResidualBlocks} point adapters for {NumBlocks} blocks.");
+                throw new NotSupportedException("A point-conditioned flow has no projection branch.");
+            if (PointConditioning.ResidualBlocks > NumBlocks)
+                throw new ArgumentException($"{PointConditioning.ResidualBlocks} point adapters for {NumBlocks} blocks.");
         }
     }
 

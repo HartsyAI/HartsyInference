@@ -212,7 +212,8 @@ public sealed class ModelPrefetchService : IModelPrefetchService
         IReadOnlyList<AudioModelFile> files = await descriptor.ResolveFiles(selector.Variant, cancel).ConfigureAwait(false);
         Logs.Info($"[Audio][Prefetch] Fetching {files.Count} file(s) for '{selector.Id}:{selector.Variant}' from '{repo}'.");
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
-            .FetchAllAsync(repo, files, category: "stt", progress: progress, ct: cancel).ConfigureAwait(false);
+            .FetchAllAsync(repo, files, category: "stt", revision: descriptor.ResolveRevision?.Invoke(selector.Variant) ?? "main", progress: progress, ct: cancel)
+            .ConfigureAwait(false);
         return new ModelPrefetchResult(true, $"Fetched {fetched.Count} file(s) for '{selector.Id}:{selector.Variant}' from '{repo}'.",
             [.. fetched.Values], PrimaryPathOf(files, fetched));
     }
