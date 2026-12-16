@@ -84,6 +84,11 @@ public sealed partial class Qwen4Model
             return GateAndProject(be, ctx1.IntoShape(new TensorShape(1, Hq * hd)), gateRows, 1, Hq * hd, sa);
         }
 
+        // Past the budget a one-token text step selects with its counts on the device, the same work at every step (a captured step replays it).
+        // Only the decode step that wrote the position buffers for row P takes it (an unprepared one-row pass reads host positions).
+        if (T == 1 && !allVisible && positions is null && _devicePosRow == P && SelectionStepReady(be, cache))
+            return SelectedAttentionStep(be, cache, xT, qNorm, kNorm, vT, gateRows, layer, sa);
+
         // Rotary at the absolute positions P..P+T-1 (or the M-RoPE phases); the tables are shared by the layers of this step on one backend.
         (Tensor cosT, Tensor sinT) = RopeTables(be, P, T, positions);
         using Tensor qRot = qNorm.IntoShape(new TensorShape(1, T, Hq, hd));
@@ -358,7 +363,7 @@ public sealed partial class Qwen4Model
             be.SsmGatedDeltaStep(stepOut, state, history, qkRaw, vRaw, zT, alphaT, betaT, _tensors[la + "conv1d.weight"], _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], K, Hk, dk, Hv, dv, 1e-6f, 1f / MathF.Sqrt(dk), _cfg.RmsNormEps,
                 sigmoidGate: !_cfg.OutputGateSilu);
-            return Project(be, stepOut, 1, d, la + "out_proj.weight");
+            return OutProjection(be, stepOut, 1, d, la + "out_proj.weight");
         }
         using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
         using Tensor qT = new(new TensorShape(T, keyDim), DType.F32);
@@ -385,7 +390,18 @@ public sealed partial class Qwen4Model
         }
         scan.Dispose();
         using StageProfiler.Scope outScope = StageProfiler.Begin(be, StageName, "dn.out");
-        return Project(be, outT, T, d, la + "out_proj.weight");
+        return OutProjection(be, outT, T, d, la + "out_proj.weight");
+    }
+
+    /// <summary>The Gated DeltaNet output projection: a Q8_0 one (numerics.qwen4SsmOutQ8) reads its F32 input as it is
+    /// (<see cref="IBackend.LinearF32Input"/>), as the F16 projection it replaces does.</summary>
+    private Tensor OutProjection(IBackend be, Tensor x, int rows, int outDim, string key)
+    {
+        Tensor w = _m[key];
+        if (w.DType != DType.Q8_0) return Project(be, x, rows, outDim, key);
+        Tensor y = new(new TensorShape(rows, outDim), DType.F32);
+        be.LinearF32Input(y, x, w);
+        return y;
     }
 
     /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="be"/> from a tensor to a new tensor <c>[rows, outDim]</c>; no host copy.</summary>

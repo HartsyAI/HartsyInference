@@ -190,6 +190,41 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.True(graphed.StepGraphStats.Captures > captures, "the released segments did not capture again");
     }
 
+    // Budget 16 with the prompt past it: every decode step selects on the device. The captured steps must give the eager steps' bits
+    // across group completions (each completed group is pooled by the step that completes it), replay from graphs from the second step on,
+    // and agree with the multi-row selection route those steps took before.
+    [CudaFact]
+    public void GraphSteps_PastTheBudget_ReplayAndMatchEagerSteps_AndTheMultiRowRoute()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 30, steps = 14;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, budget: 16, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, budget: 16, fileTypes: true);
+        using Qwen4Model multiRow = Qwen4RealShapeModel.Build(backend, layers, budget: 16, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        multiRow.UseStepGraph = false;
+        multiRow.DeviceSelectionStep = false;
+        Random rng = new(8);
+        int[] ids = new int[prompt + steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState(), sm = multiRow.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        multiRow.Advance(sm, ids[..prompt], null);
+        float worst = 0;
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null), reference = multiRow.Advance(sm, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+            for (int c = 0; c < want.Length; c++) worst = MathF.Max(worst, MathF.Abs(want[c] - reference[c]));
+        }
+        Assert.True(eager.DeviceSelectionSteps >= steps && multiRow.DeviceSelectionSteps == 0, "the routes were not the ones compared");
+        Assert.True(graphed.StepGraphStats.GraphSteps >= steps - 1, $"only {graphed.StepGraphStats.GraphSteps} of {steps} steps ran wholly from graphs");
+        // The paged decode splits its work by the bound rather than the length, so the sums differ in order: the attention tolerance, four layers deep.
+        Assert.True(worst <= 1e-4f, $"the device selection step differs from the multi-row route by {worst}");
+    }
+
     // A one-row call that skips the step's position preparation (the per-layer streams diagnostic) after device-position steps: its attention
     // must not read the previous step's position from the device buffer. It agrees with the host-position route at that row within the bound
     // of the routes' attention kernels (1e-4 over four layers, as above), and so does the step after it.
@@ -220,6 +255,83 @@ public sealed class Qwen4StepGraphCudaTests
         t++;
         AssertWithin(host.Advance(sh, [ids[t]], null, positions: [t, t, t]), device.Advance(sd, [ids[t]], null), 1e-4f,
             $"the step after it, row {t}");
+    }
+
+    // Budget 16, the prompt below it: decode crosses it with graphs on (the go-live step and the selected steps after it), then the state
+    // rolls back to a mark past the budget and decodes again. Every step gives the eager model's bits, steps past the go-live replay from
+    // graphs, and the selected steps stay within the attention tolerance of the multi-row route.
+    [CudaFact]
+    public void GraphSteps_AcrossTheBudget_AndAfterARollBack_ReplayAndMatchEager()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 10, steps = 16, markAt = 20;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, budget: 16, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, budget: 16, fileTypes: true);
+        using Qwen4Model multiRow = Qwen4RealShapeModel.Build(backend, layers, budget: 16, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        multiRow.UseStepGraph = false;
+        multiRow.DeviceSelectionStep = false;
+        Random rng = new(31);
+        int[] ids = new int[prompt + steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState(), sm = multiRow.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        multiRow.Advance(sm, ids[..prompt], null);
+        Qwen4Model.StateMark? me = null, mg = null, mm = null;
+        long graphStepsAtGoLive = -1;
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            if (t == markAt) (me, mg, mm) = (eager.Mark(se), graphed.Mark(sg), multiRow.Mark(sm));
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+            AssertWithin(multiRow.Advance(sm, [ids[t]], null), want, 1e-4f, $"the selected step at position {t} against the multi-row route");
+            if (graphStepsAtGoLive < 0 && eager.DeviceSelectionSteps > 0) graphStepsAtGoLive = graphed.StepGraphStats.GraphSteps;
+        }
+        Assert.True(graphStepsAtGoLive >= 0, "no step selected on the device");
+        Assert.True(graphed.StepGraphStats.GraphSteps > graphStepsAtGoLive + 2, "the steps past the go-live did not replay from graphs");
+        Assert.True(eager.TryRollBack(se, me!) && graphed.TryRollBack(sg, mg!) && multiRow.TryRollBack(sm, mm!), "a roll-back was refused");
+        long beforeAgain = graphed.StepGraphStats.GraphSteps;
+        for (int t = markAt; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"after the roll-back, the step at position {t} differs between the graph and the eager step");
+            AssertWithin(multiRow.Advance(sm, [ids[t]], null), want, 1e-4f, $"after the roll-back, the step at position {t} against the multi-row route");
+        }
+        Assert.True(graphed.StepGraphStats.GraphSteps > beforeAgain, "no step replayed after the roll-back");
+    }
+
+    // The real model's selection geometry (budget 2,048 in groups of 4: 512 kept groups and the own group). The paged decode splits its work
+    // by the bound, not the length, so its sums run in another order than the multi-row route's on steps whose own group is not full; the
+    // difference must stay within the attention tolerance over four layers. The worst difference is written to the test output.
+    [CudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public void SelectedSteps_AtTheRealSelectionGeometry_StayWithinTheToleranceOfTheMultiRowRoute()
+    {
+        bool[] layers = [true, true, true, false];
+        const int budget = 2048, prompt = 2060, steps = 9;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model device = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
+        using Qwen4Model multiRow = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
+        Assert.Equal(4, device.Config.IndexerCompressRatio);
+        device.UseStepGraph = false;
+        multiRow.UseStepGraph = false;
+        multiRow.DeviceSelectionStep = false;
+        Random rng = new(41);
+        int[] ids = new int[prompt + steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(device.Config.VocabSize);
+        using Qwen4DecodeState sd = device.NewState(), sm = multiRow.NewState();
+        Assert.Equal(device.Advance(sd, ids[..prompt], null), multiRow.Advance(sm, ids[..prompt], null));
+        float worst = 0;
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            float[] want = multiRow.Advance(sm, [ids[t]], null), got = device.Advance(sd, [ids[t]], null);
+            for (int i = 0; i < want.Length; i++) worst = MathF.Max(worst, MathF.Abs(want[i] - got[i]));
+        }
+        Assert.True(device.DeviceSelectionSteps >= steps && multiRow.DeviceSelectionSteps == 0, "the routes were not the ones compared");
+        Console.WriteLine($"selected steps at 512 kept groups of 4: worst difference from the multi-row route {worst}");
+        Assert.True(worst <= 1e-4f, $"the device selection step differs from the multi-row route by {worst}");
     }
 
     private static void AssertWithin(float[] want, float[] got, float bound, string what)

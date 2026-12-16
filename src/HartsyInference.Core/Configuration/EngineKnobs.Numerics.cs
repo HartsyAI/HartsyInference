@@ -441,12 +441,31 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeFused =
         Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops. Under expert offload the fused stage also needs numerics.moeIndexed.");
 
+    /// <summary>Loads a Qwen4 GGUF's Gated DeltaNet output projection as its Q8_0 blocks and runs it on a GEMV that keeps the F32 input.</summary>
+    public static readonly Knob<bool> Qwen4SsmOutQ8 =
+        Bool("numerics.qwen4SsmOutQ8", false, KnobScope.Construction, KnobDomain.Numerics,
+            "Loads a Qwen4 GGUF's Gated DeltaNet output projection (ssm_out) with its Q8_0 blocks moved to grouped order and runs it on a " +
+            "Q8_0 GEMV that reads the F32 input (IBackend.LinearF32Input), half the bytes per token; off by default: against a reference " +
+            "with the same weights its mean KL over 97 forced steps rose by 7% at 2k and 92% at 8k (top-1 no lower), past the 10% gate. " +
+            "=0 widens it to F16 for the permutation.");
+
+    /// <summary>Runs a Qwen4 one-token text step past the attention budget as device-position work (<c>Qwen4Model.SelectedAttentionStep</c>).</summary>
+    public static readonly Knob<bool> Qwen4DeviceSelectionStep =
+        Bool("numerics.qwen4DeviceSelectionStep", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs a Qwen4 one-token text step past the attention budget with its selection counts on the device (the row, the complete " +
+            "groups, the attended length and the pooled group read from device buffers), so a step graph can replay it, graphs on or off; " +
+            "=0 runs the multi-row selection route for every step. The paged decode splits its work by the bound (the kept groups and a " +
+            "whole own group), not the length, so on steps whose own group is not full the sums run in another order than the multi-row " +
+            "route's: within 1e-4 at the real model's 512 kept groups of 4 (Qwen4StepGraphCudaTests).");
+
     /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
     public static readonly Knob<bool> Qwen4StepGraph =
         Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics,
             "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A " +
-            "stage with an expert offload and every step past the attention budget run eagerly (StepGraphCounters counts them); a text " +
-            "step after an image replays too, rotating from its own device position. The replay runs the eager step's kernels, so the " +
+            "stage with an expert offload runs eagerly (StepGraphCounters counts it). A text step past the attention budget replays when it " +
+            "selects on the device (numerics.qwen4DeviceSelectionStep); past the budget a step after an image, or one on the multi-row " +
+            "selection, runs eagerly. A text step after an image within the budget replays too, rotating from its own device position. " +
+            "The replay runs the eager step's kernels, so the " +
             "results are the same. The capture is thread-local (CaptureGraph): another thread's or another model's allocations during it " +
             "are not refused; a failed capture runs that step eagerly, and repeated failures turn the graphs off for the model. A capture " +
             "or launch that runs out of device memory is not counted: every graph on that device is released and that stretch of layers " +
