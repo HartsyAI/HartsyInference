@@ -186,12 +186,13 @@ def main():
     parser.add_argument("--modes", default="verbatim,clean")
     parser.add_argument("--dither", type=float, default=0.0)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--only-dump", action="store_true", help="run only the samples named by --dump (their tensors are what a stage comparison needs)")
     parser.add_argument("--threads", type=int, default=0)
     args = parser.parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
     install_torchaudio_shim()
-    from safetensors.numpy import save_file
+    from safetensors.numpy import load_file, save_file
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
     from transformers.models.cohere_asr_v2 import modeling_cohere_asr_v2 as modeling
     from transformers.models.cohere_asr_v2 import processing_cohere_asr_v2 as processing
@@ -219,6 +220,8 @@ def main():
     handles.append(encoder.out_norm.register_forward_hook(lambda _, __, output: captured.__setitem__("encoder_out", output.detach().float()[0].clone())))
 
     samples = json.load(open(os.path.join(args.data, "samples.json"), encoding="utf8"))["samples"]
+    if args.only_dump:
+        samples = [x for x in samples if os.path.splitext(os.path.basename(x["audio"]))[0] in dump]
     if args.limit:
         samples = samples[: args.limit]
     os.makedirs(args.out, exist_ok=True)
@@ -271,7 +274,18 @@ def main():
                 tensors["logits"] = logits[0].float().numpy()
                 tensors["ids"] = full.numpy().astype(np.int64)
                 tensors["prompt_len"] = np.array([decoder_ids.shape[0]], dtype=np.int64)
-                save_file(tensors, os.path.join(args.out, f"{name}.safetensors"))
+                # safetensors.numpy writes the raw buffer: a transposed view (the processor's [128, frames] features seen as [frames, 128]) would be stored in
+                # the wrong order, so every tensor is made contiguous first.
+                for key, value in tensors.items():
+                    if not value.flags["C_CONTIGUOUS"]:
+                        print(f"[dump] {name}: '{key}' {value.shape} is not C-contiguous (strides {value.strides}); written as a copy", flush=True)
+                path = os.path.join(args.out, f"{name}.safetensors")
+                save_file({k: np.ascontiguousarray(v) for k, v in tensors.items()}, path)
+                # Every tensor must read back equal to its source, element by element and in shape.
+                written = load_file(path)
+                assert written.keys() == tensors.keys(), (name, sorted(written.keys()), sorted(tensors.keys()))
+                for key, value in tensors.items():
+                    assert written[key].shape == value.shape and np.array_equal(written[key], value), f"{name}: '{key}' does not read back equal to its source"
         results.append(row)
         print(json.dumps({k: (v if k in ("name", "language", "seconds") else {"transcript": v["transcript"], "s": round(v["generate_seconds"], 1)}) for k, v in row.items()}, ensure_ascii=False), flush=True)
         json.dump(results, open(os.path.join(args.out, "official.json"), "w", encoding="utf8"), ensure_ascii=False)
