@@ -234,7 +234,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
     private static string ReadCard()
     {
         string? file = Environment.GetEnvironmentVariable("HARU122B_CARD_FILE");
-        return file is { Length: > 0 } ? File.ReadAllText(file, System.Text.Encoding.UTF8) : Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
+        return file is { Length: > 0 } ? File.ReadAllText(file, System.Text.Encoding.UTF8).Replace("\r\n", "\n") : Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
     }
 
     private static double FrameRms(float[] user, int start, int length)
