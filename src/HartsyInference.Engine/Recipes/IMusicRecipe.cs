@@ -22,4 +22,17 @@ public interface IMusicRecipe
 
     /// <summary>The defaults <paramref name="variant"/> runs at; the default is the family-level <see cref="Defaults"/>.</summary>
     MusicDefaults DefaultsFor(string variant) => Defaults;
+
+    /// <summary>The limits <paramref name="variant"/> runs under; the default is the family-level <see cref="Constraints"/>.</summary>
+    MusicConstraints ConstraintsFor(string variant) => Constraints;
+
+    /// <summary>Names the variant a placed checkpoint file really is, read from its header alone, so the limits and inputs of that variant
+    /// apply before the file is loaded; null when it is the family's own default or cannot be told. Never throws for a missing or unreadable file.</summary>
+    string? VariantOf(string checkpointPath) => null;
+
+    /// <summary>Checks the family's own values before any model loads, throwing <see cref="ArgumentException"/> for one it
+    /// cannot run. Called with the recipe defaults already applied; the default accepts everything.</summary>
+    void ValidateRequest(Requests.MusicRequest request)
+    {
+    }
 }

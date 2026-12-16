@@ -87,6 +87,12 @@ CudaDriverApi.cuLaunchKernel(func, grid, 1, 1, 256, 1, 1, 0, stream, (nint)args,
 - Music recipes (`IMusicRecipe`) follow the same rules: `MusicRequest` fields are nullable and `MusicService` fills them
   from the recipe before any loader runs. A loader reads a filled field with `Filled()`, which fails by name if the
   recipe was skipped. A placed checkpoint's variant is not trusted for defaults; the loader applies them once it reads the header.
+- Every music recipe declares `Constraints.Inputs`, the `MusicInputs` groups its loader really reads (read them off the loader, not the
+  request); a recipe that declares none skips the check. Before any backend, download or load, `MusicService.Validate` (the one check
+  behind generate, score and budget, which the CLI also runs before fetching a model) refuses an unread source clip, video or LoRA by name,
+  reports every other unread setting once, and refuses a duration past `MaxDurationSeconds`. `ConstraintsFor(variant)` gives a variant its
+  own limits and inputs; `VariantOf(path)` names a placed file's variant from its header alone, never throwing; `ValidateRequest` is the
+  hook for a family's own value checks, which must fail with `ArgumentException`.
 
 ## GPU Weight Management
 - Preload with `backend.PreloadWeights(model.EnumerateWeights())`; dispose CPU weight tensors afterwards only if
