@@ -34,6 +34,10 @@ EXTRA_PROMPTS = [
     'synthwave \U0001f3b9\U0001f306',
     '',
     ' '.join(['epic orchestral trailer with soaring strings'] * 40),
+    # Python lowercases a word-final capital sigma to final sigma; these pin that and the non-final case.
+    '\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3 \u03a3\u0391\u03a3. \u0391\u03a3\u0391',
+    # Only whitespace: normalization leaves nothing, so the graph sees the start id alone.
+    ' \t  \n ',
 ]
 
 
