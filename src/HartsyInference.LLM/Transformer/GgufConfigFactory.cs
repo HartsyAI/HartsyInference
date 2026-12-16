@@ -21,6 +21,9 @@ public static class GgufConfigFactory
         _ => ActivationKind.Silu,
     };
 
+    /// <summary>True for a GGUF architecture whose layers run more than once per token on <see cref="GenericTransformer"/> (<see cref="TransformerConfig.LoopCount"/>), whatever a file says.</summary>
+    public static bool RunsLayersInLoops(string architecture) => architecture == "nanbeige";
+
     /// <summary>Derives a <see cref="TransformerConfig"/> from <paramref name="metadata"/> and the HF-remapped <paramref name="weights"/> (the dict returned by <c>GgufModelLoader.Load(...).Weights</c>).</summary>
     public static TransformerConfig FromGguf(GgufMetadata metadata, IReadOnlyDictionary<string, Tensor> weights, bool lowVramQuant = false)
     {
@@ -28,6 +31,13 @@ public static class GgufConfigFactory
         if (arch.Length == 0) throw new ArgumentException("GGUF metadata has no general.architecture.", nameof(metadata));
 
         int layers = RequireUInt(metadata, $"{arch}.block_count");
+        // A checkpoint that runs its layers more than once per token (llama.cpp's nanbeige: num_loops 2) says so here; the count must reach the config so no path runs the stack once.
+        int loopCount = metadata.GetInteger($"{arch}.num_loops", 1);
+        // The architecture name says the layers loop, so a file that does not say how often is refused: reading it as a plain stack would run the layers once and write
+        // garbage with no error (a conversion without the key, or from a converter older than llama.cpp's nanbeige support).
+        if (RunsLayersInLoops(arch) && !metadata.ContainsKey($"{arch}.num_loops"))
+            throw new InvalidDataException($"GGUF architecture '{arch}' runs its layers in loops, but the file has no {arch}.num_loops; reconvert it with a llama.cpp that supports {arch}, or use the Hugging Face checkpoint.");
+        if (loopCount < 1) throw new InvalidDataException($"{arch}.num_loops is {loopCount}; it must be at least 1.");
         // Multi-Token-Prediction: DeepSeek-V3 / GLM-4-MoE / bailingmoe2 store nextn_predict_layers extra trailing
         // layers used only as speculative-draft heads. They are NOT part of the main decode path (running them as
         // normal decoder layers corrupts the output), so exclude them from the layer count. 0 for everything else.
@@ -346,6 +356,8 @@ public static class GgufConfigFactory
         {
             HiddenSize = hidden,
             NumLayers = decoderLayers,
+            LoopCount = loopCount,
+            SkipLoopFinalNorm = loopCount > 1 && metadata.GetBool($"{arch}.skip_loop_final_norm"),
             NumHeads = heads,
             NumKvHeads = kvHeads,
             HeadDim = headDim,
@@ -367,7 +379,7 @@ public static class GgufConfigFactory
             //     (interleaved adjacent pairs 2i,2i+1) reproduces HF rotate_half → we must apply Interleaved.
             //   - qwen2/qwen3: no permute, ggml uses NEOX rope (split-half pairs i,i+half) → SplitHalf.
             // Using the wrong pairing leaves attention rotating mismatched dimensions → coherent-looking garbage.
-            Rope = arch is "llama" or "cohere2" or "command-r" or "mllama" or "internlm2" or "minicpm" or "glm4" or "granite" or "granitemoe"
+            Rope = arch is "llama" or "nanbeige" or "cohere2" or "command-r" or "mllama" or "internlm2" or "minicpm" or "glm4" or "granite" or "granitemoe"
                 or "muse-spark" ? RopeStyle.Interleaved : RopeStyle.SplitHalf,
             RopeScaling = BuildRopeScaling(metadata, arch, weights, headDim),
             LowVramQuant = lowVramQuant,
