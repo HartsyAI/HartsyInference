@@ -198,7 +198,7 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         int[] codes = expected.Weights["codes_windows"].AsReadOnlySpan<int>().ToArray();
         List<(int Done, int All)> told = [];
         using Tensor song = AceFlashWindows.Render(backend, model, codes, expected.Weights["prompt"], expected.Weights["lyric"], seed: 7,
-            steps: 3, (12, 6, 2), (done, all) => told.Add((done, all)));
+            steps: 3, (12, 6, 2), progress: (done, all) => told.Add((done, all)));
         double distance = Distance(backend, song, expected.Weights["latents_windows"]);
         output.WriteLine($"windows: relRMS {distance:E2}");
         Assert.True(distance < bound, $"windows: relRMS {distance:E2}");

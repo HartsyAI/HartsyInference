@@ -19,7 +19,7 @@ public static class UploadTimings
     /// <param name="HostCopyBytes">Bytes of host copies made.</param>
     /// <param name="HostCopies">Host copies made.</param>
     /// <param name="StagedTicks">Uploads of a mapped weight that has no host copy, after its read: the queued copy and the host's wait for it, chunk by chunk.</param>
-    /// <param name="StagedCalls">Weights uploaded that way.</param>
+    /// <param name="StagedCalls">Chunks uploaded that way (one call per chunk of a weight, so a weight larger than the staging chunk counts more than once).</param>
     /// <param name="PinnedSubmitTicks">Queuing an upload that reads a page-locked host copy (the host does not wait for it).</param>
     /// <param name="PinnedUploads">Uploads of that kind.</param>
     /// <param name="PinnedBytes">Bytes they move.</param>
