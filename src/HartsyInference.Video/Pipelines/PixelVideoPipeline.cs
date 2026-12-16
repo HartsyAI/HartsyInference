@@ -111,9 +111,19 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
         {
             sample = TakeOrCreateNoise(request, shape, seed);
             placing = true;
-            placed = Place(prompt, guided ? negative : null, frames, gridHeight, gridWidth, shape.ElementCount * sizeof(float), out IDisposable? textKv);
-            using (textKv)
+            DType activation = WanVideoPipeline.DenoiseActivation(_transformer, Backend, cfgParallel: null, stepCache: false, singleGroup: true);
+            long tokens = (long)(frames / _dit.PatchSize.T) * gridHeight * gridWidth, held = ClipsHeldByAStep * shape.ElementCount * sizeof(float);
+            // The blocks' activations and the head's are never live together.
+            long headroom = held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
+                _head.WorkspaceBytes(gridHeight, gridWidth, 1));
+            placed = _placement.Open(headroom, tokens);
+            int contextTokens = (int)Math.Max(prompt.Shape[0], guided ? negative!.Shape[0] : 0);
+            using (IDisposable? textKv = placed.Streaming ? null
+                : WanVideoPipeline.OpenTextKvCache(_transformer, Backend, second: null, contextTokens, headroom, activation))
             {
+                // The cache fills in the first step, so its memory still counts as free here.
+                SizeHead(gridHeight, gridWidth, frames,
+                    held + (textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation)));
                 sampler.Reset(shape);
                 for (int step = 0; step < request.Steps; step++)
                 {
@@ -184,37 +194,13 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
         return (request.Height / patchH, request.Width / patchW);
     }
 
-    // Puts the transformer on the device beside the larger of the blocks' activations and the head rendering one frame at a time, then gives the
-    // head the memory that is left: more frames a chunk overlap less.
-    private BlockStreamingScope Place(Tensor prompt, Tensor? negative, int frames, int gridHeight, int gridWidth, long clipBytes, out IDisposable? textKv)
+    // Gives the head the memory that is left beside the placed transformer: with more frames a chunk, fewer are convolved twice.
+    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved)
     {
-        DType activation = WanVideoPipeline.DenoiseActivation(_transformer, Backend, cfgParallel: null, stepCache: false, singleGroup: true);
-        long tokens = (long)(frames / _dit.PatchSize.T) * gridHeight * gridWidth, held = ClipsHeldByAStep * clipBytes;
-        long headroom = held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
-            _head.WorkspaceBytes(gridHeight, gridWidth, 1));
-        textKv = null;
-        BlockStreamingScope scope = _placement.Open(headroom, tokens);
-        try
-        {
-            int contextTokens = (int)Math.Max(prompt.Shape[0], negative?.Shape[0] ?? 0);
-            if (!scope.Streaming)
-            {
-                textKv = WanVideoPipeline.OpenTextKvCache(_transformer, Backend, second: null, contextTokens, headroom, activation);
-            }
-            // The cache fills in the first step, so it is still counted as free here.
-            long cached = textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation);
-            long budget = Backend.FreeMemoryBytes() - held - cached;
-            _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
-            Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frames")} at a time "
-                + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");
-            return scope;
-        }
-        catch
-        {
-            textKv?.Dispose();
-            _placement.Close(scope, failed: true);
-            throw;
-        }
+        long budget = Backend.FreeMemoryBytes() - reserved;
+        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
+        Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
+            + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");
     }
 
     private void Release(BlockStreamingScope? placed, bool placing)
