@@ -107,8 +107,16 @@ public sealed class MusicRequestCheckBeforeDownloadTests
     {
         int fetchesBefore = ModelAcquisition.FetchSteps;
 
-        // A named file that does not exist: the run ends there, also on a machine that has the weights.
-        RunMusic("la la la", "-m", "yue2", "--model-path", Path.Combine(Path.GetTempPath(), "no-such-yue2.safetensors"), "-d", "5");
+        // A placed file that is no checkpoint: the run ends at the load, also on a machine that has the weights.
+        string file = Path.GetTempFileName();
+        try
+        {
+            RunMusic("la la la", "-m", "yue2", "--model-path", file, "-d", "5");
+        }
+        finally
+        {
+            File.Delete(file);
+        }
 
         Assert.Equal(fetchesBefore + 1, ModelAcquisition.FetchSteps);
     }
