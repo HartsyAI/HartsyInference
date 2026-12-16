@@ -11,16 +11,16 @@ public static class ElementWiseKernels
     public static unsafe void Add(Tensor output, Tensor a, Tensor b)
     {
         CpuF32Operands.Require(nameof(Add), output, a, b);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pA = (float*)a.DataPointer;
         float* pB = (float*)b.DataPointer;
 
-        int i = 0;
+        long i = 0;
 
         if (Avx2.IsSupported)
         {
-            int vectorEnd = count - Vector256<float>.Count + 1;
+            long vectorEnd = count - Vector256<float>.Count + 1;
             for (; i < vectorEnd; i += Vector256<float>.Count)
             {
                 Vector256<float> va = Avx.LoadVector256(pA + i);
@@ -31,7 +31,7 @@ public static class ElementWiseKernels
         }
         else if (AdvSimd.IsSupported)
         {
-            int vectorEnd = count - Vector128<float>.Count + 1;
+            long vectorEnd = count - Vector128<float>.Count + 1;
             for (; i < vectorEnd; i += Vector128<float>.Count)
             {
                 Vector128<float> va = AdvSimd.LoadVector128(pA + i);
@@ -52,16 +52,16 @@ public static class ElementWiseKernels
     public static unsafe void Mul(Tensor output, Tensor a, Tensor b)
     {
         CpuF32Operands.Require(nameof(Mul), output, a, b);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pA = (float*)a.DataPointer;
         float* pB = (float*)b.DataPointer;
 
-        int i = 0;
+        long i = 0;
 
         if (Avx2.IsSupported)
         {
-            int vectorEnd = count - Vector256<float>.Count + 1;
+            long vectorEnd = count - Vector256<float>.Count + 1;
             for (; i < vectorEnd; i += Vector256<float>.Count)
             {
                 Vector256<float> va = Avx.LoadVector256(pA + i);
@@ -72,7 +72,7 @@ public static class ElementWiseKernels
         }
         else if (AdvSimd.IsSupported)
         {
-            int vectorEnd = count - Vector128<float>.Count + 1;
+            long vectorEnd = count - Vector128<float>.Count + 1;
             for (; i < vectorEnd; i += Vector128<float>.Count)
             {
                 Vector128<float> va = AdvSimd.LoadVector128(pA + i);
@@ -93,16 +93,16 @@ public static class ElementWiseKernels
     public static unsafe void Scale(Tensor output, Tensor input, float scalar)
     {
         CpuF32Operands.Require(nameof(Scale), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
 
-        int i = 0;
+        long i = 0;
 
         if (Avx2.IsSupported)
         {
             Vector256<float> vScalar = Vector256.Create(scalar);
-            int vectorEnd = count - Vector256<float>.Count + 1;
+            long vectorEnd = count - Vector256<float>.Count + 1;
             for (; i < vectorEnd; i += Vector256<float>.Count)
             {
                 Vector256<float> va = Avx.LoadVector256(pIn + i);
@@ -113,7 +113,7 @@ public static class ElementWiseKernels
         else if (AdvSimd.IsSupported)
         {
             Vector128<float> vScalar = Vector128.Create(scalar);
-            int vectorEnd = count - Vector128<float>.Count + 1;
+            long vectorEnd = count - Vector128<float>.Count + 1;
             for (; i < vectorEnd; i += Vector128<float>.Count)
             {
                 Vector128<float> va = AdvSimd.LoadVector128(pIn + i);
@@ -133,17 +133,17 @@ public static class ElementWiseKernels
     public static unsafe void Clamp(Tensor output, Tensor input, float min, float max)
     {
         CpuF32Operands.Require(nameof(Clamp), output, input);
-        int count = (int)output.ElementCount;
+        long count = output.ElementCount;
         float* pOut = (float*)output.DataPointer;
         float* pIn = (float*)input.DataPointer;
 
-        int i = 0;
+        long i = 0;
 
         if (Avx2.IsSupported)
         {
             Vector256<float> vMin = Vector256.Create(min);
             Vector256<float> vMax = Vector256.Create(max);
-            int vectorEnd = count - Vector256<float>.Count + 1;
+            long vectorEnd = count - Vector256<float>.Count + 1;
             for (; i < vectorEnd; i += Vector256<float>.Count)
             {
                 Vector256<float> va = Avx.LoadVector256(pIn + i);
@@ -155,7 +155,7 @@ public static class ElementWiseKernels
         {
             Vector128<float> vMin = Vector128.Create(min);
             Vector128<float> vMax = Vector128.Create(max);
-            int vectorEnd = count - Vector128<float>.Count + 1;
+            long vectorEnd = count - Vector128<float>.Count + 1;
             for (; i < vectorEnd; i += Vector128<float>.Count)
             {
                 Vector128<float> va = AdvSimd.LoadVector128(pIn + i);

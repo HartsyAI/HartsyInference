@@ -1956,6 +1956,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>An LTX-2 per-head output gate to apply as the activation is quantized, instead of as its own pass. <c>Logits</c> = 0 means no gate.</summary>
     private readonly record struct Int8PreGate(ulong Logits, int Heads, int HeadDim);
 
+    /// <summary>The int8 IMMA GEMM into an int32 accumulator, then the dequant+bias(+GELU) epilogue — the step the W8A8 branch and the resident int8 chain share. <paramref name="gemmRows"/> is what the GEMM runs over (the resident chain pads it to 32); the epilogue reads only <paramref name="rows"/>.</summary>
+    private void RunInt8GemmDequant(ulong weight, ulong act8, ulong out32, int gemmRows, ulong rowScale, ulong weightScale,
+        ulong biasF32, ulong output, int rows, int n, int k, bool outF16, uint actMode)
+    {
+        using (NvtxRange.PushFine("Int8.Gemm"))
+            Int8Gemm.Run(weight, act8, out32, gemmRows, n, k, _stream.Handle);
+        using (NvtxRange.PushFine("Int8.Dequant"))
+            _kernels!.LaunchW8A8DequantBias(output, out32, rowScale, weightScale, biasF32,
+                rows, n, _stream.Handle, outF16: outF16, actMode: actMode);
+    }
+
     private unsafe void RunResidentInt8(ulong pInput, DType inputDType, int m, int k, int group,
         ReadOnlySpan<Int8ResidentTarget> targets, Int8PreGate preGate = default)
     {
@@ -2046,11 +2057,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                             Interlocked.Increment(ref _fusedInt8MmaLaunches);
                             continue;
                         }
-                        using (NvtxRange.PushFine("Int8.Gemm"))
-                            Int8Gemm.Run(t.Weight, pAct8, pOut32, padded, n, k, _stream.Handle);
-                        using (NvtxRange.PushFine("Int8.Dequant"))
-                            _kernels!.LaunchW8A8DequantBias(outputChunk, pOut32, pRowScale, t.RowScaleDev, t.BiasF32,
-                                rows, n, _stream.Handle, outF16: t.OutF16, actMode: actMode);
+                        RunInt8GemmDequant(t.Weight, pAct8, pOut32, padded, pRowScale, t.RowScaleDev, t.BiasF32,
+                            outputChunk, rows, n, k, t.OutF16, actMode);
                         continue;
                     }
                     // Tile over N so the int32 accumulator is a small slice consumed by the dequant while
@@ -2344,6 +2352,48 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct, weight.OutputDamp);
     }
 
+    /// <summary>The dp4a decode GEMV for one quantized weight dtype against a Q8_1 activation (<paramref name="xq"/>, <paramref name="xd"/>, and <paramref name="xs"/>, the per-block int-sum only the asymmetric K-quants read). Q8_0 is the fall-through; the caller's eligibility gate in <c>LinearCore</c> admits only the dtypes listed here.</summary>
+    private void LaunchDp4aGemv(DType weightDType, ulong output, ulong xq, ulong xd, ulong xs, ulong weight, ulong bias,
+        int n, int k, int m)
+    {
+        if (weightDType == DType.Q4_K)
+            _kernels!.LaunchMulMatVecQ4KQ8_1(output, xq, xd, xs, weight, bias, n, k, m, _stream.Handle);
+        else if (weightDType == DType.Q5_K)
+            _kernels!.LaunchMulMatVecQ5KQ8_1(output, xq, xd, xs, weight, bias, n, k, m, _stream.Handle);
+        else if (weightDType == DType.Q6_K)
+            _kernels!.LaunchMulMatVecQ6KQ8_1(output, xq, xd, weight, bias, n, k, m, _stream.Handle);
+        else if (weightDType == DType.Q2_K)
+            _kernels!.LaunchMulMatVecQ2KQ8_1(output, xq, xd, weight, bias, n, k, m, _stream.Handle);
+        else if (weightDType == DType.Q3_K)
+            _kernels!.LaunchMulMatVecQ3KQ8_1(output, xq, xd, weight, bias, n, k, m, _stream.Handle);
+        else if (weightDType == DType.Q4_0)
+            _kernels!.LaunchMulMatVecQ4_0Q8_1(output, xq, xd, weight, bias, n, k, m, _stream.Handle);
+        else if (weightDType == DType.Q5_0)
+            _kernels!.LaunchMulMatVecQ5_0Q8_1(output, xq, xd, weight, bias, n, k, m, _stream.Handle);
+        else
+            _kernels!.LaunchMulMatVecQ8_0Q8_1(output, xq, xd, weight, bias, n, k, m, _stream.Handle);
+    }
+
+    /// <summary>Runs <see cref="LinearCore"/> on a host-dequantized copy of <paramref name="weight"/>, then releases it. Takes ownership of <paramref name="dequantized"/>.</summary>
+    private void LinearOnHostDequant(Tensor dequantized, Tensor weight, Tensor output, Tensor input, Tensor? bias,
+        int weightRowOffset, int weightRowCount, bool fuseGelu, Tensor? preGate, int preGateHeads, int preGateHeadDim)
+    {
+        using (dequantized)
+        {
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
+            try
+            {
+                LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
+                    fuseGelu, preGate, preGateHeads, preGateHeadDim);
+            }
+            finally
+            {
+                // Drops the device copy keyed by this tensor (draining the stream first) before the bytes go away.
+                FreeWeights([dequantized]);
+            }
+        }
+    }
+
     private unsafe void LinearCore(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
         int weightRowOffset, int weightRowCount, bool fuseGelu,
         Tensor? preGate, int preGateHeads, int preGateHeadDim)
@@ -2365,20 +2415,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             NoteHostDequant(weight, int8Info, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate);
             // A reference-rounded weight on a float32-input layer keeps its exact float32 product; the other layers take BF16.
-            using Tensor dequantized = Int8RoundingMode(weight) == 2
-                ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
-                : Int8ConvRotCodec.DequantToBf16(weight, int8Info.RowScale, int8Info.ConvRotGroupSize, int8Info.ReferenceRounding);
-            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
-            try
-            {
-                LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
-                    fuseGelu, preGate, preGateHeads, preGateHeadDim);
-            }
-            finally
-            {
-                // Drops the device copy keyed by this tensor (draining the stream first) before the bytes go away.
-                FreeWeights([dequantized]);
-            }
+            LinearOnHostDequant(Int8RoundingMode(weight) == 2
+                    ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
+                    : Int8ConvRotCodec.DequantToBf16(weight, int8Info.RowScale, int8Info.ConvRotGroupSize, int8Info.ReferenceRounding),
+                weight, output, input, bias, weightRowOffset, weightRowCount, fuseGelu, preGate, preGateHeads, preGateHeadDim);
             return;
         }
 
@@ -2391,22 +2431,12 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             && !CanRunResidentBlockScaled(weight, packedInfo, weightRowOffset, weightRowCount))
         {
             NoteHostDequant(weight, packedInfo, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate);
-            using Tensor dequantized = packedFormat == BlockScaleFormat.Mxfp8
-                ? Mxfp8ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale)
-                : packedInfo.DenseDType is { } dense
-                    ? Nvfp4ResidentCodec.DequantToDense(weight, packedInfo.BlockScale, packedInfo.GlobalScale!, dense)
-                    : Nvfp4ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale, packedInfo.GlobalScale!);
-            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
-            try
-            {
-                LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
-                    fuseGelu, preGate, preGateHeads, preGateHeadDim);
-            }
-            finally
-            {
-                // Drops the device copy keyed by this tensor (draining the stream first) before the bytes go away.
-                FreeWeights([dequantized]);
-            }
+            LinearOnHostDequant(packedFormat == BlockScaleFormat.Mxfp8
+                    ? Mxfp8ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale)
+                    : packedInfo.DenseDType is { } dense
+                        ? Nvfp4ResidentCodec.DequantToDense(weight, packedInfo.BlockScale, packedInfo.GlobalScale!, dense)
+                        : Nvfp4ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale, packedInfo.GlobalScale!),
+                weight, output, input, bias, weightRowOffset, weightRowCount, fuseGelu, preGate, preGateHeads, preGateHeadDim);
             return;
         }
 
@@ -2543,22 +2573,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // bytes to the quantize kernel below) lets this call skip its own quantize launch.
                     if (m == 1 && GpuTransferHelper.TryGetSidecar(input, k, out ulong scXq, out ulong scXd, out ulong scXs))
                     {
-                        if (weight.DType == DType.Q4_K)
-                            _kernels!.LaunchMulMatVecQ4KQ8_1(pOutput, scXq, scXd, scXs, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q5_K)
-                            _kernels!.LaunchMulMatVecQ5KQ8_1(pOutput, scXq, scXd, scXs, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q6_K)
-                            _kernels!.LaunchMulMatVecQ6KQ8_1(pOutput, scXq, scXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q2_K)
-                            _kernels!.LaunchMulMatVecQ2KQ8_1(pOutput, scXq, scXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q3_K)
-                            _kernels!.LaunchMulMatVecQ3KQ8_1(pOutput, scXq, scXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q4_0)
-                            _kernels!.LaunchMulMatVecQ4_0Q8_1(pOutput, scXq, scXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q5_0)
-                            _kernels!.LaunchMulMatVecQ5_0Q8_1(pOutput, scXq, scXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else
-                            _kernels!.LaunchMulMatVecQ8_0Q8_1(pOutput, scXq, scXd, pWeight, pBias, n, k, m, _stream.Handle);
+                        LaunchDp4aGemv(weight.DType, pOutput, scXq, scXd, scXs, pWeight, pBias, n, k, m);
                         GpuTransferHelper.CacheActivation(output, pOutput, outBytes);
                         cachedOutput = true;
                         return;
@@ -2577,22 +2592,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     try
                     {
                         _kernels!.LaunchQuantizeActivationQ8_1(pXq, pXd, pXs, pInput, m, k, _stream.Handle);
-                        if (weight.DType == DType.Q4_K)
-                            _kernels!.LaunchMulMatVecQ4KQ8_1(pOutput, pXq, pXd, pXs, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q5_K)
-                            _kernels!.LaunchMulMatVecQ5KQ8_1(pOutput, pXq, pXd, pXs, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q6_K)
-                            _kernels!.LaunchMulMatVecQ6KQ8_1(pOutput, pXq, pXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q2_K)
-                            _kernels!.LaunchMulMatVecQ2KQ8_1(pOutput, pXq, pXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q3_K)
-                            _kernels!.LaunchMulMatVecQ3KQ8_1(pOutput, pXq, pXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q4_0)
-                            _kernels!.LaunchMulMatVecQ4_0Q8_1(pOutput, pXq, pXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else if (weight.DType == DType.Q5_0)
-                            _kernels!.LaunchMulMatVecQ5_0Q8_1(pOutput, pXq, pXd, pWeight, pBias, n, k, m, _stream.Handle);
-                        else
-                            _kernels!.LaunchMulMatVecQ8_0Q8_1(pOutput, pXq, pXd, pWeight, pBias, n, k, m, _stream.Handle);
+                        LaunchDp4aGemv(weight.DType, pOutput, pXq, pXd, pXs, pWeight, pBias, n, k, m);
                     }
                     finally
                     {
@@ -2841,13 +2841,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     ulong invScale = _w8a8SmoothInvScaleDevice.TryGetValue(weight, out ulong isv) ? isv : 0;
                     _kernels!.LaunchW8A8QuantRowwise(pAct8, pRowScale, pInput, m, k, _stream.Handle,
                         srcF16: input.DType == DType.F16, invScale: invScale);
-                    Int8Gemm.Run(w8Combined, pAct8, pOut32, m, n, k, _stream.Handle);
                     // Bias rides the dequant epilogue as F32 (transient cast for 16-bit checkpoint biases).
                     ulong biasF32 = 0;
                     if (bias is not null)
                         biasF32 = CastIfNeeded(pBias, bias.DType, DType.F32, bias.ElementCount, out pBiasCast);
-                    _kernels!.LaunchW8A8DequantBias(pOutput, pOut32, pRowScale, wScaleDev, biasF32,
-                        m, n, _stream.Handle, outF16: output.DType == DType.F16);
+                    // Unpadded and unchunked: m >= 32 here, and the whole [m, n] int32 accumulator is one buffer.
+                    RunInt8GemmDequant(w8Combined, pAct8, pOut32, m, pRowScale, wScaleDev, biasF32,
+                        pOutput, m, n, k, output.DType == DType.F16, actMode: 0);
                 }
                 finally
                 {
