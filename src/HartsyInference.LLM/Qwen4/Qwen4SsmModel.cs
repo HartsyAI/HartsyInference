@@ -27,6 +27,12 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <inheritdoc />
     public int VocabSize => _model.Config.VocabSize;
 
+    /// <inheritdoc/>
+    public int ContextWindow => _model.MaxSequenceTokens;
+
+    /// <inheritdoc/>
+    public int DeclaredContext => _model.ContextLimit;
+
     /// <inheritdoc />
     public GgufMetadata Metadata { get; }
 
@@ -233,7 +239,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         {
             SizeState(promptTokens, (int)Math.Min(int.MaxValue, (long)reply + GrowthHeadroom(promptTokens)));
         }
-        catch (InvalidOperationException)
+        catch (HartsyInferenceException)
         {
             SizeState(promptTokens, replyTokens);
         }
@@ -248,7 +254,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
 
     /// <summary>Sizes the new sequence's attention caches for the prompt and the reply (<see cref="Qwen4Model.PlanSequenceContext"/>): a
     /// context past the load's reserve is allocated once at its own size, or refused by name when a device cannot hold it.</summary>
-    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the context.</exception>
+    /// <exception cref="HartsyInferenceException">A device stage cannot hold the attention caches of the context.</exception>
     public void ReserveContext(int promptTokens, int replyTokens, IBackend backend) => SizeState(promptTokens, replyTokens);
 
     /// <summary><see cref="ReserveContext"/>: the trunk sizes each stage's caches on that stage's own backend.</summary>

@@ -81,6 +81,7 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Broaden native FP8 end-to-end validation and document default policy per GPU/model; existing paths are built.
 - [ ] W8A8: meet the existing end-to-end quality gate (SmoothQuant previously failed SSIM 0.95).
   Investigate grouped-K, mixed-precision layer selection, or timestep-aware calibration; do not weaken the gate.
+- [ ] Ideogram 4.6 weak edits at 1024x1024 are unmeasured. At 512x512 the horse edit came out fully white in both our output and Ideogram's code (49.4 dB); the partly white horse with a dark mane, tail and lower legs was seen only at 1024x1024, seed 4201. At 512x512 both codes share the small lake and the missing mountains of the two-reference edit (45.4 dB). Run the 1024 case through both (about 40 minutes of the RTX 3060, under its own ticket).
 - [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
   images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.

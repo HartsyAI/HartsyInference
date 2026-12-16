@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
@@ -159,7 +160,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// the device shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling. The reply is the request's
     /// <paramref name="replyTokens"/> (its <c>max_tokens</c>), or <see cref="ReplyAllowance"/> when the caller names none (0), so a request
     /// whose prompt and reply limit fit the reserve runs in it and its caches never grow.</summary>
-    /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the longer context.</exception>
+    /// <exception cref="HartsyInferenceException">A device stage cannot hold the attention caches of the longer context (the caller's to fix:
+    /// a shorter prompt or reply limit, or a larger reserve).</exception>
     internal int PlanSequenceContext(int promptTokens, int replyTokens)
     {
         int tokens = ContextFor(promptTokens, replyTokens);
@@ -175,10 +177,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long room = usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - Math.Max(0, usage.PoolUsedBytes)) - ContextHeadroomBytes;
             if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
             {
-                throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
+                throw new HartsyInferenceException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
                     + $"caches of layers [{start},{end}), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB "
-                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or reload the "
-                    + "model for the longer context.");
+                    + $"headroom. The model was placed for {ReservedContextTokens:N0} tokens: shorten the prompt or the reply limit, or set "
+                    + "vram.textContextTokens to the longer context and reload the model.");
             }
             start = end;
         }
