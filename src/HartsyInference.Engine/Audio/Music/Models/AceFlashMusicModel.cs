@@ -31,7 +31,7 @@ internal static class AceFlashMusicModel
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
-        CacheKey = selector => $"{Id}|{selector.LocalPath ?? ""}",
+        CacheKey = selector => selector.LocalPath ?? Placed() ?? Repo,
         LoadAsync = (context, selector, cancel) => LoadAsync(context, selector, cancel),
     };
 
