@@ -97,8 +97,9 @@ public sealed class SamVitImageEncoder : IDisposable
     /// <summary>Encodes one image.</summary>
     /// <param name="backend">Backend that runs the ops.</param>
     /// <param name="image">F32 normalised <c>[1, 3, S, S]</c>; <c>S</c> a multiple of the patch size.</param>
+    /// <param name="cancel">Checked before every block, so a cancelled request stops within one block of work.</param>
     /// <returns>A new owned F32 <c>[1, g·g, channels]</c> tensor, <c>g = <see cref="OutputGrid"/></c>.</returns>
-    public Tensor Encode(IBackend backend, Tensor image)
+    public Tensor Encode(IBackend backend, Tensor image, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(image);
@@ -144,6 +145,7 @@ public sealed class SamVitImageEncoder : IDisposable
             tokens = withPosition;
             foreach (VitBlock block in _blocks)
             {
+                cancel.ThrowIfCancellationRequested();
                 Tensor next = block.Forward(backend, tokens, grid, grid);
                 tokens.Dispose();
                 tokens = next;

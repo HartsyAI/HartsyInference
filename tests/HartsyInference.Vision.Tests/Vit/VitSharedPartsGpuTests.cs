@@ -16,8 +16,9 @@ namespace HartsyInference.Vision.Tests.Vit;
 public sealed class VitSharedPartsGpuTests(ITestOutputHelper output)
 {
     /// <summary>The CUDA backend runs these with <c>HighPrecisionGemm</c> (no TF32) at head width 16, so what is left is F32 summation order. The
-    /// fixture's values reach about 21 and a wrong block differs by order one; the bound is set after the first measured run (the output lines).</summary>
-    private const float Bound = 2e-3f;
+    /// fixture's values reach about 21 and a wrong block differs by order one. Measured on the 3060,
+    /// 2026-12-16 (the output lines): CUDA CLIP 2.6e-6 and SAM 1.3e-5, Vulkan CLIP 2.9e-6 and SAM 1.6e-5; the bound is six times the worst.</summary>
+    private const float Bound = 1e-4f;
 
     private static SamVitKeys TinySamKeys { get; } = new("net_{0}", 2);
 

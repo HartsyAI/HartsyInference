@@ -83,7 +83,8 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
     public const int DefaultHaloFrames = 16;
 
     /// <summary>Decodes in bounded tiles — same result as <see cref="Decode"/>, but peak activation memory is set by
-    /// the tile rather than by the song. The overload with a cancel token checks it before each tile.</summary>
+    /// the tile rather than by the song. The overload with a cancel token checks it before each tile;
+    /// the one with <c>onTile</c> also gets (tiles done, tiles total) after each one.</summary>
     /// <remarks><para>The halo is what makes each tile's core <b>exact</b> rather than blended: every output sample
     /// in a core has its whole input support inside that tile, so there is no crossfade, no boundary smoothing and
     /// no seam — tiled and whole-song decodes agree sample for sample. That is also why this is safe to make the
@@ -98,7 +99,13 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
 
     /// <inheritdoc cref="DecodeTiled(IBackend, Tensor, int, int)"/>
     /// <param name="cancel">Checked before each tile.</param>
-    public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames, int haloFrames, CancellationToken cancel)
+    public Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames, int haloFrames, CancellationToken cancel)
+        => DecodeTiled(backend, latent, coreFrames, haloFrames, cancel, onTile: null);
+
+    /// <inheritdoc cref="DecodeTiled(IBackend, Tensor, int, int, CancellationToken)"/>
+    /// <param name="onTile">Gets (tiles done, tiles total) after each tile.</param>
+    public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames, int haloFrames, CancellationToken cancel,
+        Action<int, int>? onTile)
     {
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();
@@ -112,10 +119,16 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
 
         int batch = (int)latent.Shape[0], latentDim = _config.DecoderInputChannels, frames = (int)latent.Shape[2];
         // A single tile would cover everything; decode straight through rather than paying for two extra copies.
-        if (frames <= coreFrames) return Decode(backend, latent);
+        if (frames <= coreFrames)
+        {
+            Tensor whole = Decode(backend, latent);
+            onTile?.Invoke(1, 1);
+            return whole;
+        }
 
         int hop = _config.HopLength, channels = _config.AudioChannels;
         int total = checked((int)_config.DecodedLength(frames));
+        int tiles = (frames + coreFrames - 1) / coreFrames;
         Tensor audio = new(new TensorShape(batch, channels, total), DType.F32);
         try
         {
@@ -154,6 +167,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
                         destination + (long)row * total + outStart,
                         (long)coreSamples * sizeof(float), (long)coreSamples * sizeof(float));
                 }
+                onTile?.Invoke(start / coreFrames + 1, tiles);
             }
             return audio;
         }

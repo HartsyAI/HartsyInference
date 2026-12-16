@@ -147,6 +147,9 @@ public sealed class WanVideoCheckpointConverter
         IReadOnlyDictionary<string, string>? metadata = null)
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(WanVideoCheckpointConverter));
+        // Before the Wan rules: "self_attn." would read as original Wan, and the "modulation" rename would then damage PixVid's keys.
+        if (PixVidKeyNames.Matches(allWeights.Keys))
+            return new ConvertedWeights { Transformer = PixVidKeyNames.Convert(allWeights) };
         bool animate2 = IsAnimate2Metadata(metadata);
         if (animate2 && !HasAnimate2Structure(allWeights.Keys))
         {
@@ -192,7 +195,7 @@ public sealed class WanVideoCheckpointConverter
         }
     }
 
-    private static string StripPrefix(string key)
+    internal static string StripPrefix(string key)
     {
         foreach (string prefix in _stripPrefixes)
             if (key.StartsWith(prefix, StringComparison.Ordinal))

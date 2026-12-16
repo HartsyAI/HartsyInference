@@ -5,6 +5,7 @@ using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.Denoisers.UNetBlocks;
+using HartsyInference.Diffusion.Models.Heads;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
@@ -89,7 +90,7 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
     /// <see cref="EnumerateWeights"/> reports cannot drift apart: with a head, the checkpoint does not need
     /// <c>proj_out.*</c> or <c>scale_shift_table</c>, and <see cref="Forward(IBackend, Tensor, Tensor, float[], DeviceFeatureCache?, CpForwardContext?)"/>
     /// returns the head's output instead of <c>[1, outChannels, T, H, W]</c>. The head's upsampling must equal the patch size,
-    /// or the output would not be the input's size. Not combined with context parallelism or per-frame timesteps.</summary>
+    /// or the output would not be the input's size. Not combined with context parallelism. The caller owns the head.</summary>
     public IDitOutputHead? OutputHead
     {
         get => _outputHead;
@@ -109,6 +110,8 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         w.TryGetValue("patch_embedding.bias", out _patchB);
         if (OutputHead is null)
         {
+            if (!w.ContainsKey("proj_out.weight") && w.ContainsKey(ConvPixelHeadWeights.BottleneckKey))
+                throw new NotSupportedException("This checkpoint predicts pixels through a convolutional head; build the transformer with a ConvPixelHead as its OutputHead.");
             _projOutW = w["proj_out.weight"]; w.TryGetValue("proj_out.bias", out _projOutB);
             _finalScaleShift = TensorCasts.LoadF32(w, "scale_shift_table");
         }
@@ -199,8 +202,8 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         if (g != 1 && g != gt)
             throw new ArgumentException($"timesteps must have 1 or {gt} (latent frame groups) entries; got {g}.", nameof(timesteps));
         int tokensPerGroup = s / g;
-        if (OutputHead is not null && (cp is not null || g != 1))
-            throw new NotSupportedException("A custom output head takes one timestep for the clip and does not run under context parallelism.");
+        if (OutputHead is not null && cp is not null)
+            throw new NotSupportedException("A custom output head does not run under context parallelism.");
         if (cp is not null)
         {
             if (stepCache is not null)
@@ -331,9 +334,11 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
 
         if (OutputHead is { } head)
         {
-            Tensor headOutput = head.Forward(backend, cur, temb, (gt, gh, gw));
-            cur.Dispose();
-            temb.Dispose();
+            Tensor headOutput;
+            // The head's last layers are the memory peak of a pixel model, so a caller may catch its failure and retry.
+            using (cur)
+            using (temb)
+                headOutput = head.Forward(backend, cur, temb, (gt, gh, gw));
             WanVideoDebugDump.DumpOutput(headOutput);
             return headOutput;
         }

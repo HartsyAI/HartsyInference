@@ -1,4 +1,5 @@
 using HartsyInference.ThreeD.Geometry;
+using HartsyInference.ThreeD.Sampling;
 
 namespace HartsyInference.ThreeD.Models.Hunyuan3D.Part;
 
@@ -106,15 +107,7 @@ internal static class XPartSampling
     {
         if (count > validParts)
             throw new ArgumentOutOfRangeException(nameof(count), $"{count} parts do not fit the {validParts} part embeddings of the release.");
-        int[] ids = [.. Enumerable.Range(0, validParts)];
-        Random random = new(seed);
-        for (int i = ids.Length - 1; i > 0; i--)
-        {
-            int j = random.Next(i + 1);
-            (ids[i], ids[j]) = (ids[j], ids[i]);
-        }
-
-        return ids[..count];
+        return SeededPermutation.Create(validParts, seed)[..count];
     }
 
     /// <summary>A standard-normal sample of <paramref name="count"/> values (the initial latents), Box-Muller from a seeded generator.</summary>
