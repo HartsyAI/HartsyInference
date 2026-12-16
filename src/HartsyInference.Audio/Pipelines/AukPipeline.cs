@@ -4,7 +4,6 @@ using HartsyInference.Audio.Models.Auk;
 using HartsyInference.Audio.Models.LanguageModels.Qwen2;
 using HartsyInference.Audio.Models.QwenOmni;
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
@@ -162,12 +161,6 @@ public sealed class AukPipeline : IAudioPipeline, IDisposable
         }
     }
 
-    /// <summary>True if <paramref name="error"/> or anything in its exception tree is an <see cref="OutOfVramException"/>; see <see cref="StageResidency.IsOutOfVram"/>.</summary>
-    public static bool IsOutOfVram(Exception? error, int depth = 0) => StageResidency.IsOutOfVram(error, depth);
-
-    /// <summary>True only when a resident attempt (<paramref name="sequential"/> false) failed with an out-of-VRAM error.</summary>
-    public static bool ShouldDisableResidentAfterFailure(bool sequential, Exception error) => !sequential && IsOutOfVram(error);
-
     /// <summary>Latent frames for <paramref name="seconds"/> of output, rejecting more than <see cref="MaxSeconds"/>.</summary>
     public static int ResolveFrames(double seconds, int sampleRate, int hop)
     {
@@ -272,17 +265,6 @@ public sealed class AukPipeline : IAudioPipeline, IDisposable
         yield return _tower.EnumerateWeights();
         yield return _vaeEncoder!.EnumerateWeights();
     }
-
-    /// <summary>True when <paramref name="freeBytes"/> covers <paramref name="requiredBytes"/> plus a third again
-    /// for activations; see <see cref="StageResidency.ResidentWithinBudget"/>.</summary>
-    public static bool ResidentWithinBudget(long freeBytes, long totalBytes, long requiredBytes) =>
-        StageResidency.ResidentWithinBudget(freeBytes, totalBytes, requiredBytes);
-
-    /// <summary>True when device usage is below what this pipeline alone believes it holds resident, meaning an external sweep freed at least that much.</summary>
-    public static bool WasSweptExternally(long usedBytes, long residentBytes) => StageResidency.WasSweptExternally(usedBytes, residentBytes);
-
-    /// <summary>Total device bytes <paramref name="weights"/> would occupy, element count times dtype size.</summary>
-    public static long WeightBytes(IEnumerable<Tensor> weights) => StageResidency.WeightBytes(weights);
 
     private Tensor Sample(IBackend backend, Tensor text, Tensor? refLatent, int frames, AukOptions opts, StagePlacement placement, CancellationToken cancel)
     {

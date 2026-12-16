@@ -82,7 +82,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
     /// <summary><inheritdoc cref="DefaultCoreFrames" path="/summary"/></summary>
     public const int DefaultHaloFrames = 16;
 
-    /// <summary>Frames per tile for a decode that wants to keep the device working set small. A tile of different length sums its convolutions in a different order on the host, so the samples agree with the larger tile within float rounding, not bit for bit.</summary>
+    /// <summary>Frames per tile for a decode that wants to keep the device working set small. A tile of different length sums its convolutions in a different order, so the samples agree with the larger tile within float rounding, not bit for bit.</summary>
     public const int LowMemoryCoreFrames = 512;
 
     /// <summary>The tile core to decode with: <see cref="LowMemoryCoreFrames"/> when <paramref name="lowMemory"/>, else <see cref="DefaultCoreFrames"/>.</summary>
