@@ -96,4 +96,42 @@ public sealed class VerifiedHashMemoTests : IDisposable
         Assert.False(VerifiedHashMemo.VerifyOrSkip(blocked, path, Hash(bytes), Counting(() => calls++)));
         Assert.Equal(3, calls);
     }
+
+    [Fact]
+    public void AFreshDownloadIsHashedEvenWhenAnEntryMatchesItsSizeAndTime()
+    {
+        byte[] bytes = [3, 1, 4, 1, 5, 9, 2, 6];
+        string path = Write("e.bin", bytes);
+        VerifiedHashMemo.VerifyOrSkip(Memo, path, Hash(bytes), AudioModelCache.VerifySha256);
+        int calls = 0;
+
+        Assert.False(VerifiedHashMemo.VerifyOrSkip(Memo, path, Hash(bytes), Counting(() => calls++), alwaysVerify: true));
+        Assert.Equal(1, calls);
+        Assert.True(VerifiedHashMemo.VerifyOrSkip(Memo, path, Hash(bytes), Counting(() => calls++)));
+
+        // Same size and time, other bytes: the entry matches the file, the pin does not, and a download is refused.
+        File.WriteAllBytes(path, [2, 7, 1, 8, 2, 8, 1, 8]);
+        File.SetLastWriteTimeUtc(path, File.GetLastWriteTimeUtc(path));
+        Assert.Throws<HartsyInferenceException>(() => VerifiedHashMemo.VerifyOrSkip(Memo, path, Hash(bytes), AudioModelCache.VerifySha256, alwaysVerify: true));
+    }
+
+    [Theory]
+    [InlineData("{\"PATH\": null}")]
+    [InlineData("{\"PATH\": {\"Length\": 4, \"LastWriteTicks\": 1}}")]
+    [InlineData("{\"PATH\": {\"Sha256\": null, \"Length\": 4, \"LastWriteTicks\": 1}}")]
+    [InlineData("{\"PATH\": {\"Sha256\": \"x\", \"Length\": 4, \"LastWriteTicks\": 1}, \"path\": {\"Sha256\": \"y\", \"Length\": 4, \"LastWriteTicks\": 1}}")]
+    [InlineData("[]")]
+    [InlineData("{\"PATH\": 5}")]
+    [InlineData("null")]
+    public void ValidJsonThatIsNotOurMemoIsReadAsNoEntry(string memo)
+    {
+        byte[] bytes = [6, 6, 6, 6];
+        string path = Write("f.bin", bytes);
+        File.WriteAllText(Memo, memo.Replace("PATH", path.Replace("\\", "\\\\")));
+        int calls = 0;
+
+        Assert.False(VerifiedHashMemo.VerifyOrSkip(Memo, path, Hash(bytes), Counting(() => calls++)));
+        Assert.True(VerifiedHashMemo.VerifyOrSkip(Memo, path, Hash(bytes), Counting(() => calls++)));
+        Assert.Equal(1, calls);
+    }
 }

@@ -248,8 +248,9 @@ public static class AudioModelCache
         {
             try
             {
-                // A file that already passed its pin and has not changed since is not hashed again: the real releases are tens of gigabytes.
-                VerifiedHashMemo.VerifyOrSkip(Path.Combine(CacheRoot, VerifiedMemoFileName), path, sha256, VerifySha256);
+                // A file that already passed its pin and has not changed since is not hashed again: the real releases are tens of gigabytes. A file
+                // just downloaded is always hashed.
+                VerifiedHashMemo.VerifyOrSkip(Path.Combine(CacheRoot, VerifiedMemoFileName), path, sha256, VerifySha256, alwaysVerify: downloaded);
             }
             catch (HartsyInference.Core.Exceptions.HartsyInferenceException) when (downloaded)
             {

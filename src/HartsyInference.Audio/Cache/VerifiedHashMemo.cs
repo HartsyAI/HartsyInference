@@ -10,11 +10,12 @@ internal static class VerifiedHashMemo
 {
     private static readonly object Gate = new();
 
-    private sealed record Entry(string Sha256, long Length, long LastWriteTicks);
+    private sealed record Entry(string? Sha256, long Length, long LastWriteTicks);
 
     /// <summary>Runs <paramref name="verify"/> (path, expected hash) unless <paramref name="path"/> already passed <paramref name="expectedHex"/> and has
-    /// not changed since; records a pass. A verify that throws records nothing. True when the hash was skipped.</summary>
-    internal static bool VerifyOrSkip(string memoFile, string path, string expectedHex, Action<string, string> verify)
+    /// not changed since; records a pass. A verify that throws records nothing. <paramref name="alwaysVerify"/> hashes whatever the memo says (a file
+    /// just downloaded came from upstream, and its size and time may match an old entry) and still records the pass. True when the hash was skipped.</summary>
+    internal static bool VerifyOrSkip(string memoFile, string path, string expectedHex, Action<string, string> verify, bool alwaysVerify = false)
     {
         ArgumentNullException.ThrowIfNull(verify);
         if (!TryStat(path, out long length, out long ticks))
@@ -22,12 +23,15 @@ internal static class VerifiedHashMemo
             verify(path, expectedHex);
             return false;
         }
-        lock (Gate)
+        if (!alwaysVerify)
         {
-            if (Load(memoFile).TryGetValue(path, out Entry? known)
-                && known.Length == length && known.LastWriteTicks == ticks && known.Sha256.Equals(expectedHex, StringComparison.OrdinalIgnoreCase))
+            lock (Gate)
             {
-                return true;
+                if (Load(memoFile).TryGetValue(path, out Entry? known)
+                    && known.Length == length && known.LastWriteTicks == ticks && string.Equals(known.Sha256, expectedHex, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
         }
         verify(path, expectedHex);
@@ -73,11 +77,17 @@ internal static class VerifiedHashMemo
         {
             if (File.Exists(memoFile))
             {
-                Dictionary<string, Entry>? entries = JsonSerializer.Deserialize<Dictionary<string, Entry>>(File.ReadAllText(memoFile));
-                if (entries is not null)
+                // Valid JSON that is not ours (a null entry, an entry without a hash, keys that differ only in case) is read as no entry.
+                Dictionary<string, Entry?>? stored = JsonSerializer.Deserialize<Dictionary<string, Entry?>>(File.ReadAllText(memoFile));
+                Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, Entry?> pair in stored ?? [])
                 {
-                    return new Dictionary<string, Entry>(entries, StringComparer.OrdinalIgnoreCase);
+                    if (pair.Value?.Sha256 is not null)
+                    {
+                        entries[pair.Key] = pair.Value;
+                    }
                 }
+                return entries;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
