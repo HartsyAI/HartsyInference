@@ -3,7 +3,9 @@ using System.Text;
 using HartsyInference.Audio.Dsp.Filtering;
 using HartsyInference.Audio.Models.Haru;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Moe;
 using HartsyInference.Engine.Audio;
 using Xunit;
 using Xunit.Abstractions;
@@ -13,8 +15,10 @@ namespace HartsyInference.Engine.Tests.Audio;
 /// <summary>A conversation with the real Haru-122B on a CUDA device, for the GPU server. Opt-in: <c>HARU122B_DIR</c> holds the release files (searched
 /// by name, so the repository's folder layout does not matter), <c>HARU122B_INPUT</c> a mono 16-bit PCM wav of the user at any rate;
 /// <c>HARU122B_OUT</c> (default the current folder) receives <c>reply.wav</c>, <c>text.txt</c> and <c>run.json</c>. Reports load time, per-frame wall
-/// time against the 133 ms frame, the expert cache's uploads, hits and bytes per frame, peak device memory and peak process memory. A pass is a run
-/// to the end with finite, non-silent audio and a text stream; speed is reported, not asserted.</summary>
+/// time against the 133 ms frame, the expert cache's hits, admissions and per-call uploads (count, MiB and the host time waited) per frame, peak device
+/// memory and peak process memory. Before the conversation it runs the trunk alone on a plain chat turn in Japanese and in English
+/// (<c>HARU122B_TEXT_ONLY=0</c> turns that off) and writes <c>textonly.txt</c>. A pass is a run to the end with finite audio that holds speech, which is
+/// at least one second whose RMS is above -45 dBFS, and a text stream; speed is reported, not asserted. <c>HARU122B_FRAMES</c> defaults to 160.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class Haru122bRealRunTests(ITestOutputHelper output)
 {
@@ -31,7 +35,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         }
         string outDir = Environment.GetEnvironmentVariable("HARU122B_OUT") ?? Directory.GetCurrentDirectory();
         Directory.CreateDirectory(outDir);
-        int frames = int.TryParse(Environment.GetEnvironmentVariable("HARU122B_FRAMES"), out int n) ? n : 80;
+        int frames = int.TryParse(Environment.GetEnvironmentVariable("HARU122B_FRAMES"), out int n) ? n : 160;
         string card = Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
         Haru122bModel.Release release = Haru122bModel.Parse(Environment.GetEnvironmentVariable("HARU122B_RELEASE") ?? "160e");
 
@@ -52,15 +56,70 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         long minFree = backend.GetVramInfo().FreeBytes;
         output.WriteLine($"load {loadSeconds:F1} s; device {(total - minFree) / 1048576.0:F0} MiB used of {total / 1048576.0:F0} after load ({(total - freeBefore) / 1048576.0:F0} before)");
 
+        Converse(pipeline, backend, scope, input, outDir, frames, card, release.Name, loadSeconds, total, minFree,
+            Environment.GetEnvironmentVariable("HARU_REFERENCE"));
+    }
+
+    /// <summary>A control run of the released Haru-4B (the same conversation code as the 122B, no expert cache) so the two can be compared frame by frame.
+    /// Opt-in: <c>HARU4B_DIR</c> holds <c>config.json</c>, <c>tokenizer.json</c> and <c>model.safetensors</c>, <c>HARU122B_INPUT</c> the user's wav,
+    /// <c>HARU4B_BACKEND</c> is <c>cpu</c> or <c>cuda</c> (default cpu), <c>HARU4B_PRECISION</c> the precision (default native) and <c>HARU_REFERENCE</c>
+    /// an optional voice reference wav. Same outputs as the 122B run.</summary>
+    [Fact]
+    public void Control_Haru4b_RunsTheSameConversation()
+    {
+        string? dir = Environment.GetEnvironmentVariable("HARU4B_DIR"), input = Environment.GetEnvironmentVariable("HARU122B_INPUT");
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir) || string.IsNullOrEmpty(input) || !File.Exists(input))
+        {
+            Assert.False(Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1", "HARU4B_DIR or HARU122B_INPUT is not set to an existing path.");
+            return;
+        }
+        string outDir = Environment.GetEnvironmentVariable("HARU122B_OUT") ?? Directory.GetCurrentDirectory();
+        Directory.CreateDirectory(outDir);
+        int frames = int.TryParse(Environment.GetEnvironmentVariable("HARU122B_FRAMES"), out int n) ? n : 160;
+        string card = Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
+        HaruPrecision precision = HaruWeights.TryParsePrecision(Environment.GetEnvironmentVariable("HARU4B_PRECISION") ?? "", out HaruPrecision parsed)
+            ? parsed : HaruPrecision.Native;
+        bool cuda = string.Equals(Environment.GetEnvironmentVariable("HARU4B_BACKEND"), "cuda", StringComparison.OrdinalIgnoreCase);
+        using IBackend backend = cuda ? BackendFactory.CreateCuda(0) : new CpuBackend();
+        (long freeBefore, long total) = cuda ? backend.GetVramInfo() : (0L, 0L);
+        Stopwatch clock = Stopwatch.StartNew();
+        string cache = Path.Combine(outDir, $"haru4b-{precision}.gguf");
+        using HaruPipeline pipeline = HaruPipeline.Load(backend, Path.Combine(dir, "config.json"), Path.Combine(dir, "tokenizer.json"),
+            Path.Combine(dir, "model.safetensors"), precision, cache);
+        double loadSeconds = clock.Elapsed.TotalSeconds;
+        long minFree = cuda ? backend.GetVramInfo().FreeBytes : 0;
+        output.WriteLine($"load {loadSeconds:F1} s");
+        Converse(pipeline, backend, null, input, outDir, frames, card, "haru-4b-" + precision, loadSeconds, total, minFree,
+            Environment.GetEnvironmentVariable("HARU_REFERENCE"));
+    }
+
+    private void Converse(HaruPipeline pipeline, IBackend backend, Haru122bModel.ExpertCacheScope? scope, string input, string outDir, int frames, string card,
+        string releaseName, double loadSeconds, long total, long minFree, string? referencePath)
+    {
+        if (Environment.GetEnvironmentVariable("HARU122B_TEXT_ONLY") != "0")
+        {
+            StringBuilder plain = new();
+            foreach ((string name, string question) in new[] { ("ja", "朝ごはんにおすすめのものを教えてください。"), ("en", "What would you suggest for breakfast?") })
+            {
+                Stopwatch plainClock = Stopwatch.StartNew();
+                (int[] ids, string answer) = pipeline.GenerateText($"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n", 32);
+                string line = $"{name}: {plainClock.Elapsed.TotalSeconds:F1} s, {ids.Length} tokens [{string.Join(",", ids)}] {answer}";
+                output.WriteLine("text only " + line);
+                plain.AppendLine(line);
+            }
+            File.WriteAllText(Path.Combine(outDir, "textonly.txt"), plain.ToString());
+        }
+
         float[] user = ReadWav24k(input);
-        using HaruDuplexSession session = pipeline.OpenSession(new HaruDuplexOptions { Temperature = 0f, Seed = 1 });
+        using HaruDuplexSession session = pipeline.OpenSession(new HaruDuplexOptions { Temperature = 0f, Seed = 1, TopLogits = 5 });
         int frameSamples = pipeline.FrameSamples;
-        float[] prepared = HaruPipeline.PrepareReference(ReadOnlySpan<float>.Empty);
+        float[] prepared = HaruPipeline.PrepareReference(referencePath is { Length: > 0 } ? ReadWav24k(referencePath) : ReadOnlySpan<float>.Empty);
         float[] reply = new float[frames * frameSamples];
         StringBuilder text = new();
         List<double> seconds = [];
-        List<(long Hits, long Misses, long Bytes)> cache = [];
-        long hits0 = 0, misses0 = 0, bytes0 = 0;
+        List<(long Hits, long Admitted, long Bytes, long Streamed, long StreamedBytes, double WaitMs)> cache = [];
+        List<string> trace = [];
+        long hits0 = 0, admitted0 = 0, bytes0 = 0, streamed0 = 0, streamedBytes0 = 0, wait0 = 0;
         for (int i = 0; i < frames; i++)
         {
             Stopwatch frameClock = Stopwatch.StartNew();
@@ -70,9 +129,13 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
             seconds.Add(frameClock.Elapsed.TotalSeconds);
             frame.Audio.CopyTo(reply, i * frameSamples);
             text.Append(frame.Text);
-            ExpertCacheStats stats = scope!.Offload.CacheBase.Stats;
-            cache.Add((stats.Hits - hits0, stats.Misses - misses0, stats.BytesUploaded - bytes0));
-            (hits0, misses0, bytes0) = (stats.Hits, stats.Misses, stats.BytesUploaded);
+            ExpertCacheStats stats = scope?.Offload.CacheBase.Stats ?? default;
+            MoeOffloadStats where = scope?.Offload.Stats ?? default;
+            cache.Add((stats.Hits - hits0, where.Admitted - admitted0, stats.BytesUploaded - bytes0, where.StreamedExperts - streamed0,
+                where.StreamedBytes - streamedBytes0, (where.StreamedWaitTicks - wait0) * 1000.0 / Stopwatch.Frequency));
+            (hits0, admitted0, bytes0, streamed0, streamedBytes0, wait0) = (stats.Hits, where.Admitted, stats.BytesUploaded, where.StreamedExperts,
+                where.StreamedBytes, where.StreamedWaitTicks);
+            trace.Add($"{i}: token {frame.Token} pad {frame.PadLogit:F2} eop {frame.EopLogit:F2} input RMS {FrameRms(user, (i - 1) * frameSamples, frameSamples):F4}, embedding RMS token {frame.TokenEmbeddingRms:F3} model stream {frame.ModelStreamRms:F3} user stream {frame.UserStreamRms:F3}, top [{string.Join(" ", frame.TopLogits.Select(static t => $"{t.Token}:{t.Logit:F2}"))}]");
             minFree = Math.Min(minFree, backend.GetVramInfo().FreeBytes);
             if (frame.Done)
             {
@@ -83,13 +146,19 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         Array.Sort(sorted);
         double median = sorted[sorted.Length / 2], p99 = sorted[(int)((sorted.Length - 1) * 0.99)], max = sorted[^1], budget = 1.0 / 7.5;
         int over = sorted.Count(s => s > budget);
-        long totalHits = cache.Sum(static c => c.Hits), totalMisses = cache.Sum(static c => c.Misses), totalBytes = cache.Sum(static c => c.Bytes);
-        double hitRate = totalHits + totalMisses == 0 ? 0 : (double)totalHits / (totalHits + totalMisses);
+        long totalHits = cache.Sum(static c => c.Hits), totalAdmitted = cache.Sum(static c => c.Admitted), totalBytes = cache.Sum(static c => c.Bytes);
+        long totalStreamed = cache.Sum(static c => c.Streamed), totalStreamedBytes = cache.Sum(static c => c.StreamedBytes);
+        double totalWaitMs = cache.Sum(static c => c.WaitMs);
+        double hitRate = totalHits + totalStreamed == 0 ? 0 : (double)totalHits / (totalHits + totalStreamed);
         long peakRam = Process.GetCurrentProcess().PeakWorkingSet64;
         output.WriteLine($"{seconds.Count} frames: median {median * 1000:F0} ms, p99 {p99 * 1000:F0} ms, max {max * 1000:F0} ms, {over} over the {budget * 1000:F0} ms frame");
         output.WriteLine($"first frame {seconds[0] * 1000:F0} ms; stages: {session.Stages.Describe(budget)}");
-        output.WriteLine($"expert cache: {totalMisses} uploads, {totalHits} hits (hit rate {hitRate:P1}), {totalBytes / 1048576.0:F0} MiB uploaded, "
-            + $"{(seconds.Count > 1 ? totalBytes / 1048576.0 / (seconds.Count - 1) : 0):F1} MiB per frame");
+        output.WriteLine($"expert cache: {totalHits} hits, {totalStreamed} misses served from a per-call upload (hit rate {hitRate:P1}; {totalStreamedBytes / 1048576.0:F0} MiB, "
+            + $"{totalWaitMs:F0} ms of host time waiting), {totalAdmitted} experts admitted ({totalBytes / 1048576.0:F0} MiB uploaded into the cache)");
+        (double sound, double rms, double peak, int firstFrame) = Speech(reply.AsSpan(0, seconds.Count * frameSamples), frameSamples);
+        output.WriteLine($"reply: {sound:F2} s above -45 dBFS in 1 s windows, first frame with sound {(firstFrame < 0 ? "none" : firstFrame.ToString())}, "
+            + $"RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS, peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS");
+        output.WriteLine("frames: " + Environment.NewLine + string.Join(Environment.NewLine, trace.Take(24)));
         output.WriteLine($"peak device {(total - minFree) / 1048576.0:F0} MiB of {total / 1048576.0:F0}; peak process working set {peakRam / 1048576.0:F0} MiB (mapped file pages count)");
         output.WriteLine($"text: {text}");
 
@@ -97,16 +166,77 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         File.WriteAllText(Path.Combine(outDir, "text.txt"), text.ToString());
         File.WriteAllText(Path.Combine(outDir, "run.json"), System.Text.Json.JsonSerializer.Serialize(new
         {
-            release = release.Name, loadSeconds, frames = seconds.Count, medianMs = median * 1000, p99Ms = p99 * 1000, maxMs = max * 1000, framesOverBudget = over,
-            firstFrameMs = seconds[0] * 1000, uploads = totalMisses, hits = totalHits, hitRate, uploadedMiB = totalBytes / 1048576.0,
+            release = releaseName, loadSeconds, frames = seconds.Count, medianMs = median * 1000, p99Ms = p99 * 1000, maxMs = max * 1000, framesOverBudget = over,
+            firstFrameMs = seconds[0] * 1000, hits = totalHits, streamedMisses = totalStreamed, streamedMiB = totalStreamedBytes / 1048576.0,
+            streamedWaitMs = totalWaitMs, admitted = totalAdmitted, hitRate, admittedMiB = totalBytes / 1048576.0,
+            secondsAboveMinus45 = sound, replyRmsDbfs = 20 * Math.Log10(Math.Max(rms, 1e-9)), replyPeakDbfs = 20 * Math.Log10(Math.Max(peak, 1e-9)),
+            firstFrameWithSound = firstFrame, frameTrace = trace,
             peakDeviceMiB = (total - minFree) / 1048576.0, totalDeviceMiB = total / 1048576.0, peakWorkingSetMiB = peakRam / 1048576.0,
-            perFrameMs = seconds.Select(static s => s * 1000), perFrameUploads = cache.Select(static c => c.Misses), perFrameHits = cache.Select(static c => c.Hits),
+            perFrameMs = seconds.Select(static s => s * 1000), perFrameStreamedMisses = cache.Select(static c => c.Streamed), perFrameStreamedMiB = cache.Select(static c => c.StreamedBytes / 1048576.0),
+            perFrameWaitMs = cache.Select(static c => c.WaitMs), perFrameAdmitted = cache.Select(static c => c.Admitted), perFrameHits = cache.Select(static c => c.Hits),
         }));
 
         Assert.All(reply, static v => Assert.True(float.IsFinite(v), "the reply holds a NaN or infinity"));
-        Assert.True(reply.Max(MathF.Abs) > 1e-4f, "the reply is silent");
-        Assert.True(totalMisses + totalHits > 0, "the expert cache was never asked for an expert");
+        Assert.True(scope is null || totalStreamed + totalHits > 0, "the expert cache was never asked for an expert");
+        Assert.True(sound >= 1.0, $"the reply holds no speech: {sound:F2} s above -45 dBFS (peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS, RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS)");
         Assert.False(string.IsNullOrWhiteSpace(text.ToString()), "the text stream is empty");
+    }
+
+    /// <summary>The seconds of the reply that sit in one-second windows (8 frames, sliding by a frame) whose RMS is above -45 dBFS, the whole reply's
+    /// RMS and peak, and the first frame whose window is above that level (-1 for none).</summary>
+    private static (double Seconds, double Rms, double Peak, int FirstFrame) Speech(ReadOnlySpan<float> reply, int frameSamples)
+    {
+        int frames = reply.Length / frameSamples, window = 8;
+        double[] energy = new double[frames];
+        double total = 0, peak = 0;
+        for (int f = 0; f < frames; f++)
+        {
+            foreach (float v in reply.Slice(f * frameSamples, frameSamples))
+            {
+                energy[f] += (double)v * v;
+                peak = Math.Max(peak, Math.Abs(v));
+            }
+            total += energy[f];
+        }
+        double limit = Math.Pow(10, -45 / 10.0) * frameSamples;
+        bool[] loud = new bool[frames];
+        int first = -1;
+        for (int f = 0; f + window <= frames; f++)
+        {
+            double sum = 0;
+            for (int k = 0; k < window; k++)
+            {
+                sum += energy[f + k];
+            }
+            if (sum / window > limit)
+            {
+                if (first < 0)
+                {
+                    first = f;
+                }
+                for (int k = 0; k < window; k++)
+                {
+                    loud[f + k] = true;
+                }
+            }
+        }
+        double seconds = loud.Count(static l => l) * (double)frameSamples / 24000;
+        return (seconds, Math.Sqrt(total / Math.Max(1, reply.Length)), peak, first);
+    }
+
+    private static double FrameRms(float[] user, int start, int length)
+    {
+        if (start < 0 || start >= user.Length)
+        {
+            return 0;
+        }
+        double sum = 0;
+        int n = Math.Min(length, user.Length - start);
+        for (int i = 0; i < n; i++)
+        {
+            sum += (double)user[start + i] * user[start + i];
+        }
+        return Math.Sqrt(sum / length);
     }
 
     private static float[] Slice(float[] user, int start, int length)

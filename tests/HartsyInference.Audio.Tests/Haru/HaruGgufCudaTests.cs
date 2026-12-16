@@ -48,7 +48,15 @@ public sealed class HaruGgufCudaTests(ITestOutputHelper output)
                 long budget = cache == Cache.HoldsEveryExpert ? 1L << 30 : 2 * perExpert * config.Lm.NumLayers;
                 offload = ExpertOffloadSetup.AttachDeviceOnly(backend, lm.Trunk, budget, "[HaruGgufCudaTests]");
             }
-            (float hidden, float logits, _) = HaruReferenceModel.CompareLanguageModel(lm, config, backend, Fixture("haru_moe_tiny_expected.safetensors"));
+            // A small cache swaps an expert out only for one routed often enough to outscore it (MoeExpertOffload.AdmitMinScore), which one forward
+            // never reaches; the same prompt run again and again does, and each pass is checked against the reference.
+            int passes = cache == Cache.None ? 1 : 16;
+            float hidden = 0f, logits = 0f;
+            for (int pass = 0; pass < passes; pass++)
+            {
+                (hidden, logits, _) = HaruReferenceModel.CompareLanguageModel(lm, config, backend, Fixture("haru_moe_tiny_expected.safetensors"));
+                Assert.True(hidden < Tolerance && logits < Tolerance, $"{cache}, pass {pass}: hidden {hidden:E3}, logits {logits:E3}");
+            }
             return (hidden, logits, offload?.CacheBase.Stats, offload?.Stats);
         }
         finally
@@ -78,11 +86,13 @@ public sealed class HaruGgufCudaTests(ITestOutputHelper output)
         AssertAsCloseAsTheResidentRun("cache holds two per layer, hidden", hidden, hiddenTwo);
         AssertAsCloseAsTheResidentRun("cache holds two per layer, logits", logits, logitsTwo);
         Assert.True(two.Value.Evictions > 0, "a cache smaller than the routed set must evict");
-        Assert.True(two.Value.Misses > all.Value.Misses, "an evicted expert routed again is uploaded again, so a smaller cache misses more");
+        Assert.True(whereTwo!.Value.StreamedExperts > whereAll!.Value.StreamedExperts,
+            "an expert the cache does not hold is served from a per-call upload, so a smaller cache misses more");
+        Assert.True(whereTwo.Value.StreamedBytes > 0, "every per-call upload is counted in bytes");
     }
 
     private void Report(string label, float hidden, float logits, ExpertCacheStats cache, MoeOffloadStats where) =>
-        output.WriteLine($"{label}: hidden {hidden:E3}, logits {logits:E3}; uploads {cache.Misses} experts / {cache.BytesUploaded} bytes, hits {cache.Hits}, "
-            + $"evictions {cache.Evictions}, resident {cache.ResidentExperts} experts / {cache.ResidentBytes} bytes; rows resident {where.ResidentRows}, "
+        output.WriteLine($"{label}: hidden {hidden:E3}, logits {logits:E3}; admitted {where.Admitted} experts / {cache.BytesUploaded} bytes, hits {cache.Hits}, "
+            + $"evictions {cache.Evictions}, per-call uploads {where.StreamedExperts} experts / {where.StreamedBytes} bytes / {where.StreamedWaitTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ms waited, resident {cache.ResidentExperts} experts / {cache.ResidentBytes} bytes; rows resident {where.ResidentRows}, "
             + $"streamed {where.StreamedRows}, host {where.HostRows}, admitted {where.Admitted}");
 }

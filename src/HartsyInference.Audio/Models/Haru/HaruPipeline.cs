@@ -173,6 +173,58 @@ public sealed class HaruPipeline : IDisposable
     /// <summary>A voice reference (mono, 24 kHz) as the model is prompted with it: silence trimmed, the last three minutes kept.</summary>
     public static float[] PrepareReference(ReadOnlySpan<float> pcm24k) => HaruAudio.PrepareReference(pcm24k, 24000);
 
+    /// <summary>A diagnostic that runs the language model alone: <paramref name="prompt"/> as a plain chat turn (the special literals parsed, no audio
+    /// on either stream), then up to <paramref name="maxTokens"/> tokens taken greedily from the full vocabulary, stopping at the turn's end. It
+    /// shows whether the trunk, its weights and its tokenizer work before any speech is involved. Not while a conversation is open.</summary>
+    /// <returns>The generated tokens and their text.</returns>
+    public (int[] Tokens, string Text) GenerateText(string prompt, int maxTokens)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(prompt);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Interlocked.CompareExchange(ref _active, 1, 0) != 0)
+        {
+            throw new InvalidOperationException("A Haru conversation is already open on this model; dispose it first.");
+        }
+        try
+        {
+            _lm.Reset();
+            int[] ids = _text.Encode(prompt);
+            if (ids.Length + maxTokens + 1 > _lm.Capacity)
+            {
+                throw new ArgumentException($"The prompt and {maxTokens} tokens do not fit the {_lm.Capacity} positions this model was loaded for.", nameof(prompt));
+            }
+            int turnEnd = _text.Encode(HaruTokenizer.TurnEndLiteral) is [int single] ? single : -1;
+            List<int> tokens = [];
+            int[] next = ids;
+            for (int step = 0; step <= maxTokens; step++)
+            {
+                using Tensor embeds = _lm.Embed(_backend, next, [], [], [], []);
+                using Tensor hidden = _lm.Forward(_backend, embeds, next.Length);
+                using Tensor logits = _lm.Logits(_backend, hidden, 1);
+                ReadOnlySpan<float> row = logits.AsReadOnlySpan<float>()[.._lm.VocabSize];
+                int best = 0;
+                for (int t = 1; t < row.Length; t++)
+                {
+                    if (row[t] > row[best])
+                    {
+                        best = t;
+                    }
+                }
+                if (step == maxTokens || best == turnEnd)
+                {
+                    break;
+                }
+                tokens.Add(best);
+                next = [best];
+            }
+            return ([.. tokens], _text.Decode(tokens));
+        }
+        finally
+        {
+            Volatile.Write(ref _active, 0);
+        }
+    }
+
     /// <summary>Starts a conversation. Only one may be open: dispose the session before opening the next.</summary>
     public HaruDuplexSession OpenSession(HaruDuplexOptions options) => OpenSession(options, null);
 
