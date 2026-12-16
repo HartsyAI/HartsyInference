@@ -65,8 +65,8 @@ public static class BailingMoeV2CheckpointMapper
                 FlattenRows(work, stem + ".weight_s_rel", sRel);             // [E, out, g]     → [E·out, g]
             if (work.TryGetValue(stem + ".weight_s_channel", out Tensor? sChannel) && sChannel.Shape.Rank == 2)
                 work[stem + ".weight_s_channel"] = sChannel.Reshape(new TensorShape(sChannel.Shape[0] * sChannel.Shape[1]));   // [E, out] → [E·out]
-            if (work.TryGetValue(stem + ".weight_scale", out Tensor? scale) && scale.Shape.Rank == 3)
-                FlattenRows(work, stem + ".weight_scale", scale);            // [E, out, 1]     → [E·out, 1]
+            if (work.TryGetValue(stem + ".weight_scale", out Tensor? scale) && scale.Shape.Rank is 2 or 3)
+                FlattenRows(work, stem + ".weight_scale", scale);            // [E, out(, 1)]   → [E·out, 1]
         }
 
         // 3. Decode the W4A8 layers to their int8 grid, then move the int8 tensorwise companions onto their weights.

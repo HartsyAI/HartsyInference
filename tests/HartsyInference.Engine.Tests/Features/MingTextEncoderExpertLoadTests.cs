@@ -78,8 +78,9 @@ public sealed class MingTextEncoderExpertLoadTests
         };
     }
 
-    /// <summary>An int8 tensorwise expert checkpoint: rank-3 <c>[E, out, in]</c> stacks with one F32 scale per stack row.</summary>
-    private static Dictionary<string, Tensor> Int8Checkpoint()
+    /// <summary>An int8 tensorwise expert checkpoint: rank-3 <c>[E, out, in]</c> stacks with one F32 scale per stack row, stored as
+    /// <c>[E, out, 1]</c> (the published files) or, with <paramref name="rank2Scale"/>, as <c>[E, out]</c>.</summary>
+    private static Dictionary<string, Tensor> Int8Checkpoint(bool rank2Scale = false)
     {
         const string p = "thinker.layers.0.mlp.experts";
         Dictionary<string, Tensor> s = Base();
@@ -89,7 +90,8 @@ public sealed class MingTextEncoderExpertLoadTests
             for (int r = 0; r < 2 * Inter; r++)
                 for (int c = 0; c < Hidden; c++) gu[(e * 2 * Inter + r) * Hidden + c] = Int8Value(e, r, c);
         s[$"{p}.gate_up_proj.weight"] = gateUp;
-        s[$"{p}.gate_up_proj.weight_scale"] = F32(new TensorShape(Experts, 2 * Inter, 1), i => RowScale((int)(i / (2 * Inter)), (int)(i % (2 * Inter))));
+        s[$"{p}.gate_up_proj.weight_scale"] = F32(rank2Scale ? new TensorShape(Experts, 2 * Inter) : new TensorShape(Experts, 2 * Inter, 1),
+            i => RowScale((int)(i / (2 * Inter)), (int)(i % (2 * Inter))));
         s[$"{p}.gate_up_proj.comfy_quant"] = Descriptor("{\"format\":\"int8_tensorwise\"}");
 
         Tensor down = new(new TensorShape(Experts, Hidden, Inter), DType.I8);
@@ -98,7 +100,8 @@ public sealed class MingTextEncoderExpertLoadTests
             for (int r = 0; r < Hidden; r++)
                 for (int c = 0; c < Inter; c++) dv[(e * Hidden + r) * Inter + c] = Int8Value(e, r, c);
         s[$"{p}.down_proj.weight"] = down;
-        s[$"{p}.down_proj.weight_scale"] = F32(new TensorShape(Experts, Hidden, 1), i => RowScale((int)(i / Hidden), (int)(i % Hidden)));
+        s[$"{p}.down_proj.weight_scale"] = F32(rank2Scale ? new TensorShape(Experts, Hidden) : new TensorShape(Experts, Hidden, 1),
+            i => RowScale((int)(i / Hidden), (int)(i % Hidden)));
         s[$"{p}.down_proj.comfy_quant"] = Descriptor("{\"format\":\"int8_tensorwise\"}");
         return s;
     }
@@ -147,10 +150,12 @@ public sealed class MingTextEncoderExpertLoadTests
         }
     }
 
-    [Fact]
-    public void Int8ExpertStacksLoadThroughTheLingOpenOptionsWithEachExpertsRowScales()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Int8ExpertStacksLoadThroughTheLingOpenOptionsWithEachExpertsRowScales(bool rank2Scale)
     {
-        WithFile(Int8Checkpoint(), path =>
+        WithFile(Int8Checkpoint(rank2Scale), path =>
         {
             using CheckpointSource source = CheckpointSource.Open(path, MingTextEncoder.OpenOptions);
             List<Tensor> allocated = [];
@@ -245,6 +250,49 @@ public sealed class MingTextEncoderExpertLoadTests
             Assert.Contains("only rank-2 int8_tensorwise Linear weights are supported", error.Message);
         });
     }
+
+    [Theory]
+    [InlineData("connector.layers.0.mlp.up_proj.scale_weight")]
+    [InlineData("connector.layers.0.mlp.up_proj.input_scale")]
+    [InlineData("connector.layers.0.mlp.up_proj.weight_s_rel")]
+    [InlineData("proj_in.weight_scale")]
+    [InlineData("proj_out.scale_weight")]
+    [InlineData("proj_directvlm.1.comfy_quant")]
+    public void ACompanionNothingAppliesOnTheConnectorOrAProjectorIsRefusedByName(string companion)
+    {
+        Dictionary<string, Tensor> s = ConnectorAndProjectors();
+        s[companion] = F32(new TensorShape(1), _ => 1f);
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingTextEncoder.ConnectorWeights(s));
+
+        Assert.Contains($"'{companion}'", error.Message);
+    }
+
+    [Fact]
+    public void AnInt8ConnectorLayerTakesItsScaleAndTensorsThatAreNotLoadedAreIgnored()
+    {
+        Dictionary<string, Tensor> s = ConnectorAndProjectors();
+        s["vision.blocks.0.weight_scale"] = F32(new TensorShape(1), _ => 1f);
+        s["linear_proj.0.weight_scale"] = F32(new TensorShape(1), _ => 1f);
+
+        Dictionary<string, Tensor> connector = MingTextEncoder.ConnectorWeights(s);
+
+        Assert.Equal(["connector.layers.0.mlp.down_proj.weight", "connector.layers.0.mlp.up_proj.weight"], connector.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal([0.5f, 0.25f], connector["connector.layers.0.mlp.down_proj.weight"].QuantInfo!.RowScale!.AsSpan<float>().ToArray());
+    }
+
+    /// <summary>One int8 and one plain connector layer, and plain projectors, under the names the Comfy-Org files use.</summary>
+    private static Dictionary<string, Tensor> ConnectorAndProjectors() => new(StringComparer.Ordinal)
+    {
+        ["connector.layers.0.mlp.down_proj.weight"] = new Tensor(new TensorShape(2, 4), DType.I8),
+        ["connector.layers.0.mlp.down_proj.weight_scale"] = F32(new TensorShape(2, 1), i => i == 0 ? 0.5f : 0.25f),
+        ["connector.layers.0.mlp.down_proj.comfy_quant"] = Descriptor("{\"format\":\"int8_tensorwise\"}"),
+        ["connector.layers.0.mlp.up_proj.weight"] = F32(new TensorShape(2, 4), _ => 1f),
+        ["proj_in.weight"] = F32(new TensorShape(2, 4), _ => 1f),
+        ["proj_out.weight"] = F32(new TensorShape(2, 4), _ => 1f),
+        ["proj_directvlm.1.weight"] = F32(new TensorShape(2, 4), _ => 1f),
+        ["query_tokens"] = F32(new TensorShape(2, 4), _ => 1f),
+    };
 
     [Fact]
     public void GenericOpenStillRefusesTheExpertStacksItWouldFold()
