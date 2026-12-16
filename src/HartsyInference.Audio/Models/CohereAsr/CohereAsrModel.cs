@@ -70,17 +70,19 @@ public sealed class CohereAsrModel : IDisposable
 
         SafeTensorsLoader loader = new();
         CohereAsrEncoder? encoder = null;
+        CohereAsrDecoder? decoder = null;
         try
         {
             loader.Load(weightsPath);
             Dictionary<string, Tensor> weights = loader.GetAllTensors();
             encoder = new CohereAsrEncoder(config, weights);
-            CohereAsrDecoder decoder = new(config, weights);
+            decoder = new CohereAsrDecoder(config, weights);
             CohereAsrTokenizer tokenizer = CohereAsrTokenizer.FromFile(tokenizerPath, config.DecoderStartTokenId);
             return new CohereAsrModel(config, loader, encoder, decoder, tokenizer);
         }
         catch
         {
+            decoder?.Dispose();
             encoder?.Dispose();
             loader.Dispose();
             throw;
