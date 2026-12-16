@@ -773,13 +773,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <param name="imageTokenId">The image placeholder id whose rows <paramref name="imageRows"/> replaces, or -1 for a text-only call.</param>
     /// <param name="imageRows">The image feature rows, <c>[placeholders, hidden]</c> host F32, in placeholder order.</param>
     /// <param name="positions">Axis-major M-RoPE positions of the new rows, <c>[3 · ids.Length]</c>; null for text positions.</param>
+    /// <param name="cancel">Checked before the call and between its passes (on both stages of a pipelined prefill). A cancel before the first
+    /// pass leaves the state as it was; one after a pass faults the state (its rows are part of the call), so the caller starts the next
+    /// request on a fresh one.</param>
     internal float[] Advance(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null,
-        int[]? positions = null)
+        int[]? positions = null, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(st);
         ArgumentNullException.ThrowIfNull(ids);
         st.ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         if (st.Faulted)
             throw new InvalidOperationException("The decode state is faulted: a previous call failed partway through. Start a new state.");
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
@@ -814,7 +818,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
         // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
         if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
-            return AdvancePipelined(st, ids, size, boundary);
+            return AdvancePipelined(st, ids, size, boundary, cancel);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -825,6 +829,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int imageRowsTaken = 0;
         for (int at = 0; at < ids.Length; at += size)
         {
+            if (at > 0) ThrowIfCancelledBetweenPasses(st, cancel);
+            PassHookForTest?.Invoke(at / size, 0);
             int count = Math.Min(size, ids.Length - at);
             int[] chunk = ids[at..(at + count)];
             List<float[]>? part = streams is null ? null : [];
@@ -863,19 +869,38 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Calls of <see cref="AdvancePass"/> since the model was built, one-token steps included; tests read it.</summary>
     internal long AdvancePasses { get; private set; }
 
+    /// <summary>Test hook: called with the pass index and the stage (0 for a serial pass or the first stage, 1 for the second stage's thread)
+    /// as each pass of a many-pass <see cref="Advance"/> starts.</summary>
+    internal Action<int, int>? PassHookForTest { get; set; }
+
+    /// <summary>Stops a many-pass call at a pass boundary when <paramref name="cancel"/> is set. The rows of the passes already run are in
+    /// the state but the call's are not all there, so the state is faulted and the caller starts over on a fresh one.</summary>
+    private static void ThrowIfCancelledBetweenPasses(Qwen4DecodeState st, CancellationToken cancel)
+    {
+        if (!cancel.IsCancellationRequested) return;
+        st.Faulted = true;
+        cancel.ThrowIfCancellationRequested();
+    }
+
     /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
     /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
     /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit. The hand-off is the
     /// stream read back from the first stage, as at any stage boundary.</summary>
-    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary)
+    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary, CancellationToken cancel)
     {
         float[] hidden = new float[checked(ids.Length * _d)];
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
+        // Text rows at their row index, as AdvancePass sets it for a text pass.
+        _ropeDelta = 0;
         Task? second = null;
         try
         {
             for (int at = 0; at < ids.Length; at += size)
             {
+                // The catch below joins a running second stage and faults the state.
+                if (at > 0) cancel.ThrowIfCancellationRequested();
+                int pass = at / size;
+                PassHookForTest?.Invoke(pass, 0);
                 int count = Math.Min(size, ids.Length - at), offset = at, start = st.Length;
                 int[] part = ids[at..(at + count)];
                 st.Ids.AddRange(part);
@@ -896,6 +921,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 second?.GetAwaiter().GetResult();
                 second = Task.Run(() =>
                 {
+                    // A cancelled call stops here too; the state is faulted either way, so the stage need not finish the pass.
+                    cancel.ThrowIfCancellationRequested();
+                    PassHookForTest?.Invoke(pass, 1);
                     try
                     {
                         Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
@@ -1132,7 +1160,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Runs <paramref name="ids"/> on top of <paramref name="st"/> as <see cref="Advance"/> does and returns the next-token logits of
     /// the last row, <c>[vocab]</c>. A one-token step multiplies lm_head on the device rows it ends with, so only the logits are read
     /// back; the values are those of <see cref="Project"/> over the hidden row.</summary>
-    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids)
+    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 1)
@@ -1140,14 +1168,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             _logitsOut = true;
             try
             {
-                return Advance(st, ids, null);
+                return Advance(st, ids, null, cancel: cancel);
             }
             finally
             {
                 _logitsOut = false;
             }
         }
-        float[] hidden = Advance(st, ids, null);
+        float[] hidden = Advance(st, ids, null, cancel: cancel);
         return Project(hidden.AsSpan((ids.Length - 1) * _d, _d).ToArray(), 1);
     }
 

@@ -41,4 +41,12 @@ public interface ISsmModel : IDisposable
 
     /// <summary>Runs the stack over <paramref name="ids"/> — the NEW tokens since the last call — advancing each layer's carried recurrent state, and returns the next-token logits (last position); true O(1)-per-decode-step since the state itself is the fixed-size summary, unlike a transformer's growing KV cache.</summary>
     float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids);
+
+    /// <summary><see cref="ForwardLastLogits(IBackend, IReadOnlyList{int})"/> that a model running a long prompt in passes may stop between them
+    /// when <paramref name="cancel"/> is set (Qwen4); the default checks it once, before the call.</summary>
+    float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        return ForwardLastLogits(backend, ids);
+    }
 }
