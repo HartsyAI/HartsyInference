@@ -197,9 +197,16 @@ were checked.
 
 | Song | plan, score and music tokens | text | flow stage | decoder | all stages |
 |---|---|---|---|---|---|
-@@PERF@@
+| folk with vocals, 59 s, windows | 32.6 s | 1.4 s | 15.0 s | 12.6 s | 61.6 s |
+| the same with `--whole-song` | 33.9 s | 0.8 s | 9.6 s | 17.1 s | 61.4 s |
+| the same with `--cot full`, 60 s | 44.0 s | 0.7 s | 14.6 s | 13.3 s | 72.6 s |
+| folk, length chosen by the model, 140 s | 65.0 s | 2.5 s | 34.1 s | 29.0 s | 130.6 s |
 
-The card peaked at 4.7 to 4.8 GiB in use, of which about 0.95 GiB was there before the run. @@HOST@@ The official app v0.2.2 made
+Other programs used the PC during these runs; the same song took up to 14 s longer in others. The first song after a pause took 108 to 129 s, with
+every stage slower, most likely because the 6.9 GB file had to come from the disk.
+
+The card peaked at 4.6 to 4.7 GiB in use, 0.9 GiB of it before the run. The process used 3.2 GiB of working set and 6.2 GiB of private memory; on
+Windows the private figure includes the card memory. The official app v0.2.2 made
 a 59 s song in 54.7 s in windows and in 57.5 s in one piece on the same card, as a warm server whose stages overlap, with its language model in
 INT8 on vLLM and its own music tokens.
 
