@@ -30,7 +30,7 @@ public sealed class SamplingLogTests
     [Theory]
     [InlineData(true, "temperature=1 top_p=0.95 top_k=20 min_p=off repetition_penalty=off seed=0")]
     [InlineData(false, "temperature=0.7 top_p=0.8 top_k=20 min_p=off repetition_penalty=off seed=0")]
-    [InlineData(null, "temperature=0.7 top_p=0.8 top_k=20 min_p=off repetition_penalty=off seed=0")]
+    [InlineData(null, "temperature=1 top_p=0.95 top_k=20 min_p=off repetition_penalty=off seed=0")]
     public void Qwen4_UnsetSampling_LogsTheEffectiveValues(bool? thinking, string expected)
     {
         foreach (string architecture in new[] { SsmLanguageModel.Qwen4GgufArchitecture, Qwen4TextModel.ModelType })

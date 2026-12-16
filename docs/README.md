@@ -24,11 +24,12 @@ git preserves removed history.
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |
+| Packed INT8 Qwen3-VL decode with a LoRA adjunct: a false alarm (each side decoded its own argmax), closed | [Research/QWEN3VL_INT8_LORA_DECODE.md](Research/QWEN3VL_INT8_LORA_DECODE.md) |
 | Hunyuan3D-2.1 shape model: source spike, MoE and reuse map, licence | [Research/HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md](Research/HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md) |
 | Hunyuan3D shape models: pins, licence terms, upstream-to-C# stage map, findings | [Research/HUNYUAN3D_ARCHITECTURE.md](Research/HUNYUAN3D_ARCHITECTURE.md) |
 | Hunyuan3D Paint (texturing): pins, hashes, licence, 2.5D UNet, renderer and bake, reuse map | [Research/HUNYUAN3D_PAINT_ARCHITECTURE.md](Research/HUNYUAN3D_PAINT_ARCHITECTURE.md) |
 | Hunyuan3D Part (P3-SAM segmentation, X-Part decomposition): pins, weights, licence, reuse map | [Research/HUNYUAN3D_PART_ARCHITECTURE.md](Research/HUNYUAN3D_PART_ARCHITECTURE.md) |
-| FLUX.3 Image Klein: architecture, gap analysis against BFL code, licence and gating, file sizes, plan | [Research/FLUX3_KLEIN_ARCHITECTURE.md](Research/FLUX3_KLEIN_ARCHITECTURE.md) |
+| FLUX.3 Image Klein: architecture, gap analysis against BFL code, licence and gating, file sizes, real-weight results | [Research/FLUX3_KLEIN_ARCHITECTURE.md](Research/FLUX3_KLEIN_ARCHITECTURE.md) |
 | Haru-4B (full-duplex speech-to-speech): pins, constants, frame loop, codec key map, reuse map, evidence | [Research/HARU_ARCHITECTURE.md](Research/HARU_ARCHITECTURE.md) |
 | Bernini-R (ByteDance, Wan 2.1 1.3B and Wan 2.2 A14B fine-tunes): pins, what differs from plain Wan, guidance modes, memory | [Research/BERNINI_R_ARCHITECTURE.md](Research/BERNINI_R_ARCHITECTURE.md) |
 | Duo v1 weights (inclusionAI): pins and hashes, distributed-checkpoint format, qkv and fc1 layout traps, merge numerics, AdaLN tables, licence terms | [Research/DUO_V1_WEIGHTS.md](Research/DUO_V1_WEIGHTS.md) |

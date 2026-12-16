@@ -32,12 +32,21 @@ public sealed class Qwen4GatedResidualCudaTests
     [CudaFact]
     public void Read_EightRowsWithoutInject() => AssertRead(8, false, Dim, Rank, fused: true);
 
-    // More rows than the fused kernels hold, and a group width that is not a multiple of 4: the composed path.
+    // More rows than the fused kernels hold (the many-row passes around the library GEMMs), and a group width that is not a multiple
+    // of 4 (the composed path).
     [CudaFact]
     public void Read_ComposedFallbacks()
     {
         AssertRead(9, true, Dim, Rank, fused: false);
         AssertRead(2, true, 37, 9, fused: false);
+    }
+
+    // A prefill pass's worth of rows: the many-row passes, held to the composed tolerance (the same library GEMMs).
+    [CudaFact]
+    public void Read_ManyRows()
+    {
+        AssertRead(300, true, Dim, Rank, fused: false);
+        AssertRead(130, false, Dim, Rank, fused: false);
     }
 
     [CudaFact]

@@ -70,6 +70,7 @@ public sealed partial class TextService
     /// <summary>Answers the last user message about its images on the slot's MOSS-VL model, streaming the reply.</summary>
     private static GenOutcome RunMossVl(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
+        RequireNoStopStrings(request, "MOSS-VL");
         if (request.ForcedTokenIds is not null || request.ReturnTokenScores)
             throw new HartsyInferenceException("Teacher forcing and token scores are not served for MOSS-VL.");
         TextMessage? media = LastUserMedia(request);
@@ -84,7 +85,7 @@ public sealed partial class TextService
         if (images.Count == 0 && video.Count == 0)
             throw new HartsyInferenceException(
                 "MOSS-VL-Realtime answers about images and video: attach an image (CLI: --image) or a video (CLI: --video) to the user message.");
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         // The model answers one user turn about its media; a system prompt and earlier turns are not replayed into the prompt.
         if (request.Messages.Count > 1 && slot.LoggedSettingMismatches.Add("MossVlHistory"))
             Logs.Info("[TextService] MOSS-VL answers only the last user message and its media; the system prompt and earlier turns are not used.");

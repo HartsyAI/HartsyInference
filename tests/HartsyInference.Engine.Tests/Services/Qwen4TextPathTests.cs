@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
@@ -13,6 +14,7 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.Engine.Tests.Qwen4;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Ssm;
@@ -428,6 +430,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         ];
 
         Assert.Equal([0L, 100L, 0L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100));
+        // The Gated DeltaNet layers hold the conversation marks; the attention layers their caches, not both.
+        Assert.Equal([7L, 100L, 7L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100, 7));
     }
 
     /// <summary>A qwen4exp-shaped demand: dense and routed-expert bytes, a layer count, and the split-offload capability the reader sets.</summary>
@@ -580,6 +584,207 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PrefillMilliseconds > 0, "the SSM route reported no prefill time, so the CLI and the API cannot report a speed");
     }
 
+    /// <summary>A second turn whose prompt starts with the first turn's prefills only its new tokens: the usage reports the rest as cached, and
+    /// its greedy reply is a fresh engine's reply to the same second turn (the token-level equality of the reused state is LLM.Tests'
+    /// Qwen4PrefixReuseTests, to the bit).</summary>
+    [Qwen4TinyFact]
+    public async Task SecondTurn_ReusesTheFirstTurnsPrefix()
+    {
+        string path = WriteTokenizedTiny();
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest first = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 3,
+        };
+        using InferenceEngine engine = new("cpu");
+        TextResult one = await engine.Text.GenerateAsync(spec, first);
+        Assert.Equal(0, one.CachedPromptTokens);
+        TextRequest second = first with
+        {
+            Messages = [.. first.Messages, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
+                new TextMessage { Role = TextRole.User, Content = "and then?" }],
+        };
+        TextResult two = await engine.Text.GenerateAsync(spec, second);
+        Assert.True(two.CachedPromptTokens >= one.PromptTokens - 16,
+            $"the second turn reused {two.CachedPromptTokens} of the first prompt's {one.PromptTokens} tokens");
+        Assert.True(two.CachedPromptTokens < two.PromptTokens);
+
+        using InferenceEngine freshEngine = new("cpu");
+        TextResult fresh = await freshEngine.Text.GenerateAsync(spec, second);
+        Assert.Equal(0, fresh.CachedPromptTokens);
+        Assert.Equal(fresh.Text, two.Text);
+        Assert.Equal(fresh.CompletionTokens, two.CompletionTokens);
+    }
+
+    /// <summary>A chat of <paramref name="turns"/>: user turns with a fixed assistant reply between them (the tiny trunk's own replies decode to
+    /// no text), greedy, three reply tokens.</summary>
+    private static TextRequest Chat(string device, params string[] turns)
+    {
+        List<TextMessage> messages = [];
+        for (int i = 0; i < turns.Length; i++)
+        {
+            if (i > 0) messages.Add(new TextMessage { Role = TextRole.Assistant, Content = $"reply {i}" });
+            messages.Add(new TextMessage { Role = TextRole.User, Content = turns[i] });
+        }
+        return new TextRequest { Messages = messages, Device = device, Temperature = 0, MaxTokens = 3 };
+    }
+
+    /// <summary>The follow-up cases on one engine, each against what it may reuse: an appended turn and a tool-style round (a later turn that
+    /// replaces the last reply) reuse the conversation; a regenerated reply (the same prompt) goes back one token; an edit two turns back goes
+    /// back to that turn's mark; a different conversation in between, another tenant, another prefix key, an image prompt and an unload all
+    /// start over; a reply cancelled mid-way is still reused.</summary>
+    [Qwen4TinyFact]
+    public async Task FollowUps_ReuseExactlyWhatTheyMay()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        using InferenceEngine engine = new("cpu");
+        async Task<TextResult> Ask(TextRequest request) => await engine.Text.GenerateAsync(spec, request);
+
+        TextResult a1 = await Ask(Chat("cpu", "first question about apples"));
+        Assert.Equal(0, a1.CachedPromptTokens);
+        const int Lead = 16;   // Qwen4SsmModel.MarkLead: each prompt's mark sits this many tokens before its end
+        // An appended turn: the first prompt is reused up to its mark (the reply as rendered differs from the ids generated).
+        TextResult a2 = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard"));
+        Assert.InRange(a2.CachedPromptTokens, a1.PromptTokens - Lead, a2.PromptTokens - 1);
+        // The same prompt again (a regenerated reply): back to its mark.
+        TextResult again = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard"));
+        Assert.Equal(again.PromptTokens - Lead, again.CachedPromptTokens);
+        // A third turn, then an edit of the second: back to the first prompt's mark.
+        TextResult a3 = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard",
+            "third question about plums, figs and the summer harvest in the valley"));
+        Assert.True(a3.CachedPromptTokens >= a2.PromptTokens - Lead, $"third turn reused {a3.CachedPromptTokens}");
+        TextResult edited = await Ask(Chat("cpu", "first question about apples",
+            "an edited second question about something else entirely, with more words",
+            "third question about plums, figs and the summer harvest in the valley"));
+        Assert.Equal(a1.PromptTokens - Lead, edited.CachedPromptTokens);
+
+        // A different conversation in between: the state is that conversation's, so the old one starts over.
+        TextResult b1 = await Ask(Chat("cpu", "an unrelated conversation about the weather"));
+        Assert.Equal(0, b1.CachedPromptTokens);
+        TextResult backToA = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard"));
+        Assert.Equal(0, backToA.CachedPromptTokens);
+
+        // Another tenant or another prefix key does not start from this state, even with the same prompt.
+        TextRequest same = Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard");
+        Assert.Equal(0, (await Ask(same with { TenantId = "someone-else" })).CachedPromptTokens);
+        Assert.Equal(0, (await Ask(same with { PrefixCacheKey = "chat-2" })).CachedPromptTokens);
+        Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+
+        // An image prompt starts its own sequence, and the text turn after it starts over.
+        await Ask(ImageRequest("cpu"));
+        Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+
+        // A reply cancelled after its first token: the state holds the prompt and that token, and the follow-up reuses the prompt.
+        using (CancellationTokenSource cancel = new())
+        {
+            try
+            {
+                await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, same with { MaxTokens = 50 }, cancel.Token))
+                    if (chunk.Kind != TextChunkKind.Status) cancel.Cancel();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+        TextResult afterCancel = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard", "after the cancel"));
+        Assert.True(afterCancel.CachedPromptTokens >= a2.PromptTokens - Lead, $"reused {afterCancel.CachedPromptTokens} after a cancelled reply");
+
+        // Unloading drops the state: AlwaysFreeMemory unloads after the request, and the next load starts over.
+        await Ask(same with { AlwaysFreeMemory = true });
+        Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
+    }
+
+    /// <summary><c>vram.textPrefixReuse=false</c> prefills every prompt in full: the follow-up reuses nothing, and on again it reuses.</summary>
+    [Qwen4TinyFact]
+    public async Task PrefixReuseOff_PrefillsEveryPromptInFull()
+    {
+        string path = WriteTokenizedTiny();
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        using InferenceEngine engine = new("cpu");
+        const string Opening = "first question about apples, pears, plums, cherries and the other fruits of the orchard in the valley";
+        TextRequest first = Chat("cpu", Opening), second = Chat("cpu", Opening, "and then what?");
+        KnobStore.Set(EngineKnobs.TextPrefixReuse, false);
+        try
+        {
+            await engine.Text.GenerateAsync(spec, first);
+            Assert.Equal(0, (await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextPrefixReuse);
+        }
+        await engine.Text.GenerateAsync(spec, first);
+        Assert.True((await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens > 0);
+    }
+
+    /// <summary>An ordinary request plans the load exactly as before the reply allowance existed (prompt, reply limit and the floor), for every
+    /// prompt size and every common reply limit; only a reply limit past the allowance is cut, so it cannot size the whole load.</summary>
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(6_000)]
+    [InlineData(30_000)]
+    public void PlannedContext_OrdinaryRequests_MatchThePlanBeforeTheAllowance(int promptTokens)
+    {
+        KnobStore.Set(EngineKnobs.TextContextTokens, 0);
+        try
+        {
+            TextMessage[] prompt = [new TextMessage { Role = TextRole.User, Content = new string('a', promptTokens * 3) }];
+            foreach (int maxTokens in new[] { 256, 4096, 32_768 })
+            {
+                TextRequest request = new() { Messages = prompt, MaxTokens = maxTokens };
+                Assert.Equal(PlanBeforeAllowance(request), TextService.PlannedContextTokens(request));
+            }
+            TextRequest extreme = new() { Messages = prompt, MaxTokens = 1_000_000 };
+            Assert.True(TextService.PlannedContextTokens(extreme) < PlanBeforeAllowance(extreme), "an extreme reply limit still sizes the load");
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextContextTokens);
+        }
+
+        // The planned context as main computed it (prompt at three characters a token, 64 tokens of template, the whole reply limit, the floor).
+        static int PlanBeforeAllowance(TextRequest r)
+        {
+            long chars = r.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
+            return (int)Math.Clamp(chars / 3 + 64 + Math.Max(0, r.MaxTokens), TextPlacementPlanner.MinContextTokens, 1 << 20);
+        }
+    }
+
+    /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default (<see cref="ReplyBudget"/> cuts one past the
+    /// context instead; its tests cover the cut).</summary>
+    [Qwen4TinyFact]
+    public async Task MaxTokens_BelowOne_IsRefusedByName()
+    {
+        string path = WriteTokenizedTiny();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }], Device = "cpu", Temperature = 0, MaxTokens = 2,
+        };
+
+        HartsyInferenceException zero = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(spec, request with { MaxTokens = 0 }));
+        HartsyInferenceException negative = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(spec, request with { MaxTokens = -3 }));
+        TextResult fine = await engine.Text.GenerateAsync(spec, request);
+
+        Assert.Contains("max_tokens must be at least 1; got 0", zero.Message, StringComparison.Ordinal);
+        Assert.Contains("got -3", negative.Message, StringComparison.Ordinal);
+        Assert.True(fine.CompletionTokens >= 1, "a request in range after the refusals produced no token");
+    }
+
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
     [Qwen4TinyFact]
     public async Task ImageInput_WithoutASidecar_IsRefusedByName()
@@ -635,6 +840,15 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PromptTokens > textOnly.PromptTokens + 60, $"image prompt {result.PromptTokens} vs text-only {textOnly.PromptTokens}");
         Assert.Equal(result.PromptTokens, streamed.PromptTokens);
         Assert.Equal(result.CompletionTokens, streamed.CompletionTokens);
+
+        // The image route times its prefill (the tower included) and decode, as the text route does, so both replies and the log report rates.
+        Assert.True(result.PrefillMilliseconds > 0 && streamed.PrefillMilliseconds > 0,
+            $"prefill {result.PrefillMilliseconds} ms, streamed {streamed.PrefillMilliseconds} ms");
+        Assert.True(result.Usage.PromptTokensPerSecond > 0);
+        if (result.CompletionTokens > 1) Assert.True(result.DecodeMilliseconds > 0 && result.Usage.DecodeTokensPerSecond > 0,
+            $"decode {result.DecodeMilliseconds} ms");
+        Assert.Contains(log, m => m.Contains($"[TextService] Request: prompt_tokens {result.PromptTokens} (cached 0), ttft_ms",
+            StringComparison.Ordinal));
     }
 
     /// <summary>The GGUF mmproj tower and the image prefill on CUDA against the CPU (F32 both sides; tolerance 1e-3, stated before the run): the
@@ -715,8 +929,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
     }
 
-    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply
-    /// limit decide it, at least 8,192 tokens, as before the setting existed.</summary>
+    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply limit
+    /// decide it, at least 8,192 tokens, the reply limit counting up to <see cref="TextService.PlannedReplyAllowance"/>.</summary>
     [Fact]
     public void PlannedContext_IsTheSettingWhenSet()
     {
@@ -725,6 +939,7 @@ public sealed class Qwen4TextPathTests : IDisposable
         try
         {
             Assert.Equal(10_364, TextService.PlannedContextTokens(request));
+            Assert.Equal(10_064 + TextService.PlannedReplyAllowance, TextService.PlannedContextTokens(request with { MaxTokens = int.MaxValue }));
             Assert.Equal(8192, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));
             KnobStore.Set(EngineKnobs.TextContextTokens, 32768);
             Assert.Equal(32768, TextService.PlannedContextTokens(request));
@@ -801,6 +1016,36 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Contains("one image per request", ex.Message);
     }
 
+    /// <summary>Tools no longer refuse an image request: the conversation keeps its tool turns, and a forced tool is named in the system
+    /// turn as on the text route.</summary>
+    [Fact]
+    public void VisionMessages_TakeToolsAndToolTurns_AndForceTheNamedTool()
+    {
+        ToolDefinition weather = new() { Name = "get_weather", Description = "Weather", JsonSchema = "{}" };
+        TextRequest request = ImageRequest("cpu") with
+        {
+            SystemPrompt = "be brief",
+            Tools = [weather],
+            ForceToolId = "get_weather",
+            Messages =
+            [
+                .. ImageRequest("cpu").Messages,
+                new TextMessage { Role = TextRole.Assistant, Content = "", ToolCalls = [new NativeToolCall { Id = "call_1", Name = "get_weather" }] },
+                new TextMessage { Role = TextRole.Tool, Content = "sunny", ToolCallId = "call_1" },
+            ],
+        };
+        IReadOnlyList<LLM.ChatTemplates.ChatMessage> messages = TextService.Qwen4VisionMessages(request);
+
+        Assert.Equal(["system", "user", "assistant", "tool"], messages.Select(m => m.Role));
+        Assert.Contains("be brief", messages[0].Content, StringComparison.Ordinal);
+        Assert.Contains("get_weather", messages[0].Content, StringComparison.Ordinal);
+        Assert.Equal("call_1", Assert.Single(messages[2].ToolCalls!).Id);
+        Assert.Equal("call_1", messages[3].ToolCallId);
+
+        Assert.Throws<HartsyInference.Core.Exceptions.HartsyInferenceException>(() =>
+            TextService.Qwen4VisionMessages(request with { ForceToolId = "missing" }));
+    }
+
     /// <summary>The image becomes block 0 ahead of its turn's text, and the system prompt leads the conversation.</summary>
     [Fact]
     public void VisionMessages_PutTheImageAheadOfItsText()
@@ -851,7 +1096,9 @@ public sealed class Qwen4TextPathTests : IDisposable
 
             Assert.Contains("reasoning open True", await Run(null, 100));
             Assert.Contains("reasoning open False", await Run(false, 100));
-            Assert.Contains("reasoning open False", await Run(null, null));
+            // Unset switch and effort think by default, as the reference encoder does; an explicit off still wins.
+            Assert.Contains("reasoning open True", await Run(null, null));
+            Assert.Contains("reasoning open False", await Run(false, null));
             Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => Run(null, 60));
             Assert.Contains("Qwen4 reasoning effort 60 is refused by name", ex.ToString());
         }
@@ -899,7 +1146,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     /// <summary>The tiny F32 qwen4exp GGUF the LLM tests use. It has no tokenizer, so the test writes a copy with one (<see cref="WriteTokenizedTiny"/>).</summary>
-    private static string TinyGgufPath()
+    internal static string TinyGgufPath()
     {
         string? dir = AppContext.BaseDirectory;
         while (dir is not null)
@@ -915,10 +1162,13 @@ public sealed class Qwen4TextPathTests : IDisposable
     /// are the real Qwen4 ones. The token embedding and lm_head are widened to <see cref="Vocab"/> rows with small deterministic values, so the chat
     /// template's ids index real rows. The reply is not checked for content, only that the path runs.</summary>
     /// <param name="withMrope">Adds <c>rope.dimension_sections</c> over the tiny trunk's two rotary pairs, which an image prompt needs.</param>
-    private string WriteTokenizedTiny(bool withMrope = false)
+    private string WriteTokenizedTiny(bool withMrope = false) => WriteTokenizedTiny(_root, withMrope);
+
+    /// <summary>As <see cref="WriteTokenizedTiny(bool)"/>, into <paramref name="root"/>, for other test classes.</summary>
+    internal static string WriteTokenizedTiny(string root, bool withMrope = false)
     {
-        Directory.CreateDirectory(_root);
-        string path = Path.Combine(_root, "tiny_qwen4exp_tokenized_f32.gguf");
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "tiny_qwen4exp_tokenized_f32.gguf");
         // The raw loader, not GgufModelLoader: that one relabels every matrix's shape to [out, in], and writing the relabelled shape back would
         // break the file's own layout.
         using GgufLoader source = new();
@@ -995,7 +1245,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     /// <summary>The tiny trunk's hidden width, which the synthetic tower projects to.</summary>
-    private const int TinyHidden = 64;
+    internal const int TinyHidden = 64;
 
     /// <summary>Writes a one-block Qwen3-VL mmproj (<c>qwen3vl_merger</c>, hidden 32, patch 16, merge 2) projecting to <paramref name="projection"/>,
     /// with small deterministic weights. Shapes are the real mmproj's in row-major order (the writer reverses them into the ggml header).</summary>

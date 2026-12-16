@@ -81,6 +81,7 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Broaden native FP8 end-to-end validation and document default policy per GPU/model; existing paths are built.
 - [ ] W8A8: meet the existing end-to-end quality gate (SmoothQuant previously failed SSIM 0.95).
   Investigate grouped-K, mixed-precision layer selection, or timestep-aware calibration; do not weaken the gate.
+- [ ] Ideogram 4.6 weak edits at 1024x1024 are unmeasured. At 512x512 the horse edit came out fully white in both our output and Ideogram's code (49.4 dB); the partly white horse with a dark mane, tail and lower legs was seen only at 1024x1024, seed 4201. At 512x512 both codes share the small lake and the missing mountains of the two-reference edit (45.4 dB). Run the 1024 case through both (about 40 minutes of the RTX 3060, under its own ticket).
 - [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
   images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
@@ -106,6 +107,11 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   (`TextStreamPump`, alpha.220). Buffering is unbounded by decision: the sink runs on the decode thread inside
   the slot lock and device gate, so a blocking writer would stall decode while holding the GPU.
 - [ ] SSM recurrence profiling and long-context/quantized quality checks; per-architecture gaps are in LLM status.
+- [ ] Qwen4-35B-A3B (`qwen4exp`) open items (figures in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md)): decode and prefill speed against llama.cpp on 2 x RTX 4090 (the decode bar is not met); the series' exact-knob logits are not byte-identical to the pre-series main (cause not isolated); a turn past the reserved context prefills in full without a log line; the host RAM held after an unload (fixed by #1799; the planned 10-cycle pod run and a two-card re-measure are open); the evidence is in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) and
+  [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md): the llama.cpp comparison re-run on the series head with all four prompts, and the
+  Hugging Face comparison (the runbook's `hf-reference`); the `split` and `offload` stages and the CLI and API stages as one gated pod
+  run; speed on a split and under expert offload on the 4090 + 3060 pair and on consumer cards; first-image latency and VRAM with the lazy tower; the 4090 + 3060
+  pair for the stage pipeline; MTP and speculative decoding, Vulkan, LoRA (refused by name).
 - [ ] Voice session (`HartsyInference.Voice`) follow-ups: partial transcripts need a streaming recognizer
   (`PartialTranscripts` is rejected until then); after a barge-in the history keeps the generated text rather than
   what the caller heard.
@@ -158,6 +164,14 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] One VRAM reserve for a streamed model on Windows: `BlockStreamingScope` plans with the model's own activation reserve, and the CUDA preload
   separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
   upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
+- [ ] FLUX.3 Klein on real weights: Vulkan, LoRA, layout boxes and inpainting have not run.
+- [ ] Ideogram 4.6 magic prompt: its stages (encoder load, prefill, decode) are not logged; on a 12 GB RTX 3060 a 512x512 edit with the magic prompt took 854 s, of which the image part was 468 s.
+- [ ] Wan 14B fp8 on a 12 GB RTX 3060 (848x480, 81 frames, synthetic weights, #1798): after one forward of 4 blocks the converted fp8 weights keep 1,412 MiB on the card, growing with each converted block, while the activations (5,478 MiB) stay within the 6,753 MiB reserve. The cache, not the activations, crowds the card. The full 40-block model was not measured.
+- [ ] Tiled VAE decoding shifts the colours. FLUX.2 Klein 4B at 768², RTX 3060, 2026-12-10: the same latent decoded whole and in tiles
+  (`vram.vaeFullres` true and false) differs by 6.98 levels on average, mean RGB 104.3/164.4/133.3 against 110.6/164.0/127.9. `VaeDecoder` picks
+  by free memory, so a loaded model can change colour from one run to the next: the third of three identical requests did. GroupNorm and
+  the mid-block attention see one tile instead of the picture. First step: free a kept denoiser and decode whole when that makes room. Then, for pictures
+  that cannot be decoded whole, share the GroupNorm statistics and the attention between tiles.
 
 TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
 Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).
@@ -197,6 +211,11 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
 - [ ] /metrics and multi-hour soak: memory plateaus, cancellations, OOM recovery, repeated model swaps.
 - [ ] Model-level readiness: /ready currently checks BackendDescription, not loaded-model worker health.
 - [ ] Verify decode faults and native-process recovery under load through the real Engine/API path.
+- [ ] `FreeActivations` drops device buffers without a read-back, so a tensor whose only copy was there later reads as zeros or stale host
+  bytes, silently (Iris-Z, FLUX.3 edits, regional prompts and Wan S2V, December 2026). Leave a "swept" marker in the tensor's device
+  binding instead: the next op that writes the tensor clears it; a host read or a re-upload reports the tensor and the sweep. A knob throws in
+  tests and debug builds and logs once in release; throwing becomes the default after a clean full GPU run. The same gap exists one level up:
+  nothing tells a cached pipeline that `FreeAllDeviceMemory` swept its weights, so after an out-of-memory failure it may skip its upload.
 - [ ] Complete applicable real-weight release gates; use missing-weight-fails campaigns when claiming completion.
 
 ## 11. NuGet publication

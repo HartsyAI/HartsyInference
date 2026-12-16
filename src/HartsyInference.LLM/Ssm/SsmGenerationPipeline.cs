@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Backends;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
@@ -17,6 +18,7 @@ public sealed class SsmGenerationPipeline
     private readonly IChatTemplate _template;
     private readonly IBackend _backend;
     private readonly HashSet<int> _stopIds;
+    private readonly StepGraphFailureBudget _captureBudget = new();   // stops capture retries after repeated refusals; the step then runs eagerly
     private bool _graphTablesRefused;   // the device would not keep the graph-decode tables resident: this pipeline decodes eagerly
 
     public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template = null)
@@ -66,25 +68,41 @@ public sealed class SsmGenerationPipeline
         model is not Qwen35Model sized || (long)promptTokens + Math.Max(0, maxTokens) + 8 <= sized.BuiltContext;
 
     /// <summary><paramref name="ct"/> is checked once per generated token, mirroring <see cref="TextGenerationPipeline.Generate"/>.</summary>
-    public GenerationResult Generate(GenerationRequest request, Action<int>? onToken = null, CancellationToken ct = default)
+    public GenerationResult Generate(GenerationRequest request, Action<int>? onToken = null, CancellationToken ct = default) =>
+        Generate(request, reuseKey: null, onToken, ct);
+
+    /// <summary>As <see cref="Generate(GenerationRequest, Action{int}?, CancellationToken)"/>; with a <paramref name="reuseKey"/> (the request's
+    /// prefix-cache scope) a model that keeps its last conversation (<see cref="ISsmPrefixReuse"/>) prefills only what follows the prefix it
+    /// holds under that key. Without one every model starts over.</summary>
+    public GenerationResult Generate(GenerationRequest request, string? reuseKey, Action<int>? onToken = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         int[] promptIds = PromptBuilder.BuildPromptIds(request, _tokenizer, _template);
         if (promptIds.Length == 0) throw new ArgumentException("Prompt produced zero tokens.", nameof(request));
+        // Every reservation below (the token list, the kept conversation's caches, the graph tables) is sized from what fits the window.
+        int maxTokens = ReplyBudget.Fit(request.MaxTokens, promptIds.Length, _model.ContextWindow, _model.DeclaredContext);
+        if (maxTokens < request.MaxTokens)
+            Logs.Info($"[SSM] max_tokens {request.MaxTokens:N0} cut to {maxTokens:N0}: the {promptIds.Length:N0}-token prompt and the reply must fit "
+                + $"{ReplyBudget.Describe(_model.ContextWindow, _model.DeclaredContext)}.");
 
         SamplerChain sampler = SamplerChain.FromOptions(request.Sampling, _tokenizer, _model.VocabSize);
-        List<int> generated = new(request.MaxTokens);
+        List<int> generated = new(Math.Min(maxTokens, 4096));
         HashSet<int> stops = _stopIds;
         if (request.StopTokenIds is not null) { stops = [.. _stopIds]; foreach (int s in request.StopTokenIds) stops.Add(s); }
 
         // Reset carried state, then prefill (whole prompt) and decode (exactly one new token per step) — the
         // model advances its own recurrent state, so each step after the prefill is O(1), not O(context length).
-        _model.ResetState();
-        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
+        // A model that keeps its last conversation (Qwen4) prefills only what follows the prefix it still holds under the key, its caches sized
+        // for the prompt and max_tokens; without a key, or for every other model, the state starts over.
+        ISsmPrefixReuse? reuse = reuseKey is null ? null : _model as ISsmPrefixReuse;
+        int reused = reuse?.ReusePrefix(promptIds, maxTokens, reuseKey!) ?? 0;
+        if (reuse is null) _model.ResetState();
+        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
-            && GraphDecodeFits(_model, promptIds.Length, request.MaxTokens);
-        if (useGraph && !_graphTablesRefused && !GraphTablesStayResident((ISsmGraphDecodable)_model, Math.Min(promptIds.Length + request.MaxTokens + 8, _model is Qwen35Model built ? built.BuiltContext : 8192)))
+            && GraphDecodeFits(_model, promptIds.Length, maxTokens);
+        int graphTokens = Math.Min(promptIds.Length + maxTokens + 8, _model is Qwen35Model built ? built.BuiltContext : 8192);
+        if (useGraph && !_graphTablesRefused && !GraphTablesStayResident((ISsmGraphDecodable)_model, graphTokens))
         {
             _graphTablesRefused = true;
             useGraph = false;
@@ -93,10 +111,10 @@ public sealed class SsmGenerationPipeline
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
         // Qwen4 sizes its attention caches for the prompt and max_tokens; Qwen3.5 reads a nonzero reply as a reason for an F16 cache, so it keeps 0.
-        _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? request.MaxTokens : 0, _backend);
+        if (reuse is null) _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? maxTokens : 0, _backend);
         // Prefill ends when the first token is sampled.
         Stopwatch clock = Stopwatch.StartNew();
-        int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
+        int next = sampler.Next(_model.ForwardLastLogits(_backend, reused == 0 ? promptIds : promptIds[reused..]), generated);
         double prefillMs = clock.Elapsed.TotalMilliseconds;
         bool stopped = false;
 
@@ -104,10 +122,10 @@ public sealed class SsmGenerationPipeline
         // the transformer pipeline's design. The pre-capture warmup step is a REAL eager device step
         // (capture only records; execution happens at LaunchGraph), so it both primes every buffer
         // into the device caches (no memcpy nodes) and produces the second token.
-        if (useGraph && !stops.Contains(next) && request.MaxTokens > 0)
+        if (useGraph && !stops.Contains(next) && maxTokens > 0)
         {
             ISsmGraphDecodable g = (ISsmGraphDecodable)_model;
-            int maxSeq = Math.Min(promptIds.Length + request.MaxTokens + 8, g is Qwen35Model sized ? sized.ContextCapacity : 8192);
+            int maxSeq = Math.Min(promptIds.Length + maxTokens + 8, g is Qwen35Model sized ? sized.ContextCapacity : 8192);
             (HartsyInference.Core.Tensors.Tensor cos, HartsyInference.Core.Tensors.Tensor sin,
                 HartsyInference.Core.Tensors.Tensor embed) = g.EnsureGraphDecodeResident(_backend, maxSeq);
             ulong devicePos = _backend.AllocDevicePos();
@@ -121,28 +139,36 @@ public sealed class SsmGenerationPipeline
                 _backend.WriteDevicePos(devicePos, pos + 1, pos);
 
                 // Warmup = the first decode step, executed eagerly (also promotes states/caches).
-                generated.Add(next); onToken?.Invoke(next); consumed++;
-                g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId);
-                next = _backend.ReadDeviceTokenId(deviceTokenId);
-                pos++;
-                _backend.WriteDevicePos(devicePos, pos + 1, pos);
-
-                graph = _backend.CaptureGraph(() =>
-                    g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId));
-
-                for (int step = consumed; step < request.MaxTokens; step++)
+                generated.Add(next); onToken?.Invoke(next);
+                stopped = request.IsHalted;
+                if (!stopped)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    if (stops.Contains(next)) { stopped = true; break; }
-                    generated.Add(next);
-                    onToken?.Invoke(next);
                     consumed++;
-                    _backend.LaunchGraph(graph!);
+                    g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId);
                     next = _backend.ReadDeviceTokenId(deviceTokenId);
                     pos++;
                     _backend.WriteDevicePos(devicePos, pos + 1, pos);
+
+                    // A refused or invalidated capture leaves the step to run eagerly below; the budget stops the retries.
+                    graph = StepGraphCapture.TryCapture(_backend, () =>
+                        g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId), _captureBudget, "SsmGenerationPipeline");
+
+                    for (int step = consumed; step < maxTokens; step++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (stops.Contains(next)) { stopped = true; break; }
+                        generated.Add(next);
+                        onToken?.Invoke(next);
+                        if (request.IsHalted) { stopped = true; break; }
+                        consumed++;
+                        if (graph is not null) _backend.LaunchGraph(graph);
+                        else g.ForwardGraphDecodeStep(_backend, embed, cos, sin, devicePos, deviceTokenId);
+                        next = _backend.ReadDeviceTokenId(deviceTokenId);
+                        pos++;
+                        _backend.WriteDevicePos(devicePos, pos + 1, pos);
+                    }
+                    if (!stopped && stops.Contains(next)) stopped = true;
                 }
-                if (!stopped && stops.Contains(next)) stopped = true;
             }
             finally
             {
@@ -154,12 +180,13 @@ public sealed class SsmGenerationPipeline
         }
         else
         {
-            for (int step = 0; step < request.MaxTokens; step++)
+            for (int step = 0; step < maxTokens; step++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (stops.Contains(next)) { stopped = true; break; }
                 generated.Add(next);
                 onToken?.Invoke(next);
+                if (request.IsHalted) { stopped = true; break; }
                 next = sampler.Next(_model.ForwardLastLogits(_backend, [next]), generated);
             }
         }
@@ -171,6 +198,7 @@ public sealed class SsmGenerationPipeline
             TokenIds = generated,
             Text = _tokenizer.Decode(generated),
             PromptTokens = promptIds.Length,
+            ReusedPromptTokens = reused,
             StoppedOnStopToken = stopped,
             PrefillMilliseconds = prefillMs,
             DecodeMilliseconds = decodeMs,

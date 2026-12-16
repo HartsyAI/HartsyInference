@@ -244,9 +244,42 @@ out[t, g, c] = residual[t, g, c] + inject[t, g] · sub[t, c]      (the write)
 The gated residual of a stream of `n` groups of `d` values (Qwen4's `GatedResidual`), F32. Reference and default:
 `HcGatedCompose.Read` and `Write`, which stay on the backend: `RmsNorm` per group and `AffineBroadcastLastDim`, then `Linear`,
 `Scale`, `Silu`, `Sigmoid`, `Mul` and `HcPreMix` (the write as `HcPostMix` with an identity comb); `GatedResidualHost` is the per-row host
-form. CUDA runs up to 8 rows as two launches of `hc_gated.ptx` (the down and inject partial dots per group with the group
-sums of squares, then the gate, up product and group mean), and the write as one; more rows, a `d` or `r` that is not a
-multiple of 4, or a missing module take the composed ops.
+form. CUDA runs a read the fused kernels fit (`CudaKernels.HcGatedReadFits`: at most 8 rows, `d` and `r` multiples of 4, the low-rank rows within
+the shared-memory budget) as two launches of `hc_gated.ptx` (the down and inject partial dots per group with the group sums of squares,
+then the gate, up product and group mean), and the write as one. Any other read takes `hc_gated_rows.ptx` when it is loaded (the group
+norm and its scale in one pass, the low-rank products as GEMMs, then the gate, product and group mean in one pass), else the composed ops.
+`IBackend.HcGatedReadsQ8_0` reports that the read also takes the Q8_0 down, up and inject projections as a GGUF stores them: the fused
+kernels decode each weight as they read it (`hc_gated_q8_0.ptx`), a wider read decodes the projections to F32 first, and either way the
+result is the read of the decoded F32 weights. A caller holding packed projections keeps F32 copies for a backend that reports false.
+
+## SsmGatedDeltaStep
+
+```
+mixed   = [qk | v]                                   one token, F32
+q, k, v = conv-and-split(mixed, history, convW)      SsmConvSplitPrefill: history advances in place; q and k L2-normalised, q scaled
+output  = delta-scan(q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, state)
+                                                     SsmDeltaPrefill, or SsmDeltaPrefillSigmoidGate (Qwen4) with sigmoidGate
+```
+
+The Gated DeltaNet step of one decode token. Reference and default: `IBackend.ComposeSsmGatedDeltaStep`, which concatenates the two
+projection rows and calls the two ops named above. CUDA fuses it into two launches (`ssm_decode_step_f32.ptx`: the step, then the
+conv-history carry) and gives the composed ops' values; it composes when a head width exceeds the kernel's `SsmDecodeStepMaxHeadDim`, the conv kernel is under 2,
+`numerics.ssmScanStaged` is off, or the module is missing. F32 only.
+
+## NgramGateConvStep
+
+```
+ns   = rmsnorm(stream) and nk = rmsnorm(key) per group of d channels        gain 1 + w, sums of squares in double
+s    = nk · query / sqrt(d);   gate = sigmoid(sign(s) · sqrt(max(|s|, 1e-6)))
+gv   = gate · value;           ring[position % rows] = rmsnorm(gv)
+stream += silu(dilated causal depthwise conv over the ring at the taps) + gv
+```
+
+One decode token of Qwen4's per-layer n-gram embedding after its key and value projections, at the position the device position
+buffer holds. There is no composed default: the reference is the host layer (`Qwen4PleLayer`), and a backend without the op reports
+`SupportsNgramGateConvStep` false, so the model keeps the host layer. CUDA (`ngram_step_f32.ptx`) matches the host layer to float
+rounding (its other sums run in a block order). F32 only. The ring is device state, so the host table catches up before the host
+layer runs again (`Qwen4Model.CatchUpNgramHost`).
 
 ## MoeRoute dense table
 
