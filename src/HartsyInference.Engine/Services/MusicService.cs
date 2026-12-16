@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
@@ -299,8 +300,8 @@ public sealed class MusicService : IMusicService
         return resolved;
     }
 
-    /// <summary>Refuses a step count or guidance scale no sampler can run, by name, instead of passing it to the
-    /// pipeline or quietly substituting the recipe's value.</summary>
+    /// <summary>Refuses a step count or guidance scale no sampler can run, and a word that names no cleanup level, by name,
+    /// instead of passing it to the pipeline or quietly substituting the recipe's value.</summary>
     internal static void RejectInvalidTunables(MusicRequest request)
     {
         if (request.InferSteps is int steps && steps < 1)
@@ -319,6 +320,7 @@ public sealed class MusicService : IMusicService
             throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), seconds,
                 "Music duration must be a positive number of seconds; leave it unset to use the model's default.");
         }
+        _ = AudioCleanupSettings.Parse(request.Cleanup);
     }
 
     /// <summary>Refuses two editing modes at once. Which families have an edit path is each recipe's <see cref="MusicInputs"/> declaration, checked by <see cref="MusicRequestValidator"/>. <b>Parity-pending:</b> the ACE-Step edit modes have not been validated against real weights, and cover approximates upstream's FSQ-detokenized 5 Hz hints with raw 25 Hz Oobleck latents.</summary>

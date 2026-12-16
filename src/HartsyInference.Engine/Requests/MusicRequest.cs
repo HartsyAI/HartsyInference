@@ -44,6 +44,12 @@ public sealed record MusicRequest
     /// song.</summary>
     public bool WholeSong { get; init; }
 
+    /// <summary>Cleanup of the finished audio before its loudness is set: "off" (as is null), "buzz" (only the pattern that the decoder repeats with
+    /// every frame), "light" or "strong" (that, and hiss in quiet moments by up to 6 or 10 dB). The hiss part is unproven and can darken soft
+    /// treble. An unknown word is refused before a model loads, and so is a level on a family that cannot do it. Only ACE Music V1 Flash can
+    /// today.</summary>
+    public string? Cleanup { get; init; }
+
     /// <summary>BPM meta (ACE-Step prompt template); null = "N/A".</summary>
     public int? Bpm { get; init; }
 

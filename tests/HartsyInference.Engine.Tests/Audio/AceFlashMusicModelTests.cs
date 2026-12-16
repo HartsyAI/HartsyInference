@@ -43,12 +43,13 @@ public sealed class AceFlashMusicModelTests
 
     /// <summary>Every stage the pipeline names is in the run's table. The plan opens the first stage and moves nothing.</summary>
     [Theory]
-    [InlineData(null, new[] { "tokens", "flow", "decode" })]
-    [InlineData("off", new[] { "tokens", "flow", "decode" })]
-    [InlineData("Full", new[] { "score", "tokens", "flow", "decode" })]
-    public void Progress_NamesTheStagesOfTheRun(string? cot, string[] expected)
+    [InlineData(null, null, new[] { "tokens", "flow", "decode" })]
+    [InlineData("off", "off", new[] { "tokens", "flow", "decode" })]
+    [InlineData("Full", null, new[] { "score", "tokens", "flow", "decode" })]
+    [InlineData(null, "Light", new[] { "tokens", "flow", "decode", "cleanup" })]
+    public void Progress_NamesTheStagesOfTheRun(string? cot, string? cleanup, string[] expected)
     {
-        MusicRequest request = Request() with { Yue2Cot = cot };
+        MusicRequest request = Request() with { Yue2Cot = cot, Cleanup = cleanup };
         IReadOnlyList<(string Name, double Weight)> stages = AceFlashMusicModel.Stages(request);
         Assert.Equal(expected, stages.Select(stage => stage.Name));
         StagedProgressTests.Collect sink = new();
@@ -111,5 +112,13 @@ public sealed class AceFlashMusicModelTests
         Assert.Contains("guidance", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { CfgScale = 4 })).Message, StringComparison.Ordinal);
         Assert.Contains("ABC", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { Yue2Abc = "X:1" })).Message, StringComparison.Ordinal);
         Assert.Contains("midpoint", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { InferMethod = "ode" })).Message, StringComparison.Ordinal);
+    }
+    [Fact]
+    public void AnUnknownCleanupWord_IsRefusedBeforeAModelLoads()
+    {
+        foreach (string? word in (string?[])[null, "", "off", "Buzz", "light", "strong"])
+            MusicService.RejectInvalidTunables(Request() with { Cleanup = word });
+        ArgumentException error = Assert.Throws<ArgumentException>(() => MusicService.RejectInvalidTunables(Request() with { Cleanup = "medium" }));
+        Assert.Contains("off, buzz, light or strong", error.Message, StringComparison.Ordinal);
     }
 }

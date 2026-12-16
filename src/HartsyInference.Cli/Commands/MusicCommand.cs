@@ -99,6 +99,11 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         [Description("Render the song in one piece instead of in overlapping windows (ACE Music V1 Flash); memory grows with the length.")]
         public bool WholeSong { get; init; }
 
+        [CommandOption("--cleanup")]
+        [Description("Clean the finished audio (ACE Music V1 Flash): off (default), buzz (the decoder's repeating pattern), "
+            + "light or strong (also hiss in quiet moments; this part is unproven and can darken soft treble).")]
+        public string Cleanup { get; init; } = "";
+
         /// <summary>The symbolic planning stage.</summary>
         [CommandOption("--cot")]
         [Description("The score written before the music: full, or off (straight to audio). YuE2 starts from full and also takes melody (melody only, best for covers); ACE Music V1 Flash starts from off.")]
@@ -175,6 +180,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         parameters.Put("time-signature", settings.TimeSignature);
         parameters.Put("language", settings.Language);
         parameters.Put("whole-song", settings.WholeSong ? "true" : "false");
+        parameters.Put("cleanup", settings.Cleanup);
         parameters.Put("cot", settings.Cot);
         // An --abc that names a readable file is the score itself; anything else is inline notation.
         parameters.Put("abc", settings.Abc.Length > 0 && File.Exists(settings.Abc) ? File.ReadAllText(settings.Abc) : settings.Abc);

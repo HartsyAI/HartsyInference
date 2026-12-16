@@ -92,4 +92,7 @@ public enum MusicInputs
 
     /// <summary>The score pass and the budget pass: the family can return its score, or its context budget, without audio.</summary>
     ScoreAlone = 1 << 27,
+
+    /// <summary>Cleanup of the finished audio.</summary>
+    Cleanup = 1 << 30,
 }
