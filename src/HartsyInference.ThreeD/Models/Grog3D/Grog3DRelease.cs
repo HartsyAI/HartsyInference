@@ -30,6 +30,9 @@ public static class Grog3DRelease
     /// <summary>The resolution the shape decoder meshes at (<c>GEOMETRY_RESOLUTION</c>).</summary>
     public const int MeshResolution = 512;
 
+    /// <summary>The face count the repaired mesh is simplified to (upstream <c>POSTPROCESS_FACES</c>).</summary>
+    public const int TargetFaces = 1_000_000;
+
     /// <summary>The trunk both geometry flows share (<c>_TRUNK</c>): 30 blocks of width 1536 over 12 heads, MLP ratio 5.3334 (hidden width 8192), DINOv3 tokens of 1024 channels,
     /// the point branch and camera embedding of <see cref="Trellis2PointConditioningConfig.Release"/>. The checkpoints carry no config, so the released values live here; each
     /// file is checked against them tensor by tensor on load.</summary>
