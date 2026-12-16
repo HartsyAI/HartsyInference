@@ -57,20 +57,38 @@ public sealed unsafe class DeepseekOcrRealWeightsTests(ITestOutputHelper output)
         return ids;
     }
 
-    private static float MaxDiff(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual, out float scale)
+    /// <summary>The worst row's relative error: for each row of <paramref name="width"/> values, the L2 norm of the difference over the L2 norm of
+    /// the reference row. A bound on the largest value would be set by the outlier the first token carries (a hidden value of 200 where the median is
+    /// 0.04), and a small error in every ordinary token would pass under it.</summary>
+    private static double WorstRowError(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual, int width, out double median)
     {
         Assert.Equal(expected.Length, actual.Length);
-        float max = 0;
-        scale = 0;
-        for (int i = 0; i < expected.Length; i++)
+        int rows = expected.Length / width;
+        double[] errors = new double[rows];
+        for (int r = 0; r < rows; r++)
         {
-            Assert.True(float.IsFinite(actual[i]), $"element {i} is not finite");
-            max = MathF.Max(max, MathF.Abs(expected[i] - actual[i]));
-            scale = MathF.Max(scale, MathF.Abs(expected[i]));
+            double diff = 0, norm = 0;
+            for (int c = 0; c < width; c++)
+            {
+                float a = actual[r * width + c];
+                Assert.True(float.IsFinite(a), $"row {r} column {c} is not finite");
+                double e = expected[r * width + c];
+                diff += (e - a) * (e - a);
+                norm += e * e;
+            }
+
+            errors[r] = norm == 0 ? Math.Sqrt(diff) : Math.Sqrt(diff / norm);
         }
 
-        return max;
+        median = errors.OrderBy(x => x).ElementAt(rows / 2);
+        return errors.Max();
     }
+
+    /// <summary>Per-token relative error bound of a layer's hidden state (fp32 against fp32; set after the measured values in the test output).</summary>
+    private const double LayerBound = 1e-4;
+
+    /// <summary>Per-step relative error bound of the logit vector.</summary>
+    private const double LogitBound = 1e-4;
 
     // The first two layers (the dense one and the first mixture-of-experts one) on the reference's own vision rows: each layer's hidden state.
     [RealWeightsFact("HARTSY_USVG_CHECKPOINT", "HARTSY_USVG_REF")]
@@ -93,10 +111,35 @@ public sealed unsafe class DeepseekOcrRealWeightsTests(ITestOutputHelper output)
 
         foreach (int layer in new[] { 0, 1 })
         {
-            float diff = MaxDiff(reference.GetTensor($"layer_{layer}").AsReadOnlySpan<float>(), taps[layer], out float scale);
-            output.WriteLine($"layer {layer}: max abs diff {diff:G4} (largest reference value {scale:G4})");
-            Assert.True(diff < 1e-3f * Math.Max(1f, scale), $"layer {layer} differs from the reference by {diff} (scale {scale})");
+            double worst = WorstRowError(reference.GetTensor($"layer_{layer}").AsReadOnlySpan<float>(), taps[layer], 1280, out double median);
+            output.WriteLine($"layer {layer}: per-token relative error, median {median:E2}, worst {worst:E2} over {ids.Length} tokens");
+            Assert.True(worst < LayerBound, $"layer {layer}: a token differs from the reference by {worst:E2} of its norm (bound {LayerBound:E1})");
         }
+    }
+
+    // The same comparison with a rope base of 9000 in place of 10000: a bound that lets it pass would not be testing the positions at all.
+    [RealWeightsFact("HARTSY_USVG_CHECKPOINT", "HARTSY_USVG_REF")]
+    public void FirstTwoLayers_WithAWrongRopeBase_AreCaught()
+    {
+        using SafeTensorsLoader reference = new();
+        reference.Load(Environment.GetEnvironmentVariable("HARTSY_USVG_REF")!);
+        using IBackend backend = new CpuBackend();
+        DeepseekOcrConfig config = Config();
+        config = config with { Text = config.Text with { RopeTheta = 9000f } };
+        using DeepseekOcrDecoder decoder = DeepseekOcrDecoder.Open(Folder, config, backend: null, layerLimit: 2);
+        Tensor tower = reference.GetTensor("tower_output");
+        int[] ids = PromptIds(tower);
+        using Tensor embeds = new(new TensorShape(1, ids.Length, 1280), DType.F32);
+        decoder.Model.EmbedLookup(embeds, ids);
+        VisionTokenSplice.Apply(embeds, ids, ImageTokenId, [tower]);
+        float[]? layer1 = null;
+        using FixedKvCache cache = new(2, 1, decoder.TextConfig.NumKvHeads, decoder.TextConfig.HeadDim, ids.Length + 1);
+        using Tensor hidden = decoder.Model.ForwardEmbeds(backend, embeds, ids.Length, 0, cache,
+            layerTap: (layer, h) => { if (layer == 1) layer1 = h.AsReadOnlySpan<float>().ToArray(); });
+
+        double worst = WorstRowError(reference.GetTensor("layer_1").AsReadOnlySpan<float>(), layer1!, 1280, out double median);
+        output.WriteLine($"rope base 9000, layer 1: per-token relative error, median {median:E2}, worst {worst:E2}");
+        Assert.True(worst > 10 * LayerBound, $"a rope base of 9000 stays within {worst:E2} of the reference");
     }
 
     // The whole decoder on the host in F32: the prefill's last logits, then the reference's own greedy tokens fed back one at a time.
@@ -144,12 +187,12 @@ public sealed unsafe class DeepseekOcrRealWeightsTests(ITestOutputHelper output)
         void CompareStep(int step, Tensor refLogits, float[] ours, long expectedToken)
         {
             ReadOnlySpan<float> expected = refLogits.AsReadOnlySpan<float>().Slice(step * vocab, vocab);
-            float diff = MaxDiff(expected, ours, out float scale);
+            double error = WorstRowError(expected, ours, vocab, out _);
             int top = 0;
             for (int i = 1; i < ours.Length; i++) if (ours[i] > ours[top]) top = i;
-            output.WriteLine($"step {step}: reference token {expectedToken}, ours {top}, max abs logit diff {diff:G4} (largest logit {scale:G4})");
+            output.WriteLine($"step {step}: reference token {expectedToken}, ours {top}, relative logit error {error:E2}");
             Assert.Equal(expectedToken, top);
-            Assert.True(diff < 2e-2f * Math.Max(1f, scale), $"step {step} logits differ from the reference by {diff} (scale {scale})");
+            Assert.True(error < LogitBound, $"step {step} logits differ from the reference by {error:E2} of their norm (bound {LogitBound:E1})");
         }
     }
 }

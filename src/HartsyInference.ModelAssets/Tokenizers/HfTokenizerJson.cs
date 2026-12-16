@@ -68,6 +68,10 @@ public static class HfTokenizerJson
                     ?? throw new InvalidOperationException("added_token has null content.");
                 if (plainAddedTokensAreText && t.TryGetProperty("special", out JsonElement special) && special.ValueKind == JsonValueKind.False)
                 {
+                    // Matching is literal here; a token that eats neighbouring spaces or only matches whole words needs matching this loader does not do.
+                    foreach (string flag in new[] { "lstrip", "rstrip", "single_word" })
+                        if (t.TryGetProperty(flag, out JsonElement on) && on.ValueKind == JsonValueKind.True)
+                            throw new NotSupportedException($"Added token {id} ('{content}') sets {flag}, which plainAddedTokensAreText does not support.");
                     // Stored in its byte-level form so the decoder reads it back as text; the file's vocab may hold the raw text instead.
                     plainTokens[id] = content;
                     entries.Add((ByteLevelCodec.Encode(content), id));

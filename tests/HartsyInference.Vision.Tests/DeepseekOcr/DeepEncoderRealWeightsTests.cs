@@ -15,20 +15,37 @@ namespace HartsyInference.Vision.Tests.DeepseekOcr;
 /// <c>HARTSY_USVG_REF</c> (the reference file) and <c>HARTSY_USVG_IMAGE</c> (the PNG the reference ran on) exist. Runs on the CPU backend.</summary>
 public sealed class DeepEncoderRealWeightsTests(ITestOutputHelper output)
 {
-    private static float MaxAbsDiff(Tensor expected, Tensor actual, out float scale)
+    /// <summary>Per-row relative error bound of the tower (fp32 against fp32; set after the measured values in the test output).</summary>
+    private const double RowBound = 2e-3;
+
+    /// <summary>The median row is two orders closer (measured 4e-6 against a worst row of 4.5e-4 at 1024 px); a drift in every row shows here first.</summary>
+    private const double MedianBound = 1e-4;
+
+    /// <summary>The worst row's relative error: for each row of <paramref name="width"/> values, the L2 norm of the difference over the L2 norm of
+    /// the reference row. A bound on the largest value would be set by the outlier the first token carries (a hidden value of 200 where the median is
+    /// 0.04), and a small error in every ordinary token would pass under it.</summary>
+    private static double WorstRowError(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual, int width, out double median)
     {
-        Assert.Equal(expected.ElementCount, actual.ElementCount);
-        ReadOnlySpan<float> e = expected.AsReadOnlySpan<float>(), a = actual.AsReadOnlySpan<float>();
-        float max = 0;
-        scale = 0;
-        for (int i = 0; i < e.Length; i++)
+        Assert.Equal(expected.Length, actual.Length);
+        int rows = expected.Length / width;
+        double[] errors = new double[rows];
+        for (int r = 0; r < rows; r++)
         {
-            Assert.True(float.IsFinite(a[i]), $"element {i} is not finite");
-            max = MathF.Max(max, MathF.Abs(e[i] - a[i]));
-            scale = MathF.Max(scale, MathF.Abs(e[i]));
+            double diff = 0, norm = 0;
+            for (int c = 0; c < width; c++)
+            {
+                float a = actual[r * width + c];
+                Assert.True(float.IsFinite(a), $"row {r} column {c} is not finite");
+                double e = expected[r * width + c];
+                diff += (e - a) * (e - a);
+                norm += e * e;
+            }
+
+            errors[r] = norm == 0 ? Math.Sqrt(diff) : Math.Sqrt(diff / norm);
         }
 
-        return max;
+        median = errors.OrderBy(x => x).ElementAt(rows / 2);
+        return errors.Max();
     }
 
     [RealWeightsFact("HARTSY_USVG_CHECKPOINT", "HARTSY_USVG_REF", "HARTSY_USVG_IMAGE")]
@@ -54,8 +71,9 @@ public sealed class DeepEncoderRealWeightsTests(ITestOutputHelper output)
 
         Tensor expected = reference.GetTensor("tower_output");
         Assert.Equal(encoder.PlaceholderCount(size), (int)expected.Shape[0]);
-        float diff = MaxAbsDiff(expected, tower, out float scale);
-        output.WriteLine($"tower_output: max abs diff {diff:G4} (largest reference value {scale:G4})");
-        Assert.True(diff < 2e-3f * Math.Max(1f, scale), $"tower differs from upstream by {diff} (scale {scale})");
+        double worst = WorstRowError(expected.AsReadOnlySpan<float>(), tower.AsReadOnlySpan<float>(), encoder.OutputDim, out double median);
+        output.WriteLine($"tower_output: per-row relative error, median {median:E2}, worst {worst:E2} over {expected.Shape[0]} rows");
+        Assert.True(median < MedianBound, $"the median tower row differs from upstream by {median:E2} of its norm (bound {MedianBound:E1})");
+        Assert.True(worst < RowBound, $"a tower row differs from upstream by {worst:E2} of its norm (bound {RowBound:E1})");
     }
 }

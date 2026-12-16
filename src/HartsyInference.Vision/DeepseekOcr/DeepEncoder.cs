@@ -22,6 +22,9 @@ public sealed class DeepEncoder : IDisposable
     /// <summary>SAM ViT-B as this tower uses it: 12 blocks of width 768, window 14, global blocks 2/5/8/11, a 256-wide neck, then stride-2 convs to 512 and 1024.</summary>
     public static SamVitConfig SamViTB { get; } = new(16, 768, 12, 12, 4, 14, [2, 5, 8, 11], 256, [512, 1024]);
 
+    /// <summary>The stride-2 convs after SAM's neck are <c>net_2</c> and <c>net_3</c> in the checkpoint.</summary>
+    private static SamVitKeys SamKeys { get; } = new("net_{0}", 2);
+
     /// <summary>CLIP ViT-L as this tower embeds it: 24 blocks, width 1024, 16 heads, MLP 4096, quick GELU, epsilon 1e-5.</summary>
     public static VitPatchInputConfig ClipL { get; } = new(1024, 24, 16, 4096, 1e-5f, VitActivation.QuickGelu);
 
@@ -41,7 +44,7 @@ public sealed class DeepEncoder : IDisposable
     {
         ArgumentNullException.ThrowIfNull(weights);
         _clipConfig = clip ?? ClipL;
-        _sam = new SamVitImageEncoder(sam ?? SamViTB, weights, "model.sam_model.", Family);
+        _sam = new SamVitImageEncoder(sam ?? SamViTB, weights, "model.sam_model.", Family, SamKeys);
         try
         {
             _clip = new VitPatchInputTrunk(_clipConfig, weights, "model.vision_model.", Family);
