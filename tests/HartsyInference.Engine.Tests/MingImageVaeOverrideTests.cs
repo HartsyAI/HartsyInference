@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
@@ -158,17 +159,41 @@ public sealed class MingImageVaeOverrideTests : IDisposable
     }
 
     [Fact]
+    public void Request_WithThePinnedVae_ReturnsItsPathSoThePipelineDoesNotCheckItAgain()
+    {
+        byte[] bytes = "synthetic ming vae in a request"u8.ToArray();
+        string path = Write("request_vae.safetensors", bytes);
+        ImageRequest request = new() { Prompt = "p", Components = new ComponentOverrides { Vae = path } };
+
+        Assert.Equal(path, MingImageRecipe.RefuseUnsupported(request, PinnedTo(bytes)));
+        Assert.Null(MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "p" }));
+    }
+
+    [Fact]
+    public void Request_VaeHash_HonoursTheCallersCancellation()
+    {
+        byte[] bytes = "synthetic ming vae, cancelled"u8.ToArray();
+        string path = Write("cancelled_vae.safetensors", bytes);
+        ImageRequest request = new() { Prompt = "p", Components = new ComponentOverrides { Vae = path } };
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            MingImageRecipe.RefuseUnsupported(request, PinnedTo(bytes), new CancellationToken(canceled: true)));
+        Assert.Equal(0, VideoCheckpointHashCache.ComputeCountFor(path));
+    }
+
+    [Fact]
     public void Pipeline_RefusesAMismatchedVaeBeforeTheTextEncoderIsFetched()
     {
         const string missingDit = @"Z:\does-not-exist\ming_image_0.2_design_int8_convrot.safetensors";
-        const string missingLing = @"Z:\does-not-exist\ling_mini_2.0.safetensors";
         string wrong = Write("wrong_vae_pipeline.safetensors", "not the pinned vae"u8.ToArray());
+        using IDisposable knobs = KnobProfile.Create("ming-vae-order").With(EngineKnobs.SideModelAutofetch, false).Push();
         using IBackend cpu = new CpuBackend();
-        using MingImageRecipePipeline pipeline = new(missingDit, null, missingLing, cpu, cpu, [cpu], wrong);
-        ImageRequest request = new() { Prompt = "a red apple", Components = new ComponentOverrides { Vae = wrong } };
+        using MingImageRecipePipeline pipeline = new(missingDit, null, textEncoderOverride: null, cpu, cpu, [cpu], wrong);
+        ImageRequest request = new() { Prompt = "a red apple" };
         ImageEffectiveSettings settings = new() { Width = 2048, Height = 2048, Steps = 12, CfgScale = 1.0f };
 
-        // A refusal that came after the Ling fetch would fail on the missing encoder path instead.
+        // The wrong VAE comes only through the constructor, so the request's own refusals pass. The models root is empty and downloads are
+        // off, so a VAE check that came after the Ling fetch would fail on the missing encoder instead.
         NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
             pipeline.Generate(request, settings, progress: null, CancellationToken.None));
 

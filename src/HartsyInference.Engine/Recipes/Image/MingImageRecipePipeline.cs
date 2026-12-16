@@ -45,7 +45,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private int _disposed;
 
     /// <summary>Holds the DiT path, the variant, the Ling and VAE overrides and the backends. Nothing is fetched or loaded here.</summary>
-    /// <param name="vaeOverride">The caller's VAE file, already refused unless it is the pinned build; null takes the pinned VAE from the models root.</param>
+    /// <param name="vaeOverride">The caller's VAE file, refused on the first generation unless it is the pinned build; null takes the pinned VAE from the models root.</param>
     public MingImageRecipePipeline(string ditPath, string? variantName, string? textEncoderOverride, IBackend backend, IBackend textBackend,
         IBackend[] transformerBackends, string? vaeOverride = null)
     {
@@ -67,9 +67,9 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         cancel.ThrowIfCancellationRequested();
 
         // Every refusal runs before anything is downloaded or loaded.
-        MingImageRecipe.RefuseUnsupported(request);
+        string? acceptedVae = MingImageRecipe.RefuseUnsupported(request, cancel: cancel);
         MingImageSizing.Plan plan = MingImageSizing.PlanFor(settings.Width, settings.Height);
-        MingImagePackage package = EnsurePackage(cancel);
+        MingImagePackage package = EnsurePackage(acceptedVae, cancel);
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
         (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt, package);
@@ -129,19 +129,19 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         }
     }
 
-    /// <summary>Fetches the Ling encoder (or the caller's override) and the VAE, then resolves the package with them. Runs once, from the
+    /// <summary>Fetches the VAE and the Ling encoder (or the caller's overrides), then resolves the package with them. Runs once, from the
     /// first generation that passed every refusal.</summary>
-    private MingImagePackage EnsurePackage(CancellationToken cancel)
+    /// <param name="acceptedVae">The request's VAE, already checked to be the pinned build, so it is not checked again; null when the request names none.</param>
+    private MingImagePackage EnsurePackage(string? acceptedVae, CancellationToken cancel)
     {
         if (_package is not null) return _package;
+        // The VAE comes first: a wrong one is refused before the multi-gigabyte text encoder is fetched.
+        string vaePath = acceptedVae ?? (_vaeOverride is null
+            ? ModelFileLocator.RequireOrEnsure(null, SideModels.MingImageVae, "Ming-Image VAE", cancel, "VAE")
+            : MingImageRecipe.PinnedVaeOverride(_vaeOverride, MingImageManifest.Vae, cancel));
         string textEncoderPath = _textEncoderOverride
             ?? ModelDownloader.EnsureSideModelAsync(SideModels.MingImageTextEncoder02Int8ConvRot, onProgress: null, cancel)
                 .GetAwaiter().GetResult();
-        // The pinned VAE comes from the models root (fetched when absent, hash-checked when present); a caller's VAE is accepted
-        // only when it is that same pinned build (MingImageRecipe.PinnedVaeOverride).
-        string vaePath = _vaeOverride is null
-            ? ModelFileLocator.RequireOrEnsure(null, SideModels.MingImageVae, "Ming-Image VAE", cancel, "VAE")
-            : MingImageRecipe.PinnedVaeOverride(_vaeOverride, MingImageManifest.Vae, cancel);
         MingImagePackage package = MingImagePackageResolver.ResolveAsync(
             new MingImageRequest(_ditPath, _variantName, textEncoderPath, vaePath), cancel).GetAwaiter().GetResult();
         MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage);

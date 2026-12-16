@@ -67,7 +67,9 @@ public sealed class MingImageRecipe : IArchitectureRecipe
     /// <summary>Refuses, by name, every request field, component and upstream parameter the Ming-Image pipeline does not apply, and
     /// every size whose ratio is outside 1:4 to 4:1. Accepts the defaults in the forms a caller can send them: a
     /// number, a boolean, a string, or a <see cref="JsonElement"/>. Throws <see cref="NotSupportedException"/> for the first one set.</summary>
-    internal static void RefuseUnsupported(ImageRequest request)
+    /// <param name="pinnedVae">The VAE build a request's VAE must be; null is <see cref="MingImageManifest.Vae"/>. A test passes a synthetic file's.</param>
+    /// <returns>The path of the request's VAE, already checked to be the pinned build; null when the request names none.</returns>
+    internal static string? RefuseUnsupported(ImageRequest request, MingImageFile? pinnedVae = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -111,10 +113,11 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         if (request.ReferenceImages is { Count: > 0 }) throw Refuse("ReferenceImages", "reference images (image edit is a later milestone)");
 
         // Components: the Ling text encoder and the pinned VAE are the placements this recipe reads.
+        string? acceptedVae = null;
         ComponentOverrides? components = request.Components;
         if (components is not null)
         {
-            if (components.Vae is not null) PinnedVaeOverride(components.Vae, MingImageManifest.Vae, CancellationToken.None);
+            if (components.Vae is not null) acceptedVae = PinnedVaeOverride(components.Vae, pinnedVae ?? MingImageManifest.Vae, cancel);
             if (components.Qwen is not null) throw Refuse("Components.Qwen", "a Qwen text encoder (Ming-Image uses Ling)");
             if (components.Llama is not null) throw Refuse("Components.Llama", "a Llama text encoder (Ming-Image uses Ling)");
             if (components.Gemma is not null) throw Refuse("Components.Gemma", "a Gemma text encoder (Ming-Image uses Ling)");
@@ -142,6 +145,7 @@ public sealed class MingImageRecipe : IArchitectureRecipe
                     break;
             }
         }
+        return acceptedVae;
     }
 
     /// <summary>Accepts a caller's VAE only when it is the pinned Ming-Image VAE: found under the models root's VAE folder or as a path, of
@@ -163,6 +167,7 @@ public sealed class MingImageRecipe : IArchitectureRecipe
             throw Refuse("Components.Vae", $"a VAE override '{name}' of {bytes} bytes: only the pinned Ming-Image VAE is accepted "
                 + $"({pinned.Bytes} bytes, SHA-256 {pinned.Sha256})");
 
+        cancel.ThrowIfCancellationRequested();
         string actual = VideoCheckpointHashCache.GetSha256Async(path, cancel).GetAwaiter().GetResult();
         if (!string.Equals(actual, pinned.Sha256, StringComparison.OrdinalIgnoreCase))
             throw Refuse("Components.Vae", $"a VAE override '{name}' whose SHA-256 is {actual}, not the pinned Ming-Image VAE's {pinned.Sha256}");

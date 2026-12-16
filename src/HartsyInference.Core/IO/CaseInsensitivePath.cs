@@ -84,7 +84,8 @@ public static class CaseInsensitivePath
         {
             Logs.Debug($"[Paths] Could not list '{directory}' to match '{name}' ignoring case: {ex.Message}");
         }
-        spellings.Sort((a, b) => string.Equals(Path.GetFileName(a), name, StringComparison.Ordinal) ? -1
+        spellings.Sort((a, b) => string.Equals(a, b, StringComparison.Ordinal) ? 0
+            : string.Equals(Path.GetFileName(a), name, StringComparison.Ordinal) ? -1
             : string.Equals(Path.GetFileName(b), name, StringComparison.Ordinal) ? 1 : StringComparer.Ordinal.Compare(a, b));
         return spellings;
     }
