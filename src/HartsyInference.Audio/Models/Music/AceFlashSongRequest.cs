@@ -27,7 +27,12 @@ public sealed record AceFlashSongRequest
     /// <summary>The language of the words as a code of two or three letters, such as <c>en</c>.</summary>
     public string? Language { get; init; }
 
+    /// <summary>Lets the model write a score before the music, as upstream does by default. It takes longer, and the music follows it.</summary>
+    public bool WriteScore { get; init; } = true;
+
     public AceFlashSampling PlanSampling { get; init; } = AceFlashSampling.Plan;
+
+    public AceFlashSampling ScoreSampling { get; init; } = AceFlashSampling.Score;
 
     public AceFlashSampling MusicSampling { get; init; } = AceFlashSampling.Music;
 }

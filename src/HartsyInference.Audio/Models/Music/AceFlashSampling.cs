@@ -21,6 +21,10 @@ public sealed record AceFlashSampling
     /// <summary>The release's settings for the plan.</summary>
     public static AceFlashSampling Plan { get; } = new() { TopK = 30, TopP = 0.9f };
 
+    /// <summary>The release's settings for the score.</summary>
+    public static AceFlashSampling Score { get; } =
+        new() { Temperature = 0.7f, TopK = 30, TopP = 0.9f, RepetitionPenalty = 1.005f, PenaltyWindow = 100 };
+
     /// <summary>The release's settings for the music tokens.</summary>
     public static AceFlashSampling Music { get; } = new() { TopK = 100, TopP = 0.95f, RepetitionPenalty = 1.2f, PenaltyWindow = 50 };
 
