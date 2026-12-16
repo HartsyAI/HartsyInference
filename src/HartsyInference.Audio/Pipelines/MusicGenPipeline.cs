@@ -27,9 +27,10 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
     /// <para>The AudioCraft generation params (<c>set_generation_params</c>) are exposed per-call, defaulting to the
     /// config: <paramref name="guidance"/> = <c>cfg_coef</c> (3.0), <paramref name="temperature"/> (1.0),
     /// <paramref name="topK"/> (250), <paramref name="topP"/> (0.0 = off), <paramref name="useSampling"/> (true;
-    /// false = greedy argmax).</para></summary>
+    /// false = greedy argmax). <paramref name="onStep"/> gets (steps done, steps total).</para></summary>
     public float[] Synthesize(IBackend backend, Tensor t5States, float seconds = 8f, int seed = 0,
-        float? guidance = null, float? temperature = null, int? topK = null, float? topP = null, bool useSampling = true)
+        float? guidance = null, float? temperature = null, int? topK = null, float? topP = null, bool useSampling = true,
+        Action<int, int>? onStep = null)
     {
         ThrowIfDisposed();
         Stopwatch sw = Stopwatch.StartNew();
@@ -152,6 +153,7 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
 
             // The delay-masked frame just produced becomes the next step's input.
             for (int c = 0; c < k; c++) prev[c] = delayed[step, c];
+            onStep?.Invoke(step + 1, tTotal);
         }
 
         if (graphOn)

@@ -98,6 +98,9 @@ CudaDriverApi.cuLaunchKernel(func, grid, 1, 1, 256, 1, 1, 0, stream, (nint)args,
   `Duration` is not checked while one is set. `MusicService` resolves the variant once (the selector's, or `VariantOf` for a placed file) and
   uses it for the limits, the inputs and `ValidateRequest`.
 
+## Music Progress
+A music family declares its stages as data in `MusicModelDescriptor.Stages` (name and weight; the table may depend on the request, as YuE2's score stage does). Its synth reports through the `StagedProgress` the runner hands it, using an existing step callback or a thin one where the loop has none; the service adds the loading stage, throttles through `ThrottledProgress` and logs through `LoggedProgress` when the caller gave no sink. A new family only fills `Stages` and calls `progress.Report(stage, done, total)`; a total of 0 means unknown.
+
 ## GPU Weight Management
 - Preload with `backend.PreloadWeights(model.EnumerateWeights())`; dispose CPU weight tensors afterwards only if
   the residency policy guarantees they are not needed for streaming, recaching or fallback.

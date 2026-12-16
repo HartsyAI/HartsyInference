@@ -11,6 +11,7 @@ using HartsyInference.Diffusion.Models.Music;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -39,6 +40,10 @@ internal static class MiniMaxMusic3MusicModel
         ("q4_k", "q4_k"), ("q4_0", "q4_0"), ("q4", "q4_k"),
     ];
 
+    /// <summary>Relative cost of each stage; estimates, not measurements.</summary>
+    private static readonly (string Name, double Weight)[] Weights =
+        [(MusicStageNames.Tokens, 60), (MusicStageNames.Flow, 30), (MusicStageNames.Decode, 10)];
+
     /// <summary>A user-selected checkpoint (<see cref="AudioModelSelector.LocalPath"/>: any layout <see cref="MiniMaxMusic3FlowCheckpoint"/> reads) is honored for the flow transformer, and for the condition encoder when the file carries it — it participates in the cache key so switching checkpoints never serves the previous file's runner. The language model, depth decoder, vocoder, and tokenizer always come from the official repo (a DiT file does not carry them).</summary>
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
@@ -47,6 +52,7 @@ internal static class MiniMaxMusic3MusicModel
             $"{ResolveRepo(selector.Variant)}|{ResolveQuant(selector.Variant) ?? "bf16"}|{selector.LocalPath ?? ""}",
         LoadAsync = (context, selector, cancel) =>
             LoadAsync(context, ResolveRepo(selector.Variant), ResolveQuant(selector.Variant), selector.LocalPath, cancel),
+        Stages = _ => Weights,
     };
 
     /// <summary>A bare id is the released checkpoint; an <c>org/repo</c> variant passes through so a future official release needs no code change. The precision suffix does not affect repo selection.</summary>
@@ -152,7 +158,7 @@ internal static class MiniMaxMusic3MusicModel
         Logs.Info($"[Audio][MiniMaxMusic3] Loaded {repo} ({(quant is null ? "bf16" : quant)} language model, "
             + $"{vocoder.SampleRate} Hz stereo).");
 
-        MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             // ACE-Step's mapping, which the CLI and the request DTO already speak: the style/description rides in
@@ -176,7 +182,8 @@ internal static class MiniMaxMusic3MusicModel
                 backend.PreloadWeights(languageModel.EnumerateWeights());
                 backend.PreloadWeights(depthDecoder.EnumerateWeights());
                 (frameHiddens, produced) = autoregressive.Generate(backend, conditional, unconditional, frames,
-                    request.Seed, OnFrame, ct);
+                    request.Seed,
+                    progress is null ? null : (done, total) => progress.Report(MusicStageNames.Tokens, done, total), ct);
             }
             finally
             {
@@ -195,7 +202,8 @@ internal static class MiniMaxMusic3MusicModel
             {
                 backend.PreloadWeights(conditionEncoder.EnumerateWeights());
                 backend.PreloadWeights(dit.EnumerateWeights());
-                chunks = flow.Denoise(frameHiddens, produced, steps, cfgScale, request.Seed, OnStep, ct);
+                chunks = flow.Denoise(frameHiddens, produced, steps, cfgScale, request.Seed,
+                    progress is null ? null : (done, total) => progress.Report(MusicStageNames.Flow, done, total), ct);
             }
             finally
             {
@@ -214,6 +222,7 @@ internal static class MiniMaxMusic3MusicModel
                 {
                     ct.ThrowIfCancellationRequested();
                     waveforms[i] = vocoder.Decode(backend, chunks[i]);
+                    progress?.Report(MusicStageNames.Decode, i + 1, chunks.Length);
                 }
                 (float[] left, float[] right) = MiniMaxMusic3FlowPipeline.Stitch(waveforms, MiniMaxMusic3Vocoder.LatentHopLength);
                 Logs.Info($"[Audio][MiniMaxMusic3] Stage timing — autoregressive {autoregressiveMs / 1000.0:0.0}s, "
@@ -273,22 +282,5 @@ internal static class MiniMaxMusic3MusicModel
         languageWeights = language;
         ditWeights = transformer;
         return stack;
-    }
-
-    /// <summary>The autoregressive stage is the long pole — silence in the log reads as a hang.</summary>
-    private static void OnFrame(int done, int total)
-    {
-        if (done <= 3 || done % 100 == 0 || done == total)
-        {
-            Logs.Info($"[Audio][MiniMaxMusic3] Frame {done}/{total} ({done / MiniMaxMusic3ArPipeline.FrameRate:0.0}s of audio).");
-        }
-    }
-
-    private static void OnStep(int done, int total)
-    {
-        if (done <= 2 || done % 10 == 0 || done == total)
-        {
-            Logs.Info($"[Audio][MiniMaxMusic3] Flow-matching step {done}/{total}.");
-        }
     }
 }
