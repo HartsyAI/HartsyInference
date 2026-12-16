@@ -14,9 +14,9 @@ namespace HartsyInference.ModelAssets.Lora.Mappers;
 /// <c>text_encoders.model.layers.N.self_attn.qkv_proj</c> for the autoregressive stack and <c>diffusion_model.model.layers.N.*</c> for the
 /// acoustic one, plus <c>diffusion_model.vae2llm</c> / <c>llm2vae</c> with full-weight <c>.diff</c> / <c>.diff_b</c>.</para>
 /// <para>An adapter on a fused weight is cut by the rows the converter cuts it by (q, k, v; gate, up), through the same row windows FLUX.2 uses
-/// (<see cref="LoraGroupBuffer.AssignFusedRows"/>). A file is claimed only by a module no other family has: a fused <c>qkv_proj</c> or
-/// <c>gate_up_proj</c> under those two roots, a <c>nar_*</c> or <c>vae2llm</c> / <c>llm2vae</c> name, or the bare suffix on a module path.
-/// A bare <c>layers.N.self_attn.q_proj.lora_A.weight</c> stays the generic bare-checkpoint format.</para></summary>
+/// (<see cref="LoraGroupBuffer.AssignFusedRows"/>). A file is claimed only by something no other family spells this way: a fused <c>qkv_proj</c> or
+/// <c>gate_up_proj</c> under those two roots, a <c>nar_*</c> block name, or the bare suffix on a block path. <c>vae2llm</c> / <c>llm2vae</c> never claim
+/// a file (Lance has the same modules); they are read only once a block has. A bare <c>layers.N.self_attn.q_proj.lora_A.weight</c> stays the generic bare-checkpoint format.</para></summary>
 public static class Yue2LoraMapper
 {
     private const string BareDown = ".lora_A";
@@ -37,10 +37,6 @@ public static class Yue2LoraMapper
         if (!TrySplit(key, out string root, out LoraRole _, out bool bare))
         {
             return false;
-        }
-        if (ComfyTop.IsMatch(root) || NativeTop.IsMatch(root))
-        {
-            return true;
         }
         if (ComfyBlock.Match(root) is { Success: true } comfy)
         {

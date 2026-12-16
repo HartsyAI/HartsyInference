@@ -51,6 +51,15 @@ internal static class Yue2TinyLora
         return path;
     }
 
+        /// <summary>An int8_tensorwise <c>[16, 16]</c> weight with per-row scales and no rotation, quantized here from a dense one the way a published build was.</summary>
+    internal static Tensor Int8Weight()
+    {
+        Tensor dense = From(Enumerable.Range(0, 256).Select(i => 0.4f * MathF.Cos(i * 0.37f)).ToArray(), 16, 16);
+        (Tensor weight, Tensor rowScale) = Int8ConvRotCodec.QuantizeFromF32(dense, 0);
+        dense.Dispose();
+        weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = rowScale, ConvRotGroupSize = 0 };
+        return weight;
+    }
     private static float[] Values(int count, int seed)
     {
         float[] values = new float[count];

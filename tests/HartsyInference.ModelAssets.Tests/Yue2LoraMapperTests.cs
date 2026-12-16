@@ -35,13 +35,10 @@ public sealed class Yue2LoraMapperTests : IDisposable
     [InlineData("model.layers.3.self_attn.o_proj.lora_A")]
     [InlineData("layers.0.nar_self_attn.q_proj.lora_down.weight")]
     [InlineData("layers.4.nar_mlp.gate_proj.lora_A.weight")]
-    [InlineData("vae2llm.lora_A")]
     [InlineData("text_encoders.model.layers.0.self_attn.qkv_proj.lora_down.weight")]
     [InlineData("text_encoders.model.layers.9.mlp.gate_up_proj.lora_B.weight")]
     [InlineData("diffusion_model.model.layers.0.self_attn.qkv_proj.lora_up.weight")]
     [InlineData("diffusion_model.model.layers.27.mlp.gate_up_proj.lora_down.weight")]
-    [InlineData("diffusion_model.llm2vae.diff")]
-    [InlineData("diffusion_model.vae2llm.diff_b")]
     public void DetectClaimsEveryYue2Spelling(string key)
     {
         Assert.Equal(LoraFormat.Yue2, LoraFormatDetector.Detect(Descriptors(key)));
@@ -58,6 +55,18 @@ public sealed class Yue2LoraMapperTests : IDisposable
     public void DetectLeavesOtherFamiliesTheirOldFormat(LoraFormat expected, params string[] keys)
     {
         Assert.Equal(expected, LoraFormatDetector.Detect(Descriptors(keys)));
+    }
+
+    [Theory]
+    // Lance has the same vae2llm and llm2vae modules; they mark no file as YuE2's, so its LoRAs keep the format they get without this arm.
+    [InlineData("vae2llm.lora_A.weight", "vae2llm.lora_B.weight")]
+    [InlineData("vae2llm.lora_A", "vae2llm.lora_B")]
+    [InlineData("diffusion_model.vae2llm.lora_down.weight", "diffusion_model.vae2llm.lora_up.weight")]
+    [InlineData("diffusion_model.vae2llm.diff", "diffusion_model.vae2llm.diff_b")]
+    [InlineData("diffusion_model.llm2vae.diff", "diffusion_model.llm2vae.diff_b")]
+    public void DetectDoesNotClaimAFileThroughVae2LlmOrLlm2Vae(params string[] keys)
+    {
+        Assert.NotEqual(LoraFormat.Yue2, LoraFormatDetector.Detect(Descriptors(keys)));
     }
 
     [Theory]
@@ -250,6 +259,9 @@ public sealed class Yue2LoraMapperTests : IDisposable
         float[] biasDiff = Enumerable.Range(0, 8).Select(i => (i - 3) / 16f).ToArray();
         Dictionary<string, Tensor> tensors = new()
         {
+            // The diffs are read once a block marks the file; this native o_proj pair is that mark.
+            ["layers.0.self_attn.o_proj.lora_A"] = Yue2LoraTestFiles.From(new float[2 * 8], 2, 8),
+            ["layers.0.self_attn.o_proj.lora_B"] = Yue2LoraTestFiles.From(new float[8 * 2], 8, 2),
             ["diffusion_model.vae2llm.diff"] = Yue2LoraTestFiles.From(weightDiff, 8, 4),
             ["diffusion_model.vae2llm.diff_b"] = Yue2LoraTestFiles.From(biasDiff, 8),
         };
@@ -261,9 +273,9 @@ public sealed class Yue2LoraMapperTests : IDisposable
             ["vae2llm.weight"] = Yue2LoraTestFiles.From(weight, 8, 4),
             ["vae2llm.bias"] = Yue2LoraTestFiles.From(bias, 8),
         };
-        Dictionary<string, Tensor> ar = [];
+        Dictionary<string, Tensor> ar = new() { ["model.layers.0.self_attn.o_proj.weight"] = Yue2LoraTestFiles.From(new float[64], 8, 8) };
 
-        // The released geometry is enough: a diff names no fused projection.
+        // The released geometry is enough: neither the diffs nor the o_proj pair name a fused projection.
         using LoraFile file = LoraFile.Load(path);
         using CpuBackend backend = new();
         using LoraStack stack = new();

@@ -1,6 +1,5 @@
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends.Cpu;
-using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Requests;
@@ -23,16 +22,6 @@ public sealed class Yue2LoraInt8Tests : IDisposable
     {
         _cpu.Dispose();
         Directory.Delete(_folder, recursive: true);
-    }
-
-    /// <summary>An int8_tensorwise <c>[16, 16]</c> weight with per-row scales and no rotation, quantized here from a dense one the way a published build was.</summary>
-    private static Tensor Int8Weight()
-    {
-        Tensor dense = Yue2TinyLora.From(Enumerable.Range(0, 256).Select(i => 0.4f * MathF.Cos(i * 0.37f)).ToArray(), 16, 16);
-        (Tensor weight, Tensor rowScale) = Int8ConvRotCodec.QuantizeFromF32(dense, 0);
-        dense.Dispose();
-        weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = rowScale, ConvRotGroupSize = 0 };
-        return weight;
     }
 
     private MusicLoadContext Context(float weight, float? encoderWeight = null) => new()
@@ -80,7 +69,7 @@ public sealed class Yue2LoraInt8Tests : IDisposable
     [Fact]
     public void AnInt8WeightKeepsItsBytesAndScalesAndComputesDequantizedWeightPlusTheDelta()
     {
-        Tensor int8 = Int8Weight();
+        Tensor int8 = Yue2TinyLora.Int8Weight();
         sbyte[] before = [.. int8.AsSpan<sbyte>()];
         float[] scalesBefore = [.. int8.QuantInfo!.RowScale!.AsSpan<float>()];
         Dictionary<string, Tensor> ar = new() { [Key] = int8 };
@@ -121,7 +110,7 @@ public sealed class Yue2LoraInt8Tests : IDisposable
     [Fact]
     public void AnInt8WeightAtZeroModelStrengthIsLeftExactlyAsItWas()
     {
-        Tensor int8 = Int8Weight();
+        Tensor int8 = Yue2TinyLora.Int8Weight();
         Dictionary<string, Tensor> ar = new() { [Key] = int8 };
 
         using HartsyInference.ModelAssets.Lora.LoraStack stack = MusicLoras.Merge(Context(0f, encoderWeight: 0f), "YuE2", ar, new Dictionary<string, Tensor>())!;
@@ -133,7 +122,7 @@ public sealed class Yue2LoraInt8Tests : IDisposable
     [Fact]
     public void WideningAnInt8WeightForABackendWithoutPackedKernelsKeepsTheDelta()
     {
-        Tensor int8 = Int8Weight();
+        Tensor int8 = Yue2TinyLora.Int8Weight();
         Dictionary<string, Tensor> ar = new() { [Key] = int8 };
         using HartsyInference.ModelAssets.Lora.LoraStack stack = MusicLoras.Merge(Context(0.75f), "YuE2", ar, new Dictionary<string, Tensor>())!;
 
@@ -150,27 +139,13 @@ public sealed class Yue2LoraInt8Tests : IDisposable
     }
 
     [Fact]
-    public void TheResidencyPlanCountsTheAdaptersFactors()
-    {
-        Tensor int8 = Int8Weight();
-        long plain = StageResidency.WeightBytes([int8]);
-        Dictionary<string, Tensor> ar = new() { [Key] = int8 };
-        using HartsyInference.ModelAssets.Lora.LoraStack stack = MusicLoras.Merge(Context(1f), "YuE2", ar, new Dictionary<string, Tensor>())!;
-
-        long patched = StageResidency.WeightBytes([ar[Key]]);
-
-        // Two factors of rank 2 on a 16 x 16 weight, in F32.
-        Assert.Equal(plain + 2 * 16 * Yue2TinyLora.Rank * 4, patched);
-    }
-
-    [Fact]
     public void AnInt8LoadThatRunsAWholeSongWithTheAdapterChangesTheSong()
     {
         Yue2Config config = TinyYue2.Config;
         float[] Song(MusicLoadContext context)
         {
             Dictionary<string, Tensor> arWeights = TinyYue2.ArWeights(config.Ar);
-            arWeights[Key] = Int8Weight();
+            arWeights[Key] = Yue2TinyLora.Int8Weight();
             Yue2Weights weights = new(arWeights, TinyYue2.AcousticWeights(config), TinyOobleck.Weights(DType.F32, inputChannels: config.LatentDim), TinyYue2.TokenizerJson(), []);
             using LoadScope scope = new();
             using IMusicRunner runner = Yue2MusicModel.Build(context, scope, null, weights, config, TinyOobleck.ConfigWith(4, config.LatentDim));

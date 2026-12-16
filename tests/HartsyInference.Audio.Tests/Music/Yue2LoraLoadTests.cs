@@ -97,6 +97,10 @@ public sealed class Yue2LoraLoadTests : IDisposable
         // With the language side off only the acoustic stack moves, and the other way round: the two differ from each other, from the full run and from the plain one.
         Assert.Equal(4, new[] { plain, full, languageOff, acousticOff }.Select(Hash).Distinct().Count());
 
+        // A language-only adapter at model strength 1 and text-encoder strength 0 changes nothing: the samples are the base model's.
+        string languageAlone = Adapter("language", language: true, acoustic: false);
+        Assert.Equal(plain, Song(Stack(new LoraEntry { Model = languageAlone, Weight = 1, TextEncoderWeight = 0 })));
+
         // The same adapter written for one stack reproduces those partial runs exactly.
         string languageOnly = Adapter("language", language: true, acoustic: false);
         string acousticOnly = Adapter("acoustic", language: false, acoustic: true);
@@ -105,6 +109,24 @@ public sealed class Yue2LoraLoadTests : IDisposable
     }
 
     private static string Hash(float[] samples) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(samples.AsSpan())));
+
+    [Fact]
+    public void ABareStyleLoraSavedForAnotherModelEndsInAnErrorNamingTheFileNotInASilentNoOp()
+    {
+        // The Qwen-style spelling YuE2's native files use, at a hidden size this model does not have: every pair misses on shape.
+        Dictionary<string, Tensor> tensors = new()
+        {
+            ["layers.0.self_attn.q_proj.lora_A"] = Yue2TinyLora.From(new float[2 * 12], 2, 12),
+            ["layers.0.self_attn.q_proj.lora_B"] = Yue2TinyLora.From(new float[12 * 2], 12, 2),
+        };
+        string path = Path.Combine(_folder, "qwen-other-size.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+        foreach (Tensor tensor in tensors.Values) tensor.Dispose();
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => Load(Stack(new LoraEntry { Model = path })));
+
+        Assert.Contains("qwen-other-size.safetensors", error.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void ALoraThatMatchesNothingIsAnErrorNamingTheFileAndTheFileCanBeDeletedAfterwards()

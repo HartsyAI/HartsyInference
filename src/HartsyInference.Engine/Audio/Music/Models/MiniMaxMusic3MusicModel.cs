@@ -135,10 +135,10 @@ internal static class MiniMaxMusic3MusicModel
             MiniMaxMusic3WeightPolicy.PrepareDepthDecoder(depthWeights, repo, depthQuant, out IDisposable? depthQuantCache);
         IReadOnlyDictionary<string, Tensor> preparedDit =
             MiniMaxMusic3WeightPolicy.PrepareTransformer(ditWeights, repo, quant, out IDisposable? ditCast);
-        // Copies first, so the checkpoint dictionaries are not patched; the language model is the text-encoder side, the flow transformer the other.
+        // Copies first, so the checkpoint dictionaries are not patched. As before, every Transformer layer is tried on the flow transformer and on the language model.
         Dictionary<string, Tensor> languageCopy = new(preparedLanguage, StringComparer.Ordinal);
         Dictionary<string, Tensor> ditCopy = new(preparedDit, StringComparer.Ordinal);
-        ModelAssets.Lora.LoraStack? loras = MusicLoras.Merge(context, "MiniMaxMusic3", languageCopy, ditCopy);
+        ModelAssets.Lora.LoraStack? loras = MusicLoras.Merge(context, "MiniMaxMusic3", null, ditCopy, [languageCopy]);
         preparedLanguage = languageCopy;
         preparedDit = ditCopy;
 

@@ -70,6 +70,10 @@ public static class RecipeLoraMerge
                 clipGWeights: targets.ClipG,
                 textEncoder2Weights: targets.TextEncoder2,
                 transformerNativeNames: targets.TransformerNativeNames);
+            foreach (IDictionary<string, Tensor> more in targets.MoreTransformers ?? [])
+            {
+                merged += stack.ApplyTo(more, ModelAssets.Lora.LoraTarget.Transformer, backend, targets.TransformerNativeNames);
+            }
             // A LoRA whose only matches are at zero strength did match: zero means no effect, so it is not refused for that.
             if (merged == 0 && stack.Report.ZeroStrengthMatched == 0)
             {
