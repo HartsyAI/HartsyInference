@@ -1,19 +1,19 @@
-namespace HartsyInference.ThreeD.Models.Grog3D;
+namespace HartsyInference.ThreeD.Geometry.Ops;
 
-/// <summary>VGGT-Omega's depth unprojected into camera 0's frame (<c>unproject</c> and <c>observations</c> of <c>grog3d/utils/points.py</c>), at the precision training cached it:
-/// depth and confidence rounded to half precision, the geometry in double. Pixels at or below the confidence threshold are NaN.</summary>
-public static class Grog3DObservations
+/// <summary>Per-pixel depth maps of several posed cameras unprojected into one frame: the first camera's, optionally rotated again.</summary>
+public static class DepthUnprojector
 {
-    /// <summary>The points of every pixel, <c>[views, height, width, 3]</c> in camera 0's frame (rotated by <paramref name="frame"/>, rows = scene axes, when given), and each
-    /// pixel's confidence as half-rounded float32.</summary>
-    /// <param name="depth"><c>[views, height, width]</c> metric depth.</param>
-    /// <param name="confidence"><c>[views, height, width]</c> raw confidence (<c>1 + exp(x)</c>).</param>
+    /// <summary>The points of every pixel, <c>[views, height, width, 3]</c> in the first camera's frame (then rotated by <paramref name="frame"/>, rows = target axes, when given), and each
+    /// pixel's confidence. Pixels whose confidence is not above <paramref name="confidenceThreshold"/> are NaN.</summary>
+    /// <param name="depth"><c>[views, height, width]</c> metric depth along each camera's z axis.</param>
+    /// <param name="confidence"><c>[views, height, width]</c>.</param>
     /// <param name="extrinsics"><c>[views, 3, 4]</c> world-to-camera, OpenCV axes.</param>
     /// <param name="intrinsics"><c>[views, 3, 3]</c> in pixels.</param>
-    /// <param name="frame">A row-major 3x3 rotation into a gravity frame, or empty for none.</param>
-    public static (double[] Points, float[] Confidence) Compute(
+    /// <param name="frame">A row-major 3x3 rotation, or empty for none.</param>
+    /// <param name="roundToHalf">Round depth and confidence to half precision first, as a pipeline that trained on half-precision caches did; the geometry is double either way.</param>
+    public static (double[] Points, float[] Confidence) Unproject(
         ReadOnlySpan<float> depth, ReadOnlySpan<float> confidence, ReadOnlySpan<float> extrinsics, ReadOnlySpan<float> intrinsics,
-        int views, int height, int width, float confidenceThreshold = Grog3DRelease.ConfidenceThreshold, ReadOnlySpan<float> frame = default)
+        int views, int height, int width, float confidenceThreshold, ReadOnlySpan<float> frame = default, bool roundToHalf = false)
     {
         long pixels = (long)views * height * width;
         if (views <= 0 || height <= 0 || width <= 0 || depth.Length != pixels || confidence.Length != pixels || extrinsics.Length != views * 12
@@ -48,8 +48,8 @@ public static class Grog3DObservations
                 for (int x = 0; x < width; x++)
                 {
                     long p = ((long)v * height + y) * width + x;
-                    double d = (double)(Half)depth[(int)p];
-                    float c = (float)(Half)confidence[(int)p];
+                    double d = roundToHalf ? (double)(Half)depth[(int)p] : depth[(int)p];
+                    float c = roundToHalf ? (float)(Half)confidence[(int)p] : confidence[(int)p];
                     conf[p] = c;
                     if (!(c > confidenceThreshold))
                     {

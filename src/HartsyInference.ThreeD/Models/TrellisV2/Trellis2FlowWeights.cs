@@ -104,8 +104,7 @@ public sealed class Trellis2FlowWeights : IDisposable
                     continue;
                 }
 
-                bool linear = narrow != DType.F32 && entry.Key.StartsWith("blocks.", StringComparison.Ordinal)
-                    && entry.Key.EndsWith(".weight", StringComparison.Ordinal) && entry.Value.Shape.Rank == 2;
+                bool linear = narrow != DType.F32 && IsBlockLinear(entry.Key, entry.Value.Shape.Rank);
                 Tensor t = loader.ReadTensor(entry.Key, linear ? narrow : DType.F32);
                 owned.Add(t);
                 tensors[entry.Key] = t;
@@ -181,8 +180,10 @@ public sealed class Trellis2FlowWeights : IDisposable
     }
 
     // The transformer blocks' linear weights: the matrices, not the rank-1 norm gains.
-    private static bool IsBlockLinear(string key, Tensor t) =>
-        key.StartsWith("blocks.", StringComparison.Ordinal) && key.EndsWith(".weight", StringComparison.Ordinal) && t.Shape.Rank == 2;
+    private static bool IsBlockLinear(string key, Tensor t) => IsBlockLinear(key, t.Shape.Rank);
+
+    private static bool IsBlockLinear(string key, int rank) =>
+        key.StartsWith("blocks.", StringComparison.Ordinal) && key.EndsWith(".weight", StringComparison.Ordinal) && rank == 2;
 
     private static Dictionary<string, Tensor> ReadTensors(SafeTensorsLoader loader)
     {

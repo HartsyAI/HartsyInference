@@ -16,10 +16,12 @@ namespace HartsyInference.ThreeD.Tests.Grog3D;
 [Trait("Category", "GpuIntegration")]
 public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
 {
-    // Measured on the 3060 (relative RMS, worst stage over the three flows): Vulkan 7.5e-7, CUDA 1.7e-4 (the velocity; the earlier stages stay near 4e-7 on both). The bounds
-    // are about four times those, so a result near either is a finding.
+    // Measured on the 3060 (relative RMS, worst stage over the three flows; the earlier stages stay near 4e-7 everywhere): the velocity is Vulkan 7.5e-7, CUDA with TF32 1.7e-4,
+    // CUDA in plain F32 inside ExactGemmScope 5.5e-7: the CUDA deviation is TF32, and the exact run is as close as Vulkan. The bounds are about four times those, so a result near
+    // one of them is a finding.
     private const double VulkanBound = 3e-6;
     private const double CudaBound = 7e-4;
+    private const double ExactBound = 2.5e-6;
     private double _bound;
     private bool _exact;
 
@@ -74,7 +76,7 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
 
     private void RunAll(IBackend backend)
     {
-        _bound = backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
+        _bound = _exact ? ExactBound : backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
         output.WriteLine($"backend {backend.GetType().Name}{(_exact ? " (exact GEMM)" : "")}, build {(IsDebug ? "Debug" : "Release")}");
         List<string> failures = [];
         Structure(backend, failures);

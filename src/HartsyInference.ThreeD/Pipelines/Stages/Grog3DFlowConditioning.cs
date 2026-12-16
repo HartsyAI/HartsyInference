@@ -51,7 +51,9 @@ internal sealed class Grog3DFlowConditioning : IDisposable
             }
 
             using Tensor cells = perceiver.Encode(backend, points.Features, points.Lengths, cancellationToken);
-            using Tensor state = coords is null ? Share(cells) : Gather(cells, coords, resolution);
+            // the dense flow's tokens are the cells in x-major order, as the Perceiver emits them; a sparse flow reads the rows of its occupied cells
+            using Tensor? gathered = coords is null ? null : Gather(backend, cells, coords, resolution);
+            Tensor state = gathered ?? cells;
             int adapters = weights.Config.PointConditioning!.ResidualBlocks;
             for (int i = 0; i < adapters; i++)
             {
@@ -78,32 +80,23 @@ internal sealed class Grog3DFlowConditioning : IDisposable
         }
     }
 
-    // The dense flow's tokens are the cells in x-major order, as the Perceiver emits them.
-    private static Tensor Share(Tensor cells)
+    private static Tensor Gather(IBackend backend, Tensor cells, int[] coords, int resolution)
     {
-        Tensor copy = new(cells.Shape, DType.F32);
-        cells.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
-        return copy;
-    }
-
-    private static Tensor Gather(Tensor cells, int[] coords, int resolution)
-    {
-        int width = (int)cells.Shape[1], n = coords.Length / 4;
-        Tensor state = new(new TensorShape(n, width), DType.F32);
-        ReadOnlySpan<float> source = cells.AsReadOnlySpan<float>();
-        Span<float> target = state.AsSpan<float>();
+        int n = coords.Length / 4;
+        int[] rows = new int[n];
         for (int i = 0; i < n; i++)
         {
             int x = coords[i * 4 + 1], y = coords[i * 4 + 2], z = coords[i * 4 + 3];
             if ((uint)x >= (uint)resolution || (uint)y >= (uint)resolution || (uint)z >= (uint)resolution)
             {
-                state.Dispose();
                 throw new ArgumentException($"Cell {i} ({x}, {y}, {z}) lies outside the {resolution}³ lattice.", nameof(coords));
             }
 
-            source.Slice(((x * resolution + y) * resolution + z) * width, width).CopyTo(target.Slice(i * width, width));
+            rows[i] = (x * resolution + y) * resolution + z;
         }
 
+        Tensor state = new(new TensorShape(n, cells.Shape[1]), DType.F32);
+        backend.GatherRows(state, cells, rows);
         return state;
     }
 

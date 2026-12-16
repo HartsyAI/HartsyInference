@@ -1,5 +1,6 @@
-using HartsyInference.ThreeD.Models.TrellisV2;
+using HartsyInference.ThreeD.Geometry.Ops;
 using HartsyInference.ThreeD.Models.Grog3D;
+using HartsyInference.ThreeD.Models.TrellisV2;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -19,7 +20,9 @@ public sealed class Grog3DPointsParityTests
     public Grog3DPointsParityTests(ITestOutputHelper output) => _output = output;
 
     private static (double[] Points, float[] Confidence) Observe(Grog3DFixtureFile f, string name, float[] frame = default!)
-        => Grog3DObservations.Compute(f.Floats("in.depth"), f.Floats("in.confidence"), f.Floats("in.extrinsics"), f.Floats("in.intrinsics"), Views, Height, Width, frame: frame);
+        => DepthUnprojector.Unproject(
+            f.Floats("in.depth"), f.Floats("in.confidence"), f.Floats("in.extrinsics"), f.Floats("in.intrinsics"), Views, Height, Width, Grog3DRelease.ConfidenceThreshold, frame,
+            roundToHalf: true);
 
     [Theory]
     [InlineData("plain")]
@@ -58,7 +61,7 @@ public sealed class Grog3DPointsParityTests
         using Grog3DFixtureFile f = Grog3DFixtureFile.Open("grog3d_points_tiny.safetensors");
         (double[] points, _) = Observe(f, "plain");
 
-        (Grog3DCube cube, float[] flat) = Grog3DCube.Fit(points);
+        (PaddedCube cube, float[] flat) = PaddedCube.Fit(points, Grog3DRelease.CubePadding);
 
         float[] lo = f.Floats("cube.lo");
         Assert.Equal(lo[0], cube.LoX, 1e-6f);
@@ -75,10 +78,10 @@ public sealed class Grog3DPointsParityTests
     {
         using Grog3DFixtureFile f = Grog3DFixtureFile.Open("grog3d_points_tiny.safetensors");
         (double[] points, float[] confidence) = Observe(f, "plain");
-        Grog3DCube cube = Grog3DCube.Fit(points).Cube;
+        PaddedCube cube = PaddedCube.Fit(points, Grog3DRelease.CubePadding).Cube;
         float[] rgb = f.Floats("in.rgb");
 
-        int[] keep = Grog3DPointPacker.Select(points, confidence, cube, 4);
+        int[] keep = VoxelPointSelector.Select(points, confidence, cube, 4, Grog3DRelease.PointSelection);
         Grog3DPackedPoints packed = Grog3DPointPacker.Pack(points, confidence, rgb, cube, 4);
 
         Assert.Equal(f.Ints("pack.release.keep"), keep);
@@ -90,12 +93,12 @@ public sealed class Grog3DPointsParityTests
     {
         using Grog3DFixtureFile f = Grog3DFixtureFile.Open("grog3d_points_tiny.safetensors");
         (double[] points, float[] confidence) = Observe(f, "plain");
-        Grog3DCube cube = Grog3DCube.Fit(points).Cube;
+        PaddedCube cube = PaddedCube.Fit(points, Grog3DRelease.CubePadding).Cube;
         float[] rgb = f.Floats("in.rgb");
-        Grog3DPackOptions options = new() { FpsPoints = 5, MaxPointsPerVoxel = 3, FpsMaxGroup = 40 };
+        VoxelSelectOptions options = new() { FpsPoints = 5, MaxPointsPerVoxel = 3, FpsMaxGroup = 40 };
         int[] first = f.Ints("pack.crowded.perm0"), second = f.Ints("pack.crowded.perm1");
 
-        int[] keep = Grog3DPointPacker.Select(points, confidence, cube, 3, options, _ => first);
+        int[] keep = VoxelPointSelector.Select(points, confidence, cube, 3, options, _ => first);
         Grog3DPackedPoints packed = Grog3DPointPacker.Pack(points, confidence, rgb, cube, 3, options, _ => second);
 
         Assert.Equal(f.Ints("pack.crowded.keep"), keep);
@@ -104,15 +107,43 @@ public sealed class Grog3DPointsParityTests
     }
 
     [Fact]
+    public void ManyCrowdedVoxels_GiveTheSameSelectionOnEveryRun_AndTheTimeIsReported()
+    {
+        // 27 voxels of a 3^3 lattice, each holding 20000 points (above the 16384 cut): the farthest-point sampling of every voxel runs, in parallel
+        Random random = new(5);
+        int n = 27 * 20000;
+        double[] points = new double[n * 3];
+        float[] confidence = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            int voxel = i % 27;
+            points[i * 3] = voxel / 9 / 3.0 + random.NextDouble() / 3.0;
+            points[i * 3 + 1] = voxel / 3 % 3 / 3.0 + random.NextDouble() / 3.0;
+            points[i * 3 + 2] = voxel % 3 / 3.0 + random.NextDouble() / 3.0;
+            confidence[i] = (float)(1 + random.NextDouble() * 9);
+        }
+
+        PaddedCube cube = new(0, 0, 0, 1);
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        int[] first = VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection, seed: 3);
+        double seconds = clock.Elapsed.TotalSeconds;
+        int[] second = VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection, seed: 3);
+
+        _output.WriteLine($"{n} points in 27 crowded voxels (release limits): {first.Length} kept in {seconds:F2} s on {Environment.ProcessorCount} threads");
+        Assert.Equal(first, second);
+        Assert.Equal(27 * Grog3DRelease.PointSelection.MaxPointsPerVoxel, first.Length);
+    }
+
+    [Fact]
     public void TheSeededShuffle_GivesTheSameSelectionTwice_AndKeepsTheLimits()
     {
         using Grog3DFixtureFile f = Grog3DFixtureFile.Open("grog3d_points_tiny.safetensors");
         (double[] points, float[] confidence) = Observe(f, "plain");
-        Grog3DCube cube = Grog3DCube.Fit(points).Cube;
-        Grog3DPackOptions options = new() { FpsPoints = 5, MaxPointsPerVoxel = 3, FpsMaxGroup = 40 };
+        PaddedCube cube = PaddedCube.Fit(points, Grog3DRelease.CubePadding).Cube;
+        VoxelSelectOptions options = new() { FpsPoints = 5, MaxPointsPerVoxel = 3, FpsMaxGroup = 40 };
 
-        int[] a = Grog3DPointPacker.Select(points, confidence, cube, 3, options, seed: 7);
-        int[] b = Grog3DPointPacker.Select(points, confidence, cube, 3, options, seed: 7);
+        int[] a = VoxelPointSelector.Select(points, confidence, cube, 3, options, seed: 7);
+        int[] b = VoxelPointSelector.Select(points, confidence, cube, 3, options, seed: 7);
 
         Assert.Equal(a, b);
         Assert.Equal(a.Length, a.Distinct().Count());
