@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Backends;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
@@ -79,7 +80,10 @@ public sealed class SsmGenerationPipeline
         int[] promptIds = PromptBuilder.BuildPromptIds(request, _tokenizer, _template);
         if (promptIds.Length == 0) throw new ArgumentException("Prompt produced zero tokens.", nameof(request));
         // Every reservation below (the token list, the kept conversation's caches, the graph tables) is sized from what fits the window.
-        int maxTokens = ReplyBudget.Fit(request.MaxTokens, promptIds.Length, _model.ContextWindow);
+        int maxTokens = ReplyBudget.Fit(request.MaxTokens, promptIds.Length, _model.ContextWindow, _model.DeclaredContext);
+        if (maxTokens < request.MaxTokens)
+            Logs.Info($"[SSM] max_tokens {request.MaxTokens:N0} cut to {maxTokens:N0}: the {promptIds.Length:N0}-token prompt and the reply must fit "
+                + $"{ReplyBudget.Describe(_model.ContextWindow, _model.DeclaredContext)}.");
 
         SamplerChain sampler = SamplerChain.FromOptions(request.Sampling, _tokenizer, _model.VocabSize);
         List<int> generated = new(Math.Min(maxTokens, 4096));

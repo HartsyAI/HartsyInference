@@ -30,6 +30,9 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <inheritdoc/>
     public int ContextWindow => _model.MaxSequenceTokens;
 
+    /// <inheritdoc/>
+    public int DeclaredContext => _model.ContextLimit;
+
     /// <inheritdoc />
     public GgufMetadata Metadata { get; }
 

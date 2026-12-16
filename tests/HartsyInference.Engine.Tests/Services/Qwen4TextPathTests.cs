@@ -14,6 +14,7 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.Engine.Tests.Qwen4;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Ssm;
@@ -749,24 +750,27 @@ public sealed class Qwen4TextPathTests : IDisposable
         }
     }
 
-    /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default, and one over the model's context window is refused
-    /// naming the window, before anything is reserved for it.</summary>
+    /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default (<see cref="ReplyBudget"/> cuts one past the
+    /// context instead; its tests cover the cut).</summary>
     [Qwen4TinyFact]
-    public async Task MaxTokens_OutOfRange_IsRefusedByName()
+    public async Task MaxTokens_BelowOne_IsRefusedByName()
     {
         string path = WriteTokenizedTiny();
         using InferenceEngine engine = new("cpu");
         ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
-        TextRequest request = new() { Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }], Device = "cpu", Temperature = 0, MaxTokens = 2 };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }], Device = "cpu", Temperature = 0, MaxTokens = 2,
+        };
 
-        HartsyInferenceException zero = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request with { MaxTokens = 0 }));
-        HartsyInferenceException negative = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request with { MaxTokens = -3 }));
-        HartsyInferenceException huge = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request with { MaxTokens = int.MaxValue }));
+        HartsyInferenceException zero = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(spec, request with { MaxTokens = 0 }));
+        HartsyInferenceException negative = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(spec, request with { MaxTokens = -3 }));
         TextResult fine = await engine.Text.GenerateAsync(spec, request);
 
         Assert.Contains("max_tokens must be at least 1; got 0", zero.Message, StringComparison.Ordinal);
         Assert.Contains("got -3", negative.Message, StringComparison.Ordinal);
-        Assert.Contains("over this model's context window", huge.Message, StringComparison.Ordinal);
         Assert.True(fine.CompletionTokens >= 1, "a request in range after the refusals produced no token");
     }
 
