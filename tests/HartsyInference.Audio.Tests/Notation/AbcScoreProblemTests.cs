@@ -98,6 +98,33 @@ public sealed class AbcScoreProblemTests
         Assert.False(AbcScoreParser.Validate(valid + "\n").IsValid);
     }
 
+    [Theory]
+    [InlineData("\u001c")]
+    [InlineData("\u001d")]
+    [InlineData("\u001e")]
+    [InlineData("\u0085")]
+    [InlineData("\u2028")]
+    [InlineData("\u2029")]
+    [InlineData("\f")]
+    public void Lines_BreakOnEveryPythonLineBreak(string lineBreak)
+    {
+        string bad = Score("C16|").Replace("\n", lineBreak);
+        Assert.Equal(11, AbcScoreParser.Validate(bad).Errors[0].Line);
+        Assert.True(AbcScoreParser.Validate(Score("C32|").Replace("\n", lineBreak)).IsValid);
+    }
+
+    [Fact]
+    public void Compare_RefusesAScoreWithANoteMoreOrLess()
+    {
+        AbcScore one = AbcScoreParser.Parse(Score("C16D16|"));
+        AbcScore two = AbcScoreParser.Parse(Score("C16D8z8|"));
+        AbcScore three = AbcScoreParser.Parse(Score("C16D8E8|"));
+        Assert.False(AbcScoreComparer.Compare(two, three).Match);
+        Assert.False(AbcScoreComparer.Compare(three, two).Match);
+        Assert.False(AbcScoreComparer.Compare(one, three).Match);
+        Assert.True(AbcScoreComparer.Compare(one, one).Match);
+    }
+
     [Fact]
     public void ABomInFrontOfTheScore_IsRefused_AsTheReferenceDoes()
         => Assert.False(AbcScoreParser.Validate("\ufeff" + Score("C32|")).IsValid);
