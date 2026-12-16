@@ -343,6 +343,7 @@ internal static unsafe class GpuTransferHelper
 
         protected override void FreeDevice(ulong buffer, long bytes)
         {
+            CaptureGraphAllocations?.Remove(buffer);
             if (SynchronousFrees || PersistentBuffers.Remove(buffer))
             {
                 CudaMemory.Free(buffer);
@@ -400,8 +401,9 @@ internal static unsafe class GpuTransferHelper
         /// graph's arena leaves <see cref="LiveArenas"/> when the graph is disposed, and after that every buffer it
         /// handed out looks like an ordinary allocation — so the next teardown frees, individually, memory that was
         /// already released wholesale. The original code avoided this by capturing an arena-backed flag when the
-        /// activation was bound; this records the same fact at the same moment, and
-        /// <see cref="GpuTransferHelper.FreeGraphArena"/> drops the range when the arena goes.</remarks>
+        /// activation was bound; this records the same fact at the same moment. <see cref="GpuTransferHelper.FreeGraphArena"/> first
+        /// reads back and unbinds every activation and drops every sidecar inside the arena, so nothing references the range, and then
+        /// drops the range: a pool allocation later placed at one of its addresses is an ordinary buffer and is freed as one.</remarks>
         internal readonly HashSet<ulong> ArenaBuffers = new();
 
         /// <summary>Byte alignment of each member inside a weight-group allocation. 256 matches what the driver hands
@@ -560,9 +562,17 @@ internal static unsafe class GpuTransferHelper
             _slabMembers.Clear();
         }
 
-        /// <summary>A graph arena owns its allocations wholesale; nothing inside one is freed individually.</summary>
+        /// <summary>A graph arena owns its allocations wholesale, and a live graph its own graph memory; nothing inside either is freed
+        /// individually.</summary>
         protected override bool IsExternallyOwned(ulong buffer) =>
-            ArenaBuffers.Contains(buffer) || GpuTransferHelper.IsArenaPtr(this, buffer);
+            ArenaBuffers.Contains(buffer) || GpuTransferHelper.IsArenaPtr(this, buffer) || GraphAllocations.Contains(buffer);
+
+        /// <summary>Allocations the capture in progress made outside its arena, which become graph memory; null when no capture is recording.
+        /// A free of one during the capture is recorded into the graph and drops it from here.</summary>
+        internal HashSet<ulong>? CaptureGraphAllocations;
+
+        /// <summary>The graph memory of every live captured graph: never freed by a cache; its graph's owner frees it when the graph goes.</summary>
+        internal readonly HashSet<ulong> GraphAllocations = new();
 
         /// <summary>A Q8_1 sidecar describes an activation's CONTENTS, so a rebind stales it as surely as a swap
         /// does — including an in-place op that writes through the same buffer.</summary>
@@ -1113,7 +1123,102 @@ internal static unsafe class GpuTransferHelper
                     "remaining capture allocations fall back to pool nodes (set vram.graphArenaMb higher).");
             }
         }
-        return CudaMemory.Allocate(byteSize);
+        ulong allocated = CudaMemory.Allocate(byteSize);
+        s.CaptureGraphAllocations?.Add(allocated);
+        return allocated;
+    }
+
+    /// <summary>Starts recording the allocations a capture makes outside its arena (<see cref="State.CaptureGraphAllocations"/>).</summary>
+    internal static void BeginGraphAllocations() => BeginGraphAllocations(Resolve());
+
+    internal static void BeginGraphAllocations(State s) => s.CaptureGraphAllocations = new();
+
+    /// <summary>Stops recording and returns what the capture allocated outside its arena (null for none). With <paramref name="live"/> the
+    /// graph exists and owns them from now on; otherwise the capture failed and they never became memory anyone can use.</summary>
+    internal static HashSet<ulong>? EndGraphAllocations(bool live) => EndGraphAllocations(Resolve(), live);
+
+    internal static HashSet<ulong>? EndGraphAllocations(State s, bool live)
+    {
+        HashSet<ulong>? recorded = s.CaptureGraphAllocations;
+        s.CaptureGraphAllocations = null;
+        if (recorded is null || recorded.Count == 0) return null;
+        if (live) s.GraphAllocations.UnionWith(recorded);
+        return recorded;
+    }
+
+    /// <summary>Frees a destroyed graph's live allocations (<paramref name="allocations"/>, recorded at capture, those the graph freed itself
+    /// already dropped) back to the pool, with the stream drained on both sides as for an arena.</summary>
+    internal static void FreeGraphAllocations(State s, HashSet<ulong>? allocations)
+    {
+        if (allocations is null || allocations.Count == 0) return;
+        if (s.StreamHandle == 0)
+        {
+            foreach (ulong p in allocations) CudaMemory.Free(p);
+            return;
+        }
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
+        foreach (ulong p in allocations) CudaMemory.FreeAsync(p, s.StreamHandle, s);
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
+    }
+
+    /// <summary>The host side of releasing a graph's own memory (<paramref name="allocations"/>): every activation bound there is read back to
+    /// the host when <paramref name="readBack"/> (the graph ran, so the memory holds its results) and unbound; every sidecar, cached cast,
+    /// resident weight, cached-set entry and parked orphan there is dropped without a free (<see cref="FreeGraphAllocations"/> frees the
+    /// memory).</summary>
+    internal static void ForgetGraphAllocations(State s, HashSet<ulong>? allocations, bool readBack)
+    {
+        if (allocations is null || allocations.Count == 0) return;
+        List<Tensor>? bound = null;
+        foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> entry in s.ActivationCache)
+            if (allocations.Contains(entry.Value.Buffer))
+                (bound ??= []).Add(entry.Key);
+        if (bound is not null)
+        {
+            foreach (Tensor tensor in bound)
+            {
+                // Still listed as graph memory, so the read-back's release of the buffer is skipped.
+                if (readBack) OffloadActivation(tensor);
+                if (!s.ActivationCache.Remove(tensor, out (ulong Buffer, long Bytes) entry)) continue;
+                s.PinnedActivations.Remove(tensor);
+                s.CachedPointers.Remove(entry.Buffer);
+                tensor.ClearGpuBinding(s.Key);
+            }
+        }
+        List<Tensor>? sidecars = null;
+        foreach (KeyValuePair<Tensor, (ulong xq, ulong xd, ulong xs, int k)> entry in s.SidecarCache)
+        {
+            (ulong xq, ulong xd, ulong xs, _) = entry.Value;
+            if (allocations.Contains(xq) || allocations.Contains(xd) || allocations.Contains(xs))
+                (sidecars ??= []).Add(entry.Key);
+        }
+        if (sidecars is not null)
+        {
+            foreach (Tensor tensor in sidecars)
+            {
+                s.SidecarCache.Remove(tensor, out (ulong xq, ulong xd, ulong xs, int k) sc);
+                foreach (ulong p in (ulong[])[sc.xq, sc.xd, sc.xs])
+                    if (!allocations.Contains(p) && !IsArenaPtr(s, p)) CudaMemory.FreeAsync(p, s.StreamHandle, s);
+            }
+        }
+        List<(Tensor Weight, DType Type)>? casts = null;
+        foreach (KeyValuePair<Tensor, Dictionary<DType, (ulong Buffer, long Bytes)>> entry in s.WeightCastCache)
+            foreach (KeyValuePair<DType, (ulong Buffer, long Bytes)> cast in entry.Value)
+                if (allocations.Contains(cast.Value.Buffer))
+                    (casts ??= []).Add((entry.Key, cast.Key));
+        if (casts is not null)
+        {
+            foreach ((Tensor weight, DType type) in casts)
+            {
+                Dictionary<DType, (ulong Buffer, long Bytes)> byType = s.WeightCastCache[weight];
+                byType.Remove(type);
+                if (byType.Count == 0) s.WeightCastCache.Remove(weight);
+            }
+        }
+        foreach (Tensor weight in s.WeightCache.Where(entry => allocations.Contains(entry.Value)).Select(static entry => entry.Key).ToArray())
+            s.WeightCache.Remove(weight);
+        s.CachedPointers.ExceptWith(allocations);
+        foreach (ulong orphan in s.Orphans.Keys.Where(allocations.Contains).ToArray()) s.Orphans.Remove(orphan);
+        s.GraphAllocations.ExceptWith(allocations);
     }
 
     /// <summary>Copies a tensor's host bytes to the device on the compute stream.</summary>
@@ -1258,30 +1363,97 @@ internal static unsafe class GpuTransferHelper
         }
     }
 
-    /// <summary>Releases a per-capture arena when its graph is disposed (stream-ordered free).</summary>
+    /// <summary>Releases a per-capture arena when its graph is disposed: nothing keeps an address inside it (<see cref="ForgetGraphArena"/>),
+    /// then the arena goes back to the stream-ordered pool it came from, with the stream drained on both sides of the free.</summary>
     public static void FreeGraphArena(ulong basePtr)
     {
         if (basePtr == 0) return;
         State s = Resolve();
+        if (!ForgetGraphArena(s, basePtr)) return;
+        // A pool block goes back to its pool through the stream-ordered free; the drains keep it from another allocation while replay work runs.
+        if (s.StreamHandle == 0)
+        {
+            CudaMemory.Free(basePtr);
+            return;
+        }
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
+        CudaMemory.FreeAsync(basePtr, s.StreamHandle, s);
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
+    }
+
+    /// <summary>The host side of an arena's release: every activation bound inside it is read back to the host and unbound, every Q8_1 sidecar
+    /// with a pointer inside it is dropped (its other pointers freed), and the arena leaves <see cref="State.LiveArenas"/> and its addresses
+    /// leave <see cref="State.ArenaBuffers"/>. False when <paramref name="basePtr"/> is not a live arena of <paramref name="s"/>.</summary>
+    /// <remarks>Run while the arena is still live, so the read-backs and sidecar frees skip its own pointers. Once nothing references the range,
+    /// forgetting it is safe; keeping it would mark a later pool allocation at one of its addresses as arena-owned, and that buffer would never
+    /// be freed. A caller may still read a tensor after disposing its graph, so the activation keeps its contents on the host.</remarks>
+    internal static bool ForgetGraphArena(State s, ulong basePtr)
+    {
+        int index = -1;
         for (int i = 0; i < s.LiveArenas.Count; i++)
         {
-            if (s.LiveArenas[i].basePtr == basePtr)
-            {
+            if (s.LiveArenas[i].basePtr != basePtr) continue;
+            index = i;
+            break;
+        }
+        if (index < 0) return false;
+        ulong end = basePtr + (ulong)s.LiveArenas[index].capacity;
+        List<Tensor>? bound = null;
+        foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> entry in s.ActivationCache)
+            if (entry.Value.Buffer >= basePtr && entry.Value.Buffer < end)
+                (bound ??= []).Add(entry.Key);
+        // The bytes come back to the host and the entry leaves the cache; the arena buffer itself is skipped.
+        if (bound is not null)
+            foreach (Tensor tensor in bound) OffloadActivation(tensor);
+        UnbindActivationsInArena(s, basePtr, streamCaptures: false);
+        List<Tensor>? sidecars = null;
+        foreach (KeyValuePair<Tensor, (ulong xq, ulong xd, ulong xs, int k)> entry in s.SidecarCache)
+        {
+            (ulong xq, ulong xd, ulong xs, _) = entry.Value;
+            if ((xq >= basePtr && xq < end) || (xd >= basePtr && xd < end) || (xs >= basePtr && xs < end))
+                (sidecars ??= []).Add(entry.Key);
+        }
+        if (sidecars is not null)
+            foreach (Tensor tensor in sidecars) RemoveSidecar(s, tensor);
+        ForgetWeightsInRange(s, basePtr, end);
+        // A buffer a rebind left owned by nothing (an in-place op re-cached its tensor elsewhere) stays in the cached set until teardown
+        // frees it; one carved from this arena goes with the arena instead.
+        s.CachedPointers.RemoveWhere(p => p >= basePtr && p < end);
+        foreach (ulong orphan in s.Orphans.Keys.Where(p => p >= basePtr && p < end).ToArray()) s.Orphans.Remove(orphan);
+        s.LiveArenas.RemoveAt(index);
+        s.ArenaBuffers.RemoveWhere(p => p >= basePtr && p < end);
+        return true;
+    }
 
-                s.LiveArenas.RemoveAt(i);
-                // The recorded pointers are deliberately NOT forgotten here. Once an arena is released its
-                // addresses are gone, so a buffer that came from it must stay un-freeable for as long as anything
-                // still references it — dropping the record is what lets a later sweep free an address the driver
-                // already reclaimed. The original carried the same fact as a per-activation flag that was never
-                // cleared either.
-                // SYNCHRONOUS free on a drained stream: arena release is a cold path (end of a
-                // generation), and an async free here races the pool — the freed block can be handed to
-                // another backend's allocations while replay work is still in flight on the original
-                // stream (intermittent CudaGraph_RepeatedReplay flake when suites interleave backends).
-                if (s.StreamHandle != 0) CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
-                CudaMemory.Free(basePtr);
-                return;
+    /// <summary>Drops every cached weight cast (and, defensively, every resident weight) whose buffer lies in <c>[start, end)</c>, with its
+    /// cached-buffer record, without a free: a cast first cached while a capture ran was carved from the arena, which goes as a whole. The
+    /// next use casts again.</summary>
+    private static void ForgetWeightsInRange(State s, ulong start, ulong end)
+    {
+        List<(Tensor Weight, DType Type)>? casts = null;
+        foreach (KeyValuePair<Tensor, Dictionary<DType, (ulong Buffer, long Bytes)>> entry in s.WeightCastCache)
+            foreach (KeyValuePair<DType, (ulong Buffer, long Bytes)> cast in entry.Value)
+                if (cast.Value.Buffer >= start && cast.Value.Buffer < end)
+                    (casts ??= []).Add((entry.Key, cast.Key));
+        if (casts is not null)
+        {
+            foreach ((Tensor weight, DType type) in casts)
+            {
+                Dictionary<DType, (ulong Buffer, long Bytes)> byType = s.WeightCastCache[weight];
+                s.CachedPointers.Remove(byType[type].Buffer);
+                byType.Remove(type);
+                if (byType.Count == 0) s.WeightCastCache.Remove(weight);
             }
+        }
+        List<Tensor>? weights = null;
+        foreach (KeyValuePair<Tensor, ulong> entry in s.WeightCache)
+            if (entry.Value >= start && entry.Value < end)
+                (weights ??= []).Add(entry.Key);
+        if (weights is null) return;
+        foreach (Tensor weight in weights)
+        {
+            s.CachedPointers.Remove(s.WeightCache[weight]);
+            s.WeightCache.Remove(weight);
         }
     }
 
@@ -1294,8 +1466,9 @@ internal static unsafe class GpuTransferHelper
     /// <summary>Explicit-owner variant used after a state has been removed from implicit routing for teardown.</summary>
     internal static void FreeDevice(State s, ulong gpuPtr)
     {
-        if (gpuPtr != 0 && !s.CachedPointers.Contains(gpuPtr) && !IsArenaPtr(s, gpuPtr))
+        if (gpuPtr != 0 && !s.CachedPointers.Contains(gpuPtr) && !IsArenaPtr(s, gpuPtr) && !s.GraphAllocations.Contains(gpuPtr))
         {
+            s.CaptureGraphAllocations?.Remove(gpuPtr);
             // The caller owns this one after all, so SweepOrphans must not free it a second time.
             if (s.Orphans.Count != 0) s.Orphans.Remove(gpuPtr);
             CudaMemory.FreeAsync(gpuPtr, s.StreamHandle, s);
