@@ -58,7 +58,7 @@ public sealed class HaruMoeReferenceTests(ITestOutputHelper output)
     {
         NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
             HaruGgufCheckpoint.Open(Fixture("haru_moe_tiny.gguf"), [Fixture("haru_moe_tiny_audio.safetensors")], capacity: 64, dequantizeToF32: false));
-        Assert.Contains("output scales", error.Message, StringComparison.Ordinal);
+        Assert.Contains("output scale", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
