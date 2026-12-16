@@ -32,7 +32,7 @@ git preserves removed history.
 | FLUX.3 Image Klein: architecture, gap analysis against BFL code, licence and gating, file sizes, real-weight results | [Research/FLUX3_KLEIN_ARCHITECTURE.md](Research/FLUX3_KLEIN_ARCHITECTURE.md) |
 | ACE Music V1 Flash (songs from a description and lyrics): stages, licence limits and credit, options, known static, what is missing | [Checklists/MODEL_STATUS_AUDIO.md](Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash) |
 | Unlimited-SVG (image to SVG text): pins, licence, tower and decoder shape, reference method, evidence, what the pictures show, limits | [Research/UNLIMITED_SVG_ARCHITECTURE.md](Research/UNLIMITED_SVG_ARCHITECTURE.md) |
-| Haru-4B (full-duplex speech-to-speech): pins, constants, frame loop, codec key map, reuse map, evidence | [Research/HARU_ARCHITECTURE.md](Research/HARU_ARCHITECTURE.md) |
+| Haru-4B and Haru-122B (full-duplex speech-to-speech): pins, constants, frame loop, codec key map, reuse map, the NVFP4 mixture-of-experts trunk, evidence | [Research/HARU_ARCHITECTURE.md](Research/HARU_ARCHITECTURE.md) |
 | Bernini-R (ByteDance, Wan 2.1 1.3B and Wan 2.2 A14B fine-tunes): pins, what differs from plain Wan, guidance modes, memory | [Research/BERNINI_R_ARCHITECTURE.md](Research/BERNINI_R_ARCHITECTURE.md) |
 | Duo v1 weights (inclusionAI): pins and hashes, distributed-checkpoint format, qkv and fc1 layout traps, merge numerics, AdaLN tables, licence terms | [Research/DUO_V1_WEIGHTS.md](Research/DUO_V1_WEIGHTS.md) |
 | Kim_Vocal_2 vocal separator (UVR MDX-Net): pins, graph, pipeline constants, licence status, engine surface | [Research/KIM_VOCAL2_SEPARATOR.md](Research/KIM_VOCAL2_SEPARATOR.md) |
@@ -54,6 +54,7 @@ git preserves removed history.
 | SAM 3D Objects (image + mask to Gaussian splats with pose; the mesh decoder is not ported): licence text, stage map, constants, checkpoint layouts of the ungated mirror, MoGe, device memory at 8 GiB, CPU parity against upstream, colour-path trace | [Research/SAM3D_OBJECTS_ARCHITECTURE.md](Research/SAM3D_OBJECTS_ARCHITECTURE.md) |
 | Hy4 Flash (Tencent, 220B MoE with Engram, iHC and indexed attention): pins, licence terms, architecture constants, weight sizes, key map, open questions | [Research/HY4_FLASH_ARCHITECTURE.md](Research/HY4_FLASH_ARCHITECTURE.md) |
 | Sage S2.1 Flash (`glm5_next`: KDA + NoPE compressed-pool DSA layers under mHC, 288-expert clamped-SwiGLU MoE, MTP, vision, SciPerception projectors): pins, licence, key layout traps, FP8 quantized set | [Research/SAGE_S21_FLASH_ARCHITECTURE.md](Research/SAGE_S21_FLASH_ARCHITECTURE.md) |
+| Universal Brain (Meta FAIR EEG encoder, research use, CC-BY-NC-4.0): pins, what runs, scope and refusals, evidence | [Research/UNIVERSAL_BRAIN_ARCHITECTURE.md](Research/UNIVERSAL_BRAIN_ARCHITECTURE.md) |
 | Amazon Ergo (1.1T MoE, sandwich norms + residual gates, ungated relu² experts, MXFP4): pins, licence terms, architecture constants, checkpoint layout and sizes, key map, tokenizer and template, what the engine reuses and lacks | [Research/ERGO_ARCHITECTURE.md](Research/ERGO_ARCHITECTURE.md) |
 | Debugging traps | [Checklists/TROUBLESHOOTING.md](Checklists/TROUBLESHOOTING.md) |
 | Multi-GPU configuration | [MULTI_GPU.md](MULTI_GPU.md) |

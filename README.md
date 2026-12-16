@@ -33,7 +33,7 @@ ImageResult image = await engine.Images.GenerateAsync(
 ```
 
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
-VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
+VoiceConversion, Fx, Embeddings, Decisions and Signals. Inspect the service interfaces for their request/result contracts.
 
 Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
 Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
@@ -46,6 +46,12 @@ grows. `--cot full` makes the model write an ABC score first: it is off by defau
 quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
 model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
 ([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
+
+Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
+on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
+It is a research encoder, not a medical device, and EEG only (MEG, iEEG, fMRI and fNIRS are refused). The weights are about 520 MB and CC-BY-NC-4.0:
+non-commercial, so hosting them on a service is not covered. It has been checked against the upstream code on the CPU (float32) and on CUDA (3060: 7e-4 relative RMS to the CPU's tokens with TF32, 1.3 GB of device memory, 55-103 ms per 8 s window). See
+[the architecture note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNIVERSAL_BRAIN_ARCHITECTURE.md).
 
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip

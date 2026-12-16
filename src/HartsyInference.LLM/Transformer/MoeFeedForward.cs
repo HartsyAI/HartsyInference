@@ -1100,7 +1100,13 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     ReadOnlySpan<int> idx = CollectionsMarshal.AsSpan(expertTokens[ex]);
                     Tensor gatheredRows = new(new TensorShape(1, idx.Length, h), DType.F32);
                     backend.GatherRows(gatheredRows, x, idx);
+                    long callStart = streamed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     Tensor expOut = RoutedExpert(backend, gatheredRows, idx.Length, ex);
+                    if (streamed)
+                    {
+                        offload.AddStreamedWait(System.Diagnostics.Stopwatch.GetTimestamp() - callStart);
+                        offload.RecordStreamedExpert(assignment.Key);
+                    }
                     gatheredRows.Dispose();
                     backend.ScatterAddRows(output, expOut, idx, CollectionsMarshal.AsSpan(expertWeights[ex]));
                     expOut.Dispose();
@@ -1444,6 +1450,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             {
                 bool cached = _offPlan[i].Placement == ExpertPlacement.Gpu;
                 offload.Record(cached ? ExpertPlacement.Gpu : ExpertPlacement.Cpu, streamed: !cached, _offPlan[i].Rows);
+                if (!cached) offload.RecordStreamedExpert(_offPlan[i].Key);
             }
             GroupedOffloadCalls++;
             GroupedOffloadStreamedExperts += streamedExperts;
@@ -1599,8 +1606,10 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     if (_fusedStreamed.Count > 0)
                     {
                         using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
+                        long uploadStart = System.Diagnostics.Stopwatch.GetTimestamp();
                         if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
                         else backend.PreloadWeights(_fusedStreamed);
+                        offload.AddStreamedWait(System.Diagnostics.Stopwatch.GetTimestamp() - uploadStart);
                     }
                     using StageProfiler.Scope fusedScope = StageProfiler.Begin(backend, "moe", "fused");
                     backend.MoeExpertsFusedRows(output, x, _fusedRun.AsSpan(0, rows), topkWeight, FusedExperts, k);
@@ -1619,6 +1628,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 if (!_fusedOnDevice[_offPlan[i].Key.Expert]) continue;
                 bool streamed = _offPlan[i].Placement != ExpertPlacement.Gpu;
                 offload.Record(streamed ? ExpertPlacement.Cpu : ExpertPlacement.Gpu, streamed, _offPlan[i].Rows);
+                if (streamed) offload.RecordStreamedExpert(_offPlan[i].Key);
             }
             if (hostExperts > 0)
             {

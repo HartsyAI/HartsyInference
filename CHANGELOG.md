@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.484
+
+- Universal Brain base (Meta FAIR, research use, CC-BY-NC-4.0: non-commercial, not for a hosted service, not a medical device) turns an EEG recording into one 768-wide token per channel and half second: `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy`, `POST /v1/native/signal/embed`. EEG only: MEG, iEEG, fMRI and fNIRS are refused by name. Filtering, resampling and scaling follow the release's preprocessing (checked against MNE), every encoder stage and all 8 windows of a real 61 s recording match the upstream modules at F32 on the CPU, and on an RTX 3060 the recording's tokens match the CPU's to 7.2e-4 relative RMS (TF32), 55-103 ms per 8 s window at 1.3 GB of device memory; upstream's BF16 flash attention was not compared.
+
 ## alpha.483
 
 - Unlimited-SVG (`unlimited-svg`, Baidu, MIT) turns one picture into SVG text: `hartsy text -m unlimited-svg --image pic.png` writes a `.svg`, and `POST /v1/chat/completions` takes one `image_url` part. On an RTX 3060 a picture took about 30 s and peaked at 8.34 GiB; shapes and large text come out close to exact, but circles in logos can bend, "&" can become "S" and a shape can take its neighbour's colour. Against a float32 reference its 263-token reply matched at every position; speed against upstream and Vulkan end to end were not run. The SVG is text and is never run.

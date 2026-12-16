@@ -74,11 +74,11 @@ public sealed class SignalRouteTests : IAsyncLifetime
     [Theory]
     [InlineData("meg")]
     [InlineData("fmri")]
-    public async Task OtherDevices_AreA400ThatNamesTheDevice(string device)
+    public async Task OtherDevices_AreA501ThatNamesTheDevice(string device)
     {
         HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/signal/embed", Body(device));
 
-        Assert.NotEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
         Assert.Contains(device, await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
     }
 

@@ -105,6 +105,10 @@ internal sealed unsafe class HaruLm : IDisposable
     /// <summary>The raw codec latent of a normalized one, <c>x / scale - bias</c>.</summary>
     internal float Unscale(float normalized) => normalized / _latentScale - _latentBias;
 
+    /// <summary>The root mean square of the last position's token embedding and of what each audio stream added to it, from the latest
+    /// <see cref="Embed"/>; zero for a stream that position did not carry. A diagnostic for a stream whose scale is wrong.</summary>
+    internal HaruInputRms LastInputRms { get; private set; }
+
     /// <summary>Clears the conversation: every layer's recurrent state and the attention cache.</summary>
     internal void Reset() => _trunk.ResetState();
 
@@ -121,8 +125,10 @@ internal sealed unsafe class HaruLm : IDisposable
         }
         Tensor embeds = new(new TensorShape(1, rows, HiddenSize), DType.F32);
         _trunk.EmbedLookup(embeds, tokens.ToArray());
-        AddStream(backend, embeds, _modelAudio, modelLatents, modelMask, rows);
-        AddStream(backend, embeds, _userAudio, userLatents, userMask, rows);
+        float tokenRms = LastRowRms(embeds, rows);
+        float modelRms = AddStream(backend, embeds, _modelAudio, modelLatents, modelMask, rows);
+        float userRms = AddStream(backend, embeds, _userAudio, userLatents, userMask, rows);
+        LastInputRms = new HaruInputRms(tokenRms, modelRms, userRms);
         return embeds;
     }
 
@@ -221,12 +227,25 @@ internal sealed unsafe class HaruLm : IDisposable
         }
     }
 
-    private void AddStream(IBackend backend, Tensor embeds, HaruAudioProjector projector, ReadOnlySpan<float> latents,
+    private float LastRowRms(Tensor rowsTensor, int rows)
+    {
+        int h = HiddenSize;
+        ReadOnlySpan<float> last = new((float*)rowsTensor.DataPointer + (long)(rows - 1) * h, h);
+        double sum = 0;
+        foreach (float v in last)
+        {
+            sum += (double)v * v;
+        }
+        return (float)Math.Sqrt(sum / h);
+    }
+
+    /// <summary>Adds the stream's projection to the masked rows and returns the RMS of what the last row received (zero when it received nothing).</summary>
+    private float AddStream(IBackend backend, Tensor embeds, HaruAudioProjector projector, ReadOnlySpan<float> latents,
         ReadOnlySpan<bool> mask, int rows)
     {
         if (latents.IsEmpty)
         {
-            return;
+            return 0f;
         }
         int d = _config.LatentDim;
         if (latents.Length != rows * d || (!mask.IsEmpty && mask.Length != rows))
@@ -254,6 +273,17 @@ internal sealed unsafe class HaruLm : IDisposable
                 e[(long)r * h + c] += p[(long)r * h + c];
             }
         }
+        if (!mask.IsEmpty && !mask[rows - 1])
+        {
+            return 0f;
+        }
+        double sum = 0;
+        for (int c = 0; c < h; c++)
+        {
+            double v = p[(long)(rows - 1) * h + c];
+            sum += v * v;
+        }
+        return (float)Math.Sqrt(sum / h);
     }
 
     private static float Scalar(IReadOnlyDictionary<string, Tensor> weights, string key)

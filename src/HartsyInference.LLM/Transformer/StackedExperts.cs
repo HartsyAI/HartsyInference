@@ -54,6 +54,17 @@ public static class StackedExperts
         }
     }
 
+    /// <summary>Multiplies the <see cref="Tensor.Fp8ScaleFactor"/> of expert <c>x</c>'s view, named by <paramref name="targetFormat"/>, by <c>scales[x]</c>: the
+    /// scale of a packed expert, which the matmul applies to its product instead of to the packed values.</summary>
+    public static void ScaleViews(IDictionary<string, Tensor> views, string targetFormat, ReadOnlySpan<float> scales)
+    {
+        ArgumentNullException.ThrowIfNull(views);
+        for (int x = 0; x < scales.Length; x++)
+        {
+            views[Name(targetFormat, x)].Fp8ScaleFactor *= scales[x];
+        }
+    }
+
     /// <summary>A row view of <paramref name="flat"/>, carrying the matching rows of its per-row quantisation scales.</summary>
     private static Tensor View(Tensor flat, long firstRow, int rows, string name)
     {
