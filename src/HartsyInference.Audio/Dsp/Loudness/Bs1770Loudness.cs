@@ -7,29 +7,41 @@ public static class Bs1770Loudness
     private const double BlockSeconds = 0.4, StepFraction = 0.25, AbsoluteGateLufs = -70.0, RelativeGateLu = -10.0, OffsetDb = -0.691;
 
     /// <summary>The integrated loudness in LUFS; negative infinity when every block is gated out (silence).</summary>
-    /// <exception cref="ArgumentException">The audio is shorter than one 400 ms gating block.</exception>
-    public static double Integrated(ReadOnlySpan<float> samples, int sampleRate)
+    /// <param name="zeroPaddedTailBlock">Block the signal the way descript's audiotools meter does (the one the DAC-family codecs' training and inference code
+    /// normalises with): the audio is first zero-padded to 0.5 s, and the blocks are the 400 ms windows of a stride of 100 ms that cover it, so a last
+    /// block that runs past the end is kept with its missing samples as zeros, where pyloudnorm (the default) counts whole blocks only. The two agree
+    /// whenever the length falls on a block start, and otherwise differ by a fraction of a LU (0.22 LU on a 3.93 s clip, see the DACVAE parity test).</param>
+    /// <exception cref="ArgumentException">The audio is shorter than one 400 ms gating block (and the padded layout is not asked for).</exception>
+    public static double Integrated(ReadOnlySpan<float> samples, int sampleRate, bool zeroPaddedTailBlock = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
-        if (samples.Length < BlockSeconds * sampleRate)
+        if (!zeroPaddedTailBlock && samples.Length < BlockSeconds * sampleRate)
             throw new ArgumentException($"Loudness needs at least {BlockSeconds} s of audio; got {samples.Length} samples at {sampleRate} Hz.",
                 nameof(samples));
-        double[] weighted = new double[samples.Length];
+        // audiotools pads a signal under half a second with zeros up to it, by int((0.5 - duration) * rate) samples.
+        int length = samples.Length;
+        if (zeroPaddedTailBlock && samples.Length / (double)sampleRate < 0.5)
+            length += (int)((0.5 - samples.Length / (double)sampleRate) * sampleRate);
+        double[] weighted = new double[length];
         for (int i = 0; i < samples.Length; i++)
             weighted[i] = samples[i];
         // The two K-weighting stages: a +4 dB high shelf at 1.5 kHz, then a 38 Hz high pass.
         Filter(weighted, HighShelf(gainDb: 4.0, q: 1.0 / Math.Sqrt(2.0), frequency: 1500.0, sampleRate));
         Filter(weighted, HighPass(q: 0.5, frequency: 38.0, sampleRate));
 
-        double duration = samples.Length / (double)sampleRate;
+        double duration = length / (double)sampleRate;
+        // audiotools unfolds with an integer kernel and stride and zero-pads the tail so that the last window is whole (julius.core.unfold).
+        int kernel = (int)(BlockSeconds * sampleRate), stride = (int)(BlockSeconds * sampleRate * StepFraction);
         // Math.Round rounds half to even, as numpy's round does.
-        int blocks = (int)Math.Round((duration - BlockSeconds) / (BlockSeconds * StepFraction)) + 1;
+        int blocks = zeroPaddedTailBlock
+            ? 1 + (int)Math.Ceiling((length - kernel) / (double)stride)
+            : (int)Math.Round((duration - BlockSeconds) / (BlockSeconds * StepFraction)) + 1;
         double[] energy = new double[blocks];
         for (int j = 0; j < blocks; j++)
         {
             // The same order of operations as the reference, so the truncated block edges agree.
-            int from = (int)(BlockSeconds * (j * StepFraction) * sampleRate);
-            int to = Math.Min((int)(BlockSeconds * (j * StepFraction + 1) * sampleRate), weighted.Length);
+            int from = zeroPaddedTailBlock ? j * stride : (int)(BlockSeconds * (j * StepFraction) * sampleRate);
+            int to = Math.Min(zeroPaddedTailBlock ? from + kernel : (int)(BlockSeconds * (j * StepFraction + 1) * sampleRate), weighted.Length);
             double sum = 0;
             for (int i = from; i < to; i++)
                 sum += weighted[i] * weighted[i];

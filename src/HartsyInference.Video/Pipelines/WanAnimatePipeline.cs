@@ -113,8 +113,7 @@ public sealed unsafe class WanAnimatePipeline : DiffusionPipelineBase
             pixT = (int)poseRgbClip.Shape[2]; pixH = (int)poseRgbClip.Shape[3]; pixW = (int)poseRgbClip.Shape[4];
             if (referenceRgb.Shape[3] != pixH || referenceRgb.Shape[4] != pixW)
                 throw new ArgumentException($"reference image must match the pose video size {pixW}x{pixH}.", nameof(referenceRgb));
-            if (pixH % sp != 0 || pixW % sp != 0)
-                throw new ArgumentException($"pose H/W must be divisible by {sp}.");
+            WanVideoPipeline.RequireWholePatches(pixW, pixH, _config, "Wan-Animate");
             if ((pixT - 1) % tp != 0)
                 throw new ArgumentException($"pose frame count must satisfy (T-1) % {tp} == 0; got {pixT}.");
             tLat = (pixT - 1) / tp + 1; hLat = pixH / sp; wLat = pixW / sp;

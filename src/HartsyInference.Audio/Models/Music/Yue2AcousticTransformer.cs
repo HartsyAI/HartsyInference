@@ -85,6 +85,30 @@ public sealed class Yue2AcousticTransformer : IDisposable
         }
     }
 
+    /// <summary>Every weight the stack runs on, for preloading and freeing: the layers, the input and output projections, the timestep MLP, the learned positions and the final norm.</summary>
+    public IEnumerable<Tensor> EnumerateWeights()
+    {
+        foreach (Tensor? weight in new[]
+        {
+            _vae2llmWeight, _vae2llmBias, _llm2vaeWeight, _llm2vaeBias, _timeMlp0Weight, _timeMlp0Bias, _timeMlp2Weight, _timeMlp2Bias,
+            _positionEmbedding, _finalNorm,
+        })
+        {
+            if (weight is not null) yield return weight;
+        }
+        foreach (Layer layer in _layers)
+        {
+            foreach (Tensor? weight in new[]
+            {
+                layer.QWeight, layer.KWeight, layer.VWeight, layer.OWeight, layer.QNorm, layer.KNorm,
+                layer.GateWeight, layer.UpWeight, layer.DownWeight, layer.InputNorm, layer.PostAttentionNorm,
+            })
+            {
+                if (weight is not null) yield return weight;
+            }
+        }
+    }
+
     /// <summary>Evaluates the velocity field for one chunk.</summary>
     /// <param name="state">The current ODE state, <c>[frames, 64]</c> row-major (frame-major, as the reference
     /// draws its noise).</param>
@@ -92,7 +116,7 @@ public sealed class Yue2AcousticTransformer : IDisposable
     /// <c>t</c> happens here, because the checkpoint's shift is applied on the model side.</param>
     /// <param name="arPrefix">Per-layer post-RoPE K/V from the AR prefill, each <c>[1, kv_heads, arLength, dim]</c>
     /// — the cache must have been sized to exactly <paramref name="arLength"/>, so the buffers carry no unpopulated
-    /// tail.</param>
+    /// tail. The overload that takes a prebuilt prefix only reads this array's length.</param>
     /// <param name="velocity">Receives <c>[frames, 64]</c>.</param>
     public void Velocity(IBackend backend, ReadOnlySpan<float> state, float rawTimestep,
         (Tensor Key, Tensor Value)[] arPrefix, int arLength, Span<float> velocity)
@@ -108,8 +132,13 @@ public sealed class Yue2AcousticTransformer : IDisposable
     /// frame count this stack will pad to.</summary>
     internal int LatentDim => _config.LatentDim;
 
+    /// <summary>The element type of a chunk's attention buffers: F16 where the backend has F16 activations, else F32.</summary>
+    internal static DType PrefixDType(IBackend backend) => backend.SupportsF16Activations ? DType.F16 : DType.F32;
+
     /// <summary>Allocates one chunk's attention buffers, writing the invariant AR prefix rows once.</summary>
-    internal Yue2AcousticPrefix BuildPrefix(IBackend backend, (Tensor Key, Tensor Value)[] arPrefix, int arLength, int tokens)
+    /// <param name="onLayerCopied">See <see cref="Yue2AcousticPrefix"/>: called per layer once its prefix rows are copied.</param>
+    internal Yue2AcousticPrefix BuildPrefix(IBackend backend, (Tensor Key, Tensor Value)[] arPrefix, int arLength, int tokens,
+        Action<int>? onLayerCopied = null)
     {
         int dim = _config.Nar.HeadDim;
         // RoPE positions continue after the prefix — unlike the learned embedding, which restarts at 0.
@@ -117,7 +146,7 @@ public sealed class Yue2AcousticTransformer : IDisposable
         Tensor sin = new(new TensorShape(tokens, dim), DType.F32);
         BuildRope(cos, sin, tokens, arLength, dim, _config.Nar.RopeTheta);
         return new Yue2AcousticPrefix(backend, arPrefix, arLength, tokens, _config.Nar.NumAttentionHeads,
-            _config.Nar.NumKeyValueHeads, dim, backend.SupportsF16Activations ? DType.F16 : DType.F32, cos, sin);
+            _config.Nar.NumKeyValueHeads, dim, PrefixDType(backend), cos, sin, onLayerCopied);
     }
 
     internal void Velocity(IBackend backend, ReadOnlySpan<float> state, float rawTimestep,

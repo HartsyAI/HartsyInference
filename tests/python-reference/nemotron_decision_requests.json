@@ -1,0 +1,74 @@
+[
+ {
+  "name": "noul_urgent",
+  "request": {
+   "state": "The service is down and all users are affected.",
+   "questions": {
+    "urgent": {
+     "type": "noul",
+     "instructions": "Does the ticket need urgent attention?"
+    }
+   }
+  }
+ },
+ {
+  "name": "choice_team",
+  "request": {
+   "state": {
+    "ticket": "A customer requests a copy of their invoice."
+   },
+   "questions": {
+    "team": {
+     "type": "choice",
+     "instructions": "Which team should handle this request?",
+     "criteria": {
+      "billing": "Invoice and payment requests",
+      "operations": "Service availability issues"
+     }
+    }
+   }
+  }
+ },
+ {
+  "name": "score_mixed",
+  "request": {
+   "state": {
+    "subject": "Réunion à 15h — \"budget\" 2027",
+    "body": "Please review the draft before Friday.\nThanks!",
+    "priority": 2.5,
+    "tags": [
+     "finance",
+     "q4"
+    ]
+   },
+   "questions": {
+    "urgency": {
+     "type": "score",
+     "instructions": "How urgent is it?",
+     "criteria": [
+      "Can wait",
+      "This week",
+      "Today"
+     ]
+    },
+    "spam": {
+     "type": "noul",
+     "instructions": "Is this message spam?",
+     "criteria": {
+      "true": "Unsolicited ads",
+      "false": "A real conversation"
+     }
+    },
+    "topic": {
+     "type": "choice",
+     "instructions": "What is the topic?",
+     "criteria": {
+      "finance": "Money and budgets",
+      "hr": null,
+      "legal": "Contracts"
+     }
+    }
+   }
+  }
+ }
+]

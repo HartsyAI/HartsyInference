@@ -99,11 +99,13 @@ public static class TextPlacementDemandReader
         // qwen4exp preallocates each full-attention layer's K/V and indexer keys for the context and its pending indexer rows on the device
         // (Qwen4Config.AttentionLayerReserveBytes); the Gated DeltaNet layers' state marks are charged by TextService.Qwen4KvSplit.
         long hcCount = archValue("hyper_connection.count") ?? 1;
+        // A looped stack (nanbeige) keeps one K/V slot per layer per loop.
+        long loops = architecture is not null && GgufConfigFactory.RunsLayersInLoops(architecture) ? Math.Max(1, archValue("num_loops") ?? 1) : 1;
         long kvPerToken = qwen4
             ? attentionLayers * (Qwen4Config.AttentionCacheBytesPerToken(kvHeads, keyLength)
                 + Qwen4Config.IndexerReserveBytes(1024, (int)(archValue("attention.indexer.key_length") ?? 0),
                     (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio)) / 1024)
-            : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+            : layers * loops * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
         long kvFixed = qwen4 && archValue("attention.indexer.top_k") is long budget
             ? attentionLayers * Qwen4Config.PendingReserveBytes(contextTokens, (int)hidden, (int)budget,
                 (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio))

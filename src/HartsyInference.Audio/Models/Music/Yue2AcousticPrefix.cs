@@ -20,8 +20,10 @@ internal sealed class Yue2AcousticPrefix : IDisposable
     /// <summary>Widens each layer's grouped prefix K/V to full heads and stores them at <paramref name="dtype"/>.
     /// The fused attention engine is MHA-only, so the widening has to happen somewhere; doing it here costs one
     /// pass per chunk instead of one per evaluation.</summary>
+    /// <param name="onLayerCopied">Called with a layer's index once that layer's K/V have been copied out of <paramref name="arPrefix"/>, so
+    /// the caller can free the source layer while the later ones are still being copied. The layer is never read again by this class.</param>
     public Yue2AcousticPrefix(IBackend backend, (Tensor Key, Tensor Value)[] arPrefix, int arLength, int tokens,
-        int heads, int kvHeads, int headDim, DType dtype, Tensor cos, Tensor sin)
+        int heads, int kvHeads, int headDim, DType dtype, Tensor cos, Tensor sin, Action<int>? onLayerCopied = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(arPrefix);
@@ -46,6 +48,7 @@ internal sealed class Yue2AcousticPrefix : IDisposable
                 StridedCopies.RepeatInterleave(backend, wideValue, arPrefix[i].Value, 1, groupSize);
                 backend.KvCacheAppend(_keys[i], wideKey, 0);
                 backend.KvCacheAppend(_values[i], wideValue, 0);
+                onLayerCopied?.Invoke(i);
             }
         }
         catch

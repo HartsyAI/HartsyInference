@@ -95,6 +95,15 @@ public sealed class MusicRequestChecksTests
         Assert.Contains($"'{family}'", error.Message);
     }
 
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void WholeSongIsReportedOnlyWhereItIsNotRead(string family)
+    {
+        MusicConstraints constraints = Recipe(family).Constraints;
+        string[] expected = constraints.Inputs!.Value.HasFlag(MusicInputs.WholeSong) ? [] : [nameof(MusicRequest.WholeSong)];
+        Assert.Equal(expected, MusicRequestValidator.CheckInputs(family, constraints, new MusicRequest { Prompt = "a", WholeSong = true }));
+    }
+
     [Fact]
     public void AnEmptyClipAndAnEmptyLoraStackCountAsUnset()
     {
@@ -168,6 +177,18 @@ public sealed class MusicRequestChecksTests
         NotSupportedException error = Assert.Throws<NotSupportedException>(
             () => MusicRequestValidator.RequireScorePlanning("musicgen", Recipe("musicgen").Constraints, "plan a score"));
         Assert.Contains("'musicgen'", error.Message);
+    }
+
+    /// <summary>Reading the score's settings is not the same as returning a score without audio.</summary>
+    [Theory]
+    [InlineData("plan a score")]
+    [InlineData("report a context budget")]
+    public void AScoreAloneNeedsItsOwnFlag(string what)
+    {
+        MusicRequestValidator.RequireScorePlanning("yue2", Recipe("yue2").Constraints, what);
+        MusicConstraints reads = new() { Inputs = MusicInputs.ScorePlanning };
+        Assert.Contains(what, Assert.Throws<NotSupportedException>(() => MusicRequestValidator.RequireScorePlanning("other", reads, what)).Message);
+        Assert.Empty(MusicRequestValidator.CheckInputs("other", reads, new MusicRequest { Prompt = "a", Yue2Cot = "full" }));
     }
 
     [Theory]

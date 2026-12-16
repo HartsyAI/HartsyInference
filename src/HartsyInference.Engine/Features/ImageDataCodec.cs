@@ -32,6 +32,23 @@ public static class ImageDataCodec
         return new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
     }
 
+    /// <summary>Decodes PNG or baseline JPEG bytes upright and keeps a PNG's alpha as <see cref="ImageData.Alpha"/>: the EXIF orientation is applied
+    /// to the pixels and the alpha plane together, and an opaque PNG or a JPEG yields a null alpha plane. The one decode a request image takes when its
+    /// consumer flattens transparency itself (a vision-language model's own loader composites onto white after rotating).</summary>
+    public static ImageData DecodeUprightWithAlpha(ReadOnlySpan<byte> encoded)
+    {
+        if (JpegDecoder.IsJpeg(encoded))
+        {
+            return Decode(encoded);
+        }
+        RequirePng(encoded);
+        DecodedPng png = PngDecoder.DecodeWithAlpha(encoded);
+        return new ImageData { Rgb = png.Rgb, Alpha = png.Alpha, Width = png.Width, Height = png.Height };
+    }
+
+    /// <summary>The base64 form of <see cref="DecodeUprightWithAlpha"/>, tolerating a <c>data:image/png;base64,</c> prefix.</summary>
+    public static ImageData DecodeBase64UprightWithAlpha(string base64) => DecodeUprightWithAlpha(Base64Payload(base64));
+
     /// <summary>Decodes a base64 payload, tolerating a <c>data:image/png;base64,</c> prefix since browser clients send data URIs verbatim.</summary>
     public static ImageData DecodeBase64(string base64) => Decode(Base64Payload(base64));
 

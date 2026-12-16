@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Pipelines;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Worlds;
 
@@ -140,6 +141,15 @@ public static class ModelCatalog
             SupportsLiveActions = true,
         },
     };
+
+    /// <summary>Commit of nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 the <c>nemotron-decision-8b</c> files are fetched at.</summary>
+    private const string NemotronDecisionRevision = "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535";
+
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> and <c>nanbeige43-3b-q4km</c> files are fetched at.</summary>
+    private const string Nanbeige3bGgufRevision = "fe50591c889c2beeb957f0bc39a9bec23783846f";
+
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B the <c>nanbeige43-3b-safetensors</c> files are fetched at.</summary>
+    private const string Nanbeige3bRevision = "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12";
 
     private const string Hunyuan3DBaseWeightsSha = "360bc281fc956d4acac0c3d36d5ec0ebf8cdddbf4b8892e894d12419388d479b";
     private const string Hunyuan3DBaseConfigSha = "70bbfcdd18b9686ee56fe011c3a059b222eae1f5450f904577c50f0e107a8a53";
@@ -736,6 +746,60 @@ public static class ModelCatalog
 
             new CatalogEntry
             {
+                // Nanbeige4.3-3B (Apache-2.0): a Llama layer stack (22 layers, GQA 48/8, hidden 3072, rope theta 1.2e8) that runs twice per token over the same weights
+                // (num_loops 2, norm after each loop), so it holds 44 KV slots per token. The loop count is read from the GGUF's nanbeige.num_loops; a file converted without
+                // that key would load as a plain 22-layer Llama and answer wrongly. Decode is eager only (no graph, speculative or batched decode for a looped stack).
+                // Q8_0 here: against the checkpoint's own class it matches the forced continuations on every prompt of the saved set (36 of 36 CPU), and llama.cpp reads the same file to the
+                // same answers. Q4_K_M is the named variant nanbeige43-3b-q4km; the repo also has Q6_K and BF16.
+                Id = "nanbeige43-3b", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q8_0.gguf", Revision = Nanbeige3bGgufRevision,
+                        TargetSubdir = "LLM/nanbeige43-3b", Role = "transformer",
+                        Sha256 = "ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // The smaller file of the same model (2.8 GB against 4.4 GB). 4-bit weights cost quality: on the saved forced continuations the engine and llama.cpp (on the same weights in F32)
+                // both agree with the checkpoint's top token on 29 of 36 steps, against 36 of 36 for Q8_0.
+                Id = "nanbeige43-3b-q4km", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack, Q4_K_M)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q4_K_M.gguf", Revision = Nanbeige3bGgufRevision,
+                        TargetSubdir = "LLM/nanbeige43-3b-q4km", Role = "transformer",
+                        Sha256 = "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // The same model as a Hugging Face directory (BF16 safetensors, two shards): pass the directory as the model path. Its tokenizer.json is a byte-fallback BPE with a
+                // Metaspace pre-tokenizer; the chat template comes from tokenizer_config.json. The modeling_nanbeige.py in the repo is never run.
+                Id = "nanbeige43-3b-safetensors", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack, safetensors)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model-00001-of-00002.safetensors", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "77c7bb12fccd97c6a8df862029a2433519b4d183222450f8f0627dcd7420fe5f" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model-00002-of-00002.safetensors", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "eb7d0fdba95d4491c6da9473099b5143964d398a0c68510def3ac0c3027b2405" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model.safetensors.index.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "736e328f9f487891967582308f0f3fa79e9115447dbead79e0d9342ee630486c" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "config.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "350d5eb349adc6b8c55d9cea729680357742bca0f272436e69d13fa6d7c5393d" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "tokenizer.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "1d858a0fc007f22af6ae18bfa1ae52d30e398aa9cd1ea06e7777176869346a3f" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "tokenizer_config.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "91f4aec9f1fafb9924659bc3d843130bd3b092418327f31a998156aa07aa44b7" },
+                },
+            },
+
+            new CatalogEntry
+            {
                 // XHToken Spark-X2.6-4B (Apache-2.0): dense GELU-gated decoder, fused QKV, head-wise sigmoid output gate, sliding (512) and
                 // full attention with a partial RoPE (SparkModel, Hugging Face directory). CPU logits and a 12-token greedy decode match an F32
                 // PyTorch script written from modeling_spark.py, including with a lowered sliding window; no CUDA or Vulkan run yet. Pass the
@@ -1307,6 +1371,8 @@ public static class ModelCatalog
 
             // Text / LLM — MOSS-VL-Realtime: cross-attention VLM; GGUF (vision inside) or the official BF16 checkpoint.
             MossVlCatalog.Build(),
+            // Text / LLM — Unlimited-SVG: DeepSeek-OCR-family image-to-SVG model; folder checkpoint, image in, SVG text out.
+            UnlimitedSvgCatalog.Build(),
 
             // Image / diffusion
             new CatalogEntry
@@ -2235,6 +2301,27 @@ public static class ModelCatalog
             E("moonshine", stt, "Moonshine", "encoder-decoder", ok, cli: true),
             new CatalogEntry
             {
+                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = vp,
+                // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
+                // Word timestamps and language detection are a later part of the series, so the entry transcribes text only for now.
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "CohereLabs/cohere-transcribe-2.0", Revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe", Role = "encoder-decoder", Sha256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30" },
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "coheretranscribenano", Modality = stt, DisplayName = "Cohere Transcribe 2 nano", Architecture = "Conformer encoder + decoder", Status = vp,
+                // The 0.9 GB sibling of coheretranscribe, with its own entry so that neither downloads the other. `-m coheretranscribe:nano` is the same model.
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "CohereLabs/cohere-transcribe-2.0-nano", Revision = "d99838e261282b5198596c33d7a106ca66230ff0", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe/nano", Role = "encoder-decoder (nano)", Sha256 = "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14" },
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "distilwhisper", Modality = stt, DisplayName = "distil-whisper", Architecture = "encoder-decoder (distilled)", Status = ok,
                 // Bare `-m distilwhisper` resolves to distil-large-v3.5 (same shape as v3 — the .5 is a
                 // longer-trained release), recognized by WhisperPipeline.InferConfig since 2026-07-24.
@@ -2425,6 +2512,25 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Haru-122B A10B Preview (OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF @ 36b30b10): Haru's full-duplex speech-to-speech
+                // model on a 48-layer Qwen3.5 mixture-of-experts trunk, a Japanese-pruned bank of 160 experts (or 192: `haru-122b:192e`) with a trained
+                // router bias, the experts stored as GGUF NVFP4. Weights and code Apache-2.0; the codec is the MIT VibeVoice tokenizer, whose card forbids
+                // voice impersonation without recorded consent and real-time voice conversion. The experts stay packed and mapped from the file and a
+                // CUDA expert cache holds the ones routed most (about 53 GB on disk, 38 GiB of it experts); it needs a CUDA device and refuses any other
+                // backend with the memory it would take. Matches the upstream PyTorch modules on a tiny checkpoint of the same structure (CPU, F32).
+                Id = "haru-122b", Modality = tts, DisplayName = "Haru-122B A10B Preview", Architecture = "Qwen3.5-MoE 122B-A10B (NVFP4 experts) + VibeVoice codec + MeanFlow head (full duplex)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "config.json", TargetSubdir = "Audio/Haru122b", Role = "config", Sha256 = "0af8c11820138528b1b596f8dbf90f5b4e696f1343270e8869e6718c5ee1cbe0" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "codec.safetensors", TargetSubdir = "Audio/Haru122b", Role = "codec", Sha256 = "18ba7d8e48034f7ffc5ecd91c95f1d1756d17bca4c0593644143ad556a3222f3" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-audio.safetensors", TargetSubdir = "Audio/Haru122b", Role = "audio", Sha256 = "e1b7ab92cae51169d61e71d05f919a817dacd0eba6db3108a35b9951d2d76c78" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-JA-160e-00002-of-00002.gguf", TargetSubdir = "Audio/Haru122b", Role = "weights", Sha256 = "0b3e955e8a32f82055085e7040cf7d6610b6305c58a6f17144482229319e94c0" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-JA-160e-00001-of-00002.gguf", TargetSubdir = "Audio/Haru122b", Role = "weights", Sha256 = "ece22ef9bbd0bdb9eb664efc2d6c74c1b9bdb5daa295d54c4a76fbe133a752a0" },
+                },
+            },
+            new CatalogEntry
+            {
                 // Breeze TTS 2 (BreezeBlue): T5Gemma2 text encoder + Qwen3 backbone + depth decoder + Qwen3-TTS-Tokenizer-12Hz
                 // vocoder. Voice clone / design / direction. Research and non-commercial weights.
                 Id = "breeze", Modality = tts, DisplayName = "Breeze TTS 2", Architecture = "T5Gemma2 + Qwen3 backbone + depth decoder", Status = st,
@@ -2456,6 +2562,29 @@ public static class ModelCatalog
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "joint_head_config.json", TargetSubdir = "Decision/clef-flash", Role = "config" },
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "config.json", TargetSubdir = "Decision/clef-flash", Role = "config" },
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "tokenizer.json", TargetSubdir = "Decision/clef-flash", Role = "tokenizer" },
+                },
+            },
+            new CatalogEntry
+            {
+                // NVIDIA Nemotron 3.5 Decision 8B NVFP4 (OpenMDW-1.1; LICENSE and NOTICE travel with the weights, derived from Nemotron-Labs-Diffusion-8B under the NVIDIA Nemotron
+                // Open Model License, on Ministral-3-8B, Apache-2.0): a bidirectional Ministral-3 trunk (YaRN, is_causal false) that answers choice, score and boolean questions
+                // with label probabilities, not text. API: POST /v1/systemone. The release directory is the model path; reads over 16,384 tokens are refused.
+                Id = "nemotron-decision-8b", Modality = Modality.Decision, DisplayName = "Nemotron 3.5 Decision 8B NVFP4 (typed decisions; on the CPU it needs about 30 GB of free RAM)",
+                Architecture = "bidirectional Ministral-3 trunk, FP8 + NVFP4, label readout", Status = st, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "model.safetensors", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "transformer",
+                        Sha256 = "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "config.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "config",
+                        Sha256 = "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "decision.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "config",
+                        Sha256 = "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "tokenizer.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "tokenizer",
+                        Sha256 = "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "LICENSE", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "licence",
+                        Sha256 = "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "NOTICE", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "licence",
+                        Sha256 = "26947ba8f9a8b3c1195d8e29b90f5d62e19634c6b7441e9d0fe094257469842d" },
                 },
             },
             new CatalogEntry
@@ -2782,6 +2911,15 @@ public static class ModelCatalog
                 CliDrivable = true,
             },
 
+            new CatalogEntry
+            {
+                // `hartsy music -m acemusicflash "<lyrics or [Instrumental]>" -g "<description>"` — 48 kHz stereo, up to 600 s. Not ACE-Step: another
+                // architecture and another licence. One ComfyUI file holds everything, so there is no Assets list; the loader takes a placed copy
+                // under Models/audio/music/acemusicflash/ before it downloads the pinned one.
+                Id = "acemusicflash", Modality = mus, DisplayName = "ACE Music V1 Flash", Architecture = "looped Qwen3.5 LM + Qwen3.5 flow stage + spectral decoder", Status = ok,
+                CliDrivable = true, Licence = AceFlashPipeline.Licence,
+            },
+
             // Voice conversion — VcCatalog (src/HartsyInference.Engine/Audio/Vc/**). Via `hartsy convert`.
             new CatalogEntry
             {
@@ -3018,6 +3156,8 @@ public static class ModelCatalog
             Da3Catalog.Base(),
             Da3Catalog.MonoLarge(),
             Da3Catalog.MetricLarge(),
+            // Universal Brain: EEG encoder, research use, CC-BY-NC-4.0 non-commercial (licence and scope in UniversalBrainCatalog).
+            UniversalBrainCatalog.Base(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,

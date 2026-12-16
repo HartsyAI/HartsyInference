@@ -1,0 +1,172 @@
+using System.Text.Json;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.LLM.Ssm;
+using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Tokenizers;
+
+namespace HartsyInference.LLM.Decision.Nemotron;
+
+/// <summary>NVIDIA Nemotron 3.5 Decision end to end: render each question with the shared state into the checkpoint's prompt, read the Ministral-3
+/// trunk (every position sees every other) at the trained readout token, score the question's label tokens with the matching <c>lm_head</c> rows,
+/// and answer in the Jev / SystemOne response shape. Prompting follows <c>decision_utils.prepare_decisions</c> of the BF16 release, the answers
+/// <c>Question.answer</c> of <c>transformers.decision</c>; both are pinned in <c>tests/python-reference/nemotron_decision_reference.py</c>.</summary>
+/// <remarks>Only the default layout, <c>state_sees_own_question</c>, is read: one sequence per question holding the state and that question.
+/// The packed layouts (<c>state_sees_no_questions</c>, <c>state_sees_all_questions</c>) need block attention masks and per-block positions, and are refused by name.
+/// A read longer than <c>original_max_position_embeddings</c> (16,384) tokens is refused as well, because past that position Ministral 3 scales each query
+/// (<c>llama_4_scaling_beta</c>), which the shared attention does not apply.</remarks>
+public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
+{
+    private readonly NemotronDecisionConfig _config;
+    private readonly GenericTransformer _trunk;
+    private readonly NemotronDecisionPrompt _prompt;
+    private readonly Tensor _embedding;
+    private readonly Tensor _outputHead;
+    private readonly IDisposable? _owner;
+    private readonly IReadOnlyDictionary<string, Tensor> _weights;
+    private int _disposed;
+
+    private NemotronDecisionPipeline(NemotronDecisionConfig config, GenericTransformer trunk, ILlmTokenizer tokenizer, Tensor embedding,
+        Tensor outputHead, IDisposable? owner, IReadOnlyDictionary<string, Tensor> weights)
+    {
+        _weights = weights;
+        _config = config;
+        _trunk = trunk;
+        _prompt = new NemotronDecisionPrompt(config, tokenizer);
+        _embedding = embedding;
+        _outputHead = outputHead;
+        _owner = owner;
+    }
+
+    /// <summary>The weights the trunk was loaded from, by name (read by tests that check how a weight is marked).</summary>
+    internal IReadOnlyDictionary<string, Tensor> LoadedWeights => _weights;
+
+    /// <summary>Opens a release directory (<c>model.safetensors</c>, <c>config.json</c>, <c>decision.json</c>, <c>tokenizer.json</c>). The mixed FP8 / NVFP4
+    /// weights are folded by <see cref="CheckpointSource"/> as <paramref name="options"/> say; the default widens NVFP4 groups to F16.</summary>
+    public static NemotronDecisionPipeline Open(string directory, CheckpointOpenOptions? options = null)
+    {
+        string weights = Path.Combine(directory, "model.safetensors");
+        string configPath = Path.Combine(directory, "config.json");
+        string decisionPath = Path.Combine(directory, "decision.json");
+        string tokenizerPath = Path.Combine(directory, "tokenizer.json");
+        foreach (string file in new[] { weights, configPath, decisionPath, tokenizerPath })
+        {
+            if (!File.Exists(file)) throw new FileNotFoundException($"'{directory}' is not a Nemotron Decision release: '{Path.GetFileName(file)}' is missing.", file);
+        }
+        NemotronDecisionConfig config = NemotronDecisionConfig.FromJson(File.ReadAllText(configPath), File.ReadAllText(decisionPath));
+        using FileStream tokenizerStream = File.OpenRead(tokenizerPath);
+        GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(tokenizerStream);
+        CheckpointSource source = CheckpointSource.Open(weights, options ?? new CheckpointOpenOptions());
+        GenericTransformer? trunk = null;
+        try
+        {
+            IReadOnlyDictionary<string, Tensor> w = source.Weights;
+            foreach (string key in new[] { "model.embed_tokens.weight", "lm_head.weight", "model.norm.weight" })
+            {
+                if (!w.ContainsKey(key)) throw new InvalidDataException($"Nemotron Decision checkpoint '{weights}' has no '{key}'.");
+            }
+            // The 99 per-tensor FP8 projections stay off the native FP8 GEMM, which would round every activation to e4m3 (with the file's static input_scale): that path has not been measured
+            // on a card that has it (SM 8.9 and newer), so every device takes the weight-widening route the CPU and the RTX 3060 runs were checked on.
+            foreach (Tensor weight in w.Values)
+            {
+                if (weight.DType == DType.F8E4M3) weight.SkipNativeFp8Gemm = true;
+            }
+            trunk = new GenericTransformer(config.Trunk);
+            trunk.LoadWeightsHeadless(w, "model");
+            return new NemotronDecisionPipeline(config, trunk, tokenizer, w["model.embed_tokens.weight"], w["lm_head.weight"], source, w);
+        }
+        catch
+        {
+            trunk?.Dispose();
+            source.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The decision contract the pipeline reads.</summary>
+    public NemotronDecisionConfig Config => _config;
+
+    /// <inheritdoc/>
+    public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default) => Decide(backend, requestJson, cancel, afterQuestion: null);
+
+    /// <summary><see cref="Decide(IBackend, string, CancellationToken)"/> that reports each question's index once it is scored, so a test can act between two questions.</summary>
+    internal string Decide(IBackend backend, string requestJson, CancellationToken cancel, Action<int>? afterQuestion)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        using JsonDocument doc = JsonDocument.Parse(requestJson);
+        JsonElement request = doc.RootElement;
+        NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(request, _config, out JsonElement state);
+        int[] stateIds = _prompt.StateIds(state, cancel);
+
+        // Every question is rendered and measured before the first read, as upstream's prepare_decisions does, so a request that is too long fails at once and not after
+        // the early questions have been scored. Ministral 3 scales each query by 1 + beta * ln(1 + floor(position / original_max_position_embeddings)); the shared
+        // attention does not, so a read past that position (16,384) would be silently wrong.
+        int limit = Math.Min(_config.MaxInputTokens, _config.UnscaledPositions);
+        int[][] reads = new int[questions.Length][];
+        for (int i = 0; i < questions.Length; i++)
+        {
+            NemotronDecisionQuestion q = questions[i];
+            int[] ids = [.. stateIds, .. _prompt.QuestionIds(q, cancel)];
+            if (ids.Length > _config.MaxInputTokens)
+                throw new ArgumentException($"{q.Name}: {ids.Length} tokens exceed max_input_tokens={_config.MaxInputTokens}; input is not truncated");
+            if (ids.Length > limit)
+                throw new NotSupportedException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the position where Ministral 3 starts scaling its queries (llama_4_scaling_beta), which this runtime does not apply yet.");
+            reads[i] = ids;
+        }
+        string? model = request.TryGetProperty("model", out JsonElement m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
+        return DecisionResponse.Write(model, writer =>
+        {
+            long inputTokens = 0;
+            for (int i = 0; i < questions.Length; i++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                NemotronDecisionQuestion q = questions[i];
+                float[] logits = Score(backend, reads[i], q, cancel);
+                inputTokens += reads[i].Length;
+                writer.WritePropertyName(q.Name);
+                NemotronDecisionAnswers.Write(writer, q, DecisionMath.Softmax(logits, _config.Temperature[q.Type]));
+                afterQuestion?.Invoke(i);
+            }
+            return inputTokens;
+        });
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _trunk.Dispose();
+        _owner?.Dispose();
+    }
+
+    /// <summary>Final hidden states of the last position of <paramref name="ids"/>, then the label rows of <c>lm_head</c> dotted with it.</summary>
+    internal float[] Score(IBackend backend, int[] ids, NemotronDecisionQuestion q, CancellationToken cancel = default)
+    {
+        int hidden = _config.Trunk.HiddenSize;
+        using Tensor embeds = new(new TensorShape(1, ids.Length, hidden), DType.F32);
+        for (int s = 0; s < ids.Length; s++)
+        {
+            if ((uint)ids[s] >= (uint)_config.Trunk.VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[s]} is outside the vocabulary.");
+            Qwen35Model.CopyEmbeddingRow(_embedding, ids[s], hidden, (float*)embeds.DataPointer + (long)s * hidden);
+        }
+        using KvCache cache = new(_config.Trunk.NumLayers, 1, _config.Trunk.NumKvHeads, _config.Trunk.HeadDim);
+        using Tensor states = _trunk.ForwardEmbeds(backend, embeds, ids.Length, 0, cache, applyFinalNorm: true, cancel: cancel);
+        ReadOnlySpan<float> last = states.AsReadOnlySpan<float>().Slice((ids.Length - 1) * hidden, hidden);
+        int[] codes = _prompt.Labels(q.Type);
+        float[] logits = new float[q.Options.Length];
+        float[] row = new float[hidden];
+        for (int i = 0; i < logits.Length; i++)
+        {
+            fixed (float* dst = row)
+            {
+                Qwen35Model.CopyEmbeddingRow(_outputHead, codes[i], hidden, dst);
+            }
+            double sum = 0;
+            for (int j = 0; j < hidden; j++) sum += (double)row[j] * last[j];
+            logits[i] = (float)sum;
+        }
+        return logits;
+    }
+}

@@ -33,11 +33,17 @@ ImageResult image = await engine.Images.GenerateAsync(
 ```
 
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
-VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
+VoiceConversion, Fx, Embeddings, Decisions and Signals. Inspect the service interfaces for their request/result contracts.
 
 Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
 Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
+Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
+on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
+It is a research encoder, not a medical device, and EEG only (MEG, iEEG, fMRI and fNIRS are refused). The weights are about 520 MB and CC-BY-NC-4.0:
+non-commercial, so hosting them on a service is not covered. It has been checked against the upstream code on the CPU (float32) and on CUDA (3060: 7e-4 relative RMS to the CPU's tokens with TF32, 1.3 GB of device memory, 55-103 ms per 8 s window). See
+[the architecture note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNIVERSAL_BRAIN_ARCHITECTURE.md).
 
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
@@ -65,8 +71,16 @@ Text covers chat models and vision-language models from GGUF and safetensors che
 fetches Qwen4-35B-A3B (Apache-2.0: the official ggml-org Q4_K_M GGUF plus its mmproj) and runs it on CUDA. The catalog files loaded and ran
 on an RTX 3060 and were compared with llama.cpp on one prompt; image questions, the two-card layer split, expert offload to host memory, tool
 calls and the SwarmUI chat ran on the owner's `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` fine-tune of the same model (also Apache-2.0), not on the
-catalog files. Read
+catalog files. `hartsy text --image logo.png -m unlimited-svg` turns a picture into an SVG file (Baidu's Unlimited-SVG, MIT): shapes and
+large text come out close to exact, but circles in a logo can bend, "&" can become "S" and a shape can take the colour of its neighbour,
+so do not rely on a logo, small text or a colour being exact. On an RTX 3060 (12 GB, CUDA) a picture took about 30 s and peaked at
+8.34 GiB of VRAM. Not run: speed against upstream (its 2048 px attention does not fit that card), upstream's repeated-20-gram guard and Vulkan end to end (see
+[the note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNLIMITED_SVG_ARCHITECTURE.md)). Over HTTP send one
+`image_url` part to `POST /v1/chat/completions` with `"model": "unlimited-svg"`; the SVG is text and is never run. Read
 [LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
+
+Typed decisions (Clef-Flash and NVIDIA Nemotron 3.5 Decision 8B NVFP4) answer choice, score and yes/no questions with label probabilities through
+`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight runs (CPU, and an RTX 3060) matched a transcription of its upstream code; its token ids equal upstream's own class, and its probabilities sit within 4e-4 of upstream's own run on the BF16 release (a measured difference, not parity). On the CPU it needs a machine with about 30 GB of free RAM.
 
 ## CLI and HTTP
 

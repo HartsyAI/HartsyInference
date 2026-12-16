@@ -112,6 +112,10 @@ internal sealed class TextDeviceSlot
     /// model field: a MOSS-VL load leaves <see cref="Model"/> and <see cref="Pipeline"/> null.</summary>
     public MossVlRuntime? MossVl { get; set; }
 
+    /// <summary>The loaded DeepSeek-OCR-family model (Unlimited-SVG: vision tower and decoder on <see cref="Backend"/>), or null. Exclusive of every
+    /// other model field.</summary>
+    internal DeepseekOcrRuntime? DeepseekOcr { get; set; }
+
     /// <summary>A qwen4exp model's Qwen3-VL tower, loaded on the first image; null without a sidecar or for another model.</summary>
     internal Qwen4ImageTower? Qwen4Tower { get; set; }
 

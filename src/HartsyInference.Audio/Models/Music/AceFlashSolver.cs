@@ -22,8 +22,7 @@ public static class AceFlashSolver
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(noise);
         ArgumentNullException.ThrowIfNull(velocity);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(steps);
-        if (!(shift > 0) || !float.IsFinite(shift)) throw new ArgumentOutOfRangeException(nameof(shift), shift, "The shift is a positive number.");
+        Check(steps, shift);
         // The state is the pair (song, noise) whose mix at a time is what the model sees, as upstream keeps it.
         Tensor empty = new(noise.Shape, DType.F32);
         empty.AsSpan<float>().Clear();
@@ -57,6 +56,13 @@ public static class AceFlashSolver
             rest.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Refuses settings the solver cannot run.</summary>
+    internal static void Check(int steps, float shift)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(steps);
+        if (!(shift > 0) || !float.IsFinite(shift)) throw new ArgumentOutOfRangeException(nameof(shift), shift, "The shift is a positive number.");
     }
 
     /// <summary>The time after <paramref name="index"/> of <paramref name="steps"/> intervals.</summary>
