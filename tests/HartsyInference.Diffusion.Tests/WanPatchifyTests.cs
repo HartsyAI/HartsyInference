@@ -3,8 +3,11 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Tests.Shared;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Video.Pipelines;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -69,6 +72,24 @@ public sealed class WanPatchifyTests(ITestOutputHelper output)
         using CpuBackend backend = new();
         using Tensor latent = Random(1, 1, 16, frames, height, width), weight = Random(2, Dim, 16 * 2 * 2 * 2);
         Assert.Throws<ArgumentException>(() => WanDitOps.Patchify(backend, latent, 16, Dim, (2, 2, 2), weight, null));
+    }
+
+    /// <summary>The sizes a user is likely to ask for that used to reach the transformer with an odd latent, and failed in the first sampler step.</summary>
+    [Theory]
+    [InlineData(1920, 1080, 8, 1920, 1088)]
+    [InlineData(832, 488, 8, 832, 480)]
+    [InlineData(854, 480, 8, 848, 480)]
+    [InlineData(1280, 720, 16, 1280, 704)]
+    public void TheRecipesRoundASizeToWholePatches(int width, int height, int vaeStride, int expectedWidth, int expectedHeight)
+    {
+        WanVideoConfig config = new() { VaeSpatialCompression = vaeStride };
+        int multiple = VideoRecipeUtils.PatchAlignedMultiple(config.VaeSpatialCompression, config.PatchSize);
+        (int roundedWidth, int roundedHeight) = (VideoRecipeUtils.SnapToMultiple(width, multiple), VideoRecipeUtils.SnapToMultiple(height, multiple));
+
+        Assert.Equal((expectedWidth, expectedHeight), (roundedWidth, roundedHeight));
+        WanVideoPipeline.RequireWholePatches(roundedWidth, roundedHeight, config, "Wan-Video");
+        Assert.Contains($"{width}x{height}", Assert.Throws<ArgumentException>(
+            () => WanVideoPipeline.RequireWholePatches(width, height, config, "Wan-Video")).Message);
     }
 
     [CudaDeviceFact]
