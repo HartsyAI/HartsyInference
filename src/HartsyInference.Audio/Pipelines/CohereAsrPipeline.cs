@@ -67,10 +67,10 @@ public sealed class CohereAsrPipeline : IAudioPipeline
     /// <summary>Transcribes mono 16 kHz audio of any length.</summary>
     /// <param name="language">A code of <see cref="CohereAsrTokenizer.Languages"/>, or null to let the model detect it.</param>
     /// <param name="verbatim">The verbatim style (numbers and fillers as spoken) rather than the clean one.</param>
-    public string Transcribe(IBackend backend, float[] audio, string? language = null, bool verbatim = true)
+    public string Transcribe(IBackend backend, float[] audio, string? language = null, bool verbatim = true, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        return _model.Transcribe(backend, audio, language, verbatim);
+        return _model.Transcribe(backend, audio, language, verbatim, cancel);
     }
 
     /// <summary>Every tensor the backend should preload.</summary>

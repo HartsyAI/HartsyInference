@@ -194,7 +194,8 @@ public sealed class CohereAsrEncoder : IDisposable
         Tensor stage2Mixed = new(new TensorShape(1, channels, t2, f2), DType.F32);
         Tensor stage3 = new(new TensorShape(1, channels, t3, f3), DType.F32);
         Tensor stage3Mixed = new(new TensorShape(1, channels, t3, f3), DType.F32);
-        Tensor timeMajor = new(new TensorShape(1, t3, channels, f3), DType.F32);
+        // One row of C x F values per token: the permute writes straight into the shape the projection reads, so no view of a device result is taken.
+        Tensor rows = new(new TensorShape(t3, channels * f3), DType.F32);
         Tensor? projected = new(new TensorShape(t3, _config.EncoderDim), DType.F32);
         try
         {
@@ -207,8 +208,7 @@ public sealed class CohereAsrEncoder : IDisposable
             backend.Conv2D(stage3Mixed, stage3, _pointwise2Weight, _pointwise2Bias, 1, 1, 0, 0);
             backend.Silu(stage3Mixed, stage3Mixed);
             // [1, C, T, F] to [1, T, C, F]: one row of C x F values per token.
-            backend.Permute0213(timeMajor, stage3Mixed, channels, t3, f3);
-            using Tensor rows = timeMajor.Reshape(new TensorShape(t3, channels * f3));
+            backend.Permute0213(rows, stage3Mixed, channels, t3, f3);
             backend.Linear(projected, rows, _outWeight, _outBias);
             Tensor done = projected;
             projected = null;
@@ -221,7 +221,7 @@ public sealed class CohereAsrEncoder : IDisposable
             stage2Mixed.Dispose();
             stage3.Dispose();
             stage3Mixed.Dispose();
-            timeMajor.Dispose();
+            rows.Dispose();
             projected?.Dispose();
         }
     }

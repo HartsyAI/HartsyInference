@@ -1,7 +1,9 @@
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.Kyutai;
 using HartsyInference.Audio.Pipelines;
+using HartsyInference.Audio.Models.CohereAsr;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
@@ -27,6 +29,7 @@ internal static class SttCatalog
         ["sheetsage2"] = SheetSage2,
         ["coheretranscribe"] = CohereTranscribe,
         ["cohere"] = CohereTranscribe,
+        ["coheretranscribenano"] = CohereTranscribeNano,
     };
 
     /// <summary>Resolves a catalog id to its descriptor, or throws naming what is available.</summary>
@@ -95,12 +98,17 @@ internal static class SttCatalog
     /// <c>coheretranscribe:nano</c> the small one; a full repo id or a local folder passes through. The request's language is a code of the 14 the model was
     /// trained on, and an empty one (or <c>auto</c>) lets the model name the language itself. Clips past one 35-second window are split at their quietest
     /// points inside the model, not by the shared long-form planner, because that is how the reference splits them and the chunks must match it.</summary>
-    internal static SttModelDescriptor CohereTranscribe { get; } = new SttModelDescriptor
+    internal static SttModelDescriptor CohereTranscribe { get; } = CohereDescriptor(forcedRepo: null);
+
+    /// <summary>The nano checkpoint under its own catalog id, so it downloads on its own: <c>coheretranscribenano</c> (the same as <c>coheretranscribe:nano</c>).</summary>
+    internal static SttModelDescriptor CohereTranscribeNano { get; } = CohereDescriptor(CohereAsrPipeline.NanoRepo);
+
+    private static SttModelDescriptor CohereDescriptor(string? forcedRepo) => new()
     {
-        ResolveRepo = ResolveCohereRepo,
+        ResolveRepo = variant => forcedRepo ?? ResolveCohereRepo(variant),
         ResolveFiles = (variant, _) =>
         {
-            string repo = ResolveCohereRepo(variant);
+            string repo = forcedRepo ?? ResolveCohereRepo(variant);
             return Task.FromResult<IReadOnlyList<AudioModelFile>>(CohereAsrPipeline.IsPinned(repo) ? CohereAsrPipeline.ModelFiles(repo) : []);
         },
         LoadAsync = async (repo, cancel) =>
@@ -108,21 +116,45 @@ internal static class SttCatalog
             CohereAsrPipeline pipeline = Directory.Exists(repo)
                 ? CohereAsrPipeline.FromFolder(repo)
                 : await CohereAsrPipeline.LoadAsync(repo, cancel).ConfigureAwait(false);
-            return new SttRunner((backend, audio, request) =>
-                pipeline.Transcribe(backend, audio, CohereLanguage(request.Language)), pipeline)
+            return new SttRunner((backend, audio, request) => RunCohere(pipeline, backend, audio, request, CancellationToken.None), pipeline)
             {
+                TranscribeCancellable = (backend, audio, request, token) => RunCohere(pipeline, backend, audio, request, token),
                 WeightSource = pipeline.EnumerateWeights,
             };
         },
     };
 
+    /// <summary>One Cohere decode. The model windows long audio itself (so the runner declares no window), which means the request length limit is
+    /// checked here, and a request to translate is refused because the model only transcribes.</summary>
+    private static string RunCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request, CancellationToken cancel)
+    {
+        if (request.Translate)
+        {
+            throw new ArgumentException("Cohere Transcribe transcribes in the spoken language; it has no translate task.", nameof(request));
+        }
+        double seconds = audio.Length / (double)CohereAsrConfig.SampleRate;
+        int limit = EngineKnobs.TranscribeMaxSeconds.Value;
+        if (seconds > limit)
+        {
+            throw new ArgumentException($"The audio is {seconds:0} s; this model transcribes up to {limit} s per request (vram.transcribeMaxSeconds).", nameof(request));
+        }
+        return pipeline.Transcribe(backend, audio, CohereLanguage(request.Language), cancel: cancel);
+    }
+
     /// <summary>Cohere Transcribe variant → repo: the nano for <c>nano</c>, a full repo id or an existing folder as given, else the 2B model.</summary>
     private static string ResolveCohereRepo(string variant)
     {
         string id = (variant ?? string.Empty).Trim();
-        if (id.Contains('/', StringComparison.Ordinal) || id.Contains('\\', StringComparison.Ordinal) || Directory.Exists(id))
+        if (Directory.Exists(id))
         {
             return id;
+        }
+        if (id.Contains('/', StringComparison.Ordinal) || id.Contains('\\', StringComparison.Ordinal))
+        {
+            return CohereAsrPipeline.IsPinned(id)
+                ? id
+                : throw new ArgumentException($"'{id}' is not a Cohere Transcribe checkpoint this engine pins "
+                    + $"({CohereAsrPipeline.FullRepo}, {CohereAsrPipeline.NanoRepo}); pass an existing folder to use another copy.", nameof(variant));
         }
         return id.Contains("nano", StringComparison.OrdinalIgnoreCase) ? CohereAsrPipeline.NanoRepo : CohereAsrPipeline.FullRepo;
     }

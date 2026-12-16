@@ -90,7 +90,7 @@ public sealed class CohereAsrModel : IDisposable
     /// <summary>Transcribes mono 16 kHz audio of any length.</summary>
     /// <param name="language">A language code, or null to let the model detect it.</param>
     /// <param name="verbatim">The verbatim style (as spoken, no normalization) rather than the clean one.</param>
-    public string Transcribe(IBackend backend, ReadOnlySpan<float> audio, string? language = null, bool verbatim = true)
+    public string Transcribe(IBackend backend, ReadOnlySpan<float> audio, string? language = null, bool verbatim = true, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
@@ -98,7 +98,7 @@ public sealed class CohereAsrModel : IDisposable
         int[] prompt = Tokenizer.Prompt(language, verbatim);
         if (audio.Length / (double)CohereAsrConfig.SampleRate <= LongAudioThresholdSeconds)
         {
-            return TranscribeChunk(backend, audio, prompt);
+            return TranscribeChunk(backend, audio, prompt, cancel);
         }
 
         int chunkSamples = (int)Math.Round(Config.MaxAudioClipSeconds * CohereAsrConfig.SampleRate);
@@ -112,7 +112,9 @@ public sealed class CohereAsrModel : IDisposable
             {
                 continue;
             }
-            string text = TranscribeChunk(backend, chunk, prompt);
+            cancel.ThrowIfCancellationRequested();
+            Logs.Verbose($"[CohereAsr] chunk {texts.Count + 1} of {chunks.Count}: {(end - start) / (double)CohereAsrConfig.SampleRate:0.0} s");
+            string text = TranscribeChunk(backend, chunk, prompt, cancel);
             if (text.Length > 0)
             {
                 texts.Add(text);
@@ -122,22 +124,24 @@ public sealed class CohereAsrModel : IDisposable
     }
 
     /// <summary>One window of audio: features, encoder, then greedy decoding until the end token or the generation cap. Returns the text.</summary>
-    internal string TranscribeChunk(IBackend backend, ReadOnlySpan<float> audio, int[] prompt)
+    internal string TranscribeChunk(IBackend backend, ReadOnlySpan<float> audio, int[] prompt, CancellationToken cancel = default)
     {
-        List<int> generated = DecodeChunk(backend, audio, prompt);
+        List<int> generated = DecodeChunk(backend, audio, prompt, cancel);
         return Tokenizer.Decode(generated);
     }
 
     /// <summary>The generated ids of one window (end token excluded).</summary>
-    internal List<int> DecodeChunk(IBackend backend, ReadOnlySpan<float> audio, int[] prompt)
+    internal List<int> DecodeChunk(IBackend backend, ReadOnlySpan<float> audio, int[] prompt, CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
         using Tensor features = _features.Compute(audio);
         using Tensor encoded = _encoder.Forward(backend, features);
-        return Decode(backend, encoded, prompt);
+        cancel.ThrowIfCancellationRequested();
+        return Decode(backend, encoded, prompt, cancel);
     }
 
     /// <summary>Greedy decoding over an encoder output.</summary>
-    internal List<int> Decode(IBackend backend, Tensor encoded, int[] prompt)
+    internal List<int> Decode(IBackend backend, Tensor encoded, int[] prompt, CancellationToken cancel = default)
     {
         using CohereAsrDecoder.State state = _decoder.Start(backend, encoded);
         int budget = Config.MaxLength - prompt.Length;
@@ -148,12 +152,19 @@ public sealed class CohereAsrModel : IDisposable
             Span<int> one = stackalloc int[1];
             for (int step = 0; step < budget; step++)
             {
+                cancel.ThrowIfCancellationRequested();
                 int next = ArgMax(logits);
                 if (next == Config.EosTokenId)
                 {
                     break;
                 }
                 generated.Add(next);
+                if (step == budget - 1)
+                {
+                    // The cap ends the text here: the step that would predict the next token is not run.
+                    Logs.Warning($"[CohereAsr] a window hit the {Config.MaxLength}-token cap before the end token; its text may be cut short.");
+                    break;
+                }
                 logits.Dispose();
                 one[0] = next;
                 logits = _decoder.Step(backend, one, state);
