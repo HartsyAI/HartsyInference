@@ -25,3 +25,25 @@ public sealed class VulkanRealWeightsFactAttribute : RealWeightsFactAttribute
         if (Skip is null && !Required && GpuDevices.VulkanFailure is { } failure) Skip = $"SKIPPED: no usable Vulkan device ({failure}); GPU check did not run.";
     }
 }
+
+/// <summary>A fact that needs one local file and a CUDA device; reported as skipped (never passed) when either is
+/// missing.</summary>
+public sealed class CudaPresentFileFactAttribute : FactAttribute
+{
+    public CudaPresentFileFactAttribute(string path)
+    {
+        if (!File.Exists(path)) Skip = $"SKIPPED: '{path}' is not on this machine; the GPU check did not run.";
+        else if (GpuDevices.CudaFailure is { } failure) Skip = $"SKIPPED: no usable CUDA device ({failure}); GPU check did not run.";
+    }
+}
+
+/// <summary>A fact that needs one local file and a Vulkan device; reported as skipped (never passed) when either is
+/// missing.</summary>
+public sealed class VulkanPresentFileFactAttribute : FactAttribute
+{
+    public VulkanPresentFileFactAttribute(string path)
+    {
+        if (!File.Exists(path)) Skip = $"SKIPPED: '{path}' is not on this machine; the GPU check did not run.";
+        else if (GpuDevices.VulkanFailure is { } failure) Skip = $"SKIPPED: no usable Vulkan device ({failure}); GPU check did not run.";
+    }
+}
