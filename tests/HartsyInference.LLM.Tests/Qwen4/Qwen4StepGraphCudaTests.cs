@@ -297,16 +297,16 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.InRange(graphed.StepGraphStats.OutOfMemoryBackoffs, 3, 4);
     }
 
-    // A real squeeze: after the graphs are released, the device is filled with ballast until less is free than one capture arena (32 MiB).
-    // The captures that follow run out of real device memory (in the capture, its instantiation or its first launch), and each such step runs
-    // eagerly with the eager steps' bits; none counts as a refused capture. Once the ballast goes and the back-off ends, a segment captures
-    // and replays again.
+    // A real squeeze: after the graphs are released, the arena asked for is larger than the device has left, the released graphs' memory is
+    // trimmed and the device is filled with ballast. The capture that follows records its own allocations and runs out of real device memory
+    // (at its instantiation or first launch); that step runs eagerly with the eager steps' bits and counts no refused capture. Once the
+    // ballast goes and the back-off ends, a segment captures and replays again.
     [CudaFact]
     public void GraphSteps_UnderARealMemorySqueeze_RunEagerly_AndCaptureAgainAfterIt()
     {
         bool[] layers = [true, true, true, false];
         const int prompt = 12, squeezed = 6, after = 2 + 16 + 32 + 8;
-        const long slackBytes = 6L << 20;
+        const long slackBytes = 2L << 20;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
         using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
@@ -334,12 +334,11 @@ public sealed class Qwen4StepGraphCudaTests
         try
         {
             ((IBackend)backend).Sync();
-            // The pool keeps freed blocks (an earlier arena among them) and the allocator's last resort gives up the cached weight casts;
-            // both go back to the driver first, so the ballast takes them and an allocation under the squeeze has nothing left to reclaim.
-            GpuTransferHelper.EvictAllWeightCasts();
-            ((IBackend)backend).Sync();
-            CudaDriverApi.cuDeviceGetDefaultMemPool(out nint pool, 0).ThrowOnError();
-            CudaDriverApi.cuMemPoolTrimTo(pool, 0).ThrowOnError();
+            // An arena larger than what is left fails for real (the capture then records its own allocations), and the graph memory the
+            // released graphs held goes back to the driver, so the capture's instantiation or launch has to find fresh memory under the
+            // squeeze. The eager steps keep the stream pool's blocks from the warm-up.
+            KnobStore.Set(EngineKnobs.GraphArenaMb, 2048);
+            CudaDriverApi.cuDeviceGraphMemTrim(0).ThrowOnError();
             foreach (nuint chunk in new nuint[] { 256u << 20, 16u << 20, 1u << 20 })
             {
                 while (CudaDriverApi.cuMemGetInfo(out nuint free, out _) == 0 && (long)free - (long)chunk > slackBytes
@@ -352,6 +351,7 @@ public sealed class Qwen4StepGraphCudaTests
         }
         finally
         {
+            KnobStore.Clear(EngineKnobs.GraphArenaMb);
             foreach (ulong p in ballast) CudaDriverApi.cuMemFree(p);
         }
         Assert.True(graphed.StepGraphStats.OutOfMemoryBackoffs > 0,
