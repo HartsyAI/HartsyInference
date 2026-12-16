@@ -347,25 +347,39 @@ public static partial class EngineKnobs
 
     /// <summary>Kill-switch for the Gated DeltaNet prefill scan that stages its tokens in shared memory (ssm_prefill_f32.ptx).</summary>
     public static readonly Knob<bool> SsmScanStaged =
-        Bool("numerics.ssmScanStaged", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the CUDA Gated DeltaNet prefill scan with a half-warp per state row and 16-token chunks of k, q, v and the per-token gates staged in shared memory; =0 returns to one warp per state row reading every token from global memory.");
+        Bool("numerics.ssmScanStaged", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the CUDA Gated DeltaNet prefill scan with a half-warp per state row and 16-token chunks of k, q, v and the per-token " +
+            "gates staged in shared memory; =0 returns to one warp per state row reading every token from global memory.");
 
     /// <summary>Kill-switch for the MoE prefill expert GEMMs that read the quantized expert stacks directly (moe_grouped_mma).</summary>
     public static readonly Knob<bool> MoeGroupedMma =
-        Bool("numerics.moeGroupedMma", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the expert GEMMs of a large MoE batch from the resident quantized expert stacks, dequantizing each weight tile into shared memory as BF16 for mma.sync (Q4_K, Q5_K, Q6_K, Q8_0); =0 returns to the grouped cuBLAS calls over a dequantized stack.");
+        Bool("numerics.moeGroupedMma", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the expert GEMMs of a large MoE batch from the resident quantized expert stacks, dequantizing each weight tile into " +
+            "shared memory as BF16 for mma.sync (Q4_K, Q5_K, Q6_K, Q8_0); =0 returns to the grouped cuBLAS calls over a dequantized stack.");
 
     /// <summary>Under expert offload, whether a large MoE batch (prefill) runs its routed experts as one grouped device call over the cached
     /// experts and the misses uploaded for the call, instead of the host-routed per-expert loop.</summary>
     public static readonly Knob<bool> MoeGroupedOffload =
-        Bool("numerics.moeGroupedOffload", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, routes a large MoE batch (more than 16 tokens) on the device and runs every routed expert in one grouped call: the experts the device cache holds from their cached copies, the misses from copies uploaded in one batch for the call and released after it (the cache's plan, pins, admissions and stats are the loop's; misses count as streamed). =0 returns to the host-routed per-expert loop with its CPU experts. Needs numerics.moeIndexed.");
+        Bool("numerics.moeGroupedOffload", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Under expert offload, routes a large MoE batch (more than 16 tokens) on the device and runs every routed expert in one " +
+            "grouped call: the experts the device cache holds from their cached copies, the misses from copies uploaded in one batch for " +
+            "the call and released after it (the cache's plan, pins, admissions and stats are the loop's; misses count as streamed). =0 " +
+            "returns to the host-routed per-expert loop with its CPU experts. Needs numerics.moeIndexed.");
 
     /// <summary>Pipelines a many-pass Qwen4 prefill across a two-stage layer split: the second stage runs pass N while the first runs
     /// pass N + 1.</summary>
     public static readonly Knob<bool> Qwen4StagePipeline =
-        Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes as a pipeline: the second stage works on pass N on its own thread while the first stage runs pass N + 1. The passes are the same with the pipeline on or off (their size is numerics.qwen4SplitPasses' choice) and each stage runs them in order, so the rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
+        Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes as a pipeline: the second stage works on " +
+            "pass N on its own thread while the first stage runs pass N + 1. The passes are the same with the pipeline on or off (their " +
+            "size is the prefill's rule: numerics.qwen4SplitPasses on a split, else 2,048 rows halved on an out-of-memory retry). Each " +
+            "stage runs its passes in order on the inputs the serial passes give it, so the rows are the serial result to the bit when " +
+            "both take the same routes (a grouped expert call declined for room is the one thing that can differ). =0 runs the passes " +
+            "one after another. Off while diagnostics.stageProfile is on.");
 
     /// <summary>Whether a Qwen4 prompt on a two-stage split is cut into 512- or 1,024-row passes (the pipeline's sizes) instead of 2,048.</summary>
     public static readonly Knob<bool> Qwen4SplitPasses =
-        Bool("numerics.qwen4SplitPasses", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 placement whose layers sit on exactly two stages, cuts a prompt of 1,024 rows or more into passes of 512 rows (up to 4,096 rows) or 1,024 rows (longer) instead of 2,048, whether or not the passes are pipelined, so the second stage starts sooner. On a device the partition moves rounding (the passes' GEMMs and the selection see different row counts). =0 keeps 2,048-row passes. The exact knobs keep their own pass sizes.");
+        Bool("numerics.qwen4SplitPasses", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 placement whose layers sit on exactly two stages, cuts a prompt of 1,024 rows or more into passes of 512 rows (up to 4,096 rows) or 1,024 rows (longer) instead of 2,048, whether or not the passes are pipelined, so the second stage starts sooner. On a device the partition moves rounding (the passes' GEMMs and the selection see different row counts). =0 keeps the 2,048-row passes of a single stage. Either size is halved only when a pass runs out of device memory. The exact knobs keep their own pass sizes.");
 
     /// <summary>Whether a Qwen4 pass whose keys are all visible attends through the paged union prefill kernel (F16 tensor cores) instead of
     /// the F32 per-row decode.</summary>
@@ -403,7 +417,9 @@ public static partial class EngineKnobs
     /// <summary>Kill-switch for the paged block attention (CUDA row F.11): many one-row sequences over shared pages, such as a sparse
     /// selection's prefill, attended 16 rows at a time on F16 tensor cores (F32 accumulate). Off returns them to the per-row F32 decode.</summary>
     public static readonly Knob<bool> PagedPrefillF16 =
-        Bool("numerics.pagedPrefillF16", true, KnobScope.Runtime, KnobDomain.Numerics, "Attends many one-row sequences over shared pages (a sparse selection's prefill) 16 rows at a time with the F16 tensor-core kernel (F32 accumulate); =0 returns them to the per-row F32 decode.");
+        Bool("numerics.pagedPrefillF16", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Attends many one-row sequences over shared pages (a sparse selection's prefill) 16 rows at a time with the F16 tensor-core " +
+            "kernel (F32 accumulate); =0 returns them to the per-row F32 decode.");
 
     /// <summary>Kill-switch for the device-resident routed-expert stage of MoE decode (router, expert ids and expert GEMVs stay on the device).</summary>
     public static readonly Knob<bool> MoeIndexed =
@@ -415,18 +431,34 @@ public static partial class EngineKnobs
 
     /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
     public static readonly Knob<bool> Qwen4StepGraph =
-        Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics, "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A stage with an expert offload, a step past the attention budget and a step after an image run eagerly (StepGraphCounters counts them). The replay runs the eager step's kernels, so the results are the same. The capture is thread-local (CaptureGraph): another thread's or another model's allocations during it are not refused; a failed capture runs that step eagerly, and repeated failures turn the graphs off for the model. A settings change (or a request's own knob profile) captures again, so a replay runs the kernels the settings choose now.");
+        Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A " +
+            "stage with an expert offload, a step past the attention budget and a step after an image run eagerly (StepGraphCounters " +
+            "counts them). The replay runs the eager step's kernels, so the results are the same. The capture is thread-local " +
+            "(CaptureGraph): another thread's or another model's allocations during it are not refused; a failed capture runs that step " +
+            "eagerly, and repeated failures turn the graphs off for the model. A settings change (or a request's own knob profile) " +
+            "captures again, so a replay runs the kernels the settings choose now.");
 
     /// <summary>Runs the Qwen4 n-gram layer of a one-token text step on its device stage (see <c>Qwen4Model.DeviceNgram</c>).</summary>
     public static readonly Knob<bool> Qwen4DeviceNgram =
-        Bool("numerics.qwen4DeviceNgram", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the gate and dilated conv of the Qwen4 n-gram layer of a one-token text step on the device (the host still hashes the ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode (numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
+        Bool("numerics.qwen4DeviceNgram", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the gate and dilated conv of the Qwen4 n-gram layer of a one-token text step on the device (the host still hashes the " +
+            "ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode " +
+            "(numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
 
-    /// <summary>Optional expert-offload admission mode: a missed expert admitted after this many misses, displacing the least recently used
-    /// resident; 0 keeps the default (decayed-frequency score admission and eviction).</summary>
-    public static readonly Knob<int> MoeAdmitAfterMisses =
-        Int("numerics.moeAdmitAfterMisses", 0, KnobScope.Construction, KnobDomain.Numerics,
-            "Expert offload admission mode, read when the offload is created: with K > 0 a missed routed expert is admitted into the full device cache once it has missed K times since its last admission (at most one per layer per step), and the least recently used resident is evicted; 0 (default) keeps the decayed-frequency score rule for both.",
-            static v => Math.Max(0, v));
+    /// <summary>Runs the Qwen4 n-gram layer of a many-row pass on its device stage (<c>Qwen4PleLayer.ForwardRows</c>).</summary>
+    public static readonly Knob<bool> Qwen4DeviceNgramRows =
+        Bool("numerics.qwen4DeviceNgramRows", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the gate, norm and dilated conv of the Qwen4 n-gram layer of a prefill pass (and of a step numerics.qwen4DeviceNgram " +
+            "leaves eager) on the device stage, its F32 RMSNorm included; the host still reads the table rows. =0 runs the layer on the " +
+            "host as before (its norm accumulates in double), which the old-routes profile pins.");
+
+    /// <summary>Runs a many-row gated residual read with hc_gated_rows.ptx instead of composing it from separate ops.</summary>
+    public static readonly Knob<bool> HcGatedRows =
+        Bool("numerics.hcGatedRows", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the gated residual read of more rows than the fused decode kernels hold (a Qwen4 prefill pass) as two elementwise " +
+            "launches of hc_gated_rows.ptx around the projections; =0 composes it from the separate ops as before (a different " +
+            "rounding), which the old-routes profile pins.");
 
     /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
     public static readonly Knob<bool> MoeFusedStreamMisses =

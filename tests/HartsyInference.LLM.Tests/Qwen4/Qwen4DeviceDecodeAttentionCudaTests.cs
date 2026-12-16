@@ -50,7 +50,8 @@ public sealed class Qwen4DeviceDecodeAttentionCudaTests
                     graph = be.CaptureGraph(() =>
                     {
                         captured = new Tensor(new TensorShape(1, Heads, 1, HeadDim), DType.F32);
-                        be.Attention(AttentionCall.FromFlashAttentionDev(captured, q, k, v, length, causal: true, qOffset: length - 1, scale, pos, 0f, 0));
+                        be.Attention(AttentionCall.FromFlashAttentionDev(captured, q, k, v, length, causal: true, qOffset: length - 1,
+                            scale, pos, 0f, 0));
                     });
                     Assert.NotNull(graph);
                 }

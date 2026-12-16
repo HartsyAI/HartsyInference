@@ -34,8 +34,10 @@ public sealed class Qwen4DecodeOpsCudaBenchmark(ITestOutputHelper output)
         try
         {
             Tensor x = F32(Fill(rng, Hidden, 1f), 1, Hidden);
-            foreach ((string name, int rows, int cols) in new[] { ("q_proj Q8_0 [8192, 2048]", 8192, Hidden), ("k_proj Q8_0 [512, 2048]", 512, Hidden),
-                ("o_proj Q8_0 [2048, 4096]", Hidden, 4096), ("DeltaNet qk Q8_0 [4096, 2048]", 4096, Hidden), ("DeltaNet v Q8_0 [4096, 2048]", 4096, Hidden),
+            foreach ((string name, int rows, int cols) in new[] { ("q_proj Q8_0 [8192, 2048]", 8192, Hidden), ("k_proj Q8_0 [512, 2048]",
+                512, Hidden),
+                ("o_proj Q8_0 [2048, 4096]", Hidden, 4096), ("DeltaNet qk Q8_0 [4096, 2048]", 4096, Hidden),
+                    ("DeltaNet v Q8_0 [4096, 2048]", 4096, Hidden),
                 ("DeltaNet qkvz Q8_0 [12288, 2048]", 12288, Hidden), ("lm_head Q8_0 [248320, 2048]", Vocab, Hidden) })
             {
                 Tensor w = Q8(rows, cols);
@@ -51,9 +53,11 @@ public sealed class Qwen4DecodeOpsCudaBenchmark(ITestOutputHelper output)
             Tensor stream = F32(Fill(rng, Stream, 1f), 1, Groups, Hidden);
             Tensor norm = F32(Fill(rng, Stream, 0.1f).Select(static v => 1f + v).ToArray(), Stream);
             Tensor downQ = Q8(Rank, Stream), upQ = Q8(Stream, Rank), injQ = Q8(Groups, Stream);
-            Tensor downF = F32(Dequantize(downQ), Rank, Stream), upF = F32(Dequantize(upQ), Stream, Rank), injF = F32(Dequantize(injQ), Groups, Stream);
+            Tensor downF = F32(Dequantize(downQ), Rank, Stream), upF = F32(Dequantize(upQ), Stream, Rank), injF = F32(Dequantize(injQ),
+                Groups, Stream);
             be.PreloadWeights([stream, norm, downQ, upQ, injQ, downF, upF, injF]);
-            foreach ((string name, Tensor d, Tensor u, Tensor i) in new[] { ("HcGatedRead F32", downF, upF, injF), ("HcGatedRead Q8_0", downQ, upQ, injQ) })
+            foreach ((string name, Tensor d, Tensor u, Tensor i) in new[] { ("HcGatedRead F32", downF, upF, injF), ("HcGatedRead Q8_0",
+                downQ, upQ, injQ) })
             {
                 Measure(cuda, name, () =>
                 {
@@ -67,15 +71,18 @@ public sealed class Qwen4DecodeOpsCudaBenchmark(ITestOutputHelper output)
 
             // The Gated DeltaNet step: the fused op against the concatenation, conv and scan it replaces.
             const int Hk = 16, Hv = 32, dk = 128, dv = 128, K = 4, convDim = 2 * Hk * dk + Hv * dv;
-            Tensor qk = F32(Fill(rng, 2 * Hk * dk, 1f), 1, 2 * Hk * dk), v = F32(Fill(rng, Hv * dv, 1f), 1, Hv * dv), z = F32(Fill(rng, Hv * dv, 1f), 1, Hv * dv);
+            Tensor qk = F32(Fill(rng, 2 * Hk * dk, 1f), 1, 2 * Hk * dk), v = F32(Fill(rng, Hv * dv, 1f), 1, Hv * dv), z = F32(Fill(rng,
+                Hv * dv, 1f), 1, Hv * dv);
             Tensor a = F32(Fill(rng, Hv, 1f), 1, Hv), bt = F32(Fill(rng, Hv, 1f), 1, Hv);
             Tensor convW = F32(Fill(rng, convDim * K, 0.3f), convDim, K), dt = F32(Fill(rng, Hv, 1f), Hv);
             Tensor ssmA = F32(Fill(rng, Hv, 1f).Select(static f => -1f - MathF.Abs(f)).ToArray(), Hv), normW = F32(Fill(rng, dv, 1f), dv);
             Tensor state = F32(Fill(rng, Hv * dv * dk, 0.01f), Hv, dv, dk), history = F32(Fill(rng, (K - 1) * convDim, 1f), K - 1, convDim);
             be.PreloadWeights([sub, injectRow, qk, v, z, a, bt, convW, dt, ssmA, normW]);
-            Measure(cuda, "SsmGatedDeltaStep (fused)", () => Fresh(new TensorShape(1, Hv * dv), y => be.SsmGatedDeltaStep(y, state, history, qk, v, z, a, bt,
+            Measure(cuda, "SsmGatedDeltaStep (fused)", () => Fresh(new TensorShape(1, Hv * dv), y => be.SsmGatedDeltaStep(y, state,
+                history, qk, v, z, a, bt,
                 convW, dt, ssmA, normW, K, Hk, dk, Hv, dv, 1e-6f, 0.088f, 1e-6f, sigmoidGate: true)));
-            Measure(cuda, "SsmGatedDeltaStep (composed ops)", () => Fresh(new TensorShape(1, Hv * dv), y => IBackend.ComposeSsmGatedDeltaStep(be, y, state,
+            Measure(cuda, "SsmGatedDeltaStep (composed ops)", () => Fresh(new TensorShape(1, Hv * dv),
+                y => IBackend.ComposeSsmGatedDeltaStep(be, y, state,
                 history, qk, v, z, a, bt, convW, dt, ssmA, normW, K, Hk, dk, Hv, dv, 1e-6f, 0.088f, 1e-6f, sigmoidGate: true)));
 
             // Decode attention over the cache, 16 query heads over 2 key heads of 256.

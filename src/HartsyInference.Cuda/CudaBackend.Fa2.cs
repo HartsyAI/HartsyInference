@@ -261,13 +261,15 @@ public sealed partial class CudaBackend
 
     /// <summary>The paged block row's admission (F.11): one query row per sequence, F32 query, cache and output, lines of distinct
     /// pages (<see cref="AttentionKvPages.DistinctPages"/>) of a power-of-two page size that divides the 32-key tile, a group of at
-    /// most 8 query heads, head dim 128 or 256, and <c>numerics.pagedPrefillF16</c> on.</summary>
+    /// most 8 query heads, head dim 128 or 256, <c>numerics.pagedPrefillF16</c> on, and <c>numerics.sdpaNoF16</c> (no F16 attention
+    /// anywhere) off.</summary>
     private bool PagedPrefillAdmits(in AttentionCall c)
     {
         if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null) return false;
         int group = c.KvGroup <= 0 ? 1 : c.KvGroup, size = pages.PageSize;
-        return EngineKnobs.PagedPrefillF16.Value && _kernels is { } k && k.PagedPrefillSupports(c.QkHeadDim, group)
-            && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0 && k.PagedUnionFits(c.KeyTokens / size)
+        return EngineKnobs.PagedPrefillF16.Value && !EngineKnobs.SdpaNoF16.Value && _kernels is { } k && k.PagedPrefillSupports(c.QkHeadDim, group)
+            && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0 &&
+                k.PagedUnionFits(c.KeyTokens / size)
             && pages.Table.ElementCount % c.Batch == 0 && c.Heads == c.KvHeads * group && c.ValueHeadDim == c.QkHeadDim
             && c.Query.DType == DType.F32 && c.Output.DType == DType.F32 && c.Key.DType == DType.F32 && c.Value.DType == DType.F32
             && c.Query.Layout == AttentionLayout.HeadMajor && c.Key.Layout == AttentionLayout.HeadMajor && c.Value.Layout == AttentionLayout.HeadMajor

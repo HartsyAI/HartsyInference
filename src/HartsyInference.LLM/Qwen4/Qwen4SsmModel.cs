@@ -169,9 +169,13 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
 
     /// <summary>Keeps the last conversation's state for a prompt under the same <paramref name="key"/> that starts with what it holds: every
     /// id of the state (the last prompt and the reply as generated), or else the longest mark (<see cref="MarkLead"/> tokens before the end of
-    /// a recent prompt) the prompt starts with, the state going back to it. The prompt must be longer than what is kept and fit the context the caches were
+    /// a recent prompt) the prompt starts with, the state going back to it. The prompt must be longer than what is kept and fit the
+    /// context the caches were
     /// sized for; otherwise the state starts over, sized by <see cref="ReserveContext"/>. Prefilling only the new tokens equals a fresh state
-    /// run in the same passes to the bit; against one pass over the whole prompt only the summation order of the passes differs.</summary>
+    /// run in the same passes to the bit; against one pass over the whole prompt it is the same on the CPU (Qwen4PassSizeTests) unless a
+    /// pass has one row (a CPU stage runs that row's n-gram layer on the host), and on CUDA passes of other rows can change rounding and,
+    /// through it, a discrete choice (a top-k selection, an argmax).
+    /// <c>vram.textPrefixReuse=false</c> (pinned by the old-routes profile) turns it off.</summary>
     public int ReusePrefix(IReadOnlyList<int> promptIds, int replyTokens, string key)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -194,7 +198,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                 {
                     Qwen4Model.StateMark mark = _marks[i];
                     // mark.Length <= held holds once the pruning below has run; it stays as a guard.
-                    if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids, mark.Length) && _model.TryRollBack(_state, mark))
+                    if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids,
+                        mark.Length) && _model.TryRollBack(_state, mark))
                         kept = mark.Length;
                 }
                 // Marks past the point the state went back to describe rows it no longer holds.
@@ -268,12 +273,17 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         _stateContext = tokens;
     }
 
-    /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.
+    /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the
+    /// next-token logits.
     /// A call refused before it runs (a token outside the vocabulary, a sequence past the context) leaves the conversation as it was; one that
     /// fails partway faults the state, which is then replaced, so the next turn prefills from the start. A failure that does not fault it (a
     /// mark between the passes, or the projection after the trunk ran) keeps a state whose ids match its rows, so the next turn reuses or rolls
     /// back as usual; after a sticky device error that next turn fails again rather than starting over.</summary>
-    public float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids)
+    public float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids) => ForwardLastLogits(backend, ids, CancellationToken.None);
+
+    /// <summary><see cref="ForwardLastLogits(IBackend, IReadOnlyList{int})"/>, checking <paramref name="cancel"/> before the call and between the
+    /// passes of a long prompt. A cancel after a pass ran faults the state, which is replaced, so the next request prefills from the start.</summary>
+    public float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids, CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
@@ -292,13 +302,13 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             if (split > 0 && split < all.Length && (long)_state.Length + all.Length <= _model.MaxSequenceTokens)
             {
                 // The prompt runs in two passes around the mark.
-                _model.Advance(_state, all[..split], null);
+                _model.Advance(_state, all[..split], null, cancel: cancel);
                 TakeMark();
-                logits = _model.AdvanceLastLogits(_state, all[split..]);
+                logits = _model.AdvanceLastLogits(_state, all[split..], cancel);
             }
             else
             {
-                logits = _model.AdvanceLastLogits(_state, all);
+                logits = _model.AdvanceLastLogits(_state, all, cancel);
                 if (_markAt == _state.Length) TakeMark();
             }
         }
@@ -353,7 +363,13 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <param name="imageRows">The feature rows, <c>[placeholders, hidden]</c> host F32.</param>
     /// <param name="positions">Axis-major M-RoPE positions, <c>[3 · ids.Count]</c>.</param>
     /// <param name="replyTokens">The reply limit the attention caches are sized for beside the prompt (<see cref="ReserveContext"/>).</param>
-    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens = 0)
+    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens = 0) =>
+        PrefillWithImages(ids, imageTokenId, imageRows, positions, replyTokens, CancellationToken.None);
+
+    /// <summary><see cref="PrefillWithImages(IReadOnlyList{int}, int, float[], int[], int)"/>, checking <paramref name="cancel"/> before the
+    /// prefill and between its passes; a cancelled prefill drops the state.</summary>
+    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens,
+        CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
@@ -364,7 +380,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         float[] hidden;
         try
         {
-            hidden = _model.AdvanceWithImages(_state, ids.ToArray(), imageTokenId, imageRows, positions);
+            hidden = _model.AdvanceWithImages(_state, ids.ToArray(), imageTokenId, imageRows, positions, cancel);
         }
         catch
         {

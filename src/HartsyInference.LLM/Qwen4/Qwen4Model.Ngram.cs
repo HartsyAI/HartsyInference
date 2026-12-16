@@ -15,8 +15,9 @@ public sealed partial class Qwen4Model
         NgramTaps = "ngram.taps";
 
     /// <summary>Runs the n-gram layer of a one-token text step on its device stage (<see cref="IBackend.NgramGateConvStep"/>) where the backend
-    /// has it. Off in the exact mode (<c>numerics.sdpaNoTf32</c>, read when the model is built), which keeps the host layer and its bits;
-    /// <c>numerics.qwen4DeviceNgram=false</c> turns it off.</summary>
+    /// has it. Off in the exact mode (<c>numerics.sdpaNoTf32</c>, read when the model is built) and with <c>numerics.qwen4DeviceNgram=false</c>;
+    /// the step then takes the device rows route (<c>numerics.qwen4DeviceNgramRows</c>) on a device stage, and the host layer only with that
+    /// off too (the <c>old-routes</c> profile pins both).</summary>
     internal bool DeviceNgram { get; set; } = !EngineKnobs.SdpaNoTf32.Value && EngineKnobs.Qwen4DeviceNgram.Value;
 
     /// <summary>Steps whose n-gram layer ran on the device; tests read it.</summary>

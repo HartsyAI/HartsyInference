@@ -141,7 +141,8 @@ public sealed class ChatCompletionRequest
     [JsonPropertyName("max_tokens")] public int? MaxTokens { get; set; }
     /// <summary>OpenAI's current name for <c>max_tokens</c>, which its SDKs send; <c>max_tokens</c> wins when both are set.</summary>
     [JsonPropertyName("max_completion_tokens")] public int? MaxCompletionTokens { get; set; }
-    /// <summary>OpenAI's stop sequences: a string or up to four strings. Generation ends when one appears in the answer, which is cut before it.</summary>
+    /// <summary>OpenAI's stop sequences: a string or up to four strings. Generation ends when one appears in the answer, which is cut
+    /// before it.</summary>
     [JsonPropertyName("stop")] public JsonElement? Stop { get; set; }
     /// <summary>OpenAI's choice count. The engine answers one, so any other value is refused.</summary>
     [JsonPropertyName("n")] public int? N { get; set; }
@@ -154,11 +155,14 @@ public sealed class ChatCompletionRequest
     [JsonPropertyName("top_k")] public int? TopK { get; set; }
     [JsonPropertyName("min_p")] public float? MinP { get; set; }
     [JsonPropertyName("repetition_penalty")] public float? RepetitionPenalty { get; set; }
-    /// <summary>OpenAI's <c>presence_penalty</c>, with llama.cpp's meaning: subtracted once from the logit of each token already generated within <c>repeat_last_n</c>.</summary>
+    /// <summary>OpenAI's <c>presence_penalty</c>, with llama.cpp's meaning: subtracted once from the logit of each token already
+    /// generated within <c>repeat_last_n</c>.</summary>
     [JsonPropertyName("presence_penalty")] public float? PresencePenalty { get; set; }
-    /// <summary>OpenAI's <c>frequency_penalty</c>, with llama.cpp's meaning: subtracted from a token's logit once per time it was generated within <c>repeat_last_n</c>.</summary>
+    /// <summary>OpenAI's <c>frequency_penalty</c>, with llama.cpp's meaning: subtracted from a token's logit once per time it was
+    /// generated within <c>repeat_last_n</c>.</summary>
     [JsonPropertyName("frequency_penalty")] public float? FrequencyPenalty { get; set; }
-    /// <summary>llama.cpp-server's <c>repeat_last_n</c>: how many of the latest generated tokens the repetition, presence and frequency penalties see; negative is all, 0 turns them off.</summary>
+    /// <summary>llama.cpp-server's <c>repeat_last_n</c>: how many of the latest generated tokens the repetition, presence and frequency
+    /// penalties see; negative is all, 0 turns them off.</summary>
     [JsonPropertyName("repeat_last_n")] public int? RepeatLastN { get; set; }
     /// <summary>OpenAI JSON-mode: <c>{"type":"json_object"}</c> forces every generated token to keep the output syntactically valid JSON (see <c>JsonGrammarStep</c>). Only <c>json_object</c> is supported — the richer <c>json_schema</c> mode (constraining to a specific schema, not just "valid JSON") is a separate, larger feature and is rejected with a clear error rather than silently ignored.</summary>
     [JsonPropertyName("response_format")] public ResponseFormatDto? ResponseFormat { get; set; }
@@ -188,7 +192,11 @@ public sealed class ChatCompletionRequest
     /// <summary>Tools the model may call. Passed through to the native <c>TextRequest.Tools</c> unmodified (name/description/JSON-schema). What exists natively is plumbing: the schemas render into the prompt through the chat template, the <c>&lt;tool_call&gt;</c> sentinel grammar is armed, and an <c>ITextStreamFilter</c> seam can emit parsed calls. The parsers themselves live in the separate Tools package; without one installed no call is parsed.</summary>
     [JsonPropertyName("tools")] public List<ChatToolDto>? Tools { get; set; }
 
-    /// <summary>OpenAI's <c>tool_choice</c>: either a bare string (<c>"none"</c>/<c>"auto"</c>/<c>"required"</c>) or <c>{"type":"function","function":{"name":...}}</c> to force one specific tool. Kept as a raw <see cref="JsonElement"/> and parsed in <c>CompatEndpoints.ToTextRequest</c> rather than a custom converter, since it's one call site. <c>"required"</c> (call SOME tool, model's choice) has no native equivalent — <c>ForceToolId</c> forces one *specific* tool — so it is refused with a 400 rather than run as <c>"auto"</c>.</summary>
+    /// <summary>OpenAI's <c>tool_choice</c>: either a bare string (<c>"none"</c>/<c>"auto"</c>/<c>"required"</c>) or
+    /// <c>{"type":"function","function":{"name":...}}</c> to force one specific tool. Kept as a raw <see cref="JsonElement"/> and parsed
+    /// in <c>CompatEndpoints.ToTextRequest</c> rather than a custom converter, since it's one call site. <c>"required"</c> (call SOME
+    /// tool, model's choice) has no native equivalent — <c>ForceToolId</c> forces one *specific* tool — so it is refused with a 400
+    /// rather than run as <c>"auto"</c>.</summary>
     [JsonPropertyName("tool_choice")] public JsonElement? ToolChoice { get; set; }
 }
 

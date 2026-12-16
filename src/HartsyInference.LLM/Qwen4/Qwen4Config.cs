@@ -37,7 +37,8 @@ public sealed record Qwen4Config
     /// <summary>Bytes one Gated DeltaNet layer's carried state holds: its F32 conv history (<c>kernel - 1</c> rows of the conv width) and its
     /// recurrent state (value heads x value dim x key dim).</summary>
     public static long DeltaNetStateBytes(int convKernel, int keyHeads, int keyHeadDim, int valueHeads, int valueHeadDim) =>
-        ((long)(convKernel - 1) * DeltaNetConvDim(keyHeads, keyHeadDim, valueHeads, valueHeadDim) + (long)valueHeads * valueHeadDim * keyHeadDim) * sizeof(float);
+        ((long)(convKernel - 1) * DeltaNetConvDim(keyHeads, keyHeadDim, valueHeads,
+            valueHeadDim) + (long)valueHeads * valueHeadDim * keyHeadDim) * sizeof(float);
 
     /// <summary>The width of a Gated DeltaNet layer's causal conv: its query and key heads and its value heads side by side.</summary>
     public static int DeltaNetConvDim(int keyHeads, int keyHeadDim, int valueHeads, int valueHeadDim) =>

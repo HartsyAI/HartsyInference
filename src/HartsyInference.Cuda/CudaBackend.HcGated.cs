@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda.Profiling;
 
@@ -26,8 +27,9 @@ public sealed partial class CudaBackend
     }
 
     /// <inheritdoc />
-    /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows, a group or rank
-    /// width that is not a multiple of 4, a low-rank row block past the shared-memory budget, or a missing module take the composed ops.</remarks>
+    /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); any read they do not fit (more
+    /// rows, a group or rank width that is not a multiple of 4, a low-rank row block past the shared-memory budget) takes the many-row read
+    /// (hc_gated_rows.ptx), and the composed ops when that module is missing too.</remarks>
     /// <remarks>Q8_0 down, up and inject projections (as a GGUF stores them) are read packed: the fused kernels decode each weight as they
     /// read it (hc_gated_q8_0.ptx), and a read too wide for them decodes the projections to F32 first. Either way the result is the read of the
     /// decoded F32 weights.</remarks>
@@ -42,7 +44,8 @@ public sealed partial class CudaBackend
         (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, normScale, down, up, injectWeight);
         if (!HcGatedReadIsFused(rows, n, d, r))
         {
-            if (_kernels!.HasHcGatedRowsKernels) HcGatedReadRows(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r);
+            if (_kernels!.HasHcGatedRowsKernels && EngineKnobs.HcGatedRows.Value)
+                HcGatedReadRows(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r);
             else HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
             return;
         }
@@ -74,7 +77,8 @@ public sealed partial class CudaBackend
         Tensor? injectF = injectWeight is null ? null : DecodeQ8(injectWeight);
         try
         {
-            if (_kernels.HasHcGatedRowsKernels) HcGatedReadRows(mixed, inject, x, normScale, downF, upF, injectF, eps, rows, n, d, r);
+            if (_kernels.HasHcGatedRowsKernels && EngineKnobs.HcGatedRows.Value)
+                HcGatedReadRows(mixed, inject, x, normScale, downF, upF, injectF, eps, rows, n, d, r);
             else HcGatedCompose.Read(this, mixed, inject, x, normScale, downF, upF, injectF, eps);
         }
         finally
