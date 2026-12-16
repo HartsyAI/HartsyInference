@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Dsp.Filtering;
 using HartsyInference.Audio.Models.UniversalBrain;
 using HartsyInference.Audio.Tests.VoiceIsolator;
 using HartsyInference.Core.Backends.Cpu;
@@ -9,10 +10,11 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Audio.Tests.UniversalBrain;
 
-/// <summary>A real recording through the whole pipeline against MNE plus the upstream modules
-/// (<c>tools/parity/universal_brain_recording_reference.py</c>, run on PhysioNet motor-imagery <c>S001R01</c>: 64 channels, 160 Hz, 61 s).
-/// <c>UNIVERSAL_BRAIN_BASE</c> names <c>model.safetensors</c>; <c>UNIVERSAL_BRAIN_RECORDING_REFERENCE</c> names the reference file, with
-/// <c>eeg.npy</c> and <c>positions.npy</c> (from <c>universal_brain_edf_to_npy.py</c>) in its folder. Too large to keep in the repository.</summary>
+/// <summary>A real recording through the whole pipeline against upstream's own preprocessing (neuralset 0.5.0's <c>EegExtractor</c> on MNE 1.13.2, run in the
+/// <c>hartsy-ref:universal-brain</c> image by <c>tools/parity/universal_brain_neuralset_prep.py</c>) and the upstream encoder modules
+/// (<c>universal_brain_recording_reference.py</c>), on PhysioNet motor-imagery <c>S001R01</c>: 64 channels, 160 Hz, 61 s. <c>UNIVERSAL_BRAIN_BASE</c> names
+/// <c>model.safetensors</c>; <c>UNIVERSAL_BRAIN_RECORDING_REFERENCE</c> names the reference file, with <c>eeg.npy</c> (<c>universal_brain_edf_to_npy.py</c>) and
+/// the folder <c>neuralset</c> (<c>positions.npy</c>, <c>x_scaled.npy</c>) beside it. Too large to keep in the repository.</summary>
 [Trait("Category", "Integration")]
 public sealed unsafe class UniversalBrainRecordingParityTests(ITestOutputHelper output)
 {
@@ -23,9 +25,9 @@ public sealed unsafe class UniversalBrainRecordingParityTests(ITestOutputHelper 
         string referencePath = Environment.GetEnvironmentVariable("UNIVERSAL_BRAIN_RECORDING_REFERENCE")!;
         string folder = Path.GetDirectoryName(referencePath)!;
         double[] flat = NpyFile.ReadFloat64(File.ReadAllBytes(Path.Combine(folder, "eeg.npy")), out int[] shape);
-        double[] where = NpyFile.ReadFloat64(File.ReadAllBytes(Path.Combine(folder, "positions.npy")), out int[] positionShape);
-        Assert.Equal([64, 9760], shape);
-        Assert.Equal([64, 3], positionShape);
+        double[] where = NpyFile.ReadFloat64(File.ReadAllBytes(Path.Combine(folder, "neuralset", "positions.npy")), out int[] positionShape);
+        Assert.Equal(64, shape[0]);
+        Assert.Equal([shape[0], 3], positionShape);
         double[][] channels = [.. Enumerable.Range(0, shape[0]).Select(c => flat.AsSpan(c * shape[1], shape[1]).ToArray())];
 
         using CheckpointSource weights = CheckpointSource.Open(Environment.GetEnvironmentVariable("UNIVERSAL_BRAIN_BASE")!, new CheckpointOpenOptions());
@@ -33,7 +35,31 @@ public sealed unsafe class UniversalBrainRecordingParityTests(ITestOutputHelper 
         using UniversalBrainEncoder encoder = new(UniversalBrainConfig.Base, weights.Weights);
         UniversalBrainPipeline pipeline = new(encoder, UniversalBrainConfig.Base);
 
+        // upstream's prepared signal (notch, band-pass, resample, robust scale) against ours, before windowing
+        UniversalBrainOptions options = new();
+        double[][] prepared = RecordingFilter.Process(channels, 160, new RecordingFilterConfig
+        {
+            TargetRate = UniversalBrainConfig.Base.SampleRateHz,
+            NotchBase = options.NotchBase,
+            HighPassHz = options.HighPassHz,
+            LowPassHz = options.LowPassHz,
+        });
+        float[] upstreamPrepared = Read(expected.Weights, "x_scaled");
+        Assert.Equal(upstreamPrepared.Length, prepared.Length * prepared[0].Length);
+        double preparedWorst = 0;
+        for (int c = 0; c < prepared.Length; c++)
+        {
+            for (int i = 0; i < prepared[c].Length; i++)
+            {
+                preparedWorst = Math.Max(preparedWorst, Math.Abs(prepared[c][i] - upstreamPrepared[(c * prepared[0].Length) + i]));
+            }
+        }
+        output.WriteLine($"prepared signal ({prepared.Length} x {prepared[0].Length}): max abs diff {preparedWorst:E2}");
+        Assert.True(preparedWorst < 1e-5, $"the prepared signal differs from upstream's by {preparedWorst}");
+
+        System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
         UniversalBrainEmbedding embedding = pipeline.Embed(new CpuBackend(), channels, 160, [.. where.Select(v => (float)v)]);
+        output.WriteLine($"Embed (filters and {embedding.Windows} windows, {Environment.ProcessorCount} logical cores): {timer.Elapsed.TotalSeconds:0.0} s");
 
         Assert.Equal(8, embedding.Windows);
         Assert.Equal(16, embedding.Patches);
@@ -41,7 +67,7 @@ public sealed unsafe class UniversalBrainRecordingParityTests(ITestOutputHelper 
         for (int w = 0; w < embedding.Windows; w++)
         {
             double tokens = MaxAbsDiff(embedding.Tokens.AsSpan(w * windowTokens, windowTokens), Read(expected.Weights, $"tokens{w}"));
-            double registers = MaxAbsDiff(embedding.RegisterTokens.AsSpan(w * 4 * 768, 4 * 768), Read(expected.Weights, $"registers{w}"));
+            double registers = MaxAbsDiff(embedding.RegisterTokens.AsSpan(w * embedding.Registers * embedding.Width, embedding.Registers * embedding.Width), Read(expected.Weights, $"registers{w}"));
             output.WriteLine($"window {w}: tokens {tokens:E2}, registers {registers:E2}");
             Assert.True(tokens < 1e-4, $"window {w} tokens differ by {tokens}");
             Assert.True(registers < 2e-5, $"window {w} registers differ by {registers}");

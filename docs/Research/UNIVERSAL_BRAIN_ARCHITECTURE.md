@@ -30,7 +30,10 @@ patch (0.5 s), plus four register tokens:
 The released preprocessing runs first, over the whole recording (`Audio/Dsp/Filtering/RecordingFilter`, MNE-parity): notch at 50 and 60 Hz and
 their harmonics, 0.1 to 75 Hz band-pass (zero-phase FIR, so a recording must be longer than about 33 s), resample to 200 Hz, robust scaling
 (median, inter-quartile range). Windows are then cut (8 s by default, as in pretraining; the time embedding is relative to the window) and clamped
-to ±20.
+to ±20. Windows start every hop (the window length by default); when a tail shorter than a window is left, one more window **ends with the recording** and
+overlaps the one before. That tail window is the port's choice so that no sample goes unencoded; neuralset's `_overlap_slice` shifts a window that would run
+past the end back the same way, but how upstream's segmenter lays out windows in training is not part of this comparison. A window holds at most 8192
+tokens (channels x patches), a result at most 2^28 values; larger requests are refused before any work.
 
 ## Surfaces
 
@@ -50,5 +53,12 @@ to ±20.
 
 ## Evidence
 
-See `PARITY_VERIFICATION.md` (Universal Brain rows): the filters against MNE 1.13.2, every encoder stage against the upstream modules, and a real 61 s
-recording through the whole pipeline against MNE plus the upstream modules.
+See `PARITY_VERIFICATION.md` (Universal Brain rows): the filters against MNE 1.13.2 (160, 256 and 1000 Hz recordings), every encoder stage against the upstream
+modules (the release checkpoint, and a small random one that CI runs), and one real 61 s recording, **all eight of its windows**, through the whole pipeline against
+upstream's own preprocessing plus the upstream modules. All of it is **CPU, float32**: no GPU result for this model yet.
+
+The preprocessing reference is not a transcription: `tools/parity/universal_brain_neuralset_prep.py` runs neuralset 0.5.0's `EegExtractor._preprocess_raw` (from PyPI,
+configured from the release's `config.json`, on MNE 1.13.2) in the `hartsy-ref:universal-brain` image. Its version is not the monorepo commit the encoder
+modules come from; the modules and the extractor agree on the settings in `config.json`, and the output matched the earlier hand transcription to 4e-9.
+The channel positions come from the same route as upstream (a `standard_1005` montage through `fsaverage_head_to_mni`); `tools/parity/universal_brain_positions.py`
+does it without the image.

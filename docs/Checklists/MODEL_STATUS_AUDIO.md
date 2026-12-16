@@ -117,7 +117,7 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 
 | Model | Status | Notes |
 |---|---|---|
-| **Universal Brain base** (Meta FAIR, `hartsy signal`) | 🔬 EEG only | Research encoder, not a medical device; CC-BY-NC-4.0, non-commercial. Recording in, one 768-wide token per channel and half second out. Filters match MNE, every encoder stage and a real 61 s recording match the upstream modules at F32 ([evidence](PARITY_VERIFICATION.md#signal-encoders-eeg), [architecture and scope](../Research/UNIVERSAL_BRAIN_ARCHITECTURE.md)). MEG, iEEG, fMRI and fNIRS are refused by name. |
+| **Universal Brain base** (Meta FAIR, `hartsy signal`) | 🔬 EEG only | Research encoder, not a medical device; CC-BY-NC-4.0, non-commercial. Recording in, one 768-wide token per channel and half second out. Filters match MNE; every encoder stage and all 8 windows of one real 61 s recording match the upstream preprocessing and modules at F32 on the CPU (no GPU result yet) ([evidence](PARITY_VERIFICATION.md#signal-encoders-eeg), [architecture and scope](../Research/UNIVERSAL_BRAIN_ARCHITECTURE.md)). MEG, iEEG, fMRI and fNIRS are refused by name. |
 
 ## Notes
 

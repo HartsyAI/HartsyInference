@@ -3,8 +3,9 @@ channel positions (channels x 3, fsaverage metres) matched by name in an electro
 
 Usage: python -I universal_brain_edf_to_npy.py <recording.edf> <fsaverage_1005.tsv> <out-folder>
 
-Standard library plus numpy; reads plain EDF/EDF+ (the annotation channel is skipped). Channels whose name has no row in the table are dropped and named.
-Written for the run in the Universal Brain PR (PhysioNet EEG Motor Movement/Imagery S001R01, Open Data Commons Attribution 1.0).
+Standard library plus numpy; reads plain EDF and continuous EDF+ only (the annotation channel is skipped; EDF+D, with gaps between records, is not handled). Channels whose name has no row in the table are dropped and named.
+These positions are in the table's own frame (fsaverage metres); for the positions upstream's route gives (a standard_1005 montage through
+fsaverage-trans.fif, as the release's EEG tokenizer does) use universal_brain_positions.py, which the recording parity run takes. Written for the run in the Universal Brain PR (PhysioNet EEG Motor Movement/Imagery S001R01, Open Data Commons Attribution 1.0).
 """
 import sys
 from pathlib import Path
@@ -72,7 +73,9 @@ def main():
         series.append(values)
         coords.append(rows[name])
     np.save(out / "eeg.npy", np.stack(series).astype(np.float32))
-    np.save(out / "positions.npy", np.array(coords, dtype=np.float32))
+    positions = np.array(coords, dtype=np.float32)
+    assert np.abs(positions).max() < 0.2, f"the electrode table is not in metres (abs max {np.abs(positions).max()})"
+    np.save(out / "positions.npy", positions)
     (out / "channels.txt").write_text("\n".join(names))
     print(f"{len(names)} channels at {rate} Hz, {len(series[0])} samples ({len(series[0]) / rate:.1f} s); dropped {dropped}")
 
