@@ -13,6 +13,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Attribution for the MNE-Python and scikit-learn code followed in Dsp/Filtering: shipped inside the package. -->
+    <None Include="Dsp\Filtering\NOTICE;Dsp\Filtering\*-LICENSE*.txt" Pack="true" PackagePath="licenses\Filtering\" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Test project needs access to internals (LstmCell, WeightNormFusion, codec sub-classes)
          so per-layer numerical correctness can be tested without lifting everything to public. -->
     <InternalsVisibleTo Include="HartsyInference.Audio.Tests" />
