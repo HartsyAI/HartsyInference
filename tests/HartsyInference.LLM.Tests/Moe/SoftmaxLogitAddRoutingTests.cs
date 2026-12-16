@@ -32,8 +32,10 @@ public sealed unsafe class SoftmaxLogitAddRoutingTests
         return order;
     }
 
-    [Fact]
-    public void ExpertsAreChosenOnBiasedLogitsAndWeightedBySoftmaxOfTheUnbiasedOnes()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExpertsAreChosenOnBiasedLogitsAndWeightedBySoftmaxOfTheUnbiasedOnes(bool normTopKProb)
     {
         const string p = "blk.0";
         Dictionary<string, Tensor> w = new()
@@ -49,7 +51,7 @@ public sealed unsafe class SoftmaxLogitAddRoutingTests
         }
         MoeConfig config = new()
         {
-            NumExperts = Experts, NumExpertsPerTok = TopK, MoeIntermediateSize = Inter, NormTopKProb = true, Scoring = MoeScoring.SoftmaxLogitAdd,
+            NumExperts = Experts, NumExpertsPerTok = TopK, MoeIntermediateSize = Inter, NormTopKProb = normTopKProb, Scoring = MoeScoring.SoftmaxLogitAdd,
         };
         using Tensor x = Random(1, Tokens, Hidden);
         float[] xs = Host(x), router = Host(w[$"{p}.mlp.gate.weight"]), bias = Host(w[$"{p}.mlp.gate.e_score_correction_bias"]);
@@ -123,5 +125,22 @@ public sealed unsafe class SoftmaxLogitAddRoutingTests
         Assert.True(router.HasSelectionBias);
         Assert.Equal(HartsyInference.Core.Moe.SelectionBiasSpace.Logit, router.BiasSpace);
         Assert.False(router.CanLowerToBackend);
+    }
+
+    [Fact]
+    public void GroupLimitedRoutingCannotBeCombinedWithTheLogitBias()
+    {
+        MoeConfig config = new()
+        {
+            NumExperts = Experts, NumExpertsPerTok = TopK, MoeIntermediateSize = Inter, Scoring = MoeScoring.SoftmaxLogitAdd,
+            ExpertGroupCount = 2, ExpertGroupUsedCount = 1,
+        };
+        TransformerConfig model = new()
+        {
+            HiddenSize = Hidden, NumLayers = 1, NumHeads = 1, NumKvHeads = 1, HeadDim = Hidden, IntermediateSize = Inter, VocabSize = 8, Moe = config,
+        };
+        Assert.Throws<NotSupportedException>(() => MoeTopologyFactory.FromTransformer(model));
+        MoeFeedForward block = new(config, Hidden, lowVram: false);
+        Assert.Throws<NotSupportedException>(() => block.LoadWeights(new Dictionary<string, Tensor>(), "blk.0"));
     }
 }

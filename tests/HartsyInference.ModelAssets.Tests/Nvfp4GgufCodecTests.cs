@@ -10,8 +10,8 @@ namespace HartsyInference.ModelAssets.Tests;
 public sealed class Nvfp4GgufCodecTests
 {
     // Digests of tools/gguf/nvfp4_reference.py, a transcription of ggml-quants.c at llama.cpp 66a3b01b.
-    private const string InputSha256 = "dcbb29de1f20d70bd570d2e263a84af140778c2ea91c66597dc109f394910bd9";
-    private const string OutputSha256 = "743d02f94237361851f85621c216912039ca7109e0b000ff442f55946838dd47";
+    private const string InputSha256 = "a55cdfaa81a34dc569e7d54d4c2f1239089516d61c49d5b0a76dc099db0bad74";
+    private const string OutputSha256 = "a47ed165b45e2ae99e502aff4235987637454a6ca02949ead98ccc3a5876e1e2";
 
     private static byte[] CoveringBlocks()
     {
@@ -22,7 +22,8 @@ public sealed class Nvfp4GgufCodecTests
             foreach (int variant in new[] { 0, 8 })
             {
                 Span<byte> b = raw.AsSpan(block++ * Codec_NVFP4.BlockBytes, Codec_NVFP4.BlockBytes);
-                b[..4].Fill((byte)scale);
+                for (int s = 0; s < 4; s++) b[s] = (byte)(scale + 61 * s);
+                // The four sub-blocks carry four different scale bytes, so reading them in another order changes the result.
                 for (int s = 0; s < 4; s++)
                 {
                     for (int j = 0; j < 8; j++)
@@ -80,6 +81,9 @@ public sealed class Nvfp4GgufCodecTests
     {
         byte[] block = new byte[Codec_NVFP4.BlockBytes];
         block[0] = 0x38;   // scale 1.0 * 0.5 -> 0.5 per doubled codeword
+        block[1] = 0x40;   // sub-block 1: scale 2.0 * 0.5
+        block[2] = 0x30;   // sub-block 2: scale 0.5 * 0.5
+        block[3] = 0x48;   // sub-block 3: scale 4.0 * 0.5
         block[4] = 0x72;   // low nibble 2 (+1.0), high nibble 7 (+6.0)
         using Tensor packed = new(new TensorShape(1, Codec_NVFP4.BlockElems), DType.NVFP4);
         block.CopyTo(packed.AsSpan<byte>());
@@ -88,5 +92,15 @@ public sealed class Nvfp4GgufCodecTests
         Assert.Equal(1f, values[0]);
         Assert.Equal(6f, values[8]);
         Assert.Equal(0f, values[1]);
+        // The first code of every other sub-block, 2 (+1.0) in the low nibble, under that sub-block's own scale.
+        block[4 + 8] = 0x02;
+        block[4 + 16] = 0x02;
+        block[4 + 24] = 0x02;
+        block.CopyTo(packed.AsSpan<byte>());
+        using Tensor again = GgufDequantizer.Dequantize(packed, DType.F32);
+        ReadOnlySpan<float> more = again.AsReadOnlySpan<float>();
+        Assert.Equal(2f, more[16]);
+        Assert.Equal(0.5f, more[32]);
+        Assert.Equal(4f, more[48]);
     }
 }
