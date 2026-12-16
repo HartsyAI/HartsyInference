@@ -25,11 +25,21 @@ Stdlib Python 3.8+ only. No GPU, no model and no installs are needed to test the
    it asks the model for a concise state summary, starts a fresh conversation with only the system prompt, that summary and the
    next task (or "continue the task in progress"), and goes on. The trigger leaves room for the end of a conversation:
    `min(0.9 x context, context - max_tokens - reserve)`. The reserve is three probes plus the summary request, each a 200-token
-   question plus its whole reply (`--probe-max-tokens` 256, `--summary-max-tokens` 2,048). With 32,768 tokens and
-   `--max-tokens 4096` the trigger is 25,056 tokens (76%). Even then, the turn that crosses it (prompt + its 4,096-token reply),
-   three probes and the summary end at exactly 32,768.
-   - The probes and the summary are asked with thinking off (`chat_template_kwargs.enable_thinking=false`) so their replies stay
-     short. `--probe-thinking` keeps thinking on.
+   question plus its whole reply. The budgets follow the thinking mode of those requests (below):
+   - Thinking on (the default `--probe-thinking same`): `--probe-max-tokens` 1,024, `--summary-max-tokens` 3,072. With 32,768
+     tokens and `--max-tokens 4096` the trigger is 21,728 tokens (66%).
+   - `--probe-thinking off`: 256 and 2,048, trigger 25,056 (76%).
+
+   In both cases the turn that crosses the trigger (prompt + its 4,096-token reply), three probes and the summary end within
+   32,768.
+   - **Keep the thinking mode fixed within a conversation.** The probes, the needle and the summary use the same thinking mode as
+     the task turns (`--probe-thinking same`, the default). The Qwen4 prompt's first line names the reasoning mode
+     (`Reasoning effort is set to ...`, `Qwen4ChatEncoder`). So a request that switches thinking on or off inside a conversation
+     shares no prefix with the conversation the engine retained, and pays one full re-prefill.
+
+     The first box dry run, which asked the probes with thinking off, measured exactly that: 3 of 28 follow-ups had zero reuse.
+     `--probe-thinking off` remains for comparison. Those turns are reported as thinking-mode switches with their time to first
+     token, and are left out of `cache_reuse`.
    - Every request is sized so prompt + `max_tokens` stays inside the reservation: past it the engine grows its caches if a stage
      has room, else refuses. Only the tool output of the crossing turn can still overshoot. For that case, a side request gets a
      smaller `max_tokens`, and if that is not enough the newest unsent tool output is replaced by a stub. The report counts both.
@@ -128,7 +138,7 @@ Fixed before any result; each is a `--t-*` option. A verdict without data is NO 
 |---|---|---|
 | `quality_vs_control` | Main-arm attempts at the four control tasks after the first compaction, scaled to 4, pass at least control - 1 | One task of slack: sampling noise on four tasks; two lost tasks is a real drop. The absolute main-arm pass rate is reported beside it |
 | `decode_speed_stability` | Median decode tok/s of the last quarter of main-arm requests >= 0.85 x the first quarter | Requests of 16+ completion tokens only. Attention over a longer context costs a little; 15% is the most the box's expected 55-110 tok/s range should lose to context |
-| `cache_reuse` | At most 5% of follow-up turns reuse less than 0.9 of the previous prompt | The first request of each conversation (start, after a compaction, control) is excluded. Gated on `cached_tokens / previous prompt_tokens`, because that prompt is a prefix of the next one and the engine's retained conversation should supply all of it; `cached_tokens / prompt_tokens` is reported too but cannot gate, since a turn that appends a 3k-token file to a 6k-token conversation is at most 67% cached with perfect reuse |
+| `cache_reuse` | At most 5% of follow-up turns reuse less than 0.9 of the previous prompt | The first request of each conversation (start, after a compaction, control) is excluded. Gated on `cached_tokens / previous prompt_tokens`, because that prompt is a prefix of the next one and the engine's retained conversation should supply all of it; `cached_tokens / prompt_tokens` is reported too but cannot gate, since a turn that appends a 3k-token file to a 6k-token conversation is at most 67% cached with perfect reuse. A follow-up whose previous request used another thinking mode is a mode switch (a full re-prefill by design), counted and timed apart in the report, not gated |
 | `ttft_cache_hits` | 95th percentile of `timings.prompt_ms` on turns that reused 0.9+ is under 3,000 ms | The expected follow-up range is 0.1-5 s; a cache hit prefills only the new tokens, so 3 s holds for a few thousand new tokens. p95 so one stray turn does not decide it. A `prompt_ms` of 0 (untimed) is left out, not counted as fast; the new-token and prefill-rate percentiles are printed beside it so a FAIL can be read |
 | `tool_call_json` | Malformed arguments plus suspected dropped calls <= max(1, 1% of calls) | A harness retries a bad call at the cost of a turn; a parser or grammar regression gives many. Dropped calls are counted because on Qwen4 they are the only visible form |
 | `output_integrity` | No reply flagged | Any loop, garbage or unclosed thinking is a defect |
@@ -144,7 +154,7 @@ The run writes `summary.json` (machine-readable: verdicts, totals, quarters, per
 `report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 2 the reservation or wire check refused the run, 4 the server died,
 3 stopped (resume it). A flagged reply's record keeps both ends of its content and the tail of its reasoning, so a false positive
 can be judged.
-`--report-only` recomputes both from the records.
+`--report-only` recomputes both from the records. `--rescore <events.jsonl>` recomputes every verdict offline from any events file (with the `samples.jsonl` beside it), including one written by an earlier version of the harness, and writes `summary-rescored.json` and `report-rescored.md` to `--out` or beside the file, leaving the run's own summary alone.
 
 ## Self-test (no model)
 
@@ -225,7 +235,7 @@ compaction forced every 8 requests. It proves several things before three hours 
 - the wire format (exit 2 if `usage`, `timings` or `cached_tokens` is missing);
 - the sampler;
 - the placement;
-- the compaction path: the probes and needle with thinking off, then the summary.
+- the compaction path: the probes and needle, then the summary, in the task turns' thinking mode (the report should list no thinking-mode switches).
 
 ```bash
 cd $WT && timeout 3600 python3 tools/qwen4-soak/long_session.py --base-url http://127.0.0.1:$PORT --model $GGUF \

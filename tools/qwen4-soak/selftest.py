@@ -117,7 +117,11 @@ def check_detectors():
         session.cfg.update({"context_limit": 32768, "max_tokens": 4096, "compact_at": 0.9, "probe_max_tokens": 256, "summary_max_tokens": 2048})
         soft = session.soft_limit()
         end = soft + 4096 + 3 * (256 + ls.PROBE_QUESTION_TOKENS) + ls.PROBE_QUESTION_TOKENS + 2048
-        check(end <= 32768, f"compaction budget at 32,768 / 4,096: trigger {soft:.0f} ({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
+        check(end <= 32768, f"compaction budget at 32,768 / 4,096, probes thinking off: trigger {soft:.0f} ({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
+        session.cfg.update({"probe_max_tokens": 1024, "summary_max_tokens": 3072})
+        soft = session.soft_limit()
+        end = soft + 4096 + 3 * (1024 + ls.PROBE_QUESTION_TOKENS) + ls.PROBE_QUESTION_TOKENS + 3072
+        check(end <= 32768, f"compaction budget with the default --probe-thinking same: trigger {soft:.0f} ({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
     # Dropped calls (the engine's parser discards a malformed Qwen4 call; markup is what shows).
     for text, finish, want in [("<tool_call>\n<function=write_file>\n<parameter=path>", "stop", True),
                                ('{"name": "read_file", "arguments": {"path": "x"}}', "stop", True),
@@ -272,6 +276,56 @@ def check_guards(scratch):
     check(ok, f"growth during the warm-up only passes: vram {v['vram_flat']['value']}; rss {v['rss_growth']['value']}")
     rows.append({"guard": "memory grows during warm-up only (warmup_growth)", "expected": "vram_flat and rss_growth PASS",
                  "got": f"{v['vram_flat']['status']} / {v['rss_growth']['status']}", "ok": ok})
+    # A thinking-mode switch inside a conversation (probes with thinking off after thinking task turns): the mock, like the
+    # engine, starts the prompt with the reasoning mode, so the switch re-prefills everything. It must be counted as a mode
+    # switch, not as a reuse loss.
+    out = os.path.join(scratch, "guard-thinking-switch")
+    server, _, url = mock_server.start(context_limit=CONTEXT)
+    try:
+        code, _ = run_harness(url, out, ["--probe-thinking", "off"])
+    finally:
+        server.shutdown()
+    s_switch = load_summary(out)
+    v = statuses(s_switch)
+    ms = s_switch["mode_switches"]
+    ok = v["cache_reuse"]["status"] == "PASS" and ms["count"] > 0 and ms["median_reuse"] < 0.5
+    check(ok, f"a thinking switch is a mode switch, not a reuse loss: {ms['count']} switches (median reuse {ms['median_reuse']}), "
+              f"cache_reuse {v['cache_reuse']['status']}")
+    rows.append({"guard": "thinking switch (--probe-thinking off)", "expected": "cache_reuse PASS, switches counted",
+                 "got": f"cache_reuse {v['cache_reuse']['status']}, {ms['count']} switches, TTFT median {ms['median_ttft_ms']} ms", "ok": ok})
+    # The same switches plus a real reuse loss: still a FAIL.
+    out = os.path.join(scratch, "guard-switch-and-miss")
+    server, _, url = mock_server.start(faults=["cache_miss"], context_limit=CONTEXT)
+    try:
+        code, _ = run_harness(url, out, ["--probe-thinking", "off"])
+    finally:
+        server.shutdown()
+    v = statuses(load_summary(out))
+    ok = v["cache_reuse"]["status"] == "FAIL"
+    check(ok, f"a real reuse loss still fails beside the switches: cache_reuse {v['cache_reuse']['status']}")
+    rows.append({"guard": "thinking switch + cache_miss", "expected": "cache_reuse FAIL", "got": f"cache_reuse {v['cache_reuse']['status']}", "ok": ok})
+    # --rescore: the verdicts recomputed offline from an events file; it must not touch the run's own summary.
+    switch_dir = os.path.join(scratch, "guard-thinking-switch")
+    before = ls.read_text(os.path.join(switch_dir, "summary.json"))
+    proc = subprocess.run([sys.executable, HARNESS, "--rescore", os.path.join(switch_dir, "events.jsonl")], capture_output=True, text=True, timeout=120)
+    rescored = json.loads(ls.read_text(os.path.join(switch_dir, "summary-rescored.json")))
+    ok = (proc.returncode == 0 and rescored["verdicts"] == s_switch["verdicts"] and rescored["mode_switches"]["count"] == ms["count"]
+          and ls.read_text(os.path.join(switch_dir, "summary.json")) == before)
+    check(ok, f"--rescore reproduces the verdicts from events.jsonl (exit {proc.returncode})")
+    rows.append({"guard": "--rescore <events.jsonl>", "expected": "same verdicts, run summary untouched", "got": f"exit {proc.returncode}", "ok": ok})
+    # The same file as the merged harness wrote it before thinking_off existed on every record: it still rescores (those
+    # records count as thinking on, so the switches then read as reuse losses).
+    legacy = os.path.join(scratch, "guard-rescore-legacy")
+    os.makedirs(legacy)
+    rows_in = [json.loads(line) for line in ls.read_text(os.path.join(switch_dir, "events.jsonl")).splitlines()]
+    for r in rows_in:
+        r.pop("thinking_off", None)
+    ls.write_text(os.path.join(legacy, "events.jsonl"), "".join(json.dumps(r) + "\n" for r in rows_in))
+    shutil.copyfile(os.path.join(switch_dir, "samples.jsonl"), os.path.join(legacy, "samples.jsonl"))
+    proc = subprocess.run([sys.executable, HARNESS, "--rescore", os.path.join(legacy, "events.jsonl")], capture_output=True, text=True, timeout=120)
+    ok = os.path.exists(os.path.join(legacy, "summary-rescored.json")) and proc.returncode in (0, 1)
+    check(ok, f"--rescore reads a file without thinking_off (exit {proc.returncode})")
+    rows.append({"guard": "--rescore of records without thinking_off", "expected": "rescored, no crash", "got": f"exit {proc.returncode}", "ok": ok})
     # A server that sends no usage frame: the wire check aborts with exit 2.
     out = os.path.join(scratch, "guard-no-usage")
     server, _, url = mock_server.start(faults=["no_usage"], context_limit=CONTEXT)
