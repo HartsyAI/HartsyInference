@@ -35,6 +35,10 @@ public interface IKvCache : ISequenceState, IAttentionKvSource
 
     Tensor IAttentionKvSource.ValueBuffer(int layer) => ValuePrefix(layer);
 
+    /// <summary>Frees one layer's K/V now rather than at disposal, for a consumer that has copied the layer out and will never read, append to or roll back it again.
+    /// A cache that cannot release a layer early keeps the default, which does nothing.</summary>
+    void ReleaseLayer(int layer) { }
+
     /// <summary>Tokens committed to the sequence; maps <see cref="CurrentLength"/> so existing implementers satisfy <see cref="ISequenceState"/> unchanged.</summary>
     int ISequenceState.Length => CurrentLength;
 

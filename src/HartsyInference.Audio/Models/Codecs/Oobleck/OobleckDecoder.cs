@@ -39,15 +39,8 @@ internal sealed class OobleckDecoder
 
         // strides = reversed downsampling ratios; dims walk channel multiples high → low:
         // dims[i] = channels · ([1] + multiples)[n - i], so dims = [ch·m[-1], …, ch·1, ch·1].
-        int n = cfg.DownsamplingRatios.Length;
-        _strides = new int[n];
-        for (int i = 0; i < n; i++) _strides[i] = cfg.DownsamplingRatios[n - 1 - i];
-
-        int[] mults = new int[cfg.ChannelMultiples.Length + 1];
-        mults[0] = 1;
-        cfg.ChannelMultiples.CopyTo(mults, 1);
-        _dims = new int[n + 1];
-        for (int i = 0; i <= n; i++) _dims[i] = cfg.DecoderChannels * mults[n - i];
+        _strides = cfg.DecoderStrides();
+        _dims = cfg.DecoderWidths();
     }
 
     /// <summary>Loads the stack. Every tensor it creates goes to <paramref name="owned"/>; a borrowed F32 bias does not.</summary>

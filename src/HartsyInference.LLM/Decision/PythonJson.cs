@@ -2,11 +2,12 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
-namespace HartsyInference.LLM.Decision.Clef;
+namespace HartsyInference.LLM.Decision;
 
-/// <summary>Renders JSON the way Python's <c>json.dumps(ensure_ascii=False, separators=(",", ":"), sort_keys=True)</c> does,
-/// because the exact characters are what get tokenized.</summary>
-internal static class ClefJson
+/// <summary>Renders JSON the way Python's <c>json.dumps(ensure_ascii=False, ...)</c> does, because the exact characters are what get
+/// tokenized. Clef uses <c>separators=(",", ":"), sort_keys=True</c> (<see cref="Render"/>); Nemotron Decision uses the defaults, <c>", "</c> and
+/// <c>": "</c> in request order (<see cref="Dumps"/>).</summary>
+internal static class PythonJson
 {
     /// <summary>A string is used as is; anything else is serialized canonically.</summary>
     internal static string Render(JsonElement value)
@@ -16,27 +17,87 @@ internal static class ClefJson
             return value.GetString()!;
         }
         StringBuilder sb = new();
-        Write(sb, value);
+        Write(sb, value, ",", ":", sortKeys: true);
         return sb.ToString();
     }
 
-    private static void Write(StringBuilder sb, JsonElement value)
+    /// <summary>Refuses an object that names a key twice, at any depth. Python's <c>json.loads</c> keeps the last value of a repeated key and <see cref="JsonDocument"/> keeps both, so a
+    /// request with a repeated key would render another prompt than the reference does, and write the key twice in the answer.</summary>
+    /// <exception cref="ArgumentException">A key is repeated.</exception>
+    internal static void RejectDuplicateKeys(JsonElement value)
+    {
+        List<string> path = [];
+        if (FindDuplicate(value, path, out string? key)) throw new ArgumentException($"{string.Join(string.Empty, path)} names the key '{key}' twice; a JSON object must not repeat a key");
+    }
+
+    /// <summary>Walks the value; <paramref name="path"/> is filled (request, .name, [index]) only along the way down to a repeated key, so a request without one builds no strings.</summary>
+    private static bool FindDuplicate(JsonElement value, List<string> path, out string? key)
+    {
+        key = null;
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                HashSet<string> seen = new(StringComparer.Ordinal);
+                foreach (JsonProperty p in value.EnumerateObject())
+                {
+                    if (!seen.Add(p.Name))
+                    {
+                        path.Insert(0, "request");
+                        key = p.Name;
+                        return true;
+                    }
+                    if (FindDuplicate(p.Value, path, out key))
+                    {
+                        path.Insert(1, "." + p.Name);
+                        return true;
+                    }
+                }
+                return false;
+            case JsonValueKind.Array:
+                int index = 0;
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    if (FindDuplicate(item, path, out key))
+                    {
+                        path.Insert(1, $"[{index}]");
+                        return true;
+                    }
+                    index++;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary><c>json.dumps(value, ensure_ascii=False)</c>: <c>", "</c> and <c>": "</c> separators, keys in request order. A string is quoted.</summary>
+    internal static string Dumps(JsonElement value)
+    {
+        StringBuilder sb = new();
+        Write(sb, value, ", ", ": ", sortKeys: false);
+        return sb.ToString();
+    }
+
+    private static void Write(StringBuilder sb, JsonElement value, string itemSeparator, string keySeparator, bool sortKeys)
     {
         switch (value.ValueKind)
         {
             case JsonValueKind.Object:
                 List<JsonProperty> props = [.. value.EnumerateObject()];
-                props.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                if (sortKeys)
+                {
+                    props.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                }
                 sb.Append('{');
                 for (int i = 0; i < props.Count; i++)
                 {
                     if (i > 0)
                     {
-                        sb.Append(',');
+                        sb.Append(itemSeparator);
                     }
                     WriteString(sb, props[i].Name);
-                    sb.Append(':');
-                    Write(sb, props[i].Value);
+                    sb.Append(keySeparator);
+                    Write(sb, props[i].Value, itemSeparator, keySeparator, sortKeys);
                 }
                 sb.Append('}');
                 break;
@@ -47,10 +108,10 @@ internal static class ClefJson
                 {
                     if (!first)
                     {
-                        sb.Append(',');
+                        sb.Append(itemSeparator);
                     }
                     first = false;
-                    Write(sb, item);
+                    Write(sb, item, itemSeparator, keySeparator, sortKeys);
                 }
                 sb.Append(']');
                 break;

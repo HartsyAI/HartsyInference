@@ -94,6 +94,7 @@ public sealed class FixedKvCache : IKvCache, IDisposable
     public void AppendStep(IBackend backend, int layer, Tensor newK, Tensor newV)
     {
         ThrowIfDisposed();
+        if (_k[layer] is null) throw new InvalidOperationException($"FixedKvCache layer {layer} was released.");
         int tNew = (int)newK.Shape[2];
         if (_currentLength + tNew > MaxSequenceLength)
             throw new InvalidOperationException($"FixedKvCache overflow: current={_currentLength}, adding={tNew}, max={MaxSequenceLength}.");
@@ -120,6 +121,18 @@ public sealed class FixedKvCache : IKvCache, IDisposable
 
     private static Tensor Buffer(Tensor?[] buffers, int layer) => buffers[layer]
         ?? throw new InvalidOperationException($"FixedKvCache layer {layer} has no buffer yet — grow-on-demand allocates it on the first AppendStep.");
+
+    /// <summary>Disposes layer <paramref name="layer"/>'s buffers now. The layer cannot be read or appended to afterwards, and a copy of the cache skips it.
+    /// The other layers and <see cref="CurrentLength"/> are untouched, and <see cref="Dispose"/> still frees whatever is left.</summary>
+    public void ReleaseLayer(int layer)
+    {
+        ThrowIfDisposed();
+        _k[layer]?.Dispose();
+        _v[layer]?.Dispose();
+        _k[layer] = null;
+        _v[layer] = null;
+        _layerBackend[layer] = null;
+    }
 
     public void AdvanceLength(int by)
     {
