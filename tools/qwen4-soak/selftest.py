@@ -108,18 +108,45 @@ def check_detectors():
                                                {"role": "user", "content": ls.COMPACT_PROMPT}],
                                   "last_prompt": 5000, "last_completion": 200, "msgs_at_last": 2}}
         before = session.projected()
-        max_tokens, stubbed = session.fit_reply()
+        max_tokens, stubbed = session.fit_reply(2048)
         after = session.projected()
         check(stubbed == 1 and max_tokens >= 1024 and after + max_tokens <= 8000,
               f"fit_reply stubs a fresh tool result to fit (projected {before} -> {after}, max_tokens {max_tokens})")
+        # The compaction budget with the box defaults: the turn that crosses the trigger has its full reply, then three probes
+        # and the summary request, each question plus its whole reply, still fit the reservation.
+        session.cfg.update({"context_limit": 32768, "max_tokens": 4096, "compact_at": 0.9, "probe_max_tokens": 256, "summary_max_tokens": 2048})
+        soft = session.soft_limit()
+        end = soft + 4096 + 3 * (256 + ls.PROBE_QUESTION_TOKENS) + ls.PROBE_QUESTION_TOKENS + 2048
+        check(end <= 32768, f"compaction budget at 32,768 / 4,096: trigger {soft:.0f} ({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
+    # Dropped calls (the engine's parser discards a malformed Qwen4 call; markup is what shows).
+    for text, finish, want in [("<tool_call>\n<function=write_file>\n<parameter=path>", "stop", True),
+                               ('{"name": "read_file", "arguments": {"path": "x"}}', "stop", True),
+                               ("", "tool_calls", True), ("Done, the tests pass.", "stop", False),
+                               ("The function `parse_when` returns UTC.", "stop", False)]:
+        check(ls.suspected_dropped_call(text, [], finish) == want, f"dropped-call detector on {text[:30]!r}/{finish}: {want}")
+    # Model code is bounded: output capped, wall time, memory (POSIX only).
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = ls.Workspace(tmp, test_timeout=10, python_timeout=4)
+        started = time.time()
+        out = ws.run_python("while True:\n    print('x' * 1000)\n")
+        check("more than 1024 KiB" in out and len(out) < 70000 and time.time() - started < 15,
+              f"an output flood is killed and capped ({len(out)} chars kept, {time.time() - started:.1f} s)")
+        started = time.time()
+        out = ws.run_python("import time\ntime.sleep(60)\n")
+        check("killed after 4" in out and time.time() - started < 15, f"a snippet past its timeout is killed ({time.time() - started:.1f} s)")
+        if os.name == "posix":
+            out = ws.run_python("x = bytearray(6 * 1024 ** 3)\nprint('allocated')\n")
+            check("MemoryError" in out and "allocated" not in out, "RLIMIT_AS stops a 6 GiB allocation")
+        else:
+            print("  skip RLIMIT_AS check: no resource module on this platform (runs on the Linux box)", flush=True)
     if shutil.which("nvidia-smi"):
         live = ls.sample_system()
         check(bool(live["gpus"]), f"a live read-only nvidia-smi query parses ({len(live['gpus'] or [])} GPU)")
 
 
 HARNESS = os.path.join(HERE, "long_session.py")
-CONTEXT = 10000
-BASE_ARGS = ["--model", "mock-qwen4", "--context-limit", str(CONTEXT), "--max-tokens", "1500", "--max-rounds", "1", "--max-hours", "1",
+CONTEXT = 12000
+BASE_ARGS = ["--model", "mock-qwen4", "--context-limit", str(CONTEXT), "--max-tokens", "1500", "--probe-max-tokens", "128", "--summary-max-tokens", "1024", "--max-rounds", "1", "--max-hours", "1",
              "--recall-after", "2", "--sample-source", "mock", "--sample-interval", "0.2", "--retry-wait", "0.1", "--stall-timeout", "5"]
 
 
@@ -177,30 +204,36 @@ def check_clean_run(scratch):
 
 
 FAULTS = [
-    # (fault, target verdict, harness args, mock kwargs)
-    ("wrong_late", "quality_vs_control", [], {}),
-    ("slow_decode", "decode_speed_stability", [], {}),
-    ("cache_miss", "cache_reuse", [], {}),
-    ("slow_ttft", "ttft_cache_hits", [], {}),
-    ("bad_tool_json", "tool_call_json", [], {}),
-    ("loop_reply", "output_integrity", [], {}),
-    ("refusal", "http_errors", [], {}),
-    ("slow_turn", "timeouts", ["--stall-timeout", "1"], {"slow_seconds": 2.5}),
-    ("vram_growth", "vram_flat", [], {}),
-    ("rss_growth", "rss_growth", [], {}),
-    ("wrong_recall", "recall", [], {}),
-    (None, "compactions", ["--context-limit", "1000000"], {}),
+    # (label, mock fault, target verdict, expected exit, verdicts allowed to be off as a direct consequence, harness args,
+    #  mock kwargs, fault_after as a share of the clean run's requests)
+    ("wrong_late", "wrong_late", "quality_vs_control", 1, [], [], {}, 0.5),
+    ("slow_decode", "slow_decode", "decode_speed_stability", 1, [], [], {}, 0.5),
+    # No turn reuses the cache, so there is no cache-hit turn to time.
+    ("cache_miss", "cache_miss", "cache_reuse", 1, ["ttft_cache_hits"], [], {}, 0.5),
+    ("slow_ttft", "slow_ttft", "ttft_cache_hits", 1, [], [], {}, 0.5),
+    # A call that does not run leaves a task unsolved, which can land on a late control task.
+    ("bad_tool_json", "bad_tool_json", "tool_call_json", 1, ["quality_vs_control"], [], {}, 0.5),
+    ("dropped_call", "dropped_call", "tool_call_json", 1, ["quality_vs_control"], [], {}, 0.5),
+    ("loop_reply", "loop_reply", "output_integrity", 1, [], [], {}, 0.5),
+    ("refusal", "refusal", "http_errors", 1, [], [], {}, 0.5),
+    ("slow_turn", "slow_turn", "timeouts", 1, [], ["--stall-timeout", "1"], {"slow_seconds": 2.5}, 0.5),
+    ("vram_growth", "vram_growth", "vram_flat", 1, [], [], {}, 0.65),
+    ("rss_growth", "rss_growth", "rss_growth", 1, [], [], {}, 0.65),
+    ("wrong_recall", "wrong_recall", "recall", 1, [], [], {}, 0.5),
+    # Without a compaction there are no late attempts to compare with the control arm.
+    ("context limit 1,000,000 (no compaction)", None, "compactions", 1, ["quality_vs_control"], ["--context-limit", "1000000"], {"context_limit": 0}, 0.5),
+    # The run stops early, so the verdicts that need a whole session read NO DATA or FAIL.
+    ("server_dies", "server_dies", "server_alive", 4, None, ["--max-consecutive-errors", "6"], {}, 0.5),
 ]
 
 
 def check_faults(scratch, clean_requests):
     print("4. one fault per verdict", flush=True)
-    after = max(10, clean_requests // 2)
     rows = []
-    for fault, target, extra, kwargs in FAULTS:
-        out = os.path.join(scratch, f"fault-{fault or 'no-compaction'}")
-        limit = 0 if fault is None else CONTEXT
-        server, _, url = mock_server.start(faults=[fault] if fault else [], fault_after=after, context_limit=limit, **kwargs)
+    for label, fault, target, want_exit, allowed, extra, kwargs, share in FAULTS:
+        out = os.path.join(scratch, "fault-" + (fault or "no-compaction"))
+        mock_args = dict({"context_limit": CONTEXT}, **kwargs)
+        server, _, url = mock_server.start(faults=[fault] if fault else [], fault_after=max(10, int(clean_requests * share)), **mock_args)
         try:
             code, log = run_harness(url, out, extra)
         finally:
@@ -208,16 +241,71 @@ def check_faults(scratch, clean_requests):
         try:
             v = statuses(load_summary(out))
         except (OSError, ValueError) as error:
-            check(False, f"{fault}: no summary ({error}); log tail: {log[-800:]}")
+            check(False, f"{label}: no summary ({error}); log tail: {log[-800:]}")
             continue
         status = v[target]["status"]
         others = sorted(n for n, x in v.items() if n != target and x["status"] != "PASS")
-        check(status == "FAIL" and code == 1, f"fault {fault or '(context too large to compact)'} -> {target} {status}: {v[target]['value']}")
+        check(status == "FAIL" and code == want_exit, f"fault {label} -> {target} {status} (exit {code}): {v[target]['value']}")
+        if allowed is not None:
+            stray = [n for n in others if n not in allowed]
+            check(not stray, f"fault {label} leaves the other verdicts passing (not passing: {others or 'none'}; allowed: {allowed or 'none'})")
         if fault == "bad_tool_json":
             # The engine refuses non-JSON arguments in the history; the harness must send them back as {} and go on.
             check(v["http_errors"]["status"] == "PASS", f"malformed calls did not wedge the conversation (http_errors {v['http_errors']['value']})")
-        rows.append({"fault": fault or "context limit 1,000,000 (no compaction)", "verdict": target, "status": status,
-                     "value": v[target]["value"], "also_not_pass": others, "exit": code})
+        rows.append({"fault": label, "verdict": target, "status": status, "value": v[target]["value"], "also_not_pass": others, "exit": code})
+    return rows
+
+
+def check_guards(scratch):
+    """Behaviours that are not verdicts: each is shown to trigger."""
+    print("5. guards", flush=True)
+    rows = []
+    # Memory that grows only during the warm-up (experts loading on first use) must not fail.
+    out = os.path.join(scratch, "guard-warmup")
+    server, _, url = mock_server.start(faults=["warmup_growth"], context_limit=CONTEXT)
+    try:
+        code, _ = run_harness(url, out)
+    finally:
+        server.shutdown()
+    v = statuses(load_summary(out))
+    ok = v["vram_flat"]["status"] == "PASS" and v["rss_growth"]["status"] == "PASS"
+    check(ok, f"growth during the warm-up only passes: vram {v['vram_flat']['value']}; rss {v['rss_growth']['value']}")
+    rows.append({"guard": "memory grows during warm-up only (warmup_growth)", "expected": "vram_flat and rss_growth PASS",
+                 "got": f"{v['vram_flat']['status']} / {v['rss_growth']['status']}", "ok": ok})
+    # A server that sends no usage frame: the wire check aborts with exit 2.
+    out = os.path.join(scratch, "guard-no-usage")
+    server, _, url = mock_server.start(faults=["no_usage"], context_limit=CONTEXT)
+    try:
+        code, log = run_harness(url, out)
+    finally:
+        server.shutdown()
+    ok = code == 2 and "has no usage" in log
+    check(ok, f"a reply without usage aborts the run (exit {code})")
+    rows.append({"guard": "no usage frame (no_usage)", "expected": "exit 2, wire check", "got": f"exit {code}", "ok": ok})
+    # A --context-limit above what the server reserves is refused before anything runs.
+    out = os.path.join(scratch, "guard-reserve")
+    server, _, url = mock_server.start(context_limit=CONTEXT, reserve=CONTEXT // 2)
+    try:
+        code, log = run_harness(url, out)
+    finally:
+        server.shutdown()
+    ok = code == 2 and "exceeds the server's reserved context" in log and not os.path.exists(os.path.join(out, "state.json"))
+    check(ok, f"a context limit above the server's reservation is refused (exit {code})")
+    rows.append({"guard": f"--context-limit {CONTEXT} vs server reserve {CONTEXT // 2}", "expected": "exit 2, nothing run", "got": f"exit {code}", "ok": ok})
+    # The runbook's dry run: two tasks, no control arm, a forced compaction, inside the reservation.
+    out = os.path.join(scratch, "guard-dry-run")
+    server, _, url = mock_server.start(context_limit=CONTEXT)
+    try:
+        code, log = run_harness(url, out, ["--tasks", "t01_slugify,t02_stock_bug", "--no-control", "--compact-every", "6", "--max-turns", "30"])
+    finally:
+        server.shutdown()
+    s = load_summary(out)
+    v = statuses(s)
+    ok = (s["totals"]["compactions"] >= 1 and v["http_errors"]["status"] == "PASS" and s["totals"]["over_reservation"] == 0
+          and v["quality_vs_control"]["status"] == "NO DATA" and v["recall"]["status"] == "PASS")
+    check(ok, f"the dry run compacts ({s['totals']['compactions']}), stays inside the reservation, and reads NO DATA without a control arm")
+    rows.append({"guard": "dry run: --no-control --compact-every 6 --max-turns 30", "expected": "1+ compaction, no error, quality NO DATA",
+                 "got": f"{s['totals']['compactions']} compactions, http_errors {v['http_errors']['status']}, quality {v['quality_vs_control']['status']}", "ok": ok})
     return rows
 
 
@@ -235,8 +323,9 @@ def main():
     check_detectors()
     summary, _ = check_clean_run(out)
     fault_rows = [] if args.skip_faults else check_faults(out, summary["totals"]["requests"])
+    guard_rows = [] if args.skip_faults else check_guards(out)
     result = {"passed": not FAILURES, "failures": FAILURES, "tasks": task_rows, "clean_verdicts": summary["verdicts"],
-              "clean_totals": summary["totals"], "faults": fault_rows, "seconds": round(time.time() - started, 1),
+              "clean_totals": summary["totals"], "faults": fault_rows, "guards": guard_rows, "seconds": round(time.time() - started, 1),
               "python": sys.version.split()[0], "platform": sys.platform}
     ls.write_text(os.path.join(out, "selftest.json"), json.dumps(result, indent=2))
     md = [f"# Soak harness self-test: {'PASS' if not FAILURES else 'FAIL'}", "",
@@ -245,7 +334,10 @@ def main():
     md += [f"| {v['name']} | {v['status']} | {v['value']} |" for v in summary["verdicts"]]
     if fault_rows:
         md += ["", "## Fault injection", "", "| Fault | Target verdict | Status | Value | Other verdicts not passing |", "|---|---|---|---|---|"]
-        md += [f"| {r['fault']} | {r['verdict']} | {r['status']} | {r['value']} | {', '.join(r['also_not_pass']) or '-'} |" for r in fault_rows]
+        md += [f"| {r['fault']} | {r['verdict']} | {r['status']} (exit {r['exit']}) | {r['value']} | {', '.join(r['also_not_pass']) or '-'} |" for r in fault_rows]
+    if guard_rows:
+        md += ["", "## Guards", "", "| Case | Expected | Got | OK |", "|---|---|---|---|"]
+        md += [f"| {r['guard']} | {r['expected']} | {r['got']} | {r['ok']} |" for r in guard_rows]
     if FAILURES:
         md += ["", "## Failures", ""] + [f"- {f}" for f in FAILURES]
     ls.write_text(os.path.join(out, "selftest.md"), "\n".join(md) + "\n")

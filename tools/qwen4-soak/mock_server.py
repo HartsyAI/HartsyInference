@@ -20,6 +20,11 @@ Faults (each can be combined; N is --fault-after):
   vram_growth      GPU 0 memory grows 1% every 4 requests from request N on
   rss_growth       server RSS grows 100 MiB per request from request N on
   wrong_recall     recall and needle probes are answered wrongly
+  dropped_call     from request N on, the next two tool calls come back as call markup in the content with no call
+                   (what the engine shows when its parser drops a malformed call)
+  server_dies      from request N on, every request is dropped without an answer
+  no_usage         no usage frame (the wire check must abort the run)
+  warmup_growth    GPU 0 memory and RSS grow during the first 30 requests, then stay flat (must not fail)
 
     python3 mock_server.py --port 8099 [--fault NAME ...] [--fault-after N]
 """
@@ -53,8 +58,10 @@ def render(messages, tools):
 
 
 class MockModel:
-    def __init__(self, faults=(), fault_after=40, slow_seconds=5.0, stop_file=None, stop_at=0, context_limit=0):
+    def __init__(self, faults=(), fault_after=40, slow_seconds=5.0, stop_file=None, stop_at=0, context_limit=0, reserve=None):
         self.context_limit = context_limit
+        self.reserve = context_limit if reserve is None else reserve   # what /settings/engine/vram.textContextTokens reports
+        self.dropped_left = 2
         global CONTROL_IDS
         self.coding, _ = ls.load_suite()
         self.by_id = {t["id"]: t for t in self.coding}
@@ -149,6 +156,8 @@ class MockModel:
                 return "error", (503, {"error": {"message": "injected refusal: the server is busy", "type": "server_error"}})
             if "slow_turn" in self.faults and n == self.fault_after:
                 return "sleep", self.slow_seconds
+            if "server_dies" in self.faults and n >= self.fault_after:
+                return "drop", None
             messages, tools = body["messages"], body.get("tools") or []
             # Refusals the engine makes: tool-call arguments in the history that are not a JSON object (the Qwen4 encoder
             # throws), and a prompt plus max_tokens past the reserved context.
@@ -166,6 +175,14 @@ class MockModel:
                 return "error", (400, {"error": {"message": f"prompt {prompt_tokens} + max_tokens {body.get('max_tokens')} exceeds the reserved context {self.context_limit}",
                                                  "type": "invalid_request_error"}})
             reasoning, content, calls = self.decide(messages)
+            if (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
+                reasoning = ""
+            if "dropped_call" in self.faults and n >= self.fault_after and calls and self.dropped_left > 0:
+                self.dropped_left -= 1
+                name, args = calls[0]
+                content = (f"<tool_call>\n<function={name}>\n<parameter=path>\n{json.loads(args).get('path', '')}\n"
+                           "</function>\n</tool_call>")
+                calls = []
             tool_calls = []
             for i, (name, args) in enumerate(calls):
                 if "bad_tool_json" in self.faults and n >= self.fault_after and self.bad_json_left > 0:
@@ -194,6 +211,8 @@ class MockModel:
             usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion, "total_tokens": prompt_tokens + completion,
                      "prompt_tokens_details": {"cached_tokens": cached}}
             finish = "tool_calls" if tool_calls else "stop"
+            if "no_usage" in self.faults:
+                body = dict(body, stream_options={})
             frames = self.frames(n, body.get("model", "mock"), reasoning, content, tool_calls, finish, usage, timings,
                                  include_usage=(body.get("stream_options") or {}).get("include_usage", False),
                                  fail_midway="refusal" in self.faults and n == self.fault_after + 3)
@@ -237,9 +256,13 @@ class MockModel:
         n = self.requests
         jitter = ((n * 7919) % 11 - 5) / 1000.0   # +-0.5% of noise
         gpu0 = 20480.0 * (1 + jitter * 0.2)
+        warm = 0.0
+        if "warmup_growth" in self.faults:
+            warm = min(n, 30) / 30.0      # experts loading on first use: grows, then flat
+            gpu0 += 2000.0 * warm
         if "vram_growth" in self.faults and n >= self.fault_after:
             gpu0 *= 1 + 0.01 * ((n - self.fault_after) // 4 + 1)
-        rss = 9000.0 + (100.0 * (n - self.fault_after + 1) if "rss_growth" in self.faults and n >= self.fault_after else 0.0)
+        rss = 9000.0 + 3000.0 * warm + (100.0 * (n - self.fault_after + 1) if "rss_growth" in self.faults and n >= self.fault_after else 0.0)
         return {"gpus": [{"index": 0, "mem_used_mib": round(gpu0, 1), "util_pct": 90.0, "mem_total_mib": 24564.0},
                          {"index": 1, "mem_used_mib": round(10240.0 * (1 - jitter * 0.2), 1), "util_pct": 60.0, "mem_total_mib": 12288.0}],
                 "rss_mib": rss, "rss_anon_mib": rss - 1200.0, "host_used_mib": 40000.0, "host_avail_mib": 20000.0}
@@ -261,6 +284,8 @@ def make_handler(model):
         def do_GET(self):
             if self.path == "/health":
                 self.send_json(200, {"status": "ok"})
+            elif self.path == "/settings/engine/vram.textContextTokens":
+                self.send_json(200, {"id": "vram.textContextTokens", "value": model.reserve})
             elif self.path == "/mock/system":
                 self.send_json(200, model.system())
             else:
@@ -278,6 +303,9 @@ def make_handler(model):
                     return
                 if kind == "sleep":
                     time.sleep(payload)
+                    return
+                if kind == "drop":
+                    self.close_connection = True
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

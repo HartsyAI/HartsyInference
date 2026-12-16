@@ -52,6 +52,8 @@ DEFAULT_THRESHOLDS = {
     "vram_pct": 3.0,                   # every card within +-3% of its reading after the first turn
     "rss_growth_mib": 1024.0,          # server VmRSS growth over the session
     "min_compactions": 2,              # the soak must cross at least this many compactions
+    "warmup_tasks": 3,                 # memory baselines are taken after this many main-arm tasks (control arm included before them)
+    "warmup_requests": 0,              # or, when > 0, after this many requests
 }
 
 SYSTEM_PROMPT = """You are an autonomous coding agent working in a sandboxed workspace on small Python projects.
@@ -74,6 +76,8 @@ NEEDLE_PROMPT = ("Quick check (no tools needed): what sprint codename was given 
                  "Reply with only the codename.")
 NO_TOOLS_RESULT = "Tools are not available for this question. Answer from memory, without tools."
 NUDGE_PROMPT = "Your last reply was cut off at the token limit. Continue where you stopped."
+DROPPED_CALL_PROMPT = ("Your last reply looks like a tool call, but no call was received (it could not be parsed). "
+                       "Send the call again as a proper tool call.")
 
 TOOLS = [
     {"type": "function", "function": {
@@ -112,10 +116,15 @@ CODENAME_WORDS = (["amber", "cobalt", "crimson", "silver", "jade", "ochre", "vio
                   ["heron", "falcon", "otter", "lynx", "badger", "marten", "osprey", "ibis", "puffin", "gecko", "bison", "wren"])
 
 MAX_TOOL_CHARS = 12000
+PROBE_QUESTION_TOKENS = 200      # a probe or summary question, with its chat markup
 
 
 class StopRun(Exception):
     """Stop now, keeping the checkpoint (STOP file, Ctrl+C or SIGTERM)."""
+
+
+class ServerDied(Exception):
+    """Too many requests in a row got no answer: the server is gone. The run stops with its checkpoint (exit 4)."""
 
 
 class WireError(Exception):
@@ -210,34 +219,91 @@ def no_network_prefix():
     return _NO_NET_PREFIX
 
 
-def run_process(cmd, cwd, timeout):
-    """Runs cmd without network; returns (returncode or None on timeout, combined output). A timeout kills the process group."""
+OUTPUT_KEEP = 64 * 1024          # bytes of a subprocess's output kept (head and tail)
+OUTPUT_KILL = 1024 * 1024        # a subprocess that writes more than this is killed
+LIMIT_AS = 4 * 1024 ** 3         # address space of model code (POSIX, via resource)
+LIMIT_FSIZE = 256 * 1024 ** 2    # largest file model code may write
+
+
+def _limits(cpu_seconds):
+    """preexec_fn for model code on POSIX: caps memory, CPU time and file size so a runaway test cannot starve the server."""
+    def apply():
+        import resource
+        for name, value in (("RLIMIT_AS", LIMIT_AS), ("RLIMIT_CPU", int(cpu_seconds) + 5), ("RLIMIT_FSIZE", LIMIT_FSIZE)):
+            if hasattr(resource, name):
+                try:
+                    resource.setrlimit(getattr(resource, name), (value, value))
+                except (ValueError, OSError):
+                    pass
+    return apply
+
+
+def _kill_tree(proc):
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:
+        proc.kill()
+
+
+def run_process(cmd, cwd, timeout, home=None):
+    """Runs model code without network, with resource limits (POSIX), a throwaway HOME, a wall timeout and a bounded output:
+    the first and last 32 KiB are kept, and a process that writes more than 1 MiB is killed. Returns (returncode or None
+    when killed, output text)."""
     cmd = no_network_prefix() + list(cmd)
-    kwargs ={"cwd": cwd, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": _clean_env(), "stdin": subprocess.DEVNULL}
+    env = _clean_env()
+    if home:
+        os.makedirs(home, exist_ok=True)
+        env["HOME"] = env["USERPROFILE"] = home
+    kwargs = {"cwd": cwd, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": env, "stdin": subprocess.DEVNULL}
     if os.name == "posix":
         kwargs["start_new_session"] = True
+        kwargs["preexec_fn"] = _limits(timeout)
     proc = subprocess.Popen(cmd, **kwargs)
+    head, tail, total, why = bytearray(), bytearray(), [0], [None]
+
+    def pump():
+        while True:
+            chunk = proc.stdout.read1(65536) if hasattr(proc.stdout, "read1") else proc.stdout.read(65536)
+            if not chunk:
+                return
+            total[0] += len(chunk)
+            room = OUTPUT_KEEP // 2 - len(head)
+            if room > 0:
+                head.extend(chunk[:room])
+                chunk = chunk[room:]
+            tail.extend(chunk)
+            del tail[:-OUTPUT_KEEP // 2]
+            if total[0] > OUTPUT_KILL and why[0] is None:
+                why[0] = f"killed: more than {OUTPUT_KILL // 1024} KiB of output"
+                _kill_tree(proc)
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
     try:
-        out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, out.decode("utf-8", errors="replace")
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        if os.name == "posix":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-        else:
-            proc.kill()
-        out, _ = proc.communicate()
-        return None, out.decode("utf-8", errors="replace") + f"\n[killed after {timeout} s]"
+        why[0] = why[0] or f"killed after {timeout} s"
+        _kill_tree(proc)
+        proc.wait()
+    reader.join(timeout=10)
+    text = head.decode("utf-8", errors="replace")
+    if total[0] > len(head):
+        dropped = total[0] - len(head) - len(tail)
+        text += (f"\n... [{dropped} bytes of output dropped] ...\n" if dropped > 0 else "") + tail.decode("utf-8", errors="replace")
+    if why[0]:
+        return None, text + f"\n[{why[0]}]"
+    return proc.returncode, text
 
 
-def run_unittest(project_dir, pattern="test*.py", timeout=120):
+def run_unittest(project_dir, pattern="test*.py", timeout=120, home=None):
     """Returns (returncode or None, output, tests ran)."""
     if not os.path.isdir(os.path.join(project_dir, "tests")):
         return 1, "no tests/ folder", 0
     cmd = [sys.executable, "-E", "-s", "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-p", pattern]
-    code, out = run_process(cmd, project_dir, timeout)
+    code, out = run_process(cmd, project_dir, timeout, home or os.path.join(project_dir, "..", ".harness-home"))
     ran = re.findall(r"^Ran (\d+) tests? in", out, re.MULTILINE)
     return code, out, int(ran[-1]) if ran else 0
 
@@ -372,8 +438,8 @@ class Workspace:
         full = self.resolve(path)
         if not os.path.isdir(full):
             raise ToolError(f"{path} is not a directory")
-        code, out, ran = run_unittest(full, "test*.py", self.test_timeout)
-        status = "timed out" if code is None else f"exit code {code}"
+        code, out, ran = run_unittest(full, "test*.py", self.test_timeout, os.path.join(self.root, ".harness", "home"))
+        status = "stopped" if code is None else f"exit code {code}"
         return f"{status}, {ran} tests ran\n{out}"
 
     def run_python(self, code, cwd="."):
@@ -385,9 +451,9 @@ class Workspace:
         self._snippets += 1
         script = os.path.join(self.root, ".harness", f"snippet_{os.getpid()}_{self._snippets}.py")
         write_text(script, code)
-        rc, out = run_process([sys.executable, "-E", "-s", script], folder, self.python_timeout)
+        rc, out = run_process([sys.executable, "-E", "-s", script], folder, self.python_timeout, os.path.join(self.root, ".harness", "home"))
         os.remove(script)
-        status = "timed out" if rc is None else f"exit code {rc}"
+        status = "stopped" if rc is None else f"exit code {rc}"
         return f"{status}\n{out}"
 
     def execute(self, name, args):
@@ -461,6 +527,14 @@ def stream_chat(base_url, body, stall_timeout, request_timeout):
                 continue
             data = "\n".join(data_lines)
             name, event, data_lines = event, None, []
+            if name == "error":
+                # SseHelpers.ErrorEvent: a failure after the headers, as a named frame; the stream then ends without [DONE].
+                try:
+                    message = json.loads(data).get("message", data)
+                except (ValueError, AttributeError):
+                    message = data
+                res["error"] = f"stream error event: {message}"
+                return res
             if name not in (None, "message"):
                 res["status_frames"] += 1   # hartsy.status: queue and prefill progress, not a chunk
                 continue
@@ -579,6 +653,19 @@ def integrity_flags(content, reasoning, finish_reason, tool_calls, decode_errors
     if _token_run(content) or _token_run(reasoning):
         flags.append("token_run")
     return flags
+
+
+_CALL_MARKUP = re.compile(r"<\s*/?\s*(?:tool_call\b|function\s*=|parameter\s*=)|\{\s*\"name\"\s*:\s*\"(?:%s)\"" %
+                          "|".join(t["function"]["name"] for t in TOOLS))
+
+
+def suspected_dropped_call(content, tool_calls, finish_reason):
+    """A tool call the engine's parser dropped: Qwen4 calls arrive whole, and a body the parser refuses is discarded (logged
+    at Debug), so nothing malformed reaches the wire. What is visible is a reply without a call that shows call markup in its
+    content, or a tool_calls finish that carries no call."""
+    if tool_calls:
+        return False
+    return finish_reason == "tool_calls" or bool(_CALL_MARKUP.search(content or ""))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -768,9 +855,24 @@ class Session:
             return "max_turns"
         return None
 
+    def compaction_reserve(self):
+        """Room the end of a conversation needs: up to three probes (needle, ticket, decision) and the summary request, each
+        a question plus its reply."""
+        cfg = self.cfg
+        return 3 * (cfg["probe_max_tokens"] + PROBE_QUESTION_TOKENS) + cfg["summary_max_tokens"] + PROBE_QUESTION_TOKENS
+
     def soft_limit(self):
+        """Compact before a request whose projected prompt passes this: the turn that crosses it still has max_tokens for its
+        reply, and after it the probes and the summary request fit the reservation."""
         ctx = self.cfg["context_limit"]
-        return min(self.cfg["compact_at"] * ctx, ctx - self.cfg["max_tokens"])
+        return min(self.cfg["compact_at"] * ctx, ctx - self.cfg["max_tokens"] - self.compaction_reserve())
+
+    def must_compact(self, extra_text=""):
+        conv = self.state["conv"]
+        if conv["turns"] < 1:
+            return False
+        forced = self.cfg.get("compact_every") and conv["arm"] == "main" and conv["turns"] >= self.cfg["compact_every"]
+        return bool(forced) or self.projected(extra_text) > self.soft_limit()
 
     # --- conversations ------------------------------------------------------------------------------------------------
 
@@ -829,20 +931,34 @@ class Session:
 
     def request(self, purpose, attempt=None):
         """Sends the conversation; records every try. Returns the last result (check res['error'])."""
-        conv = self.state["conv"]
-        max_tokens, stubbed = self.fit_reply()
-        body = {"model": self.cfg["model"], "messages": conv["messages"], "stream": True,
+        conv, cfg = self.state["conv"], self.cfg
+        side = purpose in ("probe", "needle", "compaction")
+        want = {"probe": cfg["probe_max_tokens"], "needle": cfg["probe_max_tokens"], "compaction": cfg["summary_max_tokens"]}.get(purpose, cfg["max_tokens"])
+        max_tokens, stubbed = self.fit_reply(want)
+        body = {"model": cfg["model"], "messages": conv["messages"], "stream": True,
                 "stream_options": {"include_usage": True}, "tools": TOOLS, "max_tokens": max_tokens}
+        if side and not cfg["probe_thinking"]:
+            # Probes and the summary are asked with thinking off: short replies, so the end of a full conversation fits.
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         res = None
-        for attempt_no in range(1 + self.cfg["retries"]):
+        for attempt_no in range(1 + cfg["retries"]):
             self.check_stop()
             projected = self.projected()
-            res = stream_chat(self.cfg["base_url"], body, self.cfg["stall_timeout"], self.cfg["request_timeout"])
+            # Until the first answer the model may still be loading (38.5 GB, silent): wait up to the request timeout.
+            stall = cfg["stall_timeout"] if self.state.get("wire_checked") else cfg["request_timeout"]
+            res = stream_chat(cfg["base_url"], body, stall, cfg["request_timeout"])
             self.state["requests"] = self.state.get("requests", 0) + 1
             rec = self.request_record(res, purpose, attempt, projected, attempt_no)
-            rec.update({"max_tokens": max_tokens, "stubbed_results": stubbed,
-                        "over_reservation": projected + max_tokens > self.cfg["context_limit"]})
+            rec.update({"max_tokens": max_tokens, "stubbed_results": stubbed, "thinking_off": "chat_template_kwargs" in body,
+                        "over_reservation": projected + max_tokens > cfg["context_limit"]})
             self.record(rec)
+            if res["error"] and res["status"] is None:
+                self.state["consecutive_errors"] = self.state.get("consecutive_errors", 0) + 1
+                if self.state["consecutive_errors"] >= cfg["max_consecutive_errors"]:
+                    self.record({"kind": "server_died", "consecutive_errors": self.state["consecutive_errors"], "last_error": res["error"]})
+                    raise ServerDied(f"{self.state['consecutive_errors']} requests in a row got no answer (last: {res['error']})")
+            elif not res["error"]:
+                self.state["consecutive_errors"] = 0
             if not self.state["first_sample_done"] and self.sampler and not res["error"]:
                 self.sampler.sample_now()      # the baseline reading right after the first turn
                 self.state["first_sample_done"] = True
@@ -860,17 +976,17 @@ class Session:
                 conv["last_completion"] = usage.get("completion_tokens", 0)
                 conv["after_compaction"] = False
                 return res
-            if attempt_no < self.cfg["retries"]:
-                time.sleep(self.cfg["retry_wait"])
+            if attempt_no < cfg["retries"]:
+                time.sleep(cfg["retry_wait"])
         return res
 
-    def fit_reply(self):
+    def fit_reply(self, want):
         """max_tokens for the next request so prompt + reply stay inside the reserved context (the engine refuses a request
         that outgrows its caches when there is no room). Task turns always fit, because they compact first; a compaction
         or probe request at a full context gets less room, and when that is under 1,024 tokens the newest tool results
         (sent for the first time in this request) are replaced by a stub. Returns (max_tokens, results stubbed)."""
         conv, ctx = self.state["conv"], self.cfg["context_limit"]
-        floor = min(1024, self.cfg["max_tokens"])
+        floor = min(1024, want)
         stubbed = 0
         while ctx - self.projected() - 64 < floor:
             fresh = [m for m in conv["messages"][conv["msgs_at_last"]:] if m["role"] == "tool" and len(m["content"]) > 200]
@@ -879,7 +995,7 @@ class Session:
             biggest = max(fresh, key=lambda m: len(m["content"]))
             biggest["content"] = f"[tool output of {len(biggest['content'])} characters dropped to fit the context]"
             stubbed += 1
-        return max(floor, min(self.cfg["max_tokens"], ctx - self.projected() - 64)), stubbed
+        return max(floor, min(want, ctx - self.projected() - 64)), stubbed
 
     def request_record(self, res, purpose, attempt, projected, attempt_no):
         conv = self.state["conv"]
@@ -910,6 +1026,7 @@ class Session:
                 "predicted_ms": timings.get("predicted_ms"), "wall_ttft_ms": res["wall_ttft_ms"], "wall_decode_tps": wall_decode,
                 "wall_s": round(res["wall_s"], 3), "finish_reason": res["finish_reason"], "tool_calls": len(res["tool_calls"]),
                 "tool_names": [c["name"] for c in res["tool_calls"]], "tool_json_failures": failures,
+                "suspected_dropped_calls": 0 if res["error"] else int(suspected_dropped_call(res["content"], res["tool_calls"], res["finish_reason"])),
                 "content_chars": len(res["content"]), "reasoning_chars": len(res["reasoning"]), "integrity": flags,
                 "usage_present": res["usage"] is not None, "timings_present": res["timings"] is not None,
                 "status_frames": res["status_frames"],
@@ -933,7 +1050,7 @@ class Session:
         prefix = ("Summary of the work so far, written by you before the earlier conversation was compacted:\n\n"
                   f"{summary}\n\n---\n\n")
         new = self.new_conv(conv["arm"], prefix)
-        self.record({"kind": "compaction", "reason": reason, "from_conv": old_index, "to_conv": new["index"],
+        self.record({"kind": "compaction", "arm": new["arm"], "reason": reason, "from_conv": old_index, "to_conv": new["index"],
                      "prompt_tokens_before": before, "summary_chars": len(summary), "summary_fallback": fallback,
                      "summary_error": res["error"], "mid_task": continue_prompt is not None})
         if continue_prompt is not None:
@@ -965,7 +1082,7 @@ class Session:
             project = self.workspace.resolve(cur["folder"])
             shutil.rmtree(project, ignore_errors=True)
             copy_tree(os.path.join(task["dir"], "seed"), project)
-            if conv["turns"] >= 1 and self.projected(prompt) > self.soft_limit():
+            if self.must_compact(prompt):
                 if self.queue_probes_before_compaction(conv):
                     return      # run() asks them now, where the context is fullest, then comes back to this task
                 self.compact("task boundary")
@@ -983,9 +1100,10 @@ class Session:
                 continue
             last = conv["messages"][-1]
             if last["role"] == "assistant" and not last.get("tool_calls"):
-                if cur["last_finish"] == "length" and cur["nudges"] < 2:
+                if (cur["last_finish"] == "length" or cur.get("last_suspect")) and cur["nudges"] < 2:
                     cur["nudges"] += 1
-                    conv["messages"].append({"role": "user", "content": NUDGE_PROMPT})
+                    conv["messages"].append({"role": "user", "content": DROPPED_CALL_PROMPT if cur.get("last_suspect") else NUDGE_PROMPT})
+                    cur["last_suspect"] = False
                     self.save()
                     continue
                 reason = "done"
@@ -996,7 +1114,7 @@ class Session:
             if cur["requests"] >= self.cfg["task_max_requests"]:
                 reason = "request_cap"
                 break
-            if conv["turns"] >= 1 and self.projected() > self.soft_limit():
+            if self.must_compact():
                 if cur["compactions"] >= self.cfg["task_max_compactions"]:
                     reason = "compaction_cap"
                     break
@@ -1026,6 +1144,7 @@ class Session:
         conv["messages"].append(msg)
         conv["msgs_at_last"] = len(conv["messages"])
         cur["last_finish"] = res["finish_reason"]
+        cur["last_suspect"] = suspected_dropped_call(res["content"], res["tool_calls"], res["finish_reason"])
         for call in msg.get("tool_calls", []):
             cur["tool_calls"] += 1
             if call["id"] in bad:
@@ -1234,7 +1353,8 @@ def build_summary(out_dir):
     # 1. Quality against the control arm.
     control_ids = cfg["control_tasks"]
     control = [r for r in results if r["arm"] == "control" and not r["incomplete"]]
-    first_compaction_seq = compactions[0]["seq"] if compactions else None
+    main_compactions = [c for c in compactions if c.get("arm", "main") == "main"]
+    first_compaction_seq = main_compactions[0]["seq"] if main_compactions else None
     late = [r for r in results if r["arm"] == "main" and not r["incomplete"] and r["task_id"] in control_ids
             and first_compaction_seq is not None and r["seq"] > first_compaction_seq]
     control_passed = sum(r["passed"] for r in control)
@@ -1290,21 +1410,30 @@ def build_summary(out_dir):
         verdicts.append(_verdict("cache_reuse", "NO DATA", f"{len(follow)} follow-ups with usage", f">= {th['cache_ratio']}", "needs 5"))
 
     # 4. Time to first token on cache-hit turns.
-    hits = [r for r in follow if r["reuse"] >= th["cache_ratio"] and r["ttft_ms"] is not None]
+    # A prompt_ms of 0 or less is an untimed reply (TextUsage reports 0 then), not a fast one.
+    hits = [r for r in follow if r["reuse"] >= th["cache_ratio"] and (r["ttft_ms"] or 0) > 0]
     if hits:
         p = percentile([r["ttft_ms"] for r in hits], th["ttft_percentile"])
+        pn = [r["prompt_n"] for r in hits if r["prompt_n"] is not None]
+        pt = [r["prompt_tps"] for r in hits if r["prompt_tps"]]
         verdicts.append(_verdict("ttft_cache_hits", "PASS" if p < th["ttft_ms"] else "FAIL",
                                  f"p{th['ttft_percentile']} {p:.0f} ms, max {max(r['ttft_ms'] for r in hits):.0f} ms over {len(hits)} turns",
-                                 f"< {th['ttft_ms']:.0f} ms"))
+                                 f"< {th['ttft_ms']:.0f} ms",
+                                 (f"new prompt tokens p50 {percentile(pn, 50):.0f} / p95 {percentile(pn, 95):.0f}; " if pn else "")
+                                 + (f"prefill tok/s p50 {percentile(pt, 50):.0f} / p5 {percentile(pt, 5):.0f}" if pt else "")))
     else:
-        verdicts.append(_verdict("ttft_cache_hits", "NO DATA", "no cache-hit turn with timings", f"< {th['ttft_ms']:.0f} ms"))
+        verdicts.append(_verdict("ttft_cache_hits", "NO DATA", "no timed cache-hit turn", f"< {th['ttft_ms']:.0f} ms"))
 
-    # 5. Tool-call JSON.
+    # 5. Tool calls: malformed arguments that reached the wire, plus calls the engine's parser dropped (seen as call markup in
+    # the content, or a tool_calls finish with no call).
     calls = sum(r["tool_calls"] for r in ok)
-    bad = sum(r["tool_json_failures"] for r in ok)
-    allowed = max(1, int(th["tool_json_fraction"] * calls))
-    if calls:
-        verdicts.append(_verdict("tool_call_json", "PASS" if bad <= allowed else "FAIL", f"{bad} malformed of {calls} calls", f"<= {allowed}"))
+    malformed = sum(r["tool_json_failures"] for r in ok)
+    dropped = sum(r.get("suspected_dropped_calls", 0) for r in ok)
+    bad = malformed + dropped
+    allowed = max(1, int(th["tool_json_fraction"] * (calls + dropped)))
+    if calls or dropped:
+        verdicts.append(_verdict("tool_call_json", "PASS" if bad <= allowed else "FAIL",
+                                 f"{malformed} malformed + {dropped} suspected dropped of {calls + dropped} calls", f"<= {allowed}"))
     else:
         verdicts.append(_verdict("tool_call_json", "NO DATA", "no tool calls", f"<= {allowed}"))
 
@@ -1325,32 +1454,64 @@ def build_summary(out_dir):
                              "; ".join(f"seq {r['seq']}: {r['error'][:120]}" for r in errors[:3])))
     verdicts.append(_verdict("timeouts", ("PASS" if not timeouts else "FAIL") if requests else "NO DATA", f"{len(timeouts)}", "0"))
 
-    # 9. VRAM per card flat after the first turn (the first reading tagged with or after the first answered request).
+    # 9, 10. Memory after a warm-up. The engine maps the GGUF and loads an expert the first time it is routed (the device expert
+    # cache fills the same way), so memory rises during the first part of a session by design. The baseline is the first
+    # reading after the warm-up: the Nth request when warmup_requests is set, else the end of the warmup_tasks-th main-arm
+    # task. The reading after the first turn is reported beside it.
     first_seq = min((r["seq"] for r in ok), default=None)
-    after = [s for s in samples if first_seq is not None and s.get("seq", 0) >= first_seq and s.get("gpus")]
+    if th["warmup_requests"]:
+        nth = [r["seq"] for r in requests][int(th["warmup_requests"]) - 1:int(th["warmup_requests"])]
+        warm_seq, warm_what = (nth[0] if nth else None), f"request {int(th['warmup_requests'])}"
+    else:
+        main_results = [r["seq"] for r in results if r["arm"] == "main"]
+        n = int(th["warmup_tasks"])
+        warm_seq = main_results[n - 1] if n and len(main_results) >= n else (first_seq if not n else None)
+        warm_what = f"main-arm task {n}" if n else "the first turn"
+    first_gpu = next((s for s in samples if first_seq is not None and s.get("seq", 0) >= first_seq and s.get("gpus")), None)
+    after = [s for s in samples if warm_seq is not None and s.get("seq", 0) >= warm_seq and s.get("gpus")]
     vram_rows = []
     if after:
         base = {g["index"]: g["mem_used_mib"] for g in after[0]["gpus"]}
+        first = {g["index"]: g["mem_used_mib"] for g in first_gpu["gpus"]} if first_gpu else {}
         worst = 0.0
         for idx, b in base.items():
             vals = [g["mem_used_mib"] for s in after for g in s["gpus"] if g["index"] == idx]
             dev = max(abs(v - b) for v in vals) / b * 100 if b else 0.0
             worst = max(worst, dev)
-            vram_rows.append({"gpu": idx, "baseline_mib": b, "min_mib": min(vals), "max_mib": max(vals), "max_dev_pct": round(dev, 2)})
+            vram_rows.append({"gpu": idx, "first_turn_mib": first.get(idx), "baseline_mib": b, "min_mib": min(vals), "max_mib": max(vals),
+                              "max_dev_pct": round(dev, 2)})
         verdicts.append(_verdict("vram_flat", "PASS" if worst <= th["vram_pct"] else "FAIL",
                                  ", ".join(f"gpu{r['gpu']} {r['baseline_mib']:.0f}->{r['max_mib']:.0f} MiB ({r['max_dev_pct']}%)" for r in vram_rows),
-                                 f"within {th['vram_pct']}%"))
+                                 f"within {th['vram_pct']}% after warm-up",
+                                 f"warm-up ends at {warm_what} (seq {warm_seq}); after the first turn: "
+                                 + ", ".join(f"gpu{r['gpu']} {r['first_turn_mib']:.0f} MiB" for r in vram_rows if r["first_turn_mib"] is not None)))
     else:
-        verdicts.append(_verdict("vram_flat", "NO DATA", "no GPU samples after the first turn", f"within {th['vram_pct']}%"))
+        verdicts.append(_verdict("vram_flat", "NO DATA", f"no GPU samples after the warm-up ({warm_what})", f"within {th['vram_pct']}%"))
 
-    # 10. Server RSS growth.
-    rss = [s for s in samples if first_seq is not None and s.get("seq", 0) >= first_seq and s.get("rss_mib") is not None]
+    # The gate is RssAnon (heap and other anonymous memory): VmRSS also counts the mapped GGUF pages the experts touch.
+    key = "rss_anon_mib"
+    first_rss = next((s for s in samples if first_seq is not None and s.get("seq", 0) >= first_seq and s.get(key) is not None), None)
+    rss = [s for s in samples if warm_seq is not None and s.get("seq", 0) >= warm_seq and s.get(key) is not None]
+    rss_detail = {}
     if rss:
-        growth = max(s["rss_mib"] for s in rss) - rss[0]["rss_mib"]
+        growth = max(s[key] for s in rss) - rss[0][key]
+        vm = [s["rss_mib"] for s in rss if s.get("rss_mib") is not None]
+        rss_detail = {"first_turn_rss_anon_mib": first_rss[key] if first_rss else None, "warm_rss_anon_mib": rss[0][key],
+                      "max_rss_anon_mib": max(s[key] for s in rss), "warm_vmrss_mib": vm[0] if vm else None, "max_vmrss_mib": max(vm) if vm else None}
         verdicts.append(_verdict("rss_growth", "PASS" if growth < th["rss_growth_mib"] else "FAIL",
-                                 f"{rss[0]['rss_mib']:.0f} -> max {max(s['rss_mib'] for s in rss):.0f} MiB (+{growth:.0f})", f"< {th['rss_growth_mib']:.0f} MiB"))
+                                 f"RssAnon {rss[0][key]:.0f} -> max {max(s[key] for s in rss):.0f} MiB (+{growth:.0f}) after warm-up",
+                                 f"< {th['rss_growth_mib']:.0f} MiB",
+                                 f"warm-up ends at {warm_what}; RssAnon after the first turn {first_rss[key] if first_rss else float('nan'):.0f} MiB; "
+                                 + (f"VmRSS {vm[0]:.0f} -> max {max(vm):.0f} MiB" if vm else "")))
     else:
-        verdicts.append(_verdict("rss_growth", "NO DATA", "no RSS samples (pass --server-pid)", f"< {th['rss_growth_mib']:.0f} MiB"))
+        verdicts.append(_verdict("rss_growth", "NO DATA", f"no RssAnon samples after the warm-up ({warm_what}; pass --server-pid)",
+                                 f"< {th['rss_growth_mib']:.0f} MiB"))
+
+    # Server alive: the run stopped because requests kept getting no answer.
+    died = [e for e in events if e["kind"] == "server_died"]
+    verdicts.append(_verdict("server_alive", "FAIL" if died else "PASS",
+                             f"server died after {died[0]['consecutive_errors']} unanswered requests in a row" if died else "answered throughout",
+                             "no run of unanswered requests", died[0]["last_error"][:160] if died else ""))
 
     # 11. Recall probes and the final needle.
     if probes:
@@ -1394,6 +1555,7 @@ def build_summary(out_dir):
                    "over_reservation": sum(1 for r in requests if r.get("over_reservation")),
                    "stubbed_results": sum(r.get("stubbed_results", 0) for r in requests)},
         "quarters": quarters, "per_task": per_task, "conversations": list(convs.values()), "vram": vram_rows,
+        "rss": rss_detail, "warmup_end_seq": warm_seq,
         "probes": [{k: p[k] for k in ("probe", "conv", "expected", "answer", "correct")} for p in probes],
         "compaction_events": [{k: c[k] for k in ("seq", "reason", "from_conv", "to_conv", "prompt_tokens_before", "summary_chars", "summary_fallback", "mid_task")} for c in compactions],
     }
@@ -1433,9 +1595,13 @@ def write_report(summary, out_dir):
         for p in summary["probes"]:
             lines.append(f"| {p['probe']} | {p['conv']} | {p['expected'][0]} | {p['answer'][:60].replace('|', '/').replace(chr(10), ' ')} | {p['correct']} |")
     if summary["vram"]:
-        lines += ["", "## VRAM", "", "| GPU | After first turn MiB | Min | Max | Max deviation % |", "|---|---|---|---|---|"]
+        lines += ["", f"## Memory (warm-up ends at seq {summary['warmup_end_seq']})", "",
+                  "| GPU | After first turn MiB | After warm-up (baseline) | Min | Max | Max deviation % |", "|---|---|---|---|---|---|"]
         for r in summary["vram"]:
-            lines.append(f"| {r['gpu']} | {r['baseline_mib']:.0f} | {r['min_mib']:.0f} | {r['max_mib']:.0f} | {r['max_dev_pct']} |")
+            ft = "-" if r["first_turn_mib"] is None else f"{r['first_turn_mib']:.0f}"
+            lines.append(f"| {r['gpu']} | {ft} | {r['baseline_mib']:.0f} | {r['min_mib']:.0f} | {r['max_mib']:.0f} | {r['max_dev_pct']} |")
+        if summary["rss"]:
+            lines += ["", "Server memory (MiB): " + ", ".join(f"{k} {v:.0f}" for k, v in summary["rss"].items() if v is not None)]
     lines += ["", "## Thresholds", "", "```", json.dumps(summary["thresholds"], indent=2), "```", ""]
     write_text(os.path.join(out_dir, "report.md"), "\n".join(lines))
 
@@ -1453,6 +1619,27 @@ def print_verdicts(summary):
 # ----------------------------------------------------------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------------------------------------------------------
+
+def precheck_server(cfg):
+    """Refuses a soak whose --context-limit is more than the server reserves (vram.textContextTokens): every compaction
+    would then be planned past the caches. A server that does not report the knob only gets a warning."""
+    url = cfg["base_url"].rstrip("/") + "/settings/engine/vram.textContextTokens"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            reserved = json.loads(resp.read().decode("utf-8")).get("value")
+    except (OSError, ValueError, AttributeError) as error:
+        print(f"warning: could not read the server's reserved context ({error}); make sure --context-limit matches vram.textContextTokens", flush=True)
+        return
+    if not isinstance(reserved, int) or reserved <= 0:
+        print(f"warning: the server reports vram.textContextTokens={reserved!r} (planned from the first request); set it to "
+              f"{cfg['context_limit']} in settings.json so the reservation is fixed", flush=True)
+        return
+    if cfg["context_limit"] > reserved:
+        print(f"refused: --context-limit {cfg['context_limit']} exceeds the server's reserved context {reserved} "
+              "(vram.textContextTokens); lower it or raise the knob", flush=True)
+        sys.exit(2)
+    print(f"server reserves {reserved} tokens of context; --context-limit {cfg['context_limit']}", flush=True)
+
 
 def precheck_sampler(cfg):
     """A sampler that cannot read the GPUs or the server would only report NO DATA after hours: refuse to start instead."""
@@ -1489,7 +1676,14 @@ def parse_args(argv):
     p.add_argument("--task-max-compactions", type=int, default=2)
     p.add_argument("--task-max-failures", type=int, default=2)
     p.add_argument("--request-timeout", type=float, default=1800.0)
-    p.add_argument("--stall-timeout", type=float, default=300.0, help="no bytes for this long is a timeout")
+    p.add_argument("--stall-timeout", type=float, default=900.0,
+                   help="no bytes for this long is a timeout (until the first answer, --request-timeout applies: a cold load is silent)")
+    p.add_argument("--max-consecutive-errors", type=int, default=10, help="stop with exit 4 after this many unanswered requests in a row")
+    p.add_argument("--probe-max-tokens", type=int, default=256, help="max_tokens of a recall probe or the needle")
+    p.add_argument("--summary-max-tokens", type=int, default=2048, help="max_tokens of the compaction summary")
+    p.add_argument("--probe-thinking", action="store_true", help="leave thinking on for probes and the summary (default: off)")
+    p.add_argument("--compact-every", type=int, default=0,
+                   help="also compact a main-arm conversation after this many requests (0: only by size); for the dry run")
     p.add_argument("--retries", type=int, default=1)
     p.add_argument("--retry-wait", type=float, default=10.0)
     p.add_argument("--test-timeout", type=float, default=120.0)
@@ -1522,8 +1716,10 @@ def main(argv=None):
             raise SystemExit(f"--resume: {state_path} does not exist")
         cfg = json.loads(read_text(os.path.join(out, "config.json")))
         cfg["out"] = out
-        for key in ("max_hours", "max_turns", "max_rounds"):   # a resumed run may extend its budget
-            if getattr(args, key) != parse_args(["--out", "x"]).__dict__[key]:
+        defaults = parse_args(["--out", "x"]).__dict__
+        # A resumed run may extend its budget or follow a server restarted elsewhere.
+        for key in ("max_hours", "max_turns", "max_rounds", "base_url", "model"):
+            if getattr(args, key) != defaults[key]:
                 cfg[key] = getattr(args, key)
     else:
         if os.path.exists(state_path):
@@ -1542,15 +1738,19 @@ def main(argv=None):
                "task_max_compactions": args.task_max_compactions, "task_max_failures": args.task_max_failures,
                "request_timeout": args.request_timeout, "stall_timeout": args.stall_timeout, "retries": args.retries,
                "retry_wait": args.retry_wait, "test_timeout": args.test_timeout, "python_timeout": args.python_timeout,
-               "drop_reasoning": args.drop_reasoning, "seed": args.seed, "server_pid": args.server_pid,
+               "drop_reasoning": args.drop_reasoning, "max_consecutive_errors": args.max_consecutive_errors,
+               "probe_max_tokens": args.probe_max_tokens, "summary_max_tokens": args.summary_max_tokens,
+               "probe_thinking": args.probe_thinking, "compact_every": args.compact_every, "seed": args.seed, "server_pid": args.server_pid,
                "sample_interval": args.sample_interval, "sample_source": args.sample_source,
                "thresholds": {k: getattr(args, "t_" + k) for k in DEFAULT_THRESHOLDS}}
+        precheck_server(cfg)
         precheck_sampler(cfg)
         os.makedirs(out, exist_ok=True)
         write_text(os.path.join(out, "config.json"), json.dumps({k: v for k, v in cfg.items() if k != "out"}, indent=2))
     if args.server_pid:
         cfg["server_pid"] = args.server_pid
     if args.resume:
+        precheck_server(cfg)
         precheck_sampler(cfg)
     session = Session(cfg, (coding, probes))
     if args.resume:
@@ -1579,6 +1779,9 @@ def main(argv=None):
     except WireError as error:
         print(f"soak aborted: {error}", flush=True)
         code = 2
+    except ServerDied as error:
+        print(f"soak stopped, server died: {error}; checkpoint kept, --resume once the server is back", flush=True)
+        code = 4
     finally:
         session.sampler.stop_event.set()
         session.sampler.join(timeout=30)

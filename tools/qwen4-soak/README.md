@@ -20,36 +20,66 @@ Stdlib Python 3.8+ only. No GPU, no model and no installs are needed to test the
 2. **Main arm.** One conversation: the twelve coding tasks are appended as user turns one after another. Tool results, file contents
    and the model's own reasoning make the context grow. Each round uses fresh project folders (`r1-t01_slugify/`, `r2-...`), and
    rounds repeat until `--max-hours` (default 3) or `--max-turns`.
-3. **Compaction.** Before a request whose projected prompt (the last `prompt_tokens` + `completion_tokens` from the usage frame, plus
-   an estimate of what was appended since, at 3 characters per token) passes `min(0.9 x --context-limit, --context-limit - --max-tokens)`,
-   the harness does what real clients do: it asks the model for a concise state summary, starts a fresh conversation with only the
-   system prompt, that summary and the next task (or "continue the task in progress"), and goes on. With 32,768 tokens and
-   `--max-tokens 4096` that is 28,672 tokens (87.5%). Every request is sized so prompt + `max_tokens` stays inside the reservation
-   (the engine refuses a request that outgrows its caches when there is no room): task turns always fit because they compact first;
-   a compaction or probe request at a full context gets a smaller `max_tokens` (at least 1,024), and when even that does not fit,
-   the newest tool output (not yet sent) is replaced by a stub. The report counts both. A 3-hour run crosses many compactions;
-   fewer than two fails the run.
-4. **Probes.** The ticket probe asks for the ticket ID of the oldest task in the conversation once it holds three tasks; the decision
-   probe asks what the model decided in the ambiguous-spec task, one task later. Before each compaction, where the context is
-   fullest, the conversation is asked whatever it has not been asked yet plus the **needle**: the sprint codename given in its first
-   message. The needle is asked once more at the end of the session.
+3. **Compaction.** The harness projects the next prompt: the last `prompt_tokens` + `completion_tokens` from the usage frame, plus
+   an estimate of what was appended since, at 3 characters per token. When that passes the trigger, it does what real clients do:
+   it asks the model for a concise state summary, starts a fresh conversation with only the system prompt, that summary and the
+   next task (or "continue the task in progress"), and goes on. The trigger leaves room for the end of a conversation:
+   `min(0.9 x context, context - max_tokens - reserve)`. The reserve is three probes plus the summary request, each a 200-token
+   question plus its whole reply (`--probe-max-tokens` 256, `--summary-max-tokens` 2,048). With 32,768 tokens and
+   `--max-tokens 4096` the trigger is 25,056 tokens (76%). Even then, the turn that crosses it (prompt + its 4,096-token reply),
+   three probes and the summary end at exactly 32,768.
+   - The probes and the summary are asked with thinking off (`chat_template_kwargs.enable_thinking=false`) so their replies stay
+     short. `--probe-thinking` keeps thinking on.
+   - Every request is sized so prompt + `max_tokens` stays inside the reservation: past it the engine grows its caches if a stage
+     has room, else refuses. Only the tool output of the crossing turn can still overshoot. For that case, a side request gets a
+     smaller `max_tokens`, and if that is not enough the newest unsent tool output is replaced by a stub. The report counts both.
+   - Before anything runs, the harness reads `/settings/engine/vram.textContextTokens` and refuses (exit 2) a `--context-limit`
+     above it.
+   - A 3-hour run crosses many compactions; fewer than two fails the run. `--compact-every N` also compacts after N requests of a
+     conversation, so the short dry run exercises the compaction path.
+4. **Probes.** The ticket probe asks for the ticket ID of the oldest task in the conversation once it holds three tasks. The
+   decision probe asks what the model decided in the ambiguous-spec task, one task later. Before each compaction, where the
+   context is fullest, the conversation is asked whatever it has not been asked yet, plus the **needle**: the sprint codename
+   given in its first message. The needle is asked once more at the end of the session.
 5. **Checkpoint.** Every request, task result, probe and compaction is appended to `events.jsonl` (fsynced) and the run state to
    `state.json`. `--resume` continues from the last checkpoint; records written after it are dropped and redone. The workspace
    keeps whatever files the interrupted turn had already written.
 
 The tools the harness executes itself: `list_dir`, `read_file` (400-line slices), `write_file`, `edit_file` (exact replacement, one
 occurrence), `run_tests` (`python -m unittest discover -s tests` in the project, 120 s timeout) and `run_python` (30 s timeout). They
-are confined to `<out>/workspace/`. Subprocesses run under `unshare -rn` (no network namespace) when the Linux host allows it,
-otherwise with proxy variables that point nowhere (best effort). `edit_file` is beyond the four tools first listed for this
-harness: without it the 600-line task needs a whole-file rewrite of about 7,000 tokens, more than `max_tokens`, which real coding
-harnesses avoid the same way.
+The file tools are confined to `<out>/workspace/`. The model's code (`run_tests`, `run_python`, and the grading runs) is bounded:
 
-A tool call whose arguments are not a JSON object is counted, does not run, and goes back into the history with arguments `{}`
-(its tool result quotes what was sent): the Qwen4 encoder refuses a history with non-JSON arguments
-(`Qwen4ChatEncoder`, "has arguments that are not valid JSON"), so echoing it verbatim would wedge the conversation.
+- **Network:** it runs under `unshare -rn` (no network namespace) when the Linux host allows it; otherwise it gets proxy variables
+  that point nowhere, which is best effort only.
+- **Home:** a throwaway `HOME`.
+- **Limits:** on POSIX, `RLIMIT_AS` 4 GiB, `RLIMIT_CPU` its timeout + 5 s and `RLIMIT_FSIZE` 256 MiB.
+- **Wall time:** a timeout that kills its process group.
+- **Output:** the first and last 32 KiB are kept, and a process that writes more than 1 MiB is killed.
 
-The first answered request must carry `usage`, `timings` and `usage.prompt_tokens_details.cached_tokens`, or the run aborts (exit
-2); before anything starts, one sampler reading must show the GPUs (and the server's `VmRSS` when `--server-pid` is given).
+Beyond that it can read the box user's files: it is trusted the way a coding agent on a dev box is. `edit_file` is beyond the
+four tools first listed for this harness: without it the 600-line task needs a whole-file rewrite of about 7,000 tokens, more
+than `max_tokens`, which real coding harnesses avoid the same way.
+
+**Tool-call failures.** Two kinds are counted:
+
+- **Malformed arguments.** A call whose arguments are not a JSON object does not run. It goes back into the history with arguments
+  `{}`, and its tool result quotes what was sent. Echoing it verbatim would wedge the conversation: the Qwen4 encoder refuses a
+  history with non-JSON arguments (`Qwen4ChatEncoder`, "has arguments that are not valid JSON").
+- **Suspected dropped calls.** On Qwen4, malformed calls rarely reach the wire: the engine's parser assembles each call whole and
+  drops a body it cannot parse, logging it only at Debug ("Malformed model output"). What shows instead is a reply with no call
+  but call markup in its content (`<tool_call>`, `<function=...>`, `{"name": "<tool>"...`), or a `tool_calls` finish with no
+  call. Those replies are counted under `tool_call_json`, and the model is asked to send the call again (twice at most).
+
+**Checks and stops.**
+
+- The first answered request must carry `usage`, `timings` and `usage.prompt_tokens_details.cached_tokens`, or the run aborts
+  (exit 2).
+- Before anything starts, one sampler reading must show the GPUs (and the server's `VmRSS` when `--server-pid` is given).
+- Until the first answer, the stall limit is `--request-timeout` (1,800 s), because a cold load of the 38.5 GB GGUF sends
+  nothing but status frames. After that it is `--stall-timeout` (900 s).
+- After `--max-consecutive-errors` (10) requests in a row with no answer, the run stops with its checkpoint (exit 4, verdict
+  `server_alive` FAIL), instead of spinning until `--max-hours`.
+- A failure the server reports after the headers (`event: error`) is recorded with its message.
 
 Sampling is left to the engine defaults (no sampling fields are sent), and thinking is the engine default (on for Qwen4).
 
@@ -99,18 +129,19 @@ Fixed before any result; each is a `--t-*` option. A verdict without data is NO 
 | `quality_vs_control` | Main-arm attempts at the four control tasks after the first compaction, scaled to 4, pass at least control - 1 | One task of slack: sampling noise on four tasks; two lost tasks is a real drop. The absolute main-arm pass rate is reported beside it |
 | `decode_speed_stability` | Median decode tok/s of the last quarter of main-arm requests >= 0.85 x the first quarter | Requests of 16+ completion tokens only. Attention over a longer context costs a little; 15% is the most the box's expected 55-110 tok/s range should lose to context |
 | `cache_reuse` | At most 5% of follow-up turns reuse less than 0.9 of the previous prompt | The first request of each conversation (start, after a compaction, control) is excluded. Gated on `cached_tokens / previous prompt_tokens`, because that prompt is a prefix of the next one and the engine's retained conversation should supply all of it; `cached_tokens / prompt_tokens` is reported too but cannot gate, since a turn that appends a 3k-token file to a 6k-token conversation is at most 67% cached with perfect reuse |
-| `ttft_cache_hits` | 95th percentile of `timings.prompt_ms` on turns that reused 0.9+ is under 3,000 ms | The expected follow-up range is 0.1-5 s; a cache hit prefills only the new tokens, so 3 s holds for a few thousand new tokens. p95 so one stray turn does not decide it |
-| `tool_call_json` | Malformed tool-call arguments <= max(1, 1% of calls) | A harness retries a bad call at the cost of a turn; a parser or grammar regression gives many |
+| `ttft_cache_hits` | 95th percentile of `timings.prompt_ms` on turns that reused 0.9+ is under 3,000 ms | The expected follow-up range is 0.1-5 s; a cache hit prefills only the new tokens, so 3 s holds for a few thousand new tokens. p95 so one stray turn does not decide it. A `prompt_ms` of 0 (untimed) is left out, not counted as fast; the new-token and prefill-rate percentiles are printed beside it so a FAIL can be read |
+| `tool_call_json` | Malformed arguments plus suspected dropped calls <= max(1, 1% of calls) | A harness retries a bad call at the cost of a turn; a parser or grammar regression gives many. Dropped calls are counted because on Qwen4 they are the only visible form |
 | `output_integrity` | No reply flagged | Any loop, garbage or unclosed thinking is a defect |
 | `http_errors` | No HTTP error, pre-stream refusal or mid-stream error frame | |
-| `timeouts` | None (no byte for `--stall-timeout` 300 s, or a request over `--request-timeout` 1,800 s) | |
-| `vram_flat` | Every GPU within +-3% of its reading after the first answered turn | Context is reserved at load (`vram.textContextTokens`), so memory should not move |
-| `rss_growth` | Server `VmRSS` grows less than 1,024 MiB over the session | Needs `--server-pid` |
+| `timeouts` | None (no byte for `--stall-timeout` 900 s, or a request over `--request-timeout` 1,800 s) | |
+| `server_alive` | The run never stopped on `--max-consecutive-errors` (10) unanswered requests in a row | A dead server ends the run cleanly instead of failing every task until `--max-hours` |
+| `vram_flat` | Every GPU within +-3% of its reading after the warm-up | The context is reserved at load, but the device expert cache fills as experts are first routed, so memory rises early by design. The baseline is the first reading after `--t-warmup-tasks` (3) main-arm tasks, the control arm included before them, or after `--t-warmup-requests` N requests. The reading after the first turn is reported beside it |
+| `rss_growth` | Server `RssAnon` grows less than 1,024 MiB after the warm-up | Needs `--server-pid`. `RssAnon` because `VmRSS` also counts the mapped GGUF pages each expert touches on first use; `VmRSS` and the first-turn reading are reported |
 | `recall` | Every probe and the needle answered correctly | |
 | `compactions` | 2 or more | The soak must cross compactions to test them |
 
 The run writes `summary.json` (machine-readable: verdicts, totals, quarters, per task, per conversation, probes, compactions) and
-`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 2 the wire check failed,
+`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 2 the reservation or wire check refused the run, 4 the server died,
 3 stopped (resume it). A flagged reply's record keeps both ends of its content and the tail of its reasoning, so a false positive
 can be judged.
 `--report-only` recomputes both from the records.
@@ -124,7 +155,18 @@ python3 tools/qwen4-soak/selftest.py --out /tmp/soak-selftest
 It checks the tasks (each seed fails, each reference passes, the mutation suite kills 7 of 7), the detectors on known text, then a
 clean run against the mock that a STOP file interrupts part-way (mid-task) and `--resume` finishes: every verdict must pass, the
 event log must hold each record once, and the ticket, decision and needle probes must run. Then one run per verdict with a fault
-aimed at it; that verdict must fail. It takes a few minutes. Results: `selftest.md` and `selftest.json` in `--out`.
+aimed at it. That verdict must fail, and every other verdict must pass, except the listed direct consequences. A fault that
+kills the server must stop the run with exit 4.
+
+Then the guards, each shown to trigger:
+
+- Memory that grows only during the warm-up passes.
+- A server without a usage frame aborts the run with exit 2.
+- A `--context-limit` above the server's reservation is refused with exit 2.
+- The dry-run options compact inside the reservation.
+
+It also checks that the model's code is bounded: an output flood is killed and capped, an overrun snippet is killed, and a
+6 GiB allocation fails (POSIX only). It takes about five minutes. Results: `selftest.md` and `selftest.json` in `--out`.
 
 ## Box runbook (RTX 4090 + RTX 3060, Linux)
 
@@ -176,20 +218,32 @@ curl -s http://127.0.0.1:$PORT/settings/engine/paths.allowDownloads; echo       
 `server.pid` holds the id of the `dotnet` process itself (`setsid` execs it), which is what `--server-pid` needs. Check it with
 `ps -o pid,cmd -p $(cat $W/logs/server.pid)`.
 
-**Dry run first** (about 10 to 20 minutes, the model loads on its first request): two tasks, no control arm, 15 requests. It
-proves the wire format (the harness aborts with exit 2 if `usage`, `timings` or `cached_tokens` is missing), the sampler and the
-placement before three hours are spent:
+**Dry run first** (about 15 to 30 minutes, the model loads on its first request): two tasks, no control arm, 30 requests, a
+compaction forced every 8 requests. It proves several things before three hours are spent:
+
+- the server's reservation check (exit 2 if `--context-limit` is above it);
+- the wire format (exit 2 if `usage`, `timings` or `cached_tokens` is missing);
+- the sampler;
+- the placement;
+- the compaction path: the probes and needle with thinking off, then the summary.
 
 ```bash
 cd $WT && timeout 3600 python3 tools/qwen4-soak/long_session.py --base-url http://127.0.0.1:$PORT --model $GGUF \
     --context-limit 32768 --server-pid $(cat $W/logs/server.pid) --tasks t01_slugify,t02_stock_bug --no-control \
-    --max-turns 15 --out $W/dry 2>&1 | tee $W/logs/dry.log; echo "dry exit ${PIPESTATUS[0]}"
+    --compact-every 8 --max-turns 30 --out $W/dry 2>&1 | tee $W/logs/dry.log; echo "dry exit ${PIPESTATUS[0]}"
 grep -E "Placement for|attention caches reserved|Loaded GGUF Qwen4|Qwen4 stage" $W/logs/server.log | tail -6
 ```
 
 Go on only if the dry run did not exit 2, the log shows `Placement for '...': Split on cuda+cuda:1`, and the caches line says
-`reserved for 32,768 tokens (set by vram.textContextTokens)`. (The dry run's own verdicts will read NO DATA or FAIL for quality and
-compactions; that is expected at 15 requests.)
+`reserved for 32,768 tokens (set by vram.textContextTokens)`. In `$W/dry/report.md`, check:
+
+- at least one compaction, with `Fallback` False;
+- `recall` PASS;
+- no `http_errors`;
+- the reply lengths: how often thinking reaches `max_tokens` (`finish_reason` `length`) is the first real measurement of that.
+
+The dry run's quality verdict reads NO DATA (no control arm); that is expected. Malformed calls the engine dropped are logged
+only at Debug; `grep -c "Malformed model output" $W/logs/server.log` counts them if the server runs at Debug level.
 
 Run the soak (about 3 hours):
 
