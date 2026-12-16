@@ -217,4 +217,5 @@ def main():
     print("saved", out_path, len(result), "tensors")
 
 
-main()
+if __name__ == "__main__":
+    main()
