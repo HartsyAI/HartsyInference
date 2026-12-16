@@ -112,7 +112,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         }
 
         float[] user = ReadWav24k(input);
-        using HaruDuplexSession session = pipeline.OpenSession(new HaruDuplexOptions { Temperature = 0f, Seed = 1, TopLogits = 5 });
+        using HaruDuplexSession session = pipeline.OpenSession(new HaruDuplexOptions { Temperature = SamplerTemperature(), Seed = SamplerSeed(), TopLogits = 5 });
         int frameSamples = pipeline.FrameSamples;
         float[] prepared = HaruPipeline.PrepareReference(referencePath is { Length: > 0 } ? ReadWav24k(referencePath) : ReadOnlySpan<float>.Empty);
         float[] reply = new float[frames * frameSamples];
@@ -228,6 +228,19 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
             }
         }
         return (loudCount / 10.0, Math.Sqrt(total / Math.Max(1, reply.Length)), peak, first, string.Join(" ", spans));
+    }
+
+    /// <summary>Sampling temperature: <c>HARU122B_TEMPERATURE</c>, else 0 (greedy, so a run repeats exactly).</summary>
+    private static float SamplerTemperature()
+    {
+        return float.TryParse(Environment.GetEnvironmentVariable("HARU122B_TEMPERATURE"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float value) ? value : 0f;
+    }
+
+    /// <summary>Sampler seed: <c>HARU122B_SEED</c>, else 1.</summary>
+    private static int SamplerSeed()
+    {
+        return int.TryParse(Environment.GetEnvironmentVariable("HARU122B_SEED"), out int value) ? value : 1;
     }
 
     /// <summary>The character card: the text of the file named by <c>HARU122B_CARD_FILE</c> (UTF-8), else <c>HARU122B_CARD</c>, else a one-line default.</summary>
