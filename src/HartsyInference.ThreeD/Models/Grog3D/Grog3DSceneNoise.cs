@@ -1,5 +1,5 @@
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Pipelines.Stages;
 

@@ -10,6 +10,7 @@ using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Pipelines.MovieRoll;
 using HartsyInference.Diffusion.Prompting;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;

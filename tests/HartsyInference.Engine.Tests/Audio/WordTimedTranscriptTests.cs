@@ -28,6 +28,33 @@ public sealed class WordTimedTranscriptTests
 
     private static AudioRequest Request(bool words) => new() { Audio = new AudioClip { Data = [] }, WordTimestamps = words, Diarization = !words };
 
+    /// <summary>Whisper's phrase segments before the shared rule were joined as <c>string.Join(" ", trimmed)</c>. The result is the same for Latin and for
+    /// Latin mixed with Japanese; it differs only where two neighbouring pieces are both Japanese or Chinese, which Whisper writes without a space.</summary>
+    [Fact]
+    public void Join_WhisperPhraseTextIsUnchangedExceptBetweenTwoNoSpaceScriptPieces()
+    {
+        static string Legacy(string[] pieces) => string.Join(" ", pieces.Select(p => p.Trim())).Trim();
+        static string Now(string[] pieces) => SttSegment.Join([.. pieces.Select(p => new SttSegment { Text = p, Start = 0, End = 1 })]);
+
+        string[] latin = [" The quick brown fox", " jumps over the lazy dog.", " Then it sleeps. "];
+        string[] mixed = [" 会議は", " Zoom で行います。", " Next item is the budget.", " 予算の件です"];
+        string[] japanese = [" 今日は天気が", " いいですね。", " 散歩に行きましょう"];
+        Assert.Equal(Legacy(latin), Now(latin));
+        Assert.Equal(Legacy(mixed), Now(mixed));
+        Assert.Equal("今日は 天気が いいですね。 散歩に行きましょう".Replace(" ", string.Empty), Now(japanese));
+        Assert.NotEqual(Legacy(japanese), Now(japanese));
+    }
+
+    [Fact]
+    public void Join_PhrasesFollowTheScriptAtTheJoin()
+    {
+        SttSegment Phrase(string text) => new() { Text = text, Start = 0, End = 1 };
+        Assert.Equal("今日は天気がいいですね", SttSegment.Join([Phrase("今日は天気が"), Phrase(" いいですね ")]));
+        Assert.Equal("สวัสดีครับยินดีที่ได้รู้จัก", SttSegment.Join([Phrase("สวัสดีครับ"), Phrase("ยินดีที่ได้รู้จัก")]));
+        Assert.Equal("안녕하세요 반갑습니다", SttSegment.Join([Phrase("안녕하세요"), Phrase("반갑습니다")]));
+        Assert.Equal("Hello world", SttSegment.Join([Phrase("Hello"), Phrase("world")]));
+    }
+
     [Fact]
     public void Join_ConcatenatesWordsAsTheyAre_AndSpacesPhrases()
     {

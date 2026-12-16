@@ -146,6 +146,8 @@ public static class ModelIdentityCatalog
             Audio("whisperstreaming", "whisperstreaming_stt", "Whisper Streaming", "OpenAI", "apache-2.0", "stt"),
             Audio("distilwhisper", "distilwhisper_stt", "Distil-Whisper", "Hugging Face", "mit", "stt"),
             Audio("moonshine", "moonshine_stt", "Moonshine", "Useful Sensors", "mit", "stt"),
+            Audio("coheretranscribe", "coheretranscribe_stt", "Cohere Transcribe 2", "Cohere Labs", "apache-2.0", "stt"),
+            Audio("coheretranscribenano", "coheretranscribenano_stt", "Cohere Transcribe 2 nano", "Cohere Labs", "apache-2.0", "stt"),
             Audio("moonshinestreaming", "moonshinestreaming_stt", "Moonshine Streaming", "Useful Sensors", "mit", "stt"),
             Audio("kyutaistt", "kyutaistt_stt", "Kyutai STT", "Kyutai", "cc-by-4.0", "stt"),
             // Ships inside the YuE2 release, under its license.

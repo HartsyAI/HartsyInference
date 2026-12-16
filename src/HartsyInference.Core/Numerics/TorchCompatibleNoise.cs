@@ -1,14 +1,15 @@
-using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 
-namespace HartsyInference.Diffusion.Utilities;
+namespace HartsyInference.Core.Numerics;
 
 /// <summary>Standard-normal noise that reproduces <c>torch.randn</c> on the CPU after <c>torch.manual_seed</c>. The stream is
 /// the same Mersenne Twister, the same 24-bit uniforms, and the same Box-Muller blocks of 16 (with the final block recomputed
 /// when the count is not a multiple of 16). Values agree with torch to float32 rounding; torch's AVX2 path can differ from
 /// libm in the last bit. Counts from 1 to 15 are refused: torch takes a different serial path below 16 float32 elements
 /// and this port does not implement it. Used where a request's noise must match the PyTorch reference's for the same
-/// seed. Other models keep <see cref="SeedGenerator"/>.</summary>
+/// seed. The one owner of the torch CPU normal stream: diffusion samplers (MovieRoll, MiniMax H3, Duo) and an audio front end that
+/// dithers like a torch feature extractor (Cohere Transcribe) draw from it; the Mersenne Twister is the shared <see cref="MersenneTwister19937"/>.
+/// Other models keep their own seeded generators.</summary>
 public static class TorchCompatibleNoise
 {
     /// <summary>Noise for <paramref name="shape"/> from <paramref name="seed"/>, as <c>torch.randn(shape, dtype=float32)</c>
@@ -32,12 +33,26 @@ public static class TorchCompatibleNoise
         public Tensor Randn(TensorShape shape)
         {
             Tensor noise = new Tensor(shape, DType.F32);
-            Span<float> values = noise.AsSpan<float>();
+            try
+            {
+                Fill(noise.AsSpan<float>());
+            }
+            catch
+            {
+                noise.Dispose();
+                throw;
+            }
+            return noise;
+        }
+
+        /// <summary>Fills <paramref name="values"/> with the next draw of that many elements, as <c>torch.randn(n, generator=g, dtype=float32)</c>.</summary>
+        /// <exception cref="ArgumentOutOfRangeException">The span holds 1 to 15 elements.</exception>
+        public void Fill(Span<float> values)
+        {
             int count = values.Length;
             if (count is > 0 and < 16)
             {
-                noise.Dispose();
-                throw new ArgumentOutOfRangeException(nameof(shape), count,
+                throw new ArgumentOutOfRangeException(nameof(values), count,
                     "torch takes a different serial path below 16 float32 elements and this port does not implement it.");
             }
 
@@ -62,8 +77,6 @@ public static class TorchCompatibleNoise
                 }
                 BoxMullerBlock(tail);
             }
-
-            return noise;
         }
     }
 
