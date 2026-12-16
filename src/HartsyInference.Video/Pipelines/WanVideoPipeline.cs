@@ -72,8 +72,22 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
     private void SwapToExpert(WanVideoTransformer expert)
     {
         if (ReferenceEquals(_loadedExpert, expert)) return;
-        if (_loadedExpert is not null) Backend.FreeWeights(_loadedExpert.EnumerateWeights());
-        Backend.PreloadWeights(expert.EnumerateWeights());
+        if (_loadedExpert is not null)
+        {
+            Backend.FreeWeights(_loadedExpert.EnumerateWeights());
+            // Freed, so nothing is loaded until the next preload succeeds: a failure below must not leave the freed expert named as loaded.
+            _loadedExpert = null;
+        }
+        try
+        {
+            Backend.PreloadWeights(expert.EnumerateWeights());
+        }
+        catch
+        {
+            // A preload that fails part way leaves what it uploaded on the device, and nothing else knows it is there.
+            Backend.FreeWeights(expert.EnumerateWeights());
+            throw;
+        }
         _loadedExpert = expert;
     }
 

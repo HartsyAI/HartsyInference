@@ -51,6 +51,8 @@ runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistill
 License and must not be hosted commercially. `-m flux3` runs FLUX.3 Klein (FLUX Kommunity License: non-commercial, with limited
 commercial use of the outputs) and edits with up to ten `--reference-image` files; `--prompt-upsampler default` first turns a short
 prompt into the full caption the model expects (`hartsy pull flux3-klein-upsampler`, 18.8 GB).
+`-m ideogram4.6-dev` runs Ideogram 4.6 for text-to-image, and for editing with `--reference-image photo.png`. Its weights are gated and
+non-commercial, and serving the model to others needs an agreement with Ideogram.
 
 Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
 subject with a soft alpha channel. There are 20 BiRefNet checkpoints, among them `birefnet-matting`, `birefnet-portrait`,
