@@ -135,6 +135,26 @@ public sealed class Qwen4PassSizeTests
         Assert.Equal(0, model.RetriedPasses);
     }
 
+    /// <summary>A rollback that itself fails (a device copy after the out-of-memory error) leaves the state faulted, so the next turn replaces
+    /// it instead of building on a half-advanced state.</summary>
+    [Fact]
+    public void Cpu_ARollBackThatThrows_LeavesTheStateFaulted()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4Model model = Load(cpu, "tiny_ple");
+        int[] ids = Ids(model, 64);
+        model.LayerHookForTest = (layer, rows) =>
+        {
+            if (layer == 2 && rows == 64) throw new OutOfVramException(1L << 30, 0, 0);
+        };
+        model.FailNextRollBackForTest = true;
+        using Qwen4DecodeState st = model.NewState();
+        Assert.Throws<OutOfVramException>(() => model.Advance(st, ids, null));
+        model.LayerHookForTest = null;
+        Assert.True(st.Faulted);
+        Assert.Equal(0, model.RetriedPasses);
+    }
+
     [Theory]
     [InlineData(0L, 2048)]                              // a device that reports nothing: the full pass
     [InlineData(1600L * MiB, 2048)]                     // room for 2,048 rows of 512 KiB and the headroom

@@ -1053,12 +1053,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         catch (OutOfVramException ex) when (mark is not null)
         {
-            st.Faulted = false;
-            if (!TryRollBack(st, mark))
-            {
-                st.Faulted = true;
-                throw;
-            }
+            if (!RollBackAfterOutOfMemory(st, mark)) throw;
             RetriedPasses++;
             Logs.Warning($"[Qwen4] A {ids.Length}-row pass ran out of device memory ({ex.Message}); it runs again as "
                 + "two halves from the state before it.");
@@ -1080,6 +1075,34 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             mark?.Dispose();
         }
     }
+
+    /// <summary>Takes a state that a failed pass left half advanced (and faulted) back to <paramref name="mark"/> for a retry. False, with the
+    /// state faulted, when it cannot go back; a rollback that throws (a copy that fails on the device that just ran out of memory) leaves the
+    /// state faulted too, so the caller replaces it rather than continue on it.</summary>
+    private bool RollBackAfterOutOfMemory(Qwen4DecodeState st, StateMark mark)
+    {
+        st.Faulted = false;
+        bool back;
+        try
+        {
+            if (FailNextRollBackForTest)
+            {
+                FailNextRollBackForTest = false;
+                throw new OutOfVramException("A rollback copy failed for the test.");
+            }
+            back = TryRollBack(st, mark);
+        }
+        catch
+        {
+            st.Faulted = true;
+            throw;
+        }
+        if (!back) st.Faulted = true;
+        return back;
+    }
+
+    /// <summary>Test hook: the next rollback after an out-of-memory pass throws, as a device copy that fails would.</summary>
+    internal bool FailNextRollBackForTest { get; set; }
 
     /// <summary>Whether a pass that runs out of device memory is retried (<see cref="AdvancePassRetrying"/>): when a layer runs on a device.
     /// A placement of CPU stages only never takes the pre-pass mark; tests turn it on there.</summary>
