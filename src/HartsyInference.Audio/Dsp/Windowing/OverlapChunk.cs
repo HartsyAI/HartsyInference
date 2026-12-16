@@ -24,13 +24,22 @@ public readonly record struct OverlapChunk(int Start, int End, int KeepFrom, int
         return plan;
     }
 
-    /// <summary>First frame of every chunk. The last chunk is moved back so that it is full too; a sequence no longer than one chunk is
-    /// one chunk.</summary>
-    public static int[] Starts(int frames, int chunk, int overlap)
+    /// <summary>First frame of every chunk. A sequence no longer than one chunk is one chunk.</summary>
+    /// <param name="fullLast">Moves the last chunk back so that it is full too. Without it every chunk shares exactly
+    /// <paramref name="overlap"/> with the one before, and the last is as long as what is left.</param>
+    public static int[] Starts(int frames, int chunk, int overlap, bool fullLast = true)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(overlap);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(overlap, chunk);
-        return StartsByStep(frames, chunk, chunk - overlap);
+        if (fullLast)
+        {
+            return StartsByStep(frames, chunk, chunk - overlap);
+        }
+
+        int step = chunk - overlap;
+        int[] plain = new int[(Math.Max(0, frames - chunk) + step - 1) / step + 1];
+        for (int i = 0; i < plain.Length; i++) plain[i] = i * step;
+        return plain;
     }
 
     /// <summary>How many chunks <see cref="StartsByStep"/> gives, in <see langword="long"/> so that a tiny step over a long sequence can be refused before the

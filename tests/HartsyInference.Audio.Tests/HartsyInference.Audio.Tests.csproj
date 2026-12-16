@@ -31,6 +31,10 @@
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
     <!-- The emitted forwarder the Qwen3-ASR precision tests use to round a Linear's input as a CUDA BF16 GEMM does. -->
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
+    <!-- A tiny hand-built .tflite for the MusicCoCa loader's layout checks. -->
+    <Compile Include="..\HartsyInference.ModelAssets.Tests\Tflite\TinyFlatBufferWriter.cs" Link="Shared\Tflite\TinyFlatBufferWriter.cs" />
+    <Compile Include="..\HartsyInference.ModelAssets.Tests\Tflite\TinyTfliteModel.cs" Link="Shared\Tflite\TinyTfliteModel.cs" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\Shared\TinyUniversalBrainCheckpoint.cs" Link="Shared\TinyUniversalBrainCheckpoint.cs" />

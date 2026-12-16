@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.UniversalBrain;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -48,6 +49,28 @@ public sealed class UniversalBrainTinyParityTests(ITestOutputHelper output)
     {
         using CudaBackend backend = GpuDevices.OpenCuda();
         CompareWithUpstream(backend, 2e-3, encodeTwice: true);
+    }
+
+    /// <summary>The CUDA stages again with plain F32 arithmetic: inside <see cref="ExactGemmScope"/> (matrix multiplies and attention without TF32) and with the audio 1-D convolution off
+    /// cuDNN (<see cref="EngineKnobs.AudioConvCudnn"/>), whose TF32 route <see cref="ExactGemmScope"/> does not reach: the patch CNN is a 1-D convolution. Shows whether the CUDA numbers of
+    /// the test above come from TF32.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void EveryStage_OnCudaWithPlainF32_MatchTheUpstreamModules()
+    {
+        // The backend reads numerics.audioConvCudnn once, when it is built, and the knob is process-wide: set it first and restore it after. A CUDA backend another test
+        // opens while it is off just takes the direct convolution kernel, which is the more exact one.
+        KnobStore.Set(EngineKnobs.AudioConvCudnn, false);
+        try
+        {
+            using CudaBackend backend = GpuDevices.OpenCuda();
+            using ExactGemmScope exact = new(backend);
+            CompareWithUpstream(backend, 1e-5, encodeTwice: false);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.AudioConvCudnn);
+        }
     }
 
     private void CompareWithUpstream(IBackend backend, double bound, bool encodeTwice)

@@ -185,8 +185,8 @@ container and `AudioLmQuant` picks a placed `q4_k`/`q8_0` file over the dense on
 yet and nothing is quantized at load. **Not yet real-weight verified** — the int8 path is pinned by synthetic cases
 and by the published header, and still needs a song rendered against the BF16 baseline.
 
-**LoRA is not wired.** A LoRA reaches YuE2's runner cache key but no merge runs, so the request logs a warning and
-generates the base model's song. The intended mapping when the shared merge lands is the AR stack as the text-encoder
+**LoRA is not wired.** No merge runs for YuE2, so a request carrying a LoRA is refused by name before the model loads
+(`NotSupportedException`, HTTP 501) instead of rendering the base model's song. The intended mapping when the shared merge lands is the AR stack as the text-encoder
 target and the acoustic stack as the transformer target.
 
 **Duration is a context budget.** At 25 tokens a second the 24,576-token context holds about 980 seconds minus

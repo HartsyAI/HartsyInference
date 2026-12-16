@@ -36,6 +36,7 @@ git preserves removed history.
 | Kim_Vocal_2 vocal separator (UVR MDX-Net): pins, graph, pipeline constants, licence status, engine surface | [Research/KIM_VOCAL2_SEPARATOR.md](Research/KIM_VOCAL2_SEPARATOR.md) |
 | Inworld Voice Isolator (48 kHz speech isolation, offline and realtime): pins, hashes, licence, network, stream semantics, engine surface | [Research/VOICE_ISOLATOR_ARCHITECTURE.md](Research/VOICE_ISOLATOR_ARCHITECTURE.md) |
 | Pixal3D: source spike, TRELLIS.2 reuse map, projection conditioning, NAF, licence, weights inventory | [Research/PIXAL3D_ARCHITECTURE.md](Research/PIXAL3D_ARCHITECTURE.md) |
+| Grog3D: source spike, pins, licence, shared assets, VGGT-Omega and point-conditioning map, reference strategy | [Research/GROG3D_ARCHITECTURE.md](Research/GROG3D_ARCHITECTURE.md) |
 | Hunyuan3D-Omni (control encoder on the 2.1 shape model): pins, weights, licence, reuse map | [Research/HUNYUAN3D_OMNI_ARCHITECTURE.md](Research/HUNYUAN3D_OMNI_ARCHITECTURE.md) |
 | 3D weights inventory: which files are linked, repacked and self-hosted, with the licence terms that bind a host | [Research/WEIGHTS_HOSTING_3D.md](Research/WEIGHTS_HOSTING_3D.md) |
 | Hosting the repacked 3D weights: the upload set with hashes, the licence files, the checks and the steps | [../tools/WeightsMirror/README.md](../tools/WeightsMirror/README.md) |
