@@ -12,7 +12,10 @@ released code needs a GPU and half precision (the Docker image `hartsy-ref:grog3
   * one check in `trellis2_lite/modules/attention.py`, `if q.dtype not in (torch.float16, torch.bfloat16): raise`, which refuses float32. The script copies
     `trellis2_lite` to a temporary folder and deletes that check there; nothing else is changed.
 
-  python -I grog3d_flow_reference.py tiny <grog3d clone> <out.safetensors> [seed]
+  python -I grog3d_flow_reference.py tiny <grog3d clone> <out.safetensors> [seed [<out.pt>]]
+
+With `<out.pt>` it also saves the dense flow's whole state dict with torch.save (the `.pt` layout the release flows ship in: a plain dict, the complex64 `rope_phases` buffer
+included), which is the fixture `Grog3D/Fixtures/grog3d_flow_tiny.pt` of the loader tests; seed 7 gives the tensors of the committed fixtures (their order in the file may differ).
 
 `tiny` builds the dense (SS) flow and the sparse (SLat) flow, the latter once as the geometry DiT and once as the texture DiT with `concat_cond`, at a small width and
 depth with random weights (a unit-test fixture: the weights are saved under the checkpoint's key names, `ss.`, `geo.` and `tex.` prefixed, next to the inputs and the
@@ -164,6 +167,7 @@ def run_flow(kind, model, x, t, concat, inputs):
 def main():
     mode, clone, out_path, *rest = sys.argv[1:]
     seed = int(rest[0]) if rest else 7
+    pt_path = rest[1] if len(rest) > 1 else None
     install_flash_attn()
     install_xformers()
     prepare_upstream(clone)
@@ -185,6 +189,9 @@ def main():
     t = torch.tensor([420.0])
     velocity, context, state = run_flow("ss", ss, x, t, None, inputs)
     residual = ss.point_conditioning.residual(state[None], 0)
+    if pt_path:
+        torch.save(ss.state_dict(), pt_path)
+        print("saved", pt_path)
     sd = {k: v for k, v in ss.state_dict().items() if "rope_phases" not in k}
     result.update({f"ss.w.{k}": v for k, v in sd.items()})
     result.update({"ss.in.x": x, "ss.in.t": t, "ss.in.cond": inputs[0][0], "ss.in.camera_tokens": inputs[2][0], "ss.in.points": inputs[3],

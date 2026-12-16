@@ -36,25 +36,14 @@ public sealed class Trellis2StructureStage : ITrellis2StructureStage, IDisposabl
         IBackend backend, Tensor cond, Tensor negCond, int seed, FlowSamplerParams parameters, int outputResolution, Action<int>? onStep)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        using Trellis2FlowWeights weights = Trellis2FlowWeights.Load(_flowPath);
-        using Trellis2SparseStructureFlow flow = new(weights);
-        int r = flow.Config.Resolution;
-        using Tensor noise = SeedGenerator.CreateNoise(new TensorShape([1L, flow.Config.InChannels, r, r, r]), seed);
-        Tensor latent;
-        backend.PreloadWeights(flow.EnumerateWeights());
-        try
-        {
-            latent = RectifiedFlowSampler.Sample(
-                backend, noise, parameters, (x, tModel, conditional) => flow.Forward(backend, x, tModel, conditional ? cond : negCond), onStep);
-        }
-        finally
-        {
-            backend.Sync();
-            backend.FreeWeights(flow.EnumerateWeights());
-        }
-
-        using (latent)
-            return _decoder.Decode(backend, latent, outputResolution);
+        using Tensor latent = Trellis2StructureFlowRunner.SampleLatent(
+            backend,
+            () => Trellis2FlowWeights.Load(_flowPath),
+            _ => ((flow, x, tModel, conditional) => flow.Forward(backend, x, tModel, conditional ? cond : negCond), null),
+            config => SeedGenerator.CreateNoise(Trellis2StructureFlowRunner.NoiseShape(config), seed),
+            parameters,
+            onStep);
+        return _decoder.Decode(backend, latent, outputResolution);
     }
 
     public void Dispose() => _decoder.Dispose();
