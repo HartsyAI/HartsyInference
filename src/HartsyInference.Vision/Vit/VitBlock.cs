@@ -103,8 +103,16 @@ public sealed class VitBlock : IDisposable
         using Tensor mlp = new(tokens.Shape, DType.F32);
         backend.Linear(mlp, hidden, _fc2Weight, _fc2Bias);
         Tensor output = new(tokens.Shape, DType.F32);
-        backend.Add(output, afterAttention, mlp);
-        return output;
+        try
+        {
+            backend.Add(output, afterAttention, mlp);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     private void Activate(IBackend backend, Tensor hidden)
@@ -186,20 +194,28 @@ public sealed class VitBlock : IDisposable
             }
 
             Tensor projected = new(new TensorShape(1, gridH * gridW, d), DType.F32);
-            if (windowed)
+            try
             {
-                Tensor restored = new(new TensorShape(gridH * gridW, d), DType.F32);
-                backend.GatherRows(restored, attended, restore!);
-                using Tensor restoredIn = restored.IntoShape(new TensorShape(1, gridH * gridW, d));
-                backend.Linear(projected, restoredIn, _projWeight, _projBias);
-            }
-            else
-            {
-                using Tensor attendedIn = attended.IntoShape(new TensorShape(1, gridH * gridW, d));
-                backend.Linear(projected, attendedIn, _projWeight, _projBias);
-            }
+                if (windowed)
+                {
+                    Tensor restored = new(new TensorShape(gridH * gridW, d), DType.F32);
+                    backend.GatherRows(restored, attended, restore!);
+                    using Tensor restoredIn = restored.IntoShape(new TensorShape(1, gridH * gridW, d));
+                    backend.Linear(projected, restoredIn, _projWeight, _projBias);
+                }
+                else
+                {
+                    using Tensor attendedIn = attended.IntoShape(new TensorShape(1, gridH * gridW, d));
+                    backend.Linear(projected, attendedIn, _projWeight, _projBias);
+                }
 
-            return projected;
+    return projected;
+            }
+            catch
+            {
+                projected.Dispose();
+                throw;
+            }
         }
         finally
         {

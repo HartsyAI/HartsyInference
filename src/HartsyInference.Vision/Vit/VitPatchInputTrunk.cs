@@ -4,29 +4,6 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Vision.Vit;
 
-/// <summary>Shape of a CLIP-style vision transformer that is fed patch embeddings instead of pixels.</summary>
-/// <param name="Dim">Width.</param>
-/// <param name="Layers">Number of blocks.</param>
-/// <param name="Heads">Attention heads.</param>
-/// <param name="MlpHidden">MLP inner width.</param>
-/// <param name="NormEps">LayerNorm epsilon of the blocks and the pre-norm.</param>
-/// <param name="Activation">MLP activation (CLIP uses <see cref="VitActivation.QuickGelu"/>).</param>
-public sealed record VitPatchInputConfig(int Dim, int Layers, int Heads, int MlpHidden, float NormEps, VitActivation Activation);
-
-/// <summary>Checkpoint key names of a <see cref="VitPatchInputTrunk"/>, relative to the trunk prefix.</summary>
-/// <param name="ClassEmbedding">Class token.</param>
-/// <param name="PositionEmbedding">Position table, one row for the class token and one per patch.</param>
-/// <param name="PreNorm">LayerNorm before the blocks, without the <c>.weight</c>/<c>.bias</c> suffix.</param>
-/// <param name="Layers">Prefix of the blocks (<c>{Layers}.N.</c>).</param>
-/// <param name="Block">Names inside a block.</param>
-public sealed record VitPatchInputKeys(string ClassEmbedding, string PositionEmbedding, string PreNorm, string Layers, VitBlockKeys Block)
-{
-    /// <summary>OpenAI CLIP / Hugging Face naming with a fused qkv: <c>embeddings.class_embedding</c>, <c>embeddings.position_embedding.weight</c>,
-    /// <c>pre_layrnorm</c> (the spelling the checkpoints use), <c>transformer.layers</c>.</summary>
-    public static VitPatchInputKeys Clip { get; } = new("embeddings.class_embedding", "embeddings.position_embedding.weight", "pre_layrnorm",
-        "transformer.layers", VitBlockKeys.ClipFused);
-}
-
 /// <summary>A CLIP-style vision transformer whose patch embeddings come from outside (DeepEncoder feeds it SAM features): a class token is
 /// prepended, learned positions are added (the patch part resampled to the input grid), a pre-LayerNorm runs, then the blocks. There is no
 /// post-norm and no projection; the result is every token's final hidden state.</summary>
@@ -37,6 +14,7 @@ public sealed class VitPatchInputTrunk : IDisposable
     private readonly List<Tensor> _owned = [];
     private readonly VitBlock[] _blocks;
     private readonly Tensor _classEmbedding, _classPosition, _patchPositions, _preNormWeight, _preNormBias;
+    private readonly Tensor _classView, _classPositionView, _patchPositionsView;   // final-shape views, made once: an op reads them as they are
     private readonly int _positionGrid;
 
     /// <summary>Reads the trunk's tensors, checking every shape.</summary>
@@ -64,6 +42,9 @@ public sealed class VitPatchInputTrunk : IDisposable
             _positionGrid = grid;
             _classPosition = positions.SliceRows(0, 1);
             _patchPositions = positions.SliceRows(1, rows);
+            _classView = _classEmbedding.Reshape(new TensorShape(1, 1, d));
+            _classPositionView = _classPosition.Reshape(new TensorShape(1, 1, d));
+            _patchPositionsView = _patchPositions.Reshape(new TensorShape(1, rows, d));
             _preNormWeight = F(keys.PreNorm + ".weight", d);
             _preNormBias = F(keys.PreNorm + ".bias", d);
             VitBlockConfig block = new(d, config.Heads, config.MlpHidden, config.NormEps, config.Activation);
@@ -82,7 +63,7 @@ public sealed class VitPatchInputTrunk : IDisposable
     /// <summary>Every weight a forward reads, for a caller that preloads them or frees their device copies. The position tables are listed as the
     /// slices the ops read; a position grid resized for another input is made per call and is not a weight.</summary>
     public IEnumerable<Tensor> EnumerateWeights() =>
-        [_classEmbedding, _classPosition, _patchPositions, _preNormWeight, _preNormBias, .. _blocks.SelectMany(static b => b.EnumerateWeights())];
+        [_classView, _classPositionView, _patchPositionsView, _preNormWeight, _preNormBias, .. _blocks.SelectMany(static b => b.EnumerateWeights())];
 
     /// <summary>Runs the trunk.</summary>
     /// <param name="backend">Backend that runs the ops.</param>
@@ -98,26 +79,30 @@ public sealed class VitPatchInputTrunk : IDisposable
         if (patches.DType != DType.F32 || patches.Shape.Rank != 3 || patches.Shape[0] != 1 || patches.Shape[2] != d || (long)grid * grid != n)
             throw new ArgumentException($"Patch input must be F32 [1, g·g, {d}]; got {patches.DType} {patches.Shape}.", nameof(patches));
 
-        Tensor positions = VitPositionEmbedding.Resize(_patchPositions, _positionGrid, grid, d, out bool ownsPositions);
         Tensor sequence = new(new TensorShape(1, n + 1, d), DType.F32);
+        Tensor? current = null;
         try
         {
-            using Tensor classToken = new(new TensorShape(1, 1, d), DType.F32);
-            backend.Add(classToken, _classEmbedding.Reshape(new TensorShape(1, 1, d)), _classPosition.Reshape(new TensorShape(1, 1, d)));
-            using Tensor patchTokens = new(patches.Shape, DType.F32);
-            backend.Add(patchTokens, patches, positions.Reshape(patches.Shape));
-            backend.Concat(sequence, [classToken, patchTokens], 1);
-        }
-        finally
-        {
-            if (ownsPositions) positions.Dispose();
-        }
+            using (Tensor classToken = new(new TensorShape(1, 1, d), DType.F32))
+            using (Tensor patchTokens = new(patches.Shape, DType.F32))
+            {
+                backend.Add(classToken, _classView, _classPositionView);
+                if (grid == _positionGrid)
+                {
+                    backend.Add(patchTokens, patches, _patchPositionsView);
+                }
+                else
+                {
+                    using Tensor resized = VitPositionEmbedding.Resize(_patchPositions, _positionGrid, grid, d, out _);
+                    using Tensor resizedTokens = resized.IntoShape(patches.Shape);
+                    backend.Add(patchTokens, patches, resizedTokens);
+                }
 
-        Tensor current = new(sequence.Shape, DType.F32);
-        try
-        {
+                backend.Concat(sequence, [classToken, patchTokens], 1);
+            }
+
+            current = new Tensor(sequence.Shape, DType.F32);
             backend.LayerNorm(current, sequence, _preNormWeight, _preNormBias, _config.NormEps);
-            sequence.Dispose();
             foreach (VitBlock block in _blocks)
             {
                 Tensor next = block.Forward(backend, current, 1, (int)n + 1);
@@ -125,12 +110,14 @@ public sealed class VitPatchInputTrunk : IDisposable
                 current = next;
             }
 
-            return current;
+            Tensor result = current;
+            current = null;
+            return result;
         }
-        catch
+        finally
         {
-            current.Dispose();
-            throw;
+            sequence.Dispose();
+            current?.Dispose();
         }
     }
 
