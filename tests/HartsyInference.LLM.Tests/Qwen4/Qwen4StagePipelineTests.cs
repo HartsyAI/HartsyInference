@@ -90,6 +90,37 @@ public sealed class Qwen4StagePipelineTests
         }
     }
 
+    /// <summary>An out-of-memory failure inside a second-stage layer of pass 1: the state goes back to the start of the call and the call runs
+    /// again as serial passes of half the rows: the rows of a serial call capped at that many rows. (A one-row pass on a CPU stage takes the
+    /// host n-gram layer, so the reference runs the same passes rather than the original ones.)</summary>
+    [Fact]
+    public void TwoCpuStages_AnOutOfMemoryPass_RunsTheCallAgainSerially()
+    {
+        using IBackend first = new CpuBackend();
+        using IBackend second = new CpuBackend();
+        (Qwen4Model model, int[] ids, int prompt) = Load("tiny_ple", first, second);
+        using (model)
+        {
+            int passes = (prompt + 6) / 7, size = (prompt + passes - 1) / passes;
+            model.MaxPassRows = Math.Max(1, size / 2);
+            (float[] serial, _) = Run(model, ids, prompt, pipeline: false);
+            model.MaxPassRows = 7;
+            model.RetryOutOfMemoryPasses = true;
+            int secondStageLayer = model.Config.NumLayers / 2 + 1, entered = 0;
+            model.LayerHookForTest = (layer, rows) =>
+            {
+                if (layer == secondStageLayer && rows == 7 && Interlocked.Increment(ref entered) == 2)
+                    throw new HartsyInference.Core.Exceptions.OutOfVramException(1L << 30, 0, 0);
+            };
+            long pipelinedBefore = model.PipelinedPasses;
+            (float[] retried, _) = Run(model, ids, prompt, pipeline: true);
+            model.LayerHookForTest = null;
+            Assert.Equal(1, model.RetriedPasses);
+            Assert.True(model.PipelinedPasses > pipelinedBefore);
+            Assert.Equal(serial, retried);
+        }
+    }
+
     /// <summary>A cancel during pass 1 on the second stage: the call stops at the next pass boundary with a cancellation, the state is
     /// faulted, and a new state on the same model gives the serial rows bit for bit. A cancel before the first pass changes nothing.</summary>
     [Fact]

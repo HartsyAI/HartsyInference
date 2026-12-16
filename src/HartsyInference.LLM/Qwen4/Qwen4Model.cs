@@ -823,7 +823,29 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
         // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
         if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
-            return AdvancePipelined(st, ids, size, boundary, cancel);
+        {
+            // The first stage runs a pass ahead, so no pass boundary is common to both stages: a retry goes back to the start of the call.
+            StateMark? callMark = RetryMark(st, ids.Length, streams);
+            try
+            {
+                return AdvancePipelined(st, ids, size, boundary, cancel);
+            }
+            catch (OutOfVramException ex) when (callMark is not null)
+            {
+                if (!RollBackAfterOutOfMemory(st, callMark)) throw;
+                RetriedPasses++;
+                // Even passes of at most half the rows, as a call capped at that many rows would run them.
+                rows = Math.Max(1, size / 2);
+                passes = (ids.Length + rows - 1) / rows;
+                size = (ids.Length + passes - 1) / passes;
+                Logs.Warning($"[Qwen4] A pipelined {ids.Length}-row prefill ran out of device memory ({ex.Message}); it runs again from the "
+                    + $"state before it as {passes} serial passes of up to {size} rows.");
+            }
+            finally
+            {
+                callMark?.Dispose();
+            }
+        }
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -895,7 +917,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
     /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit when both take the same
     /// routes (a grouped expert call declined for room can differ). The hand-off is the stream read back from the first stage, as at any
-    /// stage boundary. A pass is not retried on an out-of-memory failure here: the first stage has already run ahead.</summary>
+    /// stage boundary. A pass is not retried here, since the first stage has already run ahead: <see cref="Advance"/> takes the state back
+    /// to the start of the call and runs it again as serial passes of half the rows.</summary>
     private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary, CancellationToken cancel)
     {
         float[] hidden = new float[checked(ids.Length * _d)];
@@ -978,7 +1001,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
     public const int DevicePassRows = 2048;
 
-    /// <summary>Passes that ran out of device memory and ran again as two halves (<see cref="AdvancePassRetrying"/>).</summary>
+    /// <summary>Passes that ran out of device memory and ran again as two halves (<see cref="AdvancePassRetrying"/>), and calls of pipelined
+    /// passes that ran again serially (<see cref="Advance"/>).</summary>
     internal long RetriedPasses { get; private set; }
 
     /// <summary>Rows a pass must have for <see cref="AdvancePassRetrying"/> to take a mark before it and retry it as two halves.</summary>
