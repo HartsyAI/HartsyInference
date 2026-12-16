@@ -14,7 +14,7 @@ using HartsyInference.ModelAssets.Checkpoints;
 namespace HartsyInference.Engine.Audio;
 
 /// <summary>ACE Music V1 Flash: a description and lyrics to a full song, 48 kHz stereo, up to ten minutes. Another architecture than <see cref="AceStepMusicModel">ACE-Step</see>: a looped
-/// Qwen3.5 language model writes a plan, a score and 25 music tokens a second, and a Qwen3.5 flow stage and a spectral decoder render them.</summary>
+/// Qwen3.5 language model writes a plan, a score if asked, and 25 music tokens a second, and a Qwen3.5 flow stage and a spectral decoder render them.</summary>
 /// <remarks>The weights are ComfyUI's INT8 ConvRot file, which holds every stage and both tokenizers. A path to a folder with the original release (<c>lm/</c>, <c>dit/</c>,
 /// <c>decoder/</c>) loads that in BF16. Licence: ACE Music v1 Flash Community License; a service whose main purpose is making music from users' prompts needs a separate one.</remarks>
 internal static class AceFlashMusicModel
@@ -131,7 +131,7 @@ internal static class AceFlashMusicModel
         bool score = string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
         Refuse(!score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("off", StringComparison.OrdinalIgnoreCase), "that score mode",
             "use full or off");
-        Refuse(!string.IsNullOrWhiteSpace(request.NegativePrompt) || !string.IsNullOrWhiteSpace(request.LmNegativePrompt), "negative prompts", "remove it");
+        Refuse(!string.IsNullOrWhiteSpace(request.NegativePrompt) || !string.IsNullOrWhiteSpace(request.LmNegativePrompt), "negative prompts", "remove them");
         AceFlashSampling plan = AceFlashSampling.Plan, music = AceFlashSampling.Music;
         return new AceFlashSongRequest
         {

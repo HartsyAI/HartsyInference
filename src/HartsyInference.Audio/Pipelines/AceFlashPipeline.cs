@@ -11,7 +11,7 @@ namespace HartsyInference.Audio.Pipelines;
 /// <param name="Song">The plan, the score and the music tokens behind the audio.</param>
 public sealed record AceFlashResult(float[] Left, float[] Right, AceFlashSong Song);
 
-/// <summary>ACE Music V1 Flash from a description and lyrics to 48 kHz stereo: the language model writes a plan, a score and music tokens,
+/// <summary>ACE Music V1 Flash from a description and lyrics to 48 kHz stereo: the language model writes a plan, a score if asked, and music tokens,
 /// the flow stage turns them into audio latents and the decoder into samples. The stages take turns on the device, so the card needs room for
 /// the largest one, not for all of them.</summary>
 /// <remarks>The pipeline owns the models and the disposables it is given; the weights come from a checkpoint that stays open.</remarks>
