@@ -93,6 +93,7 @@ checkpoint as `modelspec.prompt_*` header keys. See the
 [recipe contract](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/RECIPE_CONTRACT.md).
 
 Video supports preflight at POST /v1/native/video/plan and SSE generation at POST /v1/native/video/stream.
+Music supports SSE generation at POST /v1/native/music/stream (stage progress, then the finished WAV); the CLI shows the same progress and takes `--wav-format pcm16|pcm24|float32`.
 Plans govern compatibility, artifacts, defaults, and release gates before loading weights. H3 expansion
 features remain subject to their individual
 [release gates](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#minimax-h3).

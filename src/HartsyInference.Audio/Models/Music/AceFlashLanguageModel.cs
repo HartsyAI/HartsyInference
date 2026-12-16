@@ -8,13 +8,14 @@ using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Audio.Models.Music;
 
-/// <summary>The language model of ACE Music V1 Flash: the Qwen3.5-2B text trunk with layers 8 to 15 run twice behind a learned boundary. It writes a song's plan and then its
-/// music tokens.</summary>
-/// <remarks><para>Both stages start from a fresh state and read their whole prefix, as upstream's portable runtime does. The weights stay the caller's and must outlive the
-/// model.</para>
-/// <para>Follows github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0). The weights are licensed separately: ACE Music v1
-/// Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved. A product that uses them must show
-/// "ACE Music" linked to https://acemusic.ai, and a service whose main purpose is making music from its users' prompts needs a separate licence.</para></remarks>
+/// <summary>The language model of ACE Music V1 Flash: the Qwen3.5-2B text trunk with layers 8 to 15 run twice behind a learned boundary. It writes a
+/// song's plan, its score and then its music tokens.</summary>
+/// <remarks><para>Every stage starts from a fresh state and reads its whole prefix, as upstream's portable runtime does. The weights stay the
+/// caller's and must outlive the model.</para>
+/// <para>Follows github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0). The weights are licensed
+/// separately: ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights
+/// Reserved. A product that uses them must show "ACE Music" linked to https://acemusic.ai, and a service whose main purpose is making music from its
+/// users' prompts needs a separate licence.</para></remarks>
 public sealed partial class AceFlashLanguageModel : IDisposable
 {
     /// <summary>The repeated block of the released checkpoint.</summary>

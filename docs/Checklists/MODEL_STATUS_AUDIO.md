@@ -160,6 +160,10 @@ See [ROADMAP.md](ROADMAP.md) for cross-cutting infra (multi-GPU, kernel perf, qu
 | **Voice session: Whisper turns** | ✅ per endpointed utterance | Silero-closed segments (700 ms of silence, 15 s cut) go to an `ITranscriberLease` in English. CPU, Whisper tiny through the whole session: JFK content-word recall 100 %, 91 % after the gateway's 16k → 8k → 16k path. RTX 3060, Whisper small.en in the session: 89-156 ms per utterance, JFK 11/11. |
 | **Voice session: RNNoise + Silero front-end** | ✅ gate met at int8 | Silero alone 0.57 ms per 20 ms frame on the audio thread. `Denoise` now defaults **true** and loads RNNoise at `RnnoisePrecision.Int8` (the voice front end only — the wake stack's own loader stays Float); a missing int8 table fails the load loudly, never a passthrough. Redefined gate, quiet spinning 20 ms cadence: p50 1.07-1.08 ms, p99 1.20-1.59 ms (gate p50 ≤ 3, p99 ≤ 5 ms, **met**); 4 streaming threads p99 3.56-4.25 ms, none late. RNNoise adds 640 samples (40 ms) of algorithmic delay ahead of both endpointing and barge-in detection. |
 
+### Music runs: progress, streaming, WAV format
+
+Every music family reports its stages as `StepPreview` ticks (stage name, stage i/n, step/total, overall fraction). `POST /v1/native/music/stream` sends them as SSE `progress` events and ends with a `complete` event shaped like the `/v1/native/music` reply; a bad request gets an ordinary 400/501 before the stream starts. `/music`, `/stream`, `/score` and `/budget` use the long-running queue. A short speech job still waits for a running song, because `AudioRuntime` runs one audio job at a time. The CLI prints a live stage line, writes the ABC score next to the WAV as `<name>.abc`, and takes `--wav-format pcm16|pcm24|float32` (the request field is `wavFormat`; the default is 16-bit PCM).
+
 ### YuE2
 
 Lyrics + style tags → an editable ABC score → up to fifteen minutes of 48 kHz stereo. A Qwen3-geometry 3B AR LM plans
@@ -179,8 +183,8 @@ container and `AudioLmQuant` picks a placed `q4_k`/`q8_0` file over the dense on
 yet and nothing is quantized at load. **Not yet real-weight verified** — the int8 path is pinned by synthetic cases
 and by the published header, and still needs a song rendered against the BF16 baseline.
 
-**LoRA is not wired.** A LoRA reaches YuE2's runner cache key but no merge runs, so the request logs a warning and
-generates the base model's song. The intended mapping when the shared merge lands is the AR stack as the text-encoder
+**LoRA is not wired.** No merge runs for YuE2, so a request carrying a LoRA is refused by name before the model loads
+(`NotSupportedException`, HTTP 501) instead of rendering the base model's song. The intended mapping when the shared merge lands is the AR stack as the text-encoder
 target and the acoustic stack as the transformer target.
 
 **Duration is a context budget.** At 25 tokens a second the 24,576-token context holds about 980 seconds minus

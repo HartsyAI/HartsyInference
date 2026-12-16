@@ -17,7 +17,7 @@ namespace HartsyInference.Audio.Tests.AceFlash;
 [Trait("Category", "Integration")]
 public sealed class AceFlashDecoderRealTests(ITestOutputHelper output)
 {
-    private static string Setting(string name) => Environment.GetEnvironmentVariable(name)!;
+    private static string Setting(string name) => RealWeightsFactAttribute.Resource(name);
 
     [CudaRealWeightsFact("ACE_FLASH_DECODER_REFERENCE", "ACE_FLASH_RELEASE")]
     public void ReleasedWeights_OnCuda_GiveUpstreamsSamples() =>

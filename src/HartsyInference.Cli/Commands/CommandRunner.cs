@@ -30,6 +30,8 @@ public static class CommandRunner
             : new InferenceEngine(backendSelector);
         try
         {
+            // Before the fetch: a request the model cannot run must not cost a download.
+            GenerationDispatch.Validate(engine, spec, prompt, parameters);
             using AcquiredModel acquired = ModelAcquisition.EnsurePresent(spec);
             spec = acquired.Spec;
 
@@ -50,6 +52,12 @@ public static class CommandRunner
             string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: outputDir is not null);
             if (saved is not null)
                 AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape(saved)}[/]");
+            if (saved is not null && artifact.Kind == ArtifactKind.Audio)
+            {
+                string stem = Path.Combine(Path.GetDirectoryName(saved)!, Path.GetFileNameWithoutExtension(saved));
+                foreach ((string suffix, _) in artifact.Companions)
+                    AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape($"{stem}.{suffix}")}[/]");
+            }
 
             return 0;
         }

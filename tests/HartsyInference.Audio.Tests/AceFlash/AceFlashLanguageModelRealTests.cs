@@ -20,7 +20,7 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
 {
     private const string TokenizerKey = "text_encoders.ace_lm_tokenizer_json";
 
-    private static string Env(string name) => Environment.GetEnvironmentVariable(name)!;
+    private static string Env(string name) => RealWeightsFactAttribute.Resource(name);
 
     [RealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
     public void Tokenizer_GivesUpstreamsIds()
@@ -34,6 +34,31 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
             Assert.Equal(text, loaded.Model.Decode(ids));
         }
     }
+
+    /// <summary>The prompts around the score have upstream's ids.</summary>
+    [RealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
+    public void ScorePrompts_GiveUpstreamsIds()
+    {
+        using Loaded loaded = Loaded.Release(Env("ACE_FLASH_RELEASE"), backend: null);
+        JsonElement song = JsonDocument.Parse(File.ReadAllText(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "score.json"))).RootElement;
+        string Text(string name) => song.GetProperty(name).GetString()!;
+        int[] Ids(string name) => [.. song.GetProperty(name).EnumerateArray().Select(v => v.GetInt32())];
+        string opened = $"{AceFlashPrompt.Chat(Text("caption"), Text("lyrics"), score: true)}{Text("plan")}\n{AceFlashScore.Start}\n";
+        string ended = $"{Text("score")}{AceFlashScore.End}";
+        Assert.Equal(Ids("prompt_ids"), loaded.Model.Encode(opened));
+        Assert.Equal(ended, loaded.Model.Decode(Ids("score_ids")));
+        Assert.Equal(Ids("music_prompt_ids"), loaded.Model.Encode($"{opened}{ended}\n\n"));
+    }
+
+    /// <summary>The score's logits. Measured on an RTX 3060: relative RMS 3.92e-4, the same best token at 49 of 49 positions.</summary>
+    [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
+    public void ReleasedWeights_OnCuda_GiveUpstreamsScoreLogits() =>
+        Compare(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend), 2e-3, 47, AceFlashStage.Score);
+
+    /// <summary>Measured on an RTX 3060: relative RMS 8.16e-3, the same best token at 49 of 49 positions.</summary>
+    [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_COMFY")]
+    public void Int8Weights_OnCuda_StayNearUpstreamsScoreLogits() =>
+        Compare(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend), 2.5e-2, 43, AceFlashStage.Score);
 
     /// <summary>The released BF16 weights. Measured on an RTX 3060: relative RMS 1.44e-3, the same best token at 49 of 49 positions.</summary>
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
@@ -56,19 +81,22 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
         using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
         using Loaded loaded = load(cuda);
         Stopwatch clock = Stopwatch.StartNew();
-        double stage = 0, first = 0;
+        double plan = 0, stage = 0, first = 0;
+        int notes = 0;
         AceFlashSong written = loaded.Model.Write(cuda, new AceFlashSongRequest
         {
-            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11, KeyScale = "F# minor",
+            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11, KeyScale = "F# minor", WriteScore = true,
         }, (part, count, _) =>
         {
+            if (part == AceFlashStage.Score) (plan, notes) = (count == 0 ? clock.Elapsed.TotalSeconds : plan, count);
             if (part != AceFlashStage.Music) return;
             if (count == 0) stage = clock.Elapsed.TotalSeconds;
             if (count == 1) first = clock.Elapsed.TotalSeconds;
         });
         double seconds = clock.Elapsed.TotalSeconds;
         output.WriteLine(written.Plan.Text);
-        output.WriteLine($"{written.Codes.Length} music tokens, plan {stage:F1} s, music {written.Codes.Length / (seconds - stage):F1} tokens/s with the prefill of {first - stage:F2} s, "
+        output.WriteLine(written.Score ?? "no score");
+        output.WriteLine($"{written.Codes.Length} music tokens, plan {plan:F1} s, score of {notes} tokens {stage - plan:F1} s, music {written.Codes.Length / (seconds - stage):F1} tokens/s with the prefill of {first - stage:F2} s, "
             + $"{(written.Codes.Length - 1) / (seconds - first):F1} without, {Memory(cuda)}");
         Assert.Equal("F# minor", written.Plan.KeyScale);
         Assert.Equal(12, written.Duration);
@@ -78,22 +106,22 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
 
     private static string Memory(CudaBackend cuda) => $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
 
-    private void Compare(Func<IBackend, Loaded> load, double bound, int agreement)
+    private void Compare(Func<IBackend, Loaded> load, double bound, int agreement, AceFlashStage stage = AceFlashStage.Music)
     {
         using CheckpointSource reference = CheckpointSource.Open(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "lm_reference.safetensors"), new CheckpointOpenOptions());
-        int[] ids = reference.Weights["ids"].AsReadOnlySpan<int>().ToArray();
-        Tensor want = reference.Weights["music_logits"];
+        int[] ids = reference.Weights[stage == AceFlashStage.Music ? "ids" : "score_ids"].AsReadOnlySpan<int>().ToArray();
+        Tensor want = reference.Weights[stage == AceFlashStage.Music ? "music_logits" : "score_logits"];
         int rows = (int)want.Shape[0], width = (int)want.Shape[1], prefill = ids.Length - rows + 1;
         using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
         using Loaded loaded = load(cuda);
-        float[] row = loaded.Model.AllocateLogits(AceFlashStage.Music);
+        float[] row = loaded.Model.AllocateLogits(stage);
         Assert.Equal(width, row.Length);
         double error = 0, energy = 0;
         int same = 0;
         for (int i = 0; i < rows; i++)
         {
-            if (i == 0) loaded.Model.Start(cuda, AceFlashStage.Music, ids[..prefill], row);
-            else loaded.Model.Step(cuda, AceFlashStage.Music, [ids[prefill + i - 1]], row);
+            if (i == 0) loaded.Model.Start(cuda, stage, ids[..prefill], row);
+            else loaded.Model.Step(cuda, stage, [ids[prefill + i - 1]], row);
             ReadOnlySpan<float> upstream = want.AsReadOnlySpan<float>().Slice(i * width, width);
             for (int j = 0; j < width; j++)
             {

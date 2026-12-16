@@ -41,11 +41,18 @@ print("song", round(time.perf_counter() - started, 2), "s, peak", round(torch.cu
 (out / "song.json").write_text(json.dumps(dict(caption=CAPTION, lyrics=LYRICS, plan=state["plan"], codes=state["music_tokens"], duration=state["condition"]["duration_seconds"])), encoding="utf-8")
 print(state["plan"])
 ids = state["prefix"] + state["ids"]
+# The same song with a score: the prompt of that stage, the score, and the prompt of the music that follows it.
+state.clear()
+runtime.run(dict(cancel="cancel", options=dict(seed=11, caption=CAPTION, lyrics=LYRICS, abc=True, music=True, duration=seconds)), emit)
+print(state["plan"], state["abc"], sep="\n")
+score_ids = state["abc_prompt_ids"] + state["abc_tokens"]
+(out / "score.json").write_text(json.dumps(dict(caption=CAPTION, lyrics=LYRICS, plan=state["plan"], score=state["abc"], prompt_ids=state["abc_prompt_ids"],
+                                                score_ids=state["abc_tokens"], music_prompt_ids=state["prefix"], codes=state["music_tokens"])), encoding="utf-8")
 keyword = runtime.cache_keyword
 first = runtime.text_limit
-result = {"ids": torch.tensor(ids, dtype=torch.int32)}
+result = {"ids": torch.tensor(ids, dtype=torch.int32), "score_ids": torch.tensor(score_ids, dtype=torch.int32)}
 
-def logits(model, config):
+def logits(model, config, ids):
     with torch.inference_mode():
         tokens = torch.tensor([ids], device="cuda")
         full = model(input_ids=tokens, logits_to_keep=TAIL + 1).logits[0].float()
@@ -54,16 +61,19 @@ def logits(model, config):
         steps += [model(input_ids=tokens[:, i:i + 1], **cached).logits[0].float() for i in range(len(ids) - TAIL, len(ids))]
         return full.cpu(), torch.cat(steps).cpu()
 
-bf16, bf16_steps = logits(runtime.model, runtime.config)
+bf16, bf16_steps = logits(runtime.model, runtime.config, ids)
+score_bf16 = logits(runtime.model, runtime.config, score_ids)[0]
 runtime.close()
 del runtime
 torch.cuda.empty_cache()
 model, config = reference.load_looped_model(checkpoint, device="cuda", dtype=torch.float32)
 model.to("cuda")
-f32, f32_steps = logits(model, config)
+f32, f32_steps = logits(model, config, ids)
+score_f32 = logits(model, config, score_ids)[0]
 rel = lambda a, b: float(((a - b).square().sum() / b.square().sum()).sqrt())
 print("relRMS over the music window: BF16 vs F32", rel(bf16[:, first:], f32[:, first:]), "BF16 steps vs F32 steps", rel(bf16_steps[:, first:], f32_steps[:, first:]),
       "F32 steps vs pass", rel(f32_steps[:, first:], f32[:, first:]), "argmax agreement BF16/F32", float((bf16.argmax(-1) == f32.argmax(-1)).float().mean()))
-result.update(music_logits=f32[:, first:].contiguous(), music_logits_bf16=bf16[:, first:].contiguous(), text_logits_last=f32[-1:].contiguous())
+print("the score, BF16 vs F32", rel(score_bf16[:, :first], score_f32[:, :first]))
+result.update(score_logits=score_f32[:, :first].contiguous(), music_logits=f32[:, first:].contiguous(), music_logits_bf16=bf16[:, first:].contiguous(), text_logits_last=f32[-1:].contiguous())
 save_file(result, str(out / "lm_reference.safetensors"))
 print(len(ids), "tokens")
