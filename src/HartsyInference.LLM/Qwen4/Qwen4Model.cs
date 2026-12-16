@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
@@ -814,7 +815,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : DevicePassRowsFor(st.Length, ids.Length);
         if (ids.Length <= rows) return AdvancePassRetrying(st, ids, streams, imageTokenId, imageRows, positions);
 
-        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
+        // Even passes of at most `rows` rows: each carries the state of the rows before it (on the CPU the one-pass result to the bit). An image
         // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
         // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
@@ -889,8 +890,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
     /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
-    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit. The hand-off is the
-    /// stream read back from the first stage, as at any stage boundary.</summary>
+    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit when both take the same
+    /// routes (a grouped expert call declined for room can differ). The hand-off is the stream read back from the first stage, as at any
+    /// stage boundary. A pass is not retried on an out-of-memory failure here: the first stage has already run ahead.</summary>
     private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary, CancellationToken cancel)
     {
         float[] hidden = new float[checked(ids.Length * _d)];
@@ -1185,7 +1187,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     NgramStepOnDevice(st, i, x);
                 }
                 // A device stage takes this path for a decode row too, so the first decode step does not pay the host path's first use.
-                else if (ple is not null && (T > 1 || !be.Device.IsCpu))
+                else if (ple is not null && (T > 1 || !be.Device.IsCpu) && EngineKnobs.Qwen4DeviceNgramRows.Value)
                 {
                     // The table reads on the host, everything after them on the stage's backend; the stream stays there.
                     CatchUpNgramHost(st, i);

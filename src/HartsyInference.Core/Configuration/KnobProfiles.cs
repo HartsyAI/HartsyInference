@@ -15,13 +15,14 @@ public static partial class KnobProfiles
     /// configuration the engine can be put into from settings alone.</para></remarks>
     public static KnobProfile Reference => ReferenceProfile;
 
-    public static IEnumerable<string> Names => ["default", "reference"];
+    public static IEnumerable<string> Names => ["default", "reference", "old-routes"];
 
     /// <summary>Resolves a profile by the name an operator typed. Null when unknown, so the caller can list the valid ones.</summary>
     public static KnobProfile? ByName(string name) => name.Trim().ToLowerInvariant() switch
     {
         "default" => Default,
         "reference" => Reference,
+        "old-routes" => OldRoutes,
         _ => null,
     };
 }

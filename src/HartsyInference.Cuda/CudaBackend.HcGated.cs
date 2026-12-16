@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda.Profiling;
 
@@ -42,7 +43,8 @@ public sealed partial class CudaBackend
         (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, normScale, down, up, injectWeight);
         if (!HcGatedReadIsFused(rows, n, d, r))
         {
-            if (_kernels!.HasHcGatedRowsKernels) HcGatedReadRows(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r);
+            if (_kernels!.HasHcGatedRowsKernels && EngineKnobs.HcGatedRows.Value)
+                HcGatedReadRows(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r);
             else HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
             return;
         }
@@ -74,7 +76,8 @@ public sealed partial class CudaBackend
         Tensor? injectF = injectWeight is null ? null : DecodeQ8(injectWeight);
         try
         {
-            if (_kernels.HasHcGatedRowsKernels) HcGatedReadRows(mixed, inject, x, normScale, downF, upF, injectF, eps, rows, n, d, r);
+            if (_kernels.HasHcGatedRowsKernels && EngineKnobs.HcGatedRows.Value)
+                HcGatedReadRows(mixed, inject, x, normScale, downF, upF, injectF, eps, rows, n, d, r);
             else HcGatedCompose.Read(this, mixed, inject, x, normScale, downF, upF, injectF, eps);
         }
         finally

@@ -165,7 +165,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// id of the state (the last prompt and the reply as generated), or else the longest mark (<see cref="MarkLead"/> tokens before the end of
     /// a recent prompt) the prompt starts with, the state going back to it. The prompt must be longer than what is kept and fit the context the caches were
     /// sized for; otherwise the state starts over, sized by <see cref="ReserveContext"/>. Prefilling only the new tokens equals a fresh state
-    /// run in the same passes to the bit; against one pass over the whole prompt only the summation order of the passes differs.</summary>
+    /// run in the same passes to the bit; against one pass over the whole prompt it is the same on the CPU (Qwen4PassSizeTests), and on CUDA
+    /// a pass of other rows can tile its GEMMs differently. <c>vram.textPrefixReuse=false</c> (pinned by the old-routes profile) turns it off.</summary>
     public int ReusePrefix(IReadOnlyList<int> promptIds, int replyTokens, string key)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

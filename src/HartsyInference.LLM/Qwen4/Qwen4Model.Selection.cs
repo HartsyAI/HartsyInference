@@ -21,8 +21,10 @@ public sealed partial class Qwen4Model
     /// with a host causal mask through the dense SDPA, and past the budget the sparse selection runs on the host (<see cref="Qwen4IndexerCache"/>,
     /// an additive mask over the whole cache) instead of on each layer's backend, its passes capped by the mask's size. The device route's
     /// attention is the decode-lengths kernel (F32 with <c>__expf</c> and split partials), which no precision knob reaches, so the exact mode
-    /// (<c>numerics.sdpaNoTf32</c>, read when the model is built) takes this route and its logits are the pre-selection route's to the bit.
-    /// The reference of the parity tests; set it before a sequence's first call.</summary>
+    /// (<c>numerics.sdpaNoTf32</c>, read when the model is built) takes this route for attention. That alone does not reproduce the old
+    /// routes: the staged scan, the quantized expert kernels, the device n-gram rows, the many-row gated read and the grouped offload stay on
+    /// unless their own knobs are off; the <c>old-routes</c> profile (<c>KnobProfiles.OldRoutes</c>) pins all of them. The reference of the
+    /// parity tests; set it before a sequence's first call.</summary>
     internal bool HostSelection { get; set; } = EngineKnobs.SdpaNoTf32.Value;
 
     /// <summary>The indexer's <c>index_qk_proj</c> split into its query heads' and key head's rows, and its layernorm gains with
