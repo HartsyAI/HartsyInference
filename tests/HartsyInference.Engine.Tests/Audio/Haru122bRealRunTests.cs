@@ -230,11 +230,11 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         return (loudCount / 10.0, Math.Sqrt(total / Math.Max(1, reply.Length)), peak, first, string.Join(" ", spans));
     }
 
-    /// <summary>Sampling temperature: <c>HARU122B_TEMPERATURE</c>, else 0 (greedy, so a run repeats exactly).</summary>
+    /// <summary>Sampling temperature: <c>HARU122B_TEMPERATURE</c>, else 0.7 as upstream. Greedy (0) is for parity and repeatability only: it leaves this base model nearly mute.</summary>
     private static float SamplerTemperature()
     {
         return float.TryParse(Environment.GetEnvironmentVariable("HARU122B_TEMPERATURE"), System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out float value) ? value : 0f;
+            System.Globalization.CultureInfo.InvariantCulture, out float value) ? value : 0.7f;
     }
 
     /// <summary>Sampler seed: <c>HARU122B_SEED</c>, else 1.</summary>
