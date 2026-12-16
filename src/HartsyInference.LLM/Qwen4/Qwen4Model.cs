@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
@@ -867,9 +868,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>Rows of one pipelined pass for a call of <paramref name="rows"/> rows: smaller passes than <see cref="DevicePassRows"/>, so the
-    /// second stage starts sooner and the stages overlap longer. Measured on 2 x RTX 4090 (21 + 19 layers, every expert resident): 2,048 rows
-    /// in passes of 512 took 319 ms (one pass: 385); 8,192 in passes of 1,024 took 837 to 861 ms (2,048: 1,020); 32,768 in passes of 1,024
-    /// took 3,521 ms (2,048: 3,651; 512: 4,179). Below 1,024 rows the call stays one pass.</summary>
+    /// second stage starts sooner and the stages overlap longer (the sizes were chosen by a sweep on two equal cards; see the PR that added
+    /// them). Below 1,024 rows the call stays one pass.</summary>
     internal static int PipelinePassRows(int rows) => rows < 1024 ? DevicePassRows : rows <= 4096 ? 512 : 1024;
 
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
@@ -888,7 +888,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
         Task? second = null;
         // Wall time each stage works and the first stage waits for the second, for the log line after the passes.
-        long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = System.Diagnostics.Stopwatch.GetTimestamp();
+        long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = Stopwatch.GetTimestamp();
         // The first stage's first n-gram layer, whose table rows are read a pass ahead; -1 when the stage has none.
         int pleLayer = -1;
         foreach (int layer in _ple.Keys)
@@ -903,7 +903,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 st.Ids.AddRange(part);
                 int[] all = st.Ids.ToArray();
                 float[] handoff;
-                long firstBegan = System.Diagnostics.Stopwatch.GetTimestamp();
+                long firstBegan = Stopwatch.GetTimestamp();
                 if (pleLayer >= 0)
                 {
                     // The first stage's n-gram rows depend on the ids alone: this pass takes the rows read while the last pass ran, and the
@@ -932,13 +932,13 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     ReleaseRopeTables(head);
                 }
                 // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
-                long waitBegan = System.Diagnostics.Stopwatch.GetTimestamp();
+                long waitBegan = Stopwatch.GetTimestamp();
                 firstTicks += waitBegan - firstBegan;
                 second?.GetAwaiter().GetResult();
-                waitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitBegan;
+                waitTicks += Stopwatch.GetTimestamp() - waitBegan;
                 second = Task.Run(() =>
                 {
-                    long secondBegan = System.Diagnostics.Stopwatch.GetTimestamp();
+                    long secondBegan = Stopwatch.GetTimestamp();
                     try
                     {
                         Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
@@ -952,14 +952,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     finally
                     {
                         ReleaseRopeTables(tail);
-                        Interlocked.Add(ref secondTicks, System.Diagnostics.Stopwatch.GetTimestamp() - secondBegan);
+                        Interlocked.Add(ref secondTicks, Stopwatch.GetTimestamp() - secondBegan);
                     }
                 });
                 PipelinedPasses++;
             }
             second?.GetAwaiter().GetResult();
-            double ms = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            Logs.Info($"Qwen4 pipelined prefill: {ids.Length} rows in passes of {size}, {(System.Diagnostics.Stopwatch.GetTimestamp() - began) * ms:F0} ms; "
+            double ms = 1000.0 / Stopwatch.Frequency;
+            Logs.Debug($"Qwen4 pipelined prefill: {ids.Length} rows in passes of {size}, {(Stopwatch.GetTimestamp() - began) * ms:F0} ms; "
                 + $"stage 1 worked {firstTicks * ms:F0} ms and waited {waitTicks * ms:F0} ms for stage 2, stage 2 worked {Interlocked.Read(ref secondTicks) * ms:F0} ms.");
             return hidden;
         }
