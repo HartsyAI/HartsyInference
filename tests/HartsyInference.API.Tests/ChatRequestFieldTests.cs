@@ -49,6 +49,9 @@ public sealed class ChatRequestFieldTests
     [InlineData("\"n\":2", "n=2")]
     [InlineData("\"logit_bias\":{\"50256\":-100}", "logit_bias")]
     [InlineData("\"logprobs\":true", "logprobs")]
+    [InlineData("\"max_tokens\":0", "max_tokens must be at least 1; got 0")]
+    [InlineData("\"max_tokens\":-5", "max_tokens must be at least 1; got -5")]
+    [InlineData("\"max_completion_tokens\":0", "max_tokens must be at least 1; got 0")]
     public void AFieldTheEngineCannotHonourIsRefusedByName(string fields, string expected)
     {
         ArgumentException refused = Assert.Throws<ArgumentException>(() => CompatEndpoints.ToTextRequest(Parse(fields)));
