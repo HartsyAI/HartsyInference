@@ -183,8 +183,8 @@ Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copy
 
 | Option | Default | What it does |
 |---|---|---|
-| `--whole-song` | off | Renders the latents in one piece. Default: windows of 31 s that share 10 s, as the official app does. The flow stage alone took 8.2 to 9.6 s in one piece and 16.1 to 20.1 s in windows for a 59 s song, and 34 and 99 s for a 208 s song, where one piece used 2.5 GiB next to the weights and windows 0.4 GiB. The static was often a little lower with windows, but not for every seed |
-| `--cot full` | off | The model writes a score in ABC notation before the music. It costs 12 to 34 s more for a 60 s song and is not a quality switch. Off in both official clients (`src/crates/acemusic/src/client/songs.rs:80`, `src/web/index.html:118`), although `options.py:83` has it on |
+| `--whole-song` | off | Renders the latents in one piece. Default: windows of 31 s that share 10 s, as the official app does. The flow stage alone took 8.2 to 9.6 s in one piece and 13 to 20 s in windows for a 59 s song, and 34 and 99 s for a 208 s song, where one piece used 2.5 GiB next to the weights and windows 0.4 GiB. The static was often a little lower with windows, but not for every seed |
+| `--cot full` | off | The model writes a score in ABC notation before the music. It cost 4 to 34 s more for a 60 s song and is not a quality switch. Off in both official clients (`src/crates/acemusic/src/client/songs.rs:80`, `src/web/index.html:118`), although `options.py:83` has it on |
 | `--bpm`, `--key`, `--time-signature`, `--language`, `-d` | the model's own plan | Fixes that field of the plan |
 
 **Static.** Songs can hold a faint pattern at 25 Hz, the decoder's frame rate, and some hiss. It comes with the released model: the official app's
@@ -197,19 +197,20 @@ by name or has no option. Vulkan gives correct values on the tiny models but has
 **Parity** is in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). No upstream reference exists at ten minutes; there only the level and the memory
 were checked.
 
-**Performance** (RTX 3060, INT8 file, CLI, seed 4242, 2026-12-16; loading is not counted):
+**Performance** (RTX 3060 12 GB, INT8 file, CLI, seed 4242, 2026-12-16, engine `cc902d6b5`, whose code is `main` at `03e3dbdeb`; loading is not
+counted; one run each, in this order):
 
 | Song | plan, score and music tokens | text | flow stage | decoder | all stages |
 |---|---|---|---|---|---|
-| folk with vocals, 59 s, windows | 32.6 s | 1.4 s | 15.0 s | 12.6 s | 61.6 s |
-| the same with `--whole-song` | 33.9 s | 0.8 s | 9.6 s | 17.1 s | 61.4 s |
-| the same with `--cot full`, 60 s | 44.0 s | 0.7 s | 14.6 s | 13.3 s | 72.6 s |
-| folk, length chosen by the model, 140 s | 65.0 s | 2.5 s | 34.1 s | 29.0 s | 130.6 s |
+| instrumental, 30 s, first song after a pause | 50.6 s | 15.2 s | 21.7 s | 13.8 s | 101.3 s |
+| folk with vocals, 59 s, windows | 40.7 s | 1.4 s | 15.7 s | 16.0 s | 73.8 s |
+| the same with `--whole-song` | 43.1 s | 1.1 s | 9.0 s | 14.6 s | 67.8 s |
+| the same with `--cot full`, 60 s | 47.2 s | 1.1 s | 15.1 s | 14.5 s | 77.9 s |
 
-Other programs used the PC during these runs; the same song took up to 14 s longer in others. The first song after a pause took 108 to 129 s, with
-every stage slower, most likely because the 6.9 GB file had to come from the disk.
+Other programs used the PC during all runs. Warm runs of the one-minute song in windows took 62 to 76 s, and the music tokens vary most. The first
+song after a pause is slower in every stage (108 to 129 s for the one-minute song), most likely because the 6.9 GB file had to come from the disk.
 
-The card peaked at 4.6 to 4.7 GiB in use, 0.9 GiB of it before the run. The process used 3.2 GiB of working set and 6.2 GiB of private memory; on
+The card peaked at 4.3 to 4.4 GiB in use, 0.6 GiB of it before the run. The process used 3.2 GiB of working set and 6.3 GiB of private memory; on
 Windows the private figure includes the card memory. The official app v0.2.2 made
 a 59 s song in 54.7 s in windows and in 57.5 s in one piece on the same card, as a warm server whose stages overlap, with its language model in
 INT8 on vLLM and its own music tokens.

@@ -40,10 +40,10 @@ Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"` writes a whole song with ACE Music V1 Flash, up to
-ten minutes at 48 kHz stereo, on a 12 GB card. A one-minute song takes
-about a minute on an RTX 3060, and up to twice that the first time, when the file comes from the disk. `--whole-song` renders it in one piece instead of in windows; that
-is faster and takes more memory as the song grows. `--cot full` makes the model write an ABC score first: it costs 12 to 34 s more
-for a 60 s song and is not a quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
+ten minutes at 48 kHz stereo, on a 12 GB card. A one-minute song took 62 to 76 s on an RTX 3060, and up to 129 s the first time, when the
+file comes from the disk. `--whole-song` renders it in one piece instead of in windows; that is faster and takes more memory as the song
+grows. `--cot full` makes the model write an ABC score first: it is off by default, cost 4 to 34 s more for a 60 s song and is not a
+quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
 model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
 ([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
 
