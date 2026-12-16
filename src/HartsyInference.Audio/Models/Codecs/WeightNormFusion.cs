@@ -31,9 +31,7 @@ public static unsafe class WeightNormFusion
     /// requires <c>weight_g</c>/<c>weight_v</c> to be present and throws when the checkpoint is already fused.</summary>
     public static Tensor LoadFused(IReadOnlyDictionary<string, Tensor> w, string prefix)
     {
-        Tensor g = WhisperOps.EnsureF32(w[$"{prefix}.weight_g"]);
-        Tensor v = WhisperOps.EnsureF32(w[$"{prefix}.weight_v"]);
-        return Fuse(g, v);
+        return Fuse(w[$"{prefix}.weight_g"], w[$"{prefix}.weight_v"]);
     }
 
     public static Tensor Fuse(Tensor weightG, Tensor weightV)

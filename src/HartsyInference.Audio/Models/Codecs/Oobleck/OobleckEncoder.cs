@@ -1,4 +1,3 @@
-using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
@@ -44,7 +43,8 @@ internal sealed class OobleckEncoder
         for (int i = 0; i <= n; i++) _dims[i] = cfg.EncoderHiddenSize * mults[i];
     }
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    /// <summary>Loads the stack. Every tensor it creates goes to <paramref name="owned"/>; a borrowed F32 bias does not.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, ICollection<IDisposable> owned)
     {
         // Real descript / ACE-Step 1.5 layout is a flat nn.Sequential:
         //   layers.0            = stem WNConv1d  (audio_channels -> dims[0], k=7)
@@ -52,8 +52,8 @@ internal sealed class OobleckEncoder
         //   layers.{n+1}        = final Snake
         //   layers.{n+2}        = output WNConv1d (-> hidden = 2·latent, k=3)
         // Inside an EncoderBlock: .layers.{0,1,2} ResUnits, .layers.3 Snake, .layers.4 downsample conv.
-        _stemW = WeightNormFusion.LoadFused(w, $"{_prefix}.layers.0");
-        _stemB = WhisperOps.EnsureF32(w[$"{_prefix}.layers.0.bias"]);
+        _stemW = OobleckOps.LoadFused(w, $"{_prefix}.layers.0", owned);
+        _stemB = TensorCasts.EnsureF32(w[$"{_prefix}.layers.0.bias"], owned);
 
         int n = _cfg.DownsamplingRatios.Length;
         _blockUnits = new OobleckResidualUnit[n][];
@@ -68,16 +68,16 @@ internal sealed class OobleckEncoder
             for (int j = 0; j < 3; j++)
             {
                 _blockUnits[i][j] = new OobleckResidualUnit($"{blk}.layers.{j}", _dims[i], dilation: j == 0 ? 1 : j == 1 ? 3 : 9);
-                _blockUnits[i][j].LoadWeights(w);
+                _blockUnits[i][j].LoadWeights(w, owned);
             }
-            (_blockSnakeAlpha[i], _blockSnakeBeta[i]) = OobleckOps.LoadSnake(w, $"{blk}.layers.3", _dims[i]);
-            _blockDownW[i] = WeightNormFusion.LoadFused(w, $"{blk}.layers.4");
-            _blockDownB[i] = WhisperOps.EnsureF32(w[$"{blk}.layers.4.bias"]);
+            (_blockSnakeAlpha[i], _blockSnakeBeta[i]) = OobleckOps.LoadSnake(w, $"{blk}.layers.3", _dims[i], owned);
+            _blockDownW[i] = OobleckOps.LoadFused(w, $"{blk}.layers.4", owned);
+            _blockDownB[i] = TensorCasts.EnsureF32(w[$"{blk}.layers.4.bias"], owned);
         }
 
-        (_finalSnakeAlpha, _finalSnakeBeta) = OobleckOps.LoadSnake(w, $"{_prefix}.layers.{n + 1}", _dims[^1]);
-        _outW = WeightNormFusion.LoadFused(w, $"{_prefix}.layers.{n + 2}");
-        _outB = WhisperOps.EnsureF32(w[$"{_prefix}.layers.{n + 2}.bias"]);
+        (_finalSnakeAlpha, _finalSnakeBeta) = OobleckOps.LoadSnake(w, $"{_prefix}.layers.{n + 1}", _dims[^1], owned);
+        _outW = OobleckOps.LoadFused(w, $"{_prefix}.layers.{n + 2}", owned);
+        _outB = TensorCasts.EnsureF32(w[$"{_prefix}.layers.{n + 2}.bias"], owned);
     }
 
     /// <summary>Forward — PCM <c>[B, audio_channels, T]</c> (T a multiple of the hop) → Gaussian parameters <c>[B, hidden, T / hop]</c> (mean ‖ scale).</summary>
