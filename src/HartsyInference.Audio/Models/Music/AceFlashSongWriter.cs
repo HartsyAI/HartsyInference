@@ -1,10 +1,11 @@
 using System.Text.RegularExpressions;
+using HartsyInference.Audio.Notation;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Audio.Models.Music;
 
-/// <summary>Drives the stages of the ACE Music V1 Flash language model as upstream's <c>lm/stages.py</c> does: the plan, held to the fields the request gives, and then the music
-/// tokens, started again when the model gets stuck on one of them.</summary>
+/// <summary>Drives the stages of the ACE Music V1 Flash language model as upstream's <c>lm/stages.py</c> does: the plan, held to the fields
+/// the request gives, the score, and then the music tokens, started again when the model gets stuck on one of them.</summary>
 /// <remarks>Ported from <c>acemusic/lm/stages.py</c> and the request rules of <c>acemusic/options.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 public sealed partial class AceFlashSongWriter
 {
@@ -22,7 +23,8 @@ public sealed partial class AceFlashSongWriter
 
     private const int MaxBpm = 300;
 
-    private const int PlanTokens = 1024, PlanAttempts = 5, RepeatLimit = 16, RepeatLimitUnpenalized = 10 * TokensPerSecond, RepeatRecoveries = 3;
+    private const int PlanTokens = 1024, ScoreTokens = 8192, PlanAttempts = 5;
+    private const int RepeatLimit = 16, RepeatLimitUnpenalized = 10 * TokensPerSecond, RepeatRecoveries = 3;
     private const long PlanSeedStride = 1_000_003;
 
     private readonly IAceFlashTokenStream _model;
@@ -34,7 +36,8 @@ public sealed partial class AceFlashSongWriter
         _vocabulary = vocabulary;
     }
 
-    /// <summary>Writes the plan and the music tokens of one song. <paramref name="progress"/> gets the stage, the tokens written so far and the most it may write.</summary>
+    /// <summary>Writes the plan, the score and the music tokens of one song. <paramref name="progress"/> gets the stage, the tokens written so far
+    /// and the most it may write.</summary>
     /// <exception cref="ArgumentException">The request has no description, or a value outside what the model takes.</exception>
     /// <exception cref="InvalidOperationException">The model wrote no usable plan in five attempts, or no music.</exception>
     public AceFlashSong Write(AceFlashSongRequest request, Action<AceFlashStage, int, int>? progress = null, CancellationToken cancel = default)
@@ -47,10 +50,36 @@ public sealed partial class AceFlashSongWriter
         {
             throw new ArgumentException($"The description and the lyrics must fit {AceFlashPrompt.MaxUserCharacters} characters together, headings included.", nameof(request));
         }
-        string chat = AceFlashPrompt.Chat(request.Caption, lyrics);
+        string chat = AceFlashPrompt.Chat(request.Caption, lyrics, request.WriteScore);
         (AceFlashPlan plan, double duration) = WritePlan(request, chat, given, progress, cancel);
-        int[] codes = WriteMusic(request, _model.Encode($"{chat}{plan.Text}\n\n"), budget, progress, cancel);
-        return new AceFlashSong(plan, duration, codes);
+        string opened = $"{chat}{plan.Text}\n{AceFlashScore.Start}\n";
+        (string? score, bool truncated) = request.WriteScore ? WriteScore(request, _model.Encode(opened), progress, cancel) : (null, false);
+        string prefix = score is null ? $"{AceFlashPrompt.Chat(request.Caption, lyrics, score: false)}{plan.Text}"
+            : $"{opened}{score}{AceFlashScore.End}";
+        int[] read = _model.Encode($"{prefix}\n\n");
+        int room = MaxContext - read.Length, wanted = (int)Math.Min(budget, Math.Ceiling(duration * TokensPerSecond));
+        if (room < wanted)
+        {
+            Logs.Warning($"ACE Music V1 Flash: the {(score is null ? "text" : "score")} before the music leaves room for {Math.Max(0, room) / TokensPerSecond} s "
+                + $"of the {duration:0.#} s planned, so the song ends early.");
+        }
+        int[] codes = WriteMusic(request, read, budget, progress, cancel);
+        return new AceFlashSong(plan, duration, score, truncated, codes);
+    }
+
+    /// <summary>The score up to its end marker. One that does not end keeps its complete bars; null when it has none.</summary>
+    private (string? Score, bool Truncated) WriteScore(AceFlashSongRequest request, int[] prefix, Action<AceFlashStage, int, int>? progress,
+        CancellationToken cancel)
+    {
+        List<int> ids = [];
+        Continue(AceFlashStage.Score, prefix, ids, request.ScoreSampling, request.Seed, ScoreTokens, progress, cancel);
+        string written = _model.Decode(ids);
+        int end = written.IndexOf(AceFlashScore.End, StringComparison.Ordinal);
+        if (end >= 0) return (written[..end], false);
+        string? bars = AbcNotation.ThroughLastBar(written);
+        Logs.Warning($"ACE Music V1 Flash: the score was not closed; "
+            + $"{(bars is null ? "it has no complete bar and is left out" : "its complete bars are kept")}.");
+        return (bars is null ? null : $"{bars}\n", true);
     }
 
     private (AceFlashPlan Plan, double Duration) WritePlan(AceFlashSongRequest request, string chat, Dictionary<string, string> given,
@@ -123,15 +152,20 @@ public sealed partial class AceFlashSongWriter
             ids.Add(token);
             progress?.Invoke(stage, ids.Count, limit);
             if (run >= repeatLimit) return run;
-            if (_vocabulary.Ends(stage, token) || --remaining == 0) break;
+            if (_vocabulary.Ends(stage, token) || --remaining == 0 || (stage == AceFlashStage.Score && EndsScore(ids))) break;
         }
         return 0;
     }
+
+    /// <summary>True when the last token completed the score's end marker, which is ordinary text. A token is at least one character.</summary>
+    private bool EndsScore(List<int> ids) =>
+        _model.Decode(ids[^Math.Min(ids.Count, AceFlashScore.End.Length)..]).Contains(AceFlashScore.End, StringComparison.Ordinal);
 
     /// <summary>The plan fields the request fixes, as the plan writes them.</summary>
     private static Dictionary<string, string> Given(AceFlashSongRequest request)
     {
         request.PlanSampling.Validate();
+        request.ScoreSampling.Validate();
         request.MusicSampling.Validate();
         Dictionary<string, string> given = [];
         if (request.Bpm is { } bpm)

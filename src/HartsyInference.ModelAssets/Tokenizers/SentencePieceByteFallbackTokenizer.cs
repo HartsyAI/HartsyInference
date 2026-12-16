@@ -5,42 +5,68 @@ using Microsoft.ML.Tokenizers;
 namespace HartsyInference.ModelAssets.Tokenizers;
 
 /// <summary>A SentencePiece model encoded by Microsoft.ML.Tokenizers, with byte-fallback ids taken from the model's own
-/// <c>&lt;0x00&gt;</c>..<c>&lt;0xFF&gt;</c> pieces. Microsoft.ML.Tokenizers 2.0 places a unigram model's byte pieces at
-/// a fixed id offset instead of where the model stores them, so for a model whose byte pieces sit elsewhere
-/// (MusicCoCa's start at id 3) every byte-fallback id comes out shifted onto an unrelated piece. Normalization and
-/// segmentation are the library's; only the ids of the characters it covers with bytes are rebuilt from the normalized
-/// text.</summary>
+/// <c>&lt;0x00&gt;</c>..<c>&lt;0xFF&gt;</c> pieces. For a unigram model, Microsoft.ML.Tokenizers 2.0 does not give
+/// byte-fallback ids where the model stores its byte pieces (in the models measured they came out 255 higher), so
+/// every byte-fallback id lands on an unrelated piece. Normalization and segmentation are the library's; only
+/// the ids of the characters it covers with bytes are rebuilt from the normalized text. The library's BPE path takes
+/// byte ids from the model, so only unigram models need this.</summary>
 public sealed class SentencePieceByteFallbackTokenizer
 {
     private const int PiecesField = 1;
+    private const int TrainerSpecField = 2;
+    private const int ModelTypeField = 3;
+    // TrainerSpec.ModelType: UNIGRAM = 1 is also the default when the field is absent.
+    private const int UnigramModelType = 1;
     private const int PieceTextField = 1;
     private const int PieceTypeField = 3;
+    private const int NormalType = 1;
+    private const int UnknownType = 2;
+    private const int UserDefinedType = 4;
     private const int ByteType = 6;
     private const int ByteCount = 256;
+    private const char SpaceMarker = '\u2581';
+    // SentencePiece decodes the unknown piece to this, not to its own text.
+    private const string UnknownSurface = " \u2047 ";
 
     private readonly SentencePieceTokenizer _tokenizer;
+    private readonly string[] _surfaces;
 
-    private SentencePieceByteFallbackTokenizer(SentencePieceTokenizer tokenizer, int firstBytePieceId)
+    private SentencePieceByteFallbackTokenizer(SentencePieceTokenizer tokenizer, int firstBytePieceId, string[] surfaces)
     {
         _tokenizer = tokenizer;
         FirstBytePieceId = firstBytePieceId;
+        _surfaces = surfaces;
     }
 
     /// <summary>The id of the <c>&lt;0x00&gt;</c> piece; byte <c>b</c> is id <c>FirstBytePieceId + b</c>.</summary>
     public int FirstBytePieceId { get; }
 
     /// <summary>Loads a SentencePiece <c>.model</c> file. No BOS or EOS is added.</summary>
-    /// <exception cref="InvalidDataException">The model has no contiguous run of 256 byte pieces.</exception>
+    /// <exception cref="InvalidDataException">The model is not a unigram model with a contiguous run of 256 byte
+    /// pieces.</exception>
     public static SentencePieceByteFallbackTokenizer Load(string modelPath)
     {
         ArgumentException.ThrowIfNullOrEmpty(modelPath);
-        byte[] model = File.ReadAllBytes(modelPath);
-        int firstByte = FindFirstBytePiece(model)
-            ?? throw new InvalidDataException($"'{modelPath}' has no <0x00>..<0xFF> byte pieces to fall back on.");
+        return TryCreate(File.ReadAllBytes(modelPath)) ?? throw new InvalidDataException(
+            $"'{modelPath}' is not a unigram model with <0x00>..<0xFF> byte pieces to fall back on.");
+    }
+
+    /// <summary>Wraps a SentencePiece model proto. No BOS or EOS is added.</summary>
+    /// <param name="model">The <c>.model</c> bytes, as the library accepts them.</param>
+    /// <returns>Null when the library's ids need no correction: the model is not a unigram model, or it has no
+    /// contiguous run of 256 byte pieces to fall back on.</returns>
+    /// <exception cref="InvalidDataException">The library cannot read the model.</exception>
+    public static SentencePieceByteFallbackTokenizer? TryCreate(byte[] model)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        if (!IsUnigram(model) || FindFirstBytePiece(model) is not int firstByte)
+        {
+            return null;
+        }
         using MemoryStream stream = new(model, writable: false);
         SentencePieceTokenizer tokenizer = SentencePieceTokenizer.Create(stream, addBeginningOfSentence: false,
-            addEndOfSentence: false) ?? throw new InvalidDataException($"'{modelPath}' is not a SentencePiece model.");
-        return new SentencePieceByteFallbackTokenizer(tokenizer, firstByte);
+            addEndOfSentence: false) ?? throw new InvalidDataException("The bytes are not a SentencePiece model.");
+        return new SentencePieceByteFallbackTokenizer(tokenizer, firstByte, Surfaces(model));
     }
 
     /// <summary>The piece ids of <paramref name="text"/>, as SentencePiece's <c>EncodeAsIds</c>.</summary>
@@ -84,6 +110,77 @@ public sealed class SentencePieceByteFallbackTokenizer
             t = end;
         }
         return [.. ids];
+    }
+
+    /// <summary>The text of <paramref name="ids"/>, as SentencePiece's <c>DecodeIds</c>: byte pieces become their
+    /// bytes, other pieces their text with the space marker as a space, control and unused pieces nothing, and the
+    /// leading space the encoder adds is dropped. Ids outside the vocabulary are skipped.</summary>
+    public string Decode(IEnumerable<int> ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        List<byte> utf8 = [];
+        foreach (int id in ids)
+        {
+            if ((uint)(id - FirstBytePieceId) < ByteCount)
+            {
+                utf8.Add((byte)(id - FirstBytePieceId));
+            }
+            else if ((uint)id < (uint)_surfaces.Length)
+            {
+                utf8.AddRange(Encoding.UTF8.GetBytes(_surfaces[id]));
+            }
+        }
+        string text = Encoding.UTF8.GetString([.. utf8]);
+        return _tokenizer.AddDummyPrefix && text.StartsWith(' ') ? text[1..] : text;
+    }
+
+    /// <summary>True unless the model's trainer spec names a model type other than unigram.</summary>
+    internal static bool IsUnigram(ReadOnlySpan<byte> model)
+    {
+        ProtoReader reader = new(model);
+        while (reader.TryReadTag(out int field, out int wire))
+        {
+            if (field != TrainerSpecField || wire != ProtoReader.WireLengthDelimited)
+            {
+                reader.Skip(wire);
+                continue;
+            }
+            (int offset, int length) = reader.ReadLengthDelimited();
+            ProtoReader spec = new(model, offset, offset + length);
+            while (spec.TryReadTag(out int specField, out int specWire))
+            {
+                if (specField == ModelTypeField && specWire == ProtoReader.WireVarint)
+                {
+                    return (int)spec.ReadVarint() == UnigramModelType;
+                }
+                spec.Skip(specWire);
+            }
+        }
+        return true;
+    }
+
+    /// <summary>What each piece decodes to, by id (byte pieces are handled apart).</summary>
+    private static string[] Surfaces(ReadOnlySpan<byte> model)
+    {
+        List<string> surfaces = [];
+        ProtoReader reader = new(model);
+        while (reader.TryReadTag(out int field, out int wire))
+        {
+            if (field != PiecesField || wire != ProtoReader.WireLengthDelimited)
+            {
+                reader.Skip(wire);
+                continue;
+            }
+            (int offset, int length) = reader.ReadLengthDelimited();
+            (string text, int type) = ReadPiece(model, offset, length);
+            surfaces.Add(type switch
+            {
+                NormalType or UserDefinedType => text.Replace(SpaceMarker, ' '),
+                UnknownType => UnknownSurface,
+                _ => string.Empty,
+            });
+        }
+        return [.. surfaces];
     }
 
     /// <summary>The id of the <c>&lt;0x00&gt;</c> piece when it starts 256 byte pieces in byte order, else

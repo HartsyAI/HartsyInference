@@ -19,7 +19,7 @@ namespace HartsyInference.Audio.Tests.AceFlash;
 [Trait("Category", "Integration")]
 public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
 {
-    private static string Env(string name) => Environment.GetEnvironmentVariable(name)!;
+    private static string Env(string name) => RealWeightsFactAttribute.Resource(name);
 
     private static CheckpointSource Open(string path) => CheckpointSource.Open(path, new CheckpointOpenOptions());
 
