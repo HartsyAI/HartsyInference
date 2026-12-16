@@ -102,11 +102,12 @@ public sealed class AceFlashFlowModel : IDisposable
     }
 
     /// <summary>Prepares a song: everything that does not change between steps.</summary>
-    /// <param name="codes">The music tokens, one for each latent frame. An odd number gets one silent frame more, which the result leaves out. At most
-    /// <see cref="MaxFrames"/>.</param>
+    /// <param name="codes">The music tokens, one for each latent frame. At most <see cref="MaxFrames"/>.</param>
     /// <param name="prompt">The caption's encoding, <c>[1, tokens, 1024]</c>.</param>
     /// <param name="lyrics">The lyrics' encoding, <c>[1, tokens, 1024]</c>.</param>
-    public Song Prepare(IBackend backend, IReadOnlyList<int> codes, Tensor prompt, Tensor lyrics)
+    /// <param name="padOdd">Gives an odd number of frames a silent one more, which the result leaves out, as upstream does for a whole song
+    /// and not for a window of one.</param>
+    public Song Prepare(IBackend backend, IReadOnlyList<int> codes, Tensor prompt, Tensor lyrics, bool padOdd = true)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(codes);
@@ -119,7 +120,7 @@ public sealed class AceFlashFlowModel : IDisposable
         {
             if ((uint)code >= (uint)_musicEmbedding.Shape[0]) throw new ArgumentOutOfRangeException(nameof(codes), code, $"A music token is in [0, {_musicEmbedding.Shape[0]}).");
         }
-        int frames = codes.Count, rows = frames + frames % 2, hidden = Hidden;
+        int frames = codes.Count, rows = frames + (padOdd ? frames % 2 : 0), hidden = Hidden;
         int promptRows = (int)prompt.Shape[1], lyricRows = (int)lyrics.Shape[1], audioStart = promptRows + lyricRows + 2;
 
         using Tensor silence = Rows(_silence, rows, i => i % (int)_silence.Shape[1]);

@@ -159,6 +159,7 @@ public sealed class ParamState
                 _values["abc-max-tokens"] = "";
                 _values["penalty-window"] = "";
                 _values["min-tokens"] = "";
+                _values["wav-format"] = "";
                 _values["score-only"] = "false";
                 break;
             case Modality.Transcribe:

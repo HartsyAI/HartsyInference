@@ -89,6 +89,9 @@ public sealed unsafe class ControlFoleyPipeline
 
         /// <summary>Optional reference clip (mono, at <see cref="ReferenceAudio.SampleRate"/>) whose content and timbre the output follows.</summary>
         public ReferenceAudio? Reference { get; init; }
+
+        /// <summary>Called after each sampler step with (steps done, steps total); null for none.</summary>
+        public Action<int, int>? OnStep { get; init; }
     }
 
     /// <summary>A mono reference clip. Callers mix multi-channel audio down first, as <c>demo.py</c> does after resampling.</summary>
@@ -145,7 +148,7 @@ public sealed unsafe class ControlFoleyPipeline
         using ControlFoleyConditions empty = _network.GetEmptyConditions(backend, 1, negativeF);
 
         using Tensor noise = ControlFoleySampler.CreateNoise(1, cfg.LatentSeqLen, cfg.LatentDim, request.Seed);
-        using Tensor latent = ControlFoleySampler.Sample(backend, _network, conditions, empty, noise, request.Steps, request.CfgStrength);
+        using Tensor latent = ControlFoleySampler.Sample(backend, _network, conditions, empty, noise, request.Steps, request.CfgStrength, onStep: request.OnStep);
         cancel.ThrowIfCancellationRequested();
 
         float[] flat = new ReadOnlySpan<float>((void*)latent.DataPointer, (int)latent.ElementCount).ToArray();

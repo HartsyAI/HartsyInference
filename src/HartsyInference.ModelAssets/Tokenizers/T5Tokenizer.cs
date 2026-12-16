@@ -17,7 +17,10 @@ public sealed class T5Tokenizer : IDisposable
     /// <summary>Default max sequence length for SD3/Flux T5 encoding.</summary>
     public const int DefaultMaxLength = 77;
 
-    private readonly Tokenizer _tokenizer;
+    // Exactly one of the two is set. The byte-fallback wrapper is used for a unigram model with byte pieces, where
+    // the library's byte-fallback ids are wrong; any other model uses the library's ids as they are.
+    private readonly Tokenizer? _tokenizer;
+    private readonly SentencePieceByteFallbackTokenizer? _byteFallback;
     private readonly int _maxLength;
 
     /// <summary>The fixed window <see cref="Encode"/> pads to. Exposed because a caller building its own weighted
@@ -28,11 +31,8 @@ public sealed class T5Tokenizer : IDisposable
     /// <summary>Creates a T5 tokenizer using the canonical T5 SentencePiece protobuf embedded in this assembly. Same vocabulary as T5-base / T5-small / T5-XXL — the encoder model size differs but the tokenizer is identical. Use the path/stream overloads only if you need to override with a non-standard SentencePiece model.</summary>
     /// <param name="maxLength">Maximum sequence length. Default: 77 (matches the CLIP context window — Flux and SD3 typically pass 256 or 512 instead).</param>
     public T5Tokenizer(int maxLength = DefaultMaxLength)
+        : this(ReadPatched(EmbeddedTokenizerResources.OpenT5Spiece, owns: true), maxLength)
     {
-        using Stream stream = EmbeddedTokenizerResources.OpenT5Spiece();
-        MemoryStream patched = PatchT5ProtobufStream(stream);
-        _tokenizer = SentencePieceTokenizer.Create(patched, addBeginningOfSentence: false, addEndOfSentence: false) ?? throw new InvalidOperationException("Failed to create SentencePiece tokenizer.");
-        _maxLength = maxLength;
     }
 
     /// <summary>Creates a tokenizer over the embedded umT5 multilingual SentencePiece (256k vocab, <c>google/umt5-xxl</c>). Required for Wan-Video conditioning — the base T5 spiece produces out-of-vocabulary IDs against a umT5-XXL encoder.</summary>
@@ -47,20 +47,27 @@ public sealed class T5Tokenizer : IDisposable
     /// <param name="modelPath">Path to the SentencePiece .model protobuf file.</param>
     /// <param name="maxLength">Maximum sequence length. Default: 77.</param>
     public T5Tokenizer(string modelPath, int maxLength = DefaultMaxLength)
+        : this(ReadPatched(() => File.OpenRead(modelPath), owns: true), maxLength)
     {
-        using Stream stream = File.OpenRead(modelPath);
-        MemoryStream patched = PatchT5ProtobufStream(stream);
-        _tokenizer = SentencePieceTokenizer.Create(patched, addBeginningOfSentence: false, addEndOfSentence: false) ?? throw new InvalidOperationException("Failed to create SentencePiece tokenizer.");
-        _maxLength = maxLength;
     }
 
     /// <summary>Creates a T5 tokenizer from a stream.</summary>
     /// <param name="modelStream">Stream containing the SentencePiece .model protobuf.</param>
     /// <param name="maxLength">Maximum sequence length. Default: 77.</param>
     public T5Tokenizer(Stream modelStream, int maxLength = DefaultMaxLength)
+        : this(ReadPatched(() => modelStream, owns: false), maxLength)
     {
-        MemoryStream patched = PatchT5ProtobufStream(modelStream);
-        _tokenizer = SentencePieceTokenizer.Create(patched, addBeginningOfSentence: false, addEndOfSentence: false) ?? throw new InvalidOperationException("Failed to create SentencePiece tokenizer.");
+    }
+
+    private T5Tokenizer(byte[] patchedModel, int maxLength)
+    {
+        _byteFallback = SentencePieceByteFallbackTokenizer.TryCreate(patchedModel);
+        if (_byteFallback is null)
+        {
+            using MemoryStream stream = new(patchedModel, writable: false);
+            _tokenizer = SentencePieceTokenizer.Create(stream, addBeginningOfSentence: false, addEndOfSentence: false)
+                ?? throw new InvalidOperationException("Failed to create SentencePiece tokenizer.");
+        }
         _maxLength = maxLength;
     }
 
@@ -72,7 +79,7 @@ public sealed class T5Tokenizer : IDisposable
         ThrowIfDisposed();
 
         // T5 adds a space prefix to all input (SentencePiece convention)
-        IReadOnlyList<int> tokenIds = _tokenizer.EncodeToIds(text);
+        IReadOnlyList<int> tokenIds = EncodeIds(text);
 
         // Build final sequence: [...tokens..., EOS, PAD, PAD, ...]
         int[] result = new int[_maxLength];
@@ -100,7 +107,7 @@ public sealed class T5Tokenizer : IDisposable
     public IReadOnlyList<int> EncodeRaw(string text)
     {
         ThrowIfDisposed();
-        return _tokenizer.EncodeToIds(text);
+        return EncodeIds(text);
     }
 
     /// <summary>Decodes token IDs back to text.</summary>
@@ -119,7 +126,27 @@ public sealed class T5Tokenizer : IDisposable
             }
         }
 
-        return _tokenizer.Decode(filtered) ?? string.Empty;
+        return _byteFallback?.Decode(filtered) ?? _tokenizer!.Decode(filtered) ?? string.Empty;
+    }
+
+    private IReadOnlyList<int> EncodeIds(string text) =>
+        _byteFallback is null ? _tokenizer!.EncodeToIds(text) : _byteFallback.EncodeToIds(text);
+
+    /// <summary>The model bytes with <see cref="PatchT5ProtobufStream"/> applied.</summary>
+    private static byte[] ReadPatched(Func<Stream> open, bool owns)
+    {
+        Stream source = open();
+        try
+        {
+            return PatchT5ProtobufStream(source).ToArray();
+        }
+        finally
+        {
+            if (owns)
+            {
+                source.Dispose();
+            }
+        }
     }
 
     /// <summary>Creates an attention mask for the encoded tokens (1 for real tokens, 0 for padding).</summary>

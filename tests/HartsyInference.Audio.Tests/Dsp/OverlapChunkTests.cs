@@ -34,6 +34,15 @@ public sealed class OverlapChunkTests
         }
     }
 
+    [Fact]
+    public void AShortLastChunk_KeepsTheOverlap()
+    {
+        Assert.Equal([0, 512, 1024], OverlapChunk.Starts(1482, 768, 256, fullLast: false));
+        Assert.Equal([0, 512, 714], OverlapChunk.Starts(1482, 768, 256));
+        Assert.Equal([0, 512], OverlapChunk.Starts(1280, 768, 256, fullLast: false));
+        Assert.Equal([0], OverlapChunk.Starts(768, 768, 256, fullLast: false));
+    }
+
     [Theory]
     [InlineData(0, 12, 4)]
     [InlineData(5, 0, 0)]

@@ -1,4 +1,3 @@
-using System.Text;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
@@ -68,41 +67,13 @@ public static class AudioClipCodec
     }
 
     /// <summary>Encodes a mono (<paramref name="right"/> null) or stereo waveform as a 16-bit PCM WAV container.</summary>
-    public static byte[] EncodeWav(float[] left, float[]? right, int sampleRate)
+    public static byte[] EncodeWav(float[] left, float[]? right, int sampleRate) => EncodeWav(left, right, sampleRate, WavSampleFormat.Pcm16);
+
+    /// <summary>Encodes a mono (<paramref name="right"/> null) or stereo waveform as a WAV container in <paramref name="format"/>.</summary>
+    public static byte[] EncodeWav(float[] left, float[]? right, int sampleRate, WavSampleFormat format)
     {
         ArgumentNullException.ThrowIfNull(left);
-        if (right is null)
-        {
-            using MemoryStream mono = new();
-            WavFile.WriteMono16(mono, left, sampleRate);
-            return mono.ToArray();
-        }
-        int frames = Math.Min(left.Length, right.Length);
-        int dataBytes = frames * 2 * sizeof(short);
-        using MemoryStream stream = new MemoryStream(44 + dataBytes);
-        using (BinaryWriter writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true))
-        {
-            writer.Write("RIFF"u8.ToArray());
-            writer.Write(36 + dataBytes);
-            writer.Write("WAVE"u8.ToArray());
-            writer.Write("fmt "u8.ToArray());
-            writer.Write(16);
-            writer.Write((short)1);
-            writer.Write((short)2);
-            writer.Write(sampleRate);
-            writer.Write(sampleRate * 2 * sizeof(short));
-            writer.Write((short)(2 * sizeof(short)));
-            writer.Write((short)16);
-            writer.Write("data"u8.ToArray());
-            writer.Write(dataBytes);
-            for (int i = 0; i < frames; i++)
-            {
-                writer.Write(ToPcm16(left[i]));
-                writer.Write(ToPcm16(right[i]));
-            }
-            writer.Flush();
-        }
-        return stream.ToArray();
+        return WavFile.Encode(right is null ? [left] : [left, right], sampleRate, format);
     }
 
     /// <summary>Encodes a buffer as a 16-bit PCM WAV container, mono when it carries a single channel.</summary>
@@ -133,6 +104,4 @@ public static class AudioClipCodec
             throw new HartsyInferenceException($"The Engine decodes RIFF/WAVE PCM audio only (format hint '{clip.Format ?? "none"}'). Convert the clip to WAV before submitting it — the Engine takes no ffmpeg dependency.", ex);
         }
     }
-
-    private static short ToPcm16(float value) => (short)Math.Clamp((int)MathF.Round(value * 32767f), short.MinValue, short.MaxValue);
 }
