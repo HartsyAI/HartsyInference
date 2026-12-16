@@ -7,6 +7,10 @@ namespace HartsyInference.Audio.Layers.Conformer;
 public sealed class ConformerScratch : IDisposable
 {
     private readonly Tensor[] _owned;
+    private readonly int _dim;
+    private Tensor? _keyMask;
+    private Tensor? _convMask;
+    private int _maskedFrames = -1;
 
     /// <summary>Allocates the buffers for <paramref name="tokens"/> frames; every tensor is F32.</summary>
     public ConformerScratch(ConformerLayerConfig config, int tokens)
@@ -15,6 +19,8 @@ public sealed class ConformerScratch : IDisposable
         config.Validate();
         ArgumentOutOfRangeException.ThrowIfLessThan(tokens, 1);
         int dim = config.Dim;
+        _dim = dim;
+        Tokens = tokens;
         TensorShape tokenMajor = new(tokens, dim);
         TensorShape channelMajor = new(1, dim, tokens);
         TensorShape splitHeads = new(1, tokens, config.Heads, config.HeadDim);
@@ -57,6 +63,47 @@ public sealed class ConformerScratch : IDisposable
             KeyHeads, ValueHeads, AttentionHeads, AttentionTokens, ConvChannels, ConvGate, ConvGateLeft, ConvGateRight, ConvGated,
             ConvDepthwise, ConvTokens, RopeCos, RopeSin,
         ];
+    }
+
+    /// <summary>The frame count the buffers were allocated for; a forward must run over exactly that many frames.</summary>
+    public int Tokens { get; }
+
+    /// <summary>The additive attention mask <c>[tokens, tokens]</c> for a sequence whose frames from <paramref name="validFrames"/> on are padding:
+    /// zero for a valid key column, a large negative number for a padded one. Rebuilt only when <paramref name="validFrames"/> changes.</summary>
+    internal Tensor KeyMask(int validFrames)
+    {
+        BuildMasks(validFrames);
+        return _keyMask!;
+    }
+
+    /// <summary>A <c>[1, dim, tokens]</c> multiplier that is one on valid frames and zero on padding, applied before the depthwise convolution.</summary>
+    internal Tensor ConvMask(int validFrames)
+    {
+        BuildMasks(validFrames);
+        return _convMask!;
+    }
+
+    private void BuildMasks(int validFrames)
+    {
+        if (_maskedFrames == validFrames)
+        {
+            return;
+        }
+        _keyMask?.Dispose();
+        _convMask?.Dispose();
+        _keyMask = new Tensor(new TensorShape(Tokens, Tokens), DType.F32);
+        _convMask = new Tensor(new TensorShape(1, _dim, Tokens), DType.F32);
+        Span<float> keys = _keyMask.AsSpan<float>();
+        for (int row = 0; row < Tokens; row++)
+        {
+            keys.Slice(row * Tokens + validFrames, Tokens - validFrames).Fill(-1e30f);
+        }
+        Span<float> channels = _convMask.AsSpan<float>();
+        for (int channel = 0; channel < _dim; channel++)
+        {
+            channels.Slice(channel * Tokens, validFrames).Fill(1f);
+        }
+        _maskedFrames = validFrames;
     }
 
     /// <summary>Residual carrier between sublayers.</summary>
@@ -150,5 +197,7 @@ public sealed class ConformerScratch : IDisposable
         {
             tensor.Dispose();
         }
+        _keyMask?.Dispose();
+        _convMask?.Dispose();
     }
 }

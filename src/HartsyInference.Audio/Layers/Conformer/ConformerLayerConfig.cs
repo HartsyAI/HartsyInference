@@ -26,8 +26,14 @@ public sealed record ConformerLayerConfig
     /// <summary>Feed-forward shape.</summary>
     public required ConformerFeedForwardKind FeedForward { get; init; }
 
-    /// <summary>What follows the depthwise convolution.</summary>
+    /// <summary>Activation of the feed-forwards (on the gate of a gated one).</summary>
+    public required ConformerActivation FeedForwardActivation { get; init; }
+
+    /// <summary>The normalization after the depthwise convolution.</summary>
     public required ConformerConvNormKind ConvNorm { get; init; }
+
+    /// <summary>The activation after the depthwise convolution's normalization.</summary>
+    public required ConformerActivation ConvActivation { get; init; }
 
     /// <summary>Whether the feed-forward projections carry biases.</summary>
     public bool FeedForwardBias { get; init; } = true;
@@ -53,8 +59,8 @@ public sealed record ConformerLayerConfig
     /// <summary>Epsilon of the pre-norms, the closing norm and the convolution LayerNorm.</summary>
     public float NormEps { get; init; } = 1e-5f;
 
-    /// <summary>Epsilon of the per-head query and key norms.</summary>
-    public float QkNormEps { get; init; } = 1e-6f;
+    /// <summary>Epsilon of the per-head query and key norms; required when <see cref="QkNorm"/> is on (upstream models use their <c>rms_norm_eps</c>).</summary>
+    public float? QkNormEps { get; init; }
 
     /// <summary>Rotary base.</summary>
     public float RopeTheta { get; init; } = 10_000f;
@@ -72,6 +78,10 @@ public sealed record ConformerLayerConfig
         if (Heads * HeadDim != Dim)
         {
             throw new ArgumentException($"Heads x HeadDim ({Heads} x {HeadDim}) must equal Dim ({Dim}).", nameof(ConformerLayerConfig));
+        }
+        if (QkNorm && QkNormEps is not > 0f)
+        {
+            throw new ArgumentException("QkNormEps must be set (and positive) when the queries and keys are normalized.", nameof(ConformerLayerConfig));
         }
         if (ConvKernel <= 0 || ConvKernel % 2 == 0)
         {

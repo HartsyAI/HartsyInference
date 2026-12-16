@@ -1,11 +1,11 @@
 namespace HartsyInference.Audio.Layers.Conformer;
 
-/// <summary>The feed-forward shape of a Conformer layer.</summary>
+/// <summary>The shape of a Conformer feed-forward; its activation is <see cref="ConformerLayerConfig.FeedForwardActivation"/>.</summary>
 public enum ConformerFeedForwardKind
 {
-    /// <summary>Up projection, exact GELU, down projection.</summary>
-    GeluErf,
+    /// <summary>Up projection, activation, down projection.</summary>
+    Plain,
 
-    /// <summary>Gate and up projections, SiLU on the gate, product, down projection.</summary>
-    SwiGlu,
+    /// <summary>Gate and up projections, the activation on the gate, product, down projection.</summary>
+    Gated,
 }

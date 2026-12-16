@@ -18,7 +18,7 @@ public sealed class ConformerLayerTests
     [Fact]
     public void RmsSwiGluQkNormFoldedBatchNorm_MatchesThePlainLoopReference()
     {
-        ConformerLayerConfig config = Config(ConformerNormKind.RmsNorm, ConformerFeedForwardKind.SwiGlu, ConformerConvNormKind.FoldedBatchNormSilu,
+        ConformerLayerConfig config = Config(ConformerNormKind.RmsNorm, ConformerFeedForwardKind.Gated, ConformerConvNormKind.FoldedBatchNorm,
             qkNorm: true, convBias: true, finalNorm: false);
         Fixture fixture = Fixture.Build(this, config);
         using Tensor input = Random2D(Tokens, Dim);
@@ -29,7 +29,7 @@ public sealed class ConformerLayerTests
     [Fact]
     public void LayerNormGeluClosingNorm_MatchesThePlainLoopReference()
     {
-        ConformerLayerConfig config = Config(ConformerNormKind.LayerNorm, ConformerFeedForwardKind.GeluErf, ConformerConvNormKind.LayerNormGelu,
+        ConformerLayerConfig config = Config(ConformerNormKind.LayerNorm, ConformerFeedForwardKind.Plain, ConformerConvNormKind.LayerNorm,
             qkNorm: false, convBias: false, finalNorm: true);
         Fixture fixture = Fixture.Build(this, config);
         using Tensor input = Random2D(Tokens, Dim);
@@ -70,7 +70,7 @@ public sealed class ConformerLayerTests
     [Fact]
     public void AConfigThatNeedsAMissingTensor_IsRefusedByName()
     {
-        ConformerLayerConfig config = Config(ConformerNormKind.RmsNorm, ConformerFeedForwardKind.SwiGlu, ConformerConvNormKind.FoldedBatchNormSilu,
+        ConformerLayerConfig config = Config(ConformerNormKind.RmsNorm, ConformerFeedForwardKind.Gated, ConformerConvNormKind.FoldedBatchNorm,
             qkNorm: true, convBias: true, finalNorm: false);
         Fixture fixture = Fixture.Build(this, config);
         ConformerLayerWeights withoutQkNorm = fixture.Weights with { QueryNormWeight = null };
@@ -82,7 +82,9 @@ public sealed class ConformerLayerTests
         bool convBias, bool finalNorm) => new()
     {
         Dim = Dim, Heads = Heads, HeadDim = HeadDim, Intermediate = Inner, ConvKernel = Kernel, Norm = norm, FeedForward = feedForward,
-        ConvNorm = convNorm, QkNorm = qkNorm, ConvBias = convBias, FinalNorm = finalNorm, NormEps = 1e-5f, QkNormEps = 1e-6f,
+        ConvNorm = convNorm, QkNorm = qkNorm,
+        FeedForwardActivation = feedForward == ConformerFeedForwardKind.Gated ? ConformerActivation.Silu : ConformerActivation.GeluErf,
+        ConvActivation = convNorm == ConformerConvNormKind.FoldedBatchNorm ? ConformerActivation.Silu : ConformerActivation.GeluErf, ConvBias = convBias, FinalNorm = finalNorm, NormEps = 1e-5f, QkNormEps = 1e-6f,
         AttentionInputBias = norm == ConformerNormKind.LayerNorm, AttentionOutputBias = true,
         FeedForwardBias = true,
     };
@@ -99,7 +101,7 @@ public sealed class ConformerLayerTests
     {
         for (int i = 0; i < expected.Length; i++)
         {
-            if (MathF.Abs(expected[i] - actual[i]) > tolerance * (1f + MathF.Abs(expected[i])))
+            if (!float.IsFinite(actual[i]) || MathF.Abs(expected[i] - actual[i]) > tolerance * (1f + MathF.Abs(expected[i])))
             {
                 return false;
             }
@@ -217,7 +219,7 @@ public sealed class ConformerLayerTests
         float[] n = Norm(c, x, w.NormWeight, w.NormBias);
         float[] up = Linear(n, Tokens, w.Up, w.UpBias);
         float[] act = new float[up.Length];
-        if (c.FeedForward == ConformerFeedForwardKind.SwiGlu)
+        if (c.FeedForward == ConformerFeedForwardKind.Gated)
         {
             float[] gate = Linear(n, Tokens, w.Gate!, w.GateBias);
             for (int i = 0; i < act.Length; i++) act[i] = Silu(gate[i]) * up[i];
@@ -237,8 +239,8 @@ public sealed class ConformerLayerTests
         float[] v = Linear(n, Tokens, w.Value, w.ValueBias);
         if (c.QkNorm)
         {
-            q = Rms(q, ToArray(w.QueryNormWeight!), c.QkNormEps, HeadDim);
-            k = Rms(k, ToArray(w.KeyNormWeight!), c.QkNormEps, HeadDim);
+            q = Rms(q, ToArray(w.QueryNormWeight!), c.QkNormEps!.Value, HeadDim);
+            k = Rms(k, ToArray(w.KeyNormWeight!), c.QkNormEps!.Value, HeadDim);
         }
         Rope(q, c.RopeTheta);
         Rope(k, c.RopeTheta);
@@ -319,7 +321,7 @@ public sealed class ConformerLayerTests
             }
         }
         float[] act = new float[conv.Length];
-        if (c.ConvNorm == ConformerConvNormKind.FoldedBatchNormSilu)
+        if (c.ConvNorm == ConformerConvNormKind.FoldedBatchNorm)
         {
             for (int t = 0; t < Tokens; t++)
             {
@@ -362,7 +364,7 @@ public sealed class ConformerLayerTests
         public static Fixture Build(ConformerLayerTests t, ConformerLayerConfig c)
         {
             bool rms = c.Norm == ConformerNormKind.RmsNorm;
-            bool swiglu = c.FeedForward == ConformerFeedForwardKind.SwiGlu;
+            bool swiglu = c.FeedForward == ConformerFeedForwardKind.Gated;
             ConformerFeedForwardWeights Ff() => new()
             {
                 NormWeight = t.Positive1D(Dim), NormBias = rms ? null : t.Random1D(Dim),
@@ -374,7 +376,7 @@ public sealed class ConformerLayerTests
             float[] gamma = ToArray(t.Positive1D(Dim)), beta = ToArray(t.Random1D(Dim)), mean = ToArray(t.Random1D(Dim)), variance = ToArray(t.Positive1D(Dim));
             Tensor depthwise = rawTaps;
             Tensor? depthwiseBias = rawBias;
-            if (c.ConvNorm == ConformerConvNormKind.FoldedBatchNormSilu)
+            if (c.ConvNorm == ConformerConvNormKind.FoldedBatchNorm)
             {
                 using Tensor g = FromArray(gamma), b = FromArray(beta), m = FromArray(mean), v = FromArray(variance);
                 (depthwise, depthwiseBias) = ConformerWeightFolding.FoldBatchNorm(rawTaps, rawBias, g, b, m, v, BatchNormEps);
@@ -391,8 +393,8 @@ public sealed class ConformerLayerTests
                 ConvNormWeight = t.Positive1D(Dim), ConvNormBias = rms ? null : t.Random1D(Dim),
                 ConvPointwise1 = t.Random3D(2 * Dim, Dim, 1), ConvPointwise1Bias = c.ConvBias ? t.Random1D(2 * Dim) : null,
                 ConvDepthwise = depthwise, ConvDepthwiseBias = depthwiseBias,
-                ConvInnerNormWeight = c.ConvNorm == ConformerConvNormKind.LayerNormGelu ? t.Positive1D(Dim) : null,
-                ConvInnerNormBias = c.ConvNorm == ConformerConvNormKind.LayerNormGelu ? t.Random1D(Dim) : null,
+                ConvInnerNormWeight = c.ConvNorm == ConformerConvNormKind.LayerNorm ? t.Positive1D(Dim) : null,
+                ConvInnerNormBias = c.ConvNorm == ConformerConvNormKind.LayerNorm ? t.Random1D(Dim) : null,
                 ConvPointwise2 = t.Random3D(Dim, Dim, 1), ConvPointwise2Bias = c.ConvBias ? t.Random1D(Dim) : null,
                 FinalNormWeight = c.FinalNorm ? t.Positive1D(Dim) : null, FinalNormBias = c.FinalNorm ? t.Random1D(Dim) : null,
             };
