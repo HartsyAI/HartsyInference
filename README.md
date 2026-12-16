@@ -68,6 +68,9 @@ calls and the SwarmUI chat ran on the owner's `Qwen4-35B-A3B-Uncensored-AD-Q4_K_
 catalog files. Read
 [LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
 
+Typed decisions (Clef-Flash and NVIDIA Nemotron 3.5 Decision 8B NVFP4) answer choice, score and yes/no questions with label probabilities through
+`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight run matched a transcription of its upstream code on the CPU only.
+
 ## CLI and HTTP
 
 ```bash
