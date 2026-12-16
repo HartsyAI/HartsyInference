@@ -98,16 +98,17 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
     {
         if (Environment.GetEnvironmentVariable("HARU122B_TEXT_ONLY") != "0")
         {
-            StringBuilder plain = new();
+            string plainPath = Path.Combine(outDir, "textonly.txt");
+            Directory.CreateDirectory(outDir);
+            File.WriteAllText(plainPath, string.Empty);
             foreach ((string name, string question) in new[] { ("ja", "朝ごはんにおすすめのものを教えてください。"), ("en", "What would you suggest for breakfast?") })
             {
                 Stopwatch plainClock = Stopwatch.StartNew();
                 (int[] ids, string answer) = pipeline.GenerateText($"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n", 32);
                 string line = $"{name}: {plainClock.Elapsed.TotalSeconds:F1} s, {ids.Length} tokens [{string.Join(",", ids)}] {answer}";
                 output.WriteLine("text only " + line);
-                plain.AppendLine(line);
+                File.AppendAllText(plainPath, line + Environment.NewLine);
             }
-            File.WriteAllText(Path.Combine(outDir, "textonly.txt"), plain.ToString());
         }
 
         float[] user = ReadWav24k(input);
