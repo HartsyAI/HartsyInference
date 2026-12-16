@@ -53,7 +53,8 @@ def render(messages, tools):
 
 
 class MockModel:
-    def __init__(self, faults=(), fault_after=40, slow_seconds=5.0, stop_file=None, stop_at=0):
+    def __init__(self, faults=(), fault_after=40, slow_seconds=5.0, stop_file=None, stop_at=0, context_limit=0):
+        self.context_limit = context_limit
         global CONTROL_IDS
         self.coding, _ = ls.load_suite()
         self.by_id = {t["id"]: t for t in self.coding}
@@ -73,7 +74,7 @@ class MockModel:
         seed = os.path.join(task["dir"], "seed")
         first = sorted(os.path.relpath(os.path.join(d, f), seed).replace(os.sep, "/")
                        for d, _, files in os.walk(seed) for f in files if f.endswith(".py") and f != "__init__.py")[0]
-        steps = [("list_dir", {"path": folder}), ("read_file", {"path": f"{folder}/{first}", "max_lines": 40})]
+        steps = [("list_dir", {"path": folder}), ("read_file", {"path": f"{folder}/{first}"})]
         if not sabotage:
             solution = os.path.join(task["dir"], "solution")
             if os.path.isdir(solution):
@@ -149,6 +150,21 @@ class MockModel:
             if "slow_turn" in self.faults and n == self.fault_after:
                 return "sleep", self.slow_seconds
             messages, tools = body["messages"], body.get("tools") or []
+            # Refusals the engine makes: tool-call arguments in the history that are not a JSON object (the Qwen4 encoder
+            # throws), and a prompt plus max_tokens past the reserved context.
+            for m in messages:
+                for call in m.get("tool_calls") or []:
+                    try:
+                        ok = isinstance(json.loads(call["function"]["arguments"] or "{}"), dict)
+                    except ValueError:
+                        ok = False
+                    if not ok:
+                        return "error", (400, {"error": {"message": f"Qwen4 tool call '{call['function']['name']}' has arguments that are not valid JSON",
+                                                         "type": "invalid_request_error"}})
+            prompt_tokens = len(render(messages, tools) + "<|assistant|>") // 4 + 1
+            if self.context_limit and prompt_tokens + (body.get("max_tokens") or 0) > self.context_limit:
+                return "error", (400, {"error": {"message": f"prompt {prompt_tokens} + max_tokens {body.get('max_tokens')} exceeds the reserved context {self.context_limit}",
+                                                 "type": "invalid_request_error"}})
             reasoning, content, calls = self.decide(messages)
             tool_calls = []
             for i, (name, args) in enumerate(calls):
@@ -291,8 +307,10 @@ def main():
     p.add_argument("--fault", action="append", default=[])
     p.add_argument("--fault-after", type=int, default=40)
     p.add_argument("--slow-seconds", type=float, default=5.0)
+    p.add_argument("--context-limit", type=int, default=0, help="refuse prompt + max_tokens above this (0: no limit)")
     args = p.parse_args()
-    server, _, url = start(args.port, faults=args.fault, fault_after=args.fault_after, slow_seconds=args.slow_seconds)
+    server, _, url = start(args.port, faults=args.fault, fault_after=args.fault_after, slow_seconds=args.slow_seconds,
+                           context_limit=args.context_limit)
     print(f"mock server on {url} faults={args.fault}", flush=True)
     try:
         while True:

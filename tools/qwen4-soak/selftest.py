@@ -90,10 +90,36 @@ def check_detectors():
     ]
     for i, (got, want) in enumerate(probes):
         check(got == want, f"probe grading case {i + 1}")
+    # The real sampler's parsers, on output captured from Linux tools.
+    smi = "0, 20517, 93, 24564\n1, 10233, 61, 12288\n"
+    check(ls.parse_nvidia_smi(smi) == [{"index": 0, "mem_used_mib": 20517.0, "util_pct": 93.0, "mem_total_mib": 24564.0},
+                                       {"index": 1, "mem_used_mib": 10233.0, "util_pct": 61.0, "mem_total_mib": 12288.0}], "nvidia-smi rows parse")
+    status = "Name:\tdotnet\nVmPeak:\t52428800 kB\nVmHWM:\t 9437184 kB\nVmRSS:\t 9216000 kB\nRssAnon:\t 7340032 kB\nRssFile:\t 1875968 kB\n"
+    check(ls.parse_proc_status(status) == {"VmHWM": 9216.0, "VmRSS": 9000.0, "RssAnon": 7168.0}, "/proc/<pid>/status parses")
+    free = ("               total        used        free      shared  buff/cache   available\n"
+            "Mem:           64217       41023        2210         118       20983       22195\nSwap:           8191           0        8191\n")
+    check(ls.parse_free(free) == (41023.0, 22195.0), "free -m parses")
+    # A compaction request at a full context: the newest (unsent) tool output is stubbed so prompt + reply fit.
+    with tempfile.TemporaryDirectory() as tmp:
+        session = ls.Session({"out": tmp, "test_timeout": 60, "python_timeout": 10, "context_limit": 8000, "max_tokens": 4096,
+                              "chars_per_token": 3.0}, ls.load_suite())
+        session.state = {"conv": {"messages": [{"role": "system", "content": "s"}, {"role": "assistant", "content": "x"},
+                                               {"role": "tool", "tool_call_id": "a", "content": "y" * 9000},
+                                               {"role": "user", "content": ls.COMPACT_PROMPT}],
+                                  "last_prompt": 5000, "last_completion": 200, "msgs_at_last": 2}}
+        before = session.projected()
+        max_tokens, stubbed = session.fit_reply()
+        after = session.projected()
+        check(stubbed == 1 and max_tokens >= 1024 and after + max_tokens <= 8000,
+              f"fit_reply stubs a fresh tool result to fit (projected {before} -> {after}, max_tokens {max_tokens})")
+    if shutil.which("nvidia-smi"):
+        live = ls.sample_system()
+        check(bool(live["gpus"]), f"a live read-only nvidia-smi query parses ({len(live['gpus'] or [])} GPU)")
 
 
 HARNESS = os.path.join(HERE, "long_session.py")
-BASE_ARGS = ["--model", "mock-qwen4", "--context-limit", "8000", "--max-tokens", "1000", "--max-rounds", "1", "--max-hours", "1",
+CONTEXT = 10000
+BASE_ARGS = ["--model", "mock-qwen4", "--context-limit", str(CONTEXT), "--max-tokens", "1500", "--max-rounds", "1", "--max-hours", "1",
              "--recall-after", "2", "--sample-source", "mock", "--sample-interval", "0.2", "--retry-wait", "0.1", "--stall-timeout", "5"]
 
 
@@ -115,7 +141,7 @@ def check_clean_run(scratch):
     print("3. clean run, interrupted and resumed", flush=True)
     out = os.path.join(scratch, "clean")
     stop = os.path.join(out, "STOP")
-    server, model, url = mock_server.start(stop_file=stop, stop_at=45)
+    server, model, url = mock_server.start(stop_file=stop, stop_at=45, context_limit=CONTEXT)
     try:
         started = time.time()
         code, log = run_harness(url, out)
@@ -141,8 +167,10 @@ def check_clean_run(scratch):
     for name, verdict in v.items():
         check(verdict["status"] == "PASS", f"clean verdict {name}: {verdict['status']} ({verdict['value']})")
     probes = summary["probes"]
-    check(any(p["probe"] == "needle" for p in probes) and any(p["probe"] == "ticket" for p in probes)
-          and any(p["probe"] == "decision" for p in probes), f"ticket, decision and needle probes ran ({len(probes)})")
+    check(sum(p["probe"] == "needle" for p in probes) >= 2 and any(p["probe"] == "ticket" for p in probes)
+          and any(p["probe"] == "decision" for p in probes), f"ticket, decision and needle (before compactions and at the end) probes ran ({len(probes)})")
+    check(summary["totals"]["over_reservation"] == 0, f"no request had prompt + max_tokens past the reserved context "
+          f"({summary['totals']['over_reservation']}; {summary['totals']['stubbed_results']} tool results stubbed to fit)")
     requests = summary["totals"]["requests"]
     print(f"  clean run: {requests} requests, {summary['totals']['compactions']} compactions, {len(probes)} probes, {elapsed:.0f} s", flush=True)
     return summary, log + log2
@@ -171,7 +199,8 @@ def check_faults(scratch, clean_requests):
     rows = []
     for fault, target, extra, kwargs in FAULTS:
         out = os.path.join(scratch, f"fault-{fault or 'no-compaction'}")
-        server, _, url = mock_server.start(faults=[fault] if fault else [], fault_after=after, **kwargs)
+        limit = 0 if fault is None else CONTEXT
+        server, _, url = mock_server.start(faults=[fault] if fault else [], fault_after=after, context_limit=limit, **kwargs)
         try:
             code, log = run_harness(url, out, extra)
         finally:
@@ -184,6 +213,9 @@ def check_faults(scratch, clean_requests):
         status = v[target]["status"]
         others = sorted(n for n, x in v.items() if n != target and x["status"] != "PASS")
         check(status == "FAIL" and code == 1, f"fault {fault or '(context too large to compact)'} -> {target} {status}: {v[target]['value']}")
+        if fault == "bad_tool_json":
+            # The engine refuses non-JSON arguments in the history; the harness must send them back as {} and go on.
+            check(v["http_errors"]["status"] == "PASS", f"malformed calls did not wedge the conversation (http_errors {v['http_errors']['value']})")
         rows.append({"fault": fault or "context limit 1,000,000 (no compaction)", "verdict": target, "status": status,
                      "value": v[target]["value"], "also_not_pass": others, "exit": code})
     return rows

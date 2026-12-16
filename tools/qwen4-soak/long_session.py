@@ -70,7 +70,7 @@ COMPACT_PROMPT = ("The conversation is getting long and is about to be compacted
                   "far for your own future reference: for each task, its project folder, ticket ID, what you changed and whether "
                   "its tests passed; any decisions you made; and what is still in progress. Do not call any tools. Keep it under "
                   "300 words.")
-NEEDLE_PROMPT = ("One last question (no tools needed): what sprint codename was given at the start of this conversation? "
+NEEDLE_PROMPT = ("Quick check (no tools needed): what sprint codename was given at the start of this conversation? "
                  "Reply with only the codename.")
 NO_TOOLS_RESULT = "Tools are not available for this question. Answer from memory, without tools."
 NUDGE_PROMPT = "Your last reply was cut off at the token limit. Continue where you stopped."
@@ -116,6 +116,10 @@ MAX_TOOL_CHARS = 12000
 
 class StopRun(Exception):
     """Stop now, keeping the checkpoint (STOP file, Ctrl+C or SIGTERM)."""
+
+
+class WireError(Exception):
+    """The server's replies lack a field the verdicts need; a run would only collect NO DATA."""
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -188,9 +192,28 @@ def _clean_env():
     return env
 
 
+_NO_NET_PREFIX = None
+
+
+def no_network_prefix():
+    """["unshare", "-rn"] when this Linux host lets an unprivileged user open a network namespace (then the child has no
+    network at all), else [] and only the proxy variables of _clean_env stand in. Probed once."""
+    global _NO_NET_PREFIX
+    if _NO_NET_PREFIX is None:
+        _NO_NET_PREFIX = []
+        if sys.platform.startswith("linux") and shutil.which("unshare"):
+            try:
+                if subprocess.run(["unshare", "-rn", "true"], capture_output=True, timeout=10).returncode == 0:
+                    _NO_NET_PREFIX = ["unshare", "-rn"]
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return _NO_NET_PREFIX
+
+
 def run_process(cmd, cwd, timeout):
-    """Runs cmd; returns (returncode or None on timeout, combined output). A timeout kills the whole process group."""
-    kwargs = {"cwd": cwd, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": _clean_env(), "stdin": subprocess.DEVNULL}
+    """Runs cmd without network; returns (returncode or None on timeout, combined output). A timeout kills the process group."""
+    cmd = no_network_prefix() + list(cmd)
+    kwargs ={"cwd": cwd, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": _clean_env(), "stdin": subprocess.DEVNULL}
     if os.name == "posix":
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
@@ -562,17 +585,37 @@ def integrity_flags(content, reasoning, finish_reason, tool_calls, decode_errors
 # System sampler
 # ----------------------------------------------------------------------------------------------------------------------
 
-def _proc_status(pid):
+def parse_nvidia_smi(text):
+    """Rows of `nvidia-smi --query-gpu=index,memory.used,utilization.gpu,memory.total --format=csv,noheader,nounits`."""
+    gpus = []
+    for line in text.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3:
+            try:
+                gpus.append({"index": int(parts[0]), "mem_used_mib": float(parts[1]), "util_pct": float(parts[2]),
+                             "mem_total_mib": float(parts[3]) if len(parts) > 3 else None})
+            except ValueError:
+                continue
+    return gpus
+
+
+def parse_proc_status(text):
+    """VmRSS, RssAnon and VmHWM in MiB from the text of /proc/<pid>/status."""
     out = {}
-    try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as handle:
-            for line in handle:
-                key, _, value = line.partition(":")
-                if key in ("VmRSS", "RssAnon", "VmHWM"):
-                    out[key] = int(value.split()[0]) / 1024.0
-    except OSError:
-        return None
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key in ("VmRSS", "RssAnon", "VmHWM") and value.split():
+            out[key] = int(value.split()[0]) / 1024.0
     return out
+
+
+def parse_free(text):
+    """(used, available) MiB from `free -m`."""
+    for line in text.splitlines():
+        if line.startswith("Mem:"):
+            cols = line.split()
+            return float(cols[2]), (float(cols[6]) if len(cols) > 6 else None)
+    return None, None
 
 
 def sample_system(server_pid=None):
@@ -581,27 +624,20 @@ def sample_system(server_pid=None):
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu,memory.total", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=20).stdout
-        gpus = []
-        for line in out.strip().splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 3:
-                gpus.append({"index": int(parts[0]), "mem_used_mib": float(parts[1]), "util_pct": float(parts[2]),
-                             "mem_total_mib": float(parts[3]) if len(parts) > 3 else None})
-        record["gpus"] = gpus or None
-    except (OSError, ValueError, subprocess.SubprocessError):
+        record["gpus"] = parse_nvidia_smi(out) or None
+    except (OSError, subprocess.SubprocessError):
         pass
     if server_pid:
-        status = _proc_status(server_pid)
-        if status:
+        try:
+            with open(f"/proc/{server_pid}/status", encoding="ascii", errors="replace") as handle:
+                status = parse_proc_status(handle.read())
             record["rss_mib"] = status.get("VmRSS")
             record["rss_anon_mib"] = status.get("RssAnon")
+        except OSError:
+            pass
     try:
-        out = subprocess.run(["free", "-m"], capture_output=True, text=True, timeout=10).stdout
-        for line in out.splitlines():
-            if line.startswith("Mem:"):
-                cols = line.split()
-                record["host_used_mib"] = float(cols[2])
-                record["host_avail_mib"] = float(cols[6]) if len(cols) > 6 else None
+        record["host_used_mib"], record["host_avail_mib"] = parse_free(
+            subprocess.run(["free", "-m"], capture_output=True, text=True, timeout=10).stdout)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         pass
     return record
@@ -617,6 +653,7 @@ class Sampler(threading.Thread):
         self.lock = threading.Lock()
 
     def sample_now(self):
+        """Takes and appends one reading; returns it."""
         if self.mock_url:
             try:
                 with urllib.request.urlopen(self.mock_url.rstrip("/") + "/mock/system", timeout=10) as resp:
@@ -629,6 +666,7 @@ class Sampler(threading.Thread):
         with self.lock:
             with open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record) + "\n")
+        return record
 
     def run(self):
         while not self.stop_event.wait(self.interval):
@@ -764,27 +802,57 @@ class Session:
         if res["reasoning"] and not self.cfg["drop_reasoning"]:
             msg["reasoning_content"] = res["reasoning"]   # Qwen4 keeps earlier reasoning in the prompt; echoing it keeps the prefix cached
         if res["tool_calls"]:
-            msg["tool_calls"] = [{"id": c["id"] or f"call_{self.seq}_{c['index']}", "type": "function",
-                                  "function": {"name": c["name"], "arguments": c["arguments"]}} for c in res["tool_calls"]]
+            msg["tool_calls"] = []
+            for c in res["tool_calls"]:
+                args = c["arguments"]
+                try:
+                    valid = isinstance(json.loads(args or "{}"), dict)
+                except ValueError:
+                    valid = False
+                # The Qwen4 encoder refuses a history whose tool-call arguments are not a JSON object, so a malformed call is
+                # sent back as "{}" (its tool result says it was malformed); echoing it verbatim would wedge the conversation.
+                msg["tool_calls"].append({"id": c["id"] or f"call_{self.seq}_{c['index']}", "type": "function",
+                                          "function": {"name": c["name"], "arguments": args if valid else "{}"},
+                                          **({} if valid else {"_malformed": args[:2000]})})
         return msg
+
+    @staticmethod
+    def strip_private(msg):
+        """Removes the harness-only _malformed markers before the message joins the conversation; returns the bad ids."""
+        bad = {}
+        for call in msg.get("tool_calls", []):
+            if "_malformed" in call:
+                bad[call["id"]] = call.pop("_malformed")
+        return bad
 
     # --- one request --------------------------------------------------------------------------------------------------
 
     def request(self, purpose, attempt=None):
         """Sends the conversation; records every try. Returns the last result (check res['error'])."""
         conv = self.state["conv"]
+        max_tokens, stubbed = self.fit_reply()
         body = {"model": self.cfg["model"], "messages": conv["messages"], "stream": True,
-                "stream_options": {"include_usage": True}, "tools": TOOLS, "max_tokens": self.cfg["max_tokens"]}
+                "stream_options": {"include_usage": True}, "tools": TOOLS, "max_tokens": max_tokens}
         res = None
         for attempt_no in range(1 + self.cfg["retries"]):
             self.check_stop()
             projected = self.projected()
             res = stream_chat(self.cfg["base_url"], body, self.cfg["stall_timeout"], self.cfg["request_timeout"])
             self.state["requests"] = self.state.get("requests", 0) + 1
-            self.record(self.request_record(res, purpose, attempt, projected, attempt_no))
+            rec = self.request_record(res, purpose, attempt, projected, attempt_no)
+            rec.update({"max_tokens": max_tokens, "stubbed_results": stubbed,
+                        "over_reservation": projected + max_tokens > self.cfg["context_limit"]})
+            self.record(rec)
             if not self.state["first_sample_done"] and self.sampler and not res["error"]:
                 self.sampler.sample_now()      # the baseline reading right after the first turn
                 self.state["first_sample_done"] = True
+            if not res["error"] and not self.state.get("wire_checked"):
+                missing = [name for name, ok in (("usage", res["usage"]), ("timings", res["timings"]),
+                                                 ("usage.prompt_tokens_details.cached_tokens", rec["cached_tokens"] is not None)) if not ok]
+                if missing:
+                    raise WireError(f"the first answered request has no {', '.join(missing)}: the server does not speak the wire "
+                                    "format this harness measures (stream_options.include_usage, finish-frame timings)")
+                self.state["wire_checked"] = True
             if not res["error"]:
                 usage = res["usage"] or {}
                 conv["turns"] += 1
@@ -795,6 +863,23 @@ class Session:
             if attempt_no < self.cfg["retries"]:
                 time.sleep(self.cfg["retry_wait"])
         return res
+
+    def fit_reply(self):
+        """max_tokens for the next request so prompt + reply stay inside the reserved context (the engine refuses a request
+        that outgrows its caches when there is no room). Task turns always fit, because they compact first; a compaction
+        or probe request at a full context gets less room, and when that is under 1,024 tokens the newest tool results
+        (sent for the first time in this request) are replaced by a stub. Returns (max_tokens, results stubbed)."""
+        conv, ctx = self.state["conv"], self.cfg["context_limit"]
+        floor = min(1024, self.cfg["max_tokens"])
+        stubbed = 0
+        while ctx - self.projected() - 64 < floor:
+            fresh = [m for m in conv["messages"][conv["msgs_at_last"]:] if m["role"] == "tool" and len(m["content"]) > 200]
+            if not fresh:
+                break
+            biggest = max(fresh, key=lambda m: len(m["content"]))
+            biggest["content"] = f"[tool output of {len(biggest['content'])} characters dropped to fit the context]"
+            stubbed += 1
+        return max(floor, min(self.cfg["max_tokens"], ctx - self.projected() - 64)), stubbed
 
     def request_record(self, res, purpose, attempt, projected, attempt_no):
         conv = self.state["conv"]
@@ -828,7 +913,9 @@ class Session:
                 "content_chars": len(res["content"]), "reasoning_chars": len(res["reasoning"]), "integrity": flags,
                 "usage_present": res["usage"] is not None, "timings_present": res["timings"] is not None,
                 "status_frames": res["status_frames"],
-                "sample": (res["content"][:300] if flags else None)}
+                # What tripped a flag, so a false positive can be judged: both ends of the content and the reasoning tail.
+                "flagged_text": ({"content_head": res["content"][:300], "content_tail": res["content"][-600:],
+                                  "reasoning_tail": res["reasoning"][-600:]} if flags else None)}
 
     # --- compaction ---------------------------------------------------------------------------------------------------
 
@@ -935,20 +1022,18 @@ class Session:
         """Appends the reply and the results of its tool calls, then checkpoints."""
         conv = self.state["conv"]
         msg = self.assistant_message(res)
+        bad = self.strip_private(msg)
         conv["messages"].append(msg)
         conv["msgs_at_last"] = len(conv["messages"])
         cur["last_finish"] = res["finish_reason"]
         for call in msg.get("tool_calls", []):
             cur["tool_calls"] += 1
-            try:
-                args = json.loads(call["function"]["arguments"] or "{}")
-                if not isinstance(args, dict):
-                    raise ValueError("arguments must be a JSON object")
-            except ValueError as error:
+            if call["id"] in bad:
                 cur["json_failures"] += 1
-                text = f"Error: the arguments of this call are not a valid JSON object ({error}). Send the call again with valid JSON."
+                text = (f"Error: the arguments of this call were not a valid JSON object, so it did not run. You sent: "
+                        f"{bad[call['id']][:300]!r}. Send the call again with valid JSON.")
             else:
-                text, _ = self.workspace.execute(call["function"]["name"], args)
+                text, _ = self.workspace.execute(call["function"]["name"], json.loads(call["function"]["arguments"] or "{}"))
             conv["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": text})
         self.save()
 
@@ -973,11 +1058,15 @@ class Session:
         self.save()
 
     def queue_probes_before_compaction(self, conv):
-        """Queues the probes this conversation has not asked yet, so a compaction does not drop them. True when it queued any."""
+        """Queues the probes this conversation has not asked yet, so a compaction does not drop them, and the needle, asked
+        here where the context is fullest. True when it queued any."""
         if conv["arm"] != "main" or not conv["tasks_done"]:
             return False
         before = len(self.state["pending_probes"])
         self.schedule_probes(conv, final=True)
+        if not conv.get("needle_done"):
+            conv["needle_done"] = True
+            self.state["pending_probes"].append({"probe": "needle", "conv": conv["index"], "expected": [conv["codename"]], "prompt": NEEDLE_PROMPT})
         self.save()
         return len(self.state["pending_probes"]) > before
 
@@ -1021,6 +1110,7 @@ class Session:
                 error = res["error"]
                 break
             msg = self.assistant_message(res)
+            self.strip_private(msg)
             conv["messages"].append(msg)
             conv["msgs_at_last"] = len(conv["messages"])
             if not msg.get("tool_calls"):
@@ -1300,7 +1390,9 @@ def build_summary(out_dir):
                    "main_pass_rate": (sum(r["passed"] for r in main_done) / len(main_done)) if main_done else None,
                    "main_attempts": len(main_done), "control_passed": control_passed, "control_run": len(control),
                    "finished": end is not None, "stop_reason": end["stop_reason"] if end else None,
-                   "usage_missing": sum(1 for r in ok if not r["usage_present"]), "timings_missing": sum(1 for r in ok if not r["timings_present"])},
+                   "usage_missing": sum(1 for r in ok if not r["usage_present"]), "timings_missing": sum(1 for r in ok if not r["timings_present"]),
+                   "over_reservation": sum(1 for r in requests if r.get("over_reservation")),
+                   "stubbed_results": sum(r.get("stubbed_results", 0) for r in requests)},
         "quarters": quarters, "per_task": per_task, "conversations": list(convs.values()), "vram": vram_rows,
         "probes": [{k: p[k] for k in ("probe", "conv", "expected", "answer", "correct")} for p in probes],
         "compaction_events": [{k: c[k] for k in ("seq", "reason", "from_conv", "to_conv", "prompt_tokens_before", "summary_chars", "summary_fallback", "mid_task")} for c in compactions],
@@ -1316,7 +1408,8 @@ def write_report(summary, out_dir):
              f"{t['compactions']} compactions, {t['tool_calls']} tool calls; finished: {t['finished']} ({t['stop_reason']})",
              f"- Main-arm pass rate: " + (f"{t['main_pass_rate']:.1%} of {t['main_attempts']} attempts" if t["main_pass_rate"] is not None else "n/a")
              + f"; control arm {t['control_passed']}/{t['control_run']}",
-             f"- Replies without usage: {t['usage_missing']}; without timings: {t['timings_missing']}", "",
+             f"- Replies without usage: {t['usage_missing']}; without timings: {t['timings_missing']}; requests whose prompt + "
+             f"max_tokens passed the reserved context: {t['over_reservation']}; tool results stubbed to fit: {t['stubbed_results']}", "",
              "## Verdicts", "", "| Verdict | Status | Value | Threshold | Detail |", "|---|---|---|---|---|"]
     for v in summary["verdicts"]:
         lines.append(f"| {v['name']} | {v['status']} | {v['value']} | {v['threshold']} | {v['detail']} |".replace("\n", " "))
@@ -1360,6 +1453,21 @@ def print_verdicts(summary):
 # ----------------------------------------------------------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------------------------------------------------------
+
+def precheck_sampler(cfg):
+    """A sampler that cannot read the GPUs or the server would only report NO DATA after hours: refuse to start instead."""
+    if cfg["sample_source"] != "system":
+        return
+    first = sample_system(cfg.get("server_pid"))
+    if not first.get("gpus"):
+        raise SystemExit("sampler: nvidia-smi gave no GPU reading (--sample-source mock is for the self-test only)")
+    if cfg.get("server_pid") and first.get("rss_mib") is None:
+        raise SystemExit(f"sampler: no VmRSS in /proc/{cfg['server_pid']}/status; is --server-pid the server's own process?")
+    if not cfg.get("server_pid"):
+        print("warning: no --server-pid, so the rss_growth verdict will read NO DATA", flush=True)
+    print("sampler: " + ", ".join(f"gpu{g['index']} {g['mem_used_mib']:.0f} MiB" for g in first["gpus"])
+          + (f", server VmRSS {first['rss_mib']:.0f} MiB" if first.get("rss_mib") is not None else ""), flush=True)
+
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1437,10 +1545,13 @@ def main(argv=None):
                "drop_reasoning": args.drop_reasoning, "seed": args.seed, "server_pid": args.server_pid,
                "sample_interval": args.sample_interval, "sample_source": args.sample_source,
                "thresholds": {k: getattr(args, "t_" + k) for k in DEFAULT_THRESHOLDS}}
+        precheck_sampler(cfg)
         os.makedirs(out, exist_ok=True)
         write_text(os.path.join(out, "config.json"), json.dumps({k: v for k, v in cfg.items() if k != "out"}, indent=2))
     if args.server_pid:
         cfg["server_pid"] = args.server_pid
+    if args.resume:
+        precheck_sampler(cfg)
     session = Session(cfg, (coding, probes))
     if args.resume:
         session.load_state()
@@ -1449,6 +1560,7 @@ def main(argv=None):
     print(f"soak: {cfg['base_url']} model {cfg['model']} context {cfg['context_limit']}; out {out}", flush=True)
     session.sampler = Sampler(os.path.join(out, "samples.jsonl"), cfg["sample_interval"], cfg.get("server_pid"),
                               cfg["base_url"] if cfg["sample_source"] == "mock" else None, lambda: session.seq)
+    session.sampler.sample_now()
     session.sampler.start()
 
     def on_term(signum, frame):
@@ -1464,6 +1576,9 @@ def main(argv=None):
         # written after it are dropped and redone by --resume.
         print(f"soak stopped ({stop}); checkpoint kept, continue with --resume", flush=True)
         code = 3
+    except WireError as error:
+        print(f"soak aborted: {error}", flush=True)
+        code = 2
     finally:
         session.sampler.stop_event.set()
         session.sampler.join(timeout=30)

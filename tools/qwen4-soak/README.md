@@ -24,21 +24,32 @@ Stdlib Python 3.8+ only. No GPU, no model and no installs are needed to test the
    an estimate of what was appended since, at 3 characters per token) passes `min(0.9 x --context-limit, --context-limit - --max-tokens)`,
    the harness does what real clients do: it asks the model for a concise state summary, starts a fresh conversation with only the
    system prompt, that summary and the next task (or "continue the task in progress"), and goes on. With 32,768 tokens and
-   `--max-tokens 4096` that is 28,672 tokens (87.5%), which keeps every request inside the reservation. A 3-hour run crosses many
-   compactions; fewer than two fails the run.
+   `--max-tokens 4096` that is 28,672 tokens (87.5%). Every request is sized so prompt + `max_tokens` stays inside the reservation
+   (the engine refuses a request that outgrows its caches when there is no room): task turns always fit because they compact first;
+   a compaction or probe request at a full context gets a smaller `max_tokens` (at least 1,024), and when even that does not fit,
+   the newest tool output (not yet sent) is replaced by a stub. The report counts both. A 3-hour run crosses many compactions;
+   fewer than two fails the run.
 4. **Probes.** The ticket probe asks for the ticket ID of the oldest task in the conversation once it holds three tasks; the decision
-   probe asks what the model decided in the ambiguous-spec task, one task later; whichever a conversation has not asked yet is asked
-   just before it is compacted, where the context is fullest. At the end the **needle** asks for the sprint codename given in the
-   first message of the current conversation.
+   probe asks what the model decided in the ambiguous-spec task, one task later. Before each compaction, where the context is
+   fullest, the conversation is asked whatever it has not been asked yet plus the **needle**: the sprint codename given in its first
+   message. The needle is asked once more at the end of the session.
 5. **Checkpoint.** Every request, task result, probe and compaction is appended to `events.jsonl` (fsynced) and the run state to
    `state.json`. `--resume` continues from the last checkpoint; records written after it are dropped and redone. The workspace
    keeps whatever files the interrupted turn had already written.
 
 The tools the harness executes itself: `list_dir`, `read_file` (400-line slices), `write_file`, `edit_file` (exact replacement, one
 occurrence), `run_tests` (`python -m unittest discover -s tests` in the project, 120 s timeout) and `run_python` (30 s timeout). They
-are confined to `<out>/workspace/`; subprocesses get proxy variables that point nowhere (the stdlib cannot sandbox sockets, so "no
-network" is best effort). `edit_file` is beyond the four tools first listed for this harness: without it the 600-line task needs a
-whole-file rewrite of about 7,000 tokens, more than `max_tokens`, which real coding harnesses avoid the same way.
+are confined to `<out>/workspace/`. Subprocesses run under `unshare -rn` (no network namespace) when the Linux host allows it,
+otherwise with proxy variables that point nowhere (best effort). `edit_file` is beyond the four tools first listed for this
+harness: without it the 600-line task needs a whole-file rewrite of about 7,000 tokens, more than `max_tokens`, which real coding
+harnesses avoid the same way.
+
+A tool call whose arguments are not a JSON object is counted, does not run, and goes back into the history with arguments `{}`
+(its tool result quotes what was sent): the Qwen4 encoder refuses a history with non-JSON arguments
+(`Qwen4ChatEncoder`, "has arguments that are not valid JSON"), so echoing it verbatim would wedge the conversation.
+
+The first answered request must carry `usage`, `timings` and `usage.prompt_tokens_details.cached_tokens`, or the run aborts (exit
+2); before anything starts, one sampler reading must show the GPUs (and the server's `VmRSS` when `--server-pid` is given).
 
 Sampling is left to the engine defaults (no sampling fields are sent), and thinking is the engine default (on for Qwen4).
 
@@ -99,7 +110,9 @@ Fixed before any result; each is a `--t-*` option. A verdict without data is NO 
 | `compactions` | 2 or more | The soak must cross compactions to test them |
 
 The run writes `summary.json` (machine-readable: verdicts, totals, quarters, per task, per conversation, probes, compactions) and
-`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 3 stopped (resume it).
+`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 2 the wire check failed,
+3 stopped (resume it). A flagged reply's record keeps both ends of its content and the tail of its reasoning, so a false positive
+can be judged.
 `--report-only` recomputes both from the records.
 
 ## Self-test (no model)
@@ -115,8 +128,14 @@ aimed at it; that verdict must fail. It takes a few minutes. Results: `selftest.
 
 ## Box runbook (RTX 4090 + RTX 3060, Linux)
 
-The model does not fit the two cards, so the engine's planner splits it over `cuda:0` and `cuda:1` and offloads the rest of the
-experts to host memory. Under `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `cuda:0` must be the 4090 and `cuda:1` the 3060.
+The model does not fit the two cards, so it should load split over `cuda:0` and `cuda:1` with the rest of the experts offloaded to
+host memory. Under `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `cuda:0` must be the 4090 and `cuda:1` the 3060.
+
+The API cannot be handed the composite key `cuda:0+cuda:1`: `/v1/chat/completions` sets no per-request device, and the server's
+`HartsyInference__Backend` is one selector (`TextService.PrimaryDeviceKey` takes its kind and ordinal). So the server starts with
+`HartsyInference__Backend=cuda` and the placement planner chooses the split when both cards are free. That is checked in the log
+after the dry run below (an earlier API run on two 24 GB cards logged
+`Placement for '...gguf': Split on cuda+cuda:1`); a placement of `Offload` on `cuda` alone means the 3060 was not used: stop.
 
 **Before you start.** The GPUs must be free (the gate below), and the GPU session's own rules apply (a both-card run needs the
 owner's "GPU free" in that chat). Everything goes under `/mnt/model-storage/scratch`; nothing on the root volume outside the repo.
@@ -157,15 +176,28 @@ curl -s http://127.0.0.1:$PORT/settings/engine/paths.allowDownloads; echo       
 `server.pid` holds the id of the `dotnet` process itself (`setsid` execs it), which is what `--server-pid` needs. Check it with
 `ps -o pid,cmd -p $(cat $W/logs/server.pid)`.
 
-Run the soak (about 3 hours; the model loads on the first request):
+**Dry run first** (about 10 to 20 minutes, the model loads on its first request): two tasks, no control arm, 15 requests. It
+proves the wire format (the harness aborts with exit 2 if `usage`, `timings` or `cached_tokens` is missing), the sampler and the
+placement before three hours are spent:
+
+```bash
+cd $WT && timeout 3600 python3 tools/qwen4-soak/long_session.py --base-url http://127.0.0.1:$PORT --model $GGUF \
+    --context-limit 32768 --server-pid $(cat $W/logs/server.pid) --tasks t01_slugify,t02_stock_bug --no-control \
+    --max-turns 15 --out $W/dry 2>&1 | tee $W/logs/dry.log; echo "dry exit ${PIPESTATUS[0]}"
+grep -E "Placement for|attention caches reserved|Loaded GGUF Qwen4|Qwen4 stage" $W/logs/server.log | tail -6
+```
+
+Go on only if the dry run did not exit 2, the log shows `Placement for '...': Split on cuda+cuda:1`, and the caches line says
+`reserved for 32,768 tokens (set by vram.textContextTokens)`. (The dry run's own verdicts will read NO DATA or FAIL for quality and
+compactions; that is expected at 15 requests.)
+
+Run the soak (about 3 hours):
 
 ```bash
 cd $WT && setsid python3 tools/qwen4-soak/long_session.py --base-url http://127.0.0.1:$PORT --model $GGUF \
     --context-limit 32768 --max-hours 3 --server-pid $(cat $W/logs/server.pid) --out $W/run \
     > $W/logs/soak.log 2>&1 < /dev/null &
-tail -f $W/logs/soak.log            # progress: one line at the start, the verdict table at the end
-wc -l $W/run/events.jsonl            # records so far; grep '"kind": "task_result"' for task results
-grep -E "Split|offload" $W/logs/server.log | tail -5      # the placement the planner chose
+tail -f $W/logs/soak.log            # a line per task, probe and compaction; the verdict table at the end
 ```
 
 Outputs, all in `$W/run`: `events.jsonl`, `samples.jsonl`, `state.json`, `config.json`, `workspace/` (every attempt's project),
@@ -177,14 +209,16 @@ file and run `python3 tools/qwen4-soak/long_session.py --out $W/run --resume` (a
 `--server-pid` again if the server was restarted). **Recompute the report:** `--out $W/run --report-only`.
 
 **Stop the server** by its exact id, never by a command-line pattern (other sessions run the same DLL):
-`kill -INT $(cat $W/logs/server.pid)`, then after 30 s `kill $(cat $W/logs/server.pid) 2>/dev/null`; confirm with `nvidia-smi`.
+`kill -TERM $(cat $W/logs/server.pid)` (a background process may ignore SIGINT), then after 30 s
+`kill -KILL $(cat $W/logs/server.pid) 2>/dev/null`; confirm with `nvidia-smi` that its memory is gone.
 Commit nothing from `$W`; the worktree can be removed after the run with the owner's yes.
 
 ## Limits
 
 - The harness is validated against the mock only. The wire format (frame and field names) is copied from the API source, not
-  observed from the real server in this PR: the tiny Qwen4 GGUF test fixtures have no tokenizer or chat template, so the API cannot
-  serve them. The first box run is the first real one.
+  observed from the real server: the tiny Qwen4 GGUF test fixture (`tiny_qwen4exp_f32.gguf`) has no `tokenizer.*` metadata or chat
+  template, so no real-API serve was attempted. The box dry run is the first contact with the real wire; it aborts if a field is
+  missing.
 - The mock's token counts are characters / 4; its speeds and memory readings are invented. Only the box run measures anything.
 - A task's verdict needs the model to say it is done; a task that hits `--task-max-requests` (40) or two compactions is graded as it
   stands.
