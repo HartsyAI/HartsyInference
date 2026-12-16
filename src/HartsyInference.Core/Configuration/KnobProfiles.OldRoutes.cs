@@ -28,8 +28,6 @@ public static partial class KnobProfiles
         .With(EngineKnobs.Qwen4StepGraph, false)
         // The past-budget step's paged decode splits by the bound, not the length.
         .With(EngineKnobs.Qwen4DeviceSelectionStep, false)
-        // The Q8_0 ssm_out reads the file's blocks where the old route read their F16 widening.
-        .With(EngineKnobs.Qwen4SsmOutQ8, false)
         // A follow-up turn prefills in other passes than a fresh one.
         .With(EngineKnobs.TextPrefixReuse, false);
 }

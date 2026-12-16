@@ -417,10 +417,11 @@ public static partial class EngineKnobs
 
     /// <summary>Loads a Qwen4 GGUF's Gated DeltaNet output projection as its Q8_0 blocks and runs it on a GEMV that keeps the F32 input.</summary>
     public static readonly Knob<bool> Qwen4SsmOutQ8 =
-        Bool("numerics.qwen4SsmOutQ8", true, KnobScope.Construction, KnobDomain.Numerics,
+        Bool("numerics.qwen4SsmOutQ8", false, KnobScope.Construction, KnobDomain.Numerics,
             "Loads a Qwen4 GGUF's Gated DeltaNet output projection (ssm_out) with its Q8_0 blocks moved to grouped order and runs it on a " +
-            "Q8_0 GEMV that reads the F32 input (IBackend.LinearF32Input); =0 widens it to F16 for the permutation as before, which reads " +
-            "twice the bytes per token.");
+            "Q8_0 GEMV that reads the F32 input (IBackend.LinearF32Input), half the bytes per token; off by default: against a reference " +
+            "with the same weights its mean KL over 97 forced steps rose by 7% at 2k and 92% at 8k (top-1 no lower), past the 10% gate. " +
+            "=0 widens it to F16 for the permutation.");
 
     /// <summary>Runs a Qwen4 one-token text step past the attention budget as device-position work (<c>Qwen4Model.SelectedAttentionStep</c>).</summary>
     public static readonly Knob<bool> Qwen4DeviceSelectionStep =
