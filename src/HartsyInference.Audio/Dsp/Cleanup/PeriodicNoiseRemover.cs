@@ -10,7 +10,8 @@ namespace HartsyInference.Audio.Dsp.Cleanup;
 /// <para>Music can repeat with the frames too. Drum samples on a beat of whole frames are kept by learning the pattern from the frames between
 /// them, which leaves nothing to learn from when they come every second frame. A note held for most of the song whose overtones fall on
 /// multiples of the frame rate is kept by a limit on single lines; the lower the note, the less that helps, and one at the frame rate itself
-/// cannot be told from the pattern. Such a note can also open the test by itself, so audio without a pattern may be changed by it.</para></remarks>
+/// cannot be told from the pattern. Such notes and drums can also open the test by themselves, so audio without a
+/// pattern may be changed too.</para></remarks>
 internal static class PeriodicNoiseRemover
 {
     /// <summary>Shortest audio with enough frames for the test; shorter audio is returned as it is.</summary>

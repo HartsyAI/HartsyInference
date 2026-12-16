@@ -67,7 +67,8 @@ public sealed class AceFlashMusicModelTests
     [Fact]
     public void AnUnknownCleanupWord_IsRefusedBeforeAModelLoads()
     {
-        foreach (string? word in (string?[])[null, "", "off", "Buzz", "light", "strong"]) MusicService.RejectInvalidTunables(Request() with { Cleanup = word });
+        foreach (string? word in (string?[])[null, "", "off", "Buzz", "light", "strong"])
+            MusicService.RejectInvalidTunables(Request() with { Cleanup = word });
         ArgumentException error = Assert.Throws<ArgumentException>(() => MusicService.RejectInvalidTunables(Request() with { Cleanup = "medium" }));
         Assert.Contains("off, buzz, light or strong", error.Message, StringComparison.Ordinal);
     }

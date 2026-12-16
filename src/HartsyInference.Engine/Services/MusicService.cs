@@ -191,8 +191,8 @@ public sealed class MusicService : IMusicService
         return resolved;
     }
 
-    /// <summary>Refuses a step count or guidance scale no sampler can run and a word that names no cleanup level, by name, instead of passing it to the
-    /// pipeline or quietly substituting the recipe's value.</summary>
+    /// <summary>Refuses a step count or guidance scale no sampler can run, and a word that names no cleanup level, by name,
+    /// instead of passing it to the pipeline or quietly substituting the recipe's value.</summary>
     internal static void RejectInvalidTunables(MusicRequest request)
     {
         if (request.InferSteps is int steps && steps < 1)
