@@ -70,7 +70,9 @@ public static class PixVidKeyNames
         string? mapped;
         if (TryIndexed(module, BlockPrefix, out int block, out string leaf))
         {
+            // The modulation table is a bare parameter of the engine's block, and neither it nor the RMS norms have a bias.
             if (leaf == "modulation_x") return parameter == "weight" ? $"blocks.{block}.scale_shift_table" : null;
+            if (parameter == "bias" && leaf is "self_attn.norm_q" or "self_attn.norm_k" or "cross_attn.norm_q" or "cross_attn.norm_k") return null;
             mapped = _block.TryGetValue(leaf, out string? layer) ? $"blocks.{block}.{layer}" : null;
         }
         else if (TryIndexed(module, HeadUpPrefix, out int up, out leaf))

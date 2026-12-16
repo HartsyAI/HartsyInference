@@ -8,6 +8,7 @@ using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
+using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
@@ -66,6 +67,7 @@ internal sealed class PixVidReference : IDisposable
                 AddStages(errors, prefix, dumpDir, (int)sample.Shape[1], headStages: framesPerChunk == 0);
                 errors["x0"] = RelativeRms(Read($"{prefix}.x0"), FramesFirst(x0));
             }
+            Assert.False(WanVideoDebugDump.Enabled, "stage dumps are still on, so this would not be the path a generation runs");
             Tensor plain = Forward(backend, modelInput, text, timesteps, framesPerChunk);
             errors["plain.x0"] = RelativeRms(Read($"{prefix}.x0"), FramesFirst(plain));
             if (timesteps.Distinct().Count() == 1) errors["v"] = RelativeRms(Read($"{prefix}.v"), Velocity(backend, sample, plain, timesteps[0] / 1000f));

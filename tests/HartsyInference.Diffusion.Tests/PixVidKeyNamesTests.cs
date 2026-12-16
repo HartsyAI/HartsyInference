@@ -59,6 +59,8 @@ public sealed class PixVidKeyNamesTests
     [Theory]
     [InlineData("block_list.0.self_attn.camera.weight")]
     [InlineData("block_list.0.self_attn.norm_v.weight")]
+    [InlineData("block_list.0.self_attn.norm_q.bias")]
+    [InlineData("block_list.0.cross_attn.norm_k.bias")]
     [InlineData("block_list.0.modulation_x.bias")]
     [InlineData("block_list.x.self_attn.wq.weight")]
     [InlineData("head.norm.weight")]
