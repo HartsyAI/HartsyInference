@@ -30,6 +30,7 @@
     <None Include="Fixtures\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\*.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
+    <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
     <None Include="DepthAnything3\Golden\*.f32" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\Shared\BiRefNetStageParity.cs" Link="Shared\BiRefNetStageParity.cs" />
   </ItemGroup>
