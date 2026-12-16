@@ -25,12 +25,12 @@ public sealed class TranscriptJoinerTests
         Assert.Equal(expected, TranscriptJoiner.Join([first, second]));
 
     [Fact]
-    public void ASwitchOfScript_FollowsTheNoSpaceSide()
+    public void ASwitchOfScript_KeepsTheSpaceTheOldJoinGave()
     {
-        Assert.Equal("会議はZoomで行います", TranscriptJoiner.Join(["会議は", "Zoom", "で行います"]));
-        // a Latin piece next to a Japanese one takes no space, as Japanese typography has it
-        Assert.Equal("Zoomで", TranscriptJoiner.Join(["Zoom", "で"]));
-        Assert.Equal("テストtest", TranscriptJoiner.Join(["テスト", "test"]));
+        // the space goes only between two pieces of a no-space script; a Latin piece next to Japanese keeps it, as before the rule
+        Assert.Equal("会議は Zoom で行います", TranscriptJoiner.Join(["会議は", "Zoom", "で行います"]));
+        Assert.Equal("テスト test", TranscriptJoiner.Join(["テスト", "test"]));
+        Assert.Equal("日本語。 Next", TranscriptJoiner.Join(["日本語。", "Next"]));
     }
 
     [Fact]
@@ -44,8 +44,9 @@ public sealed class TranscriptJoinerTests
     [Fact]
     public void ASurrogatePairAtTheJoin_IsReadAsOneCharacter()
     {
-        // U+20BB7 (a CJK extension B ideograph) ends the first piece: no space before the next one.
-        Assert.Equal("\U00020BB7next", TranscriptJoiner.Join(["\U00020BB7", "next"]));
+        // U+20BB7 (a CJK extension B ideograph, one character of two UTF-16 units) is read whole at the join.
+        Assert.Equal("\U00020BB7 next", TranscriptJoiner.Join(["\U00020BB7", "next"]));
+        Assert.Equal("\U00020BB7\U00020BB7", TranscriptJoiner.Join(["\U00020BB7", "\U00020BB7"]));
         Assert.Equal("a \U0001F600", TranscriptJoiner.Join(["a", "\U0001F600"]));
     }
 }

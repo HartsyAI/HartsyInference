@@ -3,8 +3,9 @@ using System.Text;
 namespace HartsyInference.Audio.Text;
 
 /// <summary>Joins the texts of consecutive transcript pieces (long-form windows, phrase segments, speaker spans) with the separator their script
-/// wants. One rule serves every speech-to-text model, chosen by the characters on either side of the join and not by a language code, so a piece that
-/// switches script (a Japanese sentence quoting an English word) joins correctly and a model that reports no language still does.
+/// wants. One rule serves every speech-to-text model, chosen by the characters on either side of the join and not by a language code, so a model that reports no
+/// language still joins correctly. The space is dropped only when both sides are in such scripts; a join between a Latin word and Japanese text keeps
+/// the space the plain join always gave it, so nothing changes outside the scripts that needed the rule.
 ///
 /// <para>Scripts written without spaces between words take no separator: Han, Hiragana, Katakana, the CJK symbols and full-width forms, Hangul is
 /// not among them (Korean spaces its words), and neither are Latin, Cyrillic, Greek, Arabic or Hebrew. Thai, Lao, Khmer and Myanmar also run words
@@ -45,7 +46,7 @@ public static class TranscriptJoiner
         }
         Rune last = LastRune(before);
         Rune first = Rune.GetRuneAt(after, 0);
-        return !WritesWithoutSpaces(last) && !WritesWithoutSpaces(first);
+        return !(WritesWithoutSpaces(last) && WritesWithoutSpaces(first));
     }
 
     /// <summary>Whether <paramref name="rune"/> belongs to a script whose words are not separated by spaces.</summary>
