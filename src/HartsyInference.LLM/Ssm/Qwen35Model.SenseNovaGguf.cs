@@ -60,8 +60,8 @@ public sealed unsafe partial class Qwen35Model
     /// key heads (value head <c>j</c> belongs to key group <c>j % keyHeads</c>), where this engine, like transformers, expects them <i>grouped</i>
     /// (group <c>j / repeat</c>): qkv V rows, z rows, a and b rows, <c>ssm_a</c>, <c>ssm_dt.bias</c>, the V channels of the conv kernel and the
     /// columns of <c>ssm_out</c> are all permuted; (3) the routers are <c>hc_{attn,ffn}_fn.{weight,bias}</c>.
-    /// Row permutations copy whole rows, so they are exact for quantized tensors; the <c>ssm_out</c> column permutation moves whole blocks when
-    /// the block width divides the head width and otherwise widens that tensor to F16 (<see cref="UntileColumns"/>). Later visits of a repeated layer
+    /// Row permutations copy whole rows, so they are exact for quantized tensors; the <c>ssm_out</c> column permutation widens that tensor to F16,
+    /// or moves whole blocks when a caller asks for it and the block width divides the head width (<see cref="UntileColumns"/>). Later visits of a repeated layer
     /// then alias the first visit's tensors.</summary>
     /// <returns>The routers of each physical layer in the mHC range.</returns>
     private static Dictionary<int, MhcRouterWeights> PrepareSenseNovaWeights(Dictionary<string, Tensor> w, IReadOnlyDictionary<string, Tensor> source,
@@ -251,11 +251,11 @@ public sealed unsafe partial class Qwen35Model
     }
 
     /// <summary>A copy of the <c>[out, in]</c> matrix <paramref name="src"/> whose input columns, grouped in heads of <paramref name="headCols"/>,
-    /// are moved from tiled to grouped order. A quantized matrix keeps its type when its block width divides the head width (Q8_0, Q4_0, Q4_1, Q5_0,
-    /// Q5_1 and NVFP4 against 128-wide heads), because a head is then a whole number of blocks and moves as bytes; one whose blocks are wider (the
-    /// K-quants, 256 elements) is widened to F16 first, since the permutation would cut through a block. <paramref name="keepWholeBlocks"/> false widens
-    /// every quantized matrix, which is the route a caller takes when it wants F16 weights regardless.</summary>
-    internal static Tensor UntileColumns(Tensor src, int keyHeads, int repeat, int headCols, List<Tensor> owned, bool keepWholeBlocks = true)
+    /// are moved from tiled to grouped order. A quantized matrix is widened to F16 by default: F16 weights run on every backend. With
+    /// <paramref name="keepWholeBlocks"/> a quantized matrix whose block width divides the head width (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 and NVFP4
+    /// against 128-wide heads) keeps its type: a head is then a whole number of blocks and moves as bytes. One whose blocks are wider (the
+    /// K-quants, 256 elements) is widened either way, since the permutation would cut through a block.</summary>
+    internal static Tensor UntileColumns(Tensor src, int keyHeads, int repeat, int headCols, List<Tensor> owned, bool keepWholeBlocks = false)
     {
         if (repeat == 1) return src;   // identity: keep the file's quantization, no widening
         long rows = src.Shape[0], cols = src.Shape[1];
