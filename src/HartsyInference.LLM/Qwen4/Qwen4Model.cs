@@ -166,7 +166,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
             long extra = AttentionReserveBytes(start, end, tokens) - AttentionReserveBytes(start, end, ReservedContextTokens);
             DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
-            long room = usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - Math.Max(0, usage.PoolUsedBytes)) - ContextHeadroomBytes;
+            long room = usage.FreeBytes + usage.PoolIdleBytes - ContextHeadroomBytes;
             if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
             {
                 throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "

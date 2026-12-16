@@ -6,6 +6,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Experts;
 using HartsyInference.Core.Backends.Routing;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
@@ -709,7 +710,11 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             throw new NotSupportedException("Named routers compute their own logits per row; the caller's router logits do not apply.");
 
         if (_offload is not null && CanRunFusedOffload(backend, n)) return ForwardFusedOffload(backend, x, n, routerLogits);
-        if (_offload is not null && CanRunGroupedOffload(backend, n)) return ForwardGroupedOffload(backend, x, n, routerLogits);
+        if (_offload is not null)
+        {
+            if (CanRunGroupedOffload(backend, n, out long declinedMissing)) return ForwardGroupedOffload(backend, x, n, routerLogits);
+            if (declinedMissing > 0) RecordGroupedOffloadDecline(backend, n, declinedMissing);
+        }
         if (n <= IndexedMaxTokens && CanRunIndexed(backend)) return ForwardIndexed(backend, x, n, routerLogits);
         if (n > IndexedMaxTokens && CanRunGrouped(backend)) return ForwardGrouped(backend, x, n, routerLogits);
 
@@ -1282,11 +1287,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Experts <see cref="ForwardGroupedOffload"/> uploaded for one call (misses the cache did not hold), summed over its calls.</summary>
     internal long GroupedOffloadStreamedExperts { get; private set; }
 
+    /// <summary>Large batches the grouped offload route declined for want of device memory, so the host-routed loop ran them.</summary>
+    internal long GroupedOffloadDeclines { get; private set; }
+
     /// <summary>True when a batch of <paramref name="n"/> tokens under an attached offload can take <see cref="ForwardGroupedOffload"/>: a
     /// large batch, the knobs allow it, routing and shapes the device router and the grouped expert GEMMs reproduce, and room on the device
-    /// for every expert of the layer the cache does not hold (a cold cache uploads them all for the call).</summary>
-    internal bool CanRunGroupedOffload(IBackend backend, int n)
+    /// for every expert of the layer the cache does not hold (a cold cache uploads them all for the call; <see cref="GroupedOffloadFits"/>).
+    /// <paramref name="declinedMissing"/> is the miss bytes when only the room was missing, else 0.</summary>
+    internal bool CanRunGroupedOffload(IBackend backend, int n, out long declinedMissing)
     {
+        declinedMissing = 0;
         if (_offload is null || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
             || !HartsyInference.Core.Configuration.EngineKnobs.MoeGroupedOffload.Value) return false;
         if (_packed is not null || UseHostExpertRuntime || _namedRouterW is not null || IsExpertShard) return false;
@@ -1299,10 +1309,34 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
                 if (!backend.IsWeightResident(w)) missing += Tensor.ComputeByteSize(w.Shape, w.DType);
         }
-        if (missing <= GroupedOffloadFreeUploadBytes) return true;
-        // A device that cannot report its free memory keeps the loop, which uploads a miss at a time.
-        (long free, _) = backend.GetVramInfo();
-        return free > 0 && missing + GroupedOffloadReserveBytes <= free;
+        if (missing <= GroupedOffloadFreeUploadBytes || GroupedOffloadFits(missing, backend.GetDeviceMemoryUsage())) return true;
+        declinedMissing = missing;
+        return false;
+    }
+
+    /// <summary>Whether a grouped offload call that uploads <paramref name="missingBytes"/> of misses fits the device: a mostly warm cache
+    /// (at most <see cref="GroupedOffloadFreeUploadBytes"/>) always does; otherwise the misses and <see cref="GroupedOffloadReserveBytes"/>
+    /// must fit what an allocation can take (<see cref="DeviceMemoryUsage.AvailableBytes"/>: the free bytes and the pool's idle bytes, so
+    /// the copies an earlier call released into a pool that keeps them count as room and the route does not depend on that history). A
+    /// device that reports no free memory keeps the loop.</summary>
+    internal static bool GroupedOffloadFits(long missingBytes, DeviceMemoryUsage usage)
+    {
+        if (missingBytes <= GroupedOffloadFreeUploadBytes) return true;
+        long available = usage.AvailableBytes;
+        return available > 0 && missingBytes + GroupedOffloadReserveBytes <= available;
+    }
+
+    /// <summary>Counts a large batch the grouped route declined for room (here and in the offload's stats) and logs it: the first decline of
+    /// a layer as a warning, every one at debug level, with the numbers.</summary>
+    private void RecordGroupedOffloadDecline(IBackend backend, int n, long missing)
+    {
+        GroupedOffloadDeclines++;
+        _offload?.RecordGroupedDecline();
+        string line = $"[MoE] Layer {_offloadLayer}: a {n}-token batch needs {missing >> 20:N0} MB of uncached experts plus "
+            + $"{GroupedOffloadReserveBytes >> 20} MB on {backend.Device}, which has {backend.GetDeviceMemoryUsage().Describe()}; it runs on the "
+            + "host-routed expert loop instead of the grouped route (the two agree to rounding, not to the bit).";
+        if (GroupedOffloadDeclines == 1) Logs.Warning(line);
+        else Logs.Debug(line);
     }
 
     /// <summary>Miss bytes a grouped offload call uploads without asking the device for its free memory (a mostly warm cache).</summary>

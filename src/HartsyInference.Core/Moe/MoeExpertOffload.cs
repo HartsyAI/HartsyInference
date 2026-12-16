@@ -13,6 +13,10 @@ namespace HartsyInference.Core.Moe;
 /// <param name="Admitted">Experts queued for upload into the cache after a miss.</param>
 public readonly record struct MoeOffloadStats(long ResidentRows, long StreamedRows, long HostRows, long Admitted)
 {
+    /// <summary>Large batches (prefill passes) a layer would have run as one grouped device call but ran on the host-routed loop, because the
+    /// device had no room for the experts it would upload.</summary>
+    public long GroupedDeclines { get; init; }
+
     /// <summary>Share of routed pairs served from the device cache.</summary>
     public double ResidentShare => ResidentRows + StreamedRows + HostRows == 0 ? 0 : (double)ResidentRows / (ResidentRows + StreamedRows + HostRows);
 
@@ -49,7 +53,7 @@ public sealed class MoeExpertOffload : IDisposable
     private readonly Dictionary<int, Func<ExpertKey, ExpertWeights>> _layers = [];
     private readonly Dictionary<int, long> _expertBytes = [];
     private readonly Dictionary<ExpertKey, int> _missCounts = [];
-    private long _residentRows, _streamedRows, _hostRows, _admitted;
+    private long _residentRows, _streamedRows, _hostRows, _admitted, _groupedDeclines;
     private int _disposed;
 
     /// <summary>Creates the offload over <paramref name="cache"/>, which must not have been used yet.</summary>
@@ -102,7 +106,11 @@ public sealed class MoeExpertOffload : IDisposable
 
     /// <summary>Where routed pairs have run so far.</summary>
     public MoeOffloadStats Stats => new(Interlocked.Read(ref _residentRows), Interlocked.Read(ref _streamedRows),
-        Interlocked.Read(ref _hostRows), Interlocked.Read(ref _admitted));
+        Interlocked.Read(ref _hostRows), Interlocked.Read(ref _admitted)) { GroupedDeclines = Interlocked.Read(ref _groupedDeclines) };
+
+    /// <summary>Counts a large batch that ran on the host-routed loop because the grouped device call had no room
+    /// (<see cref="MoeOffloadStats.GroupedDeclines"/>).</summary>
+    public void RecordGroupedDecline() => Interlocked.Increment(ref _groupedDeclines);
 
     /// <summary>Makes <paramref name="layer"/>'s experts resolvable; call once per MoE layer before its first forward.</summary>
     public void RegisterLayer(int layer, int expertCount, Func<ExpertKey, ExpertWeights> resolve)

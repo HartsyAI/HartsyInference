@@ -2682,7 +2682,8 @@ public sealed partial class TextService : ITextService, IDisposable
         return $"{stats.ResidentShare:P1} of routed rows from the GPU cache, {stats.DeviceShare:P1} on the GPU including streamed "
             + $"({stats.ResidentRows} resident, {stats.StreamedRows} streamed, "
             + $"{stats.HostRows} on the CPU); {stats.Admitted} experts admitted; cache {ByteFormat.GbF1(cache.ResidentBytes)} of "
-            + $"{ByteFormat.GbF1(cache.BudgetBytes)} ({cache.ResidentExperts} experts).";
+            + $"{ByteFormat.GbF1(cache.BudgetBytes)} ({cache.ResidentExperts} experts)"
+            + (stats.GroupedDeclines > 0 ? $"; {stats.GroupedDeclines} prefill batches ran the host-routed loop for want of device memory." : ".");
     }
 
     /// <summary>Logs once per slot when a request asks for a different placement than the loaded model was given; the
