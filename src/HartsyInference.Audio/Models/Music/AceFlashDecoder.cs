@@ -26,15 +26,22 @@ public sealed class AceFlashDecoder : IDisposable
 
     private AceFlashDecoder(IReadOnlyDictionary<string, Tensor> weights, bool channelsLast)
     {
+        _first = new Block("pre_split_block", 1, 1);
+        (int Rows, int Columns)[] strides = [(2, 2), (2, 2), (1, 2), (1, 2), (1, 4), (1, 2), (1, 2)];
+        _stages = [.. strides.Select((s, i) => new Block($"decoder_stream.{i}", s.Rows, s.Columns))];
         foreach ((string key, Tensor tensor) in weights)
         {
             if (key.EndsWith("weight", StringComparison.Ordinal)) _weights[key] = Convolution(tensor, channelsLast, key);
             else if (key.EndsWith(InverseBeta, StringComparison.Ordinal)) _weights[key[..^InverseBeta.Length] + "beta"] = Inverted(tensor);
             else _weights[key] = Copy(tensor, tensor.Shape);
         }
-        _first = new Block("pre_split_block", 1, 1);
-        (int Rows, int Columns)[] strides = [(2, 2), (2, 2), (1, 2), (1, 2), (1, 4), (1, 2), (1, 2)];
-        _stages = [.. strides.Select((s, i) => new Block($"decoder_stream.{i}", s.Rows, s.Columns))];
+        foreach (Block block in _stages.Prepend(_first))
+        {
+            string name = block.Name + ".transposed_conv.";
+            using Tensor kernel = _weights[name + "weight"], bias = _weights[name + "bias"];
+            _weights[name + "weight"] = Phases(kernel, block);
+            _weights[name + "bias"] = Repeated(bias, block.Rows * block.Columns);
+        }
     }
 
     private readonly record struct Block(string Name, int Rows, int Columns);
@@ -133,7 +140,7 @@ public sealed class AceFlashDecoder : IDisposable
     private Tensor RunBlock(IBackend backend, Tensor x, Block block)
     {
         long rows = x.Shape[2], columns = x.Shape[3];
-        Tensor convolution = _weights[block.Name + ".conv1.weight"], transposed = _weights[block.Name + ".transposed_conv.weight"];
+        Tensor convolution = _weights[block.Name + ".conv1.weight"];
         long channels = convolution.Shape[0];
         TensorShape small = new(1, channels, rows, columns), large = new(1, channels, rows * block.Rows, columns * block.Columns);
         Tensor shortcut = x;
@@ -153,15 +160,33 @@ public sealed class AceFlashDecoder : IDisposable
         Tensor hidden = new(small, DType.F32);
         using (Tensor bent = Snake(backend, x, block.Name + ".act", keep: ReferenceEquals(shortcut, x)))
             backend.Conv2D(hidden, bent, convolution, _weights[block.Name + ".conv1.bias"], 1, 1, 1, 1);
-        Tensor grown = new(large, DType.F32);
+        Tensor phases = new(new TensorShape(1, channels * block.Rows * block.Columns, rows, columns), DType.F32);
         using (Tensor bent = Snake(backend, hidden, block.Name + ".act", keep: false))
-        {
-            backend.ConvTranspose2d(grown, bent, transposed, _weights[block.Name + ".transposed_conv.bias"], block.Rows, block.Columns,
-                ((int)transposed.Shape[2] - block.Rows) / 2, ((int)transposed.Shape[3] - block.Columns) / 2);
-        }
+            backend.Conv2D(phases, bent, _weights[block.Name + ".transposed_conv.weight"], _weights[block.Name + ".transposed_conv.bias"], 1, 1, 1, 1);
+        Tensor grown = Interleave(backend, phases, block, large);
         backend.Add(grown, grown, shortcut);
         shortcut.Dispose();
         return grown;
+    }
+
+    /// <summary>Puts the phases of <see cref="Phases"/> next to each other: <c>[1, channels · phases, rows, columns]</c> to <paramref name="large"/>. Takes <paramref name="phases"/> over.</summary>
+    private static Tensor Interleave(IBackend backend, Tensor phases, Block block, TensorShape large)
+    {
+        int channels = (int)large[1], rows = (int)phases.Shape[2], columns = (int)phases.Shape[3], wide = columns * block.Columns;
+        Tensor result = phases;
+        if (block.Columns > 1)
+        {
+            using Tensor input = result.IntoShape(new TensorShape((long)channels * block.Rows, block.Columns, (long)rows * columns));
+            result = new Tensor(new TensorShape((long)channels * block.Rows, (long)rows * columns, block.Columns), DType.F32);
+            backend.Transpose2D(result, input, block.Columns, rows * columns);
+        }
+        if (block.Rows > 1)
+        {
+            using Tensor input = result.IntoShape(new TensorShape(channels, block.Rows, rows, wide));
+            result = new Tensor(new TensorShape(channels, rows, block.Rows, wide), DType.F32);
+            backend.Permute0213(result, input, block.Rows, rows, wide);
+        }
+        return result.IntoShape(large);
     }
 
     /// <summary><c>x + sin²(alpha x) / beta</c> with one alpha and one beta for each element of the last dimension. Takes <paramref name="x"/> over unless
@@ -226,6 +251,44 @@ public sealed class AceFlashDecoder : IDisposable
                     to[(int)(((transposed ? i * outer + o : o * inner + i) * taps) + tap)] = from[(int)((o * taps + tap) * inner + i)];
             }
         }
+        return result;
+    }
+
+    /// <summary>A transposed convolution as a plain 3x3 convolution with one output for each of the <c>Rows · Columns</c> samples an input position grows into. The result is the
+    /// same; the plain convolution is the one every backend has a fast route for (CUDA's transposed convolution took 49 s for 12 s of audio).</summary>
+    private static Tensor Phases(Tensor kernel, Block block)
+    {
+        int inner = (int)kernel.Shape[0], outer = (int)kernel.Shape[1], height = (int)kernel.Shape[2], width = (int)kernel.Shape[3];
+        int padRows = (height - block.Rows) / 2, padColumns = (width - block.Columns) / 2;
+        // An input position reaches the output samples of its own step and of one step to either side, so three taps hold every weight.
+        if ((block.Rows - 1 + padRows) / block.Rows > 1 || (height - 1 - padRows) / block.Rows > 1 || (block.Columns - 1 + padColumns) / block.Columns > 1 || (width - 1 - padColumns) / block.Columns > 1)
+            throw new NotSupportedException($"The audio decoder's transposed convolution {block.Name} has an unexpected kernel of {height}x{width}.");
+        Tensor result = new(new TensorShape((long)outer * block.Rows * block.Columns, inner, 3, 3), DType.F32);
+        ReadOnlySpan<float> from = kernel.AsReadOnlySpan<float>();
+        Span<float> to = result.AsSpan<float>();
+        to.Clear();
+        for (int o = 0; o < outer; o++)
+        {
+            for (int phase = 0; phase < block.Rows * block.Columns; phase++)
+            {
+                for (int tap = 0; tap < 9; tap++)
+                {
+                    int y = phase / block.Columns + padRows - block.Rows * (tap / 3 - 1), x = phase % block.Columns + padColumns - block.Columns * (tap % 3 - 1);
+                    if (y < 0 || y >= height || x < 0 || x >= width) continue;
+                    int target = (o * block.Rows * block.Columns + phase) * inner * 9 + tap, source = (o * height + y) * width + x, step = outer * height * width;
+                    for (int i = 0; i < inner; i++) to[target + i * 9] = from[source + i * step];
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Tensor Repeated(Tensor bias, int times)
+    {
+        Tensor result = new(new TensorShape(bias.ElementCount * times), DType.F32);
+        ReadOnlySpan<float> from = bias.AsReadOnlySpan<float>();
+        Span<float> to = result.AsSpan<float>();
+        for (int i = 0; i < from.Length; i++) to.Slice(i * times, times).Fill(from[i]);
         return result;
     }
 

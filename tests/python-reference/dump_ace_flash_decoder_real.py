@@ -1,4 +1,4 @@
-"""Upstream's ACE Music V1 Flash audio decoder on the released weights, for the latents dump_ace_flash_flow_real.py wrote, in F32 and in upstream's default F16. For
+"""Upstream's ACE Music V1 Flash audio decoder on the released weights, for the latents dump_ace_flash_flow_real.py wrote, in F32, TF32 and upstream's default F16. For
 AceFlashDecoderRealTests; the output is not committed.
 
 Usage: python -I dump_ace_flash_decoder_real.py <ACE-Music-V1-Flash checkout> <folder holding loguru.py, or -> <release>/decoder <folder with flow_reference.safetensors, also the output>
@@ -22,7 +22,9 @@ from acemusic.backend.pytorch.audio_decoder import AceMusicFlashAudioDecoder
 folder = Path(sys.argv[4])
 latents = load_file(str(folder / "flow_reference.safetensors"))["latents"]
 out = {}
-for name, half in (("pcm", "0"), ("pcm_f16", "1")):
+# PyTorch's convolutions run TF32 unless told otherwise.
+for name, half, tf32 in (("pcm", "0", False), ("pcm_tf32", "0", True), ("pcm_f16", "1", True)):
+    torch.backends.cudnn.allow_tf32 = tf32
     os.environ["ACEMUSIC_DECODER_HALF"] = half
     decoder = AceMusicFlashAudioDecoder(Path(sys.argv[3]), "cuda")
     torch.cuda.reset_peak_memory_stats()
@@ -32,5 +34,7 @@ for name, half in (("pcm", "0"), ("pcm_f16", "1")):
         print(name, run, "run", round(time.perf_counter() - started, 2), "s, peak", round(torch.cuda.max_memory_allocated() / 2**30, 2), "GiB allocated")
     del decoder
     torch.cuda.empty_cache()
-print("F16 against F32, relRMS", float((out["pcm_f16"] - out["pcm"]).norm() / out["pcm"].norm()), "peak", float(out["pcm"].abs().max()))
+for name in ("pcm_tf32", "pcm_f16"):
+    print(name, "against plain F32, relRMS", float((out[name] - out["pcm"]).norm() / out["pcm"].norm()))
+print("peak", float(out["pcm"].abs().max()))
 save_file({k: v.contiguous().clone() for k, v in out.items()}, str(folder / "decoder_reference.safetensors"))

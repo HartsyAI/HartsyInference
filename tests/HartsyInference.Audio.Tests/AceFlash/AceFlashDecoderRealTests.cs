@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Audio.Tests.VoiceIsolator;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -32,11 +33,22 @@ public sealed class AceFlashDecoderRealTests(ITestOutputHelper output)
         Tensor rows = flow.Weights["latents"];
         using Tensor latents = new(new TensorShape(1, rows.Shape[0], rows.Shape[1]), DType.F32);
         rows.AsReadOnlySpan<float>().CopyTo(latents.AsSpan<float>());
+        string exact;
+        double exactError;
+        using (ExactGemmScope scope = new(cuda)) (exactError, exact) = Measure(cuda, decoder, latents, expected.Weights["pcm"]);
+        (double error, string report) = Measure(cuda, decoder, latents, expected.Weights["pcm"]);
+        report = $"exact: {exact}\ndefault: {report}";
+        output.WriteLine(report);
+        Assert.True(exactError < 2e-4 && error < 1e-2, report);
+    }
+
+    private static (double Error, string Report) Measure(CudaBackend cuda, AceFlashDecoder decoder, Tensor latents, Tensor reference)
+    {
         decoder.Decode(cuda, latents);
         Stopwatch clock = Stopwatch.StartNew();
         (float[] left, float[] right) = decoder.Decode(cuda, latents);
         clock.Stop();
-        ReadOnlySpan<float> pcm = expected.Weights["pcm"].AsReadOnlySpan<float>();
+        ReadOnlySpan<float> pcm = reference.AsReadOnlySpan<float>();
         Assert.Equal(pcm.Length, 2 * left.Length);
         double error = 0, energy = 0;
         for (int i = 0; i < left.Length; i++)
@@ -44,9 +56,7 @@ public sealed class AceFlashDecoderRealTests(ITestOutputHelper output)
             error += Math.Pow(pcm[2 * i] - left[i], 2) + Math.Pow(pcm[2 * i + 1] - right[i], 2);
             energy += Math.Pow(pcm[2 * i], 2) + Math.Pow(pcm[2 * i + 1], 2);
         }
-        string report = $"relRMS {Math.Sqrt(error / energy):E2}; {left.Length / (double)AceFlashDecoder.SampleRate:F1} s of audio in {clock.Elapsed.TotalSeconds:F2} s, "
-            + $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
-        output.WriteLine(report);
-        Assert.True(Math.Sqrt(error / energy) < 2e-3, report);
+        return (Math.Sqrt(error / energy), $"relRMS {Math.Sqrt(error / energy):E2}; {left.Length / (double)AceFlashDecoder.SampleRate:F1} s of audio in {clock.Elapsed.TotalSeconds:F2} s, "
+            + $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB");
     }
 }
