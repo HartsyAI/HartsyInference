@@ -16,8 +16,11 @@ namespace HartsyInference.ThreeD.Tests.Grog3D;
 [Trait("Category", "GpuIntegration")]
 public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
 {
-    // Looser than the CPU bounds: the device matrix multiplies may run in TF32 or with another summation order.
-    private const double Bound = 2e-2;
+    // Measured on the 3060 (relative RMS, worst stage over the three flows): Vulkan 7.5e-7, CUDA 1.7e-4 (the velocity; the earlier stages stay near 4e-7 on both). The bounds
+    // are about four times those, so a result near either is a finding.
+    private const double VulkanBound = 3e-6;
+    private const double CudaBound = 7e-4;
+    private double _bound;
 
     [Fact]
     public void OnCuda_EveryStageMatchesUpstream()
@@ -54,6 +57,7 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
 
     private void RunAll(IBackend backend)
     {
+        _bound = backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
         output.WriteLine($"backend {backend.GetType().Name}, build {(IsDebug ? "Debug" : "Release")}");
         List<string> failures = [];
         Structure(backend, failures);
@@ -159,7 +163,7 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
 
         double relative = Math.Sqrt(sum / Math.Max(norm, 1e-30));
         output.WriteLine($"{stage}: relative RMS {relative:E2}, max abs {worst:E2}, values {x.Length}");
-        if (!(relative <= Bound) || double.IsInfinity(worst))
+        if (!(relative <= _bound) || double.IsInfinity(worst))
         {
             failures.Add($"{stage}: relative RMS {relative:E3}, max abs {worst:E3}");
         }
