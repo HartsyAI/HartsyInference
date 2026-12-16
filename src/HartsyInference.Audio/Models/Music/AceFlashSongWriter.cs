@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using HartsyInference.Audio.Notation;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Audio.Models.Music;
@@ -55,7 +56,14 @@ public sealed partial class AceFlashSongWriter
         (string? score, bool truncated) = request.WriteScore ? WriteScore(request, _model.Encode(opened), progress, cancel) : (null, false);
         string prefix = score is null ? $"{AceFlashPrompt.Chat(request.Caption, lyrics, score: false)}{plan.Text}"
             : $"{opened}{score}{AceFlashScore.End}";
-        int[] codes = WriteMusic(request, _model.Encode($"{prefix}\n\n"), budget, progress, cancel);
+        int[] read = _model.Encode($"{prefix}\n\n");
+        int room = MaxContext - read.Length, wanted = (int)Math.Min(budget, Math.Ceiling(duration * TokensPerSecond));
+        if (room < wanted)
+        {
+            Logs.Warning($"ACE Music V1 Flash: the {(score is null ? "text" : "score")} before the music leaves room for {Math.Max(0, room) / TokensPerSecond} s "
+                + $"of the {duration:0.#} s planned, so the song ends early.");
+        }
+        int[] codes = WriteMusic(request, read, budget, progress, cancel);
         return new AceFlashSong(plan, duration, score, truncated, codes);
     }
 
@@ -68,7 +76,7 @@ public sealed partial class AceFlashSongWriter
         string written = _model.Decode(ids);
         int end = written.IndexOf(AceFlashScore.End, StringComparison.Ordinal);
         if (end >= 0) return (written[..end], false);
-        string? bars = AceFlashScore.CompleteBars(written);
+        string? bars = AbcNotation.ThroughLastBar(written);
         Logs.Warning($"ACE Music V1 Flash: the score was not closed; "
             + $"{(bars is null ? "it has no complete bar and is left out" : "its complete bars are kept")}.");
         return (bars is null ? null : $"{bars}\n", true);
