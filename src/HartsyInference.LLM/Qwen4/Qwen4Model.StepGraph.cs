@@ -154,32 +154,34 @@ public sealed partial class Qwen4Model
         }
     }
 
-    /// <summary>The resident <c>[rows, head dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
+    /// <summary>The resident <c>[rows, rotary dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
     /// <paramref name="rows"/> long.</summary>
     private (Tensor Cos, Tensor Sin) EnsureRopeTable(IBackend be, int rows)
     {
         if (_ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) have) && have.Cos.Shape[0] >= rows) return have;
         int capacity = InitialRopeRows;
         while (capacity < rows) capacity *= 2;
-        int hd = _cfg.HeadDim, R = _cfg.RotaryDim, half = R / 2;
-        float[] cos = new float[(long)capacity * hd], sin = new float[(long)capacity * hd];
-        for (int j = 0; j < half; j++)
+        // One entry per rotated element (the decode rotation reads the table's width as its row stride): past the 2,048-token budget the
+        // table reaches tens of thousands of rows, and a head-wide one was four times the bytes to build and upload on that step.
+        int R = _cfg.RotaryDim, half = R / 2;
+        float[] cos = new float[(long)capacity * R], sin = new float[(long)capacity * R];
+        Parallel.For(0, half, j =>
         {
             float invFreq = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
             for (int t = 0; t < capacity; t++)
             {
                 float ang = t * invFreq;
-                cos[(long)t * hd + j] = cos[(long)t * hd + j + half] = MathF.Cos(ang);
-                sin[(long)t * hd + j] = sin[(long)t * hd + j + half] = MathF.Sin(ang);
+                cos[(long)t * R + j] = cos[(long)t * R + j + half] = MathF.Cos(ang);
+                sin[(long)t * R + j] = sin[(long)t * R + j + half] = MathF.Sin(ang);
             }
-        }
+        });
         if (have.Cos is not null)
         {
             be.FreeWeights([have.Cos, have.Sin]);
             have.Cos.Dispose();
             have.Sin.Dispose();
         }
-        (Tensor Cos, Tensor Sin) table = (HostMath.Tensor(cos, capacity, hd), HostMath.Tensor(sin, capacity, hd));
+        (Tensor Cos, Tensor Sin) table = (HostMath.Tensor(cos, capacity, R), HostMath.Tensor(sin, capacity, R));
         be.PreloadWeights([table.Cos, table.Sin]);
         _ropeFull[be] = table;
         _ropeGeneration++;

@@ -40,6 +40,7 @@ public sealed partial class Qwen4Model
     private void PrepareSelectionStep(IBackend be, Qwen4AttentionCache cache, int p)
     {
         cache.EnsureRoomForOne(be);
+        if (!PagedStepAdmitted(be, cache)) return;
         EnsureRopeTable(be, p + 1);
         if (!_selectionStepWritten.Add(be)) return;
         if (!_selectionStep.TryGetValue(be, out (Tensor Limits, Tensor Lengths, ulong GroupPos, Tensor HeadWeights) inputs))
@@ -104,10 +105,7 @@ public sealed partial class Qwen4Model
             try
             {
                 using Tensor q = qRot.IntoShape(new TensorShape(1, Hq, 1, hd));
-                AttentionKvPages pages = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1);
-                // The host length only bounds the work: the most a row past the budget attends (the kept groups and a full own group).
-                AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pages, [kept * G + G], causal: true,
-                    1f / MathF.Sqrt(hd)) with { DeviceSequenceLengths = lengths };
+                AttentionCall call = PagedStepCall(context, q, cache, table, lengths);
                 using (StageProfiler.Begin(be, StageName, "attn.sparse")) be.Attention(in call);
             }
             catch
@@ -118,6 +116,34 @@ public sealed partial class Qwen4Model
             return GateAndProject(be, context, gateRows, 1, Hq * hd, sa);
         }
     }
+
+    /// <summary>The selected step's paged decode: the query row over the cache's pages in <paramref name="table"/> (the kept groups and the
+    /// row's own group), its attended length read from the device I32 <paramref name="lengths"/>.</summary>
+    private AttentionCall PagedStepCall(Tensor context, Tensor q, Qwen4AttentionCache cache, Tensor table, Tensor lengths)
+    {
+        int G = _cfg.IndexerCompressRatio, kept = _cfg.IndexerBudget / G;
+        AttentionKvPages pages = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1);
+        // The host length only bounds the work: the most a row past the budget attends (the kept groups and a full own group).
+        return AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pages, [kept * G + G], causal: true,
+            1f / MathF.Sqrt(_cfg.HeadDim)) with { DeviceSequenceLengths = lengths };
+    }
+
+    /// <summary>True when <paramref name="be"/> runs the selected step's paged decode on a kernel (<see cref="IBackend.AdmitsPagedAttention"/>,
+    /// asked once per backend on stand-ins of the step's shapes); a head width no paged row takes keeps the multi-row route.</summary>
+    private bool PagedStepAdmitted(IBackend be, Qwen4AttentionCache cache)
+    {
+        if (_pagedStepAdmitted.TryGetValue(be, out bool admitted)) return admitted;
+        int Hq = _cfg.NumHeads, hd = _cfg.HeadDim, kept = _cfg.IndexerBudget / _cfg.IndexerCompressRatio;
+        using Tensor context = new(new TensorShape(1, Hq * hd), DType.F32);
+        using Tensor q = new(new TensorShape(1, Hq, 1, hd), DType.F32);
+        using Tensor table = new(new TensorShape(1, kept + 1), DType.I32);
+        using Tensor lengths = new(new TensorShape(1), DType.I32);
+        admitted = be.AdmitsPagedAttention(PagedStepCall(context, q, cache, table, lengths));
+        _pagedStepAdmitted[be] = admitted;
+        return admitted;
+    }
+
+    private readonly Dictionary<IBackend, bool> _pagedStepAdmitted = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Writes <paramref name="value"/> into the device I32 <c>[1]</c> <paramref name="target"/>, keeping its buffer.</summary>
     private static void WriteCount(IBackend be, Tensor target, int value)
