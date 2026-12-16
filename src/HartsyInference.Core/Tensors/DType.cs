@@ -114,6 +114,10 @@ public readonly record struct DType(string Name, int SizeInBytes, bool IsQuantiz
     /// <summary>OCP MX microscaling 4-bit (E2M1 codewords + shared E8M0 block scale, ggml type id 39). 32 values / 17 bytes per block: 1-byte power-of-two scale + 16 bytes of packed 4-bit codewords.</summary>
     public static readonly DType MXFP4 = new("MXFP4", 0, true, 17, 32);
 
+    /// <summary>NVIDIA NVFP4 in ggml's block layout (ggml type id 40). 64 values / 36 bytes: four UE4M3 scales (one per 16 values) then 32 bytes of packed E2M1 nibbles.
+    /// Not the ModelOpt layout (<see cref="QuantEncoding.Nvfp4"/>), whose scales live in a separate tensor.</summary>
+    public static readonly DType NVFP4 = new("NVFP4", 0, true, 36, 64);
+
     // ── Scalar-grid block quants (ggml type IDs 41-42) ─────────────────
 
     /// <summary>1-bit block quantization (ggml type id 41), 128 values per block: 2 bytes fp16 scale + 16 bytes of sign bits
