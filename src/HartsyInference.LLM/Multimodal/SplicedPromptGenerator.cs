@@ -74,7 +74,8 @@ public sealed class SplicedPromptGenerator
 
         maxNew = CapToWhatFits(promptLength, maxNew, options.ReserveBytes);
         int hidden = config.HiddenSize;
-        // One position past the reply: the last step feeds the final token back before the loop sees the limit.
+        // The loop stops before it feeds the last reply token back, so the cache never holds more than the prompt and maxNew - 1 steps; the extra
+        // position is slack.
         int limit = promptLength + maxNew + 1;
         using ISequenceState state = _model.CreateSequenceState(new SequenceStateOptions(limit));
         long started = Stopwatch.GetTimestamp();
@@ -108,11 +109,21 @@ public sealed class SplicedPromptGenerator
         };
     }
 
-    /// <summary>Lowers the reply limit to the cache the device can hold beside what it already holds; the limit stands where the backend does not say.</summary>
-    private int CapToWhatFits(int promptLength, int maxNew, long reserveBytes)
+    /// <summary>Lowers the reply limit to the cache the device can hold beside what it already holds; the limit stands where the backend does not say.
+    /// The model's weights must already be resident on the device (preloaded, or loaded by an earlier forward): memory they have not claimed yet reads
+    /// as free, and the cap would come out too high.</summary>
+    private int CapToWhatFits(int promptLength, int maxNew, long reserveBytes) =>
+        CapReply(_backend.TrimMemoryPool, _backend.GetVramInfo, _model.EstimateSequenceBytes(1), promptLength, maxNew, reserveBytes);
+
+    /// <summary>The cap itself, with the device's two answers passed in so a test can supply them.</summary>
+    /// <param name="trimPool">Hands the allocator's idle pool back to the driver; called before the free memory is read, because the driver counts
+    /// what the pool keeps for reuse as used, and a pool left over from an earlier phase would make a reply look shorter, or the prompt look as if
+    /// it did not fit.</param>
+    /// <param name="vramInfo">Free and total device memory; a total of zero means the backend does not say.</param>
+    internal static int CapReply(Action trimPool, Func<(long FreeBytes, long TotalBytes)> vramInfo, long perToken, int promptLength, int maxNew, long reserveBytes)
     {
-        (long free, long total) = _backend.GetVramInfo();
-        long perToken = _model.EstimateSequenceBytes(1);
+        trimPool();
+        (long free, long total) = vramInfo();
         if (total <= 0 || perToken <= 0) return maxNew;
         long fits = (free - reserveBytes) / perToken - promptLength - 1;
         if (fits < 1)

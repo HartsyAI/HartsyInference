@@ -66,10 +66,11 @@ public sealed class DeepEncoder : IDisposable
         }
     }
 
-    /// <summary>Every weight a forward reads, for a caller that preloads them or frees the tower's device copies once the image is encoded (the
-    /// blocks' relative-position tables exist after the first encode).</summary>
+    /// <summary>Every weight a forward reads on the device, for a caller that preloads them or frees the tower's device copies once the image is
+    /// encoded (the blocks' relative-position tables exist after the first encode). The row-end and separator rows are added on the host and are not
+    /// listed.</summary>
     public IEnumerable<Tensor> EnumerateWeights() =>
-        [.. _sam.EnumerateWeights(), .. _clip.EnumerateWeights(), _projectorWeight, _projectorBias, _rowEnd, _separator];
+        [.. _sam.EnumerateWeights(), .. _clip.EnumerateWeights(), _projectorWeight, _projectorBias];
 
     /// <summary>Width of the output rows, the decoder's hidden size.</summary>
     public int OutputDim => _outputDim;

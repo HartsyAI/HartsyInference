@@ -270,6 +270,52 @@ public sealed unsafe class DeepseekOcrDecoderTests
         Assert.Throws<ArgumentException>(() => Run(model, backend, new Tok(), features, 10, prompt: [.. longPrompt, .. Enumerable.Repeat(3, 5)]));
     }
 
+    /// <summary>A device whose free memory reads low until its idle pool is trimmed, as a driver's does.</summary>
+    private sealed class FakeDevice(long freeBeforeTrim, long freeAfterTrim)
+    {
+        private bool _trimmed;
+        public int Trims { get; private set; }
+        public void Trim() { Trims++; _trimmed = true; }
+        public (long, long) Info() => (_trimmed ? freeAfterTrim : freeBeforeTrim, 1L << 40);
+    }
+
+    [Fact]
+    public void ReplyCap_ReadsTheFreeMemoryAfterTheIdlePoolIsHandedBack()
+    {
+        FakeDevice device = new(freeBeforeTrim: 0, freeAfterTrim: 1000 * (8 + 1 + 6));   // 1000 bytes a token: the prompt, the slack position, 6 reply tokens
+        int cap = SplicedPromptGenerator.CapReply(device.Trim, device.Info, perToken: 1000, promptLength: 8, maxNew: 40, reserveBytes: 0);
+        Assert.Equal(6, cap);
+        Assert.Equal(1, device.Trims);
+    }
+
+    [Fact]
+    public void ReplyCap_KeepsTheLimitThatFits_AndTheOneForABackendThatSaysNothing()
+    {
+        FakeDevice roomy = new(1 << 30, 1 << 30);
+        Assert.Equal(40, SplicedPromptGenerator.CapReply(roomy.Trim, roomy.Info, 1000, 8, 40, 0));
+        Assert.Equal(40, SplicedPromptGenerator.CapReply(() => { }, () => (0, 0), 1000, 8, 40, 0));
+        Assert.Equal(40, SplicedPromptGenerator.CapReply(() => { }, () => (5, 100), 0, 8, 40, 0));
+    }
+
+    [Fact]
+    public void ReplyCap_RefusesAPromptWhoseCacheDoesNotFitEvenAfterTheTrim()
+    {
+        FakeDevice device = new(freeBeforeTrim: 1 << 30, freeAfterTrim: 64);
+        HartsyInferenceException error = Assert.Throws<HartsyInferenceException>(
+            () => SplicedPromptGenerator.CapReply(device.Trim, device.Info, 1000, 8, 40, 0));
+        Assert.Contains("KV cache", error.Message);
+        Assert.Equal(1, device.Trims);
+    }
+
+    [Fact]
+    public void SplicedPrompt_OnABackendThatReportsNoMemory_KeepsTheRequestedLimit()
+    {
+        using CpuBackend backend = new();
+        GenericTransformer model = Tiny(12);
+        using Tensor features = T(Random(new Random(6), 4 * Hidden), 4, Hidden);
+        Assert.Equal(40, Run(model, backend, new Tok(), features, 40).Tokens);
+    }
+
     [Fact]
     public void SplicedPrompt_RefusesMismatchedPlaceholders_AndATokenizerWithoutStopIds()
     {

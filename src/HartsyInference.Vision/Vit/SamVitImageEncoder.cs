@@ -234,6 +234,9 @@ public sealed class SamVitImageEncoder : IDisposable
     public void Dispose()
     {
         foreach (VitBlock? b in _blocks ?? []) b?.Dispose();
+        // The views go before the tensors they were taken from.
+        _posTokens?.Dispose();
+        _posEmbed?.Dispose();
         foreach (Tensor t in _owned) t.Dispose();
         _owned.Clear();
     }

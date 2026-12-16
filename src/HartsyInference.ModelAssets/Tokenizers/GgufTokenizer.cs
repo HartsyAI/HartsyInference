@@ -33,6 +33,8 @@ public sealed class GgufTokenizer : ILlmTokenizer
     private readonly Dictionary<string, int> _mergeRank;     // "left right" → rank (priority)
     private readonly Dictionary<string, int> _specialByLiteral;
     private readonly string[] _specialLiterals;              // sorted by length desc (longest-match)
+    private readonly string[] _guardedLiterals;              // the special literals plus the plain added tokens shaped like template markers
+    private readonly Dictionary<string, int>? _markerLiteralToId;
     private readonly HashSet<int> _specialIds;
     private readonly Regex? _preTokenRegex;                  // family-specific pre-token split
     private readonly PreTokenizerPipeline? _pipeline;        // multi-stage HF pre-tokenizer (wins over the regex)
@@ -99,11 +101,20 @@ public sealed class GgufTokenizer : ILlmTokenizer
                 if (id >= 0 && id < tokens.Length && text.Length > 0 && !_specialIds.Contains(id))
                     _literalToId.TryAdd(text, id);
             }
+            // A template-shaped token (<|User|>, <｜Assistant｜>) is ordinary text to the decoder, but a chat template renders it as a turn
+            // boundary. It is therefore not found in raw text: ordinary encoding would turn a message's own "<｜User｜>" into the marker, whatever the
+            // escaper did. A template names it through SpecialId, and SpecialLiterals lists it for the escaper that guards message content.
+            Dictionary<string, int> markers = _literalToId.Where(kv => LooksTemplateSpecial(kv.Key) || LooksFullWidthTemplateSpecial(kv.Key))
+                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+            foreach (string marker in markers.Keys) _literalToId.Remove(marker);
+            if (markers.Count > 0) _markerLiteralToId = markers;
             if (_literalToId.Count > 0)
                 _literalRegex = new Regex(string.Join('|', _literalToId.Keys.OrderByDescending(k => k.Length).ThenBy(k => k, StringComparer.Ordinal).Select(Regex.Escape)),
                     RegexOptions.CultureInvariant);
             else _literalToId = null;
         }
+
+        _guardedLiterals = _markerLiteralToId is null ? _specialLiterals : [.. _specialLiterals.Concat(_markerLiteralToId.Keys).OrderByDescending(l => l.Length)];
 
         BosId = bosId;
         EosId = eosId;
@@ -118,10 +129,11 @@ public sealed class GgufTokenizer : ILlmTokenizer
         StopIds = stops.ToArray();
     }
 
-    public int? SpecialId(string token) => _specialByLiteral.TryGetValue(token, out int id) ? id : null;
+    public int? SpecialId(string token) =>
+        _specialByLiteral.TryGetValue(token, out int id) ? id : _markerLiteralToId is not null && _markerLiteralToId.TryGetValue(token, out int marker) ? marker : null;
 
     /// <inheritdoc/>
-    public IReadOnlyList<string> SpecialLiterals => _specialLiterals;
+    public IReadOnlyList<string> SpecialLiterals => _guardedLiterals;
 
     public int[] EncodeOrdinary(string text)
     {
@@ -239,6 +251,15 @@ public sealed class GgufTokenizer : ILlmTokenizer
 
     private static bool LooksSpecial(string token)
         => token.Length >= 2 && ((token[0] == '<' && token[^1] == '>') || (token[0] == '[' && token[^1] == ']'));
+
+    /// <summary>DeepSeek's spelling of the template-token shape: <c>&lt;｜...｜&gt;</c> with the full-width bar U+FF5C.</summary>
+    private static bool LooksFullWidthTemplateSpecial(string token)
+    {
+        if (token.Length < 4 || token[0] != '<' || token[1] != '\uFF5C' || token[^2] != '\uFF5C' || token[^1] != '>') return false;
+        for (int i = 2; i < token.Length - 2; i++)
+            if (token[i] == '<' || token[i] == '>' || token[i] == '\uFF5C') return false;
+        return true;
+    }
 
     /// <summary>Strict template-token shape: <c>&lt;|...|&gt;</c> with no nested angle brackets or pipes.</summary>
     private static bool LooksTemplateSpecial(string token)
