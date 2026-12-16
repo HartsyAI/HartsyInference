@@ -28,7 +28,8 @@ public sealed class DexterPrefixLayout
     /// <summary>The token ids of the text slots, in order.</summary>
     public int[] TextIds { get; }
 
-    /// <summary>Rotary positions, axis-major: <c>[3 * Length]</c> (time, height, width), as <c>Qwen35Model.BuildMultimodalRope</c> takes them.</summary>
+    /// <summary>Rotary positions, axis-major: <c>[3 * Length]</c> (time, height, width), as <c>Qwen35Model.BuildMultimodalRope</c> takes
+    /// them.</summary>
     public int[] Positions { get; }
 
     /// <summary>Centre of each slot's patch in the frame's unit square, <c>[Length, 2]</c>; zero for slots that are not patches.</summary>

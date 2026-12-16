@@ -1,7 +1,8 @@
-namespace HartsyInference.LLM.Models.Dexter1;
+namespace HartsyInference.Core.Imaging;
 
-/// <summary>Where the patches of an image grid lie in the unit square of the frame, and which patch a point falls in.</summary>
-internal static class DexterPatchGeometry
+/// <summary>Where the patches of an image grid lie inside a box of the unit square, and which patch a point falls in. The unit square is
+/// the whole frame: x and y run from 0 to 1.</summary>
+public static class UnitPatchGrid
 {
     /// <summary>Fills <paramref name="centres"/> and <paramref name="sizes"/> (<c>[rows * cols, 2]</c>, x then y, row-major patches) for a grid
     /// over <paramref name="box"/> (x, y, width, height in unit coordinates).</summary>
@@ -10,6 +11,10 @@ internal static class DexterPatchGeometry
         if (rows <= 0 || cols <= 0 || box.Length != 4)
         {
             throw new ArgumentException("A patch grid needs positive sizes and a four-value box.");
+        }
+        if (centres.Length != 2 * rows * cols || sizes.Length != 2 * rows * cols)
+        {
+            throw new ArgumentException("Centres and sizes hold two values per patch.");
         }
         float sizeX = box[2] / cols, sizeY = box[3] / rows;
         for (int r = 0; r < rows; r++)
@@ -25,12 +30,18 @@ internal static class DexterPatchGeometry
         }
     }
 
-    /// <summary>The patch of a <paramref name="rows"/> x <paramref name="cols"/> grid that holds the point (x, y), clamped to the grid.</summary>
+    /// <summary>The patch of a <paramref name="rows"/> x <paramref name="cols"/> grid over the whole unit square that holds the point (x, y),
+    /// clamped to the grid.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The grid is empty or the point is not finite.</exception>
     public static (int Row, int Col) PatchUnder(float x, float y, int rows, int cols)
     {
         if (rows <= 0 || cols <= 0)
         {
-            throw new ArgumentException("A patch grid needs positive sizes.");
+            throw new ArgumentOutOfRangeException(nameof(rows), "A patch grid needs positive sizes.");
+        }
+        if (!float.IsFinite(x) || !float.IsFinite(y))
+        {
+            throw new ArgumentOutOfRangeException(nameof(x), "The point must be finite.");
         }
         int col = Math.Min((int)MathF.Floor(Math.Clamp(x, 0f, 1f) * cols), cols - 1);
         int row = Math.Min((int)MathF.Floor(Math.Clamp(y, 0f, 1f) * rows), rows - 1);

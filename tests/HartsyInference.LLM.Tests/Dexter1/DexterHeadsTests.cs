@@ -1,11 +1,12 @@
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Dexter1;
 
 namespace HartsyInference.LLM.Tests.Dexter1;
 
-/// <summary>The heads on random weights against a double-precision calculation written straight from the definition: state projection, status and gesture
-/// projections, and the pointer head's normalised, key-and-query scores.</summary>
-public sealed class DexterHeadsTests
+/// <summary>The heads on random weights, run on the backend, against a double-precision calculation written straight from the definition: state
+/// projection, status and gesture projections, and the pointer head's normalised, key-and-query patch scores.</summary>
+public sealed class DexterHeadsTests : IDisposable
 {
     private const int Hidden = 4;
     private const int Attn = 2;
@@ -13,6 +14,17 @@ public sealed class DexterHeadsTests
 
     private readonly DexterConfig _config = DexterPrefixLayoutTests.Tiny;
     private readonly Dictionary<string, float[]> _values = [];
+    private readonly List<Tensor> _tensors = [];
+    private readonly CpuBackend _backend = new();
+
+    public void Dispose()
+    {
+        foreach (Tensor tensor in _tensors)
+        {
+            tensor.Dispose();
+        }
+        _backend.Dispose();
+    }
 
     private DexterHeads Build()
     {
@@ -29,6 +41,7 @@ public sealed class DexterHeadsTests
             Tensor tensor = new(new TensorShape(shape), DType.F32);
             data.CopyTo(tensor.AsSpan<float>());
             tensors[key] = tensor;
+            _tensors.Add(tensor);
             _values[key] = data;
         }
         Add("model.state_proj.weight", Hidden, 5);
@@ -75,13 +88,21 @@ public sealed class DexterHeadsTests
         return Enumerable.Range(0, length * Hidden).Select(_ => (float)((random.NextDouble() * 4) - 2)).ToArray();
     }
 
+    private static Tensor AsTensor(float[] values, int rows)
+    {
+        Tensor tensor = new(new TensorShape(rows, values.Length / rows), DType.F32);
+        values.CopyTo(tensor.AsSpan<float>());
+        return tensor;
+    }
+
     [Fact]
     public void TheStateProjectionIsTheLinearMapPlusBias()
     {
-        DexterHeads heads = Build();
+        using DexterHeads heads = Build();
         float[] rows = [0.5f, -1f, 1f, -1f, 0f, 2f, 0.25f, -0.5f, 1f, 1f];
 
-        float[] projected = heads.ProjectState(rows);
+        using Tensor projectedTensor = heads.ProjectState(_backend, rows);
+        float[] projected = projectedTensor.AsReadOnlySpan<float>().ToArray();
 
         for (int r = 0; r < 2; r++)
         {
@@ -91,27 +112,28 @@ public sealed class DexterHeadsTests
                 Assert.Equal(expected[h], projected[(r * Hidden) + h], 4);
             }
         }
-        Assert.Throws<ArgumentException>(() => heads.ProjectState(new float[7]));
+        Assert.Throws<ArgumentException>(() => heads.ProjectState(_backend, new float[7]));
     }
 
     [Fact]
     public void TheHeadTokensAreTheCheckpointsRows()
     {
-        DexterHeads heads = Build();
+        using DexterHeads heads = Build();
 
-        Assert.Equal(_values["model.head_tokens.weight"], heads.HeadTokens.ToArray());
+        Assert.Equal(_values["model.head_tokens.weight"], heads.HeadTokens.AsReadOnlySpan<float>().ToArray());
     }
 
     [Fact]
-    public void StatusGestureAndPointerMatchTheDefinitionInDoublePrecision()
+    public void StatusGestureAndPatchScoresMatchTheDefinitionInDoublePrecision()
     {
-        DexterHeads heads = Build();
+        using DexterHeads heads = Build();
         DexterPrefixLayout layout = DexterPrefixLayoutTests.DefaultLayout();
         float[] hidden = RandomHidden(layout.Length);
+        using Tensor hiddenTensor = AsTensor(hidden, layout.Length);
         double[] H(int slot) => hidden[(slot * Hidden)..((slot + 1) * Hidden)].Select(v => (double)v).ToArray();
         double[] Join(int first, int count) => Enumerable.Range(first, count).SelectMany(H).ToArray();
 
-        DexterHeadReadout readout = heads.Read(hidden, layout);
+        DexterHeadReadout readout = heads.Read(_backend, hiddenTensor, layout);
 
         // Status reads the first two head rows (slots 20, 21); the step expert and the pointer both read the last two (22, 23).
         double[] status = Affine("model.task_status_head.projection", Join(20, 2));
@@ -127,33 +149,45 @@ public sealed class DexterHeadsTests
         }
 
         double[] pointerQuery = Affine("model.pointer_head.query", LayerNorm(Join(22, 2)));
-        double[][] promptQueries = Enumerable.Range(0, layout.PromptLength).Select(p => Affine("model.pointer_head.prompt_query", LayerNorm(H(p)))).ToArray();
+        double[][] promptQueries = Enumerable.Range(0, layout.PromptLength)
+            .Select(p => Affine("model.pointer_head.prompt_query", LayerNorm(H(p)))).ToArray();
         int[] patches = Enumerable.Range(0, layout.Length).Where(layout.IsPatch).ToArray();
-        float[] scores = new float[patches.Length];
+        DexterHeads.PatchScores scored = heads.Score(_backend, hiddenTensor, layout, layout.Length - 2, 2);
+        Assert.Equal(patches.Length, scored.Scores.Length);
         for (int i = 0; i < patches.Length; i++)
         {
             double[] keyInput = [.. LayerNorm(H(patches[i])), layout.ImageCentres[2 * patches[i]], layout.ImageCentres[(2 * patches[i]) + 1]];
             double[] key = Affine("model.pointer_head.key", keyInput);
             double[] logits = new[] { pointerQuery }.Concat(promptQueries).Select(q => q.Zip(key, (a, b) => a * b).Sum() / Math.Sqrt(Attn)).ToArray();
             double max = logits.Max();
-            scores[i] = (float)(max + Math.Log(logits.Sum(v => Math.Exp(v - max))));
+            Assert.Equal(max + Math.Log(logits.Sum(v => Math.Exp(v - max))), scored.Scores[i], 4);
+            Assert.Equal(layout.ImageCentres[2 * patches[i]], scored.Centres[2 * i]);
+            Assert.Equal(layout.Segments[patches[i]] == DexterSegment.Fovea, scored.Crop[i]);
         }
-        float[] centres = patches.SelectMany(p => new[] { layout.ImageCentres[2 * p], layout.ImageCentres[(2 * p) + 1] }).ToArray();
-        float[] sizes = patches.SelectMany(p => new[] { layout.ImageSizes[2 * p], layout.ImageSizes[(2 * p) + 1] }).ToArray();
-        bool[] crop = patches.Select(p => layout.Segments[p] == DexterSegment.Fovea).ToArray();
-        (float x, float y) = DexterPointerDecoder.Decode(scores, centres, sizes, crop);
+        Assert.InRange(readout.PointerX, 0f, 1f);
+        Assert.InRange(readout.PointerY, 0f, 1f);
+    }
 
-        Assert.Equal(x, readout.PointerX, 3);
-        Assert.Equal(y, readout.PointerY, 3);
+    [Fact]
+    public void AScoreThatIsNotFiniteIsRefusedInsteadOfReturnedAsAnAction()
+    {
+        using DexterHeads heads = Build();
+        DexterPrefixLayout layout = DexterPrefixLayoutTests.DefaultLayout();
+        float[] hidden = RandomHidden(layout.Length);
+        hidden[(layout.Length - 1) * Hidden] = float.NaN;
+        using Tensor hiddenTensor = AsTensor(hidden, layout.Length);
+
+        Assert.Throws<InvalidDataException>(() => heads.Read(_backend, hiddenTensor, layout));
     }
 
     [Fact]
     public void ALayoutWithTheWrongHiddenSizeOrMissingWeightsIsRefused()
     {
-        DexterHeads heads = Build();
+        using DexterHeads heads = Build();
         DexterPrefixLayout layout = DexterPrefixLayoutTests.DefaultLayout();
+        using Tensor small = AsTensor(new float[Hidden], 1);
 
-        Assert.Throws<ArgumentException>(() => heads.Read(new float[Hidden], layout));
+        Assert.Throws<ArgumentException>(() => heads.Read(_backend, small, layout));
         Assert.Throws<InvalidDataException>(() => new DexterHeads(_config, Hidden, new Dictionary<string, Tensor>()));
     }
 }

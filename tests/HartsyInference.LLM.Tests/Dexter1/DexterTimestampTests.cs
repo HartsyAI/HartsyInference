@@ -2,7 +2,8 @@ using HartsyInference.LLM.Models.Dexter1;
 
 namespace HartsyInference.LLM.Tests.Dexter1;
 
-/// <summary>The time markers between history rows are written as Python writes <c>"{:.2f}"</c>, and the times come out the way the reference's float32 arithmetic gives them.</summary>
+/// <summary>The time markers between history rows are written as Python writes <c>"{:.2f}"</c>, and the times come out the way the
+/// reference's float32 arithmetic gives them.</summary>
 public sealed class DexterTimestampTests
 {
     [Theory]

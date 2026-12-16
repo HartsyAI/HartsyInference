@@ -2,7 +2,8 @@ using HartsyInference.LLM.Models.Dexter1;
 
 namespace HartsyInference.LLM.Tests.Dexter1;
 
-/// <summary>The shipped <c>pretrained_model/config.json</c> is read as it is; a setting the model was not trained with is refused by name.</summary>
+/// <summary>The shipped <c>pretrained_model/config.json</c> is read as it is; a layout switch the model was not trained with, and a value of the
+/// wrong type or range, are refused by name.</summary>
 public sealed class DexterConfigTests
 {
     [Fact]
@@ -10,9 +11,8 @@ public sealed class DexterConfigTests
     {
         DexterConfig config = DexterConfig.FromJson(DexterTestConfig.Shipped);
 
-        Assert.Equal((4, 60, 2, 30, 50, 200), (config.ChunkSize, config.HistoryRows, config.ActionOffset, config.ControlHz, config.ClickHoldMs, config.InputFrameStrideMs));
-        Assert.Equal((224, 672, 518400, 256, 2, 2, 512), (config.FoveaCropPx, config.FoveaRenderPx, config.MaxImagePixels, config.PointerHiddenSize,
-            config.StatusTokenCount, config.SharedActionTokenCount, config.TokenizerMaxLength));
+        Assert.Equal((4, 60, 2), (config.ChunkSize, config.HistoryRows, config.ActionOffset));
+        Assert.Equal((256, 2, 2), (config.PointerHiddenSize, config.StatusTokenCount, config.SharedActionTokenCount));
         Assert.Equal(650.0169387569567, config.PixelMeanX, 3);
         Assert.Equal(382.25309131441554, config.PixelMeanY, 3);
         Assert.Equal(296.3851072094528, config.PixelScalePx, 3);
@@ -36,25 +36,63 @@ public sealed class DexterConfigTests
     [InlineData("\"pixel_scale_px\":296.3851072094528", "\"pixel_scale_px\":0", "scale")]
     public void ASettingTheModelWasNotTrainedWithIsRefusedByName(string shipped, string changed, string name)
     {
-        InvalidDataException refused = Assert.Throws<InvalidDataException>(() => DexterConfig.FromJson(DexterTestConfig.Shipped.Replace(shipped, changed, StringComparison.Ordinal)));
+        string text = DexterTestConfig.Shipped.Replace(shipped, changed, StringComparison.Ordinal);
+        InvalidDataException refused = Assert.Throws<InvalidDataException>(() => DexterConfig.FromJson(text));
 
         Assert.Contains(name, refused.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void ASettingTheFileLeavesOutTakesTheShippedDefault()
+    public void ASettingTheFileLeavesOutOrSetsToNullTakesUpstreamsDefault()
     {
-        DexterConfig config = DexterConfig.FromJson(DexterTestConfig.Minimal);
+        DexterConfig absent = DexterConfig.FromJson(DexterTestConfig.Minimal);
+        string withNulls = DexterTestConfig.Shipped
+            .Replace("\"n_history_cursor_states\":60", "\"n_history_cursor_states\":null", StringComparison.Ordinal)
+            .Replace("\"shared_action_token_count\":2", "\"shared_action_token_count\":null", StringComparison.Ordinal)
+            .Replace("\"pointer_head_hidden_size\":256", "\"pointer_head_hidden_size\":null", StringComparison.Ordinal);
+        DexterConfig nulls = DexterConfig.FromJson(withNulls);
 
-        Assert.Equal(DexterConfig.DefaultMaxImagePixels, config.MaxImagePixels);
-        Assert.Null(config.SharedActionTokenCount);
-        Assert.Equal(new DexterHeadTokens(3, 1, 3, 1, 2, 1), config.HeadTokens);
+        Assert.Null(absent.SharedActionTokenCount);
+        Assert.Equal(new DexterHeadTokens(3, 1, 3, 1, 2, 1), absent.HeadTokens);
+        Assert.Equal((1, 64, 1), (absent.HistoryRows, absent.PointerHiddenSize, absent.StatusTokenCount));
+        Assert.Equal((1, 64, null), (nulls.HistoryRows, nulls.PointerHiddenSize, nulls.SharedActionTokenCount));
+    }
+
+    [Theory]
+    [InlineData("\"n_history_cursor_states\":60", "\"n_history_cursor_states\":\"60\"")]
+    [InlineData("\"n_history_cursor_states\":60", "\"n_history_cursor_states\":60.0")]
+    [InlineData("\"n_history_cursor_states\":60", "\"n_history_cursor_states\":6e1")]
+    [InlineData("\"n_history_cursor_states\":60", "\"n_history_cursor_states\":0")]
+    [InlineData("\"n_history_cursor_states\":60", "\"n_history_cursor_states\":true")]
+    [InlineData("\"shared_action_token_count\":2", "\"shared_action_token_count\":\"2\"")]
+    [InlineData("\"shared_action_token_count\":2", "\"shared_action_token_count\":0")]
+    [InlineData("\"status_token_count\":2", "\"status_token_count\":-1")]
+    [InlineData("\"pointer_head_hidden_size\":256", "\"pointer_head_hidden_size\":[256]")]
+    [InlineData("\"chunk_size\":4", "\"chunk_size\":\"4\"")]
+    [InlineData("\"pixel_mean_xy\":[650.0169387569567,382.25309131441554]", "\"pixel_mean_xy\":[\"650\",382.0]")]
+    [InlineData("\"pixel_scale_px\":296.3851072094528", "\"pixel_scale_px\":\"296\"")]
+    [InlineData("\"pointer_global_first\":true", "\"pointer_global_first\":\"true\"")]
+    [InlineData("\"action_dim\":5", "\"action_dim\":5.0")]
+    public void AValueOfTheWrongTypeOrRangeIsRefusedNotReplacedByADefault(string shipped, string changed)
+    {
+        string text = DexterTestConfig.Shipped.Replace(shipped, changed, StringComparison.Ordinal);
+
+        Assert.Throws<InvalidDataException>(() => DexterConfig.FromJson(text));
+    }
+
+    [Fact]
+    public void AChunkOfAnyLengthFromFourUpIsAccepted()
+    {
+        DexterConfig config = DexterConfig.FromJson(DexterTestConfig.Shipped.Replace("\"chunk_size\":4", "\"chunk_size\":8"));
+
+        Assert.Equal(8, config.ChunkSize);
     }
 
     [Theory]
     [InlineData("")]
     [InlineData("[]")]
     [InlineData("{\"chunk_size\":4}")]
+    [InlineData("{bad")]
     public void ATextThatIsNotAConfigIsRefused(string text) =>
         Assert.ThrowsAny<Exception>(() => DexterConfig.FromJson(text));
 }

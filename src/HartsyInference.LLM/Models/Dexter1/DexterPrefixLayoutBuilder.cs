@@ -1,3 +1,6 @@
+using HartsyInference.Core.Imaging;
+using HartsyInference.Core.Rope;
+
 namespace HartsyInference.LLM.Models.Dexter1;
 
 /// <summary>Lays out the prefix of one step: prompt, frame, zoomed crop, history rows with their time markers, head tokens. The crop and
@@ -8,7 +11,6 @@ public sealed class DexterPrefixLayoutBuilder
     private readonly int _visionStart;
     private readonly int _visionEnd;
     private readonly Func<string, IReadOnlyList<int>> _encodeMarker;
-    private readonly Dictionary<string, IReadOnlyList<int>> _markers = new(StringComparer.Ordinal);
 
     /// <param name="encodeMarker">Token ids of a time marker text, without special tokens.</param>
     public DexterPrefixLayoutBuilder(DexterConfig config, int visionStartId, int visionEndId, Func<string, IReadOnlyList<int>> encodeMarker)
@@ -20,7 +22,8 @@ public sealed class DexterPrefixLayoutBuilder
     }
 
     /// <summary>Whether a time marker precedes the history row that lies <paramref name="rowsBeforeNewest"/> rows before the newest.</summary>
-    public bool HasMarker(int rowsBeforeNewest) => rowsBeforeNewest > 0 && ((rowsBeforeNewest - _config.ActionOffset) % _config.ChunkSize + _config.ChunkSize) % _config.ChunkSize == 0;
+    public bool HasMarker(int rowsBeforeNewest) =>
+        rowsBeforeNewest > 0 && (((rowsBeforeNewest - _config.ActionOffset) % _config.ChunkSize) + _config.ChunkSize) % _config.ChunkSize == 0;
 
     /// <summary>The layout for <paramref name="inputs"/>.</summary>
     public DexterPrefixLayout Build(DexterLayoutInputs inputs)
@@ -31,19 +34,17 @@ public sealed class DexterPrefixLayoutBuilder
         slots.AddText(inputs.PromptIds);
         int promptLength = inputs.PromptIds.Count;
         slots.AddText([_visionStart]);
-        (int Start, int Rows, int Cols) frame = slots.AddImage(DexterSegment.Frame, inputs.FrameRows, inputs.FrameCols, [0f, 0f, 1f, 1f], null);
+        MRopeGridSlots frame = slots.AddImage(DexterSegment.Frame, inputs.FrameRows, inputs.FrameCols, [0f, 0f, 1f, 1f], null);
         slots.AddText([_visionEnd]);
         slots.AddText([_visionStart]);
-        float[] box = [.. inputs.FoveaBox];
-        slots.AddImage(DexterSegment.Fovea, inputs.FoveaRows, inputs.FoveaCols, box, frame);
+        slots.AddImage(DexterSegment.Fovea, inputs.FoveaRows, inputs.FoveaCols, [.. inputs.FoveaBox], frame);
         slots.AddText([_visionEnd]);
         float[] relative = DexterTimestamp.Relative(inputs.RowTimes);
         int rows = inputs.RowTimes.Count;
         List<int> stateSlots = new(rows);
         for (int row = 0; row < rows; row++)
         {
-            int beforeNewest = rows - 1 - row;
-            if (HasMarker(beforeNewest))
+            if (HasMarker(rows - 1 - row))
             {
                 slots.AddText(Marker(relative[row]));
             }
@@ -52,8 +53,8 @@ public sealed class DexterPrefixLayoutBuilder
         slots.AddHead(_config.HeadTokens.Total);
         for (int row = 0; row < rows; row++)
         {
-            (int r, int c) = DexterPatchGeometry.PatchUnder(inputs.CursorUnitXy[2 * row], inputs.CursorUnitXy[(2 * row) + 1], frame.Rows, frame.Cols);
-            slots.Place(stateSlots[row], frame.Start, frame.Start + r, frame.Start + c);
+            (int r, int c) = UnitPatchGrid.PatchUnder(inputs.CursorUnitXy[2 * row], inputs.CursorUnitXy[(2 * row) + 1], frame.Rows, frame.Cols);
+            slots.PlaceAtPatch(stateSlots[row], frame, r, c);
         }
         return slots.Finish(promptLength);
     }
@@ -61,14 +62,10 @@ public sealed class DexterPrefixLayoutBuilder
     private IReadOnlyList<int> Marker(float seconds)
     {
         string text = DexterTimestamp.Format(seconds);
-        if (!_markers.TryGetValue(text, out IReadOnlyList<int>? ids))
+        IReadOnlyList<int> ids = _encodeMarker(text);
+        if (ids.Count == 0)
         {
-            ids = _encodeMarker(text);
-            if (ids.Count == 0)
-            {
-                throw new InvalidDataException($"The tokenizer gave no ids for the time marker '{text}'.");
-            }
-            _markers[text] = ids;
+            throw new InvalidDataException($"The tokenizer gave no ids for the time marker '{text}'.");
         }
         return ids;
     }
@@ -78,7 +75,8 @@ public sealed class DexterPrefixLayoutBuilder
         int rows = inputs.RowTimes.Count;
         if (rows != _config.HistoryRows || inputs.CursorUnitXy.Count != 2 * rows)
         {
-            throw new ArgumentException($"A step reads {_config.HistoryRows} history rows with a time and a cursor each; got {rows} times and {inputs.CursorUnitXy.Count} cursor values.");
+            throw new ArgumentException($"A step reads {_config.HistoryRows} history rows with a time and a cursor each; "
+                + $"got {rows} times and {inputs.CursorUnitXy.Count} cursor values.");
         }
         if (inputs.PromptIds.Count == 0)
         {
@@ -88,97 +86,70 @@ public sealed class DexterPrefixLayoutBuilder
         {
             throw new ArgumentException("The frame and the crop need positive grids, and the crop a four-value box.");
         }
+        if (inputs.RowTimes.Any(time => !double.IsFinite(time)) || inputs.CursorUnitXy.Any(value => !float.IsFinite(value))
+            || inputs.FoveaBox.Any(value => !float.IsFinite(value)))
+        {
+            throw new ArgumentException("Row times, cursors and the crop box must be finite numbers.");
+        }
     }
 
     private sealed class Slots
     {
+        private readonly MRopeSlotBuilder _rope = new();
         private readonly List<DexterSegment> _segments = [];
         private readonly List<int> _indices = [];
         private readonly List<int> _textIds = [];
-        private readonly List<int> _time = [];
-        private readonly List<int> _height = [];
-        private readonly List<int> _width = [];
         private readonly List<float> _centres = [];
         private readonly List<float> _sizes = [];
-        private int _next;
 
         public void AddText(IReadOnlyList<int> ids)
         {
             int first = _textIds.Count;
+            _rope.AddText(ids.Count);
             for (int i = 0; i < ids.Count; i++)
             {
-                Append(DexterSegment.Text, first + i, _next + i, _next + i, _next + i, 0f, 0f, 0f, 0f);
+                Append(DexterSegment.Text, first + i, 0f, 0f, 0f, 0f);
                 _textIds.Add(ids[i]);
             }
-            _next += ids.Count;
         }
 
         public void AddHead(int count)
         {
+            _rope.AddText(count);
             for (int i = 0; i < count; i++)
             {
-                Append(DexterSegment.Head, i, _next + i, _next + i, _next + i, 0f, 0f, 0f, 0f);
+                Append(DexterSegment.Head, i, 0f, 0f, 0f, 0f);
             }
-            _next += count;
         }
 
         public int AddState(int row)
         {
-            int slot = _segments.Count;
-            Append(DexterSegment.State, row, 0, 0, 0, 0f, 0f, 0f, 0f);
-            return slot;
+            Append(DexterSegment.State, row, 0f, 0f, 0f, 0f);
+            return _rope.AddFloating();
         }
 
-        public void Place(int slot, int time, int height, int width)
-        {
-            _time[slot] = time;
-            _height[slot] = height;
-            _width[slot] = width;
-        }
+        public void PlaceAtPatch(int slot, MRopeGridSlots grid, int row, int col) => _rope.PlaceAtPatch(slot, grid, row, col);
 
         /// <summary>A grid of patches; inside another image it takes that image's positions at the patch under each of its centres.</summary>
-        public (int Start, int Rows, int Cols) AddImage(DexterSegment segment, int rows, int cols, float[] box, (int Start, int Rows, int Cols)? inside)
+        public MRopeGridSlots AddImage(DexterSegment segment, int rows, int cols, float[] box, MRopeGridSlots? inside)
         {
             float[] centres = new float[2 * rows * cols], sizes = new float[2 * rows * cols];
-            DexterPatchGeometry.Fill(rows, cols, box, centres, sizes);
-            int start = _next;
-            for (int r = 0; r < rows; r++)
+            UnitPatchGrid.Fill(rows, cols, box, centres, sizes);
+            MRopeGridSlots grid = _rope.AddGrid(rows, cols, inside, box);
+            for (int i = 0; i < rows * cols; i++)
             {
-                for (int c = 0; c < cols; c++)
-                {
-                    int i = (r * cols) + c;
-                    int time = start, height = start + r, width = start + c;
-                    if (inside is { } frame)
-                    {
-                        (int pr, int pc) = DexterPatchGeometry.PatchUnder(centres[2 * i], centres[(2 * i) + 1], frame.Rows, frame.Cols);
-                        time = frame.Start;
-                        height = frame.Start + pr;
-                        width = frame.Start + pc;
-                    }
-                    Append(segment, i, time, height, width, centres[2 * i], centres[(2 * i) + 1], sizes[2 * i], sizes[(2 * i) + 1]);
-                }
+                Append(segment, i, centres[2 * i], centres[(2 * i) + 1], sizes[2 * i], sizes[(2 * i) + 1]);
             }
-            _next += Math.Max(rows, cols);
-            return (start, rows, cols);
+            return grid;
         }
 
-        public DexterPrefixLayout Finish(int promptLength)
-        {
-            int length = _segments.Count;
-            int[] positions = new int[3 * length];
-            _time.CopyTo(positions);
-            _height.CopyTo(positions, length);
-            _width.CopyTo(positions, 2 * length);
-            return new DexterPrefixLayout([.. _segments], [.. _indices], [.. _textIds], positions, [.. _centres], [.. _sizes], promptLength);
-        }
+        public DexterPrefixLayout Finish(int promptLength) =>
+            new([.. _segments], [.. _indices], [.. _textIds], _rope.ToPositions(), [.. _centres], [.. _sizes], promptLength);
 
-        private void Append(DexterSegment segment, int index, int time, int height, int width, float cx, float cy, float sx, float sy)
+        private void Append(DexterSegment segment, int index, float cx, float cy, float sx, float sy)
         {
             _segments.Add(segment);
             _indices.Add(index);
-            _time.Add(time);
-            _height.Add(height);
-            _width.Add(width);
             _centres.Add(cx);
             _centres.Add(cy);
             _sizes.Add(sx);

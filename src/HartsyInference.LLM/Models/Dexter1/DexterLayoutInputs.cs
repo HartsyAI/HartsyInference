@@ -9,7 +9,8 @@ public sealed record DexterLayoutInputs
     /// <summary>The time of each history row, in seconds, oldest first.</summary>
     public required IReadOnlyList<double> RowTimes { get; init; }
 
-    /// <summary>Cursor of each history row in the unit square, <c>[rows, 2]</c> (x then y), as <c>(state + 1) / 2</c> of the normalised state.</summary>
+    /// <summary>Cursor of each history row in the unit square, <c>[rows, 2]</c> (x then y), as <c>(state + 1) / 2</c> of the normalised
+    /// state.</summary>
     public required IReadOnlyList<float> CursorUnitXy { get; init; }
 
     /// <summary>Token rows of the frame.</summary>

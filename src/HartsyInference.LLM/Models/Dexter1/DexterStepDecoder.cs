@@ -1,12 +1,13 @@
 namespace HartsyInference.LLM.Models.Dexter1;
 
-/// <summary>Turns the step expert's gesture scores and the pointer into the rows of one step. A gesture that needs the left button up
-/// (right click, scroll) cannot be chosen while it is held.</summary>
+/// <summary>Turns the step expert's gesture scores and the pointer into the rows of one step. A gesture that needs the left button up (right click,
+/// scroll) cannot be chosen while it is held.</summary>
 public static class DexterStepDecoder
 {
     private const int SecondPressRow = 2;
 
-    /// <summary>The step for <paramref name="logits"/> (one per <see cref="DexterGesture"/>) and the pointer <paramref name="x"/>, <paramref name="y"/>.</summary>
+    /// <summary>The step for <paramref name="logits"/> (one per <see cref="DexterGesture"/>) and the pointer <paramref name="x"/>,
+    /// <paramref name="y"/>.</summary>
     /// <param name="leftHeld">Whether the newest history row has the left button down.</param>
     /// <param name="rows">Rows the step plays; at least 4 so a double click fits.</param>
     public static DexterStep Decode(DexterActionCoordinates coordinates, float x, float y, ReadOnlySpan<float> logits, bool leftHeld,
@@ -25,8 +26,16 @@ public static class DexterStepDecoder
         {
             throw new ArgumentException("The pointer must be finite.");
         }
+        foreach (float logit in logits)
+        {
+            if (!float.IsFinite(logit))
+            {
+                throw new ArgumentException("Gesture scores must be finite, masked or not.", nameof(logits));
+            }
+        }
         DexterGesture gesture = Choose(logits, leftHeld);
-        (float cx, float cy) = coordinates.RoundTripToUnit((2f * Math.Clamp(x, 0f, 1f)) - 1f, (2f * Math.Clamp(y, 0f, 1f)) - 1f, screenWidth, screenHeight);
+        (float cx, float cy) = coordinates.RoundTripToUnit(
+            (2f * Math.Clamp(x, 0f, 1f)) - 1f, (2f * Math.Clamp(y, 0f, 1f)) - 1f, screenWidth, screenHeight);
         float[] result = new float[rows * DexterConfig.ActionDim];
         bool leftFree = gesture is DexterGesture.RightClick or DexterGesture.ScrollUp or DexterGesture.ScrollDown;
         for (int row = 0; row < rows; row++)
@@ -54,10 +63,6 @@ public static class DexterStepDecoder
             if (leftHeld && gesture is DexterGesture.RightClick or DexterGesture.ScrollUp or DexterGesture.ScrollDown)
             {
                 continue;
-            }
-            if (!float.IsFinite(logits[i]))
-            {
-                throw new ArgumentException("Gesture scores must be finite.", nameof(logits));
             }
             if (best < 0 || logits[i] > logits[best])
             {

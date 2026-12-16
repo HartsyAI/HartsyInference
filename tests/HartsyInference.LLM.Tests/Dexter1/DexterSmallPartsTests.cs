@@ -30,7 +30,8 @@ public sealed class DexterSmallPartsTests
     [InlineData(0.0f, 0.95f, 0.95f, 0.9f, DexterTaskStatus.Complete)]
     [InlineData(0.0f, 0.91f, 0.99f, 0.9f, DexterTaskStatus.Impossible)]
     [InlineData(0.0f, 0.9f, 0.1f, 0.9f, DexterTaskStatus.Complete)]
-    public void OnlyAStatusThatCrossedItsThresholdIsReportedAndTheLargerOfTwoWins(float progress, float complete, float impossible, float threshold, DexterTaskStatus? expected) =>
+    public void OnlyAStatusThatCrossedItsThresholdIsReportedAndTheLargerOfTwoWins(
+        float progress, float complete, float impossible, float threshold, DexterTaskStatus? expected) =>
         Assert.Equal(expected, DexterStatusRule.Crossed([progress, complete, impossible], threshold, threshold));
 
     [Fact]
@@ -67,5 +68,7 @@ public sealed class DexterSmallPartsTests
         Assert.Throws<ArgumentException>(() => coordinates.EncodeState(new float[7], 100, 100));
         Assert.Throws<ArgumentOutOfRangeException>(() => coordinates.EncodeState(new float[5], 0, 100));
         Assert.Throws<ArgumentException>(() => DexterActionCoordinates.CursorUnit([]));
+        Assert.Throws<ArgumentException>(() => DexterActionCoordinates.CursorUnit([float.NaN, 0f, 0f, 0f, 0f]));
+        Assert.Throws<ArgumentException>(() => coordinates.EncodeState([0f, float.PositiveInfinity, 0f, 0f, 0f], 100, 100));
     }
 }

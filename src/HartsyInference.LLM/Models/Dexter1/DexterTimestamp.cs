@@ -1,5 +1,4 @@
-using System.Globalization;
-using System.Text;
+using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.LLM.Models.Dexter1;
 
@@ -36,18 +35,6 @@ public static class DexterTimestamp
         {
             throw new ArgumentOutOfRangeException(nameof(seconds), seconds, "A marker time is finite and not negative.");
         }
-        string exact = seconds.ToString("F40", CultureInfo.InvariantCulture);
-        int dot = exact.IndexOf('.');
-        long scaled = (long.Parse(exact.AsSpan(0, dot), CultureInfo.InvariantCulture) * 100) + long.Parse(exact.AsSpan(dot + 1, 2), CultureInfo.InvariantCulture);
-        ReadOnlySpan<char> rest = exact.AsSpan(dot + 3);
-        int firstDigit = rest[0] - '0';
-        bool tie = firstDigit == 5 && rest.Slice(1).IndexOfAnyExcept('0') < 0;
-        if (firstDigit > 5 || (firstDigit == 5 && !tie) || (tie && (scaled & 1) == 1))
-        {
-            scaled++;
-        }
-        StringBuilder text = new("<");
-        text.Append((scaled / 100).ToString(CultureInfo.InvariantCulture)).Append('.').Append((scaled % 100).ToString("D2", CultureInfo.InvariantCulture));
-        return text.Append(" seconds>").ToString();
+        return $"<{FixedDecimal.Format(seconds, 2)} seconds>";
     }
 }

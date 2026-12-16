@@ -1,8 +1,8 @@
-namespace HartsyInference.LLM.Models.Dexter1;
+namespace HartsyInference.LLM.Grounding;
 
-/// <summary>Picks the pointer from the patch scores: the best patch of the whole frame first, then a soft argmax around it, in the crop
+/// <summary>Picks a screen point from per-patch scores: the best patch of the whole frame first, then a soft argmax around it, in the zoomed crop
 /// when the crop covers that patch. Patches are the image slots only, in prefix order.</summary>
-public static class DexterPointerDecoder
+public static class PatchPointerDecoder
 {
     private const float NeighbourhoodPatches = 1.5f;
 
@@ -11,12 +11,20 @@ public static class DexterPointerDecoder
     /// <param name="centres">Patch centres, <c>[n, 2]</c>.</param>
     /// <param name="sizes">Patch sizes, <c>[n, 2]</c>.</param>
     /// <param name="isCrop">Whether each patch belongs to the zoomed crop.</param>
-    public static (float X, float Y) Decode(ReadOnlySpan<float> scores, ReadOnlySpan<float> centres, ReadOnlySpan<float> sizes, ReadOnlySpan<bool> isCrop)
+    public static (float X, float Y) Decode(
+        ReadOnlySpan<float> scores, ReadOnlySpan<float> centres, ReadOnlySpan<float> sizes, ReadOnlySpan<bool> isCrop)
     {
         int n = scores.Length;
         if (n == 0 || centres.Length != 2 * n || sizes.Length != 2 * n || isCrop.Length != n)
         {
             throw new ArgumentException("Scores, centres, sizes and crop flags must describe the same patches.");
+        }
+        for (int i = 0; i < n; i++)
+        {
+            if (!float.IsFinite(scores[i]))
+            {
+                throw new ArgumentException($"Patch score {i} is not finite.", nameof(scores));
+            }
         }
         bool[] full = new bool[n];
         int best = -1;

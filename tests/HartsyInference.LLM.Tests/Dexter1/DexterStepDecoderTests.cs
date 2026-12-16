@@ -14,7 +14,8 @@ public sealed class DexterStepDecoderTests
         return logits;
     }
 
-    private static DexterStep Step(DexterGesture gesture, bool leftHeld) => DexterStepDecoder.Decode(Coordinates, 0.25f, 0.75f, One(gesture), leftHeld, 4, 1280, 720);
+    private static DexterStep Step(DexterGesture gesture, bool leftHeld) =>
+        DexterStepDecoder.Decode(Coordinates, 0.25f, 0.75f, One(gesture), leftHeld, 4, 1280, 720);
 
     private static float[] Column(DexterStep step, int column) => Enumerable.Range(0, 4).Select(r => step.Rows[(r * 5) + column]).ToArray();
 
@@ -56,14 +57,19 @@ public sealed class DexterStepDecoderTests
         Assert.Equal(DexterGesture.Hold, step.Gesture);
     }
 
-    [Fact]
-    public void AMaskedGestureWithNoUsableScoreDoesNotMatterButAnUnmaskedOneDoes()
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    [InlineData(4, true)]
+    [InlineData(6, false)]
+    public void AGestureScoreThatIsNotFiniteIsRefusedWhetherOrNotAHeldButtonMasksIt(int index, bool leftHeld)
     {
-        float[] masked = [0f, 1f, 0f, 0f, float.NaN, 0f, 0f];
-        Assert.Equal(DexterGesture.Hold, DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, masked, leftHeld: true, 4, 1280, 720).Gesture);
+        float[] logits = [0f, 1f, 0f, 0f, 0f, 0f, 0f];
+        logits[index] = float.NaN;
 
-        float[] bad = [0f, float.NaN, 0f, 0f, 0f, 0f, 0f];
-        Assert.Throws<ArgumentException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, bad, leftHeld: false, 4, 1280, 720));
+        Assert.Throws<ArgumentException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, logits, leftHeld, 4, 1280, 720));
+        logits[index] = float.NegativeInfinity;
+        Assert.Throws<ArgumentException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, logits, leftHeld, 4, 1280, 720));
     }
 
     [Fact]
@@ -93,6 +99,8 @@ public sealed class DexterStepDecoderTests
         Assert.Throws<ArgumentException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, new float[6], false, 4, 1280, 720));
         Assert.Throws<ArgumentOutOfRangeException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, new float[7], false, 3, 1280, 720));
         Assert.Throws<ArgumentException>(() => DexterStepDecoder.Decode(Coordinates, float.NaN, 0.5f, new float[7], false, 4, 1280, 720));
+        Assert.Throws<ArgumentOutOfRangeException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, new float[7], false, 4, 0, 720));
+        Assert.Throws<ArgumentOutOfRangeException>(() => DexterStepDecoder.Decode(Coordinates, 0.5f, 0.5f, new float[7], false, 4, 1280, 0));
     }
 
     [Fact]

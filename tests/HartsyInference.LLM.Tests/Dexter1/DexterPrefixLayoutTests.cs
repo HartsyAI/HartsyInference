@@ -2,15 +2,15 @@ using HartsyInference.LLM.Models.Dexter1;
 
 namespace HartsyInference.LLM.Tests.Dexter1;
 
-/// <summary>The prefix of a tiny step laid out by hand: a 2-token prompt, a 2x2 frame, a 1x2 crop, six history rows with one time marker, four head tokens.</summary>
+/// <summary>The prefix of a tiny step laid out by hand: a 2-token prompt, a 2x2 frame, a 1x2 crop, six history rows with one time marker,
+/// four head tokens.</summary>
 public sealed class DexterPrefixLayoutTests
 {
     private const int Start = 100, End = 101;
 
     internal static readonly DexterConfig Tiny = new()
     {
-        ChunkSize = 4, HistoryRows = 6, ActionOffset = 2, ControlHz = 30, ClickHoldMs = 50, InputFrameStrideMs = 200, FoveaCropPx = 224,
-        FoveaRenderPx = 672, MaxImagePixels = 518400, PointerHiddenSize = 2, StatusTokenCount = 2, SharedActionTokenCount = 2, TokenizerMaxLength = 512,
+        ChunkSize = 4, HistoryRows = 6, ActionOffset = 2, PointerHiddenSize = 2, StatusTokenCount = 2, SharedActionTokenCount = 2,
         PixelMeanX = 650f, PixelMeanY = 382f, PixelScalePx = 300f,
     };
 
@@ -53,7 +53,8 @@ public sealed class DexterPrefixLayoutTests
         Assert.Equal(4, layout.Segments.Count(s => s == DexterSegment.Head));
         Assert.Equal([DexterSegment.Text, DexterSegment.Text, DexterSegment.Text], layout.Segments[..3]);
         Assert.Equal(Enumerable.Repeat(DexterSegment.Head, 4), layout.Segments[20..]);
-        Assert.Equal(Enumerable.Range(0, 6), Enumerable.Range(12, 8).Where(s => layout.Segments[s] == DexterSegment.State).Select(s => layout.Indices[s]));
+        Assert.Equal(Enumerable.Range(0, 6),
+            Enumerable.Range(12, 8).Where(s => layout.Segments[s] == DexterSegment.State).Select(s => layout.Indices[s]));
     }
 
     [Fact]
@@ -146,7 +147,7 @@ public sealed class DexterPrefixLayoutTests
     }
 
     [Fact]
-    public void AMarkerTextIsEncodedOncePerDistinctTextAndAnEmptyEncodingIsRefused()
+    public void AnEmptyEncodingOfAMarkerIsRefusedAndTheEncoderIsAskedForEveryMarker()
     {
         int calls = 0;
         DexterPrefixLayoutBuilder builder = new(Tiny, Start, End, _ =>
@@ -157,7 +158,7 @@ public sealed class DexterPrefixLayoutTests
         DexterLayoutInputs inputs = Inputs();
         builder.Build(inputs);
         builder.Build(inputs);
-        Assert.Equal(1, calls);
+        Assert.Equal(2, calls);
 
         DexterPrefixLayoutBuilder empty = new(Tiny, Start, End, _ => []);
         Assert.Throws<InvalidDataException>(() => empty.Build(inputs));
@@ -173,5 +174,17 @@ public sealed class DexterPrefixLayoutTests
         Assert.Throws<ArgumentException>(() => builder.Build(Inputs() with { PromptIds = [] }));
         Assert.Throws<ArgumentException>(() => builder.Build(Inputs() with { FrameRows = 0 }));
         Assert.Throws<ArgumentException>(() => builder.Build(Inputs() with { FoveaBox = [0f, 0f, 1f] }));
+    }
+
+    [Fact]
+    public void ATimeCursorOrBoxThatIsNotFiniteIsRefusedBeforeItReachesAnIntegerCast()
+    {
+        DexterPrefixLayoutBuilder builder = new(Tiny, Start, End, _ => [1]);
+
+        Assert.Throws<ArgumentException>(() => builder.Build(Inputs(times: [0.0, 0.1, 0.2, 0.3, 0.4, double.NaN])));
+        Assert.Throws<ArgumentException>(() => builder.Build(Inputs(times: [0.0, 0.1, 0.2, 0.3, 0.4, double.PositiveInfinity])));
+        float[] nanCursor = [0.1f, 0.1f, 0.9f, 0.1f, 0.1f, 0.9f, 0.9f, 0.9f, 0.5f, 0.5f, float.NaN, 0f];
+        Assert.Throws<ArgumentException>(() => builder.Build(Inputs(cursors: nanCursor)));
+        Assert.Throws<ArgumentException>(() => builder.Build(Inputs() with { FoveaBox = [0f, float.NaN, 0.5f, 0.5f] }));
     }
 }
