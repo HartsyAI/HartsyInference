@@ -42,7 +42,11 @@ public sealed class HcGatedQ8ReadGpuTests
         backend.HcGatedRead(mixedF, injF, x, norm, downF, upF, injectF, 1e-6f);
         using Tensor mixedQ = new(new TensorShape(rows, Dim), DType.F32);
         using Tensor? injQ = withInject ? new Tensor(new TensorShape(rows, N), DType.F32) : null;
+        long upRows = cuda.Kernels!.HcGatedUpRowsLaunches;
         backend.HcGatedRead(mixedQ, injQ, x, norm, downQ, upQ, injectQ, 1e-6f);
+        cuda.Sync();
+        // The fused rows (at most HcGatedMaxRows) take the up-rows kernel; more rows take the many-row read. A silent fallback fails here.
+        Assert.Equal(rows <= CudaKernels.HcGatedMaxRows ? 1 : 0, cuda.Kernels.HcGatedUpRowsLaunches - upRows);
 
         AssertSameBits(mixedF.AsReadOnlySpan<float>(), mixedQ.AsReadOnlySpan<float>(), "mixed");
         if (withInject) AssertSameBits(injF!.AsReadOnlySpan<float>(), injQ!.AsReadOnlySpan<float>(), "inject");
