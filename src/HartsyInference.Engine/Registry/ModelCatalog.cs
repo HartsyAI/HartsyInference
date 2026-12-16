@@ -141,7 +141,7 @@ public static class ModelCatalog
         },
     };
 
-    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> file is fetched at.</summary>
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> and <c>nanbeige43-3b-q4km</c> files are fetched at.</summary>
     private const string Nanbeige3bGgufRevision = "fe50591c889c2beeb957f0bc39a9bec23783846f";
 
     /// <summary>Commit of Nanbeige/Nanbeige4.3-3B the <c>nanbeige43-3b-safetensors</c> files are fetched at.</summary>
@@ -745,13 +745,28 @@ public static class ModelCatalog
                 // Nanbeige4.3-3B (Apache-2.0): a Llama layer stack (22 layers, GQA 48/8, hidden 3072, rope theta 1.2e8) that runs twice per token over the same weights
                 // (num_loops 2, norm after each loop), so it holds 44 KV slots per token. The loop count is read from the GGUF's nanbeige.num_loops; a file converted without
                 // that key would load as a plain 22-layer Llama and answer wrongly. Decode is eager only (no graph, speculative or batched decode for a looped stack).
-                // Q4_K_M here; the repo also has Q6_K, Q8_0 and BF16.
+                // Q8_0 here: against the checkpoint's own class it matches the forced continuations on every prompt of the saved set (36 of 36 CPU), and llama.cpp reads the same file to the
+                // same answers. Q4_K_M is the named variant nanbeige43-3b-q4km; the repo also has Q6_K and BF16.
                 Id = "nanbeige43-3b", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack)",
                 Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
-                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q4_K_M.gguf", Revision = Nanbeige3bGgufRevision,
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q8_0.gguf", Revision = Nanbeige3bGgufRevision,
                         TargetSubdir = "LLM/nanbeige43-3b", Role = "transformer",
+                        Sha256 = "ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // The smaller file of the same model (2.8 GB against 4.4 GB). 4-bit weights cost quality: on the saved forced continuations the engine and llama.cpp (on the same weights in F32)
+                // both agree with the checkpoint's top token on 29 of 36 steps, against 36 of 36 for Q8_0.
+                Id = "nanbeige43-3b-q4km", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack, Q4_K_M)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q4_K_M.gguf", Revision = Nanbeige3bGgufRevision,
+                        TargetSubdir = "LLM/nanbeige43-3b-q4km", Role = "transformer",
                         Sha256 = "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8" },
                 },
             },
