@@ -88,7 +88,8 @@ public sealed class AceFlashPipeline : IDisposable
     /// <summary>Writes one song.</summary>
     /// <param name="cleanup">What an optional cleanup takes out of the decoder's output before the loudness is set. The release has no such step,
     /// so nothing by default.</param>
-    /// <param name="progress">Gets the stage's name, what is done of it and how much it has; the language model may finish before its limit.</param>
+    /// <param name="progress">Gets the stage (<c>plan</c>, <c>score</c>, <c>tokens</c>, <c>flow</c>, <c>decode</c> or <c>cleanup</c>), what is done of it and how much it has; the
+    /// language model may finish before its limit.</param>
     /// <exception cref="ArgumentException">See <see cref="AceFlashSongRequest.Validate"/>.</exception>
     public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, Action<string, int, int>? progress = null,
         CancellationToken cancel = default, AudioCleanupLevel cleanup = AudioCleanupLevel.Off)
@@ -102,7 +103,7 @@ public sealed class AceFlashPipeline : IDisposable
         {
             AceFlashStage.Plan => "plan",
             AceFlashStage.Score => "score",
-            _ => "music tokens",
+            _ => "tokens",
         }, done, limit);
         AceFlashSong song = Stage(backend, _writer.EnumerateWeights(), () => _writer.Write(backend, request, writing, cancel));
         Report($"plan, {(song.Score is null ? "no score" : "score")} and {song.Codes.Length} music tokens for {song.Duration:0.##} s planned");
@@ -128,7 +129,7 @@ public sealed class AceFlashPipeline : IDisposable
         Report($"flow stage, {request.Steps} intervals, {(request.WholeSong ? "the whole song at once" : "in windows")}");
 
         (float[] left, float[] right) = Stage(backend, _decoder.EnumerateWeights(), () =>
-            _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decoder", done, chunks), cancel));
+            _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decode", done, chunks), cancel));
         Report("audio decoder");
         bool? patternRemoved = null;
         if (cleanup != AudioCleanupLevel.Off)

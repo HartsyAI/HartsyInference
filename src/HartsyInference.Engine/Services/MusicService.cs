@@ -1,5 +1,6 @@
 using System.Globalization;
 using HartsyInference.Audio.Dsp.Cleanup;
+using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Prompting;
@@ -15,6 +16,14 @@ public sealed class MusicService : IMusicService
 {
     /// <summary>The result note naming the settings the family did not read.</summary>
     internal const string IgnoredInputsKey = "ignoredInputs";
+
+    /// <summary>The result note naming a non-default WAV sample format.</summary>
+    internal const string WavFormatKey = "wavFormat";
+
+    /// <summary>Share of a cold run's progress given to loading; an estimate.</summary>
+    private const double LoadingShare = 0.10;
+
+    private const string LogTag = "[Audio][Music]";
 
     private readonly InferenceEngine _engine;
 
@@ -43,18 +52,24 @@ public sealed class MusicService : IMusicService
         request = checkedRequest.Request;
         LogIgnored(selector.Id, ignored);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
+        ThrottledProgress throttle = new ThrottledProgress(progress ?? new LoggedProgress(LogTag));
+        WavSampleFormat wavFormat = request.WavFormat ?? WavSampleFormat.Pcm16;
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
         {
+            bool resident = _engine.AudioRuntime.Music.IsResident(key);
+            StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
+            if (!resident)
+                staged.Report(MusicStageNames.Loading, 0, 1);
             IMusicRunner runner = await _engine.AudioRuntime.Music
                 .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             long started = Environment.TickCount64;
-            MusicAudio audio = runner.Synthesize(backend, request, ct);
+            MusicAudio audio = runner.Synthesize(backend, request, staged, ct);
             if (audio.Left is null || audio.Left.Length == 0)
             {
                 throw new InvalidOperationException("The music model produced no audio.");
@@ -62,15 +77,17 @@ public sealed class MusicService : IMusicService
             double seconds = AudioClipCodec.Seconds(audio.Left.Length, runner.SampleRate);
             Logs.Verbose($"[Audio][Music] Generated {seconds:0.0}s @ {runner.SampleRate} Hz "
                 + $"({(audio.Right is null ? "mono" : "stereo")}) in {Environment.TickCount64 - started}ms.");
+            byte[] wav = AudioClipCodec.EncodeWav(audio.Left, audio.Right, runner.SampleRate, wavFormat);
+            staged.Complete();
             return new AudioResult
             {
-                Data = AudioClipCodec.EncodeWav(audio.Left, audio.Right, runner.SampleRate),
+                Data = wav,
                 Format = "wav",
                 DurationSeconds = seconds,
                 SampleRate = runner.SampleRate,
-                Meta = BuildMeta(key, request.Seed, audio, ignored),
+                Meta = BuildMeta(key, request.Seed, audio, ignored, wavFormat),
             };
-        }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
     /// <inheritdoc/>
@@ -89,6 +106,7 @@ public sealed class MusicService : IMusicService
         {
             throw new ArgumentException("No prompt, genre, video or reference audio supplied to generate music.", nameof(request));
         }
+        RequireKnownWavFormat(request);
         // SwarmUI's prompt-parser resolves <weight[N]:text>/<alternate:...>/<fromto[N]:...> as literal tags in the final prompt text;
         // no music model reads a per-token weight, so this is a tag-leak cleanup, the request's one normalization point.
         request = request with
@@ -116,7 +134,8 @@ public sealed class MusicService : IMusicService
         selector.LocalPath is null ? selector.Variant : recipe.VariantOf(selector.LocalPath) ?? string.Empty;
 
     /// <summary>The result notes: the three facts every run has, the settings the family did not read, then the model's own notes, which never shadow either.</summary>
-    internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored)
+    internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored,
+        WavSampleFormat wavFormat = WavSampleFormat.Pcm16)
     {
         Dictionary<string, string> meta = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -128,6 +147,10 @@ public sealed class MusicService : IMusicService
         {
             meta[IgnoredInputsKey] = string.Join(",", ignored);
         }
+        if (wavFormat != WavSampleFormat.Pcm16)
+        {
+            meta[WavFormatKey] = wavFormat.ToString().ToLowerInvariant();
+        }
         if (audio.Meta is { Count: > 0 } extra)
         {
             foreach ((string name, string value) in extra) meta.TryAdd(name, value);
@@ -135,20 +158,66 @@ public sealed class MusicService : IMusicService
         return meta;
     }
 
+    /// <summary>Refuses a sample format no one defined (a number from JSON or a cast) before any model loads.</summary>
+    internal static void RequireKnownWavFormat(MusicRequest request)
+    {
+        if (request.WavFormat is { } format && !Enum.IsDefined(format))
+        {
+            throw new ArgumentException(
+                $"WavFormat {(int)format} is not a sample format. Choose one of: {string.Join(", ", Enum.GetNames<WavSampleFormat>())}.",
+                nameof(request));
+        }
+    }
+
+    /// <summary>Releases the tick the throttle holds when a run ends by an exception or a cancel, so the caller sees the last position.</summary>
+    private static async Task<T> FlushOnFailure<T>(ThrottledProgress? throttle, Func<Task<T>> work)
+    {
+        try
+        {
+            return await work().ConfigureAwait(false);
+        }
+        catch
+        {
+            throttle?.Flush();
+            throw;
+        }
+    }
+
+    /// <summary>The stages of a score-only run: the score, after a loading stage when the model is not resident.</summary>
+    internal static IReadOnlyList<(string Name, double Weight)> SymbolicStages(bool resident)
+        => WithLoading([(MusicStageNames.Score, 1)], resident);
+
+    /// <summary>The family's stages for this run; a run that has to load the model first starts with a loading stage.</summary>
+    internal static IReadOnlyList<(string Name, double Weight)> RunStages(MusicModelDescriptor descriptor, MusicRequest request, bool resident)
+    {
+        return WithLoading(descriptor.Stages(request), resident);
+    }
+
+    /// <summary>Puts a loading stage first when the model is not resident. Its weight is set from the other weights so it holds <see cref="LoadingShare"/> of the total whatever they sum to.</summary>
+    private static IReadOnlyList<(string Name, double Weight)> WithLoading(IReadOnlyList<(string Name, double Weight)> stages, bool resident)
+    {
+        if (resident)
+            return stages;
+        double loading = stages.Sum(s => s.Weight) * LoadingShare / (1 - LoadingShare);
+        return [(MusicStageNames.Loading, loading), .. stages];
+    }
+
     /// <inheritdoc/>
-    public Task<ScorePlanResult> PlanScoreAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default)
+    public Task<ScorePlanResult> PlanScoreAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default,
+        IProgress<StepPreview>? progress = null)
         => RunSymbolicAsync(spec, request, "plan a score",
-            (runner, backend, req, ct) => runner.PlanScore(backend, req, ct), cancel);
+            (runner, backend, req, staged, ct) => runner.PlanScore(backend, req, staged, ct), cancel, reportsProgress: true, progress);
 
     /// <inheritdoc/>
     public Task<ScorePlanResult> BudgetAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default)
         => RunSymbolicAsync(spec, request, "report a context budget",
-            (runner, _, req, _) => runner.Budget(req), cancel);
+            (runner, _, req, _, _) => runner.Budget(req), cancel, reportsProgress: false, progress: null);
 
     /// <summary>Shared path for the symbolic passes. It deliberately does not go through
     /// <see cref="GenerateAsync"/>: neither produces audio, and that method rejects a silent result.</summary>
     private Task<ScorePlanResult> RunSymbolicAsync(ModelSpec spec, MusicRequest request, string what,
-        Func<IMusicRunner, IBackend, MusicRequest, CancellationToken, ScorePlanResult?> run, CancellationToken cancel)
+        Func<IMusicRunner, IBackend, MusicRequest, StagedProgress?, CancellationToken, ScorePlanResult?> run, CancellationToken cancel,
+        bool reportsProgress, IProgress<StepPreview>? progress)
     {
         CheckedRequest checkedRequest = Check(spec, request, what);
         AudioModelSelector selector = checkedRequest.Selector;
@@ -160,19 +229,25 @@ public sealed class MusicService : IMusicService
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
+        ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
         {
+            bool resident = _engine.AudioRuntime.Music.IsResident(key);
+            StagedProgress? staged = throttle is null ? null : new StagedProgress(SymbolicStages(resident), throttle);
+            if (!resident)
+                staged?.Report(MusicStageNames.Loading, 0, 1);
             IMusicRunner runner = await _engine.AudioRuntime.Music
                 .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             long started = Environment.TickCount64;
-            ScorePlanResult result = run(runner, backend, request, ct)
+            ScorePlanResult result = run(runner, backend, request, staged, ct)
                 ?? throw new NotSupportedException($"The music model '{selector.Id}' cannot {what}.");
             Logs.Verbose($"[Audio][Music] {what} for {key} in {Environment.TickCount64 - started}ms "
                 + $"({result.ScoreTokens} score tokens, {result.BudgetSeconds:0.0}s of audio budget).");
+            staged?.Complete();
             return ignored.Count == 0 ? result : result with { IgnoredInputs = ignored };
-        }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
     /// <summary>The runtime job for <paramref name="key"/>'s runner, its weights sized from what the descriptor's

@@ -10,6 +10,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Audio;
@@ -36,7 +37,30 @@ internal static class AceFlashMusicModel
         ManagesOwnWeights = true,
         CacheKey = selector => selector.LocalPath ?? Placed() ?? Repo,
         LoadAsync = (context, selector, cancel) => LoadAsync(context, selector, cancel),
+        Stages = Stages,
     };
+
+    /// <summary>What a run reports; the weights follow the time of each stage for a one-minute song in windows on an RTX 3060.</summary>
+    internal static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
+    {
+        List<(string, double)> stages = [(MusicStageNames.Tokens, 50), (MusicStageNames.Flow, 15), (MusicStageNames.Decode, 15)];
+        if (WantsScore(request)) stages.Insert(0, (MusicStageNames.Score, 20));
+        if (AudioCleanupSettings.Parse(request.Cleanup) != AudioCleanupLevel.Off) stages.Add((MusicStageNames.Cleanup, 5));
+        return stages;
+    }
+
+    /// <summary>Passes the pipeline's progress on. The plan is a few lines of text, so it only opens the run's first stage.</summary>
+    internal static Action<string, int, int> Reporter(StagedProgress progress, MusicRequest request)
+    {
+        string first = Stages(request)[0].Name;
+        return (stage, done, total) =>
+        {
+            if (stage == "plan") progress.Report(first, 0, 0);
+            else progress.Report(stage, done, total);
+        };
+    }
+
+    private static bool WantsScore(MusicRequest request) => string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -49,7 +73,7 @@ internal static class AceFlashMusicModel
         using LoadScope scope = new();
         (AceFlashPipeline pipeline, IDisposable held) = Directory.Exists(path) ? LoadRelease(path, scope) : LoadComfy(path, context.Backend, scope);
         scope.Commit();
-        return new MusicRunner(AceFlashDecoder.SampleRate, (backend, request, ct) => Generate(pipeline, backend, request, ct), pipeline, held);
+        return new MusicRunner(AceFlashDecoder.SampleRate, (backend, request, progress, ct) => Generate(pipeline, backend, request, progress, ct), pipeline, held);
     }
 
     private static string? Placed()
@@ -103,12 +127,12 @@ internal static class AceFlashMusicModel
         CheckpointSource Open(params string[] path) => scope.Add(CheckpointSource.Open(Path.Combine(path)));
     }
 
-    private static MusicAudio Generate(AceFlashPipeline pipeline, IBackend backend, MusicRequest request, CancellationToken cancel)
+    private static MusicAudio Generate(AceFlashPipeline pipeline, IBackend backend, MusicRequest request, StagedProgress? progress,
+        CancellationToken cancel)
     {
-        // Once a token: the text is built only when someone reads it.
-        Action<string, int, int>? progress = Logs.MinLevel <= LogLevel.Debug ? (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}") : null;
         AudioCleanupLevel cleanup = AudioCleanupSettings.Parse(request.Cleanup);
-        AceFlashResult result = pipeline.Generate(backend, BuildRequest(request), progress, cancel, cleanup);
+        AceFlashResult result = pipeline.Generate(backend, BuildRequest(request), progress is null ? null : Reporter(progress, request), cancel,
+            cleanup);
         Dictionary<string, string> meta = Describe(result.Song);
         if (result.PatternRemoved is { } removed)
         {
@@ -146,7 +170,7 @@ internal static class AceFlashMusicModel
             "another solver than midpoint", "leave the method unset");
         Refuse(!string.IsNullOrWhiteSpace(request.Yue2Abc), "a given ABC score", "remove it; the model writes its own");
         Refuse(request.Yue2AbcMaxTokens is not null, "a token limit for the score", "leave it unset");
-        bool score = string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
+        bool score = WantsScore(request);
         Refuse(!score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("off", StringComparison.OrdinalIgnoreCase), "that score mode",
             "use full or off");
         Refuse(!score && (request.Yue2AbcTemperature ?? request.Yue2AbcTopP ?? request.Yue2AbcRepetitionPenalty ?? request.Yue2AbcTopK

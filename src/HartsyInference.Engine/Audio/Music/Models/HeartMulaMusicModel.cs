@@ -8,6 +8,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Audio;
 
@@ -31,6 +32,7 @@ internal static class HeartMulaMusicModel
         // The quant is part of the cache key so bf16/Q8/Q4 variants of the same repo cache as SEPARATE runners.
         CacheKey = selector => $"{ResolveRepo(selector.Variant)}|{ResolveQuant(selector.Variant) ?? "bf16"}",
         LoadAsync = (_, selector, cancel) => LoadAsync(ResolveRepo(selector.Variant), ResolveQuant(selector.Variant), cancel),
+        Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
     private static string ResolveRepo(string variant)
@@ -132,7 +134,7 @@ internal static class HeartMulaMusicModel
 
         Logs.Info($"[Audio][HeartMuLa] Loaded {repo} + {CodecRepo} (CSM-shaped LM{(useQuant ? $", {quant} quantized" : " bf16")} + HeartCodec, 48 kHz).");
 
-        MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             // Upstream prompt layout: [<tag>genre</tag>, MuQ row (pipeline-injected), lyrics] — Llama-3 BPE, each text
@@ -140,18 +142,11 @@ internal static class HeartMulaMusicModel
             int[] tags = AudioTextFrontend.HeartMulaTags(request.Genre ?? string.Empty);
             int[] lyrics = AudioTextFrontend.HeartMulaLyrics(request.Prompt ?? string.Empty);
             int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds("heartmula")) * 12.5);   // HeartCodec frame rate = 12.5 Hz
-            // Per-frame progress: the AR decode is the long pole, and silence in the log reads as "stuck".
-            void OnFrame(int done, int total)
-            {
-                if (done <= 3 || done % 5 == 0 || done == total)
-                {
-                    Logs.Info($"[Audio][HeartMuLa] Frame {done}/{total} ({done / 12.5:0.0}s of audio).");
-                }
-            }
             float[] samples = pipeline.Generate(backend, lyrics, maxFrames, seed: request.Seed,
                 temperature: request.Temperature.HasValue ? (float)request.Temperature.Value : null, topK: request.TopK,
                 cfgScale: request.CfgScale.HasValue ? (float)request.CfgScale.Filled() : null, cancel: ct,
-                onFrame: OnFrame, tagsTokens: tags);
+                onFrame: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Tokens, done, total),
+                tagsTokens: tags);
             return MusicAudio.Mono(samples);
         }
 

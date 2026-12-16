@@ -3,6 +3,7 @@ using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.Services;
 
 namespace HartsyInference.Engine.Tests.Audio;
 
@@ -38,6 +39,32 @@ public sealed class AceFlashMusicModelTests
         Assert.True(song.WriteScore);
         Assert.Equal(new AceFlashSampling { Temperature = 0.5f, TopK = 10, TopP = 0.8f, RepetitionPenalty = 1.1f, PenaltyWindow = 20 }, song.ScoreSampling);
         Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { Yue2Cot = "melody" }));
+    }
+
+    /// <summary>Every stage the pipeline names is in the run's table. The plan opens the first stage and moves nothing.</summary>
+    [Theory]
+    [InlineData(null, null, new[] { "tokens", "flow", "decode" })]
+    [InlineData("off", "off", new[] { "tokens", "flow", "decode" })]
+    [InlineData("Full", null, new[] { "score", "tokens", "flow", "decode" })]
+    [InlineData(null, "Light", new[] { "tokens", "flow", "decode", "cleanup" })]
+    public void Progress_NamesTheStagesOfTheRun(string? cot, string? cleanup, string[] expected)
+    {
+        MusicRequest request = Request() with { Yue2Cot = cot, Cleanup = cleanup };
+        IReadOnlyList<(string Name, double Weight)> stages = AceFlashMusicModel.Stages(request);
+        Assert.Equal(expected, stages.Select(stage => stage.Name));
+        StagedProgressTests.Collect sink = new();
+        StagedProgress progress = new(stages, sink);
+        Action<string, int, int> report = AceFlashMusicModel.Reporter(progress, request);
+        report("plan", 0, 512);
+        report("plan", 90, 512);
+        Assert.All(sink.Ticks, tick => Assert.Equal((expected[0], 0f), (tick.Stage, tick.OverallFraction)));
+        foreach (string stage in expected)
+        {
+            for (int done = 1; done <= 4; done++) report(stage, done, 5);
+        }
+        progress.Complete();
+        StagedProgressTests.AssertWellFormed(stages, sink.Ticks);
+        Assert.Equal(expected, sink.Ticks.Select(tick => tick.Stage).Distinct());
     }
 
     [Fact]

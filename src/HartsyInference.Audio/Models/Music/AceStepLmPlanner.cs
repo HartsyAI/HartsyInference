@@ -59,9 +59,9 @@ public sealed unsafe class AceStepLmPlanner : IDisposable
 
     public IEnumerable<Tensor> EnumerateWeights() => _lm.EnumerateWeights();
 
-    /// <summary>Plans <c>duration·5</c> FSQ audio codes for the caption/lyrics; returns the codes and the CoT text (empty when thinking is off).</summary>
+    /// <summary>Plans <c>duration·5</c> FSQ audio codes for the caption/lyrics; returns the codes and the CoT text (empty when thinking is off). <paramref name="onCode"/> gets (codes done, codes total) during the code pass.</summary>
     public (int[] Codes, string Cot) Plan(IBackend backend, string caption, string lyrics, double durationSeconds,
-        AceStepPlannerOptions opts, CancellationToken cancel = default)
+        AceStepPlannerOptions opts, CancellationToken cancel = default, Action<int, int>? onCode = null)
     {
         ThrowIfDisposed();
         int targetCodes = Math.Max(5, (int)(Math.Clamp(durationSeconds, 1, 600) * 5));
@@ -153,6 +153,7 @@ public sealed unsafe class AceStepLmPlanner : IDisposable
             }
             int next = sampler.Next(blended.AsSpan(), history);
             codes.Add(next - AudioCodeBase);
+            onCode?.Invoke(codes.Count, targetCodes);
             history.Add(next);
             if (codes.Count >= targetCodes) break;
 

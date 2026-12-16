@@ -145,6 +145,11 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         [Description("YuE2: write the ABC score and stop, without rendering audio. Seconds rather than minutes — edit the score, then pass it back with --abc.")]
         public bool ScoreOnly { get; init; }
 
+        /// <summary>Sample format of the saved WAV.</summary>
+        [CommandOption("--wav-format")]
+        [Description("Sample format of the WAV: pcm16 (default), pcm24 or float32.")]
+        public string WavFormat { get; init; } = "";
+
         /// <summary>Suppress progress output.</summary>
         [CommandOption("-q|--quiet")]
         [Description("Suppress progress output.")]
@@ -187,6 +192,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         PutIfSet(parameters, "penalty-window", settings.PenaltyWindow);
         PutIfSet(parameters, "min-tokens", settings.MinTokens);
         parameters.Put("score-only", settings.ScoreOnly ? "true" : "false");
+        parameters.Put("wav-format", settings.WavFormat);
 
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);

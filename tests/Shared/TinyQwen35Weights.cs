@@ -6,7 +6,8 @@ namespace HartsyInference.Tests.Shared;
 /// attention, the others are Gated DeltaNet, as in the released models.</summary>
 internal static class TinyQwen35Weights
 {
-    private const int Heads = 2, HeadDim = 4;
+    // A quarter of a head is rotated, so eight is the least that gives one pair.
+    private const int Heads = 2, HeadDim = 8;
 
     /// <summary>Adds the trunk's layers under <paramref name="layers"/> (<c>{layers}.0.…</c>) and its final norm under <paramref name="norm"/>.
     /// The caller owns the tensors.</summary>

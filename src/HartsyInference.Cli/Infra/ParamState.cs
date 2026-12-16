@@ -165,6 +165,7 @@ public sealed class ParamState
                 _values["time-signature"] = "";
                 _values["language"] = "";
                 _values["whole-song"] = "false";
+                _values["wav-format"] = "";
                 _values["score-only"] = "false";
                 break;
             case Modality.Transcribe:

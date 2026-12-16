@@ -7,6 +7,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -38,7 +39,14 @@ internal static class Yue2MusicModel
         ManagesOwnWeights = true,
         CacheKey = selector => $"yue2|{ResolveFile(selector.Variant)}|{selector.LocalPath ?? ""}",
         LoadAsync = (context, selector, cancel) => LoadAsync(context, ResolveFile(selector.Variant), selector.LocalPath, cancel),
+        Stages = Stages,
     };
+
+    /// <summary>The stages a run reports: the score only when the run plans it, so the count matches what is ticked. Weights are estimates, not measurements.</summary>
+    internal static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
+        => Yue2RequestMapping.Build(request).PlansScore
+            ? [(MusicStageNames.Score, 10), (MusicStageNames.Semantic, 45), (MusicStageNames.Acoustic, 40), (MusicStageNames.Decode, 5)]
+            : [(MusicStageNames.Semantic, 45), (MusicStageNames.Acoustic, 40), (MusicStageNames.Decode, 5)];
 
     /// <summary>Maps a variant suffix to one of the two published checkpoint files.</summary>
     /// <remarks>Both builds load through the same container: <c>int8_convrot</c>'s <c>.weight_scale</c> and
@@ -51,6 +59,9 @@ internal static class Yue2MusicModel
         bool int8 = lower.Contains("int8", StringComparison.Ordinal) || lower.Contains("convrot", StringComparison.Ordinal);
         return int8 ? Int8ConvRotFile : Bf16File;
     }
+
+    /// <summary>The pipeline's phase name as the stage table spells it.</summary>
+    private static string StageName(string phase) => phase == "plan" ? MusicStageNames.Score : phase;
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, string file, string? localPath, CancellationToken cancel)
     {
@@ -93,11 +104,11 @@ internal static class Yue2MusicModel
         IDisposable held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
         scope.Commit();
 
-        MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             Yue2Request yue2 = Yue2RequestMapping.Build(request);
             Yue2Result result = pipeline.Generate(backend, yue2,
-                (stage, done, total) => Logs.Debug($"[YuE2] {stage} {done}/{total}"), ct);
+                progress is null ? null : (stage, done, total) => progress.Report(StageName(stage), done, total), ct);
             if (result.BudgetSeconds < yue2.MaxDurationSeconds - 0.001)
             {
                 Logs.Warning($"[YuE2] the prompt and score left room for only {result.BudgetSeconds:F1}s of the "
@@ -123,11 +134,11 @@ internal static class Yue2MusicModel
 
         // Planning is the whole song's first pass and costs seconds where the render costs minutes, so it is worth
         // asking for alone: the score comes back editable and goes in again through MusicRequest.Yue2Abc.
-        ScorePlanResult Plan(IBackend backend, MusicRequest request, CancellationToken ct)
+        ScorePlanResult Plan(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             Yue2Request yue2 = Yue2RequestMapping.Build(request);
             (string abc, int[] ids, bool truncated) = pipeline.PlanScore(backend, yue2,
-                (done, total) => Logs.Debug($"[YuE2] plan {done}/{total}"), ct);
+                progress is null ? null : (done, total) => progress.Report(MusicStageNames.Score, done, total), ct);
             // Budget the score we just wrote, not the empty one the request came in with.
             Yue2Budget budget = pipeline.BudgetFor(yue2 with { Abc = abc });
             if (truncated)

@@ -18,6 +18,7 @@ internal static class SseHelpers
         Channel<string> events = Channel.CreateUnbounded<string>();
         // Set before the channel completes, so a reader that sees it empty and closed also sees the refusal.
         Exception? refusal = null;
+        string? refusalMessage = null;
 
         async Task<bool> Produce()
         {
@@ -27,6 +28,7 @@ internal static class SseHelpers
             }
             catch (PreStreamRefusalException ex)
             {
+                refusalMessage = ex.PublicMessage;
                 refusal = ex.Cause;
             }
             catch (Exception ex)
@@ -65,7 +67,7 @@ internal static class SseHelpers
         if (!await events.Reader.WaitToReadAsync(ct))
         {
             if (refusal is not null)
-                await GenerationErrors.Map(refusal).ExecuteAsync(ctx);
+                await GenerationErrors.Map(refusal, refusalMessage ?? refusal.Message).ExecuteAsync(ctx);
             return;
         }
         ctx.Response.Headers.ContentType = "text/event-stream";

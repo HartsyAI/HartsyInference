@@ -161,6 +161,10 @@ See [ROADMAP.md](ROADMAP.md) for cross-cutting infra (multi-GPU, kernel perf, qu
 | **Voice session: Whisper turns** | ✅ per endpointed utterance | Silero-closed segments (700 ms of silence, 15 s cut) go to an `ITranscriberLease` in English. CPU, Whisper tiny through the whole session: JFK content-word recall 100 %, 91 % after the gateway's 16k → 8k → 16k path. RTX 3060, Whisper small.en in the session: 89-156 ms per utterance, JFK 11/11. |
 | **Voice session: RNNoise + Silero front-end** | ✅ gate met at int8 | Silero alone 0.57 ms per 20 ms frame on the audio thread. `Denoise` now defaults **true** and loads RNNoise at `RnnoisePrecision.Int8` (the voice front end only — the wake stack's own loader stays Float); a missing int8 table fails the load loudly, never a passthrough. Redefined gate, quiet spinning 20 ms cadence: p50 1.07-1.08 ms, p99 1.20-1.59 ms (gate p50 ≤ 3, p99 ≤ 5 ms, **met**); 4 streaming threads p99 3.56-4.25 ms, none late. RNNoise adds 640 samples (40 ms) of algorithmic delay ahead of both endpointing and barge-in detection. |
 
+### Music runs: progress, streaming, WAV format
+
+Every music family reports its stages as `StepPreview` ticks (stage name, stage i/n, step/total, overall fraction). `POST /v1/native/music/stream` sends them as SSE `progress` events and ends with a `complete` event shaped like the `/v1/native/music` reply; a bad request gets an ordinary 400/501 before the stream starts. `/music`, `/stream`, `/score` and `/budget` use the long-running queue. A short speech job still waits for a running song, because `AudioRuntime` runs one audio job at a time. The CLI prints a live stage line, writes the ABC score next to the WAV as `<name>.abc`, and takes `--wav-format pcm16|pcm24|float32` (the request field is `wavFormat`; the default is 16-bit PCM).
+
 ### YuE2
 
 Lyrics + style tags → an editable ABC score → up to fifteen minutes of 48 kHz stereo. A Qwen3-geometry 3B AR LM plans
