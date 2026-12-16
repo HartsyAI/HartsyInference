@@ -18,8 +18,11 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
 {
     private const string Fixture = "Fixtures/vggt_omega_tiny.safetensors";
 
-    // Looser than the CPU's 1e-4: the device matrix multiplies may run in TF32 or with another summation order.
-    private const double Bound = 2e-2;
+    // Measured on the 3060 (relative RMS, worst output of the fixture): Vulkan 2.1e-6, CUDA 5.1e-4 (the CUDA backend's matrix multiplies are not plain F32); the bounds are
+    // about four times those, so a result near either is a finding.
+    private const double VulkanBound = 8e-6;
+    private const double CudaBound = 2e-3;
+    private double _bound;
 
     private static readonly VggtOmegaConfig Tiny = new()
     {
@@ -62,6 +65,7 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
 
     private void Run(IBackend backend)
     {
+        _bound = backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
         output.WriteLine($"backend {backend.GetType().Name}, build {(IsDebug ? "Debug" : "Release")}");
         using SafeTensorsLoader loader = new();
         loader.Load(Path.Combine(AppContext.BaseDirectory, Fixture));
@@ -135,7 +139,7 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
 
         double relative = Math.Sqrt(sum / Math.Max(norm, 1e-30));
         output.WriteLine($"{key}: relative RMS {relative:E2}, max abs {worst:E2} (largest value {scale:F3})");
-        if (!(relative <= Bound) || double.IsInfinity(worst))
+        if (!(relative <= _bound) || double.IsInfinity(worst))
         {
             failures.Add($"{key}: relative RMS {relative:E3}, max abs {worst:E3} against {scale:F3}");
         }
