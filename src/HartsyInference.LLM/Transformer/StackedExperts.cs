@@ -37,6 +37,23 @@ public static class StackedExperts
         }
     }
 
+    /// <summary>Multiplies every value of expert <c>x</c> in the F32 stack <paramref name="stackedF32"/> (<c>[E, out, in]</c> or flattened) by
+    /// <c>scales[x]</c>, in place. A projection's output scale is exact as a weight scale because it multiplies the matmul's result.</summary>
+    public static unsafe void ScaleExperts(Tensor stackedF32, ReadOnlySpan<float> scales, int experts)
+    {
+        ArgumentNullException.ThrowIfNull(stackedF32);
+        if (stackedF32.DType != DType.F32) throw new ArgumentException($"The stack must be F32, it is {stackedF32.DType.Name}.", nameof(stackedF32));
+        if (scales.Length != experts || stackedF32.ElementCount % experts != 0)
+            throw new ArgumentException($"{scales.Length} scales do not fit a stack of {experts} experts and {stackedF32.ElementCount} values.", nameof(scales));
+        long perExpert = stackedF32.ElementCount / experts;
+        float* data = (float*)stackedF32.DataPointer;
+        for (int x = 0; x < experts; x++)
+        {
+            float scale = scales[x];
+            for (long i = 0; i < perExpert; i++) data[x * perExpert + i] *= scale;
+        }
+    }
+
     /// <summary>A row view of <paramref name="flat"/>, carrying the matching rows of its per-row quantisation scales.</summary>
     private static Tensor View(Tensor flat, long firstRow, int rows, string name)
     {
