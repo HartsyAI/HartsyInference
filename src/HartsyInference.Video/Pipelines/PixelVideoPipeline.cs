@@ -96,10 +96,11 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             throw new NotSupportedException($"{_config.Name} samples with its released Euler schedule only; '{request.Scheduler}' cannot be selected. Leave the sampler unset.");
         bool guided = negative is not null && request.CfgScale > 1f;
         int seed = request.Seed ?? SeedGenerator.RandomSeed();
-        WholeTimestepFlowSchedule schedule = WholeTimestepFlowSchedule.Build(request.Steps, request.FlowShift ?? _config.Shift, _config.SigmaMax);
+        double shift = request.FlowShift ?? _config.Shift;
+        WholeTimestepFlowSchedule schedule = WholeTimestepFlowSchedule.Build(request.Steps, shift, _config.SigmaMax);
         EulerSampler sampler = new(schedule.Sigmas());
         TensorShape shape = new([1L, Channels, frames, request.Height, request.Width]);
-        Logs.Info($"{_config.Name}: {frames} frames {request.Width}x{request.Height}, {request.Steps} steps, cfg {request.CfgScale}, seed {seed}.");
+        Logs.Info($"{_config.Name}: {frames} frames {request.Width}x{request.Height}, {request.Steps} steps, cfg {request.CfgScale}, shift {shift}, seed {seed}.");
 
         // The memory is planned from these two switches, so every forward of the loop runs under them.
         using IDisposable switches = WanVideoPipeline.PinBranchSwitches();
@@ -197,11 +198,16 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     // Gives the head the memory that is left beside the placed transformer: with more frames a chunk, fewer are convolved twice.
     private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved)
     {
+        // The text encoder's and the placement's freed buffers are still pooled, and pooled memory does not count as free.
+        Backend.TrimMemoryPool();
         long budget = Backend.FreeMemoryBytes() - reserved;
         _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
         Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
             + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");
     }
+
+    /// <summary>Frees the transformer's device copies, which a run may have kept for the next one. The transformer stays the caller's.</summary>
+    protected override void DisposeCore() => _placement.Free();
 
     private void Release(BlockStreamingScope? placed, bool placing)
     {
