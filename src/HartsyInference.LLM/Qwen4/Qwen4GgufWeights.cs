@@ -103,8 +103,9 @@ internal static class Qwen4GgufWeights
                 float[] betaAlpha = F(t, b + "ssm_beta_alpha.weight");
                 m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[..(Hv * d)], K, R, 1), Hv, d, owned);
                 m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[(Hv * d)..], K, R, 1), Hv, d, owned);
-                // ssm_out is [d, Hv*dv] with tiled columns; a quantized one is widened to F16 by the column permutation.
-                m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(Raw(t, b + "ssm_out.weight"), K, R, dv, grouped);
+                // ssm_out is [d, Hv*dv] with tiled columns. A head's columns are whole Q8_0 blocks, so the permutation moves blocks and the
+                // projection keeps the file's type (a type whose blocks span heads is widened to F16).
+                m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(Raw(t, b + "ssm_out.weight"), K, R, dv, grouped, keepWholeBlocks: true);
 
                 float[] conv = F(t, b + "ssm_conv1d.weight");
                 int convQk = 2 * K * dk * cfg.LinearConvKernel;
