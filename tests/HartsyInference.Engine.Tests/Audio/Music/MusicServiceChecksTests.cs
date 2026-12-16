@@ -88,6 +88,81 @@ public sealed class MusicServiceChecksTests : IDisposable
     }
 
     [Fact]
+    public void WhatAceMusicFlashCannotDoIsRefusedBeforeTheLoad()
+    {
+        MusicRequest request = Request();
+        _engine.Music.Validate(Spec("acemusicflash"), request with { WholeSong = true, Yue2Cot = "full" });
+        Assert.Throws<ArgumentException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Genre = " " }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2Abc = "X:1" }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2AbcMaxTokens = 100 }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2Cot = "melody" }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { NegativePrompt = "noise" }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { CfgScale = 4 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Duration = 601 }));
+    }
+
+    /// <summary>What only the model knows to be wrong, and what used to come out after the download or after the whole plan.</summary>
+    [Fact]
+    public async Task ABadValueForAceMusicFlashIsRefusedBeforeTheLoad()
+    {
+        MusicRequest request = Request();
+        (string Name, MusicRequest Bad)[] cases =
+        [
+            ("Bpm", request with { Bpm = 301 }),
+            ("Bpm", request with { Bpm = 0 }),
+            ("Language", request with { VocalLanguage = "english" }),
+            ("KeyScale", request with { KeyScale = "C\nbpm: 1" }),
+            ("Temperature", request with { Temperature = 0.01 }),
+            ("Temperature", request with { LmTemperature = 0.01 }),
+            ("Temperature", request with { Yue2Cot = "full", Yue2AbcTemperature = 0.01 }),
+            ("Lyrics", request with { Prompt = new string('a', 4097) }),
+            ("shift", request with { Shift = 0 }),
+            ("shift", request with { Shift = -1 }),
+            ("shift", request with { Shift = double.NaN }),
+            ("shift", request with { Shift = double.PositiveInfinity }),
+            ("shift", request with { Shift = 1e300 }),
+        ];
+        foreach ((string name, MusicRequest bad) in cases)
+        {
+            ArgumentException error = await Assert.ThrowsAnyAsync<ArgumentException>(() => _engine.Music.GenerateAsync(Spec("acemusicflash"), bad));
+            Assert.Equal(name, error.ParamName);
+        }
+        NotSupportedException unused = await Assert.ThrowsAsync<NotSupportedException>(
+            () => _engine.Music.GenerateAsync(Spec("acemusicflash"), request with { Yue2AbcTopK = 10 }));
+        Assert.Contains("without the score", unused.Message);
+    }
+
+    /// <summary>ACE Music V1 Flash writes a score only on the way to audio; YuE2 can return its score, or the budget, alone.</summary>
+    [Fact]
+    public async Task AScoreOrABudgetAloneNeedsAFamilyThatCanReturnIt()
+    {
+        MusicRequest request = Request() with { Yue2Cot = "full" };
+        _engine.Music.Validate(Spec("acemusicflash"), request);
+        foreach (NotSupportedException error in (NotSupportedException[])
+        [
+            Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request, scoreOnly: true)),
+            await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.PlanScoreAsync(Spec("acemusicflash"), request)),
+            await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.BudgetAsync(Spec("acemusicflash"), request)),
+        ]) Assert.Contains("on the way to audio", error.Message);
+
+        _engine.Music.Validate(Spec("yue2"), request, scoreOnly: true);
+        // Past the checks, both passes end at the load of the file that is no model.
+        foreach (Exception error in (Exception[])
+        [
+            await Assert.ThrowsAnyAsync<Exception>(() => _engine.Music.PlanScoreAsync(Spec("yue2"), request)),
+            await Assert.ThrowsAnyAsync<Exception>(() => _engine.Music.BudgetAsync(Spec("yue2"), request)),
+        ]) Assert.DoesNotContain("music family", error.Message);
+    }
+
+    /// <summary>An empty clip is an unset one in every family.</summary>
+    [Fact]
+    public void AnEmptyClipIsUnsetForAceMusicFlash()
+    {
+        _engine.Music.Validate(Spec("acemusicflash"), Request() with { ReferenceAudio = new AudioClip { Data = [] } });
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), Request() with { ReferenceAudio = Clip }));
+    }
+
+    [Fact]
     public async Task TwoEditModesAtOnceStayAnArgumentError()
     {
         await Assert.ThrowsAsync<ArgumentException>(

@@ -29,15 +29,23 @@ public readonly record struct OverlapChunk(int Start, int End, int KeepFrom, int
     /// <paramref name="overlap"/> with the one before, and the last is as long as what is left.</param>
     public static int[] Starts(int frames, int chunk, int overlap, bool fullLast = true)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunk);
         ArgumentOutOfRangeException.ThrowIfNegative(overlap);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(overlap, chunk);
+        int step = chunk - overlap;
         if (fullLast)
         {
-            return StartsByStep(frames, chunk, chunk - overlap);
+            return StartsByStep(frames, chunk, step);
         }
 
-        int step = chunk - overlap;
-        int[] plain = new int[(Math.Max(0, frames - chunk) + step - 1) / step + 1];
+        long count = CountByStep(frames, chunk, step);
+        if (count > Array.MaxLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(overlap), overlap, $"{count} chunks are more than an array holds.");
+        }
+
+        int[] plain = new int[count];
         for (int i = 0; i < plain.Length; i++) plain[i] = i * step;
         return plain;
     }

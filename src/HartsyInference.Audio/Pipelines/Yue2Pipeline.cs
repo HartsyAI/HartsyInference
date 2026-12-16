@@ -40,6 +40,9 @@ public sealed record Yue2Request
     public float? CfgScale { get; init; }
 
     public int OdeSteps { get; init; } = 32;
+
+    /// <summary>True when <c>Generate</c> plans the score itself: planning is on and no score was supplied.</summary>
+    public bool PlansScore => Cot != Yue2Cot.Off && Abc.Trim().Length == 0;
 }
 
 /// <summary>What a YuE2 generation produced, beyond the audio itself.</summary>
@@ -146,7 +149,7 @@ public sealed class Yue2Pipeline : IDisposable
         bool abcTruncated = false;
         if (cot != Yue2Cot.Off)
         {
-            if (request.Abc.Trim().Length > 0)
+            if (!request.PlansScore)
             {
                 abcText = request.Abc;
                 abcIds = _tokenizer.Encode(request.Abc);
@@ -193,7 +196,7 @@ public sealed class Yue2Pipeline : IDisposable
         float[] latents = Synthesize(backend, prefix, codec, request, onProgress, cancel);
 
         // ── 4. Waveform ──
-        (float[] left, float[] right) = Decode(backend, latents, codec.Length, cancel);
+        (float[] left, float[] right) = Decode(backend, latents, codec.Length, onProgress, cancel);
         return new Yue2Result(left, right, SampleRate, abcText, abcTruncated, semanticTruncated,
             budget / (double)Yue2Protocol.FramesPerSecond);
     }
@@ -300,7 +303,8 @@ public sealed class Yue2Pipeline : IDisposable
     }
 
     /// <summary>Decodes frame-major latents to stereo channels.</summary>
-    private (float[] Left, float[] Right) Decode(IBackend backend, float[] latents, int frames, CancellationToken cancel)
+    private (float[] Left, float[] Right) Decode(IBackend backend, float[] latents, int frames,
+        Action<string, int, int>? onProgress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
         int latentDim = _config.LatentDim;
@@ -313,7 +317,8 @@ public sealed class Yue2Pipeline : IDisposable
 
         // Tiled, as the release decodes by default: exact cores, so the samples are identical to a whole-song
         // decode, but the decoder's activations are bounded by a tile instead of growing with the song.
-        using Tensor audio = _vae.DecodeTiled(backend, input, OobleckVae.DefaultCoreFrames, OobleckVae.DefaultHaloFrames, cancel);
+        using Tensor audio = _vae.DecodeTiled(backend, input, OobleckVae.DefaultCoreFrames, OobleckVae.DefaultHaloFrames, cancel,
+            onProgress is null ? null : (done, total) => onProgress("decode", done, total));
         int samples = (int)audio.Shape[audio.Shape.Rank - 1];
         ReadOnlySpan<float> decoded = audio.AsReadOnlySpan<float>();
         float[] left = new float[samples], right = new float[samples];

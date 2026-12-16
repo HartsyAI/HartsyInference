@@ -64,6 +64,26 @@ public sealed class OverlapChunkTests
     }
 
     [Theory]
+    [InlineData(0, 12, 4, true)]
+    [InlineData(0, 12, 4, false)]
+    [InlineData(-5, 12, 4, true)]
+    [InlineData(-5, 12, 4, false)]
+    [InlineData(100, -12, 0, true)]
+    [InlineData(100, -12, 0, false)]
+    [InlineData(100, 0, 0, true)]
+    [InlineData(100, 0, 0, false)]
+    public void Starts_RefusesNoFramesAndANonPositiveChunk_InBothModes(int frames, int chunk, int overlap, bool fullLast) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => OverlapChunk.Starts(frames, chunk, overlap, fullLast));
+
+    [Fact]
+    public void Starts_WithoutFullLast_KeepsTheStepAndLeavesTheTailShort()
+    {
+        Assert.Equal(new[] { 0, 8, 16 }, OverlapChunk.Starts(22, 12, 4, fullLast: false));
+        Assert.Equal(new[] { 0, 8, 10 }, OverlapChunk.Starts(22, 12, 4, fullLast: true));
+        Assert.Equal(new[] { 0 }, OverlapChunk.Starts(12, 12, 4, fullLast: false));
+    }
+
+    [Theory]
     [InlineData(0, 12, 4)]
     [InlineData(5, 0, 0)]
     [InlineData(5, 12, 12)]

@@ -16,7 +16,7 @@ namespace HartsyInference.Audio.Models.Music;
 /// separately: ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights
 /// Reserved. A product that uses them must show "ACE Music" linked to https://acemusic.ai, and a service whose main purpose is making music from its
 /// users' prompts needs a separate licence.</para></remarks>
-public sealed partial class AceFlashLanguageModel : IDisposable
+public sealed partial class AceFlashLanguageModel : IAceFlashWriter
 {
     /// <summary>The repeated block of the released checkpoint.</summary>
     private const int LoopStart = 8, LoopEnd = 16, LoopDepth = 2;

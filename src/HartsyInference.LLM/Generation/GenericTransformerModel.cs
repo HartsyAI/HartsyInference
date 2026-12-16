@@ -36,6 +36,8 @@ public sealed class GenericTransformerModel : IGenerationModel, IGraphDecodable
         _backend = placement is not null ? placement.LastBackend : backend;
         _preloadWeights = preloadWeights;
         TransformerConfig cfg = transformer.Config;
+        if (cfg.LoopCount > 1)
+            throw new NotSupportedException($"This transformer runs its layer stack {cfg.LoopCount} times per token; GenericTransformerModel would run it once. Use LoopedStackModel (GenerationModels.For picks the right one).");
         Info = new GenerationModelInfo(nameof(GenericTransformer), cfg.VocabSize, cfg.HiddenSize, cfg.NumLayers,
             cfg.MaxPositionEmbeddings);
         Capabilities = new GenerationCapabilities

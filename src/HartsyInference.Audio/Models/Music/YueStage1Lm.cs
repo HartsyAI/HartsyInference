@@ -51,11 +51,11 @@ public sealed unsafe class YueStage1Lm : IDisposable
     /// <remarks>Returns <c>(vocal, accomp)</c> codec indices PLUS <paramref name="RawTokens"/> —
     /// the exact sampled LM ids for this segment (interleaved codec tokens, no prompt, no trailing &lt;EOA&gt;) so
     /// the pipeline can build the next segment's context. Stops at &lt;EOA&gt; or after <paramref name="maxNewFrames"/>*2
-    /// tokens. Per-token sampling / masking / vocal-accomp bucketing is byte-identical to the single-shot path.</remarks>
+    /// tokens. Per-token sampling / masking / vocal-accomp bucketing is byte-identical to the single-shot path. <paramref name="onToken"/> gets (tokens sampled, token budget).</remarks>
     public (List<int> Vocal, List<int> Accomp, List<int> RawTokens) GenerateSegment(IBackend backend,
         ReadOnlySpan<int> contextTokens, int maxNewFrames = 3000, int seed = 0,
         float? temperature = null, int? topK = null, float? topP = null, float? repetitionPenalty = null,
-        float? guidanceScale = null, ReadOnlySpan<int> uncondTokenIds = default)
+        float? guidanceScale = null, ReadOnlySpan<int> uncondTokenIds = default, Action<int, int>? onToken = null)
     {
         ThrowIfDisposed();
         float temp = temperature ?? _cfg.Temperature;
@@ -120,6 +120,7 @@ public sealed unsafe class YueStage1Lm : IDisposable
                 logitsT.Dispose();
 
                 if (next == _cfg.AudioEosToken) break;
+                onToken?.Invoke(raw.Count + 1, maxTokens);
                 raw.Add(next);     // accumulate the raw sampled ids (this segment's LM context tail; excludes <EOA>)
                 history.Add(next);
                 if (history.Count > 256) history.RemoveAt(0);
