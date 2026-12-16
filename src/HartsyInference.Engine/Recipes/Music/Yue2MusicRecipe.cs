@@ -1,4 +1,6 @@
 using HartsyInference.Audio.Models.Music;
+using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Recipes.Music;
 
@@ -21,5 +23,14 @@ public sealed class Yue2MusicRecipe : IMusicRecipe
     };
 
     /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints { MaxDurationSeconds = Yue2Protocol.MaxDurationSeconds };
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        MaxDurationSeconds = Yue2Protocol.MaxDurationSeconds,
+        Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Temperature | MusicInputs.TopK
+            | MusicInputs.TopP | MusicInputs.RepetitionPenalty | MusicInputs.ScorePlanning | MusicInputs.ScoreAlone
+            | MusicInputs.SamplerWindows,
+    };
+
+    /// <inheritdoc/>
+    public void ValidateRequest(MusicRequest request, string variant) => Yue2RequestMapping.Validate(request);
 }

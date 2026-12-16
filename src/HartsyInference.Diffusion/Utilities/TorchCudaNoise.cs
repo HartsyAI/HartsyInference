@@ -3,7 +3,7 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Diffusion.Utilities;
 
 /// <summary>Standard-normal noise that reproduces <c>torch.randn(shape, generator=torch.Generator("cuda").manual_seed(seed), device="cuda", dtype=torch.float32)</c>: the
-/// Philox4x32-10 counter generator with PyTorch's CUDA launch geometry and cuRAND's float Box-Muller (<c>curand_normal4</c>). Unlike <see cref="TorchCompatibleNoise"/>
+/// Philox4x32-10 counter generator with PyTorch's CUDA launch geometry and cuRAND's float Box-Muller (<c>curand_normal4</c>). Unlike <see cref="HartsyInference.Core.Numerics.TorchCompatibleNoise"/>
 /// (the CPU generator), the values depend on the GPU: PyTorch launches <c>min(ceil(numel / 256), multiProcessorCount * maxThreadsPerMultiProcessor / 256)</c> blocks of 256 threads,
 /// and element <c>i</c> of a draw is produced by thread <c>i mod N</c> (N = the launched threads) from the <c>(i / N) mod 4</c>-th output of its <c>(i / 4N)</c>-th Philox call, so a
 /// tensor larger than the grid gets a different stream layout on a card with fewer multiprocessors. <see cref="Geometry"/> names that card.

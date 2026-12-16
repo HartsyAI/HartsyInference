@@ -74,7 +74,7 @@ public sealed class TranscribeService : ITranscribeService
 
                 // A timestamped decode already produced the text; re-running the plain decode would double the cost.
                 text = segments is { Count: > 0 } ? SttSegment.Join(segments)
-                    : runner.Transcribe(backend, audio, request);
+                    : runner.Transcribe(backend, audio, request, ct);
             }
             ct.ThrowIfCancellationRequested();
             Logs.Verbose($"[Audio][STT] Transcribed {seconds:0.0}s in {windows.Count} window(s) "

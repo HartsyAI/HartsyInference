@@ -53,7 +53,7 @@ public static class RecipeRegistryValidator
         CheckMusic(recipe.Name, recipe.Defaults, recipe.Constraints, problems);
         foreach (string variant in recipe.Variants)
         {
-            CheckMusic($"{recipe.Name} (variant '{variant}')", recipe.DefaultsFor(variant), recipe.Constraints, problems);
+            CheckMusic($"{recipe.Name} (variant '{variant}')", recipe.DefaultsFor(variant), recipe.ConstraintsFor(variant), problems);
         }
         return problems;
     }
@@ -173,7 +173,7 @@ public static class RecipeRegistryValidator
     private static void CheckMusic(string owner, MusicDefaults defaults, MusicConstraints constraints, List<string> problems)
     {
         CheckRevision(owner, defaults.Revision, problems);
-        if (!double.IsFinite(defaults.Duration) || defaults.Duration <= 0)
+        if (defaults.Duration is double seconds && (!double.IsFinite(seconds) || seconds <= 0))
         {
             problems.Add($"{owner}: duration {defaults.Duration} must be finite and above 0.");
         }

@@ -99,11 +99,17 @@ public sealed class Yue2ArLm : IDisposable
 
     /// <summary>Runs <paramref name="tokenIds"/> through the stack and writes the final position's logits over the
     /// full vocabulary into <paramref name="logits"/>. <paramref name="posStart"/> is the cache length before this
-    /// call.</summary>
+    /// call. The overload with a cancel token checks it between layers: pass it for a prefill, leave it off a one-token step.</summary>
     /// <remarks>The caller supplies the buffer because a song is up to 9,000 decode steps and the vocabulary is
     /// 184,704 wide — returning a fresh array per token would churn gigabytes through the GC.</remarks>
     public void Forward(IBackend backend, ReadOnlySpan<int> tokenIds, int posStart, IKvCache cache, Span<float> logits,
         Yue2Phase phase)
+        => Forward(backend, tokenIds, posStart, cache, logits, phase, CancellationToken.None);
+
+    /// <inheritdoc cref="Forward(IBackend, ReadOnlySpan{int}, int, IKvCache, Span{float}, Yue2Phase)"/>
+    /// <param name="cancel">Checked between layers.</param>
+    public void Forward(IBackend backend, ReadOnlySpan<int> tokenIds, int posStart, IKvCache cache, Span<float> logits,
+        Yue2Phase phase, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(cache);
@@ -113,7 +119,7 @@ public sealed class Yue2ArLm : IDisposable
         if (logits.Length < width)
             throw new ArgumentException($"The logit buffer must hold {width} entries for the {phase} phase.", nameof(logits));
 
-        using Tensor hidden = _transformer.Forward(backend, tokenIds, posStart, cache);
+        using Tensor hidden = _transformer.Forward(backend, tokenIds, posStart, cache, cancel);
 
         // Project only the last position: a whole-prefill projection against a 184,704-wide head would cost more
         // than the prefill it followed.
@@ -133,9 +139,8 @@ public sealed class Yue2ArLm : IDisposable
             _semanticLogits.AsReadOnlySpan<float>()[..count].CopyTo(logits);
             return;
         }
-        // The ABC window starts at id 0, so the full projection's leading `count` entries are exactly the window.
         using Tensor projected = _transformer.ProjectLogits(backend, last, 1);
-        projected.AsReadOnlySpan<float>()[..count].CopyTo(logits);
+        Yue2HeadWindow.Copy(projected.AsReadOnlySpan<float>(), phase, logits);
     }
 
     /// <summary>A logit buffer sized for <paramref name="phase"/>'s head window, for <see cref="Forward"/> and

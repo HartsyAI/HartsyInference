@@ -112,6 +112,7 @@ public sealed class InferenceEngine : IInferenceEngine
     private readonly Lazy<WorldService> _world;
     private readonly Lazy<EmbeddingService> _embeddings;
     private readonly Lazy<DecisionService> _decisions;
+    private readonly Lazy<SignalService> _signals;
 
     /// <summary>Creates an engine that lazily constructs the backend named by <paramref name="backendSelector"/>
     /// (<c>auto</c>/<c>cpu</c>/<c>cuda</c>/<c>vulkan</c>, optionally with a <c>:{ordinal}</c> device suffix) on first use.</summary>
@@ -139,6 +140,7 @@ public sealed class InferenceEngine : IInferenceEngine
         _world = new Lazy<WorldService>(() => new WorldService(this));
         _embeddings = new Lazy<EmbeddingService>(() => new EmbeddingService(this));
         _decisions = new Lazy<DecisionService>(() => new DecisionService(this));
+        _signals = new Lazy<SignalService>(() => new SignalService(this));
     }
 
     /// <summary>Creates an engine on a specific device, for hosts that carry the backend name and the GPU id as separate settings.</summary>
@@ -271,6 +273,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public IDecisionService Decisions => _decisions.Value;
+
+    /// <inheritdoc/>
+    public ISignalService Signals => _signals.Value;
 
     /// <inheritdoc/>
     public void SetBackend(string selector)
@@ -1359,6 +1364,8 @@ public sealed class InferenceEngine : IInferenceEngine
             ReleaseLogged("the embedding service", _embeddings.Value.Dispose, ref failures);
         if (_decisions.IsValueCreated)
             ReleaseLogged("the decision service", _decisions.Value.Dispose, ref failures);
+        if (_signals.IsValueCreated)
+            ReleaseLogged("the signal service", _signals.Value.Dispose, ref failures);
         // Audio pipelines are cached per-engine by the audio runtime; drop THIS engine's so none outlives the backend
         // it was constructed against. Other engines' resident audio models are untouched.
         if (_audioRuntime is not null)

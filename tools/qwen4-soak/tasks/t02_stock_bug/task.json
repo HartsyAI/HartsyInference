@@ -1,0 +1,7 @@
+{
+  "id": "t02_stock_bug",
+  "title": "Fix the stock bugs that the failing tests show",
+  "ticket": "INV-2093",
+  "prompt": "Two tests in `tests/test_stock.py` fail: `test_low_stock_includes_threshold` and `test_cannot_remove_more_than_available`. Find the bugs in `inventory/stock.py` and fix the code, not the tests. Keep the public API the same.",
+  "grading": {"kind": "unittest"}
+}

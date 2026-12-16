@@ -17,6 +17,7 @@ The feature extractor's dither is switched off (`--dither 0`, the default here) 
 """
 import argparse
 import json
+import importlib.machinery
 import os
 import sys
 import time
@@ -96,12 +97,76 @@ def install_torchaudio_shim():
     functional.forced_align = forced_align
     functional.merge_tokens = merge_tokens
     pkg.functional = functional
+    pkg.__spec__ = importlib.machinery.ModuleSpec("torchaudio", None)
+    functional.__spec__ = importlib.machinery.ModuleSpec("torchaudio.functional", None)
+    pkg.__version__ = "2.7.1"
     sys.modules["torchaudio"] = pkg
     sys.modules["torchaudio.functional"] = functional
     import transformers.utils as tu
     import transformers.utils.import_utils as iu
     tu.is_torchaudio_available = lambda: True
     iu.is_torchaudio_available = lambda: True
+
+
+# Hand-written glue, copied from `_build_checkpoint_conversion_mapping()["cohere_asr_v2"]` of transformers @ 1d95f4f0 (src/transformers/conversion_mapping.py): the
+# installed 5.25.1 has no such entry, so its from_pretrained would leave every weight newly initialised. The renames are applied in this order to the
+# checkpoint's own keys; the model-level prefix is then added to the encoder, decoder and projector (base_model_prefix = "model").
+V2_RENAMES = [
+    (r"encoder\.pre_encode\.conv\.", "encoder.subsampler.layers."),
+    (r"encoder\.pre_encode\.out\.", "encoder.subsampler.linear."),
+    (r"encoder\.final_norm\.", "encoder.out_norm."),
+    (r"encoder\.(.+)\.self_attn\.linear_q", r"encoder.\1.self_attn.q_proj"),
+    (r"encoder\.(.+)\.self_attn\.linear_k", r"encoder.\1.self_attn.k_proj"),
+    (r"encoder\.(.+)\.self_attn\.linear_v", r"encoder.\1.self_attn.v_proj"),
+    (r"encoder\.(.+)\.self_attn\.linear_out", r"encoder.\1.self_attn.o_proj"),
+    (r"\.conv\.batch_norm", ".conv.norm"),
+    (r"transf_decoder\._decoder\.embedding\.token_embedding", "decoder.embed_tokens"),
+    (r"transf_decoder\._decoder\.encoder_bridge", "multi_modal_projector.linear"),
+    (r"transf_decoder\._decoder\.final_norm", "decoder.norm"),
+    (r"transf_decoder\._decoder\.layers", "decoder.layers"),
+    (r"decoder\.layers\.(\d+)\.self_norm", r"decoder.layers.\1.input_layernorm"),
+    (r"decoder\.layers\.(\d+)\.self_attention", r"decoder.layers.\1.self_attn"),
+    (r"decoder\.layers\.(\d+)\.cross_norm", r"decoder.layers.\1.post_attention_layernorm"),
+    (r"decoder\.layers\.(\d+)\.cross_attention", r"decoder.layers.\1.encoder_attn"),
+    (r"decoder\.layers\.(\d+)\.ffn_norm", r"decoder.layers.\1.final_layernorm"),
+    (r"decoder\.layers\.(\d+)\.ffn\.", r"decoder.layers.\1.mlp."),
+    (r"aux_ctc\.heads\.(\d+)\.net\.1\.", r"alignment_head.word_timestamp_head.\1."),
+    (r"aux_ctc\.boundary_head\.enc_proj\.", "alignment_head.projector.encoder_projection."),
+    (r"aux_ctc\.boundary_head\.sub", "alignment_head.projector.subframe_embeddings"),
+    (r"aux_ctc\.boundary_head\.mel_proj\.", "alignment_head.projector.mel_projection."),
+    (r"aux_ctc\.boundary_head\.blocks\.(\d+)\.norm\.", r"alignment_head.word_boundary_head.blocks.\1.norm."),
+    (r"aux_ctc\.boundary_head\.blocks\.(\d+)\.conv\.", r"alignment_head.word_boundary_head.blocks.\1.conv."),
+    (r"aux_ctc\.boundary_head\.blocks\.(\d+)\.pw\.", r"alignment_head.word_boundary_head.blocks.\1.pointwise_conv."),
+    (r"aux_ctc\.boundary_head\.out\.", "alignment_head.word_boundary_head.classifier."),
+]
+
+
+def load_official_model(modeling, config, folder):
+    """The official model class, built from its config and loaded strictly from the checkpoint with the renames above (float32)."""
+    import re
+    from safetensors.torch import load_file
+    raw = load_file(os.path.join(folder, "model.safetensors"))
+    state = {}
+    for key, value in raw.items():
+        new = key
+        for pattern, replacement in V2_RENAMES:
+            new = re.sub(pattern, replacement, new)
+        if new.startswith(("encoder.", "decoder.", "multi_modal_projector.")):
+            new = "model." + new
+        state[new] = value.float() if value.is_floating_point() else value
+    model = modeling.CohereAsrV2ForConditionalGeneration(config).float().eval()
+    result = model.load_state_dict(state, strict=False)
+    missing = [k for k in result.missing_keys if k != "proj_out.weight" and not k.endswith("num_batches_tracked")]
+    print("load: missing", missing[:6], len(missing), "unexpected", result.unexpected_keys[:6], len(result.unexpected_keys), flush=True)
+    # The two mel front-end buffers of the NeMo checkpoint (filterbank and window) have no parameter in the official model, whose processor computes both.
+    unexpected = [k for k in result.unexpected_keys if k not in ("preprocessor.featurizer.fb", "preprocessor.featurizer.window")]
+    assert not missing and not unexpected, f"the checkpoint does not match the official model: missing {missing[:10]}, unexpected {unexpected[:10]}"
+    model.tie_weights()
+    # from_pretrained would read the checkpoint's generation_config.json (max_length 512, eos 3, start 13764); a model built from its config would use
+    # the library default of 26 tokens and cut every transcript short.
+    from transformers import GenerationConfig
+    model.generation_config = GenerationConfig.from_pretrained(folder)
+    return model
 
 
 def read_wav(path):
@@ -121,19 +186,25 @@ def main():
     parser.add_argument("--modes", default="verbatim,clean")
     parser.add_argument("--dither", type=float, default=0.0)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--only-dump", action="store_true", help="run only the samples named by --dump (their tensors are what a stage comparison needs)")
     parser.add_argument("--threads", type=int, default=0)
     args = parser.parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
     install_torchaudio_shim()
-    from safetensors.numpy import save_file
+    from safetensors.numpy import load_file, save_file
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
     from transformers.models.cohere_asr_v2 import modeling_cohere_asr_v2 as modeling
     from transformers.models.cohere_asr_v2 import processing_cohere_asr_v2 as processing
     from transformers.models.cohere_asr_v2.configuration_cohere_asr_v2 import CohereAsrV2Config
 
+    # Glue: the installed transformers does not list cohere_asr_v2 in its auto mappings, so the encoder's config class is mapped to the
+    # official encoder class by hand (the upstream auto-registration does exactly this).
+    from transformers import AutoModel
+    from transformers.models.cohere_asr_v2.configuration_cohere_asr_v2 import CohereAsrV2EncoderConfig
+    AutoModel.register(CohereAsrV2EncoderConfig, modeling.CohereAsrV2Encoder, exist_ok=True)
     config = CohereAsrV2Config.from_pretrained(args.model)
-    model = modeling.CohereAsrV2ForConditionalGeneration.from_pretrained(args.model, config=config, torch_dtype=torch.float32).eval()
+    model = load_official_model(modeling, config, args.model)
     processor = processing.CohereAsrV2Processor.from_pretrained(args.model)
     processor.feature_extractor.dither = args.dither
     taps = [int(v) for v in args.taps.split(",") if v]
@@ -149,6 +220,8 @@ def main():
     handles.append(encoder.out_norm.register_forward_hook(lambda _, __, output: captured.__setitem__("encoder_out", output.detach().float()[0].clone())))
 
     samples = json.load(open(os.path.join(args.data, "samples.json"), encoding="utf8"))["samples"]
+    if args.only_dump:
+        samples = [x for x in samples if os.path.splitext(os.path.basename(x["audio"]))[0] in dump]
     if args.limit:
         samples = samples[: args.limit]
     os.makedirs(args.out, exist_ok=True)
@@ -201,7 +274,18 @@ def main():
                 tensors["logits"] = logits[0].float().numpy()
                 tensors["ids"] = full.numpy().astype(np.int64)
                 tensors["prompt_len"] = np.array([decoder_ids.shape[0]], dtype=np.int64)
-                save_file(tensors, os.path.join(args.out, f"{name}.safetensors"))
+                # safetensors.numpy writes the raw buffer: a transposed view (the processor's [128, frames] features seen as [frames, 128]) would be stored in
+                # the wrong order, so every tensor is made contiguous first.
+                for key, value in tensors.items():
+                    if not value.flags["C_CONTIGUOUS"]:
+                        print(f"[dump] {name}: '{key}' {value.shape} is not C-contiguous (strides {value.strides}); written as a copy", flush=True)
+                path = os.path.join(args.out, f"{name}.safetensors")
+                save_file({k: np.ascontiguousarray(v) for k, v in tensors.items()}, path)
+                # Every tensor must read back equal to its source, element by element and in shape.
+                written = load_file(path)
+                assert written.keys() == tensors.keys(), (name, sorted(written.keys()), sorted(tensors.keys()))
+                for key, value in tensors.items():
+                    assert written[key].shape == value.shape and np.array_equal(written[key], value), f"{name}: '{key}' does not read back equal to its source"
         results.append(row)
         print(json.dumps({k: (v if k in ("name", "language", "seconds") else {"transcript": v["transcript"], "s": round(v["generate_seconds"], 1)}) for k, v in row.items()}, ensure_ascii=False), flush=True)
         json.dump(results, open(os.path.join(args.out, "official.json"), "w", encoding="utf8"), ensure_ascii=False)

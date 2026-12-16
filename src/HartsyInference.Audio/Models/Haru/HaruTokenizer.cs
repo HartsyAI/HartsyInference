@@ -1,3 +1,5 @@
+using HartsyInference.LLM.Generation;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Audio.Models.Haru;
@@ -18,8 +20,24 @@ internal static class HaruTokenizer
     internal static GgufTokenizer Load(Stream tokenizerJson, HaruConfig config)
     {
         ArgumentNullException.ThrowIfNull(tokenizerJson);
+        return Check(HfTokenizerJson.LoadByteLevelBpe(tokenizerJson), config);
+    }
+
+    /// <summary>The tokenizer the GGUF carries (<c>tokenizer.ggml.tokens</c>), with the same checks against the config. A GGUF release's own
+    /// vocabulary holds the speech control tokens at their ids, which a separate <c>tokenizer.json</c> may not.</summary>
+    internal static GgufTokenizer FromGguf(GgufMetadata metadata, HaruConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        if (GgufLanguageModel.BuildTokenizer(metadata) is not GgufTokenizer tokenizer)
+        {
+            throw new InvalidDataException("The GGUF's tokenizer is not a byte-level BPE one, which is what Haru's text stream uses.");
+        }
+        return Check(tokenizer, config);
+    }
+
+    private static GgufTokenizer Check(GgufTokenizer tokenizer, HaruConfig config)
+    {
         ArgumentNullException.ThrowIfNull(config);
-        GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(tokenizerJson);
         Expect(tokenizer, PadLiteral, config.PadTokenId);
         Expect(tokenizer, EopLiteral, config.EopTokenId);
         if (config.EosTokenId is int eos)

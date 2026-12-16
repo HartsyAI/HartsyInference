@@ -303,6 +303,7 @@ public static class HartsyInferenceServiceExtensions
         app.MapAudioEndpoints();
         app.MapEmbeddingEndpoints();
         app.MapDecisionEndpoints();
+        app.MapSignalEndpoints();
         app.MapVisionEndpoints();
         app.MapMeshEndpoints();
         app.MapVideoEndpoints();

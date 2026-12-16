@@ -26,6 +26,7 @@ public static class ModelFolders
     public static ModelFolder Ipadapter => new("ipadapter", "ipadapter", () => EngineKnobs.ModelFolderIpAdapter.Value);
     public static ModelFolder Vision => new("Vision", "Vision", () => EngineKnobs.ModelFolderVision.Value);
     public static ModelFolder Decision => new("Decision", "Decision", () => EngineKnobs.ModelFolderDecision.Value);
+    public static ModelFolder Signal => new("Signal", "Signal", () => EngineKnobs.ModelFolderSignal.Value);
     public static ModelFolder Video => new("Video", "Video", () => EngineKnobs.ModelFolderVideo.Value);
     public static ModelFolder DiffusionModels => new("diffusion_models", "diffusion_models", () => EngineKnobs.ModelFolderDiffusionModels.Value);
     public static ModelFolder GroundingDino => new("grounding-dino", "grounding-dino", () => EngineKnobs.ModelFolderGroundingDino.Value);
@@ -36,7 +37,7 @@ public static class ModelFolders
     private static ModelFolder[] Known =>
     [
         Llm, Audio, StableDiffusion, Vae, TextEncoders, ClipVision, ControlNet, Lora, Embedding, Ipadapter, Vision,
-        Decision, Video, DiffusionModels, GroundingDino, Sam2, Rtdetr, Clipseg,
+        Decision, Signal, Video, DiffusionModels, GroundingDino, Sam2, Rtdetr, Clipseg,
     ];
 
     /// <summary>The name a folder has on disk right now: its override when set, else its default.</summary>

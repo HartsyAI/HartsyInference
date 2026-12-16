@@ -1,0 +1,7 @@
+{
+  "id": "t07_interval_set",
+  "title": "Implement an interval set with its edge cases",
+  "ticket": "DS-6024",
+  "prompt": "Implement the `IntervalSet` class in `intervals/interval_set.py` following its docstring. Pay attention to the edge cases the docstring lists (merging of overlapping and adjacent intervals, removals that split an interval, empty ranges, type checks). Add tests of your own under `tests/`.",
+  "grading": {"kind": "unittest"}
+}

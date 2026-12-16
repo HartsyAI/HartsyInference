@@ -1,4 +1,6 @@
 using HartsyInference.Cli.Dispatch;
+using HartsyInference.Cli.Infra;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Requests;
 using Xunit;
 
@@ -17,6 +19,36 @@ public sealed class TextStreamFailureTests
     }
 
     [Fact]
+    public void AnUnusableReplyKeepsItsTypeAndTheReplyAsWritten()
+    {
+        UnusableReplyException fault = new("no svg in the reply", "<svg><path d=\"M0", StopReason.Length, 30_000);
+
+        UnusableReplyException thrown = Assert.Throws<UnusableReplyException>(() => GenerationDispatch.ThrowIfFailed(StopReason.Error, fault.Message, fault));
+
+        Assert.Same(fault, thrown);
+        Assert.Equal("<svg><path d=\"M0", thrown.RawText);
+    }
+
+    [Fact]
+    public void ARawReplyIsSavedBesideTheOutputWithARawTxtName()
+    {
+        string dir = Directory.CreateTempSubdirectory("hartsy-raw-").FullName;
+        try
+        {
+            GeneratedArtifact reply = new() { Kind = ArtifactKind.Text, Text = "<svg><path d=\"M0", Extension = "raw.txt", SlugHint = "unusable-reply" };
+
+            string? saved = ArtifactWriter.Write(reply, dir, "unusable-reply", force: true);
+
+            Assert.EndsWith(".raw.txt", saved, StringComparison.Ordinal);
+            Assert.Equal("<svg><path d=\"M0", File.ReadAllText(saved!));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ACancelledStop_ThrowsCancellation() =>
         Assert.Throws<OperationCanceledException>(() => GenerationDispatch.ThrowIfFailed(StopReason.Cancelled, null));
 
@@ -25,4 +57,31 @@ public sealed class TextStreamFailureTests
     [InlineData(StopReason.Length)]
     [InlineData(StopReason.ToolCall)]
     public void ACompletedStop_DoesNotThrow(StopReason stop) => GenerationDispatch.ThrowIfFailed(stop, null);
+
+    [Fact]
+    public void ALimitTheCallerNeverSetIsLeftToAModelWithItsOwnAndIs256ForOthers()
+    {
+        ParamState untouched = new(Modality.Text);
+
+        Assert.False(untouched.WasChosen("max-tokens"));
+        Assert.Null(GenerationDispatch.RequestedLimit(untouched, 0, returnsSvg: true));
+        Assert.Equal(256, GenerationDispatch.RequestedLimit(untouched, 0, returnsSvg: false));
+    }
+
+    [Fact]
+    public void ALimitTheCallerSetWinsForEveryModelAndAForcedReplyFixesItsOwnLength()
+    {
+        ParamState chosen = new(Modality.Text);
+        chosen.Put("max-tokens", "900");
+
+        Assert.Equal(900, GenerationDispatch.RequestedLimit(chosen, 0, returnsSvg: true));
+        Assert.Equal(900, GenerationDispatch.RequestedLimit(chosen, 0, returnsSvg: false));
+        Assert.Equal(7, GenerationDispatch.RequestedLimit(chosen, 7, returnsSvg: true));
+
+        ParamState reset = chosen;
+        reset.Reset();
+        Assert.False(reset.WasChosen("max-tokens"));
+        Assert.True(chosen.TrySet("max-tokens", "64"));
+        Assert.Equal(64, GenerationDispatch.RequestedLimit(chosen, 0, returnsSvg: true));
+    }
 }
