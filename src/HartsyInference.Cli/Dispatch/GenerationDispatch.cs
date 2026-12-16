@@ -502,7 +502,7 @@ public static class GenerationDispatch
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
     /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
-    private static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
+    internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
         return new MusicRequest
         {

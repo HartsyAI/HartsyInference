@@ -44,20 +44,11 @@ internal static class AceFlashMusicModel
         if (!string.IsNullOrEmpty(selector.Variant) && !selector.Variant.Equals(Id, StringComparison.OrdinalIgnoreCase) && selector.LocalPath is null)
             throw new NotSupportedException($"ACE Music V1 Flash has no variant '{selector.Variant}'; use '{Id}'.");
         string path = selector.LocalPath is { Length: > 0 } local ? local : Placed() ?? await FetchAsync(cancel).ConfigureAwait(false);
-        Logs.Info($"{Tag} loading {path}. Music by {AceFlashPipeline.Attribution}.");
-        List<IDisposable> held = [];
-        try
-        {
-            AceFlashPipeline pipeline = Directory.Exists(path) ? LoadRelease(path, context.Backend, held) : LoadComfy(path, context.Backend, held);
-            held.Reverse();
-            return new MusicRunner(AceFlashDecoder.SampleRate, (backend, request, ct) => Generate(pipeline, backend, request, ct), pipeline,
-                new CompositeDisposable([.. held]));
-        }
-        catch
-        {
-            for (int i = held.Count - 1; i >= 0; i--) held[i].Dispose();
-            throw;
-        }
+        Logs.Info($"{Tag} loading {path}. Music by {AceFlashPipeline.Attribution}. {AceFlashPipeline.Licence}");
+        using LoadScope scope = new();
+        (AceFlashPipeline pipeline, IDisposable held) = Directory.Exists(path) ? LoadRelease(path, scope) : LoadComfy(path, context.Backend, scope);
+        scope.Commit();
+        return new MusicRunner(AceFlashDecoder.SampleRate, (backend, request, ct) => Generate(pipeline, backend, request, ct), pipeline, held);
     }
 
     private static string? Placed()
@@ -69,52 +60,53 @@ internal static class AceFlashMusicModel
     private static async Task<string> FetchAsync(CancellationToken cancel) =>
         (await AudioModelCache.FetchAllAsync(Repo, [Checkpoint], Category, Revision, ct: cancel).ConfigureAwait(false))[Checkpoint.Name];
 
-    private static AceFlashPipeline LoadComfy(string path, IBackend backend, List<IDisposable> held)
+    /// <summary>Builds the pipeline from ComfyUI's single file. Also returns what the pipeline's weights live in.</summary>
+    internal static (AceFlashPipeline Pipeline, IDisposable Held) LoadComfy(string path, IBackend backend, LoadScope scope)
     {
-        CheckpointSource source = Open(path, held);
+        CheckpointSource source = scope.Add(CheckpointSource.Open(path));
         if (!source.Weights.ContainsKey($"{LanguageModelPrefix}.initial_state.weight")
             || !source.Weights.ContainsKey("model.diffusion_model.target_proj.weight"))
             throw new NotSupportedException($"'{path}' is not an ACE Music V1 Flash checkpoint: expected ComfyUI's single file, "
                 + "or a folder with the release's lm, dit and decoder folders.");
         Dictionary<string, Tensor> weights = new(source.Weights, StringComparer.Ordinal);
-        held.Add(QuantizedWeightPolicy.PrepareForBackend(weights, backend, DType.BF16));
-        AceFlashLanguageModel writer = AceFlashLanguageModel.Load(weights, LanguageModelPrefix,
-            AceFlashLoopWeights.FromComfy(weights, LanguageModelPrefix), weights["text_encoders.ace_lm_tokenizer_json"].AsReadOnlySpan<byte>());
-        return AceFlashPipeline.Load(writer, weights, weights, weights["text_encoders.ace_dit_tokenizer_json"].AsReadOnlySpan<byte>());
+        QuantizedWeightPolicy.PreparedWeights prepared = scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights, backend, DType.BF16));
+        AceFlashLanguageModel writer = scope.Add(AceFlashLanguageModel.Load(weights, LanguageModelPrefix,
+            AceFlashLoopWeights.FromComfy(weights, LanguageModelPrefix), Tokenizer("lm")));
+        AceFlashPipeline pipeline = scope.Add(AceFlashPipeline.Load(writer, weights, weights, Tokenizer("dit")));
+        return (pipeline, new CompositeDisposable(prepared, source));
+
+        ReadOnlySpan<byte> Tokenizer(string stage) => weights.TryGetValue($"text_encoders.ace_{stage}_tokenizer_json", out Tensor? json)
+            ? json.AsReadOnlySpan<byte>()
+            : throw new InvalidDataException($"'{path}' has no 'text_encoders.ace_{stage}_tokenizer_json'; the ACE Music V1 Flash file is incomplete.");
     }
 
-    private static AceFlashPipeline LoadRelease(string folder, IBackend backend, List<IDisposable> held)
+    private static (AceFlashPipeline Pipeline, IDisposable Held) LoadRelease(string folder, LoadScope scope)
     {
         string lm = Path.Combine(folder, "lm"), dit = Path.Combine(folder, "dit");
-        CheckpointSource trunk = Open(Path.Combine(lm, "model.safetensors"), held),
-            loop = Open(Path.Combine(lm, "loop", "weights.safetensors"), held),
-            flow = Open(Path.Combine(dit, "weights.safetensors"), held), decoder = Open(Path.Combine(folder, "decoder", "weights.safetensors"), held);
+        CheckpointSource trunk = Open(lm, "model.safetensors"), loop = Open(lm, "loop", "weights.safetensors"), flow = Open(dit, "weights.safetensors"),
+            decoder = Open(folder, "decoder", "weights.safetensors");
         // The release has no start table: upstream draws it from this seed at every load.
         const int positions = AceFlashSongWriter.MaxContext, width = 2048;
         using Tensor noise = TorchCompatibleNoise.Randn(new TensorShape(positions, width), 42);
         foreach (ref float value in noise.AsSpan<float>()) value /= MathF.Sqrt(width);
-        Tensor table = noise.CastTo(DType.BF16);
-        held.Add(table);
+        Tensor table = scope.Add(noise.CastTo(DType.BF16));
         AceFlashLoopWeights boundary = AceFlashLoopWeights.FromRelease(loop.Weights, table);
-        held.Add(boundary.Scale);
-        held.Add(boundary.Decay);
-        AceFlashLanguageModel writer = AceFlashLanguageModel.Load(trunk.Weights, "model.language_model", boundary,
-            File.ReadAllBytes(Path.Combine(lm, "tokenizer.json")));
-        return AceFlashPipeline.Load(writer, flow.Weights, decoder.Weights, File.ReadAllBytes(Path.Combine(dit, "tokenizer", "tokenizer.json")));
-    }
+        scope.Add(boundary.Scale);
+        scope.Add(boundary.Decay);
+        AceFlashLanguageModel writer = scope.Add(AceFlashLanguageModel.Load(trunk.Weights, "model.language_model", boundary,
+            File.ReadAllBytes(Path.Combine(lm, "tokenizer.json"))));
+        AceFlashPipeline pipeline = scope.Add(AceFlashPipeline.Load(writer, flow.Weights, decoder.Weights,
+            File.ReadAllBytes(Path.Combine(dit, "tokenizer", "tokenizer.json"))));
+        return (pipeline, new CompositeDisposable(boundary.Decay, boundary.Scale, table, decoder, flow, loop, trunk));
 
-    private static CheckpointSource Open(string path, List<IDisposable> held)
-    {
-        CheckpointSource source = CheckpointSource.Open(path);
-        held.Add(source);
-        return source;
+        CheckpointSource Open(params string[] path) => scope.Add(CheckpointSource.Open(Path.Combine(path)));
     }
 
     private static MusicAudio Generate(AceFlashPipeline pipeline, IBackend backend, MusicRequest request, CancellationToken cancel)
     {
-        AceFlashSongRequest song = BuildRequest(request);
-        AceFlashResult result = pipeline.Generate(backend, song, request.InferSteps.Filled(), (float)request.Shift.Filled(), request.WholeSong,
-            (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}"), cancel);
+        // Once a token: the text is built only when someone reads it.
+        Action<string, int, int>? progress = Logs.MinLevel <= LogLevel.Debug ? (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}") : null;
+        AceFlashResult result = pipeline.Generate(backend, BuildRequest(request), progress, cancel);
         return MusicAudio.Stereo(result.Left, result.Right) with { Meta = Describe(result.Song) };
     }
 
@@ -135,7 +127,7 @@ internal static class AceFlashMusicModel
     /// <summary>Maps the engine's music request: <see cref="MusicRequest.Genre"/> is the description and <see cref="MusicRequest.Prompt"/> the
     /// lyrics, as for the other song models. The shared sampling fields are the music tokens', the <c>Lm*</c> fields the plan's and the
     /// <c>Yue2Abc*</c> fields the score's, which <see cref="MusicRequest.Yue2Cot"/> <c>full</c> asks for. What the model cannot do is refused by
-    /// name.</summary>
+    /// name; the ranges are <see cref="AceFlashSongRequest.Validate"/>'s, and the inputs no family but another reads are the shared check's.</summary>
     internal static AceFlashSongRequest BuildRequest(MusicRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Genre))
@@ -144,15 +136,14 @@ internal static class AceFlashMusicModel
         Refuse(request.CfgScale is { } cfg && cfg != 1, "guidance", "leave the guidance scale unset or at 1");
         Refuse(request.InferMethod is { Length: > 0 } method && !method.Equals("midpoint", StringComparison.OrdinalIgnoreCase),
             "another solver than midpoint", "leave the method unset");
-        Refuse(request.ReferenceAudio is not null || request.ReferenceVocal is not null || request.ReferenceInstrumental is not null,
-            "reference audio", "remove it");
         Refuse(!string.IsNullOrWhiteSpace(request.Yue2Abc), "a given ABC score", "remove it; the model writes its own");
         Refuse(request.Yue2AbcMaxTokens is not null, "a token limit for the score", "leave it unset");
         bool score = string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
         Refuse(!score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("off", StringComparison.OrdinalIgnoreCase), "that score mode",
             "use full or off");
-        Refuse(!string.IsNullOrWhiteSpace(request.NegativePrompt) || !string.IsNullOrWhiteSpace(request.LmNegativePrompt),
-            "negative prompts", "remove them");
+        Refuse(!score && (request.Yue2AbcTemperature ?? request.Yue2AbcTopP ?? request.Yue2AbcRepetitionPenalty ?? request.Yue2AbcTopK
+            ?? request.Yue2AbcPenaltyWindow) is not null, "score settings without the score", "turn the score on with full, or remove them");
+        Refuse(!string.IsNullOrWhiteSpace(request.LmNegativePrompt), "a negative prompt", "remove it");
         AceFlashSampling plan = AceFlashSampling.Plan, music = AceFlashSampling.Music;
         return new AceFlashSongRequest
         {
@@ -165,6 +156,9 @@ internal static class AceFlashMusicModel
             TimeSignature = request.TimeSignature,
             Language = request.VocalLanguage,
             WriteScore = score,
+            Steps = request.InferSteps ?? AceFlashSolver.DefaultSteps,
+            Shift = (float)(request.Shift ?? 1),
+            WholeSong = request.WholeSong,
             ScoreSampling = Override(AceFlashSampling.Score, request.Yue2AbcTemperature, request.Yue2AbcTopK, request.Yue2AbcTopP,
                 request.Yue2AbcRepetitionPenalty) with { PenaltyWindow = request.Yue2AbcPenaltyWindow ?? AceFlashSampling.Score.PenaltyWindow },
             PlanSampling = Override(plan, request.LmTemperature, request.LmTopK, request.LmTopP, null),

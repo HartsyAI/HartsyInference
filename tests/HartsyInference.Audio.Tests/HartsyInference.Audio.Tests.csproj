@@ -31,5 +31,8 @@
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
     <!-- The emitted forwarder the Qwen3-ASR precision tests use to round a Linear's input as a CUDA BF16 GEMM does. -->
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <!-- Tiny random trunks and tokenizers for the ACE Music V1 Flash tests. -->
+    <Compile Include="..\Shared\TinyQwen35Weights.cs" Link="Shared\TinyQwen35Weights.cs" />
+    <Compile Include="..\Shared\TinyTokenizerJson.cs" Link="Shared\TinyTokenizerJson.cs" />
   </ItemGroup>
 </Project>

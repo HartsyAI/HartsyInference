@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using HartsyInference.Audio.Pipelines;
 using HartsyInference.Cli.Infra;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -19,7 +20,8 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>Model id, optionally with a variant (e.g. acestep:turbo, yue:en-cot).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model: musicgen, audiogen, acestep, acemusicflash, yue, yue2, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen. acemusicflash is ACE Music V1 Flash by ACE Music (https://acemusic.ai).")]
+        [Description("Model: musicgen, audiogen, acestep, acemusicflash, yue, yue2, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen. acemusicflash is ACE Music V1 Flash by "
+            + AceFlashPipeline.Attribution + ". " + AceFlashPipeline.Licence)]
         public string Model { get; init; } = "musicgen";
 
         /// <summary>Optional override to a local checkpoint; every catalog model otherwise self-downloads.</summary>
