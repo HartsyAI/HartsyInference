@@ -19,7 +19,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>Model id, optionally with a variant (e.g. acestep:turbo, yue:en-cot).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model: musicgen, audiogen, acestep, yue, yue2, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen.")]
+        [Description("Model: musicgen, audiogen, acestep, acemusicflash, yue, yue2, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen. acemusicflash is ACE Music V1 Flash by ACE Music (https://acemusic.ai).")]
         public string Model { get; init; } = "musicgen";
 
         /// <summary>Optional override to a local checkpoint; every catalog model otherwise self-downloads.</summary>
@@ -34,12 +34,12 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>Genre/style tags, separate from the prompt (which YuE reads as LYRICS).</summary>
         [CommandOption("-g|--genre")]
-        [Description("Genre/style tags (ACE-Step style prompt; YuE/YuE2 genre tags, e.g. \"uplifting pop female vocal electronic\"). For YuE, YuE2 and MiniMax the PROMPT is the lyrics (use [[verse]]/[[chorus]] markers) and this carries the style.")]
+        [Description("Genre/style tags (ACE-Step style prompt; YuE/YuE2 genre tags, e.g. \"uplifting pop female vocal electronic\"). For YuE, YuE2, MiniMax and ACE Music V1 Flash the PROMPT is the lyrics (use [[verse]]/[[chorus]] markers, or [[Instrumental]] for ACE Music) and this carries the style.")]
         public string Genre { get; init; } = "";
 
         /// <summary>Duration in seconds; unset uses the model's recipe duration.</summary>
         [CommandOption("-d|--duration")]
-        [Description("Duration in seconds (default: the model's recipe duration, e.g. 120 for ACE-Step 1.5).")]
+        [Description("Duration in seconds (default: the model's recipe duration, e.g. 120 for ACE-Step 1.5; ACE Music V1 Flash chooses the length itself).")]
         public int? Duration { get; init; }
 
         /// <summary>RNG seed; &lt; 0 uses 0.</summary>
@@ -76,6 +76,22 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         [CommandOption("--repetition-penalty")]
         [Description("Repetition penalty.")]
         public double? RepetitionPenalty { get; init; }
+
+        [CommandOption("--bpm")]
+        [Description("Tempo in beats per minute (ACE-Step, ACE Music V1 Flash).")]
+        public int? Bpm { get; init; }
+
+        [CommandOption("--key")]
+        [Description("Key and scale, such as \"F# minor\" (ACE-Step, ACE Music V1 Flash).")]
+        public string Key { get; init; } = "";
+
+        [CommandOption("--time-signature")]
+        [Description("Beats in a bar, such as 4 (ACE-Step, ACE Music V1 Flash).")]
+        public string TimeSignature { get; init; } = "";
+
+        [CommandOption("--language")]
+        [Description("Language code of the lyrics, such as en (ACE-Step, ACE Music V1 Flash).")]
+        public string Language { get; init; } = "";
 
         /// <summary>YuE2's symbolic planning stage.</summary>
         [CommandOption("--cot")]
@@ -143,6 +159,10 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         PutIfSet(parameters, "top-k", settings.TopK);
         PutIfSet(parameters, "top-p", settings.TopP);
         PutIfSet(parameters, "repetition-penalty", settings.RepetitionPenalty);
+        PutIfSet(parameters, "bpm", settings.Bpm);
+        parameters.Put("key", settings.Key);
+        parameters.Put("time-signature", settings.TimeSignature);
+        parameters.Put("language", settings.Language);
         parameters.Put("cot", settings.Cot);
         // An --abc that names a readable file is the score itself; anything else is inline notation.
         parameters.Put("abc", settings.Abc.Length > 0 && File.Exists(settings.Abc) ? File.ReadAllText(settings.Abc) : settings.Abc);

@@ -1,0 +1,159 @@
+using System.Diagnostics;
+using HartsyInference.Audio.Models.Music;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Tokenizers;
+
+namespace HartsyInference.Audio.Pipelines;
+
+/// <summary>A song from ACE Music V1 Flash.</summary>
+/// <param name="Song">The plan and the music tokens behind the audio.</param>
+public sealed record AceFlashResult(float[] Left, float[] Right, AceFlashSong Song);
+
+/// <summary>ACE Music V1 Flash from a description and lyrics to 48 kHz stereo: the language model writes a plan and music tokens, the flow stage turns them into audio latents
+/// and the decoder into samples. The stages take turns on the device, so the card needs room for the largest one, not for all of them.</summary>
+/// <remarks>The pipeline owns the models and the disposables it is given; the weights come from a checkpoint that stays open.</remarks>
+public sealed class AceFlashPipeline : IDisposable
+{
+    /// <summary>The credit the model's licence asks every product that uses it to show.</summary>
+    public const string Attribution = "ACE Music (https://acemusic.ai)";
+
+    private const int PromptLimit = 512, LyricLimit = 2048;
+
+    private readonly AceFlashLanguageModel _writer;
+    private readonly GgufTokenizer _conditionTokenizer;
+    private readonly AceFlashTextEncoder _promptEncoder, _lyricEncoder;
+    private readonly AceFlashFlowModel _flow;
+    private readonly AceFlashDecoder _decoder;
+    private int _disposed;
+
+    private AceFlashPipeline(AceFlashLanguageModel writer, GgufTokenizer conditionTokenizer, AceFlashTextEncoder promptEncoder, AceFlashTextEncoder lyricEncoder, AceFlashFlowModel flow,
+        AceFlashDecoder decoder)
+    {
+        _writer = writer;
+        _conditionTokenizer = conditionTokenizer;
+        _promptEncoder = promptEncoder;
+        _lyricEncoder = lyricEncoder;
+        _flow = flow;
+        _decoder = decoder;
+    }
+
+    /// <summary>Builds the pipeline from a language model and the tensors of the other stages, which must outlive it. Takes <paramref name="writer"/> over, also when it fails.</summary>
+    /// <param name="flow">The flow stage and its text encoders: the ComfyUI file, or the release's <c>dit/weights.safetensors</c>.</param>
+    /// <param name="decoder">The audio decoder: the ComfyUI file, or the release's <c>decoder/weights.safetensors</c>.</param>
+    /// <param name="conditionTokenizerJson">The <c>tokenizer.json</c> of the text encoders, which is not the language model's.</param>
+    public static AceFlashPipeline Load(AceFlashLanguageModel writer, IReadOnlyDictionary<string, Tensor> flow, IReadOnlyDictionary<string, Tensor> decoder, ReadOnlySpan<byte> conditionTokenizerJson)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(flow);
+        List<IDisposable> built = [writer];
+        try
+        {
+            using MemoryStream json = new(conditionTokenizerJson.ToArray(), writable: false);
+            GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(json, eosToken: "<|endoftext|>");
+            bool comfy = flow.ContainsKey("text_encoders.prompt_encoder.norm.weight");
+            AceFlashTextEncoder Encoder(string name, int limit)
+            {
+                string prefix = comfy ? $"text_encoders.{name}" : name;
+                AceFlashTextEncoder encoder = AceFlashTextEncoder.Load(flow, prefix, comfy ? prefix : $"{name}.transformer", limit);
+                built.Add(encoder);
+                return encoder;
+            }
+            AceFlashTextEncoder prompt = Encoder("prompt_encoder", PromptLimit), lyrics = Encoder("lyrics_encoder", LyricLimit);
+            AceFlashFlowModel model = AceFlashFlowModel.Load(flow);
+            built.Add(model);
+            return new AceFlashPipeline(writer, tokenizer, prompt, lyrics, model, AceFlashDecoder.Load(decoder));
+        }
+        catch
+        {
+            foreach (IDisposable item in built) item.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Writes one song.</summary>
+    /// <param name="steps">Solver intervals of the flow stage, two model calls each.</param>
+    /// <param name="shift">Moves the flow stage's times towards noise when above 1.</param>
+    /// <param name="progress">Gets the stage's name, what is done of it and how much it has; the language model may finish before its limit.</param>
+    public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, int steps = AceFlashSolver.DefaultSteps, float shift = 1f, Action<string, int, int>? progress = null,
+        CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        Stopwatch clock = Stopwatch.StartNew();
+        AceFlashSong song = Stage(backend, _writer.EnumerateWeights(), () =>
+            _writer.Write(backend, request, (stage, done, limit) => progress?.Invoke(stage == AceFlashStage.Plan ? "plan" : "music tokens", done, limit), cancel));
+        Report($"{song.Codes.Length} music tokens for {song.Duration:0.##} s planned");
+
+        AceFlashCondition condition = AceFlashCondition.From(song.Plan, song.Duration, request.Caption.Trim(), (request.Lyrics ?? "").Trim());
+        using Tensor prompt = Encode(_promptEncoder, condition.Prompt), lyrics = Encode(_lyricEncoder, condition.Lyrics);
+        Report("text conditions");
+
+        cancel.ThrowIfCancellationRequested();
+        using Tensor latents = Stage(backend, _flow.EnumerateWeights(), () =>
+        {
+            using AceFlashFlowModel.Song prepared = _flow.Prepare(backend, song.Codes, prompt, lyrics);
+            using Tensor noise = new(new TensorShape(1, song.Codes.Length, AceFlashFlowModel.Channels), DType.F32);
+            AceFlashNoise.Draw(song.Codes.Length, request.Seed).CopyTo(noise.AsSpan<float>());
+            return OnHost(backend, AceFlashSolver.Solve(backend, noise, (state, time) => prepared.Velocity(backend, state, time), steps, shift, done => progress?.Invoke("flow", done, steps), cancel));
+        });
+        Report($"flow stage, {steps} intervals");
+
+        (float[] left, float[] right) = Stage(backend, _decoder.EnumerateWeights(), () =>
+            _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decoder", done, chunks), cancel));
+        float gain = AceFlashMaster.Apply(left, right);
+        Report($"audio decoder, {left.Length / (double)AceFlashDecoder.SampleRate:0.0} s of audio, gain {gain:0.00}");
+        return new AceFlashResult(left, right, song);
+
+        Tensor Encode(AceFlashTextEncoder encoder, string text)
+        {
+            int[] ids = _conditionTokenizer.Encode(text, addSpecial: true);
+            if (ids.Length > encoder.Limit) Logs.Warning($"[ACE Music Flash] a condition text has {ids.Length} tokens and the flow stage reads {encoder.Limit}; the rest is left out.");
+            return Stage(backend, encoder.EnumerateWeights(), () => OnHost(backend, encoder.Encode(backend, ids)));
+        }
+
+        void Report(string what)
+        {
+            Logs.Info($"[ACE Music Flash] {what}: {clock.Elapsed.TotalSeconds:0.0} s");
+            clock.Restart();
+        }
+    }
+
+    /// <summary>Runs one stage with its weights on the device and takes them off after it.</summary>
+    private static T Stage<T>(IBackend backend, IEnumerable<Tensor> weights, Func<T> run)
+    {
+        Tensor[] placed = [.. weights];
+        try
+        {
+            backend.PreloadWeights(placed);
+            return run();
+        }
+        finally
+        {
+            backend.Sync();
+            backend.FreeWeights(placed);
+            backend.ReleaseAttentionExecutionCache();
+            backend.FreeActivations();
+        }
+    }
+
+    /// <summary>The same tensor with its values read back, so it survives the end of the stage that made it.</summary>
+    private static Tensor OnHost(IBackend backend, Tensor tensor)
+    {
+        backend.Sync();
+        _ = tensor.AsReadOnlySpan<float>();
+        return tensor;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _writer.Dispose();
+        _promptEncoder.Dispose();
+        _lyricEncoder.Dispose();
+        _flow.Dispose();
+        _decoder.Dispose();
+    }
+}
