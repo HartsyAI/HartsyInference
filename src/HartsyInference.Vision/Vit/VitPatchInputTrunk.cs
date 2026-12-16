@@ -68,8 +68,9 @@ public sealed class VitPatchInputTrunk : IDisposable
     /// <summary>Runs the trunk.</summary>
     /// <param name="backend">Backend that runs the ops.</param>
     /// <param name="patches">F32 patch embeddings <c>[1, g·g, dim]</c>, row-major over a square grid.</param>
+    /// <param name="cancel">Checked before every block, so a cancelled request stops within one block of work.</param>
     /// <returns>A new owned F32 <c>[1, 1 + g·g, dim]</c> tensor; token 0 is the class token.</returns>
-    public Tensor Encode(IBackend backend, Tensor patches)
+    public Tensor Encode(IBackend backend, Tensor patches, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(patches);
@@ -105,6 +106,7 @@ public sealed class VitPatchInputTrunk : IDisposable
             backend.LayerNorm(current, sequence, _preNormWeight, _preNormBias, _config.NormEps);
             foreach (VitBlock block in _blocks)
             {
+                cancel.ThrowIfCancellationRequested();
                 Tensor next = block.Forward(backend, current, 1, (int)n + 1);
                 current.Dispose();
                 current = next;

@@ -74,6 +74,7 @@
     <!-- Tiny random trunks and tokenizers for the ACE Music V1 Flash tests. -->
     <Compile Include="..\Shared\TinyQwen35Weights.cs" Link="Shared\TinyQwen35Weights.cs" />
     <Compile Include="..\Shared\TinyTokenizerJson.cs" Link="Shared\TinyTokenizerJson.cs" />
+    <Compile Include="..\Shared\TestPngBuilder.cs" Link="Shared\TestPngBuilder.cs" />
     <!-- The one-class word-time bound the Qwen3-ASR real-weight check shares with the Audio tests. -->
     <Compile Include="..\HartsyInference.Audio.Tests\Qwen3Asr\WordTimeBound.cs" Link="Shared\WordTimeBound.cs" />
   </ItemGroup>

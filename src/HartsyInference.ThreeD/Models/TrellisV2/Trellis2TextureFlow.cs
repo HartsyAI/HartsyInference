@@ -48,6 +48,11 @@ public sealed class Trellis2TextureFlow : IDisposable
     /// <summary>As the plain call, for a projection flow (<see cref="Trellis2FlowConfig.HasProjection"/>): <paramref name="proj"/> holds one feature row
     /// per voxel (<c>[1, N, ProjInChannels]</c>), and <paramref name="cond"/> the global tokens it cross-attends to.</summary>
     public Tensor Forward(IBackend backend, Tensor x, Tensor shape, int[] coords, float tModel, Tensor cond, Tensor? proj)
+        => Forward(backend, x, shape, coords, tModel, cond, proj, null);
+
+    /// <summary>As above, with <paramref name="residuals"/> (<c>[1, N, ModelChannels]</c> each, in the order of <paramref name="coords"/>) added to the tokens before the blocks of
+    /// their index: a point-conditioned flow's adapters.</summary>
+    public Tensor Forward(IBackend backend, Tensor x, Tensor shape, int[] coords, float tModel, Tensor cond, Tensor? proj, IReadOnlyList<Tensor>? residuals)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(x);
@@ -59,7 +64,7 @@ public sealed class Trellis2TextureFlow : IDisposable
             throw new ArgumentException($"The shape latent must be [1, {n}, {ConcatChannels}]; got {shape.Shape}.", nameof(shape));
 
         using Tensor input = CfgHelper.ConcatLastDim(x, shape);
-        return _flow.Forward(backend, input, coords, tModel, cond, proj);
+        return _flow.Forward(backend, input, coords, tModel, cond, proj, residuals);
     }
 
     public void Dispose() => _flow.Dispose();

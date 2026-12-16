@@ -8,6 +8,7 @@ namespace HartsyInference.Cli.Infra;
 public sealed class ParamState
 {
     private readonly Dictionary<string, string> _values = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _chosen = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Creates a param state seeded with the defaults for <paramref name="modality"/>.</summary>
     public ParamState(Modality modality)
@@ -47,11 +48,19 @@ public sealed class ParamState
         if (!_values.ContainsKey(key))
             return false;
         _values[key] = value;
+        _chosen.Add(key);
         return true;
     }
 
+    /// <summary>True when the user set <paramref name="key"/> (a flag or a REPL <c>/set</c>), as opposed to the value the modality seeds it with.</summary>
+    public bool WasChosen(string key) => _chosen.Contains(key);
+
     /// <summary>Adds or overwrites a tunable regardless of whether it was seeded (used by command binders).</summary>
-    public void Put(string key, string value) => _values[key] = value;
+    public void Put(string key, string value)
+    {
+        _values[key] = value;
+        _chosen.Add(key);
+    }
 
     /// <summary>Gets a tunable's raw string value, or null when unset.</summary>
     public string? Get(string key) => _values.TryGetValue(key, out string? v) ? v : null;
@@ -90,6 +99,7 @@ public sealed class ParamState
 
     private void ApplyDefaults(Modality modality)
     {
+        _chosen.Clear();
         _values.Clear();
         switch (modality)
         {

@@ -1,6 +1,7 @@
 using System.Globalization;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Generation;
 
@@ -33,6 +34,8 @@ internal static class GenerationErrors
         // No checkpoint resolved for the requested model — a client input problem, not a server fault. The image
         // path throws FileNotFoundException for this; the text path throws HartsyInferenceException for the same
         // condition (see TextService.LoadInto) — both are "you asked for a model with no resolvable checkpoint".
+        // The model answered, but its reply is not usable (no well-formed SVG): the server side of the exchange, not the caller's request.
+        UnusableReplyException => (StatusCodes.Status502BadGateway, "server_error"),
         FileNotFoundException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
         HartsyInferenceException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
         // Checkpoint resolved but no recipe is lifted into the Engine for that family yet.
