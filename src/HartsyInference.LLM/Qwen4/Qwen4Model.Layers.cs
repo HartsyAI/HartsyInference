@@ -84,7 +84,8 @@ public sealed partial class Qwen4Model
         }
 
         // Past the budget a one-token text step selects with its counts on the device, the same work at every step (a captured step replays it).
-        if (T == 1 && !allVisible && positions is null && SelectionStepReady(be, cache))
+        // Only the decode step that wrote the position buffers for row P takes it (an unprepared one-row pass reads host positions).
+        if (T == 1 && !allVisible && positions is null && _devicePosRow == P && SelectionStepReady(be, cache))
             return SelectedAttentionStep(be, cache, xT, qNorm, kNorm, vT, gateRows, layer, sa);
 
         // Rotary at the absolute positions P..P+T-1 (or the M-RoPE phases); the tables are shared by the layers of this step on one backend.

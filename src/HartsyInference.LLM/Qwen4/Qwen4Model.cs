@@ -904,8 +904,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         float[] hidden = new float[checked(ids.Length * _d)];
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
-        // Text rows at their row index, as AdvancePass sets it for a text pass.
+        // Text rows at their row index, as AdvancePass sets it for a text pass; no pass of it is a prepared decode step.
         _ropeDelta = 0;
+        _selectionStepWritten.Clear();
         Task? second = null;
         StateMark? mark = RetryMark(st, ids.Length, null);
         int markAt = 0;
