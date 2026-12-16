@@ -108,8 +108,10 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     public int UpBlockCount { get; }
 
     /// <summary>The most frames <see cref="Forward"/> renders at once; 0 renders the whole clip at once. The result is the same.
-    /// <para>The last up block sets the memory: its convolution holds its input, a padded copy of it and its output at full size. With the
-    /// 1.3B model's 128 and 64 channels there, 21 frames of 480x832 take about 10.5 GiB at once and 3 frames about 1.8 GiB.</para></summary>
+    /// <para>The last up block sets the memory: its convolution holds its input, a padded copy of it and its output at full size, and a
+    /// backend adds its own copies and workspace. For 21 frames of 480x832 with the 1.3B model's widths, CUDA used 2.9 GiB above the weights
+    /// with 1 frame a chunk, 4.5 GiB with 3 and 5.4 GiB with 6 (RTX 3060, F32). The whole clip at once was not measured; those three
+    /// tensors alone are 10.4 GiB.</para></summary>
     public int FramesPerChunk
     {
         get => _framesPerChunk;

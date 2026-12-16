@@ -33,11 +33,12 @@ public sealed class ConvPixelHeadMemoryTests(ITestOutputHelper output)
                 backend.PreloadWeights(loaded);
                 // The first render settles how each convolution holds its weights.
                 head.Forward(backend, hidden, embedding, (Frames, Height, Columns)).Dispose();
+                // Preloaded tensors are not in the stream-ordered pool, so the pool shows the render alone.
                 long before = backend.GetMemPoolUsage().UsedBytes;
                 backend.GetMemPoolHighWater(reset: true);
                 using (Tensor pixels = head.Forward(backend, hidden, embedding, (Frames, Height, Columns))) _ = pixels.AsReadOnlySpan<float>();
                 peaks[chunk] = (backend.GetMemPoolHighWater(reset: false).UsedHighBytes - before) / (double)(1L << 30);
-                output.WriteLine($"{chunk} frames a chunk: {peaks[chunk]:F2} GiB over the {before / (double)(1L << 30):F2} GiB of weights and tokens");
+                output.WriteLine($"{chunk} frames a chunk: {peaks[chunk]:F2} GiB above the preloaded weights and tokens");
                 backend.FreeWeights([.. loaded.Union(head.EnumerateWeights())]);
             }
             Assert.True(peaks[1] < peaks[3] && peaks[3] < peaks[6], "a smaller chunk did not need less memory");
