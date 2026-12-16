@@ -1,3 +1,4 @@
+// Transcribed and modified in part from scikit-learn 1.9.1 sklearn/preprocessing/_data.py RobustScaler (BSD-3-Clause); see NOTICE in this folder.
 namespace HartsyInference.Audio.Dsp.Filtering;
 
 /// <summary>Per-channel robust scaling: subtract the median, divide by the interquartile range (25th to 75th percentile, linear

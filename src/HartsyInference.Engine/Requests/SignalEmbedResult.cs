@@ -1,6 +1,6 @@
 namespace HartsyInference.Engine.Requests;
 
-/// <summary>The tokens of a recording: one token per channel and 0.5 s patch of each window, and the register tokens of each window.</summary>
+/// <summary>The tokens of a recording: one token per channel and time patch of each window, and the register tokens of each window.</summary>
 public sealed record SignalEmbedResult
 {
     /// <summary>What the model's makers' terms and its intended use require every result to say, for example that it is for research and what its licence allows.</summary>

@@ -107,7 +107,7 @@ public static class GenerationDispatch
             HopSeconds = parameters.GetDoubleOrNull("hop"),
             Preprocess = parameters.GetBool("preprocess", true),
         };
-        SignalEmbedResult result = await engine.Signals.EmbedAsync(spec, request, cancel).ConfigureAwait(false);
+        SignalEmbedResult result = await engine.Signals.EmbedAsync(spec, request, progress: null, cancel).ConfigureAwait(false);
 
         GeneratedArtifact artifact = new GeneratedArtifact
         {

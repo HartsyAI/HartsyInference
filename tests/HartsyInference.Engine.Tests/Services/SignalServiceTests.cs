@@ -1,6 +1,7 @@
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.Tests.Shared;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -80,6 +81,80 @@ public sealed class SignalServiceTests : IDisposable
         ArgumentException positions = await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), Recording() with { Positions = [[0f, 0f, 0f]] }));
         Assert.Contains("one [x, y, z] per channel", positions.Message);
         await Assert.ThrowsAsync<Core.Exceptions.HartsyInferenceException>(() => engine.Signals.EmbedAsync(Spec(Path.Combine(_folder, "absent")), Recording()));
+    }
+
+    [Fact]
+    public async Task Embed_ReportsEveryWindow_AndStopsWhenCancelled()
+    {
+        using InferenceEngine engine = new("cpu");
+        List<(int Step, int Total)> ticks = [];
+        await engine.Signals.EmbedAsync(Spec(), Recording(), new Progress(p => ticks.Add((p.Step, p.TotalSteps))));
+        Assert.Equal([(1, 2), (2, 2)], ticks);
+
+        using CancellationTokenSource cancel = new();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Signals.EmbedAsync(Spec(), Recording(), null, cancel.Token));
+        // Cancelled between windows: the first window finishes, the token is seen before the second.
+        using CancellationTokenSource between = new();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.Signals.EmbedAsync(Spec(), Recording(), new Progress(_ => between.Cancel()), between.Token));
+    }
+
+    [Fact]
+    public async Task Embed_RefusesAHopThatIsNotPositive_AndAResultTooBigToBuild()
+    {
+        using InferenceEngine engine = new("cpu");
+        foreach (double hop in new[] { 0.0, -1.0, double.NaN, double.PositiveInfinity })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), Recording() with { HopSeconds = hop }));
+        }
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), Recording() with { WindowSeconds = double.NaN }));
+        // 64 channels for an hour at 200 Hz in 2 s windows every 5 ms would be hundreds of gigabytes; refused before anything is allocated.
+        SignalEmbedRequest huge = Recording(channels: 64, samples: 20_000) with { HopSeconds = 0.005 };
+        ArgumentException tooBig = await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), huge));
+        Assert.Contains("limit", tooBig.Message);
+    }
+
+    [Fact]
+    public async Task Embed_RetriesALoadThatFailedBefore_AndNamesAConfigOfAnotherModel()
+    {
+        using InferenceEngine engine = new("cpu");
+        string good = Path.Combine(_folder, "model.safetensors");
+        byte[] bytes = File.ReadAllBytes(good);
+        File.WriteAllBytes(good, bytes[..100]);   // a file still being copied
+        await Assert.ThrowsAnyAsync<Exception>(() => engine.Signals.EmbedAsync(Spec(), Recording()));
+        File.WriteAllBytes(good, bytes);
+        SignalEmbedResult result = await engine.Signals.EmbedAsync(Spec(), Recording());
+        Assert.Equal(2, result.Windows);
+
+        string other = Directory.CreateTempSubdirectory("hartsy-signal-other-").FullName;
+        try
+        {
+            File.Copy(good, Path.Combine(other, "model.safetensors"));
+            File.WriteAllText(Path.Combine(other, "config.json"), "{\"architectures\": [\"SomethingElse\"]}");
+            InvalidDataException wrong = await Assert.ThrowsAsync<InvalidDataException>(() => engine.Signals.EmbedAsync(Spec(other), Recording()));
+            Assert.Contains("config.json", wrong.Message);
+        }
+        finally
+        {
+            Directory.Delete(other, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Embed_RefusesANonFiniteSampleWithItsChannelAndIndex()
+    {
+        using InferenceEngine engine = new("cpu");
+        SignalEmbedRequest request = Recording(positions: true) with { Preprocess = true, SampleRateHz = 256 };
+        request.Channels[1][700] = double.NaN;
+        ArgumentException ex = await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), request));
+        Assert.Contains("Channel 1", ex.Message);
+        Assert.Contains("700", ex.Message);
+    }
+
+    private sealed class Progress(Action<StepPreview> onReport) : IProgress<StepPreview>
+    {
+        public void Report(StepPreview value) => onReport(value);
     }
 
     [Fact]

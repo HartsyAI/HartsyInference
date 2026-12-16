@@ -14,7 +14,7 @@ public sealed record PreNormBlockWeights(
 
 /// <summary>Bidirectional transformer encoder of pre-norm blocks, no position code of its own: per block
 /// <c>h = x + attn(RMSNorm(x))</c>, <c>y = h + down(silu(gate(RMSNorm(h))) · up(RMSNorm(h)))</c>, then a final RMSNorm. The Llama block
-/// without causality or RoPE, for encoders whose tokens already carry their positions (Universal Brain).</summary>
+/// without causality or RoPE, for encoders whose tokens already carry their positions.</summary>
 /// <remarks>Self-attention is <see cref="AttentionLayer"/> over equal query and key/value heads at the default <c>1/√headDim</c> scale;
 /// the input is one sequence <c>[1, n, dim]</c> that holds only real tokens (drop padding before the call). The caller owns the weight
 /// tensors passed in; the stack owns the fused gate/up copy it builds per block.</remarks>
@@ -44,13 +44,21 @@ public sealed unsafe class PreNormEncoderStack : IDisposable
         _blocks = [.. blocks];
         _attention = new AttentionLayer[_blocks.Length];
         _gateUp = new Tensor[_blocks.Length];
-        for (int i = 0; i < _blocks.Length; i++)
+        try
         {
-            PreNormBlockWeights b = _blocks[i];
-            _attention[i] = new AttentionLayer(
-                new AttentionLayerConfig { Heads = heads, KvHeads = heads, HeadDim = dim / heads, OutDim = dim, ComputeDType = DType.F32 },
-                new AttentionLayerWeights { Query = b.Query, Key = b.Key, Value = b.Value, Output = b.Output });
-            _gateUp[i] = Fuse(b.Gate, b.Up, ffn, dim);
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                PreNormBlockWeights b = _blocks[i];
+                _attention[i] = new AttentionLayer(
+                    new AttentionLayerConfig { Heads = heads, KvHeads = heads, HeadDim = dim / heads, OutDim = dim, ComputeDType = DType.F32 },
+                    new AttentionLayerWeights { Query = b.Query, Key = b.Key, Value = b.Value, Output = b.Output });
+                _gateUp[i] = Fuse(b.Gate, b.Up, ffn, dim);
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
@@ -98,19 +106,30 @@ public sealed unsafe class PreNormEncoderStack : IDisposable
             throw new ArgumentException($"The input must be an F32 [1, n, {_dim}] tensor, got {x.DType} {x.Shape}.", nameof(x));
         }
         Tensor current = x;
-        for (int i = 0; i < count; i++)
+        try
         {
-            Tensor next = Block(backend, current, i);
+            for (int i = 0; i < count; i++)
+            {
+                Tensor next = Block(backend, current, i);
+                if (!ReferenceEquals(current, x))
+                {
+                    current.Dispose();
+                }
+                current = next;
+            }
+        }
+        catch
+        {
             if (!ReferenceEquals(current, x))
             {
                 current.Dispose();
             }
-            current = next;
+            throw;
         }
         if (ReferenceEquals(current, x))
         {
             Tensor copy = new(x.Shape, DType.F32);
-            new ReadOnlySpan<float>((void*)x.DataPointer, (int)x.ElementCount).CopyTo(new Span<float>((void*)copy.DataPointer, (int)x.ElementCount));
+            x.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
             return copy;
         }
         return current;
@@ -154,19 +173,19 @@ public sealed unsafe class PreNormEncoderStack : IDisposable
             }
         }
         Tensor fused = new(new TensorShape(2 * ffn, dim), DType.F32);
-        long half = (long)ffn * dim;
-        Span<float> dst = new((void*)fused.DataPointer, (int)(2 * half));
-        new ReadOnlySpan<float>((void*)gate.DataPointer, (int)half).CopyTo(dst);
-        new ReadOnlySpan<float>((void*)up.DataPointer, (int)half).CopyTo(dst[(int)half..]);
+        int half = checked(ffn * dim);
+        Span<float> dst = fused.AsSpan<float>();
+        gate.AsReadOnlySpan<float>().CopyTo(dst);
+        up.AsReadOnlySpan<float>().CopyTo(dst[half..]);
         return fused;
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        foreach (Tensor t in _gateUp)
+        foreach (Tensor? t in _gateUp)
         {
-            t.Dispose();
+            t?.Dispose();
         }
     }
 }

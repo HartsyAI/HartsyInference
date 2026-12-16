@@ -1,7 +1,7 @@
-namespace HartsyInference.Audio.Dsp.Filtering;
+namespace HartsyInference.Audio.Preprocessing;
 
 /// <summary>Double-precision complex FFT of any length: iterative radix 2 for powers of two, Bluestein otherwise. Unscaled forward
-/// (<c>e^{-2πi kn/N}</c>); <see cref="Inverse"/> divides by N. The float <c>Fft</c> in Preprocessing is single precision, which loses
+/// (<c>e^{-2πi kn/N}</c>); <see cref="Inverse"/> divides by N. The float <see cref="Fft"/> next to it is single precision, which loses
 /// about 1e-4 relative on the long FIR kernels of recording filters; this one keeps float64 end to end.</summary>
 public static class DoubleFft
 {

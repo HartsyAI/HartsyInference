@@ -1,0 +1,24 @@
+Third-party code transcribed into this folder
+
+The files below were transcribed from the upstream sources named here and modified (rewritten in C#, restructured, specialised for the
+cases the engine uses). No upstream file is copied verbatim. The licence texts are in this folder, copied verbatim from the upstream sources.
+
+1. MNE-Python 1.13.2, https://github.com/mne-tools/mne-python, tag v1.13.2
+
+   FirDesign.cs           mne/filter.py: create_filter, _triage_filter_params, _firwin_design, _construct_fir_filter, _check_zero_phase_length
+   ZeroPhaseFirFilter.cs  mne/filter.py: _overlap_add_filter, _1d_overlap_filter, next_fast_len; mne/cuda.py: _smart_pad
+   EdgePadding.cs         mne/cuda.py: _smart_pad (pad="reflect_limited")
+   FourierResampler.cs    mne/filter.py: resample; mne/cuda.py: _fft_resample
+   RecordingFilter.cs     mne/filter.py: notch_filter and filter (the order of the steps and the notch list of neuralset's EEG preprocessing)
+
+   Copyright 2011-2025 MNE-Python authors. BSD-3-Clause: MNE-LICENSE-BSD-3-Clause.txt (the repository's LICENSE.txt, sha256 adf6b228c93126d67e84c40ed7c1b1dbf1ec44f26d9fe224261e1d8592646b52).
+
+2. scikit-learn 1.9.1, https://github.com/scikit-learn/scikit-learn
+
+   RobustScaling.cs       sklearn/preprocessing/_data.py: RobustScaler (median, interquartile range, the scale-of-zero rule)
+
+   Copyright (c) 2007-2026 The scikit-learn developers. BSD-3-Clause: SKLEARN-LICENSE-BSD-3-Clause.txt (the COPYING of the distribution,
+   sha256 014b1b1ad74cf00997f7081a1635c3c203cd70c08f39c13d9a39347fcd464979).
+
+The numerical parity of these files with the sources above is checked by tests/HartsyInference.Audio.Tests/Dsp/RecordingFilterTests.cs against
+tools/parity/universal_brain_preprocess_reference.py, which runs MNE's own filter code and scikit-learn's RobustScaler.

@@ -18,7 +18,7 @@ public static class SignalEndpoints
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Signal);
             try
             {
-                SignalEmbedResult result = await queue.EnqueueAsync(() => engine.Signals.EmbedAsync(spec, req.Request, ct), ct);
+                SignalEmbedResult result = await queue.EnqueueAsync(() => engine.Signals.EmbedAsync(spec, req.Request, null, ct), ct);
                 return Results.Ok(ToResponse(result));
             }
             catch (ArgumentException ex)
