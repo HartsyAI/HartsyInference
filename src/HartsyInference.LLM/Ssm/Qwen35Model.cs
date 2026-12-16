@@ -105,7 +105,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly MoeFeedForward?[] _moe;
     private readonly bool _isMoe;
     /// <inheritdoc/>
-    public bool GraphDecodeReady => !_isMoe;
+    public bool GraphDecodeReady => !_isMoe && _injection is null;   // the boundary's initial state is read on the host, one row per position
 
     // Gated DeltaNet per-layer recurrent state (null for regular-attention layers). Carried across calls so
     // ForwardLastLogits can be fed only the NEW tokens each call, same contract as every other ISsmModel.
@@ -572,6 +572,24 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return ForwardFromHidden(backend, h, seq);
     }
 
+    /// <summary>Runs <paramref name="ids"/> on top of the carried state and returns the last position's final-norm hidden state <c>[1, 1, DModel]</c> (caller owns), for a
+    /// caller that projects to part of the vocabulary. It stays on the backend.</summary>
+    public Tensor ForwardLastHidden(IBackend backend, IReadOnlyList<int> ids)
+    {
+        int seq = ids.Count;
+        if (seq == 0) throw new ArgumentException("At least one token is required.", nameof(ids));
+        Tensor h = new(new TensorShape(1, seq, DModel), DType.F32);
+        EmbedLookup(h, ids);
+        Tensor normed = RunTrunk(backend, h, seq);
+        if (seq == 1) return normed;
+        using (normed)
+        {
+            Tensor last = new(new TensorShape(1, 1, DModel), DType.F32);
+            backend.GatherRows(last, normed, [seq - 1]);
+            return last;
+        }
+    }
+
     /// <summary>Shared decode core: consumes an initial hidden state <paramref name="h"/> (owned — disposed here), runs every layer (Gated-DeltaNet or full-attention), final RMSNorm, and projects the last position to vocab logits; the ids-in and embeds-in entry points differ only in how <paramref name="h"/> is seeded.</summary>
     private float[] ForwardFromHidden(IBackend backend, Tensor h, int seq) => ProjectLast(backend, RunTrunk(backend, h, seq), seq);
 
@@ -642,8 +660,14 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             ownsStep = true;
         }
         Tensor? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
+        using InjectionPass? boundary = _injection is null ? null : new InjectionPass();
         for (int i = 0; i < NumLayers; i++)
         {
+            if (boundary is not null && _injection!.Plan.StartsVisit(i))
+            {
+                Tensor input = Inject(backend, h, seq, boundary);
+                h.Dispose(); h = input;
+            }
             if (_loop is { } loop && loop.IsMhcSlot(i))
             {
                 Tensor? left = MhcBlock(backend, h, ref streams, i, seq, ropeCos, ropeSin);
@@ -939,6 +963,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     public void ForwardGraphDecodeStep(IBackend backend, Tensor embedTable, Tensor cosTable, Tensor sinTable,
         ulong devicePos, ulong deviceTokenId)
     {
+        if (_injection is not null) throw new NotSupportedException("A model with a learned loop boundary decodes eagerly; see GraphDecodeReady.");
         int d = DModel;
         Tensor h = new(new TensorShape(1, 1, d), DType.F32);
         backend.EmbedGatherDecodeStep(h, embedTable, deviceTokenId);

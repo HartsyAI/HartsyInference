@@ -1,0 +1,57 @@
+{
+ "text_config": {
+  "model_type": "qwen3_5_text",
+  "vocab_size": 80,
+  "hidden_size": 32,
+  "intermediate_size": 48,
+  "num_hidden_layers": 24,
+  "layer_types": [
+   "linear_attention",
+   "linear_attention",
+   "linear_attention",
+   "full_attention",
+   "linear_attention",
+   "linear_attention",
+   "linear_attention",
+   "full_attention",
+   "linear_attention",
+   "linear_attention",
+   "linear_attention",
+   "full_attention",
+   "linear_attention",
+   "linear_attention",
+   "linear_attention",
+   "full_attention",
+   "linear_attention",
+   "linear_attention",
+   "linear_attention",
+   "full_attention",
+   "linear_attention",
+   "linear_attention",
+   "linear_attention",
+   "full_attention"
+  ],
+  "num_attention_heads": 2,
+  "num_key_value_heads": 1,
+  "head_dim": 16,
+  "linear_conv_kernel_dim": 4,
+  "linear_key_head_dim": 8,
+  "linear_value_head_dim": 8,
+  "linear_num_key_heads": 4,
+  "linear_num_value_heads": 4,
+  "rms_norm_eps": 1e-06,
+  "tie_word_embeddings": true,
+  "max_position_embeddings": 48,
+  "rope_parameters": {
+   "rope_type": "default",
+   "rope_theta": 10000000.0,
+   "partial_rotary_factor": 0.25,
+   "mrope_section": [
+    1,
+    1,
+    0
+   ],
+   "mrope_interleaved": true
+  }
+ }
+}
