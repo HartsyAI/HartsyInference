@@ -26,6 +26,7 @@ internal sealed class DeepseekOcrRuntime : IDisposable
     private readonly IBackend _backend;
     private readonly CheckpointSource _towerSource;
     private int _disposed;
+    private bool _decoderResident;
 
     private DeepseekOcrRuntime(DeepseekOcrDecoder decoder, DeepEncoder tower, CheckpointSource towerSource, ILlmTokenizer tokenizer, int imageTokenId, IBackend backend)
     {
@@ -62,7 +63,7 @@ internal sealed class DeepseekOcrRuntime : IDisposable
         }
     }
 
-    /// <summary>Loads the checkpoint folder for <paramref name="backend"/> and makes the decoder's weights resident.</summary>
+    /// <summary>Loads the checkpoint folder for <paramref name="backend"/>. The decoder's weights become resident on the device when the first image has been encoded.</summary>
     public static DeepseekOcrRuntime Load(string folder, IBackend backend)
     {
         DeepseekOcrConfig config;
@@ -90,8 +91,6 @@ internal sealed class DeepseekOcrRuntime : IDisposable
             tower = new DeepEncoder(source.Weights);
             if (tower.OutputDim != config.Text.HiddenSize)
                 throw new HartsyInferenceException($"The vision projector writes {tower.OutputDim} values per token but the decoder is {config.Text.HiddenSize} wide.");
-            // Resident up front: without it a device backend uploads each weight on the op that first reads it.
-            backend.PreloadWeightGroups(decoder.Model.EnumerateWeightGroups(includeRedundantSplits: false));
             return new DeepseekOcrRuntime(decoder, tower, source, tokenizer, imageTokenId, backend);
         }
         catch
@@ -116,6 +115,17 @@ internal sealed class DeepseekOcrRuntime : IDisposable
         byte[] rgb = FlattenOnWhite(image);
         using Tensor pixels = DeepseekOcrImagePreprocessor.Preprocess(rgb, image.Width, image.Height, ImageSize);
         using Tensor features = Tower.Encode(_backend, pixels);
+        // The tower's device copies go before the decoder's arrive: on a card another program shares, the two never have to fit together. (The
+        // first request meets the tower with the decoder not yet resident; a later one uploads the tower beside it.)
+        _backend.FreeWeights(Tower.EnumerateWeights());
+        _backend.FreeActivations();
+        if (!_decoderResident)
+        {
+            // Resident up front: without it a device backend uploads each weight on the op that first reads it.
+            _backend.PreloadWeightGroups(Decoder.Model.EnumerateWeightGroups(includeRedundantSplits: false));
+            _decoderResident = true;
+        }
+
         double towerSeconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
         cancel.ThrowIfCancellationRequested();
         int[] promptIds = DeepseekOcrPrompt.Build(Tokenizer, Prompt, ImageTokenId, (int)features.Shape[0]);

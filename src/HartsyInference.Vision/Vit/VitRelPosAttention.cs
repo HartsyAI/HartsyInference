@@ -118,6 +118,9 @@ public sealed class VitRelPosAttention : IDisposable
             outputHeads.Reshape(new TensorShape(batch, _heads, n, _headDim)), _heads, n, _headDim);
     }
 
+    /// <summary>The bias tables the attention ops read, for a caller that frees a phase's device copies.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => [.. _heightTables, _widthTables];
+
     /// <inheritdoc/>
     public void Dispose()
     {

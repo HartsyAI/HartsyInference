@@ -106,6 +106,9 @@ public sealed class DeepEncoder : IDisposable
         return result;
     }
 
+    /// <summary>Every weight a forward reads, for a caller that frees the tower's device copies once the image is encoded.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => [.. _sam.EnumerateWeights(), .. _clip.EnumerateWeights(), .. _owned];
+
     /// <inheritdoc/>
     public void Dispose()
     {

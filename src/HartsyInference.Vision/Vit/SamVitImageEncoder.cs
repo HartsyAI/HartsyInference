@@ -185,6 +185,9 @@ public sealed class SamVitImageEncoder : IDisposable
         }
     }
 
+    /// <summary>Every weight a forward reads, for a caller that frees a phase's device copies.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => [.. _owned, .. _blocks.SelectMany(static b => b.EnumerateWeights())];
+
     /// <inheritdoc/>
     public void Dispose()
     {

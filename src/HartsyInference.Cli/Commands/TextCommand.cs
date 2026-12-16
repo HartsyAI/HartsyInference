@@ -15,7 +15,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
     {
         /// <summary>The prompt to complete; with <see cref="MessagesFile"/> it is the next user turn, and may be left out.</summary>
         [CommandArgument(0, "[prompt]")]
-        [Description("The prompt to complete. With --messages-file it is the next user turn, and may be left out.")]
+        [Description("The prompt to complete. With --messages-file it is the next user turn, and may be left out; with --image it may be left out too.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
@@ -273,7 +273,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         }
         // A live session may open with an empty prompt (the reference's default) and take its questions from stdin; a conversation file
         // carries its own turns.
-        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && !CommandRunner.RequireNonEmpty(prompt,
+        // An image alone is a request: a model that answers one fixed question about it (image to SVG) needs no words.
+        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && settings.Image.Length == 0 && !CommandRunner.RequireNonEmpty(prompt,
             "A prompt is required.", out exitCode))
             return exitCode;
         if (settings.Realtime && settings.Video is null && settings.FramesDir is null)

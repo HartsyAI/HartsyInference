@@ -230,6 +230,9 @@ public sealed class VitBlock : IDisposable
         return (gather, back);
     }
 
+    /// <summary>Every tensor a forward reads (the block's own weights and its relative-position tables), for a caller that frees a phase's device copies.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => [.. _owned, .. _relPosByGrid.Values.SelectMany(static a => a.EnumerateWeights())];
+
     /// <inheritdoc/>
     public void Dispose()
     {
