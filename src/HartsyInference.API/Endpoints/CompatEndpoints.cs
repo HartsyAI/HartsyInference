@@ -418,7 +418,7 @@ public static class CompatEndpoints
 
         RefuseUnsupported(req);
         ImageBudget imageBudget = new();
-        return new TextRequest
+        TextRequest request = new TextRequest
         {
             Messages = [.. req.Messages.Select(m => ToTextMessage(m, imageBudget))],
             Temperature = req.Temperature,
@@ -429,7 +429,6 @@ public static class CompatEndpoints
             PresencePenalty = req.PresencePenalty,
             FrequencyPenalty = req.FrequencyPenalty,
             PenaltyLastN = req.RepeatLastN,
-            MaxTokens = req.MaxTokens ?? req.MaxCompletionTokens ?? 4096,
             StopSequences = ParseStop(req.Stop),
             Seed = req.Seed.HasValue ? (long)req.Seed.Value : -1,
             ReasoningEffort = ParseReasoningEffort(req.ReasoningEffort),
@@ -449,6 +448,8 @@ public static class CompatEndpoints
                 : null,
             ForceToolId = toolsSuppressed ? null : forceToolId,
         };
+        // A limit the caller did not set stays unset, so a model with its own default (an image-to-SVG page) can fill it in.
+        return (req.MaxTokens ?? req.MaxCompletionTokens) is int limit ? request with { MaxTokens = limit } : request;
     }
 
     /// <summary>OpenAI <c>stop</c>: a string or up to four strings; null or an empty value is no stop string.</summary>
@@ -569,7 +570,7 @@ public static class CompatEndpoints
         RefuseOversizedPng(png);
         try
         {
-            return ImageDataCodec.Decode(png);
+            return ImageDataCodec.DecodeUprightWithAlpha(png);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or InvalidDataException)
         {

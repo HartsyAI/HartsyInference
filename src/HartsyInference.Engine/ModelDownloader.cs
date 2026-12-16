@@ -100,7 +100,12 @@ public static class ModelDownloader
     /// <summary>The local path of the model's primary file (its transformer/checkpoint), or null when the entry has no
     /// assets. Used as the resolved <c>LocalPath</c> once the set is present.</summary>
     public static string? PrimaryLocalPath(CatalogEntry entry) =>
-        PrimaryAsset(entry) is ModelAsset primary ? LocalPath(primary) : null;
+        PrimaryAsset(entry) is ModelAsset primary ? CheckpointLocation(entry, LocalPath(primary)) : null;
+
+    /// <summary>What a loader is handed for <paramref name="entry"/> whose primary file is <paramref name="primaryFile"/>: the folder holding it for a
+    /// text model that loads from a folder (its weights, config and tokenizer are read together), else the file.</summary>
+    internal static string? CheckpointLocation(CatalogEntry entry, string? primaryFile) =>
+        entry is { LoadsFromFolder: true, Modality: Modality.Text } && primaryFile is not null ? Path.GetDirectoryName(primaryFile) : primaryFile;
 
     /// <summary>The file a loader reads for <paramref name="asset"/>: where it is on disk (<see cref="TargetPath"/>), else its repack beside that when the asset lists one and only the repack was fetched, else where a download would put it.</summary>
     internal static string LocalPath(ModelAsset asset)

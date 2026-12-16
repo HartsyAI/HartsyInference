@@ -220,7 +220,6 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetIntOrNull("max-tokens") ?? TextService.DefaultMaxTokens(spec.LocalPath) ?? 256,
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
@@ -245,7 +244,13 @@ public static class GenerationDispatch
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
         };
+        // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.
+        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
+        int? requestedLimit = forced is { Count: > 0 } ? forced.Count : parameters.GetIntOrNull("max-tokens") ?? (returnsSvg ? null : 256);
+        if (requestedLimit is int limit)
+            request = request with { MaxTokens = limit };
 
+        IReadOnlyList<string>? removed = null;
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
         TextUsage? usage = null;
@@ -257,6 +262,7 @@ public static class GenerationDispatch
             // Scores ride the one-shot result, so a scored run takes this path even without --quiet.
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
+            removed = result.Removed;
             stop = result.Stop;
             usage = result.Usage;
             if (scoresOut is not null)
@@ -293,6 +299,7 @@ public static class GenerationDispatch
                     case TextChunkKind.Result when chunk.Text is not null:
                         text.Clear();
                         text.Append(chunk.Text);
+                        removed = chunk.Removed;
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
                         ThrowIfFailed(reason, chunk.Text);
@@ -313,12 +320,14 @@ public static class GenerationDispatch
         {
             Kind = ArtifactKind.Text,
             Text = text.ToString(),
-            // A reply that is one well-formed SVG document (an image-to-SVG model's) is saved as a .svg file.
-            Extension = LLM.OutputParsing.SvgOutput.IsDocument(text.ToString()) ? "svg" : "txt",
+            // Only an image-to-SVG model's reply is saved as a .svg file, and only when it is one well-formed document.
+            Extension = returnsSvg && LLM.OutputParsing.SvgOutput.IsDocument(text.ToString()) ? "svg" : "txt",
             Streamed = !quiet,
             SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
+        if (removed is { Count: > 0 })
+            artifact.Meta["svg_removed"] = string.Join("; ", removed);
         if (usage is { } u)
         {
             artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
@@ -2056,7 +2065,6 @@ public static class GenerationDispatch
         return image with { Alpha = Sam3dObjectsRequestMapper.AlphaFromMask(mask.Rgb, mask.Width, mask.Height) };
     }
 
-    /// <summary>Reads an image file (PNG or BMP) into the engine's RGB24 <see cref="ImageData"/> contract.</summary>
     /// <summary>An image for a text request: a PNG is read with its alpha and EXIF orientation applied (the vision models' own loaders flatten and rotate
     /// their input), anything else as <see cref="LoadImage"/> reads it.</summary>
     private static ImageData LoadUprightImage(string promptPath)
@@ -2067,10 +2075,10 @@ public static class GenerationDispatch
         byte[] bytes = File.ReadAllBytes(path);
         if (path.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) || JpegDecoder.IsJpeg(bytes))
             return LoadImage(promptPath);
-        DecodedPng png = PngDecoder.DecodeWithAlpha(bytes);
-        return new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height, Alpha = png.Alpha };
+        return ImageDataCodec.DecodeUprightWithAlpha(bytes);
     }
 
+    /// <summary>Reads an image file (PNG or BMP) into the engine's RGB24 <see cref="ImageData"/> contract.</summary>
     private static ImageData LoadImage(string promptPath)
     {
         string path = promptPath.Trim().Trim('"');

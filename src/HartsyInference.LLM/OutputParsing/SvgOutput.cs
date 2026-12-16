@@ -2,48 +2,54 @@ using System.Xml;
 
 namespace HartsyInference.LLM.OutputParsing;
 
-/// <summary>What <see cref="SvgOutput.Extract"/> found in a model reply.</summary>
-/// <param name="Svg">The first complete <c>&lt;svg&gt;…&lt;/svg&gt;</c> document in the reply, as written (nothing is rewritten), or null when there is none that parses.</param>
-/// <param name="Failure">Why <see cref="Svg"/> is null: no <c>&lt;svg</c> start, no closing tag (a reply that stopped at its token limit), or the XML error.</param>
-/// <param name="Findings">Things in a parsed document a viewer might act on or fetch: scripts, event handler attributes, <c>foreignObject</c> and embedded
-/// content, references that leave the document, and stylesheet imports. They are reported, not removed.</param>
-public sealed record SvgExtraction(string? Svg, string? Failure, IReadOnlyList<string> Findings)
-{
-    /// <summary>True when <see cref="Svg"/> holds a well-formed document.</summary>
-    public bool IsValid => Svg is not null;
-}
-
-/// <summary>Finds and checks the SVG document in a text reply. A model's SVG is untrusted text: it is parsed as XML with DTDs and entity expansion refused and
-/// no resolver, so nothing is fetched or run, and the engine only ever reads it.</summary>
+/// <summary>Finds the SVG document in a text reply and cleans it. A model's SVG is untrusted text: it is parsed as XML with DTDs and entity expansion refused and
+/// no resolver, and rebuilt from an allow-list of elements and attributes, so scripts, event handlers, foreign content and references that leave the document are
+/// gone from what is handed on. The engine only reads it; nothing is fetched or run.</summary>
 public static class SvgOutput
 {
     /// <summary>The SVG namespace.</summary>
     public const string Namespace = "http://www.w3.org/2000/svg";
 
     private const int MaxClosingTagsTried = 64;
-    private static readonly HashSet<string> ActiveElements = new(StringComparer.OrdinalIgnoreCase) { "script", "foreignObject", "iframe", "object", "embed" };
 
     /// <summary>The first well-formed document that starts at the reply's first <c>&lt;svg</c> and ends at one of its <c>&lt;/svg&gt;</c> tags. A nested
     /// <c>&lt;svg&gt;</c> makes the first closing tag too early, so later ones are tried in turn.</summary>
-    public static SvgExtraction Extract(string reply)
+    /// <param name="stoppedAtLimit">True when the reply was cut at its token limit: a document that never closed is then closed after dropping its last
+    /// unfinished element, when that gives a well-formed document, and is an error otherwise.</param>
+    public static SvgExtraction Extract(string reply, bool stoppedAtLimit = false)
     {
         ArgumentNullException.ThrowIfNull(reply);
         int start = FindRoot(reply);
-        if (start < 0) return new SvgExtraction(null, "The reply holds no <svg> element.", []);
+        if (start < 0)
+        {
+            return Failed("The reply holds no <svg> element.");
+        }
+
         string? lastError = null;
         int tried = 0;
         for (int end = reply.IndexOf("</svg>", start, StringComparison.Ordinal); end >= 0 && tried < MaxClosingTagsTried;
             end = reply.IndexOf("</svg>", end + 1, StringComparison.Ordinal), tried++)
         {
             string candidate = reply[start..(end + "</svg>".Length)];
-            if (TryParse(candidate, out List<string> findings, out string? error))
-                return new SvgExtraction(candidate, null, findings);
+            if (SvgSanitizer.TryClean(candidate, out string? cleaned, out List<string> removed, out string? error))
+            {
+                return new SvgExtraction(cleaned, candidate, null, removed, false);
+            }
+
             lastError = error;
         }
 
-        return new SvgExtraction(null, lastError is null
-            ? "The <svg> element is never closed: the reply stopped before its </svg> (it may have hit the token limit)."
-            : $"The <svg> element is not well-formed XML: {lastError}", []);
+        if (lastError is not null)
+        {
+            return Failed($"The <svg> element is not well-formed XML: {lastError}");
+        }
+
+        if (!stoppedAtLimit)
+        {
+            return Failed("The <svg> element is never closed: the reply ended before its </svg>.");
+        }
+
+        return Complete(reply[start..]);
     }
 
     /// <summary>True when the whole of <paramref name="text"/>, ignoring surrounding white space, is one well-formed SVG document. A caller that names its
@@ -52,7 +58,56 @@ public static class SvgOutput
     {
         ArgumentNullException.ThrowIfNull(text);
         string trimmed = text.Trim();
-        return trimmed.StartsWith("<svg", StringComparison.Ordinal) && TryParse(trimmed, out _, out _);
+        return trimmed.StartsWith("<svg", StringComparison.Ordinal) && SvgSanitizer.TryClean(trimmed, out _, out _, out _);
+    }
+
+    private static SvgExtraction Complete(string cut)
+    {
+        int lastTag = cut.LastIndexOf('>');
+        if (lastTag < 0)
+        {
+            return Failed("The reply was cut at its token limit inside the first <svg> tag; there is nothing to close.");
+        }
+
+        string kept = cut[..(lastTag + 1)];
+        List<string> open = OpenElements(kept);
+        string closed = kept + string.Concat(open.AsEnumerable().Reverse().Select(name => $"</{name}>"));
+        if (!SvgSanitizer.TryClean(closed, out string? cleaned, out List<string> removed, out string? error))
+        {
+            return Failed($"The reply was cut at its token limit and cannot be closed into a well-formed document: {error}");
+        }
+
+        removed.Insert(0, $"the reply stopped at the token limit: its last unfinished element was dropped and {open.Count} open element(s) were closed");
+        return new SvgExtraction(cleaned, closed, null, removed, true);
+    }
+
+    /// <summary>The names of the elements still open where <paramref name="text"/> ends, outermost first; an error part-way ends the walk where it stands.</summary>
+    private static List<string> OpenElements(string text)
+    {
+        List<string> open = [];
+        XmlReaderSettings settings = new() { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersFromEntities = 0 };
+        try
+        {
+            using StringReader input = new(text);
+            using XmlReader reader = XmlReader.Create(input, settings);
+            while (reader.Read())
+            {
+                if (reader.NodeType == XmlNodeType.Element && !reader.IsEmptyElement)
+                {
+                    open.Add(reader.Name);
+                }
+                else if (reader.NodeType == XmlNodeType.EndElement && open.Count > 0)
+                {
+                    open.RemoveAt(open.Count - 1);
+                }
+            }
+        }
+        catch (XmlException)
+        {
+            // Truncated input ends in this exception; the caller parses the closed text, which reports a real fault.
+        }
+
+        return open;
     }
 
     private static int FindRoot(string text)
@@ -61,92 +116,14 @@ public static class SvgOutput
         {
             // "<svg" must be the whole element name: followed by white space, a slash or the closing bracket.
             int after = i + 4;
-            if (after >= text.Length || char.IsWhiteSpace(text[after]) || text[after] is '>' or '/') return i;
+            if (after >= text.Length || char.IsWhiteSpace(text[after]) || text[after] is '>' or '/')
+            {
+                return i;
+            }
         }
 
         return -1;
     }
 
-    private static bool TryParse(string document, out List<string> findings, out string? error)
-    {
-        findings = [];
-        error = null;
-        XmlReaderSettings settings = new()
-        {
-            DtdProcessing = DtdProcessing.Prohibit,   // no DOCTYPE, so no external entity and no entity expansion
-            XmlResolver = null,
-            MaxCharactersFromEntities = 0,
-            MaxCharactersInDocument = 256L * 1024 * 1024,
-            IgnoreComments = true,
-            IgnoreProcessingInstructions = true,
-        };
-        try
-        {
-            using StringReader text = new(document);
-            using XmlReader reader = XmlReader.Create(text, settings);
-            bool rootSeen = false;
-            while (reader.Read())
-            {
-                if (reader.NodeType != XmlNodeType.Element) continue;
-                if (!rootSeen)
-                {
-                    rootSeen = true;
-                    if (!string.Equals(reader.LocalName, "svg", StringComparison.Ordinal))
-                    {
-                        error = $"the root element is <{reader.Name}>, not <svg>.";
-                        return false;
-                    }
-
-                    if (reader.NamespaceURI.Length == 0) findings.Add("The root <svg> has no xmlns, so a browser or viewer will not draw it as SVG.");
-                    else if (!string.Equals(reader.NamespaceURI, Namespace, StringComparison.Ordinal))
-                        findings.Add($"The root <svg> is in the namespace '{reader.NamespaceURI}', not the SVG one.");
-                }
-
-                Inspect(reader, findings);
-            }
-
-            return rootSeen;
-        }
-        catch (XmlException ex)
-        {
-            error = ex.Message;
-            return false;
-        }
-    }
-
-    private static void Inspect(XmlReader reader, List<string> findings)
-    {
-        if (ActiveElements.Contains(reader.LocalName)) AddOnce(findings, $"<{reader.LocalName}> element");
-        if (string.Equals(reader.LocalName, "style", StringComparison.OrdinalIgnoreCase) && !reader.IsEmptyElement)
-        {
-            string css = reader.ReadElementContentAsString();
-            if (css.Contains("@import", StringComparison.OrdinalIgnoreCase) || css.Contains("url(http", StringComparison.OrdinalIgnoreCase)
-                || css.Contains("url(//", StringComparison.OrdinalIgnoreCase))
-                AddOnce(findings, "stylesheet that imports or fetches from outside the document");
-            return;
-        }
-
-        if (!reader.HasAttributes) return;
-        for (bool more = reader.MoveToFirstAttribute(); more; more = reader.MoveToNextAttribute())
-        {
-            string name = reader.LocalName;
-            string value = reader.Value.Trim();
-            if (name.Length > 2 && name.StartsWith("on", StringComparison.OrdinalIgnoreCase) && reader.NamespaceURI.Length == 0)
-                AddOnce(findings, $"event handler attribute '{name}'");
-            else if (string.Equals(name, "href", StringComparison.OrdinalIgnoreCase) && value.Length > 0 && !value.StartsWith('#')
-                && !value.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
-                AddOnce(findings, "href that leaves the document");
-            else if (value.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
-                AddOnce(findings, "javascript: URL");
-            else if (value.Contains("url(http", StringComparison.OrdinalIgnoreCase) || value.Contains("url(//", StringComparison.OrdinalIgnoreCase))
-                AddOnce(findings, $"'{name}' fetches from outside the document");
-        }
-
-        reader.MoveToElement();
-    }
-
-    private static void AddOnce(List<string> findings, string finding)
-    {
-        if (!findings.Contains(finding)) findings.Add(finding);
-    }
+    private static SvgExtraction Failed(string reason) => new(null, null, reason, [], false);
 }

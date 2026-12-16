@@ -86,16 +86,17 @@ public sealed class DeepEncoder : IDisposable
     /// <summary>Encodes one image.</summary>
     /// <param name="backend">Backend that runs the ops.</param>
     /// <param name="image">F32 normalised <c>[1, 3, S, S]</c> (<see cref="DeepseekOcrImagePreprocessor"/>).</param>
+    /// <param name="cancel">Checked before every transformer block of both trunks.</param>
     /// <returns>A new owned host F32 <c>[PlaceholderCount(S), OutputDim]</c> tensor, ready for <c>VisionTokenSplice</c>.</returns>
-    public unsafe Tensor Encode(IBackend backend, Tensor image)
+    public unsafe Tensor Encode(IBackend backend, Tensor image, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(image);
-        using Tensor samTokens = _sam.Encode(backend, image);
+        using Tensor samTokens = _sam.Encode(backend, image, cancel);
         int n = (int)samTokens.Shape[1];
         int g = (int)Math.Round(Math.Sqrt(n));
         int samDim = _sam.OutputChannels, clipDim = _clipConfig.Dim;
-        using Tensor clipTokens = _clip.Encode(backend, samTokens);
+        using Tensor clipTokens = _clip.Encode(backend, samTokens, cancel);
 
         // Per token: the CLIP patch row (the class token dropped) then the SAM row, as the tower concatenates them.
         using Tensor joined = new(new TensorShape(1, n, samDim + clipDim), DType.F32);

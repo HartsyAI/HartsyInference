@@ -1,10 +1,11 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
+using HartsyInference.LLM.Models.DeepseekOcr;
 using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Sampling;
-using HartsyInference.LLM.Models.DeepseekOcr;
 
 namespace HartsyInference.Engine.Services;
 
@@ -15,86 +16,121 @@ public sealed partial class TextService
     /// <summary>The reply limit the model card uses for a page of SVG; a request that does not set one gets it.</summary>
     internal const int DeepseekOcrDefaultMaxTokens = 30_000;
 
-    /// <summary>The reply limit a model takes when a request does not set one, or null when the model has no special default. Reads the folder's
+    /// <summary>True when the checkpoint folder at <paramref name="localPath"/> is an image-to-SVG model: its reply is an SVG document, rebuilt from an
+    /// allow-list, and a request that sets no token limit gets the model's own (<see cref="DeepseekOcrDefaultMaxTokens"/>). Reads the folder's
     /// <c>config.json</c> only.</summary>
-    public static int? DefaultMaxTokens(string? localPath) =>
-        !string.IsNullOrWhiteSpace(localPath) && Directory.Exists(localPath) && DeepseekOcrRuntime.Recognizes(localPath) ? DeepseekOcrDefaultMaxTokens : null;
+    public static bool ReturnsSvg(string? localPath) =>
+        !string.IsNullOrWhiteSpace(localPath) && Directory.Exists(localPath) && DeepseekOcrRuntime.IsUnlimitedSvg(localPath);
+
+    /// <summary>Refuses, before anything is loaded, a request the image-to-SVG model cannot honour: the model reads one image and answers one fixed prompt, so
+    /// a request that asks for more is refused by name rather than answered as if it had not.</summary>
+    /// <exception cref="HartsyInferenceException">The folder is a DeepSeek-OCR checkpoint but not Unlimited-SVG.</exception>
+    /// <exception cref="NotSupportedException">The request carries something the model does not use.</exception>
+    internal static void RefuseUnsupportedBeforeLoad(ModelSpec spec, TextRequest request)
+    {
+        string? path = spec.LocalPath;
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path) || !DeepseekOcrRuntime.Recognizes(path))
+            return;
+        if (!DeepseekOcrRuntime.IsUnlimitedSvg(path))
+            throw new HartsyInferenceException($"'{path}' is a DeepSeek-OCR checkpoint but not Unlimited-SVG; only Unlimited-SVG is served, with its image-to-SVG prompt.");
+        RefuseUnsupportedSvgRequest(request);
+    }
+
+    /// <summary>The request checks of <see cref="RefuseUnsupportedBeforeLoad"/>, apart from the model's folder.</summary>
+    internal static void RefuseUnsupportedSvgRequest(TextRequest request)
+    {
+        const string Model = "Unlimited-SVG";
+        if (request.SystemPrompt is { Length: > 0 })
+            throw new NotSupportedException($"{Model} takes no system prompt: it answers one fixed prompt about the image.");
+        if (request.Tools is { Count: > 0 } || request.ForceToolId is not null)
+            throw new NotSupportedException($"{Model} takes no tools.");
+        if (request.RawTokenIds is not null)
+            throw new NotSupportedException($"{Model} takes no pre-tokenized prompt.");
+        if (request.ForcedTokenIds is not null || request.ReturnTokenScores)
+            throw new NotSupportedException($"Teacher forcing and token scores are not served for {Model}.");
+        if (request.StopSequences is { Count: > 0 })
+            throw new NotSupportedException($"{Model} takes no stop strings: its reply ends with the document.");
+        if (request.MinP is not null || request.RepetitionPenalty is not null || request.PresencePenalty is not null
+            || request.FrequencyPenalty is not null || request.PenaltyLastN is not null)
+            throw new NotSupportedException($"{Model} decodes greedily or with temperature, top-p and top-k only: min_p and the repetition, presence and frequency penalties are not used.");
+        if (request.Messages.Count != 1 || request.Messages[0].Role != TextRole.User)
+            throw new NotSupportedException($"{Model} takes one user message holding one image: no system message, history or earlier turns.");
+        TextMessage message = request.Messages[0];
+        if (message.Video is not null || message.VideoFrames is { Count: > 0 })
+            throw new NotSupportedException($"{Model} takes an image, not a video.");
+        if (message.Images is not { Count: > 0 })
+            throw new NotSupportedException($"{Model} turns an image into SVG: attach an image to the user message.");
+        if (message.Images.Count > 1)
+            throw new NotSupportedException($"{Model} reads one image per request; this request has {message.Images.Count}.");
+        if (!string.IsNullOrWhiteSpace(message.Content))
+            throw new NotSupportedException($"{Model} answers one fixed prompt ('{DeepseekOcrRuntime.Prompt}') and uses no message text: send the image alone.");
+    }
 
     /// <summary>Loads a DeepSeek-OCR-family checkpoint folder onto <paramref name="slot"/>. Caller has already unloaded what the slot held.</summary>
     private void LoadDeepseekOcr(TextDeviceSlot slot, string deviceKey, string path, TextRequest request)
     {
-        if (slot.ExtraStageBackends is not null)
-            DisposeStageBackends(slot);
-        string buildSelector = string.IsNullOrWhiteSpace(request.Device) ? PrimaryDeviceKey() : request.Device.Trim().ToLowerInvariant();
-        string[] shardDevices = ResolveShardDevices(deviceKey);
-        if (shardDevices.Length >= 2)
-        {
-            Logs.Warning($"[TextService] '{deviceKey}' requests a {shardDevices.Length}-way split, but Unlimited-SVG loads on one device. "
-                + $"Loading on '{shardDevices[0]}' only; the rest of the device list is ignored.");
-            deviceKey = shardDevices[0];
-            buildSelector = shardDevices[0];
-        }
-
-        IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
-        ApplyCacheWeightCastsOverride(slot, request, [backend]);
+        IBackend backend = BackendForSingleDeviceLoad(slot, ref deviceKey, request, "Unlimited-SVG");
+        // The CPU keeps every projection as F32, twice the BF16 shards; the model is 6.7 GB on disk.
+        if (backend is Core.Backends.Cpu.CpuBackend)
+            EnsureRamHeadroomForWidenedShardsOnCpu(path, ReadAvailableMemoryKb(), "Unlimited-SVG", widen: 2, "Use a GPU device.");
         try
         {
             slot.DeepseekOcr = DeepseekOcrRuntime.Load(path, backend);
         }
         catch
         {
-            // A preload that ran out of memory part-way leaves weights resident in the backend's cache; with slot.DeepseekOcr unset the next
-            // UnloadSlot would skip the device cleanup.
-            try { backend.FreeAllDeviceMemory(); }
-            catch (Exception freeError) { Logs.Warning($"[TextService] Freeing device memory after a failed Unlimited-SVG load failed: {freeError.Message}"); }
+            FreeAfterFailedLoad(backend, "Unlimited-SVG");
             throw;
         }
 
-        slot.Scheduler = null;
-        slot.PlannedPlacement = null;
-        slot.PlacementRequested = null;
-        slot.PreloadRedundantWeightSplitsApplied = null;
-        slot.LoadedPath = path;
+        MarkSingleDeviceModelLoaded(slot, path);
         Logs.Info($"[TextService] Loaded Unlimited-SVG '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' (vision tower and decoder) on {deviceKey}.");
     }
 
-    /// <summary>Reads the last user message's image and writes its SVG. The reply's text is the first well-formed SVG document in what the model wrote;
-    /// when there is none (the reply stopped at its token limit, or is not XML) the raw text is returned with the reason logged, so nothing is lost.</summary>
+    /// <summary>Reads the request's image and writes its SVG. The reply is rebuilt from the model's text by <see cref="SvgOutput"/>: only allow-listed elements
+    /// and attributes remain, and what was removed is returned beside the reply as written. A reply that stopped at its token limit is closed when that gives
+    /// a well-formed document; one that cannot be used raises <see cref="UnusableReplyException"/> carrying the reply. Streamed and one-shot requests return
+    /// the same text: the cleaned document comes once, at the end, with progress statuses before it.</summary>
     private static GenOutcome RunDeepseekOcr(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
-        RequireNoStopStrings(request, "Unlimited-SVG");
-        if (request.ForcedTokenIds is not null || request.ReturnTokenScores)
-            throw new HartsyInferenceException("Teacher forcing and token scores are not served for Unlimited-SVG.");
-        IReadOnlyList<ImageData> images = LastUserMedia(request)?.Images ?? [];
-        if (images.Count == 0)
-            throw new HartsyInferenceException("Unlimited-SVG turns an image into SVG: attach an image (CLI: --image) to the user message.");
-        if (images.Count > 1 && slot.LoggedSettingMismatches.Add("DeepseekOcrImages"))
-            Logs.Info("[TextService] Unlimited-SVG reads one image per request; the last one is used.");
-        if (!string.IsNullOrWhiteSpace(LastUserText(request)) && slot.LoggedSettingMismatches.Add("DeepseekOcrPrompt"))
-            Logs.Info($"[TextService] Unlimited-SVG answers one fixed prompt ('{DeepseekOcrRuntime.Prompt}'); the message text is not used.");
+        RefuseUnsupportedSvgRequest(request);
+        ImageData image = request.Messages[0].Images![0];
+        int maxTokens = request.HasMaxTokens ? request.MaxTokens : DeepseekOcrDefaultMaxTokens;
         // Greedy, as the model card decodes it, unless the caller asks for a temperature.
         SamplingOptions sampling = request.Temperature is > 0
             ? SamplingOptions.Default with { Temperature = (float)request.Temperature.Value, TopP = (float)(request.TopP ?? 1.0), TopK = Math.Max(0, request.TopK ?? 0), Seed = request.Seed >= 0 ? (ulong)request.Seed : 0UL }
             : SamplingOptions.GreedyPreset;
-        DeepseekOcrGeneration run = slot.DeepseekOcr!.Generate(images[^1], request.MaxTokens, sampling,
-            sink is null ? null : delta => sink(new TextChunk { Kind = TextChunkKind.Chunk, Text = delta }),
-            tokens => Logs.Info($"[TextService] Unlimited-SVG: {tokens} reply tokens so far."), cancel);
-        SvgExtraction svg = SvgOutput.Extract(run.Reply.Text);
-        string text = run.Reply.Text;
-        if (svg.IsValid)
-        {
-            text = svg.Svg!;
-            foreach (string finding in svg.Findings)
-                Logs.Warning($"[TextService] The SVG holds a {finding}; it is returned as written and nothing in it was run or fetched.");
-        }
-        else
-        {
-            Logs.Warning($"[TextService] Unlimited-SVG's reply is not a usable SVG document: {svg.Failure}");
-        }
-
+        DeepseekOcrGeneration run = slot.DeepseekOcr!.Generate(image, maxTokens, sampling, onDelta: null,
+            tokens =>
+            {
+                Logs.Info($"[TextService] Unlimited-SVG: {tokens} reply tokens so far.");
+                sink?.Invoke(new TextChunk { Kind = TextChunkKind.Status, Status = new TextStatus("generating") });
+            }, cancel);
+        bool reachedLimit = !run.Reply.StoppedOnToken;
+        (SvgExtraction svg, StopReason stop) = FinishSvgReply(run.Reply.Text, reachedLimit, maxTokens, run.Reply.Tokens);
         Logs.Info($"[TextService] Unlimited-SVG: {run.Reply.PromptTokens} prompt tokens, {run.Reply.Tokens} reply tokens in {run.TotalSeconds:F1} s "
-            + $"(tower {run.TowerSeconds:F1} s).");
-        return new GenOutcome(text, run.Reply.StoppedOnToken && svg.IsValid ? StopReason.Stop : StopReason.Length, run.Reply.PromptTokens, run.Reply.Tokens,
-            PrefillMilliseconds: run.Reply.PrefillMilliseconds + run.TowerSeconds * 1000, DecodeMilliseconds: run.Reply.DecodeMilliseconds);
+            + $"(tower {run.TowerSeconds:F1} s), {(reachedLimit ? "stopped at the token limit" : "ended on its own")}.");
+        foreach (string note in svg.Removed)
+            Logs.Warning($"[TextService] Unlimited-SVG's document was changed before it was returned: {note}.");
+        sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = svg.Svg });
+        return new GenOutcome(svg.Svg!, stop, run.Reply.PromptTokens, run.Reply.Tokens,
+            PrefillMilliseconds: run.Reply.PrefillMilliseconds + run.TowerSeconds * 1000, DecodeMilliseconds: run.Reply.DecodeMilliseconds,
+            RawText: svg.Raw, Removed: svg.Removed);
+    }
+
+    /// <summary>Turns the model's reply into its SVG document and the reason the generation stopped. <see cref="StopReason.Length"/> only when the token limit
+    /// was reached; a reply the limit cut is closed when that gives a well-formed document.</summary>
+    /// <exception cref="UnusableReplyException">The reply holds no document that can be used: after a normal end it is not well-formed (a fault of the
+    /// model's, not a length one), and after the limit it cannot be closed.</exception>
+    internal static (SvgExtraction Svg, StopReason Stop) FinishSvgReply(string reply, bool reachedLimit, int maxTokens, int completionTokens)
+    {
+        StopReason stop = reachedLimit ? StopReason.Length : StopReason.Stop;
+        SvgExtraction svg = SvgOutput.Extract(reply, stoppedAtLimit: reachedLimit);
+        if (svg.IsValid)
+            return (svg, stop);
+        string reason = reachedLimit
+            ? $"The reply reached the {maxTokens}-token limit and holds no SVG document that can be closed: {svg.Failure}"
+            : $"The model ended its reply but it holds no usable SVG document: {svg.Failure}";
+        throw new UnusableReplyException(reason, reply, stop, completionTokens);
     }
 }

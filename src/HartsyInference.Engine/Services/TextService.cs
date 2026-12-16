@@ -383,6 +383,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 CachedPromptTokens = outcome.CachedPromptTokens,
                 Reasoning = outcome.Reasoning,
                 TokenScores = outcome.TokenScores,
+                RawText = outcome.RawText,
+                Removed = outcome.Removed,
             };
         }
         catch (OperationCanceledException)
@@ -405,7 +407,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 GenOutcome outcome = await RunAsync(spec, request, sink, token).ConfigureAwait(false);
                 return
                 [
-                    new TextChunk { Kind = TextChunkKind.Result, Text = outcome.Text },
+                    new TextChunk { Kind = TextChunkKind.Result, Text = outcome.Text, RawText = outcome.RawText, Removed = outcome.Removed },
                     new TextChunk { Kind = TextChunkKind.StopReason, Stop = outcome.Stop },
                     new TextChunk { Kind = TextChunkKind.Usage, Usage = outcome.Usage },
                 ];
@@ -455,6 +457,8 @@ public sealed partial class TextService : ITextService, IDisposable
         ReplyBudget.RequirePositive(request.MaxTokens);
         ValidateForcedTool(request);
         ValidatePenalties(request);
+        // Before the slot lock and the load: a request the image-to-SVG model cannot honour is refused without reading its weights.
+        RefuseUnsupportedBeforeLoad(spec, request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
         request = request with { TenantId = TenantContext.Resolve(request.TenantId) };
         long diagnosticId = _engine.StartDiagnostics();
@@ -3522,7 +3526,8 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The outcome of one generation: full text, stop reason, token counts, and the tool call a stream filter completed (null without one).</summary>
     internal readonly record struct GenOutcome(string Text, StopReason Stop, int PromptTokens, int CompletionTokens, IReadOnlyList<NativeToolCall>? ToolCalls = null,
-        double PrefillMilliseconds = 0, double DecodeMilliseconds = 0, string Reasoning = "", IReadOnlyList<TokenLogProb>? TokenScores = null)
+        double PrefillMilliseconds = 0, double DecodeMilliseconds = 0, string Reasoning = "", IReadOnlyList<TokenLogProb>? TokenScores = null,
+        string? RawText = null, IReadOnlyList<string>? Removed = null)
     {
         /// <summary>The last tool call the generation completed, or null.</summary>
         public NativeToolCall? ToolCall => ToolCalls is { Count: > 0 } calls ? calls[^1] : null;

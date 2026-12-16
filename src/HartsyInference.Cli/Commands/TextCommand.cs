@@ -40,7 +40,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Maximum new tokens to generate.</summary>
         [CommandOption("--max-tokens")]
-        [Description("Maximum number of tokens to generate (default 256; the model's own default for an image-to-SVG model, 30000).")]
+        [Description("Maximum number of tokens to generate (default 256; a model whose replies are long by nature, such as an image-to-SVG one, uses its own default when this is not given).")]
         public int? MaxTokens { get; init; }
 
         /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>

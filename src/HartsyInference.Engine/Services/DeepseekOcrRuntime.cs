@@ -47,15 +47,21 @@ internal sealed class DeepseekOcrRuntime : IDisposable
     /// <summary>The id of the <c>&lt;image&gt;</c> placeholder.</summary>
     public int ImageTokenId { get; }
 
-    /// <summary>True when <paramref name="folder"/> holds a DeepSeek-OCR-family <c>config.json</c> the loader reads.</summary>
-    internal static bool Recognizes(string folder)
+    /// <summary>True when <paramref name="folder"/> holds a DeepSeek-OCR-family <c>config.json</c>, whatever head it lists.</summary>
+    internal static bool Recognizes(string folder) => ConfigIs(folder, DeepseekOcrConfig.Matches);
+
+    /// <summary>True when <paramref name="folder"/> holds the Unlimited-SVG head (<c>UnlimitedSVGForCausalLM</c>). The runtime serves only that one: a
+    /// plain DeepSeek-OCR checkpoint is another task, and the SVG prompt would give it a wrong answer without a word.</summary>
+    internal static bool IsUnlimitedSvg(string folder) => ConfigIs(folder, DeepseekOcrConfig.IsUnlimitedSvg);
+
+    private static bool ConfigIs(string folder, Func<JsonElement, bool> test)
     {
         try
         {
             string config = Path.Combine(folder, "config.json");
             if (!File.Exists(config)) return false;
             using JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(config));
-            return DeepseekOcrConfig.Matches(doc.RootElement);
+            return test(doc.RootElement);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -68,7 +74,10 @@ internal sealed class DeepseekOcrRuntime : IDisposable
     {
         DeepseekOcrConfig config;
         using (JsonDocument doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(folder, "config.json"))))
+        {
+            RequireUnlimitedSvg(doc.RootElement, folder);
             config = DeepseekOcrConfig.FromHuggingFace(doc.RootElement);
+        }
         string tokenizerPath = Path.Combine(folder, "tokenizer.json");
         if (!File.Exists(tokenizerPath))
             throw new HartsyInferenceException($"'{folder}' has no tokenizer.json.");
@@ -102,6 +111,15 @@ internal sealed class DeepseekOcrRuntime : IDisposable
         }
     }
 
+    /// <summary>Refuses a DeepSeek-OCR folder that is not Unlimited-SVG.</summary>
+    /// <exception cref="HartsyInferenceException">The config does not list <see cref="DeepseekOcrConfig.UnlimitedSvgArchitectureName"/>.</exception>
+    internal static void RequireUnlimitedSvg(JsonElement config, string folder)
+    {
+        if (!DeepseekOcrConfig.IsUnlimitedSvg(config))
+            throw new HartsyInferenceException($"'{folder}' is a DeepSeek-OCR checkpoint but not Unlimited-SVG: its config lists no "
+                + $"{DeepseekOcrConfig.UnlimitedSvgArchitectureName} architecture. Only Unlimited-SVG is served here, because every request is answered with its image-to-SVG prompt.");
+    }
+
     /// <summary>Reads <paramref name="image"/> and writes its SVG text. The reply is the model's raw text; <see cref="LLM.OutputParsing.SvgOutput"/> finds the document in it.</summary>
     /// <param name="maxTokens">Reply token limit (the model card allows up to 30,000).</param>
     /// <param name="sampling">Greedy unless the caller asked for a temperature.</param>
@@ -111,14 +129,25 @@ internal sealed class DeepseekOcrRuntime : IDisposable
         Action<int>? progress, CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancel.ThrowIfCancellationRequested();
         long started = Stopwatch.GetTimestamp();
         byte[] rgb = FlattenOnWhite(image);
         using Tensor pixels = DeepseekOcrImagePreprocessor.Preprocess(rgb, image.Width, image.Height, ImageSize);
-        using Tensor features = Tower.Encode(_backend, pixels);
-        // The tower's device copies go before the decoder's arrive: on a card another program shares, the two never have to fit together. (The
-        // first request meets the tower with the decoder not yet resident; a later one uploads the tower beside it.)
-        _backend.FreeWeights(Tower.EnumerateWeights());
-        _backend.FreeActivations();
+        Tensor features;
+        try
+        {
+            features = Tower.Encode(_backend, pixels, cancel);
+        }
+        finally
+        {
+            // The tower's device copies go before the decoder's arrive, on every exit, a cancelled or failed encode included: on a card another program
+            // shares, the two never have to fit together. (The first request meets the tower with the decoder not yet resident; a later one uploads the
+            // tower beside it, which is why a second request is measured on a 12 GB card.)
+            _backend.FreeWeights(Tower.EnumerateWeights());
+            _backend.FreeActivations();
+        }
+
+        using Tensor featureRows = features;
         if (!_decoderResident)
         {
             // Resident up front: without it a device backend uploads each weight on the op that first reads it.
@@ -128,9 +157,9 @@ internal sealed class DeepseekOcrRuntime : IDisposable
 
         double towerSeconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
         cancel.ThrowIfCancellationRequested();
-        int[] promptIds = DeepseekOcrPrompt.Build(Tokenizer, Prompt, ImageTokenId, (int)features.Shape[0]);
+        int[] promptIds = DeepseekOcrPrompt.Build(Tokenizer, Prompt, ImageTokenId, (int)featureRows.Shape[0]);
         SplicedPromptGenerator generator = new(Decoder.Model, Tokenizer, _backend);
-        VisionGeneration reply = generator.Generate(promptIds, ImageTokenId, [features], SamplerChain.FromOptions(sampling),
+        VisionGeneration reply = generator.Generate(promptIds, ImageTokenId, [featureRows], SamplerChain.FromOptions(sampling),
             new SplicedPromptOptions(maxTokens, ProgressEvery: 1000), onDelta, progress, cancel);
         return new DeepseekOcrGeneration(reply, towerSeconds, Stopwatch.GetElapsedTime(started).TotalSeconds);
     }
