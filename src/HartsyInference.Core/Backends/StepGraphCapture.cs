@@ -71,7 +71,8 @@ public static class StepGraphCapture
         return graph;
     }
 
-    /// <summary>Records one failed capture for <paramref name="owner"/>; logs once when the budget runs out. True once the owner should stop capturing.</summary>
+    /// <summary>Records one failed capture for <paramref name="owner"/>; logs once when the budget runs out. True once the owner should stop
+    /// capturing.</summary>
     public static bool RecordFailure(StepGraphFailureBudget budget, string owner)
     {
         if (!budget.RecordFailure()) return false;

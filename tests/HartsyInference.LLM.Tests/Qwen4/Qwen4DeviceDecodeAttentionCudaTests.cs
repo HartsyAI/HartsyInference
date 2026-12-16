@@ -14,6 +14,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// Tolerance, fixed before the run: every output within 2e-5 of the largest magnitude (F32 attention, split partials merged in another
 /// grouping). Skipped when CUDA is absent.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class Qwen4DeviceDecodeAttentionCudaTests
 {
     private const int Heads = 16, KvHeads = 2, HeadDim = 256, Capacity = 2560;

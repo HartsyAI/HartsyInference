@@ -79,7 +79,7 @@ internal static unsafe class GpuTransferHelper
                 }
                 entry.Key.ClearGpuBinding(Key);
                 CachedPointers.Remove(entry.Value.Buffer);
-                if (!IsArenaPtr(this, entry.Value.Buffer))
+                if (!IsArenaPtr(this, entry.Value.Buffer) && !GraphAllocations.Contains(entry.Value.Buffer))
                 {
                     CudaMemory.FreeAsync(entry.Value.Buffer, StreamHandle);
                 }
@@ -1290,6 +1290,9 @@ internal static unsafe class GpuTransferHelper
         return false;
     }
 
+    /// <summary>Test seam: when set, <see cref="BeginGraphArena"/> behaves as if the arena allocation ran out of memory (returns 0).</summary>
+    internal static bool ArenaRefusedForTests { get; set; }
+
     /// <summary>Allocates a fresh per-capture arena and activates it. Call immediately before a decode-step graph capture; pair with <see cref="EndGraphArena"/>, and release via <see cref="FreeGraphArena"/> when the captured graph is disposed. Returns the arena base (0 = allocation failed, arena disabled for this capture).</summary>
     public static ulong BeginGraphArena()
     {
@@ -1297,6 +1300,8 @@ internal static unsafe class GpuTransferHelper
         long mb = EngineKnobs.GraphArenaMb.Value;
         nuint cap = (nuint)(mb << 20);
         ulong basePtr;
+        // A driver that pages instead of refusing (WDDM) cannot run the arena out of memory, so tests refuse it here.
+        if (ArenaRefusedForTests) return 0;
         try { basePtr = CudaMemory.Allocate(cap); }
         // VRAM-tight (e.g. gemma2 non-low-vram edge): run without arena. OutOfVramException is the typed
         // exhaustion CudaMemory now raises; CudaException still covers the non-capacity driver failures.
@@ -1526,10 +1531,18 @@ internal static unsafe class GpuTransferHelper
     {
         if (s.SidecarCache.Remove(tensor, out (ulong xq, ulong xd, ulong xs, int k) sc))
         {
-            if (!IsArenaPtr(s, sc.xq)) CudaMemory.FreeAsync(sc.xq, s.StreamHandle, s);
-            if (!IsArenaPtr(s, sc.xd)) CudaMemory.FreeAsync(sc.xd, s.StreamHandle, s);
-            if (!IsArenaPtr(s, sc.xs)) CudaMemory.FreeAsync(sc.xs, s.StreamHandle, s);
+            FreeSidecarBuffer(s, sc.xq);
+            FreeSidecarBuffer(s, sc.xd);
+            FreeSidecarBuffer(s, sc.xs);
         }
+    }
+
+    /// <summary>Frees one sidecar buffer unless something else frees it: an arena (as a whole), or a live graph (its own memory goes when the
+    /// graph does). A free during a capture is recorded into the graph, which then no longer owns the buffer.</summary>
+    private static void FreeSidecarBuffer(State s, ulong buffer)
+    {
+        if (IsArenaPtr(s, buffer) || s.GraphAllocations.Contains(buffer)) return;
+        CudaMemory.FreeAsync(buffer, s.StreamHandle, s);
     }
 
     /// <summary>Binds an op's output buffer to its tensor so the next op reads it on the device.</summary>

@@ -649,8 +649,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 }
                 catch (Exception captureEx) when (StepGraphCapture.IsDeviceOutOfMemory(captureEx))
                 {
-                    // The capture's own memory did not fit (its arena, instantiation or launch): the sequence decodes eagerly, which
-                    // reuses the pool's blocks, and the next captures wait a back-off. Not a refusal, so the budget is not charged.
+                    // The capture's own memory did not fit (an allocation while capturing, or its instantiation): the sequence decodes
+                    // eagerly, which reuses the pool's blocks, and the next captures wait a back-off. Not a refusal, so the budget is not
+                    // charged. An out-of-memory at the session's first launch or a replay still fails the request, as before.
                     int steps = _captureBudget.RecordOutOfMemory();
                     Logs.Warning($"DynamicBatchScheduler: CUDA-graph capture ran out of device memory ({captureEx.Message}); this request "
                         + $"decodes eagerly and the next {steps} graph-eligible requests do too.");
