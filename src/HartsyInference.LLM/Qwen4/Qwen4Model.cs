@@ -872,6 +872,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         float[] hidden = new float[checked(ids.Length * _d)];
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
         Task? second = null;
+        // Wall time each stage works and the first stage waits for the second, for the log line after the passes.
+        long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             for (int at = 0; at < ids.Length; at += size)
@@ -881,6 +883,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 st.Ids.AddRange(part);
                 int[] all = st.Ids.ToArray();
                 float[] handoff;
+                long firstBegan = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
                     Tensor x;
@@ -893,9 +896,13 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     ReleaseRopeTables(head);
                 }
                 // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
+                long waitBegan = System.Diagnostics.Stopwatch.GetTimestamp();
+                firstTicks += waitBegan - firstBegan;
                 second?.GetAwaiter().GetResult();
+                waitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitBegan;
                 second = Task.Run(() =>
                 {
+                    long secondBegan = System.Diagnostics.Stopwatch.GetTimestamp();
                     try
                     {
                         Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
@@ -909,11 +916,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     finally
                     {
                         ReleaseRopeTables(tail);
+                        Interlocked.Add(ref secondTicks, System.Diagnostics.Stopwatch.GetTimestamp() - secondBegan);
                     }
                 });
                 PipelinedPasses++;
             }
             second?.GetAwaiter().GetResult();
+            double ms = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            Logs.Info($"Qwen4 pipelined prefill: {ids.Length} rows in passes of {size}, {(System.Diagnostics.Stopwatch.GetTimestamp() - began) * ms:F0} ms; "
+                + $"stage 1 worked {firstTicks * ms:F0} ms and waited {waitTicks * ms:F0} ms for stage 2, stage 2 worked {Interlocked.Read(ref secondTicks) * ms:F0} ms.");
             return hidden;
         }
         catch
@@ -1020,12 +1031,19 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int to = -1, bool pleDone = false)
     {
         if (to < 0) to = _cfg.NumLayers;
+        // Under the profiler, each stage's run of layers is one more scope (qwen4.stage0, qwen4.stage1, ...), so a split reads per stage.
+        StageProfiler.Scope stageScope = default;
         try
         {
             for (int i = from; i < to; i++)
             {
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
+                if (StageProfiler.Enabled && (i == from || boundary))
+                {
+                    stageScope.Dispose();
+                    stageScope = StageProfiler.Begin(be, StageName, "stage" + StageIndexOf(i));
+                }
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
                 if (ple is not null && _ngramDeviceStep)
                 {
@@ -1085,6 +1103,19 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             x.Dispose();
             throw;
         }
+        finally
+        {
+            stageScope.Dispose();
+        }
+    }
+
+    /// <summary>The placement stage layer <paramref name="layer"/> runs on: how many times the backend changes before it.</summary>
+    private int StageIndexOf(int layer)
+    {
+        int stage = 0;
+        for (int i = 1; i <= layer; i++)
+            if (!ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) stage++;
+        return stage;
     }
 
     /// <summary>Axis-major positions of <paramref name="count"/> text rows from <paramref name="first"/>: the same index on all three axes.</summary>
