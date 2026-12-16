@@ -38,4 +38,17 @@ public sealed class CohereTranscribeCatalogTests
             CohereAsrPipeline.ModelFiles(CohereAsrPipeline.FullRepo).Single(f => f.Name == "model.safetensors").Sha256,
             CohereAsrPipeline.ModelFiles(CohereAsrPipeline.NanoRepo).Single(f => f.Name == "model.safetensors").Sha256);
     }
+
+    [Fact]
+    public void TheCatalogAssetsAndThePrefetch_UseTheSameCommitAndDigestAsTheLoadPath()
+    {
+        foreach ((string id, string repo) in new[] { ("coheretranscribe", CohereAsrPipeline.FullRepo), ("coheretranscribenano", CohereAsrPipeline.NanoRepo) })
+        {
+            HartsyInference.Engine.ModelAsset asset = HartsyInference.Engine.Registry.ModelCatalog.All.Single(c => c.Id == id).Assets.Single();
+            Assert.Equal(repo, asset.Repo);
+            Assert.Equal(CohereAsrPipeline.Revision(repo), asset.Revision);
+            Assert.Equal(CohereAsrPipeline.ModelFiles(repo).Single(f => f.Name == "model.safetensors").Sha256, asset.Sha256);
+            Assert.Equal(CohereAsrPipeline.Revision(repo), SttCatalog.Resolve(id).ResolveRevision!(""));
+        }
+    }
 }

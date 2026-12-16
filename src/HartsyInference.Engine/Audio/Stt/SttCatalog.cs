@@ -111,6 +111,11 @@ internal static class SttCatalog
             string repo = forcedRepo ?? ResolveCohereRepo(variant);
             return Task.FromResult<IReadOnlyList<AudioModelFile>>(CohereAsrPipeline.IsPinned(repo) ? CohereAsrPipeline.ModelFiles(repo) : []);
         },
+        ResolveRevision = variant =>
+        {
+            string repo = forcedRepo ?? ResolveCohereRepo(variant);
+            return CohereAsrPipeline.IsPinned(repo) ? CohereAsrPipeline.Revision(repo) : null;
+        },
         LoadAsync = async (repo, cancel) =>
         {
             CohereAsrPipeline pipeline = Directory.Exists(repo)

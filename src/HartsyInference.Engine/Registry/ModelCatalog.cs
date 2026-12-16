@@ -2241,7 +2241,7 @@ public static class ModelCatalog
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
-                    new() { Repo = "CohereLabs/cohere-transcribe-2.0", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe", Role = "encoder-decoder", Sha256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30" },
+                    new() { Repo = "CohereLabs/cohere-transcribe-2.0", Revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe", Role = "encoder-decoder", Sha256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30" },
                 },
             },
             new CatalogEntry
@@ -2251,7 +2251,7 @@ public static class ModelCatalog
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
-                    new() { Repo = "CohereLabs/cohere-transcribe-2.0-nano", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe/nano", Role = "encoder-decoder (nano)", Sha256 = "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14" },
+                    new() { Repo = "CohereLabs/cohere-transcribe-2.0-nano", Revision = "d99838e261282b5198596c33d7a106ca66230ff0", RepoPath = "model.safetensors", TargetSubdir = "Audio/CohereTranscribe/nano", Role = "encoder-decoder (nano)", Sha256 = "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14" },
                 },
             },
             new CatalogEntry
