@@ -21,6 +21,20 @@ internal static class DeviceProbe
         return null;
     }
 
+    /// <summary>Why a check of an sm_80 kernel module cannot run here, or null when it can: no CUDA device, a device below SM 8.0 (the
+    /// module is skipped there by design), or a PTX file missing from the build. A module that is present on an SM 8.0 card must load, so the
+    /// test asserts its route rather than skipping on a load failure.</summary>
+    public static string? CudaSm80KernelSkipReason(params string[] ptxFiles)
+    {
+        if (CudaSkipReason(1) is { } noDevice) return noDevice;
+        if (CudaTopology.ProbeDevice(0) is { } device && device.CcMajor < 8)
+            return $"SKIPPED: SM {device.CcMajor}.{device.CcMinor} is below 8.0, where these kernels are not loaded by design.";
+        string ptx = CudaPtxDirectory.Resolve();
+        foreach (string file in ptxFiles)
+            if (!File.Exists(Path.Combine(ptx, file))) return $"SKIPPED: {file} is not in {ptx}.";
+        return null;
+    }
+
     private static class Cached
     {
         public static readonly string? CudaFailure = ProbeCuda();
