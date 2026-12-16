@@ -96,15 +96,24 @@ internal sealed class Trellis2FlowCore : IDisposable
     /// <paramref name="residuals"/> are token rows <c>[1, N, C]</c> added to the tokens before the block of their index (a point-conditioned flow's adapters; the count must match the flow's); the caller keeps them.</summary>
     internal Tensor RunBlocks(IBackend backend, Tensor h, Tensor sharedMod, Tensor cond, Tensor? proj, Trellis2RopeTable rope, IReadOnlyList<Tensor>? residuals = null)
     {
-        // The flow's point branch has exactly this many adapters, and each must fit the tokens: a short or misshapen list would otherwise run without a residual.
-        int expected = _config.PointConditioning?.ResidualBlocks ?? 0;
-        int given = residuals?.Count ?? 0;
-        if (given != expected)
-            throw new ArgumentException($"The flow takes {expected} residual(s) (one per point adapter); got {given}.", nameof(residuals));
-        for (int r = 0; r < given; r++)
+        // h is consumed from the call on, a refused call included.
+        try
         {
-            if (!residuals![r].Shape.Equals(h.Shape))
-                throw new ArgumentException($"Residual {r} is {residuals[r].Shape}; the tokens are {h.Shape}.", nameof(residuals));
+            // The flow's point branch has exactly this many adapters, and each must fit the tokens: a short or misshapen list would otherwise run without a residual.
+            int expected = _config.PointConditioning?.ResidualBlocks ?? 0;
+            int given = residuals?.Count ?? 0;
+            if (given != expected)
+                throw new ArgumentException($"The flow takes {expected} residual(s) (one per point adapter); got {given}.", nameof(residuals));
+            for (int r = 0; r < given; r++)
+            {
+                if (!residuals![r].Shape.Equals(h.Shape))
+                    throw new ArgumentException($"Residual {r} is {residuals[r].Shape}; the tokens are {h.Shape}.", nameof(residuals));
+            }
+        }
+        catch
+        {
+            h.Dispose();
+            throw;
         }
 
         Tensor x = h;

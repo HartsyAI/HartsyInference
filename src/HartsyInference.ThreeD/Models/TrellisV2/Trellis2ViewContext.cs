@@ -3,9 +3,10 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
 /// <summary>
-/// The multi-view cross-attention context of a point-conditioned flow (Grog3D's) (<c>ViewCameraEmbedding</c> and <c>pack_view_context</c>): the DINOv3 tokens of every view, each view's tokens offset by an embedding of its
-/// VGGT-Omega camera token (<c>Linear, GELU(tanh), Linear</c>) and packed one view after the other without padding. A view whose tokens are all zero is the null condition of
+/// The multi-view cross-attention context of a point-conditioned flow (upstream's <c>ViewCameraEmbedding</c> and <c>pack_view_context</c>): the DINOv3 tokens of every view, each view's tokens offset by an embedding of its
+/// camera token (<c>Linear, GELU(tanh), Linear</c>) and packed one view after the other without padding. A view whose tokens are all zero is the null condition of
 /// classifier-free guidance and gets no offset. The weights are borrowed from <see cref="Trellis2FlowWeights"/>, which must outlive this object.
+/// <para>Non-commercial: Grog3D, whose point-conditioned flow this is, is released under the FAIR Noncommercial Research License; a flow built on this type is for research use, not for a hosted service.</para>
 /// </summary>
 public sealed class Trellis2ViewContext
 {

@@ -40,7 +40,7 @@ public sealed class Trellis2SlatFlow : IDisposable
     public Tensor Forward(IBackend backend, Tensor x, int[] coords, float tModel, Tensor cond, Tensor? proj) => Forward(backend, x, coords, tModel, cond, proj, null);
 
     /// <summary>As above, with <paramref name="residuals"/> (<c>[1, N, ModelChannels]</c> each, in the order of <paramref name="coords"/>) added to the tokens before the blocks of
-    /// their index: Grog3D's point adapters, which depend on the scene and not on the step, so a sampler computes them once.</summary>
+    /// their index: a point-conditioned flow's adapters, which depend on the scene and not on the step, so a sampler computes them once.</summary>
     public Tensor Forward(IBackend backend, Tensor x, int[] coords, float tModel, Tensor cond, Tensor? proj, IReadOnlyList<Tensor>? residuals)
     {
         ArgumentNullException.ThrowIfNull(backend);

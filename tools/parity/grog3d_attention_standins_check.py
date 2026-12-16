@@ -1,5 +1,7 @@
 """Shows that the float32 stand-ins `grog3d_flow_reference.py` uses for flash_attn and xformers give the result of torch's own attention.
 
+Licence: Grog3D (code and weights) is released for non-commercial research only (FAIR Noncommercial Research License). This script is a research tool for checking the engine against it; nothing it produces is for a hosted service.
+
   python -I grog3d_attention_standins_check.py
 
 For random packed sequences (several lengths, self and cross attention, 2 to 12 heads, head widths 8 to 64) it compares, in float32 and in float64, the stand-in

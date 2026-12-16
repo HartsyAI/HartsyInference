@@ -1,7 +1,8 @@
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
-/// <summary>What a multi-view, point-conditioned TRELLIS.2 flow adds to the transformer (Grog3D's <c>grog3d.config</c>, the release model args): a per-view camera embedding that offsets each view's DINOv3 tokens, and a
-/// per-voxel point branch, a Perceiver over the VGGT-Omega points of each voxel whose output goes through small adapters into the tokens before the first blocks.</summary>
+/// <summary>What a multi-view, point-conditioned TRELLIS.2 flow adds to the transformer (the release's model args): a per-view camera embedding that offsets each view's DINOv3 tokens, and a
+/// per-voxel point branch, a Perceiver over the points of each voxel whose output goes through small adapters into the tokens before the first blocks.
+/// <para>Non-commercial: Grog3D, whose point-conditioned flow this is, is released under the FAIR Noncommercial Research License; a flow built on this type is for research use, not for a hosted service.</para></summary>
 public sealed record Trellis2PointConditioningConfig
 {
     /// <summary>Channels of one packed point: RGB (3), bounded confidence (1), position (3 plus 24 sinusoidal).</summary>
@@ -28,7 +29,7 @@ public sealed record Trellis2PointConditioningConfig
     /// <summary>Second adapter width (<c>point_adapter_rank</c>).</summary>
     public int AdapterRank { get; init; } = 1024;
 
-    /// <summary>Width of a VGGT-Omega camera token (<c>camera_token_channels</c>): twice its model width.</summary>
+    /// <summary>Width of a view's camera token (<c>camera_token_channels</c>): twice the width of the network that produces it.</summary>
     public int CameraChannels { get; init; } = 2048;
 
     /// <summary>Hidden width of the camera embedding MLP (<c>camera_hidden_channels</c>).</summary>

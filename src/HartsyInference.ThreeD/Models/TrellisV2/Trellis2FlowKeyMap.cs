@@ -1,5 +1,3 @@
-
-
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
 /// <summary>Enumerates the tensors a TRELLIS.2 flow checkpoint holds for a <see cref="Trellis2FlowConfig"/>, under the upstream
@@ -47,7 +45,7 @@ public static class Trellis2FlowKeyMap
         AddLinear(specs, $"{p}.mlp.mlp.2", c, config.MlpHidden);
     }
 
-    // Grog3D's per-view camera MLP and its per-voxel point branch (a Perceiver of cross-attention blocks and one adapter per residual block), under
+    // A multi-view flow's per-view camera MLP and its per-voxel point branch (a Perceiver of cross-attention blocks and one adapter per residual block), under
     // the checkpoint's own names; nn.MultiheadAttention keeps its packed in_proj tensors.
     private static void AddPointConditioning(List<ShapeVaeKeyMap.TensorSpec> specs, Trellis2PointConditioningConfig g, int modelChannels, int condChannels)
     {
