@@ -11,21 +11,28 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// <summary>The tiled CUDA indexer-score kernel (<c>numerics.indexerScoresTiled</c>, many query tokens over F32 keys) against the warp kernel
 /// it replaces: the scores must be equal bit for bit (the same products, the same lane partials and the same butterfly tree), across head
 /// counts, head dims, key counts that leave partial tiles, token counts that leave partial tiles, closed groups past each row's limit and
-/// candidate flags.</summary>
+/// candidate flags. Every caller of <c>IndexerScores</c> with F32 keys reaches the shared route (Qwen4's selection, DeepSeek-V4.1, the GLM-5
+/// key-pool indexer and DSA), so their shapes are listed too: a shape whose tiles do not fit 48 KB of shared memory must keep the warp kernel.</summary>
 [Trait("Category", "GpuIntegration")]
 [Collection(MoeKnobCollection.Name)]
 public sealed class IndexerScoresTiledCudaTests
 {
     [CudaTheory]
-    [InlineData(8, 4, 128, 64, false)]
-    [InlineData(40, 4, 128, 1000, false)]
-    [InlineData(1024, 4, 128, 2049, false)]
-    [InlineData(13, 16, 64, 77, true)]
-    [InlineData(21, 1, 96, 33, true)]
-    [InlineData(9, 2, 512, 40, false)]
-    public void Tiled_EqualsTheWarpKernel(int tokens, int heads, int dim, int keys, bool candidates)
+    // Shapes the tiled kernel takes: Qwen4's selection (4 x 128) and others whose tiles fit.
+    [InlineData(8, 4, 128, 64, false, true)]
+    [InlineData(40, 4, 128, 1000, false, true)]
+    [InlineData(1024, 4, 128, 2049, false, true)]
+    [InlineData(13, 16, 64, 77, true, true)]
+    [InlineData(21, 1, 96, 33, true, true)]
+    [InlineData(17, 6, 128, 300, true, true)]
+    // Shapes too large for the tiles keep the warp kernel: DeepSeek-V4.1 and DSA (64 x 128), a GLM-5 key pool (32 x 128), dim 512.
+    [InlineData(24, 64, 128, 200, false, false)]
+    [InlineData(24, 32, 128, 200, true, false)]
+    [InlineData(9, 2, 512, 40, false, false)]
+    public void Tiled_EqualsTheWarpKernel(int tokens, int heads, int dim, int keys, bool candidates, bool takesTiles)
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        Assert.Equal(takesTiles, cuda.IndexerScoresTiledServedForTest(heads, dim));
         Random rng = new(tokens * 31 + keys);
         using Tensor query = Random(rng, new TensorShape(tokens, heads, dim));
         using Tensor keyRows = Random(rng, new TensorShape(keys, dim));
@@ -36,8 +43,11 @@ public sealed class IndexerScoresTiledCudaTests
         if (flags is not null) for (int i = 0; i < flags.ElementCount; i++) flags.AsSpan<byte>()[i] = (byte)(rng.Next(4) == 0 ? 0 : 1);
         float scale = 1f / MathF.Sqrt(dim);
 
+        long tiledBefore = cuda.IndexerScoresTiledCalls;
         float[] warp = Run(cuda, tiled: false, query, keyRows, weights, limits, flags, keys, dim, scale);
+        Assert.Equal(tiledBefore, cuda.IndexerScoresTiledCalls);
         float[] tiled = Run(cuda, tiled: true, query, keyRows, weights, limits, flags, keys, dim, scale);
+        Assert.Equal(tiledBefore + (takesTiles ? 1 : 0), cuda.IndexerScoresTiledCalls);
         Assert.Contains(warp, v => float.IsNegativeInfinity(v));
         Assert.Contains(warp, v => v > 0);
         Assert.Equal(warp, tiled);

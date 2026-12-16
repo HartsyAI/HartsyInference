@@ -43,7 +43,8 @@ public sealed partial class CudaKernels
             _latentAttentionModule = LoadOwnedModule(attentionPath);
             _sparseLatentAttentionF32 = _latentAttentionModule.GetFunction("sparse_latent_attention_f32");
             _indexerScoresF32 = _latentAttentionModule.GetFunction("indexer_scores_f32");
-            _indexerScoresTiledF32 = _latentAttentionModule.GetFunction("indexer_scores_tiled_f32");
+            // Optional: a PTX file without it keeps the warp kernel and every other entry of the module.
+            _indexerScoresTiledF32 = _latentAttentionModule.TryGetFunction("indexer_scores_tiled_f32");
         }
         string quantPath = Ptx("latent_quant");
         if (CanLoad(quantPath))
