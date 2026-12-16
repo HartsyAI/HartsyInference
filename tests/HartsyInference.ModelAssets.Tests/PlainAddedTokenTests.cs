@@ -72,4 +72,55 @@ public sealed class PlainAddedTokenTests
         NotSupportedException error = Assert.Throws<NotSupportedException>(() => HfTokenizerJson.LoadByteLevelBpe(stream, plainAddedTokensAreText: true));
         Assert.Contains(property, error.Message);
     }
+
+    private static Stream MarkerTokenizerJson()
+    {
+        Dictionary<string, int> vocab = [];
+        for (int b = 0; b < 256; b++) vocab[ByteLevelCodec.EncodeBytes([(byte)b])] = b;
+        vocab["<svg"] = Svg;
+        vocab["<\uFF5CUser\uFF5C>"] = Xmlns;
+        vocab["ab"] = Ab;
+        var json = new
+        {
+            added_tokens = new object[]
+            {
+                new { id = Svg, content = "<svg", special = false, normalized = false },
+                new { id = Xmlns, content = "<\uFF5CUser\uFF5C>", special = false, normalized = false },
+            },
+            model = new { type = "BPE", vocab, merges = new[] { "a b" } },
+        };
+        return new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(json));
+    }
+
+    private static readonly int[] MarkerBytes = [60, 239, 189, 156, 85, 115, 101, 114, 239, 189, 156, 62];
+
+    /// <summary>Every tokenizer but the Unlimited-SVG one is opened without the flag: its ids, its special literals and what the chat escaper sees are
+    /// exactly what they were (the <c>literals</c> argument is null, so no marker table exists and <c>SpecialLiterals</c> is the special set itself).</summary>
+    [Fact]
+    public void WithoutTheFlagTheIdsAndTheSpecialLiteralsAreWhatTheyWereBefore_MarkerShapedTokensIncluded()
+    {
+        GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(MarkerTokenizerJson());
+        // Both added tokens are control tokens here, as they always were: listed, found only when special tokens are added, skipped on decode.
+        Assert.Equal(["<\uFF5CUser\uFF5C>", "<svg"], tokenizer.SpecialLiterals.OrderByDescending(l => l.Length).ToArray());
+        Assert.Equal(Xmlns, tokenizer.SpecialId("<\uFF5CUser\uFF5C>"));
+        Assert.Equal(Svg, tokenizer.SpecialId("<svg"));
+        Assert.Equal([104, 105, Xmlns, 120], tokenizer.Encode("hi<\uFF5CUser\uFF5C>x", addSpecial: true));
+        Assert.Equal([104, 105, .. MarkerBytes, 120], tokenizer.Encode("hi<\uFF5CUser\uFF5C>x", addSpecial: false));
+        Assert.Equal([Ab, Svg], tokenizer.Encode("ab<svg", addSpecial: true));
+        Assert.Equal(string.Empty, tokenizer.Decode([Xmlns, Svg]));
+    }
+
+    /// <summary>With the flag only the marker-shaped token changes: it stays text to the decoder, is not found in raw text, and is named to the
+    /// escaper; the SVG vocabulary token is found in the text as before.</summary>
+    [Fact]
+    public void WithTheFlagOnlyTheMarkerShapedTokenChangesHowItIsFound()
+    {
+        GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(MarkerTokenizerJson(), plainAddedTokensAreText: true);
+        Assert.Contains("<\uFF5CUser\uFF5C>", tokenizer.SpecialLiterals);
+        Assert.Equal(Xmlns, tokenizer.SpecialId("<\uFF5CUser\uFF5C>"));
+        Assert.Equal([104, 105, .. MarkerBytes, 120], tokenizer.Encode("hi<\uFF5CUser\uFF5C>x", addSpecial: true));
+        Assert.Equal([104, 105, .. MarkerBytes, 120], tokenizer.Encode("hi<\uFF5CUser\uFF5C>x", addSpecial: false));
+        Assert.Equal([Ab, Svg], tokenizer.Encode("ab<svg", addSpecial: false));
+        Assert.Equal("<\uFF5CUser\uFF5C><svg", tokenizer.Decode([Xmlns, Svg]));
+    }
 }
