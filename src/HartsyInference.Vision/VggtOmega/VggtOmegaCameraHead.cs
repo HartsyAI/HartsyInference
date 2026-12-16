@@ -39,6 +39,7 @@ public sealed class VggtOmegaCameraHead : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(weights);
+        VggtOmegaKeys.RequireNoOthers(weights.Keys, prefix, VggtOmegaKeys.CameraHead(_config));
         Release();
         int width = 2 * _config.Dim, half = width / 2;
         Tensor Get(string key, params long[] shape)
@@ -56,7 +57,7 @@ public sealed class VggtOmegaCameraHead : IDisposable
         for (int i = 0; i < _trunk.Length; i++)
         {
             Dictionary<string, Tensor> block = new(StringComparer.Ordinal);
-            Dinov3TimmKeys.AddBlock(block, weights, $"{prefix}trunk.{i}.", "b.", width, 4 * width, false, true, false, Dinov3TimmKeys.Names.VggtOmega);
+            Dinov3TimmKeys.AddBlock(block, weights, $"{prefix}trunk.{i}.", "b.", width, 4 * width, false, true, false, VggtOmegaKeys.TimmNames, _owned);
             _trunk[i].LoadWeights(block, "b", _owned);
         }
 
@@ -104,10 +105,13 @@ public sealed class VggtOmegaCameraHead : IDisposable
         int views = tokens.Views, start = tokens.PatchStart, width = 2 * _config.Dim;
         using Tensor special = new(new TensorShape(views, start, width), DType.F32);
         HartsyInference.Core.Backends.Layout.StridedCopies.SliceAxis(backend, special, last, 1, 0, start);
-        using Tensor normed = new(special.Shape, DType.F32);
-        backend.LayerNorm(normed, special, _normW!, _normB!, _config.Eps);
+        Tensor x;
+        using (Tensor normed = new(special.Shape, DType.F32))
+        {
+            backend.LayerNorm(normed, special, _normW!, _normB!, _config.Eps);
+            x = normed.IntoShape(new TensorShape(1, (long)views * start, width));
+        }
 
-        Tensor x = normed.Reshape(new TensorShape(1, (long)views * start, width));
         try
         {
             for (int i = 0; i < _trunk.Length; i++)
@@ -120,9 +124,9 @@ public sealed class VggtOmegaCameraHead : IDisposable
 
             // The camera token of each view: row 0 of its camera-and-register rows.
             using Tensor cameraRows = new(new TensorShape(views, 1, width), DType.F32);
-            using Tensor grouped = x.Reshape(new TensorShape(views, start, width));
+            using Tensor grouped = x.IntoShape(new TensorShape(views, start, width));
             HartsyInference.Core.Backends.Layout.StridedCopies.SliceAxis(backend, cameraRows, grouped, 1, 0, 1);
-            using Tensor flat = cameraRows.Reshape(new TensorShape(views, width));
+            using Tensor flat = cameraRows.IntoShape(new TensorShape(views, width));
             using Tensor cameraNormed = new(flat.Shape, DType.F32);
             backend.LayerNorm(cameraNormed, flat, _trunkNormW!, _trunkNormB!, _config.Eps);
             using Tensor hidden = new(new TensorShape(views, width / 2), DType.F32);

@@ -44,6 +44,9 @@ public sealed class Dinov3VisionEncoder : IDisposable
     }
 
     public Dinov2Preset Preset => _preset;
+
+    /// <summary>The rope periods the checkpoint stores (<c>headDim/4</c> values), used in place of the computed ones; null for the computed ones. Kept across loads.</summary>
+    public float[]? RopePeriods { get; set; }
     public int HiddenSize => _preset.HiddenSize;
 
     /// <summary>Tokens per image at <see cref="Dinov2Preset.ImageSize"/>: CLS, storage tokens and patches.</summary>
@@ -236,7 +239,7 @@ public sealed class Dinov3VisionEncoder : IDisposable
         using Dinov3RopeCache? ownRope = rope is null ? new Dinov3RopeCache() : null;
         (Tensor cos, Tensor sin, Tensor? crossCos, Tensor? crossSin) = (rope ?? ownRope!).Get(new Dinov3RopeCache.Key(batch, prefix, gridH, gridW,
             HeadDim, _preset.RoundRopePeriodsToBf16, _preset.RopeNormalizesByLongSide,
-            crossFrameBlocks.IsEmpty ? null : ring is null ? batch : 0), rope is null ? null : backend);
+            crossFrameBlocks.IsEmpty ? null : ring is null ? batch : 0, RopePeriods), rope is null ? null : backend);
         Tensor h = seq;
         bool hIsTap = false;
         for (int i = 0; i <= lastBlock; i++)

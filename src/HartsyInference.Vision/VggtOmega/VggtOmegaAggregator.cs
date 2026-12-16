@@ -22,6 +22,7 @@ public sealed class VggtOmegaAggregator : IDisposable
     private readonly List<Tensor> _owned = [];
     private Tensor? _cameraToken;     // [2, dim]: the first view's, then every other view's
     private Tensor? _registerTokens;  // [2, registers, dim]
+    private float[]? _ropePeriods;    // the checkpoint's aggregator.rope_embed.periods (float32 values)
     private bool _loaded;
     private bool _disposed;
 
@@ -66,23 +67,41 @@ public sealed class VggtOmegaAggregator : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(weights);
+        VggtOmegaKeys.RequireNoOthers(weights.Keys, prefix, VggtOmegaKeys.Aggregator(_config));
         Release();
         int d = _config.Dim;
-        _patchEmbed.LoadWeights(Dinov3TimmKeys.ToHuggingFace(weights, prefix + "patch_embed.", PatchEmbedPreset(_config), Dinov3TimmKeys.Names.VggtOmega));
-        Dinov3TimmKeys.Names names = Dinov3TimmKeys.Names.VggtOmega;
+        _patchEmbed.LoadWeights(Dinov3TimmKeys.ToHuggingFace(weights, prefix + "patch_embed.", PatchEmbedPreset(_config), VggtOmegaKeys.TimmNames, _owned));
+        Dinov3TimmKeys.Names names = VggtOmegaKeys.TimmNames;
         for (int i = 0; i < _config.Depth; i++)
         {
             Dictionary<string, Tensor> frame = new(StringComparer.Ordinal);
-            Dinov3TimmKeys.AddBlock(frame, weights, $"{prefix}frame_blocks.{i}.", "b.", d, 4 * d, false, true, true, names);
+            Dinov3TimmKeys.AddBlock(frame, weights, $"{prefix}frame_blocks.{i}.", "b.", d, 4 * d, false, true, true, names, _owned);
             _frameBlocks[i].LoadWeights(frame, "b", _owned);
             Dictionary<string, Tensor> inter = new(StringComparer.Ordinal);
-            Dinov3TimmKeys.AddBlock(inter, weights, $"{prefix}inter_frame_blocks.{i}.", "b.", d, 4 * d, false, true, true, names);
+            Dinov3TimmKeys.AddBlock(inter, weights, $"{prefix}inter_frame_blocks.{i}.", "b.", d, 4 * d, false, true, true, names, _owned);
             _interBlocks[i].LoadWeights(inter, "b", _owned);
         }
 
+        // The released file stores both rope tables as buffers and upstream uses them: the ViT's are rounded to bfloat16 (up to 0.08 off the computed ones), the
+        // aggregator's are float32.
+        _patchEmbed.RopePeriods = ReadPeriods(weights, prefix + "patch_embed.rope_embed.periods");
+        _ropePeriods = ReadPeriods(weights, prefix + "rope_embed.periods");
         _cameraToken = Require(weights, prefix + "camera_token", 1, 2, 1, d).Reshape(new TensorShape(2, d));
         _registerTokens = Require(weights, prefix + "register_token", 1, 2, _config.Registers, d).Reshape(new TensorShape(2, _config.Registers, d));
         _loaded = true;
+    }
+
+    private float[] ReadPeriods(IReadOnlyDictionary<string, Tensor> weights, string key)
+    {
+        int count = _config.Dim / _config.Heads / 4;
+        Tensor periods = Require(weights, key, count);
+        float[] values = periods.AsReadOnlySpan<float>().ToArray();
+        if (values.Any(v => !float.IsFinite(v) || v <= 0f))
+        {
+            throw new InvalidOperationException($"VGGT-Omega weight '{key}' holds a period that is not a positive number.");
+        }
+
+        return values;
     }
 
     private static Tensor Require(IReadOnlyDictionary<string, Tensor> weights, string key, params long[] shape)
@@ -148,14 +167,15 @@ public sealed class VggtOmegaAggregator : IDisposable
         int views = (int)pixels.Shape[0], gridH = (int)pixels.Shape[2] / patch, gridW = (int)pixels.Shape[3] / patch;
         int d = _config.Dim, start = _config.PatchStart, patches = gridH * gridW, tokens = start + patches;
         int last = _config.Taps.Max();
-        (Tensor cos, Tensor sin) = Dinov3RopeTables.Build(views, start, gridH, gridW, d / _config.Heads, roundPeriodsToBf16: false, normalizeByLongSide: true);
-        Tensor x = Embed(backend, pixels, views, patches, tokens, tap);
         Tensor[] taps = new Tensor[_config.Taps.Count];
+        Tensor? cos = null, sin = null, x = null;
         try
         {
+            (cos, sin) = Dinov3RopeTables.Build(views, start, gridH, gridW, d / _config.Heads, roundPeriodsToBf16: false, normalizeByLongSide: true, storedPeriods: _ropePeriods);
+            x = Embed(backend, pixels, views, patches, tokens, tap);
             for (int b = 0; b <= last; b++)
             {
-                Tensor frame = _frameBlocks[b].Forward(backend, x, cos, sin);
+                using Tensor frame = _frameBlocks[b].Forward(backend, x, cos, sin);
                 x.Dispose();
                 tap?.Invoke($"frame{b}", frame);
                 x = _config.RegisterBlocks.Contains(b) ? RegisterBlock(backend, b, frame, views, patches, tap) : GlobalBlock(backend, b, frame, views, tokens, tap);
@@ -165,8 +185,6 @@ public sealed class VggtOmegaAggregator : IDisposable
                     taps[slot] = new Tensor(new TensorShape(views, tokens, 2 * d), DType.F32);
                     backend.Concat(taps[slot], [frame, x], 2);
                 }
-
-                frame.Dispose();
             }
 
             return new VggtOmegaTokens(taps, views, gridH, gridW, start);
@@ -182,9 +200,9 @@ public sealed class VggtOmegaAggregator : IDisposable
         }
         finally
         {
-            x.Dispose();
-            cos.Dispose();
-            sin.Dispose();
+            x?.Dispose();
+            cos?.Dispose();
+            sin?.Dispose();
         }
     }
 
@@ -257,10 +275,10 @@ public sealed class VggtOmegaAggregator : IDisposable
         using Tensor patchRows = new(new TensorShape(views, patches, d), DType.F32);
         StridedCopies.SliceAxis(backend, special, frame, 1, 0, start);
         StridedCopies.SliceAxis(backend, patchRows, frame, 1, start, patches);
-        using Tensor joint = special.Reshape(new TensorShape(1, (long)views * start, d));
-        using Tensor attended = _interBlocks[block].Forward(backend, joint, null, null);
+        using Tensor joint = special.IntoShape(new TensorShape(1, (long)views * start, d));
+        Tensor attended = _interBlocks[block].Forward(backend, joint, null, null);
         tap?.Invoke($"inter{block}", attended);
-        using Tensor back = attended.Reshape(new TensorShape(views, start, d));
+        using Tensor back = attended.IntoShape(new TensorShape(views, start, d));
         Tensor x = new(new TensorShape(views, start + patches, d), DType.F32);
         backend.Concat(x, [back, patchRows], 1);
         return x;
