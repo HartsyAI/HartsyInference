@@ -1,11 +1,10 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
-using HartsyInference.ThreeD.Models.TrellisV2;
 
-namespace HartsyInference.ThreeD.Models.Grog3D;
+namespace HartsyInference.ThreeD.Models.TrellisV2;
 
 /// <summary>
-/// Grog3D's per-voxel point branch (<c>PerceiverVoxelPointAggregator</c> and the adapters of <c>VoxelPointResidual</c>): the packed VGGT-Omega points of each voxel
+/// The per-voxel point branch of a point-conditioned flow (Grog3D's; <c>PerceiverVoxelPointAggregator</c> and the adapters of <c>VoxelPointResidual</c>): the packed VGGT-Omega points of each voxel
 /// <c>[P, 31]</c> are projected to the Perceiver width, and the voxel's query (a linear of the sinusoidal features of its cell centre) cross-attends to them through
 /// pre-norm blocks (<c>nn.MultiheadAttention</c> plus a GELU MLP). A voxel without points gets zeros. A small adapter (LayerNorm, Linear, SiLU, Linear, SiLU, Linear, none with a
 /// bias) then turns the voxel features into the residual added to a flow's tokens before a block.
@@ -13,46 +12,66 @@ namespace HartsyInference.ThreeD.Models.Grog3D;
 /// one context); the per-voxel attention is a host loop over the chunk's keys, a tiny share of the work next to the linears. The weights are borrowed from
 /// <see cref="Trellis2FlowWeights"/>, which must outlive this object.</para>
 /// </summary>
-public sealed class Grog3DPointPerceiver
+public sealed class Trellis2PointPerceiver
 {
     private const float NormEps = 1e-5f;
     private const float AdapterNormEps = 1e-6f;
 
-    private readonly Grog3DConditioningConfig _config;
+    private readonly Trellis2PointConditioningConfig _config;
     private readonly int _resolution;
     private readonly int _modelChannels;
     private readonly Trellis2FlowWeights _weights;
     private readonly int _chunkPoints;
+    private readonly (Tensor Weight, Tensor Bias)[][] _projections;   // per Perceiver block: the query, key and value rows of attn.in_proj, sliced once
 
-    /// <summary>Reads the branch of <paramref name="weights"/> (a flow config with <see cref="Trellis2FlowConfig.Grog3D"/>) for a lattice of <paramref name="resolution"/>³ cells.</summary>
+    /// <summary>Reads the branch of <paramref name="weights"/> (a flow config with <see cref="Trellis2FlowConfig.PointConditioning"/>) for a lattice of <paramref name="resolution"/>³ cells.</summary>
     /// <param name="chunkPoints">The most points one chunk of voxels holds (a voxel with more is its own chunk); the working set is a few of these times the width.</param>
-    public Grog3DPointPerceiver(Trellis2FlowWeights weights, int resolution, int chunkPoints = 32768)
+    public Trellis2PointPerceiver(Trellis2FlowWeights weights, int resolution, int chunkPoints = 32768)
     {
         ArgumentNullException.ThrowIfNull(weights);
-        _config = weights.Config.Grog3D ?? throw new ArgumentException("The flow has no Grog3D point branch.", nameof(weights));
+        _config = weights.Config.PointConditioning ?? throw new ArgumentException("The flow has no point-conditioning branch.", nameof(weights));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(resolution, 0);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(chunkPoints, 0);
         _weights = weights;
         _resolution = resolution;
         _modelChannels = weights.Config.ModelChannels;
         _chunkPoints = chunkPoints;
+        // The slices are views of the file's tensors; making them here, once, means a backend that keeps weights on a device uploads each slice once and not once per chunk.
+        int width = _config.PointChannels;
+        _projections = new (Tensor, Tensor)[_config.PerceiverBlocks][];
+        for (int b = 0; b < _projections.Length; b++)
+        {
+            string name = $"point_conditioning.aggregator.cross_blocks.{b}.attn.";
+            Tensor inW = weights[name + "in_proj_weight"], inB = weights[name + "in_proj_bias"];
+            _projections[b] = [.. Enumerable.Range(0, 3).Select(part => (inW.SliceRows((long)part * width, width), inB.SliceRows((long)part * width, width)))];
+        }
     }
 
-    /// <summary>The tensors the branch reads, for <c>IBackend.PreloadWeights</c> and <c>FreeWeights</c>.</summary>
+    /// <summary>The tensors the branch reads, for <c>IBackend.PreloadWeights</c> and <c>FreeWeights</c>: the slices of each block's fused projection, not the fused tensor.</summary>
     public IEnumerable<Tensor> EnumerateWeights()
     {
         foreach (KeyValuePair<string, Tensor> entry in _weights.Tensors)
         {
-            if (entry.Key.StartsWith("point_conditioning.", StringComparison.Ordinal))
+            if (entry.Key.StartsWith("point_conditioning.", StringComparison.Ordinal) && !entry.Key.Contains(".attn.in_proj_", StringComparison.Ordinal))
             {
                 yield return entry.Value;
+            }
+        }
+
+        foreach ((Tensor weight, Tensor bias)[] block in _projections)
+        {
+            foreach ((Tensor weight, Tensor bias) in block)
+            {
+                yield return weight;
+                yield return bias;
             }
         }
     }
 
     /// <summary>The voxel features <c>[R³, PointChannels]</c> of <paramref name="points"/> (<c>[P, 31]</c> values, voxels in flat x-major order, each voxel's points together)
-    /// with <paramref name="counts"/> (<c>[R³]</c>) points per voxel; voxels without points are zero. The caller owns the result.</summary>
-    public Tensor Encode(IBackend backend, ReadOnlySpan<float> points, ReadOnlySpan<int> counts)
+    /// with <paramref name="counts"/> (<c>[R³]</c>) points per voxel; voxels without points are zero. The caller owns the result. Cancellation is checked before each chunk and each
+    /// Perceiver block; the per-voxel attention of a block (a host loop) is not interrupted.</summary>
+    public Tensor Encode(IBackend backend, ReadOnlySpan<float> points, ReadOnlySpan<int> counts, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         int cells = _resolution * _resolution * _resolution, width = _config.PointChannels;
@@ -68,9 +87,9 @@ public sealed class Grog3DPointPerceiver
             total += c;
         }
 
-        if (points.Length != total * Grog3DConditioningConfig.PointFeatureChannels)
+        if (points.Length != total * Trellis2PointConditioningConfig.PointFeatureChannels)
         {
-            throw new ArgumentException($"The counts add up to {total} points of {Grog3DConditioningConfig.PointFeatureChannels} values; got {points.Length} values.", nameof(points));
+            throw new ArgumentException($"The counts add up to {total} points of {Trellis2PointConditioningConfig.PointFeatureChannels} values; got {points.Length} values.", nameof(points));
         }
 
         Tensor result = new(new TensorShape(cells, width), DType.F32);
@@ -85,10 +104,11 @@ public sealed class Grog3DPointPerceiver
             using Tensor queries = QueryEmbedding(backend);
             Span<float> output = result.AsSpan<float>();
             ReadOnlySpan<float> queryRows = queries.AsReadOnlySpan<float>();
-            int channels = Grog3DConditioningConfig.PointFeatureChannels;
+            int channels = Trellis2PointConditioningConfig.PointFeatureChannels;
             foreach ((int[] voxels, long start, int count) in PlanChunks(counts))
             {
-                EncodeChunk(backend, points.Slice((int)(start * channels), count * channels), voxels, counts, queryRows, output);
+                cancellationToken.ThrowIfCancellationRequested();
+                EncodeChunk(backend, points.Slice((int)(start * channels), count * channels), voxels, counts, queryRows, output, cancellationToken);
             }
 
             return result;
@@ -214,9 +234,10 @@ public sealed class Grog3DPointPerceiver
     }
 
     // One chunk of occupied voxels: its points through the input projection, then every Perceiver block over the chunk's voxel tokens.
-    private void EncodeChunk(IBackend backend, ReadOnlySpan<float> chunkPoints, int[] voxels, ReadOnlySpan<int> counts, ReadOnlySpan<float> queryRows, Span<float> output)
+    private void EncodeChunk(IBackend backend, ReadOnlySpan<float> chunkPoints, int[] voxels, ReadOnlySpan<int> counts, ReadOnlySpan<float> queryRows, Span<float> output,
+        CancellationToken cancellationToken)
     {
-        int width = _config.PointChannels, m = voxels.Length, pointCount = chunkPoints.Length / Grog3DConditioningConfig.PointFeatureChannels;
+        int width = _config.PointChannels, m = voxels.Length, pointCount = chunkPoints.Length / Trellis2PointConditioningConfig.PointFeatureChannels;
         string a = "point_conditioning.aggregator.";
         int[] lengths = new int[m];
         for (int i = 0; i < m; i++)
@@ -224,7 +245,7 @@ public sealed class Grog3DPointPerceiver
             lengths[i] = counts[voxels[i]];
         }
 
-        using Tensor raw = new(new TensorShape(pointCount, Grog3DConditioningConfig.PointFeatureChannels), DType.F32);
+        using Tensor raw = new(new TensorShape(pointCount, Trellis2PointConditioningConfig.PointFeatureChannels), DType.F32);
         chunkPoints.CopyTo(raw.AsSpan<float>());
         using Tensor context = new(new TensorShape(pointCount, width), DType.F32);
         backend.Linear(context, raw, _weights[a + "input_projection.weight"], null);
@@ -240,6 +261,7 @@ public sealed class Grog3DPointPerceiver
         {
             for (int b = 0; b < _config.PerceiverBlocks; b++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Tensor next = Block(backend, b, tokens, context, lengths);
                 tokens.Dispose();
                 tokens = next;
@@ -262,18 +284,18 @@ public sealed class Grog3DPointPerceiver
     {
         int width = _config.PointChannels, m = (int)q.Shape[0];
         string b = $"point_conditioning.aggregator.cross_blocks.{index}.";
-        Tensor inW = _weights[b + "attn.in_proj_weight"], inB = _weights[b + "attn.in_proj_bias"];
+        (Tensor Weight, Tensor Bias)[] qkv = _projections[index];
 
         using Tensor qNormed = new(q.Shape, DType.F32);
         backend.LayerNorm(qNormed, q, _weights[b + "norm_q.weight"], _weights[b + "norm_q.bias"], NormEps);
         using Tensor query = new(q.Shape, DType.F32);
-        backend.Linear(query, qNormed, inW.SliceRows(0, width), inB.SliceRows(0, width));
+        backend.Linear(query, qNormed, qkv[0].Weight, qkv[0].Bias);
         using Tensor kvNormed = new(context.Shape, DType.F32);
         backend.LayerNorm(kvNormed, context, _weights[b + "norm_kv.weight"], _weights[b + "norm_kv.bias"], NormEps);
         using Tensor key = new(context.Shape, DType.F32);
-        backend.Linear(key, kvNormed, inW.SliceRows(width, width), inB.SliceRows(width, width));
+        backend.Linear(key, kvNormed, qkv[1].Weight, qkv[1].Bias);
         using Tensor value = new(context.Shape, DType.F32);
-        backend.Linear(value, kvNormed, inW.SliceRows(2L * width, width), inB.SliceRows(2L * width, width));
+        backend.Linear(value, kvNormed, qkv[2].Weight, qkv[2].Bias);
 
         using Tensor attended = new(q.Shape, DType.F32);
         PerVoxelAttention(query.AsReadOnlySpan<float>(), key.AsReadOnlySpan<float>(), value.AsReadOnlySpan<float>(), lengths, attended.AsSpan<float>());

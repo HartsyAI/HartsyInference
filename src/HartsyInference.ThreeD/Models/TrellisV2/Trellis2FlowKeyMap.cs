@@ -1,4 +1,4 @@
-using HartsyInference.ThreeD.Models.Grog3D;
+
 
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
@@ -20,8 +20,8 @@ public static class Trellis2FlowKeyMap
         AddLinear(specs, "out_layer", config.OutChannels, c);
         for (int i = 0; i < config.NumBlocks; i++)
             AddBlock(specs, config, $"blocks.{i}");
-        if (config.Grog3D is { } grog)
-            AddGrog3D(specs, grog, c, config.CondChannels);
+        if (config.PointConditioning is { } points)
+            AddPointConditioning(specs, points, c, config.CondChannels);
         return specs;
     }
 
@@ -49,13 +49,13 @@ public static class Trellis2FlowKeyMap
 
     // Grog3D's per-view camera MLP and its per-voxel point branch (a Perceiver of cross-attention blocks and one adapter per residual block), under
     // the checkpoint's own names; nn.MultiheadAttention keeps its packed in_proj tensors.
-    private static void AddGrog3D(List<ShapeVaeKeyMap.TensorSpec> specs, Grog3DConditioningConfig g, int modelChannels, int condChannels)
+    private static void AddPointConditioning(List<ShapeVaeKeyMap.TensorSpec> specs, Trellis2PointConditioningConfig g, int modelChannels, int condChannels)
     {
         int w = g.PointChannels;
         AddLinear(specs, "view_camera.mlp.0", g.CameraHiddenChannels, g.CameraChannels);
         AddLinear(specs, "view_camera.mlp.2", condChannels, g.CameraHiddenChannels);
         string a = "point_conditioning.aggregator";
-        Add(specs, $"{a}.input_projection.weight", w, Grog3DConditioningConfig.PointFeatureChannels);
+        Add(specs, $"{a}.input_projection.weight", w, Trellis2PointConditioningConfig.PointFeatureChannels);
         AddLinear(specs, $"{a}.query_embedding.linear", w, 3 * (2 * g.QueryFrequencies + 1));
         for (int i = 0; i < g.PerceiverBlocks; i++)
         {
