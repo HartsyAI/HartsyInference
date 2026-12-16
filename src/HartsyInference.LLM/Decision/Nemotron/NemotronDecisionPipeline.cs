@@ -115,6 +115,8 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
                 throw new NotSupportedException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the position where Ministral 3 starts scaling its queries (llama_4_scaling_beta), which this runtime does not apply yet.");
             reads[i] = ids;
         }
+        // A read is scored in one pass and keeps no K/V (NoKvCache); say now, from the device's free memory, how long a read can be, and not after minutes of work.
+        if (reads.Length > 0) PrefillMemory.Require(backend, _config.Trunk, reads.Max(static r => r.Length), retainsKv: false, "Nemotron Decision");
         string? model = request.TryGetProperty("model", out JsonElement m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
         return DecisionResponse.Write(model, writer =>
         {

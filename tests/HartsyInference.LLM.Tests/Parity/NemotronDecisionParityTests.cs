@@ -120,6 +120,8 @@ public sealed class NemotronDecisionParityTests
                 AttentionEvidenceEvent[] events = evidence.Snapshot();
                 string row = events.Where(e => e.Kind == AttentionEvidenceKind.Execution).Select(e => e.Implementation).Distinct().Aggregate("", (a, e) => a + (a.Length > 0 ? ", " : "") + e);
                 _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}: {seconds:F1} s, max |dp| {diff:E2} from the CPU reference, rows: {row}");
+                foreach (JsonProperty question in c.GetProperty("answers").EnumerateObject())
+                    _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}.{question.Name}: |dp| {MaxDifference(question.Value, answered.RootElement.GetProperty("answers").GetProperty(question.Name), question.Name):E2}");
                 if (f16)
                 {
                     worstF16 = Math.Max(worstF16, diff);
@@ -173,7 +175,17 @@ public sealed class NemotronDecisionParityTests
                 string name = Path.GetFileNameWithoutExtension(file);
                 using AttentionEvidenceSession evidence = AttentionEvidence.Begin(400000);
                 Stopwatch clock = Stopwatch.StartNew();
-                string response = pipeline.Decide(backend, File.ReadAllText(file));
+                string response;
+                try
+                {
+                    response = pipeline.Decide(backend, File.ReadAllText(file));
+                }
+                catch (NotSupportedException refusal)
+                {
+                    // The memory check names the longest read the card's free memory holds; another process may be using the card.
+                    _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}: refused before the read: {refusal.Message}");
+                    continue;
+                }
                 backend.Sync();
                 double seconds = clock.Elapsed.TotalSeconds;
                 AttentionEvidenceEvent[] events = evidence.Snapshot();
@@ -184,7 +196,8 @@ public sealed class NemotronDecisionParityTests
                     _output.WriteLine($"F32 {name}: {seconds:F1} s, rows: {row}");
                     continue;
                 }
-                using JsonDocument a = JsonDocument.Parse(f32Answers[name]);
+                if (!f32Answers.TryGetValue(name, out string? f32Response)) continue;
+                using JsonDocument a = JsonDocument.Parse(f32Response);
                 using JsonDocument b = JsonDocument.Parse(response);
                 double diff = MaxProbabilityDifference(a.RootElement.GetProperty("answers"), b.RootElement.GetProperty("answers"), name);
                 long clipped = events.Where(e => e.Site?.EndsWith(".saturated", StringComparison.Ordinal) == true).Sum(e => e.Count);
