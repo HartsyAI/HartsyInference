@@ -4,8 +4,8 @@ using Xunit;
 namespace HartsyInference.LLM.Tests.Sampling;
 
 /// <summary>The filters at vocabularies of 1,024 tokens and more, where top-p sorts by radix, retries at lower probability floors and falls
-/// back to sorting the whole vocabulary. Each expectation is worked out by hand or comes from a full sort written in the test; none depends
-/// on the order the implementation leaves tied values in.</summary>
+/// back to sorting the whole vocabulary. Each expectation is worked out by hand, comes from a full sort written in the test, or (for tokens
+/// tied at the cut) comes from the comparison sort that top-p defers to there.</summary>
 public sealed class SamplerLargeVocabTests
 {
     private static readonly int[] Head = [7, 300, 1200];
@@ -78,6 +78,28 @@ public sealed class SamplerLargeVocabTests
         float[] logits = new float[1024];
         new TopPStep(p).Apply(logits, []);
         Assert.Equal(kept, Kept(logits));
+    }
+
+    // When tied tokens straddle the cut, the kept set is the one the comparison sort leaves, not the radix sort's index order, so a seeded
+    // run does not depend on which sort the vocabulary size picked. The expectation sorts the probabilities with allowRadix off.
+    [Theory]
+    [InlineData(1024, 0.5f)]
+    [InlineData(1500, 0.99f)]
+    public void TopP_WithTiedTokensAtTheCut_KeepsTheSetTheComparisonSortLeaves(int vocab, float p)
+    {
+        float[] logits = vocab == 1500 ? HeadAndFlatTail(vocab) : new float[vocab];
+        float[] probs = new float[vocab];
+        SamplerMath.Softmax(logits, probs);
+        int[] order = [.. Enumerable.Range(0, vocab)];
+        SamplerMath.SortDescendingByValue(probs, order, vocab, allowRadix: false);
+        float sum = 0f;
+        int keep = 0;
+        while (keep < vocab && (sum += probs[keep++]) < p) { }
+        HashSet<int> want = [.. order.Take(keep)];
+        Assert.True(keep < vocab && probs[keep] == probs[keep - 1], "the case has no tie at the cut");
+        Assert.NotEqual(Enumerable.Range(0, keep).Order(), want.Order());
+        new TopPStep(p).Apply(logits, []);
+        Assert.Equal(want.Order(), Enumerable.Range(0, vocab).Where(i => !float.IsNegativeInfinity(logits[i])));
     }
 
     [Theory]
