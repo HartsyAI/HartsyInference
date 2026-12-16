@@ -5,12 +5,13 @@ hooks record the stages. Build the image from the Dockerfile beside this file, t
 
     docker run --rm --network none --memory 1500m -v <PixVid>:/up:ro -v <repo>/tests:/tests hartsy-ref:pixvid \
         python /tests/python-reference/pixvid/dump_pixvid.py tiny --out /tests/HartsyInference.Diffusion.Tests/Fixtures/PixVid
-    docker run --rm --network none --memory 4500m -v <PixVid>:/up:ro -v <weights>:/weights:ro -v <out>:/out hartsy-ref:pixvid \
+    docker run --rm --network none --memory 6g --cpus 4 -e OMP_NUM_THREADS=4 -v <PixVid>:/up:ro -v <weights>:/weights:ro -v <out>:/out hartsy-ref:pixvid \
         python /tests/python-reference/pixvid/dump_pixvid.py real --weights /weights/t2v-1p3b-480p --out /out
 
 `tiny` writes a random two-layer model under the released key names and dtypes, and its stages in F32. `real` runs the released 1.3B model
 on a 96x128, three-frame input at three timesteps, in F32 and in upstream's own BF16. To fit a small container it widens one block at a
-time to F32 and narrows it again; BF16 to F32 to BF16 loses nothing.
+time to F32 and narrows it again; BF16 to F32 to BF16 loses nothing. Modules that upstream keeps in F32 are never narrowed: upstream's own
+`.to(bfloat16)` rounds their weights before it widens them back, which its loader avoids by loading after the cast.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import argparse
 import dataclasses
 import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, "/up")
@@ -39,6 +41,19 @@ SCALE, MEAN, STD = 3.782557725906372, (0.5012582540512085, 0.0017895993078127503
 # Uniform, distinct per frame (the last one under the 0.05 floor), and uniform under the floor.
 TINY_TIMESTEPS = {"uniform": (600, 600, 600, 600), "frames": (900, 400, 600, 20), "low": (20, 20, 20, 20)}
 REAL_TIMESTEPS = (999, 400, 20)
+
+
+def released_dtypes(config):
+    """The dtype the release stores each weight in: F32 where upstream computes in F32, BF16 elsewhere."""
+    with torch.device("meta"):
+        return {k: v.dtype for k, v in model_3d_pixel_wan2p1(config).to(torch.bfloat16).state_dict().items()}
+
+
+def cast(module, prefix, stored, dtype):
+    """Moves only the weights stored in BF16 to dtype, without upstream's `.to`."""
+    for name, p in module.named_parameters():
+        if stored[prefix + name] == torch.bfloat16:
+            p.data = p.data.to(dtype)
 
 
 def tiny_weights(model, rng):
@@ -80,8 +95,8 @@ def tiny(out: Path) -> None:
     rng = torch.Generator().manual_seed(20261216)
     built = model_3d_pixel_wan2p1(TINY)
     tiny_weights(built, rng)
-    # Store and reload through the released dtypes: F32 where upstream computes in F32, BF16 elsewhere.
-    state = {k: v.detach().clone().contiguous() for k, v in built.to(torch.bfloat16).state_dict().items()}
+    stored = released_dtypes(TINY)
+    state = {k: v.detach().to(stored[k]).clone().contiguous() for k, v in built.state_dict().items()}
     save_file(state, str(out / "weights.safetensors"))
     model = model_3d_pixel_wan2p1(TINY).to(torch.float32)
     model.load_state_dict(state, strict=True)
@@ -132,10 +147,10 @@ def real(weights: Path, out: Path) -> None:
     rng = torch.Generator().manual_seed(20261216)
     with torch.device("meta"):
         model = model_3d_pixel_wan2p1(RELEASED).to(dtype=torch.bfloat16)
-    wanted = {k: v.dtype for k, v in model.state_dict().items()}
+    stored = released_dtypes(RELEASED)
     # assign keeps one copy of the weights; upstream's loader copies them into an allocated model, with the same values and dtypes.
     model.load_state_dict(load_state_dict(str(weights)), strict=True, assign=True)
-    assert {k: v.dtype for k, v in model.state_dict().items()} == wanted
+    assert {k: v.dtype for k, v in model.state_dict().items()} == stored
     model.eval().requires_grad_(False)
 
     frames, height, width = 3, 96, 128
@@ -147,33 +162,30 @@ def real(weights: Path, out: Path) -> None:
 
     with torch.no_grad():
         for dtype, prefix in ((torch.float32, "f32"), (torch.bfloat16, "bf16")):
-            wide = dtype == torch.float32
-            if wide:
-                for name, child in model.named_children():
-                    if name != "block_list":
-                        child.to(dtype)
-                for blk in model.block_list:
-                    blk.register_forward_pre_hook(lambda m, i: m.to(torch.float32) and None)
-                    blk.register_forward_hook(lambda m, i, o: m.to(torch.bfloat16) and None)
-            else:
-                for blk in model.block_list:
-                    blk._forward_pre_hooks.clear()
-                    blk._forward_hooks.clear()
-                model.to(dtype)
+            for name, child in model.named_children():
+                if name != "block_list":
+                    cast(child, f"{name}.", stored, dtype)
+            widen = []
             projected, context = model.w_text(text), []
-            for blk in model.block_list:
-                blk.cross_attn.to(dtype)
+            for i, blk in enumerate(model.block_list):
+                prefix_i = f"block_list.{i}."
+                cast(blk.cross_attn, prefix_i + "cross_attn.", stored, dtype)
                 context.append(blk.cross_attn.project_context(projected))
-                blk.cross_attn.to(torch.bfloat16)
+                cast(blk, prefix_i, stored, torch.bfloat16)
+                widen.append(blk.register_forward_pre_hook(lambda m, x, at=prefix_i: cast(m, at, stored, dtype)))
+                widen.append(blk.register_forward_hook(lambda m, x, o, at=prefix_i: cast(m, at, stored, torch.bfloat16)))
             for step in REAL_TIMESTEPS:
                 sigma = step / 1000
                 x = (1 - sigma) * clean + sigma * noise
                 store[f"{step}.x"] = x
+                began = time.time()
                 handles = record(model, store, f"{prefix}.{step}.")
                 store[f"{prefix}.{step}.v"] = model(x.to(dtype), torch.full((1, frames), step), context)
                 for handle in handles:
                     handle.remove()
-                print(prefix, step, float(store[f"{prefix}.{step}.v"].float().square().mean().sqrt()), flush=True)
+                print(prefix, step, float(store[f"{prefix}.{step}.v"].float().square().mean().sqrt()), f"{time.time() - began:.0f} s", flush=True)
+            for handle in widen:
+                handle.remove()
     for step in REAL_TIMESTEPS:
         for name in ("block.0", "block.29", "x0", "v"):
             a, b = store[f"bf16.{step}.{name}"].float(), store[f"f32.{step}.{name}"].float()
