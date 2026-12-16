@@ -129,6 +129,7 @@ public sealed partial class Qwen4Model
         int p = st.Length;
         _ropeDelta = st.PositionDelta;
         _ropePosWritten.Clear();
+        _selectionStepWritten.Clear();
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (_cfg.IsLinear(i)) continue;
@@ -136,7 +137,12 @@ public sealed partial class Qwen4Model
             ulong handle = DevicePosFor(be);
             if (handle == 0) continue;
             Qwen4AttentionCache cache = st.Layers[i].Attention!;
-            if (!cache.AllVisible(p)) continue;
+            if (!cache.AllVisible(p))
+            {
+                // Past the budget the step selects on the device where it can (Qwen4Model.SelectionStep.cs); else it runs the multi-row route.
+                if (SelectionStepEligible(be, cache)) PrepareSelectionStep(be, cache, p);
+                continue;
+            }
             cache.EnsureRoomForOne(be);
             EnsureRopeTable(be, p + _ropeDelta + 1);
             if (_ropeDelta != 0) RopePosFor(be);
@@ -155,32 +161,33 @@ public sealed partial class Qwen4Model
         }
     }
 
-    /// <summary>The resident <c>[rows, head dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
+    /// <summary>The resident <c>[rows, rotary dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
     /// <paramref name="rows"/> long.</summary>
     private (Tensor Cos, Tensor Sin) EnsureRopeTable(IBackend be, int rows)
     {
         if (_ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) have) && have.Cos.Shape[0] >= rows) return have;
         int capacity = InitialRopeRows;
         while (capacity < rows) capacity *= 2;
-        int hd = _cfg.HeadDim, R = _cfg.RotaryDim, half = R / 2;
-        float[] cos = new float[(long)capacity * hd], sin = new float[(long)capacity * hd];
-        for (int j = 0; j < half; j++)
+        // One entry per rotated element: the decode rotation reads the table's width as its row stride.
+        int R = _cfg.RotaryDim, half = R / 2;
+        float[] cos = new float[(long)capacity * R], sin = new float[(long)capacity * R];
+        Parallel.For(0, half, j =>
         {
             float invFreq = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
             for (int t = 0; t < capacity; t++)
             {
                 float ang = t * invFreq;
-                cos[(long)t * hd + j] = cos[(long)t * hd + j + half] = MathF.Cos(ang);
-                sin[(long)t * hd + j] = sin[(long)t * hd + j + half] = MathF.Sin(ang);
+                cos[(long)t * R + j] = cos[(long)t * R + j + half] = MathF.Cos(ang);
+                sin[(long)t * R + j] = sin[(long)t * R + j + half] = MathF.Sin(ang);
             }
-        }
+        });
         if (have.Cos is not null)
         {
             be.FreeWeights([have.Cos, have.Sin]);
             have.Cos.Dispose();
             have.Sin.Dispose();
         }
-        (Tensor Cos, Tensor Sin) table = (HostMath.Tensor(cos, capacity, hd), HostMath.Tensor(sin, capacity, hd));
+        (Tensor Cos, Tensor Sin) table = (HostMath.Tensor(cos, capacity, R), HostMath.Tensor(sin, capacity, R));
         be.PreloadWeights([table.Cos, table.Sin]);
         _ropeFull[be] = table;
         _ropeGeneration++;
@@ -188,7 +195,8 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>True when this one-token step may try captured graphs: opted in, no capture has failed, and every backend keeps a device
-    /// position buffer. Whether each segment captures (fused MoE, no expert offload, every key visible) is decided per segment.</summary>
+    /// position buffer. Whether each segment captures (fused MoE, no expert offload, and past the budget a step that selects on the device)
+    /// is decided per segment.</summary>
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
         if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed) return false;
@@ -218,7 +226,8 @@ public sealed partial class Qwen4Model
             if (_moe[i] is { } fused && !fused.CanRunFused(be, 1)) return $"layer {i}'s MoE is not on the fused device-routed stage";
             if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache)
             {
-                if (!cache.AllVisible(p)) return $"layer {i}'s attention is past the selection budget (the selected attention uploads each step's lengths, so it is not replayed)";
+                if (!cache.AllVisible(p) && !SelectionStepReady(be, cache))
+                    return $"layer {i}'s attention is past the selection budget and its selection cannot read this step's counts on the device";
                 if (!cache.FitsOneMore) return $"layer {i}'s attention cache has no room for the row";
             }
         }
@@ -372,7 +381,7 @@ public sealed partial class Qwen4Model
         string? recapture = null;
         if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
         {
-            recapture = segment.Rope != rope ? "the rotary table grew" : "an attention cache grew (its buffers moved)";
+            recapture = segment.Rope != rope ? "the rotary table grew" : "an attention cache grew (its buffers moved) or its selection went live";
             segment.Dispose();
             _segments.Remove(from);
             segment = null;
@@ -453,7 +462,11 @@ public sealed partial class Qwen4Model
         }
         StepGraphReplays++;
         for (int i = from; i < to; i++)
-            if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow(StepPositions(st));
+            if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache)
+            {
+                cache.CommitReplayedRow(StepPositions(st));
+                if (cache.DeviceIndexerLive) cache.CommitReplayedIndexerRow();
+            }
         return segment.Output!;
     }
 
@@ -525,13 +538,14 @@ public sealed partial class Qwen4Model
         return copy.AsReadOnlySpan<float>().ToArray();
     }
 
-    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables. The key is the
-    /// sum of their generations, which only grow, so any move gives a larger key and never one an older capture holds.</summary>
+    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables, and whether each
+    /// layer's selection is live (a live one attends through the selected route). The key is the sum of these, each of which only grows, so
+    /// any change gives a larger key and never one an older capture holds.</summary>
     internal (int Key, int Rope) Generations(Qwen4DecodeState st, int from, int to)
     {
         int g = _ropeGeneration;
         for (int i = from; i < to; i++)
-            if (st.Layers[i].Attention is { } cache) g += cache.Generation;
+            if (st.Layers[i].Attention is { } cache) g += cache.Generation + (cache.IndexerLive ? 1 : 0);
         return (g, _ropeGeneration);
     }
 
@@ -610,6 +624,7 @@ public sealed partial class Qwen4Model
             if (handle != 0) be.FreeDevicePos(handle);
         _ropePos.Clear();
         _ropePosWritten.Clear();
+        ReleaseSelectionStepInputs();
         if (_embedToken != 0) _embedBackend!.FreeDeviceTokenId(_embedToken);
         _embedToken = 0;
         _embedBackend = null;

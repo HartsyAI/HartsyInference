@@ -541,6 +541,7 @@ public sealed partial class CudaBackend
                     AttentionDTypes.F32 | AttentionDTypes.F16 | AttentionDTypes.BF16, HM | AttentionLayouts.TokenMajor) with
                 {
                     MinHeadDim = 64, MaxHeadDim = 256, Gqa = true, Masks = AttentionMaskSupport.Causal, SequenceLengths = true, Lse = true,
+                    DeviceSequenceLengths = true,
                 }, "F.9",
                 (in AttentionCall c) => DecodeLengthsAdmits(in c),
                 (in AttentionCall c) =>
@@ -589,7 +590,7 @@ public sealed partial class CudaBackend
                     AttentionDTypes.F32 | AttentionDTypes.F16 | AttentionDTypes.BF16, HM | AttentionLayouts.TokenMajor) with
                 {
                     MinHeadDim = 64, MaxHeadDim = 256, Gqa = true, Masks = AttentionMaskSupport.Causal, SequenceLengths = true, Lse = true,
-                    PagedKv = true,
+                    PagedKv = true, DeviceSequenceLengths = true,
                 }, "F.10",
                 (in AttentionCall c) => DecodeLengthsPagedAdmits(in c),
                 (in AttentionCall c) =>

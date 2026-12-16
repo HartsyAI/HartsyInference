@@ -939,8 +939,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         float[] hidden = new float[checked(ids.Length * _d)];
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
-        // Text rows at their row index, as AdvancePass sets it for a text pass.
+        // Text rows at their row index, as AdvancePass sets it for a text pass; no pass of it is a prepared decode step.
         _ropeDelta = 0;
+        _selectionStepWritten.Clear();
         Task? second = null;
         // Wall time each stage works and the first stage waits for the second, for the log line after the passes.
         long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = Stopwatch.GetTimestamp();
@@ -1244,6 +1245,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int T = ids.Length, start = st.Length;
         AdvancePasses++;
         _ropeDelta = 0;
+        _selectionStepWritten.Clear();
         // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
         bool textAfterImage = positions is null && st.PositionDelta != 0;
         // After an image the text positions run behind the row index, so they are spelled out on all three axes.
