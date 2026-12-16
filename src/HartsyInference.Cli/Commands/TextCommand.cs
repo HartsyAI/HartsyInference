@@ -40,8 +40,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Maximum new tokens to generate.</summary>
         [CommandOption("--max-tokens")]
-        [Description("Maximum number of tokens to generate.")]
-        public int MaxTokens { get; init; } = 256;
+        [Description("Maximum number of tokens to generate (default 256; the model's own default for an image-to-SVG model, 30000).")]
+        public int? MaxTokens { get; init; }
 
         /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>
         [CommandOption("--temperature")]
@@ -341,7 +341,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         ParamState parameters = new ParamState(Modality.Text) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
-        parameters.Put("max-tokens", settings.MaxTokens.ToString(CultureInfo.InvariantCulture));
+        parameters.PutIfSet("max-tokens", settings.MaxTokens);
         // Unset stays unset so the engine applies the model recommendation; a live run is greedy unless a temperature is asked for.
         if (temperature is { } setTemperature)
             parameters.Put("temperature", setTemperature.ToString(CultureInfo.InvariantCulture));

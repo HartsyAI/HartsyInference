@@ -209,7 +209,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The placements <see cref="LoadedPlacements"/> reports for <paramref name="slots"/>.</summary>
     internal static IReadOnlyList<LoadedModelPlacement> PlacementsOf(IEnumerable<KeyValuePair<string, TextDeviceSlot>> slots) =>
-        [.. slots.Where(entry => entry.Value.LoadedPath is not null && (entry.Value.PlannedPlacement is not null || entry.Value.MossVl is not null))
+        [.. slots.Where(entry => entry.Value.LoadedPath is not null && (entry.Value.PlannedPlacement is not null || entry.Value.MossVl is not null || entry.Value.DeepseekOcr is not null))
             .Select(entry => new LoadedModelPlacement(entry.Key, entry.Value.LoadedPath!, entry.Value.PlannedPlacement ?? SingleDevicePlacement(entry.Key)))];
 
     /// <summary>The placement reported for a model that loads on one device without a planner: it follows the slot's device key.</summary>
@@ -433,7 +433,7 @@ public sealed partial class TextService : ITextService, IDisposable
             try
             {
                 ILlmTokenizer? tokenizer = slot.Model?.Tokenizer ?? slot.SsmModel?.Tokenizer ?? slot.Looped?.Tokenizer ?? slot.HostReference?.Tokenizer
-                    ?? slot.MossVl?.Model.Tokenizer;
+                    ?? slot.MossVl?.Model.Tokenizer ?? slot.DeepseekOcr?.Tokenizer;
                 if (tokenizer is not null)
                     return tokenizer.EncodeOrdinary(text).Length;
             }
@@ -558,7 +558,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
-                outcome = slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
+                outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
+                    : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
                     : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
@@ -1950,6 +1951,17 @@ public sealed partial class TextService : ITextService, IDisposable
                 $"(looked under '{RepoPaths.ModelsRoot()}').");
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
+            if (string.Equals(hfCheckpoint.ModelType, LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType, StringComparison.Ordinal) && DeepseekOcrRuntime.Recognizes(path))
+            {
+                if (KeepsLoadedModel(slot, path, hfDirectory: true))
+                {
+                    LogLoadTimeSettingMismatch(slot, deviceKey, "CacheWeightCasts", request.CacheWeightCasts, slot.CacheWeightCastsApplied);
+                    return;
+                }
+                UnloadSlot(slot, reclaim: true);
+                LoadDeepseekOcr(slot, deviceKey, path, request);
+                return;
+            }
             if (string.Equals(hfCheckpoint.ModelType, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
             {
                 if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -2153,7 +2165,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// before a load uses it too (<see cref="ReplacesLoadedModel"/>), so the wait and the reload cannot disagree. A Hugging Face directory keeps only a host reference model
     /// loaded from it; a GGUF keeps any model loaded from it. Paths compare ordinally, since a case-only difference names another file on a case-sensitive filesystem.</summary>
     private static bool KeepsLoadedModel(TextDeviceSlot slot, string path, bool hfDirectory) =>
-        string.Equals(slot.LoadedPath, path, StringComparison.Ordinal) && (slot.MossVl is not null || (hfDirectory
+        string.Equals(slot.LoadedPath, path, StringComparison.Ordinal) && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
             ? slot.HostReference is not null || slot.SsmModel is not null || slot.Model is not null
             : slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null));
 
@@ -2864,7 +2876,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         slot.ExpertOffloads.Clear();
         if (slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null
-            || slot.MossVl is not null)
+            || slot.MossVl is not null || slot.DeepseekOcr is not null)
         {
             if (slot.Backend is not null)
             {
@@ -2896,6 +2908,8 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.HostReference = null;
         slot.MossVl?.Dispose();
         slot.MossVl = null;
+        slot.DeepseekOcr?.Dispose();
+        slot.DeepseekOcr = null;
         slot.ResidencyPlan = null;
         slot.PlannedPlacement = null;
         slot.PlacementRequested = null;
@@ -3067,6 +3081,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 HfCheckpointInfo? folder = HfCheckpointDirectory.TryProbe(localPath);
                 if (folder?.ModelType == LLM.Models.MossVl.MossVlConfig.ModelType)
                     return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
+                if (folder?.ModelType == LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType && DeepseekOcrRuntime.Recognizes(localPath))
+                    return new TextInputCapabilities(Images: true, Video: false, RealtimeSession: false);
                 // A Kimi K3.1 folder takes images when its files would let the vision route load (the same checks, no tower load).
                 if (folder is not null && HfTextDirectoryLoader.IsKimiK31(folder) && KimiVisionInput.RefusalFromFiles(localPath) is null)
                     return new TextInputCapabilities(Images: true, Video: false, RealtimeSession: false);

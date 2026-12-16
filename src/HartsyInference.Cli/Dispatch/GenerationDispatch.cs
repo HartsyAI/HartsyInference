@@ -186,7 +186,7 @@ public static class GenerationDispatch
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
         {
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                images.Add(LoadImage(path));
+                images.Add(LoadUprightImage(path));
         }
         IReadOnlyList<TextMessage>? conversation = null;
         IReadOnlyList<ToolDefinition>? conversationTools = null;
@@ -220,7 +220,7 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetInt("max-tokens", 256),
+            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetIntOrNull("max-tokens") ?? TextService.DefaultMaxTokens(spec.LocalPath) ?? 256,
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
@@ -313,7 +313,8 @@ public static class GenerationDispatch
         {
             Kind = ArtifactKind.Text,
             Text = text.ToString(),
-            Extension = "txt",
+            // A reply that is one well-formed SVG document (an image-to-SVG model's) is saved as a .svg file.
+            Extension = LLM.OutputParsing.SvgOutput.IsDocument(text.ToString()) ? "svg" : "txt",
             Streamed = !quiet,
             SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
@@ -2056,6 +2057,20 @@ public static class GenerationDispatch
     }
 
     /// <summary>Reads an image file (PNG or BMP) into the engine's RGB24 <see cref="ImageData"/> contract.</summary>
+    /// <summary>An image for a text request: a PNG is read with its alpha and EXIF orientation applied (the vision models' own loaders flatten and rotate
+    /// their input), anything else as <see cref="LoadImage"/> reads it.</summary>
+    private static ImageData LoadUprightImage(string promptPath)
+    {
+        string path = promptPath.Trim().Trim('"');
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Input image not found: {path}");
+        byte[] bytes = File.ReadAllBytes(path);
+        if (path.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) || JpegDecoder.IsJpeg(bytes))
+            return LoadImage(promptPath);
+        DecodedPng png = PngDecoder.DecodeWithAlpha(bytes);
+        return new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height, Alpha = png.Alpha };
+    }
+
     private static ImageData LoadImage(string promptPath)
     {
         string path = promptPath.Trim().Trim('"');
