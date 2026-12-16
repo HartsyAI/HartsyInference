@@ -63,14 +63,17 @@ public sealed class Trellis2FlowWeights : IDisposable
         }
     }
 
-    /// <summary>Opens a torch zip checkpoint (<c>.pt</c>, a plain state dict as Grog3D's flows ship) for an architecture given in code, and checks every tensor. The dense flow's
-    /// complex <c>rope_phases</c> buffer is not read. Tensors are read one at a time, the transformer blocks' linear weights straight to <paramref name="linearDType"/>, so the
-    /// peak is the final size, not the file's.</summary>
+    /// <summary>Opens a torch zip checkpoint (<c>.pt</c>, a plain state dict as Grog3D's flows ship) for an architecture given in code, and checks every tensor as upstream's strict
+    /// <c>load_state_dict</c> does: every name and shape is compared from the file's table before any tensor is read, a second dict in the file (<c>{"model": ..., "ema": ...}</c>)
+    /// is refused, and the dense flow's complex <c>rope_phases</c> buffer must be there and equal the table the engine rebuilds (<see cref="Trellis2RopeTable"/>); a sparse flow
+    /// has no such buffer, so a file that stores one is refused. Tensors are read one at a time, the transformer blocks' linear weights straight to <paramref name="linearDType"/>,
+    /// so the peak is the final size, not the file's.</summary>
     /// <param name="config">The architecture; a <c>.pt</c> carries none.</param>
     /// <param name="linearDType">As for <see cref="Load"/>.</param>
     /// <exception cref="FileNotFoundException">The checkpoint is missing.</exception>
-    /// <exception cref="HartsyInferenceException">A tensor is missing, mis-shaped, or not in the architecture.</exception>
-    public static Trellis2FlowWeights LoadPickle(string checkpointPath, Trellis2FlowConfig config, DType? linearDType = null)
+    /// <exception cref="HartsyInferenceException">A tensor is missing, mis-shaped, or not in the architecture, or the file holds a second dict or other RoPE phases.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled; checked before the first tensor and between tensors.</exception>
+    public static Trellis2FlowWeights LoadPickle(string checkpointPath, Trellis2FlowConfig config, DType? linearDType = null, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
         ArgumentNullException.ThrowIfNull(config);
@@ -82,21 +85,22 @@ public sealed class Trellis2FlowWeights : IDisposable
         try
         {
             loader.OpenLazy(checkpointPath);
+            if (loader.SkippedTensorCount != 0)
+                throw new HartsyInferenceException(
+                    $"'{checkpointPath}' holds {loader.SkippedTensorCount} tensors the loader did not take: it is not one plain state dict (a second dict such as 'ema' is not read).");
+            CheckDescriptors(checkpointPath, config, loader.Descriptors);
             Dictionary<string, Tensor> tensors = new(loader.Descriptors.Count, StringComparer.Ordinal);
             foreach (KeyValuePair<string, PytorchTensorDescriptor> entry in loader.Descriptors)
             {
-                if (entry.Key == RopePhasesKey)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (entry.Key == RopePhasesKey && config.Dense)
                 {
                     // Upstream's forward reads this buffer, the engine rebuilds it: refuse a file whose stored phases are not the rebuilt ones.
-                    if (config.Dense)
-                    {
-                        using Tensor stored = loader.ReadTensor(entry.Key);
-                        double worst = RopePhasesDifference(config, stored);
-                        if (!(worst <= RopePhasesTolerance))
-                            throw new HartsyInferenceException(
-                                $"'{checkpointPath}' stores RoPE phases that differ from the rebuilt table by {worst:E2} (tolerance {RopePhasesTolerance:E0}); the engine does not read the stored ones.");
-                    }
-
+                    using Tensor stored = loader.ReadTensor(entry.Key);
+                    double worst = RopePhasesDifference(config, stored);
+                    if (!(worst <= RopePhasesTolerance))
+                        throw new HartsyInferenceException(
+                            $"'{checkpointPath}' stores RoPE phases that differ from the rebuilt table by {worst:E2} (tolerance {RopePhasesTolerance:E0}); the engine does not read the stored ones.");
                     continue;
                 }
 
@@ -117,6 +121,38 @@ public sealed class Trellis2FlowWeights : IDisposable
             throw;
         }
     }
+
+    /// <summary>Compares the names and shapes in a <c>.pt</c> file's table with the architecture, before anything is read.</summary>
+    private static void CheckDescriptors(string path, Trellis2FlowConfig config, IReadOnlyDictionary<string, PytorchTensorDescriptor> descriptors)
+    {
+        Dictionary<string, long[]> expected = Trellis2FlowKeyMap.Specs(config).ToDictionary(s => s.CheckpointKey, s => s.Shape, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, PytorchTensorDescriptor> entry in descriptors)
+        {
+            if (entry.Key == RopePhasesKey && config.Dense)
+            {
+                if (!RopePhasesShapeMatches(config, entry.Value.Shape))
+                    throw new HartsyInferenceException($"'{path}' stores '{RopePhasesKey}' as {entry.Value.Shape}, expected a complex [{config.DenseTokens}, {config.HeadDim / 2}] buffer.");
+                continue;
+            }
+
+            if (!expected.TryGetValue(entry.Key, out long[]? shape))
+                throw new HartsyInferenceException($"'{path}' holds '{entry.Key}', which this architecture does not use.");
+            if (!entry.Value.Shape.Equals(new TensorShape(shape)))
+                throw new HartsyInferenceException($"'{path}' stores '{entry.Key}' as {entry.Value.Shape}, expected {new TensorShape(shape)}.");
+        }
+
+        foreach (string key in expected.Keys)
+        {
+            if (!descriptors.ContainsKey(key))
+                throw new HartsyInferenceException($"'{path}' is missing '{key}'.");
+        }
+
+        if (config.Dense && !descriptors.ContainsKey(RopePhasesKey))
+            throw new HartsyInferenceException($"'{path}' has no '{RopePhasesKey}': the dense flow registers it as a buffer, so upstream's strict load refuses a file without it.");
+    }
+
+    private static bool RopePhasesShapeMatches(Trellis2FlowConfig config, TensorShape shape)
+        => shape.Rank == 3 && shape[0] == config.DenseTokens && shape[1] == config.HeadDim / 2 && shape[2] == 2;
 
     /// <summary>Checks and widens already-loaded <paramref name="tensors"/>; <paramref name="loaders"/> are released with the result.</summary>
     public static Trellis2FlowWeights FromTensors(
@@ -170,7 +206,7 @@ public sealed class Trellis2FlowWeights : IDisposable
     internal static double RopePhasesDifference(Trellis2FlowConfig config, Tensor stored)
     {
         int tokens = config.DenseTokens, pairs = config.HeadDim / 2;
-        if (stored.DType != DType.F32 || stored.ElementCount != (long)tokens * pairs * 2)
+        if (stored.DType != DType.F32 || !RopePhasesShapeMatches(config, stored.Shape))
             return double.PositiveInfinity;
         using Trellis2RopeTable table = Trellis2RopeTable.Build(config.HeadDim, Trellis2RopeTable.DenseGridPositions(config.Resolution), tokens);
         ReadOnlySpan<float> cos = table.Cos.AsReadOnlySpan<float>(), sin = table.Sin.AsReadOnlySpan<float>(), have = stored.AsReadOnlySpan<float>();
