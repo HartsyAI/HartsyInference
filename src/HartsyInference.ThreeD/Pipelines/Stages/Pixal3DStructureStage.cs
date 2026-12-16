@@ -50,35 +50,23 @@ public sealed class Pixal3DStructureStage : IPixal3DStructureStage, IDisposable
         ArgumentNullException.ThrowIfNull(cond);
         ArgumentNullException.ThrowIfNull(negCond);
         Trellis2DeviceMemory.ReleaseAll(backend, cond.Global, cond.Proj, negCond.Global, negCond.Proj);
-        using Trellis2FlowWeights weights = Trellis2FlowWeights.Load(_flowPath);
-        if (!weights.Config.HasProjection)
-            throw new InvalidOperationException($"'{_flowPath}' is not a projection flow; Pixal3D's structure flow has image_attn_mode \"proj\".");
-        using Trellis2SparseStructureFlow flow = new(weights);
-        int r = flow.Config.Resolution;
-        using Tensor noise = SeedGenerator.CreateNoise(new TensorShape([1L, flow.Config.InChannels, r, r, r]), seed);
-        Tensor latent;
-        backend.PreloadWeights(flow.EnumerateWeights());
-        try
-        {
-            latent = RectifiedFlowSampler.Sample(
-                backend,
-                noise,
-                parameters,
-                (x, tModel, conditional) =>
+        using Tensor latent = Trellis2StructureFlowRunner.SampleLatent(
+            backend,
+            () => Trellis2FlowWeights.Load(_flowPath),
+            weights =>
+            {
+                if (!weights.Config.HasProjection)
+                    throw new InvalidOperationException($"'{_flowPath}' is not a projection flow; Pixal3D's structure flow has image_attn_mode \"proj\".");
+                return ((flow, x, tModel, conditional) =>
                 {
                     Pixal3DCondition c = conditional ? cond : negCond;
                     return flow.Forward(backend, x, tModel, c.Global, c.Proj);
-                },
-                onStep);
-        }
-        finally
-        {
-            backend.Sync();
-            backend.FreeWeights(flow.EnumerateWeights());
-        }
-
-        using (latent)
-            return _decoder.Decode(backend, latent, outputResolution);
+                }, null);
+            },
+            config => SeedGenerator.CreateNoise(Trellis2StructureFlowRunner.NoiseShape(config), seed),
+            parameters,
+            onStep);
+        return _decoder.Decode(backend, latent, outputResolution);
     }
 
     public void Dispose() => _decoder.Dispose();

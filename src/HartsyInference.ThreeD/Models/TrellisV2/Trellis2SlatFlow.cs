@@ -37,7 +37,11 @@ public sealed class Trellis2SlatFlow : IDisposable
 
     /// <summary>As <see cref="Forward(IBackend, Tensor, int[], float, Tensor)"/> for a projection flow, which also takes <paramref name="proj"/>
     /// <c>[1, N, ProjInChannels]</c>, one feature row per voxel in the order of <paramref name="coords"/>.</summary>
-    public Tensor Forward(IBackend backend, Tensor x, int[] coords, float tModel, Tensor cond, Tensor? proj)
+    public Tensor Forward(IBackend backend, Tensor x, int[] coords, float tModel, Tensor cond, Tensor? proj) => Forward(backend, x, coords, tModel, cond, proj, null);
+
+    /// <summary>As above, with <paramref name="residuals"/> (<c>[1, N, ModelChannels]</c> each, in the order of <paramref name="coords"/>) added to the tokens before the blocks of
+    /// their index: a point-conditioned flow's adapters, which depend on the scene and not on the step, so a sampler computes them once.</summary>
+    public Tensor Forward(IBackend backend, Tensor x, int[] coords, float tModel, Tensor cond, Tensor? proj, IReadOnlyList<Tensor>? residuals)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(coords);
@@ -60,7 +64,7 @@ public sealed class Trellis2SlatFlow : IDisposable
 
         Tensor h = _core.Embed(backend, x);
         using Tensor mod = _core.SharedModulation(backend, tModel);
-        Tensor blocks = _core.RunBlocks(backend, h, mod, cond, proj, _rope);
+        Tensor blocks = _core.RunBlocks(backend, h, mod, cond, proj, _rope, residuals);
         return _core.Project(backend, blocks);
     }
 

@@ -40,6 +40,13 @@ public sealed class ChatRequestFieldTests
         Assert.Equal(expected, CompatEndpoints.ToTextRequest(Parse(fields)).MaxTokens);
 
     [Theory]
+    [InlineData("\"max_tokens\":50", true)]
+    [InlineData("\"max_completion_tokens\":4096", true)]
+    [InlineData("", false)]
+    public void ALimitTheCallerNeverSetStaysUnsetSoAModelCanFillInItsOwn(string fields, bool set) =>
+        Assert.Equal(set, CompatEndpoints.ToTextRequest(Parse(fields)).HasMaxTokens);
+
+    [Theory]
     [InlineData("\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]", "at most 4")]
     [InlineData("\"stop\":[\"a\",\"\",\"\",\"\",\"b\"]", "at most 4")]
     [InlineData("\"stop\":[1]", "stop must be")]

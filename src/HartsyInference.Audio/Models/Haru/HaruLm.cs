@@ -10,7 +10,7 @@ internal sealed unsafe class HaruLm : IDisposable
 {
     private readonly HaruConfig _config;
     private readonly Qwen35Model _trunk;
-    private readonly Tensor _embedTable;
+    private readonly Tensor _headTable;
     private readonly HaruAudioProjector _modelAudio;
     private readonly HaruAudioProjector _userAudio;
     private readonly float _latentBias;
@@ -18,22 +18,75 @@ internal sealed unsafe class HaruLm : IDisposable
     private float[]? _streamRow;
 
     /// <summary>Builds the trunk and projectors over <paramref name="weights"/> (<c>lm.*</c>, <c>model_audio_proj.*</c>,
-    /// <c>user_audio_proj.*</c>, <c>latent_scale</c>, <c>latent_bias</c>), which must outlive it. <paramref name="capacity"/> is the
-    /// most positions a conversation may reach: prompt plus frames.</summary>
+    /// <c>user_audio_proj.*</c>, <c>latent_scale</c>, <c>latent_bias</c>, and <c>lm_head.weight</c> when the head is untied), which must
+    /// outlive it. <paramref name="capacity"/> is the most positions a conversation may reach: prompt plus frames.</summary>
     internal HaruLm(HaruConfig config, IReadOnlyDictionary<string, Tensor> weights, int capacity)
+        : this(config, weights, HuggingFaceTrunk(config, weights, capacity), capacity)
+    {
+    }
+
+    /// <summary>Builds the model over a trunk loaded elsewhere (the GGUF release keeps the trunk in its own file), which it takes over and
+    /// disposes with itself. <paramref name="weights"/> holds the rest: the projectors and the latent scale and bias.</summary>
+    internal HaruLm(HaruConfig config, IReadOnlyDictionary<string, Tensor> weights, Qwen35Model trunk, int capacity)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(weights);
+        ArgumentNullException.ThrowIfNull(trunk);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         _config = config;
+        _trunk = trunk;
         Capacity = Math.Min(capacity, config.Lm.MaxPositionEmbeddings);
-        _latentBias = Scalar(weights, "latent_bias");
-        _latentScale = Scalar(weights, "latent_scale");
-        _embedTable = weights.TryGetValue("lm.embed_tokens.weight", out Tensor? table)
-            ? table : throw new KeyNotFoundException("The Haru checkpoint has no tensor 'lm.embed_tokens.weight'.");
-        _trunk = Qwen35Model.FromHuggingFace(weights, config.Lm, Capacity, "lm", lmHeadKey: null);
-        _modelAudio = new HaruAudioProjector(weights, "model_audio_proj", config.LatentDim, config.Lm.HiddenSize);
-        _userAudio = new HaruAudioProjector(weights, "user_audio_proj", config.LatentDim, config.Lm.HiddenSize);
+        try
+        {
+            if (trunk.DModel != config.Lm.HiddenSize || trunk.VocabSize != config.Lm.VocabSize)
+            {
+                throw new InvalidDataException(
+                    $"The trunk is {trunk.DModel} wide over {trunk.VocabSize} tokens; the config says {config.Lm.HiddenSize} over {config.Lm.VocabSize}.");
+            }
+            if (trunk.NumLayers != config.Lm.NumLayers)
+            {
+                throw new InvalidDataException($"The trunk has {trunk.NumLayers} layers; the config says {config.Lm.NumLayers}.");
+            }
+            if (trunk.RoutesWithSelectionBias != config.HasRouterBias)
+            {
+                throw new InvalidDataException(config.HasRouterBias
+                    ? "The config names a router selection bias, but the trunk's experts are picked without one (a stock GGUF lacks the bias tensors)."
+                    : "The trunk's experts are picked on a selection bias the config does not name.");
+            }
+            if (trunk.HasUntiedHead == config.Lm.TieWordEmbeddings)
+            {
+                throw new InvalidDataException(config.Lm.TieWordEmbeddings
+                    ? "The config ties the output head to the embedding, but the trunk has its own head."
+                    : "The config has an untied output head, but the trunk has none.");
+            }
+            _latentBias = Scalar(weights, "latent_bias");
+            _latentScale = Scalar(weights, "latent_scale");
+            // The PAD/EOP logits come from the output head the text logits use: the embedding table when it is tied, else its own matrix.
+            _headTable = trunk.HeadTable;
+            if (_headTable.DType.IsQuantized)
+            {
+                throw new NotSupportedException($"The output head is {_headTable.DType.Name}; the PAD/EOP logits read its rows as F32, F16 or BF16.");
+            }
+            _modelAudio = new HaruAudioProjector(weights, "model_audio_proj", config.LatentDim, config.Lm.HiddenSize);
+            _userAudio = new HaruAudioProjector(weights, "user_audio_proj", config.LatentDim, config.Lm.HiddenSize);
+        }
+        catch
+        {
+            trunk.Dispose();
+            throw;
+        }
+    }
+
+    private static Qwen35Model HuggingFaceTrunk(HaruConfig config, IReadOnlyDictionary<string, Tensor> weights, int capacity)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(weights);
+        if (!weights.ContainsKey("lm.embed_tokens.weight"))
+        {
+            throw new KeyNotFoundException("The Haru checkpoint has no tensor 'lm.embed_tokens.weight'.");
+        }
+        return Qwen35Model.FromHuggingFace(weights, config.Lm, Math.Min(capacity, config.Lm.MaxPositionEmbeddings), "lm",
+            lmHeadKey: config.Lm.TieWordEmbeddings ? null : "lm_head.weight");
     }
 
     internal int HiddenSize => _config.Lm.HiddenSize;
@@ -106,7 +159,7 @@ internal sealed unsafe class HaruLm : IDisposable
     }
 
     /// <summary>The logits of <paramref name="tokens"/> at row <paramref name="row"/> of <paramref name="hidden"/>, with the dot products
-    /// taken in F32 or wider from the F32 embedding rows. The decision to stay silent or start speaking is finer than BF16 resolves at
+    /// taken in F32 or wider from the output head's rows. The decision to stay silent or start speaking is finer than BF16 resolves at
     /// the magnitude of these logits.</summary>
     internal void StreamLogits(Tensor hidden, int row, ReadOnlySpan<int> tokens, Span<float> destination)
     {
@@ -130,7 +183,7 @@ internal sealed unsafe class HaruLm : IDisposable
             }
             fixed (float* e = embedding)
             {
-                Qwen35Model.CopyEmbeddingRow(_embedTable, tokens[i], h, e);
+                Qwen35Model.CopyEmbeddingRow(_headTable, tokens[i], h, e);
             }
             double sum = 0;
             for (int c = 0; c < h; c++)

@@ -18,11 +18,13 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
 {
     private const string Fixture = "Fixtures/vggt_omega_tiny.safetensors";
 
-    // Measured on the 3060 (relative RMS, worst output of the fixture): Vulkan 2.1e-6, CUDA 5.1e-4 (the CUDA backend's matrix multiplies are not plain F32); the bounds are
-    // about four times those, so a result near either is a finding.
+    // Measured on the 3060 (relative RMS, worst output of the fixture): Vulkan 2.1e-6, CUDA with TF32 5.1e-4 (depth_conf), CUDA in plain F32 inside ExactGemmScope 2.1e-6 (depth;
+    // depth_conf 1.5e-6): the CUDA deviation is TF32, and the exact run is as close as Vulkan. The bounds are about four times those, so a result near one of them is a finding.
     private const double VulkanBound = 8e-6;
     private const double CudaBound = 2e-3;
+    private const double ExactBound = 8e-6;
     private double _bound;
+    private bool _exact;
 
     private static readonly VggtOmegaConfig Tiny = new()
     {
@@ -40,6 +42,22 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
         }
 
         using CudaBackend backend = new(0, HartsyInference.LLM.Tests.CudaPtxDirectory.Resolve());
+        Run(backend);
+    }
+
+    /// <summary>The same on CUDA inside <see cref="ExactGemmScope"/> (plain F32 matrix multiplies and attention, no TF32): shows whether the CUDA numbers above come from TF32.</summary>
+    [Fact]
+    public void OnCuda_UnderExactGemm_EveryOutputMatchesUpstream()
+    {
+        if (!CudaContext.IsAvailable())
+        {
+            output.WriteLine("SKIPPED: CUDA unavailable");
+            return;
+        }
+
+        using CudaBackend backend = new(0, HartsyInference.LLM.Tests.CudaPtxDirectory.Resolve());
+        using ExactGemmScope exact = new(backend);
+        _exact = true;
         Run(backend);
     }
 
@@ -65,8 +83,8 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
 
     private void Run(IBackend backend)
     {
-        _bound = backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
-        output.WriteLine($"backend {backend.GetType().Name}, build {(IsDebug ? "Debug" : "Release")}");
+        _bound = _exact ? ExactBound : backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
+        output.WriteLine($"backend {backend.GetType().Name}{(_exact ? " (exact GEMM)" : "")}, build {(IsDebug ? "Debug" : "Release")}");
         using SafeTensorsLoader loader = new();
         loader.Load(Path.Combine(AppContext.BaseDirectory, Fixture));
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();

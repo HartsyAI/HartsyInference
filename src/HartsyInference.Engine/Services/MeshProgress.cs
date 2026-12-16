@@ -43,19 +43,10 @@ internal static class MeshProgress
     public static StepPreview Map(string modelId, bool textured, int grid, GenerationProgress progress)
     {
         (string Name, double Weight)[] stages = [.. Stages(modelId, textured, grid)];
-        int index = Array.FindIndex(stages, s => s.Name == progress.Stage);
         StepPreview fallback = Plain(progress.Step, progress.TotalSteps, progress.Stage, progress.StageStep, progress.StageSteps);
-        if (index < 0 || progress.TotalSteps <= 0)
-            return fallback;
-        double total = stages.Sum(s => s.Weight);
-        double before = stages.Take(index).Sum(s => s.Weight);
-        double within = progress.StageSteps > 0 ? Math.Clamp((double)progress.StageStep / progress.StageSteps, 0, 1) : 1;
-        return fallback with
-        {
-            StageIndex = index + 1,
-            StageCount = stages.Length,
-            OverallFraction = (float)Math.Clamp((before + stages[index].Weight * within) / total, 0, 1),
-        };
+        return progress.TotalSteps <= 0
+            ? fallback
+            : StageWeights.Weighted(stages, progress.Stage, progress.StageStep, progress.StageSteps, fallback);
     }
 
     /// <summary>The stages one run reports, in order: only those its pipeline ticks, so the stage count matches the stages a host sees.</summary>

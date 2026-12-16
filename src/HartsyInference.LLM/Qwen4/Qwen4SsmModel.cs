@@ -85,6 +85,10 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         }
     }
 
+    /// <summary>Test hook: a model over a trunk built in memory (no GGUF), so a test can drive <see cref="ReusePrefix"/> on a trunk whose
+    /// decode steps capture graphs. The model owns <paramref name="trunk"/>.</summary>
+    internal static Qwen4SsmModel ForTrunkForTest(Qwen4Model trunk) => new(trunk, new GgufMetadata());
+
     private static Qwen4Config ReadConfig(string path, int? vocabSize, out GgufMetadata metadata)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
@@ -184,12 +188,54 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         int kept = 0;
         bool whole = false;
         int need = _model.ContextFor(promptIds.Count, replyTokens);
-        if (key == _stateKey && !_imageState && !_state.Faulted && _state.Length > 0 && (need == 0 ? _stateContext == 0 : need <= _stateContext))
+        bool held = _state.Length > 0;
+        bool scoped = held && key == _stateKey && !_imageState && !_state.Faulted;
+        string? dropped = !held || scoped ? null
+            : key != _stateKey ? "the request is in another conversation scope (tenant, model or prefix key)"
+            : _imageState ? "the held conversation began with an image"
+            : "the held conversation's last forward failed";
+        string? grew = null;
+        if (scoped && need > _stateContext && _stateContext > 0)
         {
-            int held = _state.Length;
-            if (held < promptIds.Count && StartsWith(promptIds, _state.Ids, held))
+            // The conversation outgrew the context its caches were sized for: grow them in place, with the same headroom a new long
+            // conversation gets, so the reused rows stay and the following turns fit too; without the room, the exact need; else drop it.
+            if (!HoldsAPrefixOf(promptIds))
             {
-                kept = held;
+                dropped = NoPrefix;
+            }
+            else
+            {
+                int from = _stateContext;
+                int roomy = _model.ContextFor(promptIds.Count, (int)Math.Min(int.MaxValue,
+                    (long)Math.Max(replyTokens, Qwen4Model.ReplyAllowance) + GrowthHeadroom(promptIds.Count)));
+                // Every captured step segment over an attention layer holds the old buffers' pointers and recaptures after the growth
+                // anyway: release them first, so their graph-owned memory is free for the check and the copies, as ReplaceState does.
+                _model.ReleaseStepGraphs(_state);
+                string? refusal = _model.TryGrowState(_state, roomy, out long extra);
+                int to = roomy;
+                if (refusal is not null && need < roomy)
+                {
+                    // The exact need; the check counts any cache the first attempt already grew as grown, and its reason replaces the first's.
+                    refusal = _model.TryGrowState(_state, need, out extra);
+                    to = need;
+                }
+                if (refusal is null)
+                {
+                    _stateContext = to;
+                    grew = $"grew the attention caches {from:N0} -> {to:N0} tokens (+{extra >> 20:N0} MB)";
+                }
+                else
+                {
+                    dropped = refusal;
+                }
+            }
+        }
+        if (scoped && (need == 0 ? _stateContext == 0 : need <= _stateContext))
+        {
+            int length = _state.Length;
+            if (length < promptIds.Count && StartsWith(promptIds, _state.Ids, length))
+            {
+                kept = length;
                 whole = true;
             }
             else
@@ -197,8 +243,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                 for (int i = _marks.Count - 1; i >= 0 && kept == 0; i--)
                 {
                     Qwen4Model.StateMark mark = _marks[i];
-                    // mark.Length <= held holds once the pruning below has run; it stays as a guard.
-                    if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids,
+                    // mark.Length <= length holds once the pruning below has run; it stays as a guard.
+                    if (mark.Length < promptIds.Count && mark.Length <= length && StartsWith(promptIds, _state.Ids,
                         mark.Length) && _model.TryRollBack(_state, mark))
                         kept = mark.Length;
                 }
@@ -209,7 +255,20 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                     _marks[i].Dispose();
                     _marks.RemoveAt(i);
                 }
+                if (kept == 0) dropped ??= length >= promptIds.Count && Enumerable.Range(0, promptIds.Count).All(i => promptIds[i] == _state.Ids[i])
+                    ? "the prompt adds nothing to the held conversation and no mark before its end could be gone back to" : NoPrefix;
             }
+        }
+        // A growth followed by a rollback the state refused keeps nothing: that is a drop, and the note says what happened before it.
+        if (kept == 0 && grew is not null) dropped = $"{dropped ?? "no mark could be gone back to"} (after it {grew})";
+        LastReuseNote = kept > 0 && grew is not null ? $"{grew}, kept {kept:N0} cached tokens"
+            : dropped is null ? null : $"dropped the held conversation: {dropped}";
+        if (LastReuseNote is not null)
+        {
+            // A new chat (a prompt that does not start with the held one) is the common case: it goes to the debug log.
+            string line = $"[Qwen4] Conversation reuse: {LastReuseNote}.";
+            if (grew is null && dropped == NoPrefix) Logs.Debug(line);
+            else Logs.Info(line);
         }
         if (kept == 0)
         {
@@ -248,6 +307,28 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         {
             SizeState(promptTokens, replyTokens);
         }
+    }
+
+    /// <summary>The drop reason of a prompt that is not a continuation of the held conversation (a new chat).</summary>
+    private const string NoPrefix = "the prompt does not start with the held conversation or one of its marks";
+
+    /// <summary>The note of the last <see cref="ReusePrefix"/>: the caches it grew, or why it dropped the held conversation; null when it
+    /// kept the state as it was or held none.</summary>
+    public string? LastReuseNote { get; private set; }
+
+    /// <summary>Whether <paramref name="promptIds"/> starts with every id the state holds, or with one of its marks, and goes past it: what
+    /// <see cref="ReusePrefix"/> would keep, checked without going back.</summary>
+    private bool HoldsAPrefixOf(IReadOnlyList<int> promptIds)
+    {
+        int length = _state.Length;
+        if (length < promptIds.Count && StartsWith(promptIds, _state.Ids, length)) return true;
+        foreach (Qwen4Model.StateMark mark in _marks)
+        {
+            if (mark.Length < promptIds.Count && mark.Length <= length && StartsWith(promptIds, _state.Ids, mark.Length)
+                && _model.CanRollBack(_state, mark))
+                return true;
+        }
+        return false;
     }
 
     private static bool StartsWith(IReadOnlyList<int> ids, List<int> prefix, int length)

@@ -19,7 +19,7 @@ namespace HartsyInference.Audio.Tests.AceFlash;
 [Trait("Category", "Integration")]
 public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
 {
-    private static string Env(string name) => Environment.GetEnvironmentVariable(name)!;
+    private static string Env(string name) => RealWeightsFactAttribute.Resource(name);
 
     private static CheckpointSource Open(string path) => CheckpointSource.Open(path, new CheckpointOpenOptions());
 
@@ -65,7 +65,7 @@ public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
     }
 
     /// <summary>The longest song there is, 600 seconds with the most text the model reads: the silence table wraps and every row attends to 17,562 others. There is no reference at
-    /// this length, so it checks that the stage fits the card, stays finite and keeps its level.</summary>
+    /// this length, so it checks that the stage fits the card, stays finite and keeps its level, in windows and as one sequence.</summary>
     [CudaRealWeightsFact("ACE_FLASH_FLOW_REFERENCE", "ACE_FLASH_COMFY")]
     public void TenMinutes_FitTheCard()
     {
@@ -78,22 +78,30 @@ public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
         int[] written = Ids(JsonDocument.Parse(File.ReadAllText(Path.Combine(Env("ACE_FLASH_FLOW_REFERENCE"), "song.json"))).RootElement, "codes");
         int[] codes = [.. Enumerable.Range(0, AceFlashFlowModel.MaxFrames).Select(i => written[i % written.Length])];
         using Tensor prompt = Repeated(expected.Weights["prompt"], 512), lyric = Repeated(expected.Weights["lyric"], 2048);
+        Level(cuda, "windows", () => AceFlashWindows.Render(cuda, model, codes, prompt, lyric, seed: 11));
         using AceFlashFlowModel.Song song = model.Prepare(cuda, codes, prompt, lyric);
         using Tensor noise = new(new TensorShape(1, codes.Length, AceFlashFlowModel.Channels), DType.F32);
         AceFlashNoise.Draw(codes.Length, 11).CopyTo(noise.AsSpan<float>());
+        Level(cuda, "one sequence", () => AceFlashSolver.Solve(cuda, noise, song.Velocity));
+    }
+
+    private void Level(CudaBackend cuda, string name, Func<Tensor> render)
+    {
         Stopwatch clock = Stopwatch.StartNew();
-        using Tensor latents = AceFlashSolver.Solve(cuda, noise, song.Velocity);
+        using Tensor latents = render();
         cuda.Sync();
         clock.Stop();
         ReadOnlySpan<float> values = latents.AsReadOnlySpan<float>();
-        double[] seconds = new double[codes.Length / AceFlashFlowModel.FramesPerSecond];
+        const int second = AceFlashFlowModel.Channels * AceFlashFlowModel.FramesPerSecond;
+        double[] seconds = new double[values.Length / second];
         for (int i = 0; i < values.Length; i++)
         {
             Assert.True(float.IsFinite(values[i]), $"value {i} is {values[i]}");
-            seconds[i / (AceFlashFlowModel.Channels * AceFlashFlowModel.FramesPerSecond)] += values[i] * values[i] / (double)(AceFlashFlowModel.Channels * AceFlashFlowModel.FramesPerSecond);
+            seconds[i / second] += values[i] * values[i] / (double)second;
         }
-        output.WriteLine($"{codes.Length} frames in {clock.Elapsed.TotalSeconds:F1} s, RMS of a second {Math.Sqrt(seconds.Min()):F3} to {Math.Sqrt(seconds.Max()):F3}, "
-            + $"after the silence table wraps {Math.Sqrt(seconds[400..].Average()):F3}, before {Math.Sqrt(seconds[..400].Average()):F3}, pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB");
+        output.WriteLine($"{name}: {seconds.Length} s of audio in {clock.Elapsed.TotalSeconds:F1} s, RMS of a second {Math.Sqrt(seconds.Min()):F3} to "
+            + $"{Math.Sqrt(seconds.Max()):F3}, from 400 s on {Math.Sqrt(seconds[400..].Average()):F3}, before {Math.Sqrt(seconds[..400].Average()):F3}, "
+            + $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB");
         Assert.InRange(Math.Sqrt(seconds[400..].Average()) / Math.Sqrt(seconds[..400].Average()), 0.8, 1.25);
     }
 
@@ -144,10 +152,16 @@ public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
         double whole;
         using (AceFlashFlowModel.Song own = model.Prepare(device, codes, first, second))
         using (Tensor latents = AceFlashSolver.Solve(device, noise, own.Velocity)) whole = Distance(device, latents, expected.Weights["latents"]);
+        int[] longer = expected.Weights["codes_windows"].AsReadOnlySpan<int>().ToArray();
+        clock.Restart();
+        using Tensor joined = AceFlashWindows.Render(device, model, longer, expected.Weights["prompt"], expected.Weights["lyric"], seed: 11);
+        double windowSeconds = clock.Elapsed.TotalSeconds, windows = Distance(device, joined, expected.Weights["latents_windows"]);
+        output.WriteLine($"{longer.Length} frames in windows: relRMS {windows:E2}, {windowSeconds:F2} s");
         string report = $"relRMS: prompt {promptDistance:E2}, lyrics {lyricDistance:E2}, noise {noiseDistance:E2}, one call {call:E2}, latents {solved:E2}, latents from our own encodings {whole:E2}; "
             + $"{codes.Length} frames in {clock.Elapsed.TotalSeconds:F2} s, pool reserved {owned.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
         output.WriteLine(report);
-        Assert.True(promptDistance < textBound && lyricDistance < textBound && noiseDistance < 1e-6 && call < callBound && solved < latentBound && whole < 3 * latentBound, report);
+        Assert.True(promptDistance < textBound && lyricDistance < textBound && noiseDistance < 1e-6 && call < callBound && solved < latentBound && whole < 3 * latentBound
+            && windows < 2 * latentBound, report);
     }
 
     private static Tensor Encode(IBackend backend, Dictionary<string, Tensor> weights, string prefix, string inner, int limit, int[] ids)
