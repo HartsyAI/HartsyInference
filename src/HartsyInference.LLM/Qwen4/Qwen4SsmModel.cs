@@ -169,7 +169,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
 
     /// <summary>Keeps the last conversation's state for a prompt under the same <paramref name="key"/> that starts with what it holds: every
     /// id of the state (the last prompt and the reply as generated), or else the longest mark (<see cref="MarkLead"/> tokens before the end of
-    /// a recent prompt) the prompt starts with, the state going back to it. The prompt must be longer than what is kept and fit the context the caches were
+    /// a recent prompt) the prompt starts with, the state going back to it. The prompt must be longer than what is kept and fit the
+    /// context the caches were
     /// sized for; otherwise the state starts over, sized by <see cref="ReserveContext"/>. Prefilling only the new tokens equals a fresh state
     /// run in the same passes to the bit; against one pass over the whole prompt only the summation order of the passes differs.</summary>
     public int ReusePrefix(IReadOnlyList<int> promptIds, int replyTokens, string key)
@@ -194,7 +195,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                 {
                     Qwen4Model.StateMark mark = _marks[i];
                     // mark.Length <= held holds once the pruning below has run; it stays as a guard.
-                    if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids, mark.Length) && _model.TryRollBack(_state, mark))
+                    if (mark.Length < promptIds.Count && mark.Length <= held && StartsWith(promptIds, _state.Ids,
+                        mark.Length) && _model.TryRollBack(_state, mark))
                         kept = mark.Length;
                 }
                 // Marks past the point the state went back to describe rows it no longer holds.
@@ -268,7 +270,8 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         _stateContext = tokens;
     }
 
-    /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the next-token logits.
+    /// <summary>Appends <paramref name="ids"/> (the new tokens) to the sequence, runs the trunk over those rows only, and returns the
+    /// next-token logits.
     /// A call refused before it runs (a token outside the vocabulary, a sequence past the context) leaves the conversation as it was; one that
     /// fails partway faults the state, which is then replaced, so the next turn prefills from the start. A failure that does not fault it (a
     /// mark between the passes, or the projection after the trunk ran) keeps a state whose ids match its rows, so the next turn reuses or rolls

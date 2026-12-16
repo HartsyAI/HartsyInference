@@ -66,7 +66,8 @@ public sealed partial class Qwen4Model
             foreach (Tensor? t in recurrent) t?.Dispose();
             throw;
         }
-        return new StateMark { Length = st.Length, PositionDelta = st.PositionDelta, Conv = conv, Recurrent = recurrent, Ple = ple, IndexerLive = live };
+        return new StateMark { Length = st.Length, PositionDelta = st.PositionDelta, Conv = conv, Recurrent = recurrent, Ple = ple,
+            IndexerLive = live };
     }
 
     /// <summary>Takes <paramref name="st"/> back to <paramref name="mark"/>, taken on the same state: the copied state goes back into the
@@ -82,7 +83,8 @@ public sealed partial class Qwen4Model
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (st.Layers[i].Attention is not { } cache) continue;
-            if (cache.IndexerLive != mark.IndexerLive[i] || (cache.IndexerLive && !cache.DeviceIndexerLive && cache.Count != mark.Length)) return false;
+            if (cache.IndexerLive != mark.IndexerLive[i] || (cache.IndexerLive && !cache.DeviceIndexerLive &&
+                cache.Count != mark.Length)) return false;
         }
         for (int i = 0; i < _cfg.NumLayers; i++)
         {

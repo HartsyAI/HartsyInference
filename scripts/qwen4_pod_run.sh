@@ -26,8 +26,8 @@
 #                 resident, the chat fact with the default placement and only GPU 0 visible (must plan Offload); with two GPUs, the
 #                 split on cuda:0+cuda:1 with QWEN4_BALLAST_SPLIT_FREE_MIB free on each, which must offload experts
 #   cli           the CLI text command: catalog id, model path, thinking with low effort, seeded sampling twice, a long prompt file,
-#                 the image refusal; the split on two GPUs
-#   api           the API server: scripts/qwen4_api_check.py (non-streamed, streamed, thinking, effort, concurrency, image refusal,
+#                 an image question; the split on two GPUs
+#   api           the API server: scripts/qwen4_api_check.py (non-streamed, streamed, thinking, effort, concurrency, an image question,
 #                 long context, soak), then /admin/memory/free must give the model's memory back
 #   collect       summary.txt (every stage, gate and speed line) and a tarball of the run folder without the logits files
 # Optional, not in `all`:
@@ -764,8 +764,9 @@ PY
         "ignored" || failed=$((failed + 1))
     python3 -c 'import base64, sys; sys.path.insert(0, sys.argv[2]); import qwen4_api_check as a; open(sys.argv[1], "wb").write(base64.b64decode(a.pixel_png()))' \
         "${CLI_DIR}/pixel.png" "${REPO_ROOT}/scripts"
-    cli_case image_refused refuse "image|vision" -m qwen4exp --device cuda:0 --image "${CLI_DIR}/pixel.png" --max-tokens 16 \
-        "What is in this image?" || failed=$((failed + 1))
+    # The mmproj sits beside the model (the catalog layout), so the image is answered: the solid grey image is named, a refusal fails.
+    cli_case image_answer ok "gr[ae]y" -m qwen4exp --device cuda:0 --no-thinking --image "${CLI_DIR}/pixel.png" --max-tokens 32 \
+        "What colour is this image? Answer in one word." || failed=$((failed + 1))
     if [[ "$(gpu_count)" -ge 2 ]]; then
         cli_case split ok "canberra" -m qwen4exp --device "cuda:0+cuda:1" --no-thinking --max-tokens 48 \
             "What is the capital city of Australia? Answer in one word." || failed=$((failed + 1))

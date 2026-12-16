@@ -48,18 +48,22 @@ internal static class TextSamplingDefaults
             ?? (slot.HostReference is Qwen4TextModel ? Qwen4TextModel.ModelType : null)
             ?? slot.Model?.Architecture ?? slot.Looped?.Architecture ?? slot.TpCheckpoint?.Architecture;
 
-    /// <summary>Whether a request that sets neither a thinking switch nor an effort renders in thinking mode on <paramref name="architecture"/>. Qwen4's reference
+    /// <summary>Whether a request that sets neither a thinking switch nor an effort renders in thinking mode on
+    /// <paramref name="architecture"/>. Qwen4's reference
     /// encoder maps an unset switch and effort to <c>high</c>, so it thinks; every other family's template reads an unset switch as off.</summary>
     internal static bool ThinksByDefault(string? architecture) => architecture is not null && ThinkingByDefault.Contains(architecture);
 
-    /// <summary>Whether the request renders in thinking mode: its switch when set, else thinking when it names an effort (the encoders read an effort as asking for
+    /// <summary>Whether the request renders in thinking mode: its switch when set, else thinking when it names an effort (the encoders
+    /// read an effort as asking for
     /// thinking), else the architecture's default. The sampler reads the mode the prompt renders in.</summary>
     internal static bool IsThinking(TextRequest request, string? architecture = null) =>
         request.EnableThinking ?? (request.ReasoningEffort is not null || ThinksByDefault(architecture));
 
-    /// <summary>The request with its unset thinking switch filled in for an architecture that thinks by default, so every route that renders it (text, image) agrees. A switch or effort the request sets is kept.</summary>
+    /// <summary>The request with its unset thinking switch filled in for an architecture that thinks by default, so every route that
+    /// renders it (text, image) agrees. A switch or effort the request sets is kept.</summary>
     internal static TextRequest WithDefaultThinking(TextRequest request, string? architecture) =>
-        request.EnableThinking is null && request.ReasoningEffort is null && ThinksByDefault(architecture) ? request with { EnableThinking = true } : request;
+        request.EnableThinking is null && request.ReasoningEffort is null &&
+            ThinksByDefault(architecture) ? request with { EnableThinking = true } : request;
 
     /// <summary>The recommendation for <paramref name="architecture"/>, or null when it has none.</summary>
     internal static Recommendation? For(string? architecture)
