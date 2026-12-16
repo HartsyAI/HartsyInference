@@ -12,8 +12,8 @@ namespace HartsyInference.Audio.Tests.UniversalBrain;
 
 /// <summary>The encoder stage by stage against the upstream modules at a small width, with no release checkpoint: dim 48, 3 heads, 2 blocks and random weights built by
 /// the upstream modules themselves (<c>universal_brain_encoder_reference.py &lt;upstream&gt; tiny</c>: CPU float32, 3 channels of 250 samples, one channel with an
-/// unknown position and a zero patch, one padding channel). It runs in CI, so a later change to the shared encoder stack, the embeddings or the patch CNN that moves
-/// a number cannot pass unnoticed; the real-weights test in <see cref="UniversalBrainParityTests"/> checks the released checkpoint on top of it.</summary>
+/// unknown position and a zero patch, one padding channel). It needs no weights, so a test run that includes the Unit lane catches any later change to the shared encoder stack, the embeddings or the patch CNN that moves
+/// a number; the real-weights test in <see cref="UniversalBrainParityTests"/> checks the released checkpoint on top of it.</summary>
 [Trait("Category", "Unit")]
 public sealed class UniversalBrainTinyParityTests(ITestOutputHelper output)
 {
@@ -43,7 +43,7 @@ public sealed class UniversalBrainTinyParityTests(ITestOutputHelper output)
     /// <summary>The same stages on the CUDA backend (a device result is read back for the stage probes), and a second <c>Encode</c> after a collection of the first one's temporaries
     /// must give the same tokens: the encoder reads device results and shares weights between calls. Skipped without a device; measured values are in the pull request.</summary>
     [CudaDeviceFact]
-    [Trait("Category", "Integration")]
+    [Trait("Category", "GpuIntegration")]
     public void EveryStage_OnCuda_MatchTheUpstreamModules_AndASecondCallAfterACollectionAgrees()
     {
         using CudaBackend backend = GpuDevices.OpenCuda();

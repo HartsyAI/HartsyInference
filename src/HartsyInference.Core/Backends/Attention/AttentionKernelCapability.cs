@@ -148,6 +148,10 @@ public sealed record AttentionKernelCapability
     /// excludes such a call: it would read one length for the whole batch.</summary>
     public bool SequenceLengths { get; init; }
 
+    /// <summary>The row reads the key lengths from the device (<see cref="AttentionCall.DeviceSequenceLengths"/>). A row without it
+    /// excludes such a call: it would attend up to the host values, which only bound the device ones.</summary>
+    public bool DeviceSequenceLengths { get; init; }
+
     /// <summary>The row writes each row's LSE (<see cref="AttentionCall.Lse"/>). A row without it excludes a call that asks
     /// for one.</summary>
     public bool Lse { get; init; }
@@ -187,6 +191,7 @@ public sealed record AttentionKernelCapability
         if (call.Route != AttentionRoute.Auto && call.Route != Entry) return AttentionExclusion.Entry;
         if ((call.KvPages is not null) != PagedKv) return AttentionExclusion.PagedKv;
         if (call.SequenceLengths is not null && !SequenceLengths) return AttentionExclusion.SequenceLengths;
+        if (call.DeviceSequenceLengths is not null && !DeviceSequenceLengths) return AttentionExclusion.DeviceSequenceLengths;
         if (call.Lse is not null && !Lse) return AttentionExclusion.Lse;
         if (!Has(QueryTypes, call.Query.DType) || !Has(QueryTypes, call.Output.DType)) return AttentionExclusion.QueryType;
         if (!Has(KvTypes, call.Key.DType) || !Has(KvTypes, call.Value.DType)) return AttentionExclusion.KvType;
@@ -297,6 +302,9 @@ public enum AttentionExclusion
 
     /// <summary>The call gives a key length per sequence.</summary>
     SequenceLengths,
+
+    /// <summary>The call's key lengths are on the device (<see cref="AttentionCall.DeviceSequenceLengths"/>).</summary>
+    DeviceSequenceLengths,
 
     /// <summary>The call asks for the LSE.</summary>
     Lse,
