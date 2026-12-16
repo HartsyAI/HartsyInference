@@ -26,8 +26,15 @@ public static class FirDesign
     }
 
     /// <summary>Kernel length in samples of a high-pass, a low-pass or a band-pass (give one or both cutoffs).</summary>
-    public static int KernelLength(double sampleRate, double? highPassCutoff, double? lowPassCutoff) =>
-        BandKernel(sampleRate, highPassCutoff, lowPassCutoff).Length;
+    public static int KernelLength(double sampleRate, double? highPassCutoff, double? lowPassCutoff)
+    {
+        Edges(sampleRate, highPassCutoff, lowPassCutoff, out double narrowest, out _, out _);
+        return AutoLength(sampleRate, narrowest);
+    }
+
+    /// <summary>Kernel length in samples of <see cref="NotchBands"/> at <paramref name="sampleRate"/>, without designing it.</summary>
+    public static int NotchKernelLength(double sampleRate, double transitionBandwidth = 1.0) =>
+        Math.Max(AutoLength(sampleRate, transitionBandwidth / 2.0), 1);
 
     /// <summary>Kernel that stops a narrow band around each of <paramref name="centers"/>: each stop band is <c>center / 200</c> wide, with
     /// <paramref name="transitionBandwidth"/> of transition, split over both sides.</summary>
@@ -115,30 +122,7 @@ public static class FirDesign
             throw new ArgumentException("A kernel needs a high-pass or a low-pass cutoff.");
         }
         double nyquist = sampleRate / 2.0;
-        double lowTransition = 0.0;
-        double highTransition = 0.0;
-        double lowStop = 0.0;
-        double highStop = 0.0;
-        if (low is double l)
-        {
-            if (l <= 0.0)
-            {
-                throw new ArgumentException($"High-pass frequency {l} must be greater than zero.");
-            }
-            lowTransition = Math.Min(Math.Max(0.25 * l, 2.0), l);
-            lowStop = l - lowTransition;
-        }
-        if (high is double h)
-        {
-            if (h >= nyquist)
-            {
-                throw new ArgumentException($"Low-pass frequency {h} must be below Nyquist ({nyquist}).");
-            }
-            highTransition = Math.Min(Math.Max(0.25 * h, 2.0), nyquist - h);
-            highStop = h + highTransition;
-        }
-        double narrowest = Math.Min(low is null ? double.PositiveInfinity : lowTransition,
-            high is null ? double.PositiveInfinity : highTransition);
+        Edges(sampleRate, low, high, out double narrowest, out double lowStop, out double highStop);
         int length = AutoLength(sampleRate, narrowest);
         List<double> freq = [];
         List<double> gain = [];
@@ -180,10 +164,45 @@ public static class FirDesign
         return Construct(sampleRate, freq.ToArray(), gain.ToArray(), length);
     }
 
+    /// <summary>The transition bands of a high-pass, a low-pass or both: the narrowest of them and where each stop band starts.</summary>
+    private static void Edges(double sampleRate, double? low, double? high, out double narrowest, out double lowStop, out double highStop)
+    {
+        if (low is null && high is null)
+        {
+            throw new ArgumentException("A kernel needs a high-pass or a low-pass cutoff.");
+        }
+        double nyquist = sampleRate / 2.0;
+        double lowTransition = 0.0;
+        double highTransition = 0.0;
+        lowStop = 0.0;
+        highStop = 0.0;
+        if (low is double l)
+        {
+            if (l <= 0.0)
+            {
+                throw new ArgumentException($"High-pass frequency {l} must be greater than zero.");
+            }
+            lowTransition = Math.Min(Math.Max(0.25 * l, 2.0), l);
+            lowStop = l - lowTransition;
+        }
+        if (high is double h)
+        {
+            if (h >= nyquist)
+            {
+                throw new ArgumentException($"Low-pass frequency {h} must be below Nyquist ({nyquist}).");
+            }
+            highTransition = Math.Min(Math.Max(0.25 * h, 2.0), nyquist - h);
+            highStop = h + highTransition;
+        }
+        narrowest = Math.Min(low is null ? double.PositiveInfinity : lowTransition,
+            high is null ? double.PositiveInfinity : highTransition);
+    }
+
     private static int AutoLength(double sampleRate, double narrowestTransition)
     {
         double seconds = HammingLengthFactor / narrowestTransition;
-        int length = Math.Max((int)Math.Ceiling(seconds * 1.0 * sampleRate), 1);
+        // Capped so that a tiny transition or a huge rate gives a length the caller can compare, not an overflowed int.
+        int length = (int)Math.Clamp(Math.Ceiling(seconds * 1.0 * sampleRate), 1.0, 1 << 30);
         length += (length - 1) % 2;
         return length;
     }

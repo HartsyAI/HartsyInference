@@ -22,6 +22,10 @@ public sealed record UniversalBrainOptions
     /// <summary>Low-pass cutoff in Hz.</summary>
     public double LowPassHz { get; init; } = 75.0;
 
+    /// <summary>The most values (float32) the tokens and registers may hold; a request that would give more is refused before any work. The pipeline's own limit
+    /// applies when this is larger.</summary>
+    public long MaxOutputValues { get; init; } = long.MaxValue;
+
     /// <summary>Absolute limit applied to every window after scaling.</summary>
     public double Clamp { get; init; } = 20.0;
 }

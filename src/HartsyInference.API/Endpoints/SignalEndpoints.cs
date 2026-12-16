@@ -18,7 +18,7 @@ public static class SignalEndpoints
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Signal);
             try
             {
-                SignalEmbedResult result = await queue.EnqueueAsync(() => engine.Signals.EmbedAsync(spec, req.Request, null, ct), ct);
+                SignalEmbedResult result = await queue.EnqueueAsync(() => engine.Signals.EmbedAsync(spec, Limited(req.Request), null, ct), ct);
                 return Results.Ok(ToResponse(result));
             }
             catch (ArgumentException ex)
@@ -31,6 +31,13 @@ public static class SignalEndpoints
             }
         });
     }
+
+    /// <summary>The most values (float32) one response carries: base64 of that many floats is 128 million characters, under the 167 million a JSON string may
+    /// hold. Checked before the run.</summary>
+    internal const long MaxResponseValues = 24_000_000;
+
+    private static SignalEmbedRequest Limited(SignalEmbedRequest request) =>
+        request with { MaxOutputValues = Math.Min(request.MaxOutputValues ?? MaxResponseValues, MaxResponseValues) };
 
     /// <summary>The wire form of <paramref name="result"/>; tokens are little-endian float32 as written by this process's own memory layout.</summary>
     internal static NativeSignalResponse ToResponse(SignalEmbedResult result) => new()

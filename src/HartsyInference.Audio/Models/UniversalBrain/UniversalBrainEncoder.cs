@@ -53,17 +53,26 @@ public sealed unsafe class UniversalBrainEncoder : IDisposable
                 Take(weights, $"{p}.feed_forward.w2.weight", dim, ffn));
         }
         _stack = new PreNormEncoderStack(dim, config.Heads, ffn, config.NormEps, blocks, Take(weights, "encoder.norm.weight", dim));
-        _cnn = new UniversalBrainPatchCnn(config, weights, $"{Tokenizer}.input_proj.module", _owned);
-        int frequencyCount = (dim + 5) / 6;
-        if (FourierPositionEmbedding.Width(3, frequencyCount) != dim)
+        try
         {
-            throw new InvalidDataException($"{Family}: a width of {dim} is not 3 coordinates × sin and cos × {frequencyCount} frequencies.");
+            _cnn = new UniversalBrainPatchCnn(config, weights, $"{Tokenizer}.input_proj.module", _owned);
+            int frequencyCount = (dim + 5) / 6;
+            if (FourierPositionEmbedding.Width(3, frequencyCount) != dim)
+            {
+                throw new InvalidDataException($"{Family}: a width of {dim} is not 3 coordinates × sin and cos × {frequencyCount} frequencies.");
+            }
+            _frequencies = Read(weights, $"{Tokenizer}.encoder_pos_embeds.space.frequencies", frequencyCount);
+            _unknown = Read(weights, $"{Tokenizer}.encoder_pos_embeds.space.unknown", dim);
+            _omega = Read(weights, $"{Tokenizer}.encoder_pos_embeds.time.omega", dim / 2);
+            _modality = Read(weights, $"{Tokenizer}.encoder_modality_embed", dim);
+            _registers = Read(weights, "register_tokens", config.Registers, dim);
         }
-        _frequencies = Read(weights, $"{Tokenizer}.encoder_pos_embeds.space.frequencies", frequencyCount);
-        _unknown = Read(weights, $"{Tokenizer}.encoder_pos_embeds.space.unknown", dim);
-        _omega = Read(weights, $"{Tokenizer}.encoder_pos_embeds.time.omega", dim / 2);
-        _modality = Read(weights, $"{Tokenizer}.encoder_modality_embed", dim);
-        _registers = Read(weights, "register_tokens", config.Registers, dim);
+        catch
+        {
+            // the stack and the tensors made so far are ours; a missing or misshapen tensor must not leak them
+            Dispose();
+            throw;
+        }
     }
 
     /// <summary>Every weight the encoder reads, for a backend to keep resident.</summary>

@@ -114,6 +114,15 @@ public sealed class SignalServiceTests : IDisposable
         SignalEmbedRequest huge = Recording(channels: 64, samples: 120_000) with { HopSeconds = 0.005 };
         ArgumentException tooBig = await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), huge));
         Assert.Contains("limit", tooBig.Message);
+
+        // a caller that can carry less (the HTTP route) sets its own limit, and it is checked before the run
+        ArgumentException callerLimit = await Assert.ThrowsAsync<ArgumentException>(
+            () => engine.Signals.EmbedAsync(Spec(), Recording(channels: 2, samples: 800) with { MaxOutputValues = 100 }));
+        Assert.Contains("limit of 100", callerLimit.Message.Replace("the limit is ", "limit of "));
+        // a rate no recorder has is refused by arithmetic, not after designing a kernel of tens of millions of taps
+        ArgumentException fast = await Assert.ThrowsAsync<ArgumentException>(
+            () => engine.Signals.EmbedAsync(Spec(), Recording() with { SampleRateHz = 1e7, Preprocess = true }));
+        Assert.Contains("at most", fast.Message);
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Layers.Conformer;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
@@ -84,11 +85,11 @@ public sealed class Mert2Encoder : IDisposable
         TensorShape shape = new(tokens, _config.Dim);
         // The scratch is by far the largest allocation, so it goes first: an out-of-memory here frees everything,
         // and the accumulator that survives the method is nulled out rather than disposed.
-        Mert2ConformerLayer.Scratch? scratch = null;
+        ConformerScratch? scratch = null;
         Tensor? mixed = null, mixedSpare = null, hidden = null, hiddenSpare = null;
         try
         {
-            scratch = new Mert2ConformerLayer.Scratch(_config, tokens);
+            scratch = Mert2ConformerLayer.CreateScratch(_config, tokens);
             mixed = new Tensor(shape, DType.F32);
             mixedSpare = new Tensor(shape, DType.F32);
             hidden = new Tensor(shape, DType.F32);

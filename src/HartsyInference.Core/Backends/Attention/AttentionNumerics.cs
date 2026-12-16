@@ -42,6 +42,10 @@ public readonly record struct AttentionNumerics
     /// <summary>Clipping an out-of-range value to a narrower format's maximum is permitted (an approximation, not a fix).</summary>
     public bool Saturation { get; init; }
 
+    /// <summary>The softmax may use a fast (hardware) exponential in place of the accurate F32 one; storage, multiply and accumulation stay
+    /// F32. A caller that has measured such a kernel against its model grants it; every other call keeps the accurate exponential.</summary>
+    public bool FastExp { get; init; }
+
     /// <summary>Bitwise run-to-run reproducibility on one device and build is required.</summary>
     public bool Deterministic { get; init; }
 

@@ -6,7 +6,7 @@ float32, with the released checkpoint, and dumps each stage:
     python -I universal_brain_encoder_reference.py <upstream-dir> <model.safetensors> <out.safetensors>
     python -I universal_brain_encoder_reference.py <upstream-dir> tiny <out.safetensors> [seed]
 
-The second form is the fixture CI runs: the same upstream modules at a small width (dim 48, 3 heads, 2 blocks, random weights, 3 channels of
+The second form is the fixture the weight-free parity test reads: the same upstream modules at a small width (dim 48, 3 heads, 2 blocks, random weights, 3 channels of
 250 samples), with the weights saved under "w." next to the inputs and the stages, so no release checkpoint is needed.
 
 <upstream-dir> holds these files, fetched unmodified and renamed as listed (pins below):

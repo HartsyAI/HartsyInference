@@ -31,14 +31,16 @@ internal sealed class UniversalBrainSignalFamily : ISignalModelFamily
         string configFile = Path.Combine(Path.GetDirectoryName(checkpointFile)!, "config.json");
         UniversalBrainConfig config = File.Exists(configFile) ? UniversalBrainConfig.FromJson(File.ReadAllText(configFile)) : UniversalBrainConfig.Base;
         CheckpointSource source = CheckpointSource.Open(checkpointFile, new CheckpointOpenOptions());
+        UniversalBrainEncoder? encoder = null;
         try
         {
-            UniversalBrainEncoder encoder = new(config, source.Weights);
+            encoder = new UniversalBrainEncoder(config, source.Weights);
             backend.PreloadWeights(encoder.EnumerateWeights());
             return new Loaded(source, encoder, new UniversalBrainPipeline(encoder, config));
         }
         catch
         {
+            encoder?.Dispose();
             source.Dispose();
             throw;
         }
@@ -55,6 +57,7 @@ internal sealed class UniversalBrainSignalFamily : ISignalModelFamily
                 WindowSeconds = request.WindowSeconds ?? defaults.WindowSeconds,
                 HopSeconds = request.HopSeconds,
                 Preprocess = request.Preprocess,
+                MaxOutputValues = request.MaxOutputValues ?? defaults.MaxOutputValues,
             };
             UniversalBrainEmbedding embedding = pipeline.Embed(backend, [.. request.Channels], request.SampleRateHz, positions, options, progress, cancel);
             return new SignalEmbedResult

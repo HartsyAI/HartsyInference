@@ -59,14 +59,14 @@ public static class GenerationDispatch
             Modality.VoiceConvert => await VoiceConvertAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
             Modality.Fx => await FxAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
             Modality.Restore => await RestoreAsync(engine, spec, prompt, parameters, outputDir, quiet, cancel).ConfigureAwait(false),
-            Modality.Signal => await SignalAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
+            Modality.Signal => await SignalAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             _ => throw new NotSupportedException($"The '{Modalities.ToCliName(spec.Modality)}' modality has no CLI dispatch."),
         };
     }
 
     /// <summary>Encodes a <c>.npy</c> recording (channels x samples) through <see cref="ISignalService"/>; the tokens are saved as a <c>.npy</c> with the register tokens beside them.</summary>
     private static async Task<GeneratedArtifact> SignalAsync(
-        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, CancellationToken cancel)
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
     {
         string path = prompt.Trim().Trim('"');
         if (!File.Exists(path))
@@ -107,7 +107,16 @@ public static class GenerationDispatch
             HopSeconds = parameters.GetDoubleOrNull("hop"),
             Preprocess = parameters.GetBool("preprocess", true),
         };
-        SignalEmbedResult result = await engine.Signals.EmbedAsync(spec, request, progress: null, cancel).ConfigureAwait(false);
+        ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("window");
+        SignalEmbedResult result;
+        try
+        {
+            result = await engine.Signals.EmbedAsync(spec, request, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
 
         GeneratedArtifact artifact = new GeneratedArtifact
         {
