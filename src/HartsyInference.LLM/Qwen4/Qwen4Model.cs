@@ -980,7 +980,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             int rest = ids.Length - markAt, rows = Math.Max(1, size / 2), passes = (rest + rows - 1) / rows;
             int retrySize = (rest + passes - 1) / passes;
             LastPipelineRetryFrom = markAt;
-            Logs.Warning($"[Qwen4] A pipelined {ids.Length}-row prefill ran out of device memory ({ex.Message}); rows {markAt:N0} on run "
+            Logs.Warning($"[Qwen4] A pipelined {ids.Length}-row prefill ran out of device memory ({ex.Message}); the rows from {markAt:N0} run "
                 + $"again from the state before them as {passes} serial passes of up to {retrySize} rows.");
             for (int at = markAt; at < ids.Length; at += retrySize)
             {
