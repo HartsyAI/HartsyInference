@@ -35,7 +35,8 @@ public sealed partial class AceFlashSongWriter
         _vocabulary = vocabulary;
     }
 
-    /// <summary>Writes the plan, the score and the music tokens of one song. <paramref name="progress"/> gets the stage, the tokens written so far and the most it may write.</summary>
+    /// <summary>Writes the plan, the score and the music tokens of one song. <paramref name="progress"/> gets the stage, the tokens written so far
+    /// and the most it may write.</summary>
     /// <exception cref="ArgumentException">The request has no description, or a value outside what the model takes.</exception>
     /// <exception cref="InvalidOperationException">The model wrote no usable plan in five attempts, or no music.</exception>
     public AceFlashSong Write(AceFlashSongRequest request, Action<AceFlashStage, int, int>? progress = null, CancellationToken cancel = default)
@@ -52,7 +53,8 @@ public sealed partial class AceFlashSongWriter
         (AceFlashPlan plan, double duration) = WritePlan(request, chat, given, progress, cancel);
         string opened = $"{chat}{plan.Text}\n{AceFlashScore.Start}\n";
         string? score = request.WriteScore ? WriteScore(request, _model.Encode(opened), progress, cancel) : null;
-        string prefix = score is null ? $"{AceFlashPrompt.Chat(request.Caption, lyrics, score: false)}{plan.Text}" : $"{opened}{score}{AceFlashScore.End}";
+        string prefix = score is null ? $"{AceFlashPrompt.Chat(request.Caption, lyrics, score: false)}{plan.Text}"
+            : $"{opened}{score}{AceFlashScore.End}";
         int[] codes = WriteMusic(request, _model.Encode($"{prefix}\n\n"), budget, progress, cancel);
         return new AceFlashSong(plan, duration, score, codes);
     }
@@ -66,7 +68,8 @@ public sealed partial class AceFlashSongWriter
         int end = written.IndexOf(AceFlashScore.End, StringComparison.Ordinal);
         if (end >= 0) return written[..end];
         string? bars = AceFlashScore.CompleteBars(written);
-        Logs.Warning($"ACE Music V1 Flash: the score was not closed; {(bars is null ? "it has no complete bar and is left out" : "its complete bars are kept")}.");
+        Logs.Warning($"ACE Music V1 Flash: the score was not closed; "
+            + $"{(bars is null ? "it has no complete bar and is left out" : "its complete bars are kept")}.");
         return bars is null ? null : $"{bars}\n";
     }
 
