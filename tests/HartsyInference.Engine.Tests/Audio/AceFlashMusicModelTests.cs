@@ -40,6 +40,17 @@ public sealed class AceFlashMusicModelTests
     }
 
     [Fact]
+    public void TheScore_TravelsUnderTheSharedKeys()
+    {
+        AceFlashSong song = new(AceFlashPlan.Parse("<think>\nduration: 60\n</think>"), 60, "X:1\nK:C\nCDEF|\n", true, [1]);
+        Dictionary<string, string> meta = AceFlashMusicModel.Describe(song);
+        Assert.Equal((song.Score, "true"), (meta["abc"], meta["abcTruncated"]));
+        meta = AceFlashMusicModel.Describe(song with { Score = null, ScoreTruncated = false });
+        Assert.False(meta.ContainsKey("abc"));
+        Assert.Equal("false", meta["abcTruncated"]);
+    }
+
+    [Fact]
     public void Fields_ReachTheStageTheyBelongTo()
     {
         AceFlashSongRequest song = AceFlashMusicModel.BuildRequest(Request() with

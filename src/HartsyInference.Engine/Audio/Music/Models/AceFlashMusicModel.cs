@@ -115,14 +115,21 @@ internal static class AceFlashMusicModel
         AceFlashSongRequest song = BuildRequest(request);
         AceFlashResult result = pipeline.Generate(backend, song, request.InferSteps.Filled(), (float)request.Shift.Filled(), request.WholeSong,
             (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}"), cancel);
+        return MusicAudio.Stereo(result.Left, result.Right) with { Meta = Describe(result.Song) };
+    }
+
+    /// <summary>What travels with the audio. The score has the keys that every model with an ABC score uses.</summary>
+    internal static Dictionary<string, string> Describe(AceFlashSong song)
+    {
         Dictionary<string, string> meta = new(StringComparer.Ordinal)
         {
             ["attribution"] = AceFlashPipeline.Attribution,
-            ["plan"] = result.Song.Plan.Text,
-            ["score"] = result.Song.Score ?? "",
-            ["plannedSeconds"] = result.Song.Duration.ToString("0.###", CultureInfo.InvariantCulture),
+            ["plan"] = song.Plan.Text,
+            ["plannedSeconds"] = song.Duration.ToString("0.###", CultureInfo.InvariantCulture),
+            ["abcTruncated"] = song.ScoreTruncated ? "true" : "false",
         };
-        return MusicAudio.Stereo(result.Left, result.Right) with { Meta = meta };
+        if (song.Score is { Length: > 0 } score) meta["abc"] = score;
+        return meta;
     }
 
     /// <summary>Maps the engine's music request: <see cref="MusicRequest.Genre"/> is the description and <see cref="MusicRequest.Prompt"/> the
