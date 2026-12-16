@@ -76,4 +76,4 @@ their decode timings were taken on. `build.sh` therefore uses nvrtc for every ot
 and builds `NVCC_BUILT` kernels only with nvcc (`HARTSY_NVCC`, else PATH, else `~/.local/cuda-tools-13.0`); unless
 that nvcc is the 13.0.88 release at ISA 9.0 it reports them `UNVERIFIED` and leaves them as shipped. A pip-installed nvcc may lack CCCL (`<nv/target>`, which
 `cuda_fp16.h` needs); the build then takes it from `$CUDA_INC`. Moving a kernel between lists changes its codegen,
-so do it only alongside a perf run.
+so do it only alongside a perf run. With no Linux box, `tools/nvcc-container/build_nvcc_kernels.sh` rebuilds `attention/int8_attn_v2` (sm_80 and sm_89) in a Docker container with the pinned 13.0.88 toolchain and compares it with the committed PTX.
