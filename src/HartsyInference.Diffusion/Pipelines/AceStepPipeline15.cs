@@ -36,6 +36,18 @@ public sealed record AceStep15GenerateOptions
 
 public sealed unsafe class AceStepPipeline15 : DiffusionPipelineBase
 {
+    /// <summary>The lower-cased guidance type, "apg" for an empty one; the one list of types this pipeline runs, which a request check and <c>Generate</c> both use.</summary>
+    /// <exception cref="ArgumentException">The type is none of apg, cfg, adg.</exception>
+    public static string NormalizeGuidanceType(string? type)
+    {
+        string value = string.IsNullOrEmpty(type) ? "apg" : type.ToLowerInvariant();
+        if (value is not ("apg" or "cfg" or "adg"))
+        {
+            throw new ArgumentException($"Unknown ACE-Step guidance type '{type}' — expected apg, cfg, or adg.");
+        }
+        return value;
+    }
+
     private readonly AceStep15Dit _dit;
     private readonly AceStep15ConditionEncoder _encoder;
     private readonly IAudioLatentDecoder _vae;
@@ -145,9 +157,7 @@ public sealed unsafe class AceStepPipeline15 : DiffusionPipelineBase
             Logs.Warning("ACE-Step 1.5: guidance requested but null_condition_emb not loaded — running uncond-free.");
         }
         bool sde = string.Equals(opts.InferMethod, "sde", StringComparison.OrdinalIgnoreCase);
-        string guidanceType = string.IsNullOrEmpty(opts.GuidanceType) ? "apg" : opts.GuidanceType.ToLowerInvariant();
-        if (guidanceType is not ("apg" or "cfg" or "adg"))
-            throw new ArgumentException($"Unknown ACE-Step guidance type '{opts.GuidanceType}' — expected apg, cfg, or adg.");
+        string guidanceType = NormalizeGuidanceType(opts.GuidanceType);
         AceStep15Guidance.DcwCorrector dcw = new(opts.DcwEnabled ?? _config.IsTurbo, opts.DcwMode, opts.DcwScaler, opts.DcwHighScaler);
         AceStep15Guidance.MomentumBuffer momentum = new();
 

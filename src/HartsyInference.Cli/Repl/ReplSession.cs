@@ -317,7 +317,10 @@ public sealed class ReplSession : IDisposable
 
         try
         {
-            using AcquiredModel acquired = ModelAcquisition.EnsurePresent(ModelResolver.Resolve(_model, null, _modality));
+            ModelSpec requested = ModelResolver.Resolve(_model, null, _modality);
+            // Before the fetch: a request the model cannot run must not cost a download.
+            GenerationDispatch.Validate(_engine, requested, prompt, _params);
+            using AcquiredModel acquired = ModelAcquisition.EnsurePresent(requested);
             ModelSpec spec = acquired.Spec;
             if (_modality == Modality.Text)
                 AnsiConsole.Write(new Rule($"[{CliTheme.Accent}]response[/]").LeftJustified().RuleStyle("grey"));
