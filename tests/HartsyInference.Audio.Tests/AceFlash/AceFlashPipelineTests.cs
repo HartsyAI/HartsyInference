@@ -70,6 +70,8 @@ public sealed class AceFlashPipelineTests : IDisposable
     [InlineData("decoder")]
     public void ACancel_FreesTheStageAndLeavesThePipelineUsable(string at)
     {
+        // The decoder looks for a cancel before each chunk of 128 frames, so it needs a second one.
+        if (at == "decoder") _writer.Frames = 2 * Frames;
         AceFlashResult first = _pipeline.Generate(_backend, Request);
         using CancellationTokenSource stop = new();
         Assert.ThrowsAny<OperationCanceledException>(() => _pipeline.Generate(_backend, Request, (stage, _, _) =>
