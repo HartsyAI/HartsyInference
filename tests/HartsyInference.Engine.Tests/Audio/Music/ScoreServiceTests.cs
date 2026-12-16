@@ -42,7 +42,7 @@ public sealed class ScoreServiceTests
     [Fact]
     public void Describe_ReturnsAtMostTwentyLinesAndThenOneSummary()
     {
-        string text = Score(string.Concat(Enumerable.Repeat("C16|", 30)), "Z30|");
+        string text = Score("C16|C16|C16|C16|", "Z4|") + string.Concat(Enumerable.Repeat("V: Vocal\nC16|C16|C16|C16|\nV: Ins\nZ4|\n", 8));
         ScoreValidation all = AbcScoreParser.Validate(text);
         int total = all.Errors.Count + all.Warnings.Count;
         Assert.True(total > 25);
