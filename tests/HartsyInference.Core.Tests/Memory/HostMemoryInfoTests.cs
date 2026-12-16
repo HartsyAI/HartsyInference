@@ -61,7 +61,8 @@ public sealed class HostMemoryInfoTests : IDisposable
     public void ALoadRoom_DoesNotChargeTheModelFilesOwnPageCache()
     {
         // Recorded shape of a 46 GiB container after unloading a 38.5 GiB GGUF: the file's pages stay charged and active (mapped, recently read), the
-        // heap is nearly empty. The host has 150 GiB available. The working-set reading leaves 4.5 GiB and refuses the reload; the load room does not.
+        // heap is nearly empty. The host has 150 GiB available. The working-set reading leaves 4.5 GiB and refuses the reload; the load
+        // room does not.
         File.WriteAllText(Path.Combine(_root, "memory.max"), $"{46 * GiB}\n");
         File.WriteAllText(Path.Combine(_root, "memory.current"), $"{41 * GiB + GiB / 2}\n");
         File.WriteAllText(Path.Combine(_root, "memory.stat"),

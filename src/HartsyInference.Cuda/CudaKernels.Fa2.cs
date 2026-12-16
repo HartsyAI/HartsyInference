@@ -211,7 +211,8 @@ public sealed partial class CudaKernels
 
     /// <summary>Lists each 16-row block's pages (ascending, with one bit per row that reads each) and each row's last page and how
     /// many of its slots the row reads.</summary>
-    public unsafe void LaunchPagedUnion(ulong unionPages, ulong unionMask, ulong unionSlots, ulong unionCount, ulong rowLast, ulong rowLastCount, ulong table,
+    public unsafe void LaunchPagedUnion(ulong unionPages, ulong unionMask, ulong unionSlots, ulong unionCount, ulong rowLast,
+        ulong rowLastCount, ulong table,
         ulong lengths, int batch, int line, int pageSize, int pagesHeld, int maxUnion, nint stream)
     {
         if (_pagedUnion == 0) throw new InvalidOperationException("flash_attn_paged_prefill_f16.ptx not present in the Ptx folder.");
@@ -220,20 +221,23 @@ public sealed partial class CudaKernels
         void** a = stackalloc void*[13];
         a[0] = &pA; a[1] = &mA; a[2] = &sA; a[3] = &cA; a[4] = &lA; a[5] = &lcA; a[6] = &tA; a[7] = &lenA; a[8] = &bA; a[9] = &lineA;
         a[10] = &sizeA; a[11] = &heldA; a[12] = &maxA;
-        CudaDriverApi.cuLaunchKernel(_pagedUnion, (uint)((batch + 15) / 16), 1, 1, 256, 1, 1, (uint)PagedUnionSharedBytes(pagesHeld), stream, (nint)a, 0)
+        CudaDriverApi.cuLaunchKernel(_pagedUnion, (uint)((batch + 15) / 16), 1, 1, 256, 1, 1, (uint)PagedUnionSharedBytes(pagesHeld),
+            stream, (nint)a, 0)
             .ThrowOnError();
     }
 
     /// <summary>Attends each 16-row block against the pages <see cref="LaunchPagedUnion"/> listed: one block per (row block, KV head),
     /// one warp per query head of the group.</summary>
-    public unsafe void LaunchPagedPrefill(ulong output, ulong q, ulong k, ulong v, ulong unionPages, ulong unionMask, ulong unionSlots, ulong unionCount,
+    public unsafe void LaunchPagedPrefill(ulong output, ulong q, ulong k, ulong v, ulong unionPages, ulong unionMask, ulong unionSlots,
+        ulong unionCount,
         ulong rowLast, ulong rowLastCount, int batch, int hq, int hkv, int poolRows, int kvGroup, int pageSize, int maxUnion, float scale, int d,
         nint stream)
     {
         nint fn = d == 256 ? _pagedPrefill[0] : d == 128 ? _pagedPrefill[1] : 0;
         if (fn == 0 || !PagedPrefillSupports(d, kvGroup))
             throw new InvalidOperationException($"flash_attn_paged_prefill_f16 has no kernel for head dim {d}, group {kvGroup}.");
-        ulong oA = output, qA = q, kA = k, vA = v, pA = unionPages, mA = unionMask, sA = unionSlots, cA = unionCount, lA = rowLast, lcA = rowLastCount;
+        ulong oA = output, qA = q, kA = k, vA = v, pA = unionPages, mA = unionMask, sA = unionSlots, cA = unionCount, lA = rowLast,
+            lcA = rowLastCount;
         int bA = batch, hqA = hq, hkvA = hkv, lkA = poolRows, gA = kvGroup, sizeA = pageSize, maxA = maxUnion;
         float scaleA = scale;
         void** a = stackalloc void*[18];

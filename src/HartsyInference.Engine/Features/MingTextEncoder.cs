@@ -27,6 +27,8 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     public const string DirectVlmStream = "directvlm";
 
     private static readonly string[] Streams = [ConnectorStream, DirectVlmStream];
+    private static readonly string[] CompanionSuffixes = [".weight_scale", ".weight_scale_2", ".scale_weight", ".scale_input", ".input_scale",
+        ".comfy_quant", ".weight_s_rel", ".weight_s_channel", ".weight_codebook", ".weight_correction"];
     private readonly MingConditioningEncoder _encoder;
     private readonly ILlmTokenizer _tokenizer;
     private readonly CheckpointSource _source;
@@ -55,6 +57,11 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     /// <summary>Width of the directvlm stream (<c>proj_directvlm</c>'s output, 3840 for Ming-Image).</summary>
     public int DirectVlmStreamWidth => _encoder.DirectVlmWidth;
 
+    /// <summary>How the Ling encoder file opens: with its quantisation companions as stored, not folded.</summary>
+    /// <remarks><see cref="BailingMoeV2CheckpointMapper"/> flattens each 3-D expert stack, decodes its W4A8 layers and attaches its int8 scales, so it
+    /// needs the companions as stored. The generic fold runs first on a plain <c>Open</c> and refuses those stacks before the mapper sees them.</remarks>
+    public static CheckpointOpenOptions OpenOptions { get; } = new() { FoldQuantCompanions = false };
+
     /// <summary>Opens the Ming-Image text encoder file at <paramref name="path"/> (a Comfy-Org <c>text_encoders/ming_image_0.2_ling_mini_2.0_*.safetensors</c>).</summary>
     /// <exception cref="FileNotFoundException">The file is missing.</exception>
     /// <exception cref="InvalidDataException">A required tensor is missing.</exception>
@@ -62,7 +69,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (!File.Exists(path)) throw new FileNotFoundException("The Ming-Image text encoder file is missing.", path);
-        CheckpointSource source = CheckpointSource.Open(path);
+        CheckpointSource source = CheckpointSource.Open(path, OpenOptions);
         List<Tensor> owned = [];
         GenericTransformer? textModel = null, connector = null;
         try
@@ -74,20 +81,16 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
                 if (!w.ContainsKey(key)) throw new InvalidDataException($"Ming-Image text encoder '{Path.GetFileName(path)}' has no '{key}'.");
             }
 
+            Dictionary<string, Tensor> connectorWeights = ConnectorWeights(w);
+
             // The text decoder: thinker.* mapped to the engine names (W4A8 decoded to int8, expert stacks split), then the headless load.
             TransformerConfig textCfg = BailingMoeV2ConfigFactory.MingImageTextEncoder;
             Dictionary<string, Tensor> text = BailingMoeV2CheckpointMapper.Map(w, textCfg, owned);
             textModel = new GenericTransformer(textCfg);
             textModel.LoadWeightsNoLmHead(text, "model");
 
-            // The connector: Qwen2.5-1.5B, int8 ConvRot per layer, loaded headless under connector.* with the int8 companions attached.
+            // The connector: Qwen2.5-1.5B, int8 ConvRot per layer, loaded headless under connector.*.
             TransformerConfig connectorCfg = TransformerConfig.Qwen2_5_1_5B with { Bidirectional = true };
-            Dictionary<string, Tensor> connectorSource = new(StringComparer.Ordinal);
-            foreach ((string key, Tensor tensor) in w)
-            {
-                if (key.StartsWith("connector.", StringComparison.Ordinal)) connectorSource[key] = tensor;
-            }
-            Dictionary<string, Tensor> connectorWeights = CheckpointConvertUtils.AttachInt8QuantInfo(connectorSource);
             connector = new GenericTransformer(connectorCfg);
             connector.LoadWeightsHeadless(connectorWeights, "connector");
 
@@ -182,6 +185,28 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         _encoder.Dispose();
         foreach (Tensor t in _owned) t.Dispose();
         _source.Dispose();
+    }
+
+    /// <summary>The <c>connector.*</c> tensors with their int8 companions attached. Refuses a companion left on the connector or on a projector,
+    /// which are the tensors no mapper folds: without its scale, such a weight would load silently wrong.</summary>
+    /// <exception cref="NotSupportedException">A companion is left; the message names it.</exception>
+    internal static Dictionary<string, Tensor> ConnectorWeights(IReadOnlyDictionary<string, Tensor> source)
+    {
+        Dictionary<string, Tensor> connector = new(StringComparer.Ordinal);
+        foreach ((string key, Tensor tensor) in source)
+        {
+            if (key.StartsWith("connector.", StringComparison.Ordinal)) connector[key] = tensor;
+        }
+        connector = CheckpointConvertUtils.AttachInt8QuantInfo(connector);
+        IEnumerable<string> projectors = source.Keys.Where(key => key.StartsWith("proj_", StringComparison.Ordinal)
+            || key.StartsWith("query_tokens", StringComparison.Ordinal));
+        foreach (string key in connector.Keys.Concat(projectors))
+        {
+            if (Array.Exists(CompanionSuffixes, suffix => key.EndsWith(suffix, StringComparison.Ordinal)))
+                throw new NotSupportedException($"Ming-Image text encoder: '{key}' is a quantisation companion this loader does not apply "
+                    + "(the connector takes int8_tensorwise layers, the projectors no quantisation); refusing it.");
+        }
+        return connector;
     }
 
     private static Tensor F32(IReadOnlyDictionary<string, Tensor> w, string key, List<Tensor> owned)

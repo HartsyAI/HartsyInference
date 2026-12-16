@@ -49,14 +49,9 @@ public static class CudaMoeOffload
         }
     }
 
-    /// <summary>The offload over <paramref name="cache"/> with the admission and eviction rule <see cref="EngineKnobs.MoeAdmitAfterMisses"/>
-    /// selects: the decayed-frequency score by default, or admission after K misses with least-recently-used eviction.</summary>
-    private static MoeExpertOffload CreateOffload(CudaExpertCache cache, IExpertHostRunner? host)
-    {
-        int admitAfter = EngineKnobs.MoeAdmitAfterMisses.Value;
-        if (admitAfter <= 0) return new MoeExpertOffload(cache, host, new DecayedLfuHysteresisPolicy(ScoreDecayPerAccess, VictimHysteresis));
-        return new MoeExpertOffload(cache, host, new LruResidencyPolicy()) { AdmitAfterMisses = admitAfter };
-    }
+    /// <summary>The offload over <paramref name="cache"/>, admitting and evicting by the decayed-frequency score.</summary>
+    private static MoeExpertOffload CreateOffload(CudaExpertCache cache, IExpertHostRunner? host) =>
+        new(cache, host, new DecayedLfuHysteresisPolicy(ScoreDecayPerAccess, VictimHysteresis));
 
     /// <summary>Host RAM left to the system when <see cref="EngineKnobs.MoeExpertHostCopyMb"/> sizes the expert host copies itself.</summary>
     public const long HostCopyReserveBytes = 8L << 30;

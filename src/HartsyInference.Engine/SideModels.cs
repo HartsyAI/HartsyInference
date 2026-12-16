@@ -894,13 +894,16 @@ public static class SideModels
         Sha256 = MingImageManifest.TextEncoder02W4A8.Sha256,
     };
 
-    /// <summary>Ming-Image VAE: the Qwen-Image VAE with a 4-channel decoder head, shared by both releases.</summary>
+    /// <summary>Ming-Image VAE: the Qwen-Image VAE with a 4-channel decoder head, shared by both releases. Its canonical save is
+    /// under <c>VAE/Ming-Image/</c>; an install that holds it flat in <c>VAE/</c> (the layout of the other VAEs) keeps resolving
+    /// it there, through <see cref="ModelAsset.LegacyTargetNames"/>, instead of fetching it again.</summary>
     public static readonly ModelAsset MingImageVae = new ModelAsset
     {
         Repo = MingImageManifest.Repository,
         RepoPath = "vae/" + MingImageManifest.Vae.FileName,
         TargetSubdir = "VAE",
         TargetName = "Ming-Image/" + MingImageManifest.Vae.FileName,
+        LegacyTargetNames = [MingImageManifest.Vae.FileName],
         Role = "vae",
         Sha256 = MingImageManifest.Vae.Sha256,
     };
