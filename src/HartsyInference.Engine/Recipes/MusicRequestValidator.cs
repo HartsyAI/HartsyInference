@@ -1,0 +1,127 @@
+using System.Globalization;
+using HartsyInference.Engine.Requests;
+
+namespace HartsyInference.Engine.Recipes;
+
+/// <summary>The checks every music request passes before any model loads: inputs the family does not read, and a duration past its limit.
+/// One table names every input and the group that reads it, so a new family declares <see cref="MusicInputs"/> and adds no code here.</summary>
+internal static class MusicRequestValidator
+{
+    private readonly record struct Rule(MusicInputs Input, string Name, Func<MusicRequest, bool> IsSet, bool Refuse = false);
+
+    private static readonly Rule[] Rules =
+    [
+        new(MusicInputs.Genre, nameof(MusicRequest.Genre), r => Text(r.Genre)),
+        new(MusicInputs.NegativePrompt, nameof(MusicRequest.NegativePrompt), r => Text(r.NegativePrompt)),
+        new(MusicInputs.Steps, nameof(MusicRequest.InferSteps), r => r.InferSteps is not null),
+        new(MusicInputs.Guidance, nameof(MusicRequest.CfgScale), r => r.CfgScale is not null),
+        new(MusicInputs.Shift, nameof(MusicRequest.Shift), r => r.Shift is not null),
+        new(MusicInputs.Solver, nameof(MusicRequest.InferMethod), r => Text(r.InferMethod)),
+        new(MusicInputs.GuidanceType, nameof(MusicRequest.GuidanceType), r => Text(r.GuidanceType)),
+        new(MusicInputs.Erg, nameof(MusicRequest.UseErgTag), r => r.UseErgTag is not null),
+        new(MusicInputs.Erg, nameof(MusicRequest.UseErgLyric), r => r.UseErgLyric is not null),
+        new(MusicInputs.Erg, nameof(MusicRequest.UseErgDiffusion), r => r.UseErgDiffusion is not null),
+        new(MusicInputs.CfgInterval, nameof(MusicRequest.CfgIntervalStart), r => r.CfgIntervalStart is not null and not 0),
+        new(MusicInputs.CfgInterval, nameof(MusicRequest.CfgIntervalEnd), r => r.CfgIntervalEnd is not null and not 1),
+        new(MusicInputs.Temperature, nameof(MusicRequest.Temperature), r => r.Temperature is not null),
+        new(MusicInputs.TopK, nameof(MusicRequest.TopK), r => r.TopK is not null),
+        new(MusicInputs.TopP, nameof(MusicRequest.TopP), r => r.TopP is not null),
+        new(MusicInputs.RepetitionPenalty, nameof(MusicRequest.RepetitionPenalty), r => r.RepetitionPenalty is not null),
+        new(MusicInputs.Metas, nameof(MusicRequest.Bpm), r => r.Bpm is not null),
+        new(MusicInputs.Metas, nameof(MusicRequest.KeyScale), r => Text(r.KeyScale)),
+        new(MusicInputs.Metas, nameof(MusicRequest.TimeSignature), r => Text(r.TimeSignature)),
+        new(MusicInputs.VocalLanguage, nameof(MusicRequest.VocalLanguage), r => Text(r.VocalLanguage)),
+        // The planner's own settings follow LmModel and are read only with it, so they are not listed apart.
+        new(MusicInputs.LmPlanner, nameof(MusicRequest.LmModel), r => PlannerSelected(r.LmModel)),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2Cot), r => Text(r.Yue2Cot)),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2Abc), r => Text(r.Yue2Abc)),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2AbcTemperature), r => r.Yue2AbcTemperature is not null),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2AbcTopP), r => r.Yue2AbcTopP is not null),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2AbcTopK), r => r.Yue2AbcTopK is not null),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2AbcRepetitionPenalty), r => r.Yue2AbcRepetitionPenalty is not null),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2AbcMaxTokens), r => r.Yue2AbcMaxTokens is not null),
+        new(MusicInputs.ScorePlanning, nameof(MusicRequest.Yue2AbcPenaltyWindow), r => r.Yue2AbcPenaltyWindow is not null),
+        new(MusicInputs.SamplerWindows, nameof(MusicRequest.Yue2PenaltyWindow), r => r.Yue2PenaltyWindow is not null),
+        new(MusicInputs.SamplerWindows, nameof(MusicRequest.Yue2MinTokens), r => r.Yue2MinTokens is not null),
+        new(MusicInputs.Video, nameof(MusicRequest.MaskAwayClip), r => r.MaskAwayClip),
+        new(MusicInputs.Continuation, nameof(MusicRequest.Continuation), r => Present(r.Continuation), Refuse: true),
+        new(MusicInputs.Repaint, nameof(MusicRequest.Repaint), r => Present(r.Repaint), Refuse: true),
+        new(MusicInputs.Cover, nameof(MusicRequest.Cover), r => Present(r.Cover), Refuse: true),
+        new(MusicInputs.ReferenceAudio, nameof(MusicRequest.ReferenceAudio), r => Present(r.ReferenceAudio), Refuse: true),
+        new(MusicInputs.ReferenceVocal, nameof(MusicRequest.ReferenceVocal), r => Present(r.ReferenceVocal), Refuse: true),
+        new(MusicInputs.ReferenceInstrumental, nameof(MusicRequest.ReferenceInstrumental), r => Present(r.ReferenceInstrumental), Refuse: true),
+        new(MusicInputs.Video, nameof(MusicRequest.Video), r => r.Video is { Data.Length: > 0 }, Refuse: true),
+        new(MusicInputs.Loras, nameof(MusicRequest.Loras), r => r.Loras is { Entries.Count: > 0 }, Refuse: true),
+    ];
+
+    /// <summary>Refuses an input the family never reads and a silent result would hide (a source clip, a video, a LoRA), and
+    /// returns the names of the other unread inputs the caller set. A recipe that declares no <see cref="MusicInputs"/> passes everything.</summary>
+    /// <exception cref="NotSupportedException">The request sets an input the family cannot honour.</exception>
+    internal static IReadOnlyList<string> CheckInputs(string modelId, IMusicRecipe recipe, MusicRequest request)
+    {
+        if (recipe.Constraints.Inputs is not MusicInputs read)
+        {
+            return [];
+        }
+        List<string> refused = [];
+        List<string> ignored = [];
+        foreach (Rule rule in Rules)
+        {
+            if (read.HasFlag(rule.Input) || !rule.IsSet(request))
+            {
+                continue;
+            }
+            (rule.Refuse ? refused : ignored).Add(rule.Name);
+        }
+        if (refused.Count > 0)
+        {
+            throw new NotSupportedException(
+                $"The '{modelId}' music family does not read {string.Join(", ", refused)}. Drop {(refused.Count == 1 ? "it" : "them")}"
+                + $"{FamiliesHint(Rules.Where(r => refused.Contains(r.Name)).Select(r => r.Input))}.");
+        }
+        return ignored;
+    }
+
+    /// <summary>Refuses a score or budget request on a family that plans no score.</summary>
+    /// <exception cref="NotSupportedException">The family declares inputs and has no score planning.</exception>
+    internal static void RequireScorePlanning(string modelId, IMusicRecipe recipe, string what)
+    {
+        if (recipe.Constraints.Inputs is MusicInputs read && !read.HasFlag(MusicInputs.ScorePlanning))
+        {
+            throw new NotSupportedException($"The '{modelId}' music family plans no score, so it cannot {what}.");
+        }
+    }
+
+    /// <summary>Refuses a duration past the family's limit, naming the model, the limit and the request.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The duration is above <see cref="MusicConstraints.MaxDurationSeconds"/>.</exception>
+    internal static void CheckDuration(string modelId, MusicConstraints constraints, MusicRequest request)
+    {
+        if (request.Duration is double seconds && constraints.MaxDurationSeconds is double max && seconds > max)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), seconds,
+                $"The '{modelId}' music family renders at most {max.ToString("0.###", CultureInfo.InvariantCulture)} s; "
+                + $"{seconds.ToString("0.###", CultureInfo.InvariantCulture)} s was requested. Lower the duration.");
+        }
+    }
+
+    private static string FamiliesHint(IEnumerable<MusicInputs> inputs)
+    {
+        MusicInputs wanted = inputs.Aggregate(MusicInputs.None, (all, input) => all | input);
+        List<string> families = [];
+        foreach (string name in MusicRecipeRegistry.RegisteredNames)
+        {
+            if (MusicRecipeRegistry.Resolve(name) is { Constraints.Inputs: MusicInputs read } recipe && (read & wanted) != 0)
+            {
+                families.Add(recipe.Name);
+            }
+        }
+        return families.Count == 0 ? string.Empty : $", or select {string.Join(" / ", families.Distinct(StringComparer.OrdinalIgnoreCase))}";
+    }
+
+    private static bool Text(string? value) => !string.IsNullOrWhiteSpace(value);
+
+    private static bool Present(AudioClip? clip) => clip is { Data.Length: > 0 };
+
+    private static bool PlannerSelected(string? model) =>
+        model is not null && Text(model) && !string.Equals(model.Trim(), "none", StringComparison.OrdinalIgnoreCase);
+}

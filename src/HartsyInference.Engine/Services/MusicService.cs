@@ -12,6 +12,9 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Text-to-music service: picks a descriptor from the model spec and runs the generation on the shared audio device under the generation lock. Covers MusicGen, AudioGen, ACE-Step, YuE, and HeartMuLa.</summary>
 public sealed class MusicService : IMusicService
 {
+    /// <summary>The result note naming the settings the family did not read.</summary>
+    internal const string IgnoredInputsKey = "ignoredInputs";
+
     private readonly InferenceEngine _engine;
 
     /// <summary>Creates the service bound to its owning engine.</summary>
@@ -53,8 +56,11 @@ public sealed class MusicService : IMusicService
             LmNegativePrompt = PromptTagFlattening.Flatten(request.LmNegativePrompt, weightsAsParens: false),
         };
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        ValidateEditingModes(request, selector.Id);
-        request = WithRecipeDefaults(selector, request);
+        IMusicRecipe recipe = ResolveRecipe(selector);
+        ValidateEditingModes(request);
+        IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, recipe, request);
+        LogIgnored(selector.Id, ignored);
+        request = WithRecipeDefaults(selector, recipe, request);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
@@ -75,26 +81,35 @@ public sealed class MusicService : IMusicService
             double seconds = AudioClipCodec.Seconds(audio.Left.Length, runner.SampleRate);
             Logs.Verbose($"[Audio][Music] Generated {seconds:0.0}s @ {runner.SampleRate} Hz "
                 + $"({(audio.Right is null ? "mono" : "stereo")}) in {Environment.TickCount64 - started}ms.");
-            Dictionary<string, string> meta = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["model"] = key,
-                ["seed"] = request.Seed.ToString(CultureInfo.InvariantCulture),
-                ["channels"] = audio.Right is null ? "1" : "2",
-            };
-            // The model's own notes go in last but never shadow the three facts above.
-            if (audio.Meta is { Count: > 0 } extra)
-            {
-                foreach ((string name, string value) in extra) meta.TryAdd(name, value);
-            }
             return new AudioResult
             {
                 Data = AudioClipCodec.EncodeWav(audio.Left, audio.Right, runner.SampleRate),
                 Format = "wav",
                 DurationSeconds = seconds,
                 SampleRate = runner.SampleRate,
-                Meta = meta,
+                Meta = BuildMeta(key, request.Seed, audio, ignored),
             };
         }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+    }
+
+    /// <summary>The result notes: the three facts every run has, the settings the family did not read, then the model's own notes, which never shadow either.</summary>
+    internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored)
+    {
+        Dictionary<string, string> meta = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["model"] = key,
+            ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
+            ["channels"] = audio.Right is null ? "1" : "2",
+        };
+        if (ignored.Count > 0)
+        {
+            meta[IgnoredInputsKey] = string.Join(",", ignored);
+        }
+        if (audio.Meta is { Count: > 0 } extra)
+        {
+            foreach ((string name, string value) in extra) meta.TryAdd(name, value);
+        }
+        return meta;
     }
 
     /// <inheritdoc/>
@@ -119,7 +134,12 @@ public sealed class MusicService : IMusicService
             Genre = PromptTagFlattening.Flatten(request.Genre, weightsAsParens: false),
         };
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        request = WithRecipeDefaults(selector, request);
+        IMusicRecipe recipe = ResolveRecipe(selector);
+        MusicRequestValidator.RequireScorePlanning(selector.Id, recipe, what);
+        ValidateEditingModes(request);
+        IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, recipe, request);
+        LogIgnored(selector.Id, ignored);
+        request = WithRecipeDefaults(selector, recipe, request);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
@@ -136,7 +156,7 @@ public sealed class MusicService : IMusicService
                 ?? throw new NotSupportedException($"The music model '{selector.Id}' cannot {what}.");
             Logs.Verbose($"[Audio][Music] {what} for {key} in {Environment.TickCount64 - started}ms "
                 + $"({result.ScoreTokens} score tokens, {result.BudgetSeconds:0.0}s of audio budget).");
-            return result;
+            return ignored.Count == 0 ? result : result with { IgnoredInputs = ignored };
         }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
@@ -180,13 +200,14 @@ public sealed class MusicService : IMusicService
 
     /// <summary>Fills the request's unset fields from the family's recipe. A placed checkpoint's variant is not trusted for
     /// its defaults: the loader reads the checkpoint, because ACE-Step's v1 and 1.5 pipelines take different values.</summary>
-    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, MusicRequest request)
+    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, IMusicRecipe recipe, MusicRequest request)
     {
-        IMusicRecipe recipe = MusicRecipeRegistry.Resolve(selector.Id)
-            ?? throw new NotSupportedException($"No music recipe is registered for '{selector.Id}'.");
         MusicDefaults defaults = selector.LocalPath is null ? recipe.DefaultsFor(selector.Variant) : recipe.Defaults;
         MusicRequest resolved = defaults.Apply(request);
         RejectInvalidTunables(resolved);
+        MusicRequestValidator.CheckDuration(selector.Id,
+            selector.LocalPath is null ? recipe.ConstraintsFor(selector.Variant) : recipe.Constraints, resolved);
+        recipe.ValidateRequest(resolved);
         return resolved;
     }
 
@@ -212,8 +233,8 @@ public sealed class MusicService : IMusicService
         }
     }
 
-    /// <summary>Gates the audio-conditioned editing modes: they are mutually exclusive, and only ACE-Step 1.5 has an edit path (its DiT reads <c>context_latents = [src_latent ‖ chunk_mask]</c>) — every other music family is text-conditioned only and is refused by name. ACE-Step requests fall through to <c>AceStepMusicModel</c>, which decodes the clip and builds the src/mask/start-sigma plan. <b>Parity-pending:</b> the edit modes have not been validated against real weights, and cover approximates upstream's FSQ-detokenized 5 Hz hints with raw 25 Hz Oobleck latents.</summary>
-    private static void ValidateEditingModes(MusicRequest request, string modelId)
+    /// <summary>Refuses two editing modes at once. Which families have an edit path is each recipe's <see cref="MusicInputs"/> declaration, checked by <see cref="MusicRequestValidator"/>. <b>Parity-pending:</b> the ACE-Step edit modes have not been validated against real weights, and cover approximates upstream's FSQ-detokenized 5 Hz hints with raw 25 Hz Oobleck latents.</summary>
+    private static void ValidateEditingModes(MusicRequest request)
     {
         int selected = (request.Continuation is not null ? 1 : 0) + (request.Repaint is not null ? 1 : 0)
             + (request.Cover is not null ? 1 : 0);
@@ -221,9 +242,6 @@ public sealed class MusicService : IMusicService
         {
             return;
         }
-        string mode = request.Continuation is not null ? "Continuation"
-            : request.Repaint is not null ? "Repaint"
-            : "Cover";
         if (selected > 1)
         {
             string set = string.Join(", ",
@@ -236,12 +254,18 @@ public sealed class MusicService : IMusicService
             throw new ArgumentException(
                 $"Music editing modes are mutually exclusive, but {set} were all supplied — set exactly one.", nameof(request));
         }
-        if (!string.Equals(modelId, AudioWeightsCatalog.AceStepId, StringComparison.OrdinalIgnoreCase))
+    }
+
+    private static IMusicRecipe ResolveRecipe(AudioModelSelector selector) =>
+        MusicRecipeRegistry.Resolve(selector.Id)
+            ?? throw new NotSupportedException($"No music recipe is registered for '{selector.Id}'.");
+
+    /// <summary>One warning for the whole request, so a long list of unread settings is one line in the log.</summary>
+    internal static void LogIgnored(string modelId, IReadOnlyList<string> ignored)
+    {
+        if (ignored.Count > 0)
         {
-            throw new NotSupportedException(
-                $"Music '{mode.ToLowerInvariant()}' is an ACE-Step-only editing mode; the '{modelId}' family "
-                + "(MusicGen / AudioGen / YuE / HeartMuLa / MiniMax Music 3) has no audio-conditioned edit path in this engine. "
-                + "Drop the Continuation/Repaint/Cover input or select 'acestep'.");
+            Logs.Warning($"[Audio][Music] The '{modelId}' family does not read {string.Join(", ", ignored)}; they were ignored.");
         }
     }
 }

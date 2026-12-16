@@ -39,13 +39,29 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
     };
 
     /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints { MaxDurationSeconds = 600 };
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        MaxDurationSeconds = 600,
+        Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Shift | MusicInputs.Solver
+            | MusicInputs.GuidanceType | MusicInputs.Erg | MusicInputs.CfgInterval | MusicInputs.Metas
+            | MusicInputs.VocalLanguage | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint
+            | MusicInputs.Cover,
+    };
 
     /// <inheritdoc/>
     public IReadOnlyList<string> Variants { get; } =
     [
         "turbo", "turbo-shift1", "turbo-shift3", "turbo-continuous", "sft", "base", "xl-turbo", "xl-sft", "xl-base",
     ];
+
+    /// <summary>The v1 pipeline renders at most 240 s, against the 1.5 model's 600.</summary>
+    public const double V1MaxDurationSeconds = 240;
+
+    /// <inheritdoc/>
+    public MusicConstraints ConstraintsFor(string variant) =>
+        string.Equals((variant ?? string.Empty).Trim(), "v1", StringComparison.OrdinalIgnoreCase)
+            ? Constraints with { MaxDurationSeconds = V1MaxDurationSeconds }
+            : Constraints;
 
     /// <inheritdoc/>
     public MusicDefaults DefaultsFor(string variant)

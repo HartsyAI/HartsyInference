@@ -38,7 +38,7 @@ internal static class StableAudioMusicModel
         ditLoader.Load(ditPath.Result);
         vaeLoader.Load(vaePath.Result);
         condLoader.Load(condPath.Result);
-        (StableAudioPipeline pipeline, StableAudioDit dit, _) = BuildSmall(
+        (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) = BuildSmall(
             context.Backend, ditLoader.GetAllTensors(), vaeLoader.GetAllTensors(), condLoader.GetAllTensors());
         StableAudioDitConfig config = dit.Config;
 
@@ -66,7 +66,7 @@ internal static class StableAudioMusicModel
             }
         }
 
-        return new MusicRunner(config.SampleRate, Synth, pipeline, dit, textEncoder, tokenizer, ditLoader, vaeLoader, condLoader, t5Loader);
+        return new MusicRunner(config.SampleRate, Synth, pipeline, vae, dit, textEncoder, tokenizer, ditLoader, vaeLoader, condLoader, t5Loader);
     }
 
     /// <summary>Builds the Open Small pipeline from the diffusers-layout repack's three component files.</summary>
@@ -112,7 +112,7 @@ internal static class StableAudioMusicModel
         loader.Load(path);
         Dictionary<string, Tensor> all = loader.GetAllTensors();
 
-        (StableAudioPipeline pipeline, StableAudioDit dit, _) = BuildOpen1(context.Backend, all, path);
+        (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) = BuildOpen1(context.Backend, all, path);
         StableAudioDitConfig config = dit.Config;
 
         SafeTensorsLoader t5Loader = new();
@@ -140,7 +140,7 @@ internal static class StableAudioMusicModel
             }
         }
 
-        return new MusicRunner(config.SampleRate, Synth, pipeline, dit, textEncoder, tokenizer, loader, t5Loader);
+        return new MusicRunner(config.SampleRate, Synth, pipeline, vae, dit, textEncoder, tokenizer, loader, t5Loader);
     }
 
     /// <summary>Builds the Open 1.0 pipeline from the all-in-one checkpoint's tensors; <paramref name="source"/> names the file in errors.</summary>

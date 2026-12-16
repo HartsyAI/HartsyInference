@@ -14,11 +14,13 @@ namespace HartsyInference.Audio.Models.Codecs.Oobleck;
 /// exponentiated at load). Decode-only checkpoints (no <c>encoder.*</c> keys) are accepted —
 /// <see cref="EncodeMode"/> then throws. <b>Numerics are validation-pending vs the Python
 /// reference</b> (no weights in this environment); structure and shapes are CPU-tested.</para></remarks>
-public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
+public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisposable
 {
     private readonly OobleckConfig _config;
     private readonly OobleckDecoder _decoder;
+    private readonly List<IDisposable> _owned = [];
     private OobleckEncoder? _encoder;
+    private int _disposed;
 
     public OobleckVae(OobleckConfig config)
     {
@@ -41,20 +43,32 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
     /// <summary>PCM channel count (1 = mono, 2 = stereo).</summary>
     public int AudioChannels => _config.AudioChannels;
 
-    /// <summary>Loads decoder (always) and encoder (when its keys are present) from a diffusers-layout weight dict.</summary>
+    /// <summary>Loads decoder (always) and encoder (when its keys are present) from a diffusers-layout weight dict. The fused and
+    /// exponentiated tensors are owned copies, freed by <see cref="Dispose"/>; the tensors in <paramref name="w"/> stay the caller's.
+    /// A load that throws frees what it built and leaves this instance disposed.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        _decoder.LoadWeights(w);
-        if (w.ContainsKey("encoder.layers.0.weight_g"))
+        ThrowIfDisposed();
+        try
         {
-            _encoder = new OobleckEncoder(_config, "encoder");
-            _encoder.LoadWeights(w);
+            _decoder.LoadWeights(w, _owned);
+            if (w.ContainsKey("encoder.layers.0.weight_g"))
+            {
+                _encoder = new OobleckEncoder(_config, "encoder");
+                _encoder.LoadWeights(w, _owned);
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
     /// <summary>Decodes latents <c>[B, latent_dim, T]</c> → PCM <c>[B, audio_channels, T · hop]</c> in (approximately) <c>[-1, 1]</c> — the decoder has no output tanh, so callers should clamp when converting to integer sample formats.</summary>
     public Tensor Decode(IBackend backend, Tensor latent)
     {
+        ThrowIfDisposed();
         if (latent.Shape.Rank != 3 || (int)latent.Shape[1] != _config.DecoderInputChannels)
             throw new ArgumentException(
                 $"Expected latent [B, {_config.DecoderInputChannels}, T]; got {latent.Shape}.", nameof(latent));
@@ -69,7 +83,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
     public const int DefaultHaloFrames = 16;
 
     /// <summary>Decodes in bounded tiles — same result as <see cref="Decode"/>, but peak activation memory is set by
-    /// the tile rather than by the song.</summary>
+    /// the tile rather than by the song. <paramref name="cancel"/> is checked before each tile.</summary>
     /// <remarks><para>The halo is what makes each tile's core <b>exact</b> rather than blended: every output sample
     /// in a core has its whole input support inside that tile, so there is no crossfade, no boundary smoothing and
     /// no seam — tiled and whole-song decodes agree sample for sample. That is also why this is safe to make the
@@ -80,8 +94,10 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
     /// multiple though — see <see cref="OobleckConfig.DecodedLength"/>, which YuE2's odd stride makes 64 samples
     /// short — so the last tile ends where the whole decode ends rather than at a round boundary.</para></remarks>
     public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames = DefaultCoreFrames,
-        int haloFrames = DefaultHaloFrames)
+        int haloFrames = DefaultHaloFrames, CancellationToken cancel = default)
     {
+        ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         if (latent.Shape.Rank != 3 || (int)latent.Shape[1] != _config.DecoderInputChannels)
             throw new ArgumentException(
                 $"Expected latent [B, {_config.DecoderInputChannels}, T]; got {latent.Shape}.", nameof(latent));
@@ -103,6 +119,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
             float* source = (float*)latent.DataPointer;
             for (int start = 0; start < frames; start += coreFrames)
             {
+                cancel.ThrowIfCancellationRequested();
                 int end = Math.Min(frames, start + coreFrames);
                 int left = Math.Max(0, start - haloFrames), right = Math.Min(frames, end + haloFrames);
                 int span = right - left;
@@ -146,6 +163,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
     /// <summary>Encodes PCM <c>[B, audio_channels, T]</c> (T a multiple of <see cref="HopLength"/>) to the deterministic latent mean <c>[B, latent_dim, T / hop]</c> — diffusers' <c>latent_dist.mode()</c>, the convention ACE-Step and Stable Audio use for conditioning.</summary>
     public unsafe Tensor EncodeMode(IBackend backend, Tensor pcm)
     {
+        ThrowIfDisposed();
         if (_encoder is null)
             throw new InvalidOperationException("This Oobleck checkpoint has no encoder weights — decode-only.");
         if (pcm.Shape.Rank != 3 || (int)pcm.Shape[1] != _config.AudioChannels)
@@ -178,8 +196,22 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder
     /// <summary>Enumerates all loaded weights for GPU preloading.</summary>
     public IEnumerable<Tensor> EnumerateWeights()
     {
+        ThrowIfDisposed();
         foreach (Tensor t in _decoder.EnumerateWeights()) yield return t;
         if (_encoder is not null)
             foreach (Tensor t in _encoder.EnumerateWeights()) yield return t;
+    }
+
+    /// <summary>The tensors this VAE built, for lifetime tests; they are disposed once <see cref="Dispose"/> ran.</summary>
+    internal IReadOnlyList<IDisposable> OwnedTensors => _owned;
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+    /// <summary>Frees the tensors this VAE built; the checkpoint tensors it was loaded from are not touched. Safe to call twice.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        foreach (IDisposable tensor in _owned) tensor.Dispose();
+        _encoder = null;
     }
 }

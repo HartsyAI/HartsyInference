@@ -192,7 +192,7 @@ public sealed class Yue2Pipeline : IDisposable
         float[] latents = Synthesize(backend, prefix, codec, request, onProgress, cancel);
 
         // ── 4. Waveform ──
-        (float[] left, float[] right) = Decode(backend, latents, codec.Length);
+        (float[] left, float[] right) = Decode(backend, latents, codec.Length, cancel);
         return new Yue2Result(left, right, SampleRate, abcText, abcTruncated, semanticTruncated,
             budget / (double)Yue2Protocol.FramesPerSecond);
     }
@@ -219,8 +219,8 @@ public sealed class Yue2Pipeline : IDisposable
         float[]? unconditional = negative is null ? null : Yue2ArLm.AllocateLogits(phase);
         float[] scores = Yue2ArLm.AllocateLogits(phase);
 
-        _ar.Forward(backend, prefix, posStart: 0, positiveCache, conditional, phase);
-        if (negative is not null) _ar.Forward(backend, negative, posStart: 0, negativeCache!, unconditional!, phase);
+        _ar.Forward(backend, prefix, posStart: 0, positiveCache, conditional, phase, cancel);
+        if (negative is not null) _ar.Forward(backend, negative, posStart: 0, negativeCache!, unconditional!, phase, cancel);
 
         uint rng = DeterministicRng.Seed(unchecked((int)seed));
         List<int> history = [];
@@ -284,7 +284,7 @@ public sealed class Yue2Pipeline : IDisposable
             // Sized to EXACTLY the prefix length: the cache hands back its whole capacity buffer, and the acoustic
             // stack concatenates it onto its own keys, so any unpopulated tail would be attended over.
             using IKvCache cache = _ar.CreateCache(arTokens.Length);
-            _ar.Forward(backend, arTokens, posStart: 0, cache, logits, Yue2Phase.Semantic);
+            _ar.Forward(backend, arTokens, posStart: 0, cache, logits, Yue2Phase.Semantic, cancel);
             (Tensor Key, Tensor Value)[] arPrefix = _ar.ExportPrefix(cache);
 
             int offset = start * latentDim, length = (end - start) * latentDim;
@@ -299,8 +299,9 @@ public sealed class Yue2Pipeline : IDisposable
     }
 
     /// <summary>Decodes frame-major latents to stereo channels.</summary>
-    private (float[] Left, float[] Right) Decode(IBackend backend, float[] latents, int frames)
+    private (float[] Left, float[] Right) Decode(IBackend backend, float[] latents, int frames, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         int latentDim = _config.LatentDim;
         using Tensor input = new(new TensorShape(1, latentDim, frames), DType.F32);
         Span<float> destination = input.AsSpan<float>();
@@ -311,7 +312,7 @@ public sealed class Yue2Pipeline : IDisposable
 
         // Tiled, as the release decodes by default: exact cores, so the samples are identical to a whole-song
         // decode, but the decoder's activations are bounded by a tile instead of growing with the song.
-        using Tensor audio = _vae.DecodeTiled(backend, input);
+        using Tensor audio = _vae.DecodeTiled(backend, input, cancel: cancel);
         int samples = (int)audio.Shape[audio.Shape.Rank - 1];
         ReadOnlySpan<float> decoded = audio.AsReadOnlySpan<float>();
         float[] left = new float[samples], right = new float[samples];
@@ -364,5 +365,6 @@ public sealed class Yue2Pipeline : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _ar.Dispose();
         _acoustic.Dispose();
+        _vae.Dispose();
     }
 }

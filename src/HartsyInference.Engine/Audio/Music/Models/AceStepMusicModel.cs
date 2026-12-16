@@ -281,7 +281,7 @@ internal static class AceStepMusicModel
             }
         }
 
-        return new MusicRunner(48_000, Synth, pipeline, detokenizer, plannerHolder, qwen, tokenizer, mainLoader, vaeLoader, qwenLoader);
+        return new MusicRunner(48_000, Synth, pipeline, vae, detokenizer, plannerHolder, qwen, tokenizer, mainLoader, vaeLoader, qwenLoader);
     }
 
     /// <summary>Copies a (possibly bf16) tensor into a fresh owned F32 tensor the pipeline can retain.</summary>
@@ -545,6 +545,12 @@ internal static class AceStepMusicModel
             {
                 throw new NotSupportedException("The 5 Hz LM planner is ACE-Step 1.5 only — set ACE-Step LM Planner to none for v1 checkpoints.");
             }
+            double v1Limit = new AceStepMusicRecipe().ConstraintsFor("v1").MaxDurationSeconds!.Value;
+            if (request.Duration.Filled() > v1Limit)
+            {
+                throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), request.Duration,
+                    $"ACE-Step v1 renders at most {v1Limit:0} s; {request.Duration:0.###} s was requested. Lower the duration.");
+            }
             string guidanceType = string.IsNullOrEmpty(request.GuidanceType) ? "apg" : request.GuidanceType.ToLowerInvariant();
             AceStepPipeline.GuidanceMode guidanceMode = guidanceType switch
             {
@@ -602,7 +608,7 @@ internal static class AceStepMusicModel
                     : lyricTokenizer.TokenizeLyrics(request.Prompt,
                         string.IsNullOrWhiteSpace(request.VocalLanguage) ? null : request.VocalLanguage);
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
-                    textEmbeds, lyricIds, Math.Clamp(request.Duration.Filled(), 1d, 240d),
+                    textEmbeds, lyricIds, Math.Max(request.Duration.Filled(), 1d),
                     steps: request.InferSteps is > 0 ? request.InferSteps : null,
                     guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
                     guidanceMode: guidanceMode,
