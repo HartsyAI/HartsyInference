@@ -73,7 +73,7 @@ public static class PngDecoder
                     if (filter != 0)
                         throw new NotSupportedException($"PNG filter method {filter} not supported (only 0).");
                     if (interlace != 0)
-                        throw new NotSupportedException("Adam7 interlaced PNGs not supported.");
+                        throw new NotSupportedException("Adam7 interlaced PNGs are not supported; save the image again without interlacing (or send it as a JPEG).");
                     if (colorType != 0 && colorType != 2 && colorType != 3 && colorType != 4 && colorType != 6)
                         throw new NotSupportedException($"PNG color type {colorType} not supported (use grey=0, RGB=2, palette=3, grey+alpha=4 or RGBA=6).");
                     // A palette image packs indices of 1, 2, 4 or 8 bits; every other type is 8 bits a channel.

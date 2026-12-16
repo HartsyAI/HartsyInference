@@ -25,7 +25,7 @@ public sealed partial class TextService
     /// <summary>Refuses, before anything is loaded, a request the image-to-SVG model cannot honour: the model reads one image and answers one fixed prompt, so
     /// a request that asks for more is refused by name rather than answered as if it had not.</summary>
     /// <exception cref="HartsyInferenceException">The folder is a DeepSeek-OCR checkpoint but not Unlimited-SVG.</exception>
-    /// <exception cref="NotSupportedException">The request carries something the model does not use.</exception>
+    /// <exception cref="ArgumentException">The request carries something the model does not use, or lacks its image: the caller's to fix.</exception>
     internal static void RefuseUnsupportedBeforeLoad(ModelSpec spec, TextRequest request)
     {
         string? path = spec.LocalPath;
@@ -41,29 +41,30 @@ public sealed partial class TextService
     {
         const string Model = "Unlimited-SVG";
         if (request.SystemPrompt is { Length: > 0 })
-            throw new NotSupportedException($"{Model} takes no system prompt: it answers one fixed prompt about the image.");
+            throw new ArgumentException($"{Model} takes no system prompt: it answers one fixed prompt about the image.");
         if (request.Tools is { Count: > 0 } || request.ForceToolId is not null)
-            throw new NotSupportedException($"{Model} takes no tools.");
+            throw new ArgumentException($"{Model} takes no tools.");
         if (request.RawTokenIds is not null)
-            throw new NotSupportedException($"{Model} takes no pre-tokenized prompt.");
+            throw new ArgumentException($"{Model} takes no pre-tokenized prompt.");
         if (request.ForcedTokenIds is not null || request.ReturnTokenScores)
-            throw new NotSupportedException($"Teacher forcing and token scores are not served for {Model}.");
+            throw new ArgumentException($"Teacher forcing and token scores are not served for {Model}.");
         if (request.StopSequences is { Count: > 0 })
-            throw new NotSupportedException($"{Model} takes no stop strings: its reply ends with the document.");
-        if (request.MinP is not null || request.RepetitionPenalty is not null || request.PresencePenalty is not null
-            || request.FrequencyPenalty is not null || request.PenaltyLastN is not null)
-            throw new NotSupportedException($"{Model} decodes greedily or with temperature, top-p and top-k only: min_p and the repetition, presence and frequency penalties are not used.");
+            throw new ArgumentException($"{Model} takes no stop strings: its reply ends with the document.");
+        // Only a value that would change the decode is refused: many clients send the neutral ones (0 penalties, 1.0 repetition) with every request.
+        if (request.MinP is > 0 || request.RepetitionPenalty is not (null or 1.0) || request.PresencePenalty is not (null or 0.0)
+            || request.FrequencyPenalty is not (null or 0.0))
+            throw new ArgumentException($"{Model} decodes greedily or with temperature, top-p and top-k only: min_p and the repetition, presence and frequency penalties are not used.");
         if (request.Messages.Count != 1 || request.Messages[0].Role != TextRole.User)
-            throw new NotSupportedException($"{Model} takes one user message holding one image: no system message, history or earlier turns.");
+            throw new ArgumentException($"{Model} takes one user message holding one image: no system message, history or earlier turns.");
         TextMessage message = request.Messages[0];
         if (message.Video is not null || message.VideoFrames is { Count: > 0 })
-            throw new NotSupportedException($"{Model} takes an image, not a video.");
+            throw new ArgumentException($"{Model} takes an image, not a video.");
         if (message.Images is not { Count: > 0 })
-            throw new NotSupportedException($"{Model} turns an image into SVG: attach an image to the user message.");
+            throw new ArgumentException($"{Model} turns an image into SVG: attach an image to the user message.");
         if (message.Images.Count > 1)
-            throw new NotSupportedException($"{Model} reads one image per request; this request has {message.Images.Count}.");
+            throw new ArgumentException($"{Model} reads one image per request; this request has {message.Images.Count}.");
         if (!string.IsNullOrWhiteSpace(message.Content))
-            throw new NotSupportedException($"{Model} answers one fixed prompt ('{DeepseekOcrRuntime.Prompt}') and uses no message text: send the image alone.");
+            throw new ArgumentException($"{Model} answers one fixed prompt ('{DeepseekOcrRuntime.Prompt}') and uses no message text: send the image alone.");
     }
 
     /// <summary>Loads a DeepSeek-OCR-family checkpoint folder onto <paramref name="slot"/>. Caller has already unloaded what the slot held.</summary>
@@ -95,7 +96,7 @@ public sealed partial class TextService
     {
         RefuseUnsupportedSvgRequest(request);
         ImageData image = request.Messages[0].Images![0];
-        int maxTokens = request.HasMaxTokens ? request.MaxTokens : DeepseekOcrDefaultMaxTokens;
+        int maxTokens = ReplyLimit(request);
         // Greedy, as the model card decodes it, unless the caller asks for a temperature.
         SamplingOptions sampling = request.Temperature is > 0
             ? SamplingOptions.Default with { Temperature = (float)request.Temperature.Value, TopP = (float)(request.TopP ?? 1.0), TopK = Math.Max(0, request.TopK ?? 0), Seed = request.Seed >= 0 ? (ulong)request.Seed : 0UL }
@@ -115,8 +116,11 @@ public sealed partial class TextService
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = svg.Svg });
         return new GenOutcome(svg.Svg!, stop, run.Reply.PromptTokens, run.Reply.Tokens,
             PrefillMilliseconds: run.Reply.PrefillMilliseconds + run.TowerSeconds * 1000, DecodeMilliseconds: run.Reply.DecodeMilliseconds,
-            RawText: svg.Raw, Removed: svg.Removed);
+            RawText: run.Reply.Text, Removed: svg.Removed);
     }
+
+    /// <summary>The reply limit of a request: the caller's, or the model card's for a page of SVG when none was set.</summary>
+    internal static int ReplyLimit(TextRequest request) => request.HasMaxTokens ? request.MaxTokens : DeepseekOcrDefaultMaxTokens;
 
     /// <summary>Turns the model's reply into its SVG document and the reason the generation stopped. <see cref="StopReason.Length"/> only when the token limit
     /// was reached; a reply the limit cut is closed when that gives a well-formed document.</summary>

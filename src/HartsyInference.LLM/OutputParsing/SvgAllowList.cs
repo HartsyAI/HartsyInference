@@ -24,7 +24,7 @@ internal static class SvgAllowList
     public static readonly HashSet<string> Attributes = new(StringComparer.Ordinal)
     {
         "id", "class", "style", "version", "baseProfile", "viewBox", "preserveAspectRatio", "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry",
-        "x1", "y1", "x2", "y2", "d", "points", "pathLength", "transform", "dx", "dy", "rotate", "textLength", "lengthAdjust", "startOffset",
+        "x1", "y1", "x2", "y2", "d", "points", "pathLength", "transform", "transform-origin", "mask-type", "dx", "dy", "rotate", "textLength", "lengthAdjust", "startOffset",
         "method", "spacing", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
         "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "stroke-opacity", "opacity", "color", "display", "visibility", "overflow",
         "clip-path", "clip-rule", "mask", "filter", "marker-start", "marker-mid", "marker-end", "font-family", "font-size", "font-style",

@@ -168,8 +168,10 @@ public static class GenerationDispatch
 
     /// <summary>Turns a stream's failed end into the exception the one-shot path would have thrown, so the CLI reports it and exits non-zero:
     /// an error (a refusal included) as <see cref="InvalidOperationException"/> with the engine's message, a cancellation as <see cref="OperationCanceledException"/>.</summary>
-    internal static void ThrowIfFailed(StopReason stop, string? message)
+    internal static void ThrowIfFailed(StopReason stop, string? message, Exception? fault = null)
     {
+        // A reply the model wrote but the engine could not use keeps its type, so the caller can save the reply.
+        if (stop == StopReason.Error && fault is UnusableReplyException unusable) throw unusable;
         if (stop == StopReason.Error) throw new InvalidOperationException(string.IsNullOrEmpty(message) ? "Text generation failed." : message);
         if (stop == StopReason.Cancelled) throw new OperationCanceledException();
     }
@@ -251,6 +253,7 @@ public static class GenerationDispatch
             request = request with { MaxTokens = limit };
 
         IReadOnlyList<string>? removed = null;
+        string? rawText = null;
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
         TextUsage? usage = null;
@@ -263,6 +266,7 @@ public static class GenerationDispatch
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             removed = result.Removed;
+            rawText = result.RawText;
             stop = result.Stop;
             usage = result.Usage;
             if (scoresOut is not null)
@@ -300,9 +304,10 @@ public static class GenerationDispatch
                         text.Clear();
                         text.Append(chunk.Text);
                         removed = chunk.Removed;
+                        rawText = chunk.RawText;
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
-                        ThrowIfFailed(reason, chunk.Text);
+                        ThrowIfFailed(reason, chunk.Text, chunk.Fault);
                         stop = reason;
                         break;
                     case TextChunkKind.Usage when chunk.Usage is { } counted:
@@ -323,6 +328,8 @@ public static class GenerationDispatch
             // Only an image-to-SVG model's reply is saved as a .svg file, and only when it is one well-formed document.
             Extension = returnsSvg && LLM.OutputParsing.SvgOutput.IsDocument(text.ToString()) ? "svg" : "txt",
             Streamed = !quiet,
+            // The reply as the model wrote it goes beside a cleaned one, as <name>.raw.txt.
+            Companions = rawText is null ? [] : [("raw.txt", new System.Text.UTF8Encoding(false).GetBytes(rawText))],
             SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();

@@ -38,7 +38,8 @@ public sealed class UnlimitedSvgRequestTests : IDisposable
         { "repetition penalty", Valid() with { RepetitionPenalty = 1.1 }, "penalties" },
         { "presence penalty", Valid() with { PresencePenalty = 0.5 }, "penalties" },
         { "frequency penalty", Valid() with { FrequencyPenalty = 0.5 }, "penalties" },
-        { "penalty window", Valid() with { PenaltyLastN = 64 }, "penalties" },
+        { "negative presence penalty", Valid() with { PresencePenalty = -0.5 }, "penalties" },
+        { "repetition penalty below one", Valid() with { RepetitionPenalty = 0.9 }, "penalties" },
         { "raw token ids", Valid() with { RawTokenIds = [1, 2] }, "pre-tokenized" },
         { "forced tokens", Valid() with { ForcedTokenIds = [1] }, "Teacher forcing" },
         { "token scores", Valid() with { ReturnTokenScores = true }, "token scores" },
@@ -65,8 +66,32 @@ public sealed class UnlimitedSvgRequestTests : IDisposable
     [MemberData(nameof(Refusals))]
     public void ARequestTheModelCannotHonourIsRefusedByName(string label, TextRequest request, string expected)
     {
-        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => TextService.RefuseUnsupportedSvgRequest(request));
+        ArgumentException refused = Assert.Throws<ArgumentException>(() => TextService.RefuseUnsupportedSvgRequest(request));
         Assert.True(refused.Message.Contains(expected, StringComparison.Ordinal), $"{label}: {refused.Message}");
+    }
+
+    [Fact]
+    public void NeutralPenaltiesAndMinPAreAcceptedBecauseManyClientsSendThemWithEveryRequest() =>
+        TextService.RefuseUnsupportedSvgRequest(Valid() with
+        {
+            PresencePenalty = 0, FrequencyPenalty = 0, RepetitionPenalty = 1.0, MinP = 0, PenaltyLastN = 64,
+        });
+
+    [Fact]
+    public void TheReplyLimitIsTheModelCardsUnlessTheCallerSetOne()
+    {
+        Assert.Equal(30_000, TextService.ReplyLimit(Valid()));
+        Assert.Equal(30_000, TextService.ReplyLimit(Valid() with { Seed = 4 }));
+        Assert.Equal(512, TextService.ReplyLimit(Valid() with { MaxTokens = 512 }));
+        Assert.Equal(TextRequest.DefaultMaxTokens, TextService.ReplyLimit(Valid() with { MaxTokens = TextRequest.DefaultMaxTokens }));
+    }
+
+    [Fact]
+    public void ARefusalIsTheCallersToFix_SoItIsAnArgumentErrorAndNotAnUnsupportedFeature()
+    {
+        Exception refused = Assert.ThrowsAny<Exception>(() => TextService.RefuseUnsupportedSvgRequest(Valid(images: 0)));
+        Assert.IsNotType<NotSupportedException>(refused);
+        Assert.IsType<ArgumentException>(refused);
     }
 
     [Fact]
@@ -123,7 +148,7 @@ public sealed class UnlimitedSvgRequestTests : IDisposable
         ModelSpec spec = new() { Requested = svg, Modality = Modality.Text, LocalPath = svg };
 
         TextService.RefuseUnsupportedBeforeLoad(spec, Valid());
-        Assert.Throws<NotSupportedException>(() => TextService.RefuseUnsupportedBeforeLoad(spec, Valid(images: 0)));
+        Assert.Throws<ArgumentException>(() => TextService.RefuseUnsupportedBeforeLoad(spec, Valid(images: 0)));
     }
 
     [Fact]

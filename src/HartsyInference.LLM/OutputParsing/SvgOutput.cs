@@ -39,17 +39,15 @@ public static class SvgOutput
             lastError = error;
         }
 
-        if (lastError is not null)
+        // A reply the limit cut is closed even when a nested <svg> closed inside it: the first </svg> then ended the inner element, not the document.
+        if (stoppedAtLimit)
         {
-            return Failed($"The <svg> element is not well-formed XML: {lastError}");
+            return Complete(reply[start..]);
         }
 
-        if (!stoppedAtLimit)
-        {
-            return Failed("The <svg> element is never closed: the reply ended before its </svg>.");
-        }
-
-        return Complete(reply[start..]);
+        return Failed(lastError is not null
+            ? $"The <svg> element is not well-formed XML: {lastError}"
+            : "The <svg> element is never closed: the reply ended before its </svg>.");
     }
 
     /// <summary>True when the whole of <paramref name="text"/>, ignoring surrounding white space, is one well-formed SVG document. A caller that names its

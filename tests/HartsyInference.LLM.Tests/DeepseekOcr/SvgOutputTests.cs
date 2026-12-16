@@ -81,7 +81,15 @@ public sealed class SvgOutputTests
     [InlineData("<image href=\"http://example.com/a.png\"/>", "href that leaves the document")]
     [InlineData("<image href=\"data:image/svg+xml;base64,AAAA\"/>", "href that leaves the document")]
     [InlineData("<use href=\"data:text/html;base64,AAAA\"/>", "href that leaves the document")]
-    [InlineData("<a href=\"javascript:alert(1)\"><rect/></a>", "<a> element")]
+    [InlineData("<a href=\"javascript:alert(1)\"><rect/></a>", "href that leaves the document")]
+    [InlineData("<rect fill=\"\\75 rl(https://example.com/x)\"/>", "attribute 'fill' that fetches from outside the document or hides what it does")]
+    [InlineData("<rect fill=\"\\000075rl(//example.com/x)\"/>", "attribute 'fill' that fetches from outside the document or hides what it does")]
+    [InlineData("<rect style=\"fill:image-set('https://example.com/x' 1x)\"/>", "attribute 'style' that fetches from outside the document or hides what it does")]
+    [InlineData("<rect mask=\"image-set('https://example.com/x' 1x)\"/>", "attribute 'mask' that fetches from outside the document or hides what it does")]
+    [InlineData("<style>rect{fill:image-set('https://example.com/x' 1x)}</style>", "<style> element that imports, fetches or hides what it does")]
+    [InlineData("<style>rect{fill:\\75 rl(https://example.com/x)}</style>", "<style> element that imports, fetches or hides what it does")]
+    [InlineData("<style>rect{fill:paint(evil)}</style>", "<style> element that imports, fetches or hides what it does")]
+    [InlineData("<rect filter=\"element(#x) src(https://example.com)\"/>", "attribute 'filter' that fetches from outside the document or hides what it does")]
     [InlineData("<set attributeName=\"href\" to=\"javascript:x\"/>", "<set> element")]
     [InlineData("<rect fill=\"url(http://example.com/x)\"/>", "attribute 'fill' that fetches from outside the document or hides what it does")]
     [InlineData("<rect fill=\"url('http://example.com/x')\"/>", "attribute 'fill' that fetches from outside the document or hides what it does")]
@@ -104,6 +112,103 @@ public sealed class SvgOutputTests
         {
             Assert.DoesNotContain(leak, output, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    [Theory]
+    [InlineData("fill=\"rgb(1,2,3)\"")]
+    [InlineData("fill=\"url(#g)\"")]
+    [InlineData("transform=\"matrix(1 0 0 1 5 5) rotate(10)\"")]
+    [InlineData("style=\"fill:rgba(0,0,0,.5);stroke:hsl(10,20%,30%);filter:blur(2px)\"")]
+    [InlineData("style=\"fill:linear-gradient(red,blue);transform:translate(1px,2px)\"")]
+    [InlineData("style=\"transform-origin:center;scroll-behavior:smooth;mask-type:alpha\"")]
+    public void Extract_KeepsTheColoursTransformsAndGradientsADrawingUses(string attribute)
+    {
+        SvgExtraction found = SvgOutput.Extract(Wrap("<defs><linearGradient id=\"g\"/></defs><rect " + attribute + " width=\"1\" height=\"1\"/>"));
+        Assert.Empty(found.Removed);
+        Assert.NotNull(Parse(found.Svg).Descendants(XName.Get("rect", Ns)).Single().Attributes().FirstOrDefault(a => a.Name.LocalName is "fill" or "transform" or "style"));
+    }
+
+    [Fact]
+    public void Extract_KeepsTransformOriginAndMaskTypeAsAttributes()
+    {
+        SvgExtraction found = SvgOutput.Extract(Wrap("<mask mask-type=\"alpha\" id=\"m\"/><rect transform-origin=\"10 10\" width=\"1\" height=\"1\"/>"));
+        Assert.Empty(found.Removed);
+        XDocument document = Parse(found.Svg);
+        Assert.Equal("alpha", (string?)document.Descendants(XName.Get("mask", Ns)).Single().Attribute("mask-type"));
+        Assert.Equal("10 10", (string?)document.Descendants(XName.Get("rect", Ns)).Single().Attribute("transform-origin"));
+    }
+
+    [Fact]
+    public void Extract_UnwrapsSwitchAndAnchorToGroupsAndKeepsTheirDrawing()
+    {
+        SvgExtraction found = SvgOutput.Extract(Wrap("<switch><rect width=\"1\" height=\"1\"/></switch><a href=\"#x\"><circle r=\"2\"/></a>"));
+        XDocument document = Parse(found.Svg);
+        Assert.Equal(2, document.Root!.Elements(XName.Get("g", Ns)).Count());
+        Assert.Single(document.Descendants(XName.Get("rect", Ns)));
+        Assert.Single(document.Descendants(XName.Get("circle", Ns)));
+        Assert.Contains("<switch> element unwrapped to <g>", found.Removed);
+        Assert.Contains("<a> element unwrapped to <g>", found.Removed);
+    }
+
+    [Fact]
+    public void Extract_DropsOnlyTheAtRuleOfAStylesheetAndRefusesAnImport()
+    {
+        SvgExtraction found = SvgOutput.Extract(Wrap("<style>rect{fill:red} @media print{rect{fill:blue}} circle{fill:green} @font-face{font-family:x;src:url(https://example.com/f)}</style><rect/>"));
+        XElement style = Parse(found.Svg).Descendants(XName.Get("style", Ns)).Single();
+        Assert.Contains("rect{fill:red}", style.Value, StringComparison.Ordinal);
+        Assert.Contains("circle{fill:green}", style.Value, StringComparison.Ordinal);
+        Assert.DoesNotContain("@", style.Value, StringComparison.Ordinal);
+        Assert.DoesNotContain("example.com", style.Value, StringComparison.Ordinal);
+        Assert.Contains(found.Removed, note => note.Contains("at-rule", StringComparison.Ordinal));
+
+        SvgExtraction imported = SvgOutput.Extract(Wrap("<style>@import 'https://example.com/x.css'; rect{fill:red}</style>"));
+        Assert.Empty(Parse(imported.Svg).Descendants(XName.Get("style", Ns)));
+    }
+
+    [Fact]
+    public void Extract_DoesNotTreatScrollBehaviorAsTheOldBehaviorProperty()
+    {
+        SvgExtraction found = SvgOutput.Extract(Wrap("<rect style=\"scroll-behavior:smooth\" width=\"1\" height=\"1\"/>"));
+        Assert.Empty(found.Removed);
+        SvgExtraction old = SvgOutput.Extract(Wrap("<rect style=\"behavior:url(#x)\" width=\"1\" height=\"1\"/>"));
+        Assert.Contains(old.Removed, note => note.Contains("'style'", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Extract_RefusesUseReferencesThatLoopOrExpandWithoutBound()
+    {
+        SvgExtraction loop = SvgOutput.Extract(Wrap("<g id=\"a\"><use href=\"#a\"/></g>"));
+        Assert.False(loop.IsValid);
+        Assert.Contains("leads back", loop.Failure);
+
+        // Nine levels of ten uses each would draw a billion rects.
+        string levels = "<rect id=\"l0\" width=\"1\" height=\"1\"/>";
+        for (int i = 1; i <= 9; i++)
+            levels += $"<g id=\"l{i}\">" + string.Concat(Enumerable.Repeat($"<use href=\"#l{i - 1}\"/>", 10)) + "</g>";
+        SvgExtraction bomb = SvgOutput.Extract(Wrap(levels + "<use href=\"#l9\"/>"));
+        Assert.False(bomb.IsValid);
+        Assert.Contains("expand to more than", bomb.Failure);
+
+        string chain = "<rect id=\"c0\"/>";
+        for (int i = 1; i <= 20; i++)
+            chain += $"<use id=\"c{i}\" href=\"#c{i - 1}\"/>";
+        SvgExtraction deep = SvgOutput.Extract(Wrap(chain));
+        Assert.False(deep.IsValid);
+        Assert.Contains("nest deeper", deep.Failure);
+
+        Assert.True(SvgOutput.Extract(Wrap("<defs><rect id=\"r\" width=\"1\" height=\"1\"/></defs><use href=\"#r\"/><use href=\"#r\"/>")).IsValid);
+    }
+
+    [Fact]
+    public void Extract_ClosesACutReplyThatHoldsAClosedNestedSvg()
+    {
+        string cut = "<svg xmlns=\"" + Ns + "\"><svg x=\"1\"><rect width=\"1\" height=\"1\"/></svg><circle r=\"2\"/><path d=\"M0";
+        SvgExtraction found = SvgOutput.Extract(cut, stoppedAtLimit: true);
+        Assert.True(found.IsValid);
+        Assert.True(found.WasCompleted);
+        XDocument document = Parse(found.Svg);
+        Assert.Equal(2, document.Descendants(XName.Get("svg", Ns)).Count());
+        Assert.Single(document.Descendants(XName.Get("circle", Ns)));
     }
 
     [Fact]

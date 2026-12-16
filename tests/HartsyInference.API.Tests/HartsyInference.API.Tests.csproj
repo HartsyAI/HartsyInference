@@ -38,6 +38,7 @@
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoIntentTestTokenizer.cs" Link="Shared\DuoIntentTestTokenizer.cs" />
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoSpeechFolders.cs" Link="Shared\DuoSpeechFolders.cs" />
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <Compile Include="..\Shared\TestPngBuilder.cs" Link="Shared\TestPngBuilder.cs" />
     <!-- The soak client the box jobs run against the live Duo route, driven here against the in-process server. -->
     <Compile Include="..\..\tools\DuoLiveClient\DuoLiveSoak.cs" Link="Shared\DuoLiveSoak.cs" />
     <None Include="..\HartsyInference.LLM.Tests\Fixtures\Qwen3Vl\*" Link="Fixtures\Qwen3Vl\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

@@ -133,19 +133,7 @@ internal sealed class DeepseekOcrRuntime : IDisposable
         long started = Stopwatch.GetTimestamp();
         byte[] rgb = FlattenOnWhite(image);
         using Tensor pixels = DeepseekOcrImagePreprocessor.Preprocess(rgb, image.Width, image.Height, ImageSize);
-        Tensor features;
-        try
-        {
-            features = Tower.Encode(_backend, pixels, cancel);
-        }
-        finally
-        {
-            // The tower's device copies go before the decoder's arrive, on every exit, a cancelled or failed encode included: on a card another program
-            // shares, the two never have to fit together. (The first request meets the tower with the decoder not yet resident; a later one uploads the
-            // tower beside it, which is why a second request is measured on a 12 GB card.)
-            _backend.FreeWeights(Tower.EnumerateWeights());
-            _backend.FreeActivations();
-        }
+        Tensor features = EncodeThenFree(_backend, () => Tower.Encode(_backend, pixels, cancel), Tower.EnumerateWeights);
 
         using Tensor featureRows = features;
         if (!_decoderResident)
@@ -162,6 +150,22 @@ internal sealed class DeepseekOcrRuntime : IDisposable
         VisionGeneration reply = generator.Generate(promptIds, ImageTokenId, [featureRows], SamplerChain.FromOptions(sampling),
             new SplicedPromptOptions(maxTokens, ProgressEvery: 1000), onDelta, progress, cancel);
         return new DeepseekOcrGeneration(reply, towerSeconds, Stopwatch.GetElapsedTime(started).TotalSeconds);
+    }
+
+    /// <summary>Runs <paramref name="encode"/>, then frees the device copies of the tower's weights and the activations, on every exit: a cancelled or failed
+    /// encode included. On a card another program shares, the tower and the decoder never have to fit together. (The first request meets the tower with the
+    /// decoder not yet resident; a later one uploads the tower beside it, which is why a second request is measured on a 12 GB card.)</summary>
+    internal static Tensor EncodeThenFree(IBackend backend, Func<Tensor> encode, Func<IEnumerable<Tensor>> towerWeights)
+    {
+        try
+        {
+            return encode();
+        }
+        finally
+        {
+            backend.FreeWeights(towerWeights());
+            backend.FreeActivations();
+        }
     }
 
     /// <summary>The image with any coverage plane composited onto white, as the model's own loader does (a transparent page reads as a white one).</summary>

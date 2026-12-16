@@ -2,6 +2,7 @@ using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Dispatch;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Cli.Tests;
@@ -72,6 +73,20 @@ public sealed class MessagesFileTests : IDisposable
 
         Assert.Equal("What is this?", message.Content);
         Assert.Equal([(2, 3), (4, 4)], message.Images!.Select(i => (i.Width, i.Height)));
+    }
+
+    [Fact]
+    public void ADataUriImageIsReadUprightWithItsAlpha()
+    {
+        string dataUri = "data:image/png;base64," + Convert.ToBase64String(TestPngBuilder.RotatedTransparentPage());
+        string file = Write($$$"""
+            [{"role":"user","content":[{"type":"text","text":"Trace"},{"type":"image_url","image_url":{"url":"{{{dataUri}}}"}}]}]
+            """);
+
+        ImageData image = Assert.Single(Assert.Single(MessagesFile.Load(file, null).Messages).Images!);
+
+        Assert.Equal((1, 2), (image.Width, image.Height));
+        Assert.Equal(new byte[] { 255, 128 }, image.Alpha);
     }
 
     [Theory]
