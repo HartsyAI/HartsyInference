@@ -13,8 +13,9 @@ public readonly record struct DeviceMemoryUsage(long FreeBytes, long TotalBytes,
     public long PoolIdleBytes => PoolReservedBytes < 0 || PoolUsedBytes < 0 ? 0 : Math.Max(0, PoolReservedBytes - PoolUsedBytes);
 
     /// <summary>Bytes a new allocation can take: the driver's free bytes plus <see cref="PoolIdleBytes"/>. Unlike the free bytes alone it
-    /// does not shrink when an earlier call's buffers go back to a pool that keeps them. -1 when the backend reports no free memory.</summary>
-    public long AvailableBytes => FreeBytes <= 0 ? -1 : FreeBytes + PoolIdleBytes;
+    /// does not shrink when an earlier call's buffers go back to a pool that keeps them. -1 when the backend reports no memory at all (no
+    /// total, or a negative free figure).</summary>
+    public long AvailableBytes => TotalBytes <= 0 || FreeBytes < 0 ? -1 : FreeBytes + PoolIdleBytes;
 
     /// <summary>The reading as a log fragment; a figure the backend does not report is left out.</summary>
     public string Describe()

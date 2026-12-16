@@ -46,7 +46,9 @@ public sealed class MoeGroupedOffloadFitTests
     {
         Assert.Equal(0, Usage(free: GiB, reserved: -1, used: -1).PoolIdleBytes);
         Assert.Equal(0, Usage(free: GiB, reserved: 100 * MiB, used: 200 * MiB).PoolIdleBytes);
-        Assert.Equal(-1, Usage(free: 0, reserved: 100 * MiB, used: 0).AvailableBytes);
+        // The driver at 0 free while the pool holds the room: the room is the pool's; a device with no total reports nothing.
+        Assert.Equal(100 * MiB, Usage(free: 0, reserved: 100 * MiB, used: 0).AvailableBytes);
+        Assert.Equal(-1, new DeviceMemoryUsage(0, 0, -1, -1, -1, -1).AvailableBytes);
     }
 
     [Fact]
@@ -74,14 +76,14 @@ public sealed class MoeGroupedOffloadFitTests
         long expertBytes = 0;
         foreach (Tensor w in block.EnumerateExpertWeights()) expertBytes += Tensor.ComputeByteSize(w.Shape, w.DType);
 
-        Assert.False(block.CanRunGroupedOffload(Device(cpu, free: MiB), Tokens, out long missing));
+        Assert.False(block.CanRunGroupedOffload(Device(cpu, free: MiB), Tokens, out long missing, out _));
         Assert.Equal(expertBytes, missing);
-        Assert.True(block.CanRunGroupedOffload(Device(cpu, free: 8 * GiB), Tokens, out missing));
+        Assert.True(block.CanRunGroupedOffload(Device(cpu, free: 8 * GiB), Tokens, out missing, out _));
         Assert.Equal(0, missing);
         try
         {
             KnobStore.Set(EngineKnobs.MoeGroupedOffload, false);
-            Assert.False(block.CanRunGroupedOffload(Device(cpu, free: MiB), Tokens, out missing));
+            Assert.False(block.CanRunGroupedOffload(Device(cpu, free: MiB), Tokens, out missing, out _));
             Assert.Equal(0, missing);
         }
         finally
@@ -90,13 +92,35 @@ public sealed class MoeGroupedOffloadFitTests
         }
     }
 
+    /// <summary>The pool's idle bytes count as room only on a block that opts in (Qwen4's): a device whose driver reports 1 MB free while
+    /// its pool holds 8 GB idle declines on a block that does not opt in, as every MoE model under offload did before, and runs the grouped
+    /// route on one that does.</summary>
+    [Fact]
+    public void ThePoolsIdleBytes_CountOnlyOnABlockThatOptsIn()
+    {
+        using CpuBackend cpu = new();
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, 2, Hidden, Hidden, DType.Q8_0, DType.Q8_0, DType.Q8_0, patterns: Experts, seed: 3);
+        using MoeExpertOffload offload = new(new HostExpertCache(MiB), host: null, new DecayedLfuHysteresisPolicy(0.999, 0.25));
+        MoeFeedForward block = new(layer.Config, Hidden, lowVram: false) { FreeUploadBytes = 0 };
+        block.LoadWeights(layer.Weights, Qwen4MoeLayerFixture.Prefix);
+        block.AttachOffload(offload, layer: 0);
+        IBackend device = Device(cpu, free: MiB, poolIdle: 8 * GiB);
+        Assert.False(block.CountPoolIdleAsRoom);
+        Assert.False(block.CanRunGroupedOffload(device, Tokens, out long missing, out DeviceMemoryUsage reading));
+        Assert.True(missing > 0);
+        Assert.Equal(-1, reading.PoolReservedBytes);
+        block.CountPoolIdleAsRoom = true;
+        Assert.True(block.CanRunGroupedOffload(device, Tokens, out _, out _));
+    }
+
     private const int Hidden = 256, Experts = 8, Tokens = 40;
 
     /// <summary>The CPU backend as a device that runs grouped expert calls, holds no weight and has <paramref name="free"/> bytes free.</summary>
-    private static IBackend Device(IBackend cpu, long free)
+    private static IBackend Device(IBackend cpu, long free, long poolIdle = -1)
     {
         NoRoomDevice reader = (NoRoomDevice)(object)DispatchProxy.Create<IBackend, NoRoomDevice>();
         reader.Free = free;
+        reader.PoolIdle = poolIdle;
         return ForwardingBackend.Create(cpu, intercept: (IBackend)(object)reader, intercepted: new HashSet<string>(StringComparer.Ordinal)
         {
             nameof(IBackend.SupportsMoeExpertsGrouped), nameof(IBackend.IsWeightResident), nameof(IBackend.GetDeviceMemoryUsage),
@@ -108,11 +132,13 @@ public sealed class MoeGroupedOffloadFitTests
     {
         public long Free { get; set; }
 
+        public long PoolIdle { get; set; } = -1;
+
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
         {
             nameof(IBackend.SupportsMoeExpertsGrouped) => true,
             nameof(IBackend.IsWeightResident) => false,
-            nameof(IBackend.GetDeviceMemoryUsage) => new DeviceMemoryUsage(Free, 24 * GiB, -1, -1, -1, -1),
+            nameof(IBackend.GetDeviceMemoryUsage) => new DeviceMemoryUsage(Free, 24 * GiB, PoolIdle, PoolIdle < 0 ? -1 : 0, -1, -1),
             _ => throw new NotSupportedException(targetMethod?.Name),
         };
     }

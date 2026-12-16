@@ -712,8 +712,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_offload is not null && CanRunFusedOffload(backend, n)) return ForwardFusedOffload(backend, x, n, routerLogits);
         if (_offload is not null)
         {
-            if (CanRunGroupedOffload(backend, n, out long declinedMissing)) return ForwardGroupedOffload(backend, x, n, routerLogits);
-            if (declinedMissing > 0) RecordGroupedOffloadDecline(backend, n, declinedMissing);
+            if (CanRunGroupedOffload(backend, n, out long declinedMissing, out DeviceMemoryUsage reading))
+                return ForwardGroupedOffload(backend, x, n, routerLogits);
+            if (declinedMissing > 0) RecordGroupedOffloadDecline(backend, n, declinedMissing, reading);
         }
         if (n <= IndexedMaxTokens && CanRunIndexed(backend)) return ForwardIndexed(backend, x, n, routerLogits);
         if (n > IndexedMaxTokens && CanRunGrouped(backend)) return ForwardGrouped(backend, x, n, routerLogits);
@@ -1293,10 +1294,12 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>True when a batch of <paramref name="n"/> tokens under an attached offload can take <see cref="ForwardGroupedOffload"/>: a
     /// large batch, the knobs allow it, routing and shapes the device router and the grouped expert GEMMs reproduce, and room on the device
     /// for every expert of the layer the cache does not hold (a cold cache uploads them all for the call; <see cref="GroupedOffloadFits"/>).
-    /// <paramref name="declinedMissing"/> is the miss bytes when only the room was missing, else 0.</summary>
-    internal bool CanRunGroupedOffload(IBackend backend, int n, out long declinedMissing)
+    /// <paramref name="declinedMissing"/> is the miss bytes when only the room was missing, else 0; <paramref name="reading"/> the device
+    /// reading that decided it (default when none was read).</summary>
+    internal bool CanRunGroupedOffload(IBackend backend, int n, out long declinedMissing, out DeviceMemoryUsage reading)
     {
         declinedMissing = 0;
+        reading = default;
         if (_offload is null || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
             || !HartsyInference.Core.Configuration.EngineKnobs.MoeGroupedOffload.Value) return false;
         if (_packed is not null || UseHostExpertRuntime || _namedRouterW is not null || IsExpertShard) return false;
@@ -1309,10 +1312,19 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
                 if (!backend.IsWeightResident(w)) missing += Tensor.ComputeByteSize(w.Shape, w.DType);
         }
-        if (missing <= FreeUploadBytes || GroupedOffloadFits(missing, backend.GetDeviceMemoryUsage(), FreeUploadBytes)) return true;
+        if (missing <= FreeUploadBytes) return true;
+        reading = backend.GetDeviceMemoryUsage();
+        // Without the opt-in the pool's idle bytes are not room, as before the rule counted them: only a model that ran with them opts in.
+        if (!CountPoolIdleAsRoom) reading = reading with { PoolReservedBytes = -1, PoolUsedBytes = -1 };
+        if (GroupedOffloadFits(missing, reading, FreeUploadBytes)) return true;
         declinedMissing = missing;
         return false;
     }
+
+    /// <summary>Whether the room rule counts the stream-ordered pool's idle bytes (<see cref="DeviceMemoryUsage.PoolIdleBytes"/>) as room, so
+    /// the route does not depend on what earlier calls left in a pool that keeps them. Qwen4 sets it on its blocks; other models keep the
+    /// driver's free bytes alone until their offloaded prefill is checked with it.</summary>
+    internal bool CountPoolIdleAsRoom { get; set; }
 
     /// <summary>Miss bytes this block's grouped offload calls upload without reading the device memory: <see cref="GroupedOffloadFreeUploadBytes"/>;
     /// tests lower it so a small block reaches the memory rule.</summary>
@@ -1332,12 +1344,12 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Counts a large batch the grouped route declined for room (here and in the offload's stats) and logs it: the first decline of
     /// a layer as a warning, every one at debug level, with the numbers.</summary>
-    private void RecordGroupedOffloadDecline(IBackend backend, int n, long missing)
+    private void RecordGroupedOffloadDecline(IBackend backend, int n, long missing, DeviceMemoryUsage reading)
     {
         GroupedOffloadDeclines++;
         _offload?.RecordGroupedDecline();
         string line = $"[MoE] Layer {_offloadLayer}: a {n}-token batch needs {missing >> 20:N0} MB of uncached experts plus "
-            + $"{GroupedOffloadReserveBytes >> 20} MB on {backend.Device}, which has {backend.GetDeviceMemoryUsage().Describe()}; it runs on the "
+            + $"{GroupedOffloadReserveBytes >> 20} MB on {backend.Device}, which has {reading.Describe()}; it runs on the "
             + "host-routed expert loop instead of the grouped route (the two agree to rounding, not to the bit).";
         if (GroupedOffloadDeclines == 1) Logs.Warning(line);
         else Logs.Debug(line);

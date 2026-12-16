@@ -376,6 +376,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             MoeFeedForward ff = new(moe, _d, lowVram: false);
             ff.LoadWeights(_m, Prefix + $"layers.{i}");
+            ff.CountPoolIdleAsRoom = true;
             _moe[i] = ff;
         }
     }
