@@ -190,6 +190,45 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.True(graphed.StepGraphStats.Captures > captures, "the released segments did not capture again");
     }
 
+    // A one-row call that skips the step's position preparation (the per-layer streams diagnostic) after device-position steps: its attention
+    // must not read the previous step's position from the device buffer. It agrees with the host-position route at that row within the bound
+    // of the routes' attention kernels (1e-4 over four layers, as above), and so does the step after it.
+    [CudaFact]
+    public void AnUnpreparedOneRowCall_AfterDeviceSteps_TakesTheHostPositionRoute()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, steps = 3;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model device = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model host = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        device.UseStepGraph = false;
+        host.UseStepGraph = false;
+        Random rng = new(21);
+        int[] ids = new int[prompt + steps + 2];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(device.Config.VocabSize);
+        using Qwen4DecodeState sd = device.NewState(), sh = host.NewState();
+        device.Advance(sd, ids[..prompt], null);
+        host.Advance(sh, ids[..prompt], null);
+        int t = prompt;
+        for (; t < prompt + steps; t++)
+        {
+            device.Advance(sd, [ids[t]], null);
+            host.Advance(sh, [ids[t]], null, positions: [t, t, t]);
+        }
+        float[] unprepared = device.Advance(sd, [ids[t]], []), reference = host.Advance(sh, [ids[t]], null, positions: [t, t, t]);
+        AssertWithin(reference, unprepared, 1e-4f, $"the unprepared call at row {t}");
+        t++;
+        AssertWithin(host.Advance(sh, [ids[t]], null, positions: [t, t, t]), device.Advance(sd, [ids[t]], null), 1e-4f, $"the step after it, row {t}");
+    }
+
+    private static void AssertWithin(float[] want, float[] got, float bound, string what)
+    {
+        Assert.Equal(want.Length, got.Length);
+        float worst = 0;
+        for (int i = 0; i < want.Length; i++) worst = MathF.Max(worst, MathF.Abs(want[i] - got[i]));
+        Assert.True(worst <= bound, $"{what} differs by {worst}");
+    }
+
     // Three captures in a row run out of device memory (injected): each runs its step eagerly, releases the captured segments and backs off
     // (16, 32, then 64 steps), and none counts against the failure budget, so the graphs are still on afterwards: a later capture succeeds
     // and replays. Every step, the failed captures' included, gives the eager steps' bits; the steps the capture took back rows for included.

@@ -58,7 +58,7 @@ public sealed partial class Qwen4Model
         // are then the same device work at every position (a captured step replays it).
         // A text row after an image rotates at its position (the row index plus the image's offset, from its own device buffer).
         bool textStep = positions is not null && _ropeDelta != 0 && T == 1 && positions[0] == P + _ropeDelta;
-        ulong devicePos = T == 1 && (positions is null || textStep) && allVisible ? DevicePosFor(be) : 0;
+        ulong devicePos = T == 1 && (positions is null || textStep) && allVisible && _devicePosRow == P ? DevicePosFor(be) : 0;
         ulong ropePos = !textStep || devicePos == 0 ? devicePos : WrittenRopePos(be);
         if (devicePos != 0 && ropePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table)
             && table.Cos.Shape[0] > P + (textStep ? _ropeDelta : 0))

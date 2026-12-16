@@ -21,6 +21,9 @@ public sealed partial class Qwen4Model
     private readonly Dictionary<IBackend, ulong> _ropePos = new(ReferenceEqualityComparer.Instance);
     // The backends whose rotary position buffer PrepareDecodeStep wrote for the running step.
     private readonly HashSet<IBackend> _ropePosWritten = new(ReferenceEqualityComparer.Instance);
+    // The row whose position the device position buffers hold (PrepareDecodeStep wrote it last), or -1: a one-row call PrepareDecodeStep did
+    // not prepare must not read another row's position from them.
+    private int _devicePosRow = -1;
 
     /// <summary>The running one-token step's rotary offset from its row index (<c>PositionDelta</c>): nonzero only for a text step after an
     /// image, whose rotation reads <see cref="RopePosFor"/>.</summary>
@@ -138,8 +141,10 @@ public sealed partial class Qwen4Model
         }
         // The n-gram layer's stage reads the position too, though it may hold no attention layer.
         foreach (int layer in _ple.Keys) DevicePosFor(_layerBackends[layer]);
+        _devicePosRow = -1;
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.WriteDevicePos(handle, p + 1, p);
+        _devicePosRow = p;
         foreach ((IBackend be, ulong handle) in _ropePos)
         {
             if (handle == 0 || _ropeDelta == 0) continue;
@@ -542,6 +547,7 @@ public sealed partial class Qwen4Model
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.FreeDevicePos(handle);
         _devicePos.Clear();
+        _devicePosRow = -1;
         foreach ((IBackend be, ulong handle) in _ropePos)
             if (handle != 0) be.FreeDevicePos(handle);
         _ropePos.Clear();
