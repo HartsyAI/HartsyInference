@@ -15,7 +15,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
     {
         /// <summary>The prompt to complete; with <see cref="MessagesFile"/> it is the next user turn, and may be left out.</summary>
         [CommandArgument(0, "[prompt]")]
-        [Description("The prompt to complete. With --messages-file it is the next user turn, and may be left out.")]
+        [Description("The prompt to complete. With --messages-file it is the next user turn, and may be left out; with --image it may be left out too.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
@@ -40,8 +40,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Maximum new tokens to generate.</summary>
         [CommandOption("--max-tokens")]
-        [Description("Maximum number of tokens to generate.")]
-        public int MaxTokens { get; init; } = 256;
+        [Description("Maximum number of tokens to generate (default 256; a model whose replies are long by nature, such as an image-to-SVG one, uses its own default when this is not given).")]
+        public int? MaxTokens { get; init; }
 
         /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>
         [CommandOption("--temperature")]
@@ -273,7 +273,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         }
         // A live session may open with an empty prompt (the reference's default) and take its questions from stdin; a conversation file
         // carries its own turns.
-        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && !CommandRunner.RequireNonEmpty(prompt,
+        // An image alone is a request: a model that answers one fixed question about it (image to SVG) needs no words.
+        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && settings.Image.Length == 0 && !CommandRunner.RequireNonEmpty(prompt,
             "A prompt is required.", out exitCode))
             return exitCode;
         if (settings.Realtime && settings.Video is null && settings.FramesDir is null)
@@ -341,7 +342,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         ParamState parameters = new ParamState(Modality.Text) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
-        parameters.Put("max-tokens", settings.MaxTokens.ToString(CultureInfo.InvariantCulture));
+        parameters.PutIfSet("max-tokens", settings.MaxTokens);
         // Unset stays unset so the engine applies the model recommendation; a live run is greedy unless a temperature is asked for.
         if (temperature is { } setTemperature)
             parameters.Put("temperature", setTemperature.ToString(CultureInfo.InvariantCulture));

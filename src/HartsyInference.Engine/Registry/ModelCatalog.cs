@@ -1307,6 +1307,8 @@ public static class ModelCatalog
 
             // Text / LLM — MOSS-VL-Realtime: cross-attention VLM; GGUF (vision inside) or the official BF16 checkpoint.
             MossVlCatalog.Build(),
+            // Text / LLM — Unlimited-SVG: DeepSeek-OCR-family image-to-SVG model; folder checkpoint, image in, SVG text out.
+            UnlimitedSvgCatalog.Build(),
 
             // Image / diffusion
             new CatalogEntry

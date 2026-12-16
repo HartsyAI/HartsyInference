@@ -4,9 +4,10 @@ using System.IO.Compression;
 namespace HartsyInference.Vision.Codec;
 
 /// <summary>Minimal pure-C# PNG decoder for RGB (color type 2), RGBA (color type 6), greyscale (color type 0) and
-/// greyscale with alpha (color type 4) at 8 bits per channel, non-interlaced; a grey sample is written to all three channels.
+/// greyscale with alpha (color type 4) at 8 bits per channel, and palette images (color type 3) at 1, 2, 4 or 8 bits, non-interlaced;
+/// a grey sample is written to all three channels, and a palette's <c>tRNS</c> entries become the alpha plane.
 /// Returns HWC-packed RGB u8, the same input format every <c>HartsyInference.Vision</c> pipeline expects.
-/// Deliberately unsupported: 16-bit channels, sub-byte grey depths, palette inputs, and Adam7 interlacing (obsolete);
+/// Deliberately unsupported: 16-bit channels, sub-byte grey depths, and Adam7 interlacing (obsolete);
 /// unsupported formats throw <see cref="NotSupportedException"/> with a descriptive message so callers can
 /// fall back to an external decoder or pre-convert images.</summary>
 public static class PngDecoder
@@ -41,6 +42,7 @@ public static class PngDecoder
         int width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = 0;
         List<byte[]> idatChunks = new();
         byte[]? transparency = null;
+        byte[]? palette = null;
         byte[]? exif = null;
 
         while (offset < data.Length)
@@ -71,14 +73,18 @@ public static class PngDecoder
                     if (filter != 0)
                         throw new NotSupportedException($"PNG filter method {filter} not supported (only 0).");
                     if (interlace != 0)
-                        throw new NotSupportedException("Adam7 interlaced PNGs not supported.");
-                    if (bitDepth != 8)
-                        throw new NotSupportedException($"Only 8-bit PNGs are supported; got bit depth {bitDepth}.");
-                    if (colorType != 0 && colorType != 2 && colorType != 4 && colorType != 6)
-                        throw new NotSupportedException($"PNG color type {colorType} not supported (use grey=0, RGB=2, grey+alpha=4 or RGBA=6).");
+                        throw new NotSupportedException("Adam7 interlaced PNGs are not supported; save the image again without interlacing (or send it as a JPEG).");
+                    if (colorType != 0 && colorType != 2 && colorType != 3 && colorType != 4 && colorType != 6)
+                        throw new NotSupportedException($"PNG color type {colorType} not supported (use grey=0, RGB=2, palette=3, grey+alpha=4 or RGBA=6).");
+                    // A palette image packs indices of 1, 2, 4 or 8 bits; every other type is 8 bits a channel.
+                    if (colorType == 3 ? bitDepth is not (1 or 2 or 4 or 8) : bitDepth != 8)
+                        throw new NotSupportedException($"PNG bit depth {bitDepth} not supported for color type {colorType} (8-bit channels; palette images 1, 2, 4 or 8 bits).");
                     break;
                 case "IDAT":
                     idatChunks.Add(body.ToArray());
+                    break;
+                case "PLTE":
+                    palette = body.ToArray();
                     break;
                 case "tRNS":
                     transparency = body.ToArray();
@@ -88,7 +94,7 @@ public static class PngDecoder
                     break;
                 case "IEND":
                     goto EndLoop;
-                // All other chunks (tEXt, pHYs, gAMA, sRGB, PLTE without indexed color, etc.) ignored.
+                // All other chunks (tEXt, pHYs, gAMA, sRGB, etc.) ignored.
             }
 
             offset += chunkLength + 4; // chunk body + CRC32 we don't verify
@@ -116,12 +122,15 @@ public static class PngDecoder
         // Strip zlib 2-byte header (CMF + FLG).
         ReadOnlySpan<byte> deflated = compressed.AsSpan(2);
         // Output stride = 1 (filter byte) + bytes per scanline.
-        int channelsIn = colorType switch { 0 => 1, 2 => 3, 4 => 2, _ => 4 };
-        int bytesPerPixel = channelsIn; // 8-bit per channel.
-        long expectedBytes = (1L + (long)width * bytesPerPixel) * height;
+        int channelsIn = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, _ => 4 };
+        int bytesPerPixel = channelsIn; // 8-bit per channel; the filters step by whole bytes, so a packed palette row steps by one.
+        long scanlineLength = colorType == 3 ? ((long)width * bitDepth + 7) / 8 : (long)width * bytesPerPixel;
+        long expectedBytes = (1L + scanlineLength) * height;
         if (expectedBytes > int.MaxValue || (long)width * height * 3 > int.MaxValue)
             throw new InvalidDataException($"PNG dimensions {width} x {height} are too large to decode.");
-        int scanlineBytes = width * bytesPerPixel;
+        int scanlineBytes = (int)scanlineLength;
+        if (colorType == 3 && palette is not { Length: >= 3 })
+            throw new InvalidDataException("A palette PNG has no PLTE chunk.");
         int expected = (int)expectedBytes;
 
         // Inflate at most one byte past what the header promises, so a stream that expands far beyond its dimensions (a deflate bomb)
@@ -150,7 +159,9 @@ public static class PngDecoder
         int[]? colorKey = colorType == 2 ? ReadColorKey(transparency) : null;
         // A grey tRNS chunk is one 16-bit sample: the grey level that is fully transparent.
         int greyKey = colorType == 0 && transparency is { Length: >= 2 } ? BinaryPrimitives.ReadUInt16BigEndian(transparency) : -1;
-        byte[]? alpha = colorType is 4 or 6 || colorKey is not null || greyKey >= 0 ? new byte[width * height] : null;
+        // A palette entry past the tRNS chunk's length is opaque; an image with no tRNS chunk has no alpha plane.
+        byte[]? alpha = colorType is 4 or 6 || colorKey is not null || greyKey >= 0 || (colorType == 3 && transparency is { Length: > 0 })
+            ? new byte[width * height] : null;
 
         int srcOffset = 0;
         for (int y = 0; y < height; y++)
@@ -173,6 +184,23 @@ public static class PngDecoder
                             && rawScanline[inOff + 2] == colorKey[2];
                         alpha![y * width + x] = keyed ? (byte)0 : (byte)255;
                     }
+                }
+            }
+            else if (colorType == 3)
+            {
+                int entries = palette!.Length / 3;
+                int mask = (1 << bitDepth) - 1;
+                for (int x = 0; x < width; x++)
+                {
+                    int bit = x * bitDepth;
+                    int index = (rawScanline[bit >> 3] >> (8 - bitDepth - (bit & 7))) & mask;
+                    if (index >= entries)
+                        throw new InvalidDataException($"PNG palette index {index} is past the {entries}-entry palette.");
+                    int outOff = outBase + x * 3;
+                    rgb[outOff + 0] = palette[index * 3];
+                    rgb[outOff + 1] = palette[index * 3 + 1];
+                    rgb[outOff + 2] = palette[index * 3 + 2];
+                    if (alpha is not null) alpha[y * width + x] = index < transparency!.Length ? transparency[index] : (byte)255;
                 }
             }
             else if (colorType is 0 or 4)

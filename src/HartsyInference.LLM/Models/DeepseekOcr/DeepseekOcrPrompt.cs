@@ -9,7 +9,7 @@ namespace HartsyInference.LLM.Models.DeepseekOcr;
 /// <c>&lt;td&gt;</c> in the reply, and this class and <c>DeepseekOcrDecoder</c> do none of that.</para>
 /// <para>Only the constant prompt is tokenized. The tokenizer's added tokens with <c>special: false</c> (User, Assistant, fill-in-the-middle and
 /// tool markers) match in any text given to it, so a path that tokenizes user text must escape them first; this model has no such path (the
-/// service ignores the request's text), and none is added here.</para></remarks>
+/// service refuses a request that carries text), and none is added here.</para></remarks>
 public static class DeepseekOcrPrompt
 {
     /// <summary>The literal the prompt text marks the image with; the processor's <c>image_token</c>.</summary>

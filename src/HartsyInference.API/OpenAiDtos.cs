@@ -218,6 +218,20 @@ public sealed class ChatCompletionResponse
 
     /// <summary>llama.cpp-style timings (the names llama-server and Strata's server emit). Present on non-streaming replies.</summary>
     [JsonPropertyName("timings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatTimings? Timings { get; init; }
+
+    /// <summary>The model's reply as written and what cleaning it left out, for a model whose reply is cleaned before it is returned (image to SVG). Absent otherwise.</summary>
+    [JsonPropertyName("hartsy_reply"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public HartsyReplyDto? HartsyReply { get; init; }
+}
+
+/// <summary>The reply as the model wrote it beside the cleaned <c>content</c>, and the lines naming what the cleaning removed or changed.</summary>
+public sealed class HartsyReplyDto
+{
+    [JsonPropertyName("raw_text"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? RawText { get; init; }
+    [JsonPropertyName("removed")] public required IReadOnlyList<string> Removed { get; init; }
+
+    /// <summary>The DTO for a result, or null when the reply was returned as written.</summary>
+    public static HartsyReplyDto? From(string? rawText, IReadOnlyList<string>? removed) =>
+        rawText is null && removed is not { Count: > 0 } ? null : new HartsyReplyDto { RawText = rawText, Removed = removed ?? [] };
 }
 
 public sealed class ChatCompletionChoice
