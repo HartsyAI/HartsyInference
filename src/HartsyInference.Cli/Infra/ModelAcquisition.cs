@@ -202,9 +202,9 @@ public static class ModelAcquisition
                         ProgressTask task = ctx.AddTask(Markup.Escape(a.FileName));
                         string baseDescription = Markup.Escape(a.FileName);
                         IProgress<long> progress = new Progress<long>(bytes => task.Description = $"{baseDescription} ({bytes / (1024 * 1024)} MB)");
-                        AudioModelCache.GetAsync(a.Repo, a.RepoPath, a.AudioCategory ?? category, progress: progress, ct: ct).GetAwaiter().GetResult();
-                        if (!string.IsNullOrEmpty(a.Sha256))
-                            AudioModelCache.VerifySha256(AudioAssetPath(a, a.AudioCategory ?? category), a.Sha256);
+                        // At the asset's pinned commit, and a download that fails its hash is removed, not left in the cache.
+                        AudioModelCache.GetPinnedAsync(a.Repo, a.RepoPath, a.AudioCategory ?? category, a.Revision ?? "main",
+                            string.IsNullOrEmpty(a.Sha256) ? null : a.Sha256, progress, ct).GetAwaiter().GetResult();
                     }
                 });
         }
