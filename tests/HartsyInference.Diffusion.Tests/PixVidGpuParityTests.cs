@@ -20,10 +20,17 @@ public sealed class PixVidGpuParityTests(ITestOutputHelper output)
     [VulkanDeviceFact]
     public void Vulkan_MatchesUpstream() => Compare(GpuDevices.OpenVulkan, exact: true, 1e-4);
 
+    [VulkanDeviceFact]
+    public void Vulkan_WithDefaultArithmetic_StaysWithinItsTolerance() => Compare(GpuDevices.OpenVulkan, exact: false, 5e-3);
+
     private void Compare(Func<IBackend> open, bool exact, double tolerance)
     {
-        // The backend reads the F16 attention switch when it is built.
-        using IDisposable knobs = KnobProfileScope.Push(KnobProfile.Create("pixvid-parity").With(EngineKnobs.SdpaNoF16, exact));
+        // Exact means F32 products and F32 attention. By default both backends compute some of them in F16 or TF32.
+        KnobProfile profile = KnobProfile.Create("pixvid-parity");
+        if (exact)
+            profile = profile.With(EngineKnobs.SdpaNoF16, true).With(EngineKnobs.VkF16Gemm, false).With(EngineKnobs.VkCoopmat2, false);
+        // The backend reads these when it is built.
+        using IDisposable knobs = KnobProfileScope.Push(profile);
         using IBackend backend = open();
         backend.HighPrecisionGemm = exact;
         using PixVidReference reference = PixVidReference.Tiny();
