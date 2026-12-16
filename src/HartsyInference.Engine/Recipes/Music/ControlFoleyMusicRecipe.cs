@@ -20,5 +20,9 @@ public sealed class ControlFoleyMusicRecipe : IMusicRecipe
     };
 
     /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints();
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        Inputs = MusicInputs.NegativePrompt | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Video
+            | MusicInputs.ReferenceAudio,
+    };
 }

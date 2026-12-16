@@ -139,7 +139,7 @@ internal static class HeartMulaMusicModel
             // section lowercased and BOS/EOS-wrapped.
             int[] tags = AudioTextFrontend.HeartMulaTags(request.Genre ?? string.Empty);
             int[] lyrics = AudioTextFrontend.HeartMulaLyrics(request.Prompt ?? string.Empty);
-            int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 1d, 300d) * 12.5);   // HeartCodec frame rate = 12.5 Hz
+            int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds("heartmula")) * 12.5);   // HeartCodec frame rate = 12.5 Hz
             // Per-frame progress: the AR decode is the long pole, and silence in the log reads as "stuck".
             void OnFrame(int done, int total)
             {
