@@ -65,7 +65,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>A JSON conversation to continue: OpenAI-style messages, with tool calls and image parts.</summary>
         [CommandOption("--messages-file")]
-        [Description("Continue a conversation from a JSON file of OpenAI-style messages (an array, or {\"messages\": [[...]], \"tools\": [[...]]}); text, image_url (data: URI or a path beside the file) and tool_calls parts are read. The prompt, if given, is added as a last user turn.")]
+        [Description("Continue a conversation from a JSON file of OpenAI-style messages (an array, or {\"messages\": [[...]], \"tools\": " +
+            "[[...]]}); text, image_url (data: URI or a path beside the file) and tool_calls parts are read. The prompt, if given, is " +
+            "added as a last user turn.")]
         public string? MessagesFile { get; init; }
 
         /// <summary>Image(s) to attach to the prompt, for vision-language models. Repeat the flag for more than one.</summary>
@@ -146,12 +148,14 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Frequency penalty (llama.cpp semantics); unset is off.</summary>
         [CommandOption("--frequency-penalty")]
-        [Description("Frequency penalty: subtracted from a token's logit once for each time it was already generated (see --repeat-last-n). Unset is off.")]
+        [Description("Frequency penalty: subtracted from a token's logit once for each time it was already generated (see " +
+            "--repeat-last-n). Unset is off.")]
         public float? FrequencyPenalty { get; init; }
 
         /// <summary>How many of the latest generated tokens the repetition, presence and frequency penalties look at.</summary>
         [CommandOption("--repeat-last-n")]
-        [Description("How many of the latest generated tokens the repetition, presence and frequency penalties see; negative (the default) is all, 0 turns them off.")]
+        [Description("How many of the latest generated tokens the repetition, presence and frequency penalties see; negative (the default) " +
+            "is all, 0 turns them off.")]
         public int? RepeatLastN { get; init; }
 
         /// <summary>Enable the model's reasoning/"thinking" mode (Qwen3-family); unset lets the model/template default apply.</summary>
@@ -231,7 +235,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         public bool GraphDecode { get; init; }
     }
 
-    /// <summary>Why <c>--messages-file</c> cannot be combined with the other options given, or null when it can: media flags attach to a single prompt, not to a conversation's own turns.</summary>
+    /// <summary>Why <c>--messages-file</c> cannot be combined with the other options given, or null when it can: media flags attach to a
+    /// single prompt, not to a conversation's own turns.</summary>
     internal static string? MessagesFileConflict(Settings settings)
     {
         if (settings.MessagesFile is not { Length: > 0 })
@@ -266,8 +271,10 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             AnsiConsole.MarkupLine($"[red]{Markup.Escape(conflict)}[/]");
             return 1;
         }
-        // A live session may open with an empty prompt (the reference's default) and take its questions from stdin; a conversation file carries its own turns.
-        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && !CommandRunner.RequireNonEmpty(prompt, "A prompt is required.", out exitCode))
+        // A live session may open with an empty prompt (the reference's default) and take its questions from stdin; a conversation file
+        // carries its own turns.
+        if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && !CommandRunner.RequireNonEmpty(prompt,
+            "A prompt is required.", out exitCode))
             return exitCode;
         if (settings.Realtime && settings.Video is null && settings.FramesDir is null)
         {

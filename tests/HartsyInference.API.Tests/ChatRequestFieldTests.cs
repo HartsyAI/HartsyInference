@@ -4,7 +4,8 @@ using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.API.Tests;
 
-/// <summary>Every field of a chat request the text engine can take reaches its <see cref="TextRequest"/>, and one it cannot is refused by name instead of ignored.</summary>
+/// <summary>Every field of a chat request the text engine can take reaches its <see cref="TextRequest"/>, and one it cannot is refused by
+/// name instead of ignored.</summary>
 public sealed class ChatRequestFieldTests
 {
     private static ChatCompletionRequest Parse(string extra) => JsonSerializer.Deserialize<ChatCompletionRequest>(

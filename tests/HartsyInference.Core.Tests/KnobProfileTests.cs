@@ -17,7 +17,8 @@ public sealed class KnobProfileTests
         Assert.True(KnobProfile.SameSettings(one, two));
         Assert.True(KnobProfile.SameSettings(one, one));
 
-        Assert.False(KnobProfile.SameSettings(one, KnobProfile.Create("one").With(EngineKnobs.SsmScanStaged, true).With(EngineKnobs.Qwen4StepGraph, true)));
+        Assert.False(KnobProfile.SameSettings(one, KnobProfile.Create("one").With(EngineKnobs.SsmScanStaged,
+            true).With(EngineKnobs.Qwen4StepGraph, true)));
         Assert.False(KnobProfile.SameSettings(one, KnobProfile.Create("one").With(EngineKnobs.SsmScanStaged, false)));
         Assert.False(KnobProfile.SameSettings(one, null));
     }
