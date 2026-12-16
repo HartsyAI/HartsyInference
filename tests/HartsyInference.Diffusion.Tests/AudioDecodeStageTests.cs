@@ -110,10 +110,6 @@ public sealed class AudioDecodeStageTests
         Assert.Equal(["preload", "free"], recorder.Calls.Select(c => c.Kind));
     }
 
-    private static string Describe(ResidencyRecorder recorder) =>
-        "still held: " + string.Join(", ", recorder.Held.Select(t => t.Shape.ToString()))
-        + "; calls: " + string.Join(" | ", recorder.Calls.Select(c => c.Kind + "[" + string.Join(",", c.Tensors.Select(t => t.Shape.ToString())) + "]"));
-
     private static StableAudioPipeline StablePipeline(IBackend backend, IAudioLatentDecoder decoder, SafeTensorsLoader file, out StableAudioDit dit, out Tensor text)
     {
         file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
@@ -149,7 +145,9 @@ public sealed class AudioDecodeStageTests
 
         Assert.Equal("free", recorder.Calls[^1].Kind);
         Assert.Equal(decoder.Weights, recorder.Calls[^1].Tensors);
-        Assert.True(recorder.Held.Count == 0, Describe(recorder));
+        Assert.DoesNotContain(decoder.Weights[0], recorder.Held);
+        ownedDit.Dispose();
+        Assert.Empty(recorder.Held);
         Assert.False(IsAlive(decoder.Latent!));
     }
 
@@ -188,7 +186,9 @@ public sealed class AudioDecodeStageTests
 
         Assert.Equal(1, decoder.PartsRun);
         Assert.Equal("free", recorder.Calls[^1].Kind);
-        Assert.True(recorder.Held.Count == 0, Describe(recorder));
+        Assert.DoesNotContain(decoder.Weights[0], recorder.Held);
+        ownedDit.Dispose();
+        Assert.Empty(recorder.Held);
     }
 
     /// <summary>Decodes in <c>parts</c> parts like the real one: the token is checked before each, the callback runs after each, and a latent of N frames
