@@ -162,6 +162,10 @@ def load_official_model(modeling, config, folder):
     unexpected = [k for k in result.unexpected_keys if k not in ("preprocessor.featurizer.fb", "preprocessor.featurizer.window")]
     assert not missing and not unexpected, f"the checkpoint does not match the official model: missing {missing[:10]}, unexpected {unexpected[:10]}"
     model.tie_weights()
+    # from_pretrained would read the checkpoint's generation_config.json (max_length 512, eos 3, start 13764); a model built from its config would use
+    # the library default of 26 tokens and cut every transcript short.
+    from transformers import GenerationConfig
+    model.generation_config = GenerationConfig.from_pretrained(folder)
     return model
 
 
