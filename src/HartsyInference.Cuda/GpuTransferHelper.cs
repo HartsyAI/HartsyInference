@@ -1312,6 +1312,10 @@ internal static unsafe class GpuTransferHelper
         if (sidecars is not null)
             foreach (Tensor tensor in sidecars) RemoveSidecar(s, tensor);
         ForgetWeightsInRange(s, basePtr, end);
+        // A buffer a rebind left owned by nothing (an in-place op re-cached its tensor elsewhere) stays in the cached set until teardown
+        // frees it; one carved from this arena goes with the arena instead.
+        s.CachedPointers.RemoveWhere(p => p >= basePtr && p < end);
+        foreach (ulong orphan in s.Orphans.Keys.Where(p => p >= basePtr && p < end).ToArray()) s.Orphans.Remove(orphan);
         s.LiveArenas.RemoveAt(index);
         s.ArenaBuffers.RemoveWhere(p => p >= basePtr && p < end);
         return true;

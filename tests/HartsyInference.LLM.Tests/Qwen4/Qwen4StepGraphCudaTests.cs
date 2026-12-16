@@ -330,10 +330,14 @@ public sealed class Qwen4StepGraphCudaTests
         // The warm-up step after the release, before the squeeze: the next step captures.
         Step();
         List<ulong> ballast = [];
+        long freeUnderSqueeze = -1;
         try
         {
             ((IBackend)backend).Sync();
-            // The pool keeps freed blocks (an earlier arena among them); handed back to the driver, they are what the ballast takes.
+            // The pool keeps freed blocks (an earlier arena among them) and the allocator's last resort gives up the cached weight casts;
+            // both go back to the driver first, so the ballast takes them and an allocation under the squeeze has nothing left to reclaim.
+            GpuTransferHelper.EvictAllWeightCasts();
+            ((IBackend)backend).Sync();
             CudaDriverApi.cuDeviceGetDefaultMemPool(out nint pool, 0).ThrowOnError();
             CudaDriverApi.cuMemPoolTrimTo(pool, 0).ThrowOnError();
             foreach (nuint chunk in new nuint[] { 256u << 20, 16u << 20, 1u << 20 })
@@ -342,6 +346,8 @@ public sealed class Qwen4StepGraphCudaTests
                     && CudaDriverApi.cuMemAlloc(out ulong p, chunk) == 0)
                     ballast.Add(p);
             }
+            CudaDriverApi.cuMemGetInfo(out nuint left, out _).ThrowOnError();
+            freeUnderSqueeze = (long)left >> 20;
             for (int i = 0; i < squeezed; i++) Step();
         }
         finally
@@ -349,7 +355,7 @@ public sealed class Qwen4StepGraphCudaTests
             foreach (ulong p in ballast) CudaDriverApi.cuMemFree(p);
         }
         Assert.True(graphed.StepGraphStats.OutOfMemoryBackoffs > 0,
-            $"no capture ran out of memory under the squeeze ({ballast.Count} ballast blocks); the case is not exercised");
+            $"no capture ran out of memory under the squeeze ({ballast.Count} ballast blocks, {freeUnderSqueeze} MiB free); the case is not exercised");
         long replays = graphed.StepGraphReplays;
         for (int i = 0; i < after; i++) Step();
         Assert.True(graphed.StepGraphReplays > replays, "no step replayed after the squeeze: the graphs were turned off");

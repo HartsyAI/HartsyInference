@@ -25,6 +25,8 @@ public sealed class GraphArenaReleaseTests
             Activate(state, arena);
             ulong output = GpuTransferHelper.AllocateDeviceFor(state, 64);
             ulong sidecar = GpuTransferHelper.AllocateDeviceFor(state, 96);
+            // A buffer an in-place rebind left owned by nothing: teardown would free it individually if the arena did not take it along.
+            state.CachedPointers.Add(GpuTransferHelper.AllocateDeviceFor(state, 32));
             state.ArenaActive = false;
             Tensor captured = new(new TensorShape(16), DType.F32);
             state.ActivationCache[captured] = (output, 64);
