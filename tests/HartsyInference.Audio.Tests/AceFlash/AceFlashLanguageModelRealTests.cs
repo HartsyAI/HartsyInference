@@ -1,0 +1,138 @@
+using System.Diagnostics;
+using System.Text.Json;
+using HartsyInference.Audio.Models.Music;
+using HartsyInference.Audio.Tests.VoiceIsolator;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Utilities;
+using HartsyInference.ModelAssets.Checkpoints;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Audio.Tests.AceFlash;
+
+/// <summary>The released ACE Music V1 Flash language model against upstream's logits and token ids (<c>tests/python-reference/dump_ace_flash_lm_real.py</c>).
+/// <c>ACE_FLASH_LM_REFERENCE</c> is that script's output folder, <c>ACE_FLASH_RELEASE</c> the release folder (holds <c>lm/</c>), <c>ACE_FLASH_COMFY</c> the ComfyUI INT8 file.</summary>
+[Trait("Category", "Integration")]
+public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
+{
+    private const string TokenizerKey = "text_encoders.ace_lm_tokenizer_json";
+
+    private static string Env(string name) => Environment.GetEnvironmentVariable(name)!;
+
+    [RealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
+    public void Tokenizer_GivesUpstreamsIds()
+    {
+        using Loaded loaded = Loaded.Release(Env("ACE_FLASH_RELEASE"), backend: null);
+        foreach (JsonElement c in JsonDocument.Parse(File.ReadAllText(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "tokenizer.json"))).RootElement.EnumerateArray())
+        {
+            string text = c.GetProperty("text").GetString()!;
+            int[] ids = loaded.Model.Encode(text);
+            Assert.Equal(c.GetProperty("ids").EnumerateArray().Select(v => v.GetInt32()), ids);
+            Assert.Equal(text, loaded.Model.Decode(ids));
+        }
+    }
+
+    /// <summary>The released BF16 weights: the bound sits above upstream's own BF16-to-F32 distance, which the reference script prints.</summary>
+    [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
+    public void ReleasedWeights_OnCuda_GiveUpstreamsLogits() => Compare(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend), 2e-2, 0.97);
+
+    /// <summary>The INT8 ConvRot file: the distance is the quantization's.</summary>
+    [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_COMFY")]
+    public void Int8Weights_OnCuda_StayNearUpstreamsLogits() => Compare(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend), 0.15, 0.85);
+
+    /// <summary>Writes the reference's song from its own plan request and reports the speed.</summary>
+    [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_COMFY")]
+    public void Int8Weights_OnCuda_WriteASong()
+    {
+        JsonElement song = JsonDocument.Parse(File.ReadAllText(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "song.json"))).RootElement;
+        using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        using Loaded loaded = Loaded.Comfy(Env("ACE_FLASH_COMFY"), cuda);
+        Stopwatch clock = Stopwatch.StartNew();
+        double music = 0;
+        AceFlashSong written = loaded.Model.Write(cuda, new AceFlashSongRequest
+        {
+            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11,
+        }, (stage, count, _) => { if (stage == AceFlashStage.Music && count == 1) music = clock.Elapsed.TotalSeconds; });
+        double seconds = clock.Elapsed.TotalSeconds;
+        output.WriteLine(written.Plan.Text);
+        output.WriteLine($"{written.Codes.Length} music tokens, plan {music:F1} s, music {(written.Codes.Length - 1) / (seconds - music):F1} tokens/s, {Memory(cuda)}");
+        Assert.Equal(12, written.Duration);
+        Assert.InRange(written.Codes.Length, 200, 300);
+        Assert.True(written.Codes.Distinct().Count() > 50);
+    }
+
+    private static string Memory(CudaBackend cuda) => $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
+
+    private void Compare(Func<IBackend, Loaded> load, double bound, double agreement)
+    {
+        using CheckpointSource reference = CheckpointSource.Open(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "lm_reference.safetensors"), new CheckpointOpenOptions());
+        int[] ids = reference.Weights["ids"].AsReadOnlySpan<int>().ToArray();
+        Tensor want = reference.Weights["music_logits"];
+        int rows = (int)want.Shape[0], width = (int)want.Shape[1], prefill = ids.Length - rows + 1;
+        using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        using Loaded loaded = load(cuda);
+        float[] row = loaded.Model.AllocateLogits(AceFlashStage.Music);
+        Assert.Equal(width, row.Length);
+        double error = 0, energy = 0;
+        int same = 0;
+        for (int i = 0; i < rows; i++)
+        {
+            if (i == 0) loaded.Model.Start(cuda, AceFlashStage.Music, ids[..prefill], row);
+            else loaded.Model.Step(cuda, AceFlashStage.Music, [ids[prefill + i - 1]], row);
+            ReadOnlySpan<float> upstream = want.AsReadOnlySpan<float>().Slice(i * width, width);
+            for (int j = 0; j < width; j++)
+            {
+                double d = row[j] - upstream[j];
+                error += d * d;
+                energy += (double)upstream[j] * upstream[j];
+            }
+            if (row.AsSpan().IndexOf(row.Max()) == upstream.IndexOf(upstream.ToArray().Max())) same++;
+        }
+        double distance = Math.Sqrt(error / energy);
+        output.WriteLine($"relRMS {distance:E2}, same best token {same}/{rows}, {Memory(cuda)}");
+        Assert.True(distance < bound && same >= agreement * rows, $"relRMS {distance:E2} (bound {bound}), same best token {same}/{rows}");
+    }
+
+    /// <summary>A language model with the files it reads from.</summary>
+    private sealed class Loaded(AceFlashLanguageModel model, IDisposable[] owned) : IDisposable
+    {
+        public AceFlashLanguageModel Model { get; } = model;
+
+        public static Loaded Comfy(string path, IBackend backend)
+        {
+            CheckpointSource file = CheckpointSource.Open(path, new CheckpointOpenOptions());
+            Dictionary<string, Tensor> weights = file.Weights.Where(w => w.Key.StartsWith("text_encoders.lm.", StringComparison.Ordinal)).ToDictionary();
+            QuantizedWeightPolicy.PreparedWeights prepared = QuantizedWeightPolicy.PrepareForBackend(weights, backend, DType.BF16);
+            AceFlashLanguageModel model = AceFlashLanguageModel.Load(weights, "text_encoders.lm", AceFlashLoopWeights.FromComfy(weights),
+                file.Weights[TokenizerKey].AsReadOnlySpan<byte>());
+            backend.PreloadWeights(model.EnumerateWeights());
+            return new Loaded(model, [prepared, file]);
+        }
+
+        public static Loaded Release(string folder, IBackend? backend)
+        {
+            string lm = Path.Combine(folder, "lm");
+            CheckpointSource trunk = CheckpointSource.Open(Path.Combine(lm, "model.safetensors"), new CheckpointOpenOptions());
+            CheckpointSource loop = CheckpointSource.Open(Path.Combine(lm, "loop", "weights.safetensors"), new CheckpointOpenOptions());
+            // Upstream makes the table from this seed every time it loads.
+            using Tensor noise = TorchCompatibleNoise.Randn(new TensorShape(24_576, 2048), 42);
+            Span<float> values = noise.AsSpan<float>();
+            float unit = MathF.Sqrt(2048);
+            for (int i = 0; i < values.Length; i++) values[i] /= unit;
+            Tensor table = noise.CastTo(DType.BF16);
+            AceFlashLoopWeights boundary = AceFlashLoopWeights.FromRelease(loop.Weights, table);
+            AceFlashLanguageModel model = AceFlashLanguageModel.Load(trunk.Weights, "model.language_model", boundary, File.ReadAllBytes(Path.Combine(lm, "tokenizer.json")));
+            backend?.PreloadWeights(model.EnumerateWeights());
+            return new Loaded(model, [boundary.Scale, boundary.Decay, table, loop, trunk]);
+        }
+
+        public void Dispose()
+        {
+            Model.Dispose();
+            foreach (IDisposable item in owned) item.Dispose();
+        }
+    }
+}

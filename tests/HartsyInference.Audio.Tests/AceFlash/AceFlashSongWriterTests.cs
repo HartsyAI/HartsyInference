@@ -1,0 +1,182 @@
+using System.Text;
+using System.Text.Json;
+using HartsyInference.Audio.Dsp;
+using HartsyInference.Audio.Models.Music;
+using Xunit;
+
+namespace HartsyInference.Audio.Tests.AceFlash;
+
+/// <summary>The text side of the ACE Music V1 Flash language model against upstream's own answers (<c>tests/python-reference/dump_ace_flash_stages.py</c>): prompts, plans, the
+/// sampling cuts, and which prefix, seed and limit each stage run gets. No weights.</summary>
+public sealed class AceFlashSongWriterTests
+{
+    private static readonly JsonElement Reference = JsonDocument.Parse(
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "AceFlash", "stages.json"))).RootElement;
+
+    private static IEnumerable<JsonElement> Cases(string name) => Reference.GetProperty(name).EnumerateArray();
+
+    private static string? Text(JsonElement element, string name) =>
+        element.TryGetProperty(name, out JsonElement value) && value.ValueKind != JsonValueKind.Null ? value.GetString() : null;
+
+    [Fact]
+    public void Prompts_AreByteForByteUpstreams()
+    {
+        foreach (JsonElement c in Cases("prompts"))
+        {
+            string lyrics = Text(c, "lyrics")!;
+            Assert.Equal(Text(c, "chat"), AceFlashPrompt.Chat(Text(c, "caption")!, lyrics));
+            Assert.Equal(c.GetProperty("instrumental").GetBoolean(), AceFlashPrompt.IsInstrumental(lyrics));
+        }
+        Assert.False(AceFlashPrompt.IsCut("A song", "la"));
+        Assert.True(AceFlashPrompt.IsCut("A song", new string('a', AceFlashPrompt.MaxUserCharacters)));
+        Assert.Throws<ArgumentException>(() => AceFlashPrompt.Chat(" \n", "la"));
+    }
+
+    [Fact]
+    public void Plans_ReadAndChangeAsPyYamlDoes()
+    {
+        foreach (JsonElement c in Cases("plans"))
+        {
+            AceFlashPlan plan = AceFlashPlan.Parse(Text(c, "text")!);
+            JsonElement read = c.GetProperty("read");
+            if (read.ValueKind == JsonValueKind.Null)
+            {
+                Assert.Throws<FormatException>(() => plan.Duration);
+            }
+            else
+            {
+                Assert.Equal(Text(read, "caption"), plan.Caption);
+                Assert.Equal(Text(read, "bpm"), plan.Bpm);
+                Assert.Equal(Text(read, "keyscale"), plan.KeyScale);
+                Assert.Equal(Text(read, "timesignature"), plan.TimeSignature);
+                Assert.Equal(Text(read, "language"), plan.Language);
+                Assert.Equal(read.GetProperty("duration").GetDouble(), plan.Duration);
+            }
+            Assert.Equal(Text(c, "shortened"), plan.WithDuration(77.5).Text);
+        }
+        foreach (JsonElement text in Cases("malformed")) Assert.Throws<FormatException>(() => AceFlashPlan.Parse(text.GetString()!));
+    }
+
+    [Fact]
+    public void GivenFields_CutThePlanWhereUpstreamCutsIt()
+    {
+        foreach (JsonElement c in Cases("given"))
+        {
+            Dictionary<string, string> given = c.GetProperty("given").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString()!);
+            Assert.Equal(Text(c, "forced"), AceFlashPlan.PrefixWithGiven(Text(c, "text")!, given));
+        }
+        Assert.Equal("'no'", AceFlashPlan.FormatLanguage("no"));
+        Assert.Equal("en", AceFlashPlan.FormatLanguage("en"));
+        Assert.Equal("12.5", AceFlashPlan.FormatNumber(12.5));
+    }
+
+    [Fact]
+    public void Draws_FollowUpstreamsDistribution()
+    {
+        const int draws = 40_000, firstId = 1000;
+        foreach (JsonElement c in Cases("cuts"))
+        {
+            AceFlashSampling sampling = new()
+            {
+                TopK = c.GetProperty("top_k").GetInt32(), TopP = c.GetProperty("top_p").GetSingle(), RepetitionPenalty = c.GetProperty("penalty").GetSingle(),
+                PenaltyWindow = c.GetProperty("window").GetInt32(), Temperature = c.GetProperty("temperature").GetSingle(),
+            };
+            float[] logits = [.. c.GetProperty("logits").EnumerateArray().Select(v => v.GetSingle())];
+            double[] want = [.. c.GetProperty("probs").EnumerateArray().Select(v => v.GetDouble())];
+            int[] history = [.. c.GetProperty("history").EnumerateArray().Select(v => firstId + v.GetInt32())];
+            int[] seen = new int[logits.Length];
+            uint rng = DeterministicRng.Seed(1);
+            for (int i = 0; i < draws; i++) seen[sampling.Draw(logits.ToArray(), firstId, history, ref rng) - firstId]++;
+            for (int i = 0; i < want.Length; i++)
+            {
+                if (want[i] == 0) Assert.Equal(0, seen[i]);
+                double deviation = Math.Sqrt(want[i] * (1 - want[i]) / draws);
+                Assert.True(Math.Abs(seen[i] / (double)draws - want[i]) <= 5 * deviation, $"token {i}: drawn {seen[i] / (double)draws:F4}, upstream {want[i]:F4}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Stages_AskTheModelWhatUpstreamAsks()
+    {
+        JsonElement ids = Reference.GetProperty("ids");
+        AceFlashVocabulary vocabulary = new(ids.GetProperty("text_end").GetInt32(), ids.GetProperty("turn_end").GetInt32(), ids.GetProperty("plan_end").GetInt32(),
+            ids.GetProperty("first_music").GetInt32());
+        foreach (JsonElement c in Cases("runs"))
+        {
+            string name = Text(c, "name")!;
+            JsonElement options = c.GetProperty("options");
+            Script model = new(vocabulary, [.. c.GetProperty("replies").EnumerateArray()]);
+            AceFlashSongRequest request = new()
+            {
+                Caption = "A style", Lyrics = "[Verse]\nla", Seed = 77,
+                Duration = options.TryGetProperty("duration", out JsonElement seconds) ? seconds.GetDouble() : null,
+                Bpm = options.TryGetProperty("bpm", out JsonElement bpm) ? bpm.GetInt32() : null,
+                KeyScale = Text(options, "keyscale"), TimeSignature = Text(options, "timesignature"), Language = Text(options, "language"),
+            };
+            AceFlashSong song = new AceFlashSongWriter(model, vocabulary).Write(request);
+            Assert.Equal(Text(c, "plan"), song.Plan.Text);
+            Assert.Equal(c.GetProperty("duration").GetDouble(), song.Duration);
+            Assert.Equal(c.GetProperty("codes").EnumerateArray().Select(v => v.GetInt32()), song.Codes);
+            List<(AceFlashStage, string, long)> want = [.. c.GetProperty("calls").EnumerateArray().Select(call =>
+                (Text(call, "stage") == "plan" ? AceFlashStage.Plan : AceFlashStage.Music, Text(call, "prefix")!, call.GetProperty("seed").GetInt64()))];
+            Assert.True(want.SequenceEqual(model.Calls), $"{name}: asked\n{string.Join('\n', model.Calls)}\nupstream asks\n{string.Join('\n', want)}");
+        }
+    }
+
+    [Fact]
+    public void AStuckModel_FailsAfterThreeRestarts_AndCancellationStops()
+    {
+        AceFlashVocabulary vocabulary = new(0x3000, 0x3002, 0x3005, 0x3010);
+        const string plan = "\"<think>\\nduration: 60\\n</think>\"";
+        string stuck = $"[{string.Join(',', Enumerable.Repeat(0x3011, 16))}]";
+        JsonElement[] replies = [.. JsonDocument.Parse($"[{plan},{stuck},{stuck},{stuck},{stuck}]").RootElement.EnumerateArray()];
+        AceFlashSongRequest request = new() { Caption = "A style" };
+        Assert.Throws<InvalidOperationException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request));
+        using CancellationTokenSource cancel = new();
+        Assert.Throws<OperationCanceledException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary)
+            .Write(request, (stage, written, _) => { if (stage == AceFlashStage.Music && written == 3) cancel.Cancel(); }, cancel.Token));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request with { Duration = 601 }));
+        Assert.Throws<ArgumentException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request with { KeyScale = "C\nbpm: 1" }));
+    }
+
+    /// <summary>One id per character and a scripted continuation for every stage run, as the reference script has them.</summary>
+    private sealed class Script(AceFlashVocabulary vocabulary, JsonElement[] replies) : IAceFlashTokenStream
+    {
+        private static readonly (string Literal, int Id)[] Special =
+            [.. Reference.GetProperty("special").EnumerateObject().Select(p => (p.Name, p.Value.GetInt32()))];
+        private int _next;
+
+        public List<(AceFlashStage, string, long)> Calls { get; } = [];
+
+        public int[] Encode(string text)
+        {
+            List<int> ids = [];
+            for (int i = 0; i < text.Length;)
+            {
+                (string literal, int id) = Special.FirstOrDefault(s => string.CompareOrdinal(text, i, s.Literal, 0, s.Literal.Length) == 0);
+                ids.Add(literal is null ? text[i] : id);
+                i += literal?.Length ?? 1;
+            }
+            return [.. ids];
+        }
+
+        public string Decode(IReadOnlyList<int> ids)
+        {
+            StringBuilder text = new();
+            foreach (int id in ids)
+            {
+                string? literal = Special.FirstOrDefault(s => s.Id == id).Literal;
+                text.Append(literal ?? (vocabulary.IsMusic(id) ? $"<|{id - vocabulary.FirstMusic:D5}|>" : ((char)id).ToString()));
+            }
+            return text.ToString();
+        }
+
+        public IEnumerable<int> Sample(AceFlashStage stage, int[] prefix, IReadOnlyList<int> written, AceFlashSampling sampling, long seed, CancellationToken cancel)
+        {
+            Calls.Add((stage, Decode(prefix), seed));
+            JsonElement reply = replies[_next++];
+            return reply.ValueKind == JsonValueKind.String ? Encode(reply.GetString()!) : reply.EnumerateArray().Select(v => v.GetInt32());
+        }
+    }
+}

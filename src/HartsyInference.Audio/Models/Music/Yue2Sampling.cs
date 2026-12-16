@@ -1,3 +1,5 @@
+using HartsyInference.Audio.Sampling;
+
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>One autoregressive pass's sampler settings. YuE2 samples its two passes very differently — the score
@@ -84,7 +86,7 @@ public static class Yue2LogitProcessor
         if ((uint)end < (uint)scores.Length) scores[end] = step < sampling.MinTokens ? float.NegativeInfinity : rawEnd;
 
         // 2. Windowed repetition penalty: alpha = penalty^count over the last PenaltyWindow ids.
-        ApplyWindowPenalty(scores, history, sampling.PenaltyWindow, sampling.RepetitionPenalty, baseId);
+        RepetitionPenalty.ApplyWindow(scores, history, sampling.PenaltyWindow, sampling.RepetitionPenalty, baseId);
 
         if (sampling.Temperature == 0) return;
         if (sampling.Temperature != 1f)
@@ -106,30 +108,6 @@ public static class Yue2LogitProcessor
 
         if (sampling.TopP >= 1f) return;
         ApplyNucleus(scores, sampling.TopP, legacyOff ? 3 : 1);
-    }
-
-    private static void ApplyWindowPenalty(Span<float> scores, ReadOnlySpan<int> history, int window, float penalty,
-        int baseId)
-    {
-        if (penalty == 1f || history.IsEmpty) return;
-        ReadOnlySpan<int> recent = history.Length > window ? history[^window..] : history;
-
-        // Count occurrences, then penalise once per distinct id — penalty^count, not penalty applied count times,
-        // which for a non-integer penalty is the same thing but avoids compounding float error.
-        Dictionary<int, int> counts = new(recent.Length);
-        for (int i = 0; i < recent.Length; i++)
-        {
-            int id = recent[i] - baseId;
-            if ((uint)id >= (uint)scores.Length) continue;
-            counts[id] = counts.TryGetValue(id, out int c) ? c + 1 : 1;
-        }
-        foreach ((int id, int count) in counts)
-        {
-            float alpha = MathF.Pow(penalty, count);
-            float v = scores[id];
-            if (!float.IsFinite(v)) continue;
-            scores[id] = v < 0 ? v * alpha : v / alpha;
-        }
     }
 
     private static float KthLargest(ReadOnlySpan<float> scores, int k)

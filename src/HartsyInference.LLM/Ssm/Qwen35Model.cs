@@ -572,6 +572,24 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return ForwardFromHidden(backend, h, seq);
     }
 
+    /// <summary>Runs <paramref name="ids"/> on top of the carried state and returns the last position's final-norm hidden state <c>[1, 1, DModel]</c> (caller owns), for a
+    /// caller that projects to part of the vocabulary. It stays on the backend.</summary>
+    public Tensor ForwardLastHidden(IBackend backend, IReadOnlyList<int> ids)
+    {
+        int seq = ids.Count;
+        if (seq == 0) throw new ArgumentException("At least one token is required.", nameof(ids));
+        Tensor h = new(new TensorShape(1, seq, DModel), DType.F32);
+        EmbedLookup(h, ids);
+        Tensor normed = RunTrunk(backend, h, seq);
+        if (seq == 1) return normed;
+        using (normed)
+        {
+            Tensor last = new(new TensorShape(1, 1, DModel), DType.F32);
+            backend.GatherRows(last, normed, [seq - 1]);
+            return last;
+        }
+    }
+
     /// <summary>Shared decode core: consumes an initial hidden state <paramref name="h"/> (owned — disposed here), runs every layer (Gated-DeltaNet or full-attention), final RMSNorm, and projects the last position to vocab logits; the ids-in and embeds-in entry points differ only in how <paramref name="h"/> is seeded.</summary>
     private float[] ForwardFromHidden(IBackend backend, Tensor h, int seq) => ProjectLast(backend, RunTrunk(backend, h, seq), seq);
 
