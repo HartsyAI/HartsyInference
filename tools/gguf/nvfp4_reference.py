@@ -4,7 +4,7 @@
 
 Source: ggml-org/llama.cpp @ 66a3b01b0a243f119b144abfa7122b1677ea9114 (the commit Haru's `haru_llama` builds), ggml/src/ggml-quants.c,
 ggml/src/ggml-impl.h and ggml/src/ggml-common.h (`block_nvfp4`, `kvalues_fp4`); the three functions are unchanged on master @ ef7927ca.
-Prints the SHA-256 of the dequantized stream of 512 blocks: for every UE4M3 byte two blocks, the nibble codes of the two covering every code in every position class.
+Prints the SHA-256 of the dequantized stream of 512 blocks: for every UE4M3 byte two blocks (the four sub-blocks of a block carry four different scale bytes, scale + 61 * s), the nibble codes of the two covering every code in every position class.
 """
 
 import hashlib
@@ -106,7 +106,7 @@ def dequantize_blocks(data):
 def blocks():
     for scale in range(256):
         for variant in (0, 8):
-            d = [scale] * 4
+            d = [(scale + 61 * s) & 255 for s in range(4)]
             qs = [((j + s + variant) & 15) | (((j + 8 + 3 * s + variant) & 15) << 4) for s in range(4) for j in range(8)]
             yield d, qs
 

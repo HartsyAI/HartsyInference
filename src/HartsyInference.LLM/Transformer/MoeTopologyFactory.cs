@@ -58,9 +58,19 @@ public static class MoeTopologyFactory
         };
     }
 
+    /// <summary>The softmax logit-add mode biases the router logits, while the group-limited path biases its sigmoid scores and scores the groups
+    /// from them, so the two cannot be combined; the config is refused rather than routed through the wrong space.</summary>
+    /// <exception cref="NotSupportedException"><paramref name="moe"/> is group-limited with <see cref="MoeScoring.SoftmaxLogitAdd"/>.</exception>
+    internal static void RejectGroupLimitedLogitAdd(MoeConfig moe)
+    {
+        if (moe.Scoring == MoeScoring.SoftmaxLogitAdd && moe.ExpertGroupCount > 0)
+            throw new NotSupportedException("SoftmaxLogitAdd routing biases the logits; group-limited routing biases its sigmoid scores, so the two cannot be combined.");
+    }
+
     private static MoeLayerDescriptor BuildLayer(TransformerConfig config, MoeConfig moe, DType dtype, bool sharedGated,
             bool? routerHasCorrectionBias)
     {
+        RejectGroupLimitedLogitAdd(moe);
         // Production takes the group-limited path for every positive group count, and a single group is that path with one group.
         bool groupLimited = moe.ExpertGroupCount > 0;
         if (moe.ExpertGroupCount == 1 && moe.ExpertGroupUsedCount != 1)

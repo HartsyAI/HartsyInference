@@ -196,6 +196,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
     {
+        MoeTopologyFactory.RejectGroupLimitedLogitAdd(_moe);
         // The opt-in runtime caches the layer's weights on first use; a reload must not keep serving the old copies.
         _hostCache?.Dispose();
         _hostCache = null;
@@ -2021,6 +2022,22 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
             pick[kk] = best;
             wsum += weight[best];
+        }
+        if (_moe.Scoring == MoeScoring.SoftmaxLogitAdd)
+        {
+            // The weights are a softmax over the chosen experts' own logits (llama.cpp SOFTMAX_WEIGHT), so they sum to 1 whatever NormTopKProb says.
+            float pickedMax = float.NegativeInfinity;
+            for (int kk = 0; kk < topK; kk++) pickedMax = MathF.Max(pickedMax, logits[baseOff + pick[kk]]);
+            float pickedSum = 0f;
+            for (int kk = 0; kk < topK; kk++)
+            {
+                float v = MathF.Exp(logits[baseOff + pick[kk]] - pickedMax);
+                picked[kk] = v;
+                pickedSum += v;
+            }
+            for (int kk = 0; kk < topK; kk++)
+                picked[kk] = picked[kk] / pickedSum * (_routedScale is null ? _moe.RoutedScalingFactor : _routedScale[pick[kk]]);
+            return;
         }
         // MaxClamp: the clamp only matters when every picked score underflows; above it the divisor is wsum itself. AddEpsilon (Ergo) always adds it.
         float denom = _moe.RenormConvention == RenormConvention.AddEpsilon ? wsum + _moe.RenormEpsilon : MathF.Max(wsum, 1e-20f);
