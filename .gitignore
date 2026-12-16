@@ -88,6 +88,7 @@ Desktop.ini
 !/tests/HartsyInference.Audio.Tests/Fixtures/AceFlash/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MuseSpark/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Ideogram46/*.safetensors
+!/tests/HartsyInference.Diffusion.Tests/Fixtures/PixVid/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Flint/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Ergo/tiny/bf16/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Ergo/tiny/mxfp4/*.safetensors

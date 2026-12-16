@@ -2,15 +2,16 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Heads;
+using HartsyInference.Diffusion.Streaming;
 using Xunit;
 using static HartsyInference.Diffusion.Tests.TinyWanCheckpoint;
 
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The convolutional pixel head and the output-head seam on the Wan transformer, on the CPU backend. The head is
-/// checked against a plain-loop implementation of the layer sequence written from the paper's description (the same author,
-/// so it catches layout and indexing mistakes, not a misreading); the paper's authors' code is not released. The parameter
-/// counts check that the layer shapes this head takes reproduce the 44M, 337M and 942M the paper states.</summary>
+/// checked against a plain-loop implementation of the same layers, which catches layout and indexing mistakes;
+/// <see cref="Parity.PixVidParityTests"/> compares it with the released code. The parameter counts check that the layer shapes
+/// this head takes reproduce the 44M, 337M and 942M the paper states.</summary>
 public sealed class ConvPixelHeadTests
 {
     private const int HeadWidth = 6;
@@ -19,15 +20,20 @@ public sealed class ConvPixelHeadTests
     private const int GridT = 3, GridH = 2, GridW = 3;
     private const int OutChannels = 3;
 
-    [Fact]
-    public void HeadMatchesAPlainLoopImplementationOfTheSameLayers()
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(GridT, 0)]
+    [InlineData(1, 1)]
+    [InlineData(GridT, 1)]
+    [InlineData(GridT, 2)]
+    public void HeadMatchesAPlainLoopImplementationOfTheSameLayers(int embeddingRows, int framesPerChunk)
     {
         using CpuBackend backend = new();
         using Weights weights = new(HeadWidth, [FirstWidth, SecondWidth], withBias: true, seed: 5);
-        ConvPixelHead head = new(HeadWidth, weights.Build());
+        using ConvPixelHead head = new(HeadWidth, weights.Build()) { FramesPerChunk = framesPerChunk };
         int tokens = GridT * GridH * GridW;
         using Tensor hidden = IrisZTestData.Random(new Random(6), tokens, HeadWidth);
-        using Tensor embedding = IrisZTestData.Random(new Random(7), 1, HeadWidth);
+        using Tensor embedding = IrisZTestData.Random(new Random(7), embeddingRows, HeadWidth);
 
         using Tensor actual = head.Forward(backend, hidden, embedding, (GridT, GridH, GridW));
         float[] expected = Reference(weights, hidden.AsReadOnlySpan<float>().ToArray(), embedding.AsReadOnlySpan<float>().ToArray());
@@ -44,7 +50,7 @@ public sealed class ConvPixelHeadTests
     {
         using CpuBackend backend = new();
         using Weights weights = new(HeadWidth, [FirstWidth, SecondWidth], withBias: true, seed: 5);
-        ConvPixelHead head = new(HeadWidth, weights.Build());
+        using ConvPixelHead head = new(HeadWidth, weights.Build());
         int tokensPerFrame = GridH * GridW;
         using Tensor hidden = IrisZTestData.Random(new Random(6), GridT * tokensPerFrame, HeadWidth);
         using Tensor embedding = IrisZTestData.Random(new Random(7), 1, HeadWidth);
@@ -83,18 +89,18 @@ public sealed class ConvPixelHeadTests
     }
 
     [Fact]
-    public void ForwardRejectsAWrongHiddenShapeAndAPerFrameEmbedding()
+    public void ForwardRejectsAWrongHiddenOrEmbeddingShape()
     {
         using CpuBackend backend = new();
         using Weights weights = new(HeadWidth, [FirstWidth], withBias: false, seed: 5);
-        ConvPixelHead head = new(HeadWidth, weights.Build());
+        using ConvPixelHead head = new(HeadWidth, weights.Build());
         using Tensor hidden = IrisZTestData.Random(new Random(1), GridT * GridH * GridW, HeadWidth);
         using Tensor tooFew = IrisZTestData.Random(new Random(1), 5, HeadWidth);
-        using Tensor perFrame = IrisZTestData.Random(new Random(1), GridT, HeadWidth);
+        using Tensor wrongRows = IrisZTestData.Random(new Random(1), GridT - 1, HeadWidth);
         using Tensor embedding = IrisZTestData.Random(new Random(1), 1, HeadWidth);
 
         Assert.Throws<ArgumentException>(() => head.Forward(backend, tooFew, embedding, (GridT, GridH, GridW)));
-        Assert.Throws<ArgumentException>(() => head.Forward(backend, hidden, perFrame, (GridT, GridH, GridW)));
+        Assert.Throws<ArgumentException>(() => head.Forward(backend, hidden, wrongRows, (GridT, GridH, GridW)));
     }
 
     /// <summary>The paper states 44M, 337M and 942M head parameters for its three configurations. Counting the layers this
@@ -130,7 +136,7 @@ public sealed class ConvPixelHeadTests
             VaeLatentChannels = 3, TextDim = TextDim, FreqDim = FreqDim, PatchSize = (1, 4, 4),
         };
         using Weights headWeights = new(Inner, [8, 6], withBias: true, seed: 9);
-        ConvPixelHead head = new(Inner, headWeights.Build());
+        using ConvPixelHead head = new(Inner, headWeights.Build());
         using WanVideoTransformer transformer = new(config) { OutputHead = head };
         transformer.LoadWeights(checkpoint.Weights);
         List<Tensor> shared = transformer.EnumerateSharedWeights().ToList();
@@ -161,7 +167,7 @@ public sealed class ConvPixelHeadTests
     public void AHeadWhoseUpsamplingDoesNotMatchThePatchSizeIsRefused()
     {
         using Weights oneBlock = new(Inner, [8], withBias: false, seed: 9);
-        ConvPixelHead head = new(Inner, oneBlock.Build());
+        using ConvPixelHead head = new(Inner, oneBlock.Build());
         WanVideoConfig patch4 = new()
         {
             NumHeads = Heads, HeadDim = HeadDim, NumLayers = Layers, FfnDim = Ffn, InChannels = 3, OutChannels = 3,
@@ -177,7 +183,7 @@ public sealed class ConvPixelHeadTests
     {
         using CpuBackend backend = new();
         using Weights weights = new(HeadWidth, [FirstWidth], withBias: false, seed: 5);
-        ConvPixelHead head = new(HeadWidth, weights.Build());
+        using ConvPixelHead head = new(HeadWidth, weights.Build());
         using Tensor hidden = IrisZTestData.Random(new Random(1), GridT * GridH * GridW, HeadWidth);
         using Tensor embedding = IrisZTestData.Random(new Random(2), 1, HeadWidth);
         using Tensor halfHidden = hidden.CastTo(DType.F16);
@@ -185,8 +191,57 @@ public sealed class ConvPixelHeadTests
         Assert.Throws<ArgumentException>(() => head.Forward(backend, halfHidden, embedding, (GridT, GridH, GridW)));
     }
 
+    /// <summary>The released transposed weights are rank 5 and every weight is BF16; the head gives the same output from the
+    /// rank-4 F32 form of the same values.</summary>
     [Fact]
-    public void AnOutputHeadRefusesPerFrameTimesteps()
+    public void TheReleasedWeightLayoutGivesTheSameOutput()
+    {
+        using CpuBackend backend = new();
+        using Weights weights = new(HeadWidth, [FirstWidth, SecondWidth], withBias: true, seed: 5);
+        Dictionary<string, Tensor> released = weights.AsReleased();
+        ConvPixelHeadWeights flat = ConvPixelHeadWeights.FromCheckpoint(released.ToDictionary(entry => entry.Key, entry => weights.Own(Flat(entry.Value))));
+        using Tensor hidden = IrisZTestData.Random(new Random(6), GridT * GridH * GridW, HeadWidth);
+        using Tensor embedding = IrisZTestData.Random(new Random(7), 1, HeadWidth);
+        using ConvPixelHead fromFlat = new(HeadWidth, flat);
+        using ConvPixelHead fromReleased = new(HeadWidth, ConvPixelHeadWeights.FromCheckpoint(released));
+
+        using Tensor expected = fromFlat.Forward(backend, hidden, embedding, (GridT, GridH, GridW));
+        using Tensor actual = fromReleased.Forward(backend, hidden, embedding, (GridT, GridH, GridW));
+
+        Assert.Equal(2, fromReleased.UpBlockCount);
+        AssertClose(expected, actual, 0f);
+    }
+
+    /// <summary>A stream the caller drives, as a causal world model does, joins up to the whole-clip result, and a discarded pass
+    /// leaves no trace.</summary>
+    [Fact]
+    public void AStreamDrivenByTheCallerMatchesTheWholeClip()
+    {
+        using CpuBackend backend = new();
+        using Weights weights = new(HeadWidth, [FirstWidth, SecondWidth], withBias: true, seed: 5);
+        using ConvPixelHead head = new(HeadWidth, weights.Build());
+        int tokensPerFrame = GridH * GridW;
+        using Tensor hidden = IrisZTestData.Random(new Random(6), GridT * tokensPerFrame, HeadWidth);
+        using Tensor embedding = IrisZTestData.Random(new Random(7), GridT, HeadWidth);
+        using Tensor whole = head.Forward(backend, hidden, embedding, (GridT, GridH, GridW));
+        using CausalStreamCache cache = new(backend, frameAxis: 2);
+
+        for (int frame = 0; frame < GridT; frame++)
+        {
+            using Tensor rows = StreamingTensors.Slice(backend, hidden, 0, frame * tokensPerFrame, tokensPerFrame);
+            using Tensor row = StreamingTensors.Slice(backend, embedding, 0, frame, 1);
+            using Tensor discarded = head.ForwardStreaming(backend, rows, row, (1, GridH, GridW), cache);
+            cache.Discard();
+            using Tensor part = head.ForwardStreaming(backend, rows, row, (1, GridH, GridW), cache);
+            cache.Commit();
+            using Tensor expected = StreamingTensors.Slice(backend, whole, 2, frame, 1);
+            AssertClose(expected, part, 1e-5f);
+            AssertClose(part, discarded, 0f);
+        }
+    }
+
+    [Fact]
+    public void PerFrameTimestepsThatAreAllEqualGiveTheSingleTimestepResult()
     {
         using CpuBackend backend = new();
         using TinyWanCheckpoint checkpoint = new(inChannels: 3, patchHeight: 4, patchWidth: 4, withProjection: false);
@@ -196,12 +251,37 @@ public sealed class ConvPixelHeadTests
             VaeLatentChannels = 3, TextDim = TextDim, FreqDim = FreqDim, PatchSize = (1, 4, 4),
         };
         using Weights headWeights = new(Inner, [8, 6], withBias: false, seed: 9);
-        using WanVideoTransformer transformer = new(config) { OutputHead = new ConvPixelHead(Inner, headWeights.Build()) };
+        using ConvPixelHead head = new(Inner, headWeights.Build());
+        using WanVideoTransformer transformer = new(config) { OutputHead = head };
         transformer.LoadWeights(checkpoint.Weights);
-        using Tensor frames = IrisZTestData.Random(new Random(11), 1, 3, 3, 4, 4);
+        using Tensor frames = IrisZTestData.Random(new Random(11), 1, 3, 3, 8, 8);
         using Tensor text = IrisZTestData.Random(new Random(12), 5, TextDim);
 
-        Assert.Throws<NotSupportedException>(() => transformer.Forward(backend, frames, text, [0f, 0.5f, 0.5f]));
+        using Tensor single = transformer.Forward(backend, frames, text, 300f);
+        using Tensor equal = transformer.Forward(backend, frames, text, [300f, 300f, 300f]);
+        using Tensor different = transformer.Forward(backend, frames, text, [300f, 700f, 300f]);
+
+        Assert.InRange(PixVidReference.RelativeRms(single.AsReadOnlySpan<float>(), equal.AsReadOnlySpan<float>()), 0, 1e-5);
+        Assert.True(PixVidReference.RelativeRms(single.AsReadOnlySpan<float>(), different.AsReadOnlySpan<float>()) > 1e-2);
+    }
+
+    private static Tensor Flat(Tensor released)
+    {
+        using Tensor wide = released.CastTo(DType.F32);
+        TensorShape shape = released.Shape;
+        bool transposed = shape.Rank == 5 && shape[2] == 1;
+        Tensor flat = new(transposed ? new TensorShape([shape[0], shape[1], shape[3], shape[4]]) : shape, DType.F32);
+        wide.AsReadOnlySpan<float>().CopyTo(flat.AsSpan<float>());
+        return flat;
+    }
+
+    private static void AssertClose(Tensor expected, Tensor actual, float tolerance)
+    {
+        Assert.Equal(expected.Shape, actual.Shape);
+        ReadOnlySpan<float> a = expected.AsReadOnlySpan<float>(), b = actual.AsReadOnlySpan<float>();
+        float worst = 0f;
+        for (int i = 0; i < a.Length; i++) worst = Math.Max(worst, Math.Abs(a[i] - b[i]));
+        Assert.True(worst <= tolerance, $"max abs difference {worst}, limit {tolerance}");
     }
 
     // ── plain-loop reference ──
@@ -212,8 +292,9 @@ public sealed class ConvPixelHeadTests
         int t = GridT, h = GridH, w = GridW, d = weights.InputDim;
         float[] x = new float[d * t * h * w];
         for (int s = 0; s < t * h * w; s++)
-            for (int c = 0; c < d; c++) x[c * t * h * w + s] = Silu(tokens[s * d + c] + embedding[c]);
+            for (int c = 0; c < d; c++) x[c * t * h * w + s] = Silu(tokens[s * d + c] + embedding[(embedding.Length == d ? 0 : s / (h * w)) * d + c]);
         x = CausalConv(x, d, t, h, w, weights.BottleneckWeight, weights.BottleneckBias, d, 3, 1, 1);
+        for (int j = 0; j < x.Length; j++) x[j] = Silu(x[j]);
         int channels = d;
         for (int i = 0; i < weights.Widths.Length; i++)
         {
@@ -314,16 +395,43 @@ public sealed class ConvPixelHeadTests
 
         public ConvPixelHeadWeights Build() => new(BottleneckWeight, BottleneckBias, Blocks, OutputWeight, OutputBias);
 
+        /// <summary>The weights as the release stores them: its key names, BF16, and a temporal axis of 1 on the transposed convolutions.</summary>
+        public Dictionary<string, Tensor> AsReleased()
+        {
+            Dictionary<string, Tensor> released = new()
+            {
+                ["head.bottleneck.weight"] = Narrow(BottleneckWeight), ["head.bottleneck.bias"] = Narrow(BottleneckBias!),
+                ["head.out.weight"] = Narrow(OutputWeight), ["head.out.bias"] = Narrow(OutputBias!),
+            };
+            for (int i = 0; i < Blocks.Count; i++)
+            {
+                Tensor up = Blocks[i].TransposeWeight;
+                Tensor withTime = Own(new Tensor(new TensorShape([up.Shape[0], up.Shape[1], 1L, 2L, 2L]), DType.F32));
+                up.AsReadOnlySpan<float>().CopyTo(withTime.AsSpan<float>());
+                released[$"head.up_list.{i}.weight"] = Narrow(withTime);
+                released[$"head.up_list.{i}.bias"] = Narrow(Blocks[i].TransposeBias!);
+                released[$"head.conv_list.{i}.weight"] = Narrow(Blocks[i].ConvWeight);
+                released[$"head.conv_list.{i}.bias"] = Narrow(Blocks[i].ConvBias!);
+            }
+            return released;
+        }
+
+        public Tensor Own(Tensor tensor)
+        {
+            _all.Add(tensor);
+            return tensor;
+        }
+
         public void Dispose()
         {
             foreach (Tensor tensor in _all) tensor.Dispose();
         }
 
+        private Tensor Narrow(Tensor tensor) => Own(tensor.CastTo(DType.BF16));
+
         private Tensor Make(Random rng, params long[] dims)
         {
-            Tensor tensor = IrisZTestData.Random(rng, dims);
-            _all.Add(tensor);
-            return tensor;
+            return Own(IrisZTestData.Random(rng, dims));
         }
     }
 }

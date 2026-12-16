@@ -329,9 +329,9 @@ public sealed unsafe class CausalConv3d : IVaeModule
     }
 
     /// <summary><see cref="Forward"/> for one chunk of a stream. The left context is the tail of the input the conv saw on
-    /// earlier chunks, kept in <paramref name="cache"/>; while the stream is shorter than the context, the oldest frame is
-    /// repeated, which is the replicate padding a whole-clip pass gives the first frames. The chunk's own tail is staged for the
-    /// next call. A null cache, or a conv with no temporal context, is a plain <see cref="Forward"/>.</summary>
+    /// earlier chunks, kept in <paramref name="cache"/>; while the stream is shorter than the context, the missing frames are filled
+    /// the way a whole-clip pass pads them: the oldest frame repeated for a replicate-padded conv, zeros for a zero-padded one. The
+    /// chunk's own tail is staged for the next call. A null cache, or a conv with no temporal context, is a plain <see cref="Forward"/>.</summary>
     /// <exception cref="InvalidOperationException">The conv is not causal: its output would depend on frames after the chunk.</exception>
     public Tensor ForwardStreaming(IBackend backend, Tensor input, CausalStreamCache? cache)
     {
@@ -340,8 +340,9 @@ public sealed unsafe class CausalConv3d : IVaeModule
         if (!_causal)
             throw new InvalidOperationException("Only a causal convolution can run a stream a chunk at a time.");
         FrameTailCache tail = cache.NextTail(_padTLeft);
-        using Tensor? context = tail.ReplicatePadded(_padTLeft);
-        Tensor output = Forward(backend, input, context);
+        using Tensor? replicated = _replicateFirstPad ? tail.ReplicatePadded(_padTLeft) : null;
+        // Forward zero-fills whatever a short context leaves of the left pad.
+        Tensor output = Forward(backend, input, _replicateFirstPad ? replicated : tail.Current);
         try
         {
             tail.Stage(input);

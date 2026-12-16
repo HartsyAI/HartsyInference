@@ -51,6 +51,10 @@ public sealed record WanVideoConfig
     /// <summary>VAE temporal compression.</summary>
     public int VaeTemporalCompression { get; init; } = 4;
 
+    /// <summary>The DiT reads and predicts pixels through a convolutional head (<see cref="Heads.ConvPixelHead"/>): there is no VAE, and the
+    /// VAE fields hold compression 1 and the pixel channels.</summary>
+    public bool PredictsPixels { get; init; }
+
     /// <summary>VAE latent channels (16 for Wan2.1 / A14B, 48 for TI2V-5B). Equals <see cref="OutChannels"/>.</summary>
     public int VaeLatentChannels { get; init; } = 48;
 
