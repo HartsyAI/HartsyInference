@@ -13,6 +13,7 @@ namespace HartsyInference.LLM.Tests.Parity;
 /// the pinned upstream code. Upstream's own <c>NemotronForDecision</c> run (tests/python-reference/nemotron_decision_upstream.py, transformers 5.25.1, bfloat16, on the
 /// BF16 release, saved in nemotron_upstream_answers.json) is compared too, as a measured difference: it is another file and another compute path. Needs the release's
 /// model.safetensors next to its config.json, decision.json and tokenizer.json: set NEMOTRON_DECISION_MODEL to the weights file.</summary>
+[Collection(NemotronRealWeightsCollection.Name)]
 public sealed class NemotronDecisionParityTests
 {
     private const string EnvVar = "NEMOTRON_DECISION_MODEL";

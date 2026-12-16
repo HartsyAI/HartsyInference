@@ -11,6 +11,7 @@ namespace HartsyInference.LLM.Tests.Parity;
 /// not of the model: a nibble, block scale or tensor scale read wrongly moves whole blocks or rows and lands at tens of percent of relative RMS error, while the file's own difference
 /// is a few percent (measured and printed per run). Norms (two of the 68 differ by at most 3.1e-5), embeddings and the output head are BF16 in both files and must match.
 /// Needs both releases: NEMOTRON_DECISION_MODEL is the NVFP4 <c>model.safetensors</c>, NEMOTRON_BF16_MODEL the first <c>model-0000N-of-0000M.safetensors</c> of the BF16 release.</summary>
+[Collection(NemotronRealWeightsCollection.Name)]
 public sealed class NemotronDecodeAgainstBf16Tests
 {
     private const string Nvfp4Var = "NEMOTRON_DECISION_MODEL";
