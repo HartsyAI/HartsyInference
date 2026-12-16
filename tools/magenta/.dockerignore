@@ -1,0 +1,4 @@
+# The image needs only these; the dumpers are mounted at run time.
+*
+!Dockerfile
+!requirements.lock.txt
