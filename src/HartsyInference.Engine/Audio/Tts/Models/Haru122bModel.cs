@@ -155,7 +155,7 @@ internal static class Haru122bModel
         backend.CacheWeightCasts = false;
         try
         {
-            return new ExpertCacheScope(ExpertOffloadSetup.AttachDeviceOnly(backend, target, budget, "[Audio][Haru]"), backend, castsBefore);
+            return new ExpertCacheScope(ExpertOffloadSetup.AttachDeviceOnly(backend, target, budget, "[Audio][Haru]", missHostCopies: true), backend, castsBefore);
         }
         catch
         {

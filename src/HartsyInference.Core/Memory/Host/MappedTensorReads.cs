@@ -11,14 +11,18 @@ public static unsafe class MappedTensorReads
     /// <summary>Copies <paramref name="count"/> bytes of <paramref name="source"/>, starting at byte <paramref name="offset"/>, into <paramref name="destination"/>.</summary>
     public static void Read(Tensor source, long offset, byte* destination, long count)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         if (TensorFileExtents.TryGet(source, out MmapHandle? owner, out long fileStart))
         {
             owner.ReadAt(fileStart + offset, new Span<byte>(destination, checked((int)count)));
-            return;
         }
-        byte* src = (byte*)source.DataPointer + offset;
-        AdviseWillNeed(source, src, count);
-        Buffer.MemoryCopy(src, destination, count, count);
+        else
+        {
+            byte* src = (byte*)source.DataPointer + offset;
+            AdviseWillNeed(source, src, count);
+            Buffer.MemoryCopy(src, destination, count, count);
+        }
+        UploadTimings.AddRead(started, count);
     }
 
     private static void AdviseWillNeed(Tensor source, byte* src, long count)

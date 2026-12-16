@@ -5,6 +5,8 @@ using HartsyInference.Audio.Models.Haru;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Moe;
 using HartsyInference.Engine.Audio;
 using Xunit;
@@ -45,19 +47,27 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         string audio = Find(release.Audio.Name), firstShard = Find(release.FirstShard.Name);
         Find(release.SecondShard.Name);   // the reader finds it beside the first
 
+        // HARU122B_HOST_COPY_MB: 0 turns the page-locked host copies of the experts off, a number caps them in MB, unset sizes them from the free RAM.
+        if (long.TryParse(Environment.GetEnvironmentVariable("HARU122B_HOST_COPY_MB"), out long copyMb))
+        {
+            KnobStore.Set(EngineKnobs.MoeExpertHostCopyMb, copyMb);
+        }
         using IBackend backend = BackendFactory.CreateCuda(0);
         (long freeBefore, long total) = backend.GetVramInfo();
+        UploadTimings.Snapshot timings0 = UploadTimings.Read();
         Stopwatch clock = Stopwatch.StartNew();
         Haru122bModel.ExpertCacheScope? scope = null;
         using HaruPipeline pipeline = HaruPipeline.LoadGguf(backend, config, null, firstShard, [audio, codec],
             attachExpertOffload: target => scope = Haru122bModel.AttachExperts(backend, release, target));
         double loadSeconds = clock.Elapsed.TotalSeconds;
+        UploadTimings.Snapshot loadTimings = UploadTimings.Read().Since(timings0);
         Assert.NotNull(scope);
         long minFree = backend.GetVramInfo().FreeBytes;
         output.WriteLine($"load {loadSeconds:F1} s; device {(total - minFree) / 1048576.0:F0} MiB used of {total / 1048576.0:F0} after load ({(total - freeBefore) / 1048576.0:F0} before)");
+        output.WriteLine($"load host time: {Parts(loadTimings)}");
 
         Converse(pipeline, backend, scope, input, outDir, frames, card, release.Name, loadSeconds, total, minFree,
-            Environment.GetEnvironmentVariable("HARU_REFERENCE"));
+            Environment.GetEnvironmentVariable("HARU_REFERENCE"), loadTimings);
     }
 
     /// <summary>A control run of the released Haru-4B (the same conversation code as the 122B, no expert cache) so the two can be compared frame by frame.
@@ -94,7 +104,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
     }
 
     private void Converse(HaruPipeline pipeline, IBackend backend, Haru122bModel.ExpertCacheScope? scope, string input, string outDir, int frames, string card,
-        string releaseName, double loadSeconds, long total, long minFree, string? referencePath)
+        string releaseName, double loadSeconds, long total, long minFree, string? referencePath, UploadTimings.Snapshot loadTimings = default)
     {
         if (Environment.GetEnvironmentVariable("HARU122B_TEXT_ONLY") != "0")
         {
@@ -120,6 +130,8 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         List<double> seconds = [];
         List<(long Hits, long Admitted, long Bytes, long Streamed, long StreamedBytes, double WaitMs)> cache = [];
         List<string> trace = [];
+        List<UploadTimings.Snapshot> parts = [];
+        UploadTimings.Snapshot parts0 = UploadTimings.Read();
         long hits0 = 0, admitted0 = 0, bytes0 = 0, streamed0 = 0, streamedBytes0 = 0, wait0 = 0;
         for (int i = 0; i < frames; i++)
         {
@@ -128,6 +140,9 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
                 ? session.Start(card, prepared)
                 : session.Step(Slice(user, (i - 1) * frameSamples, frameSamples));
             seconds.Add(frameClock.Elapsed.TotalSeconds);
+            UploadTimings.Snapshot partsNow = UploadTimings.Read();
+            parts.Add(partsNow.Since(parts0));
+            parts0 = partsNow;
             frame.Audio.CopyTo(reply, i * frameSamples);
             text.Append(frame.Text);
             ExpertCacheStats stats = scope?.Offload.CacheBase.Stats ?? default;
@@ -154,6 +169,13 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         long peakRam = Process.GetCurrentProcess().PeakWorkingSet64;
         output.WriteLine($"{seconds.Count} frames: median {median * 1000:F0} ms, p99 {p99 * 1000:F0} ms, max {max * 1000:F0} ms, {over} over the {budget * 1000:F0} ms frame");
         output.WriteLine($"first frame {seconds[0] * 1000:F0} ms; stages: {session.Stages.Describe(budget)}");
+        output.WriteLine($"first frame host time: {Parts(parts[0])}; not accounted for {(seconds[0] * 1000 - ExplainedMs(parts[0])):F0} ms of {seconds[0] * 1000:F0} ms");
+        UploadTimings.Snapshot all = parts.Skip(1).Aggregate(default(UploadTimings.Snapshot), static (a, b) => new(a.ReadTicks + b.ReadTicks, a.ReadBytes + b.ReadBytes,
+            a.HostCopyTicks + b.HostCopyTicks, a.HostCopyBytes + b.HostCopyBytes, a.HostCopies + b.HostCopies, a.StagedTicks + b.StagedTicks, a.StagedCalls + b.StagedCalls,
+            a.PinnedSubmitTicks + b.PinnedSubmitTicks, a.PinnedUploads + b.PinnedUploads, a.PinnedBytes + b.PinnedBytes));
+        double restMs = seconds.Skip(1).Sum() * 1000;
+        output.WriteLine($"frames 1..{seconds.Count - 1} host time: {Parts(all)}; their wall time {restMs:F0} ms, not accounted for {restMs - ExplainedMs(all):F0} ms "
+            + $"(the device's own copy and compute time, the dense layers and the host's other work)");
         output.WriteLine($"expert cache: {totalHits} hits, {totalStreamed} misses served from a per-call upload (hit rate {hitRate:P1}; {totalStreamedBytes / 1048576.0:F0} MiB, "
             + $"{totalWaitMs:F0} ms of host time waiting), {totalAdmitted} experts admitted ({totalBytes / 1048576.0:F0} MiB uploaded into the cache)");
         (double sound, double rms, double peak, double firstSound, string spans) = Speech(reply.AsSpan(0, seconds.Count * frameSamples), 24000);
@@ -174,7 +196,8 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
             firstSoundSeconds = firstSound, speechSpans = spans, frameTrace = trace,
             peakDeviceMiB = (total - minFree) / 1048576.0, totalDeviceMiB = total / 1048576.0, peakWorkingSetMiB = peakRam / 1048576.0,
             perFrameMs = seconds.Select(static s => s * 1000), perFrameStreamedMisses = cache.Select(static c => c.Streamed), perFrameStreamedMiB = cache.Select(static c => c.StreamedBytes / 1048576.0),
-            perFrameWaitMs = cache.Select(static c => c.WaitMs), perFrameAdmitted = cache.Select(static c => c.Admitted), perFrameHits = cache.Select(static c => c.Hits),
+            hostCopyMb = Environment.GetEnvironmentVariable("HARU122B_HOST_COPY_MB"), loadHostTimeMs = Describe(loadTimings),
+            perFrameHostTime = parts.Select(static p => Describe(p)), perFrameWaitMs = cache.Select(static c => c.WaitMs), perFrameAdmitted = cache.Select(static c => c.Admitted), perFrameHits = cache.Select(static c => c.Hits),
         }));
 
         Assert.All(reply, static v => Assert.True(float.IsFinite(v), "the reply holds a NaN or infinity"));
@@ -182,6 +205,23 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         Assert.True(sound >= 1.0, $"the reply holds no speech: {sound:F1} s above -45 dBFS in 100 ms windows (peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS, RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS)");
         Assert.False(string.IsNullOrWhiteSpace(text.ToString()), "the text stream is empty");
     }
+
+    /// <summary>Host milliseconds the counted parts of an upload took: the file reads, the host copies made, the staged uploads (copy and wait) and the pinned
+    /// submits. A read inside a host copy is counted in both, so the total subtracts it once.</summary>
+    private static double ExplainedMs(UploadTimings.Snapshot p) =>
+        UploadTimings.Snapshot.Ms(p.ReadTicks + p.StagedTicks + p.PinnedSubmitTicks + Math.Max(0, p.HostCopyTicks - p.ReadTicks));
+
+    private static string Parts(UploadTimings.Snapshot p) =>
+        $"file reads {UploadTimings.Snapshot.Ms(p.ReadTicks):F0} ms ({p.ReadBytes / 1048576.0:F0} MiB), host copies made {UploadTimings.Snapshot.Ms(p.HostCopyTicks):F0} ms "
+        + $"({p.HostCopies} copies, {p.HostCopyBytes / 1048576.0:F0} MiB; includes their reads), staged uploads {UploadTimings.Snapshot.Ms(p.StagedTicks):F0} ms ({p.StagedCalls} weights), "
+        + $"pinned submits {UploadTimings.Snapshot.Ms(p.PinnedSubmitTicks):F0} ms ({p.PinnedUploads} uploads, {p.PinnedBytes / 1048576.0:F0} MiB)";
+
+    private static object Describe(UploadTimings.Snapshot p) => new
+    {
+        readMs = UploadTimings.Snapshot.Ms(p.ReadTicks), readMiB = p.ReadBytes / 1048576.0, hostCopyMs = UploadTimings.Snapshot.Ms(p.HostCopyTicks), hostCopies = p.HostCopies,
+        hostCopyMiB = p.HostCopyBytes / 1048576.0, stagedMs = UploadTimings.Snapshot.Ms(p.StagedTicks), stagedWeights = p.StagedCalls,
+        pinnedSubmitMs = UploadTimings.Snapshot.Ms(p.PinnedSubmitTicks), pinnedUploads = p.PinnedUploads, pinnedMiB = p.PinnedBytes / 1048576.0,
+    };
 
     /// <summary>The speech in a reply, measured in separate 100 ms windows (no overlap, so a burst is counted once): the seconds whose window RMS is above -45 dBFS,
     /// the whole reply's RMS and peak, the time of the first such window in seconds (-1 for none), and the spans of consecutive loud windows as "from-to" seconds.</summary>

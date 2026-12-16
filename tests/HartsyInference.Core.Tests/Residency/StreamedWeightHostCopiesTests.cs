@@ -49,6 +49,25 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
     }
 
     [Fact]
+    public void UploadTimings_CountTheBytesReadAndTheCopyMade()
+    {
+        using MmapHandle handle = MmapHandle.OpenRead(_path);
+        Tensor weight = MappedTensor(handle, FileBytes);
+        using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
+        UploadTimings.Snapshot before = UploadTimings.Read();
+
+        Assert.True(copies.TryGetOrCreate(weight, out _, out _));
+        UploadTimings.Snapshot made = UploadTimings.Read().Since(before);
+        Assert.True(copies.TryGetOrCreate(weight, out _, out _));
+
+        // The totals are process-wide and other tests run beside this one, so they can only be bounded from below.
+        Assert.True(made.HostCopies >= 1);
+        Assert.True(made.HostCopyBytes >= FileBytes);
+        Assert.True(made.ReadBytes >= FileBytes);
+        Assert.Equal(1, copies.Count);
+    }
+
+    [Fact]
     public void TryGetOrCreate_SameWeightTwice_ReturnsTheSameCopy()
     {
         using MmapHandle handle = MmapHandle.OpenRead(_path);

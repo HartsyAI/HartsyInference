@@ -95,8 +95,12 @@ public static class ExpertOffloadSetup
     /// kernels cannot run (block-FP8 weights, a SiTU activation). The caller preloads the dense weights first; the cache starts empty
     /// and fills from what is actually routed, and weight casts stay cached. Attach before the first forward. The caller owns the
     /// returned offload and disposes it before the model.</summary>
+    /// <param name="missHostCopies">Gives the misses page-locked host copies of the experts the cache cannot hold (<see cref="CudaMoeOffload.EnableMissHostCopies"/>,
+    /// sized by <see cref="EngineKnobs.MoeExpertHostCopyMb"/>): each expert is read from its file once, and every later upload is one asynchronous copy.
+    /// Off by default: without it each miss is read from the file and copied in chunks the host waits for.</param>
     /// <exception cref="HartsyInferenceException">The backend is not CUDA.</exception>
-    public static MoeExpertOffload AttachDeviceOnly(IBackend backend, IExpertOffloadTarget model, long budgetBytes, string logTag)
+    public static MoeExpertOffload AttachDeviceOnly(IBackend backend, IExpertOffloadTarget model, long budgetBytes, string logTag,
+        bool missHostCopies = false)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(model);
@@ -108,8 +112,19 @@ public static class ExpertOffloadSetup
         try
         {
             IReadOnlyList<(int Layer, int ExpertCount)> layers = model.AttachExpertOffload(offload);
+            string copies = " from a per-call upload that reads the file.";
+            if (missHostCopies)
+            {
+                long expertBytes = model.EnumerateExpertWeights().Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
+                long cap = CudaMoeOffload.EnableMissHostCopies(offload, expertBytes);
+                long beyond = Math.Max(0, expertBytes - budgetBytes);
+                copies = cap > 0
+                    ? $" from page-locked host copies (up to {ByteFormat.GbF1(cap)}, which covers {(beyond == 0 ? 100 : Math.Min(100, cap * 100 / beyond))} % of the "
+                      + $"{ByteFormat.GbF1(beyond)} of experts the cache cannot hold; the rest read the file)."
+                    : " from a per-call upload that reads the file (no host copies: the cap is 0).";
+            }
             Logs.Info($"{logTag} Expert cache: {ByteFormat.GbF1(budgetBytes)} on the device across {layers.Count} MoE layers; misses run on the "
-                + "device from a per-call upload.");
+                + "device" + copies);
             return offload;
         }
         catch

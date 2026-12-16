@@ -199,7 +199,11 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
         if (mapped && _hostCopies is not null && _hostCopies.TryGetOrCreate(weight, out nint copy, out bool pinned))
         {
             if (pinned)
+            {
+                long submitted = System.Diagnostics.Stopwatch.GetTimestamp();
                 CudaDriverApi.cuMemcpyHtoDAsync(dptr, copy, byteSize, _uploadStream).ThrowOnError();
+                HartsyInference.Core.Memory.Host.UploadTimings.AddPinnedSubmit(submitted, (long)byteSize);
+            }
             else
                 CopyUpload(copy, dptr, byteSize, staging, ref stagingOffset);
             return;

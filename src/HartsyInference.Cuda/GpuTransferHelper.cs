@@ -1265,6 +1265,7 @@ internal static unsafe class GpuTransferHelper
             for (long offset = 0; offset < total;)
             {
                 int count = s.MappedStaging.StageChunk(source, offset, total - offset, out void* host);
+                long copyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
                     CudaMemory.CopyHostToDeviceAsync(destination + (ulong)offset, host, (nuint)count, stream);
@@ -1275,6 +1276,7 @@ internal static unsafe class GpuTransferHelper
                     CudaDriverApi.cuEventRecord(s.MappedFence, stream).ThrowOnError();
                     CudaDriverApi.cuEventSynchronize(s.MappedFence).ThrowOnError();
                     s.MappedStaging.MarkCopyComplete();
+                    HartsyInference.Core.Memory.Host.UploadTimings.AddStaged(System.Diagnostics.Stopwatch.GetTimestamp() - copyStarted);
                 }
                 offset += count;
             }

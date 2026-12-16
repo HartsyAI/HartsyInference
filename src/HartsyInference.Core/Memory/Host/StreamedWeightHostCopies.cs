@@ -67,6 +67,7 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
         if (bytes <= 0 || bytes > CapBytes - BytesHeld)
             return false;
 
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         nint block = _pinnedAllocate is null ? 0 : _pinnedAllocate(bytes);
         bool isPinned = block != 0;
         if (!isPinned && !TryAllocateNative(bytes, out block))
@@ -80,6 +81,7 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
             Free(block, isPinned);
             throw;
         }
+        UploadTimings.AddHostCopy(started, bytes);
         _copies[weight] = new Entry(block, isPinned);
         BytesHeld += bytes;
         Interlocked.Add(ref _processBytes, bytes);
