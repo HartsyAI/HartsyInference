@@ -106,7 +106,7 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   (`TextStreamPump`, alpha.220). Buffering is unbounded by decision: the sink runs on the decode thread inside
   the slot lock and device gate, so a blocking writer would stall decode while holding the GPU.
 - [ ] SSM recurrence profiling and long-context/quantized quality checks; per-architecture gaps are in LLM status.
-- [ ] Qwen4-35B-A3B (`qwen4exp`) open items; the evidence is in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) and
+- [ ] Qwen4-35B-A3B (`qwen4exp`) open items: decode is about 103 tokens/s against llama.cpp's 140 on the same two-4090 pod, and prefill 3.2k against 3.9k tokens/s at 2k; the series' exact-knob logits are not byte-identical to the pre-series main (cause not isolated); a turn past the reserved context prefills in full without a log line; the host RAM held after an unload (#1799, open); the evidence is in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) and
   [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md): the llama.cpp comparison re-run on the series head with all four prompts, and the
   Hugging Face comparison (the runbook's `hf-reference`); the `split` and `offload` stages and the CLI and API stages as one gated pod
   run; speed on a split, under expert offload and on consumer cards; first-image latency and VRAM with the lazy tower; the 4090 + 3060
