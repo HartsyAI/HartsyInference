@@ -33,6 +33,8 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
     /// <summary>Validates the architecture and geometry against <paramref name="placement"/>'s degree (weights loaded separately via <see cref="LoadWeights"/>).</summary>
     public TensorParallelTransformer(TransformerConfig cfg, TpPlacement placement)
     {
+        if (cfg.LoopCount > 1)
+            throw new NotSupportedException($"This model runs its layer stack {cfg.LoopCount} times per token; tensor parallelism would run it once.");
         ArgumentNullException.ThrowIfNull(cfg);
         ArgumentNullException.ThrowIfNull(placement);
         ValidateConfig(cfg, placement.Degree);

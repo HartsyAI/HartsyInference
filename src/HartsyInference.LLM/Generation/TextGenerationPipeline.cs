@@ -30,7 +30,7 @@ public sealed class TextGenerationPipeline
     /// <summary><paramref name="template"/> defaults to ChatML when not supplied; <paramref name="placement"/> shards the decoder layers across devices (VRAM pooling), or null keeps the single-backend path byte-identical. Wraps the transformer in a <see cref="GenericTransformerModel"/> that preloads decode weights up front (headroom-guarded): auto-promotion's size floor otherwise leaves the small weights to be re-uploaded on every prefill.</summary>
     public TextGenerationPipeline(GenericTransformer model, ILlmTokenizer tokenizer, IBackend backend,
         IChatTemplate? template = null, LlmPlacement? placement = null)
-        : this(new GenericTransformerModel(model, backend, placement, preloadWeights: true), tokenizer, template)
+        : this(GenerationModels.For(model, backend, placement, preloadWeights: true), tokenizer, template)
     {
     }
 

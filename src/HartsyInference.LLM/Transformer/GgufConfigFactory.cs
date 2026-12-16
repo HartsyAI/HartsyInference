@@ -28,6 +28,9 @@ public static class GgufConfigFactory
         if (arch.Length == 0) throw new ArgumentException("GGUF metadata has no general.architecture.", nameof(metadata));
 
         int layers = RequireUInt(metadata, $"{arch}.block_count");
+        // A checkpoint that runs its layers more than once per token (llama.cpp's nanbeige: num_loops 2) says so here; the count must reach the config so no path runs the stack once.
+        int loopCount = metadata.GetInteger($"{arch}.num_loops", 1);
+        if (loopCount < 1) throw new InvalidDataException($"{arch}.num_loops is {loopCount}; it must be at least 1.");
         // Multi-Token-Prediction: DeepSeek-V3 / GLM-4-MoE / bailingmoe2 store nextn_predict_layers extra trailing
         // layers used only as speculative-draft heads. They are NOT part of the main decode path (running them as
         // normal decoder layers corrupts the output), so exclude them from the layer count. 0 for everything else.
@@ -346,6 +349,8 @@ public static class GgufConfigFactory
         {
             HiddenSize = hidden,
             NumLayers = decoderLayers,
+            LoopCount = loopCount,
+            SkipLoopFinalNorm = loopCount > 1 && metadata.GetBool($"{arch}.skip_loop_final_norm"),
             NumHeads = heads,
             NumKvHeads = kvHeads,
             HeadDim = headDim,

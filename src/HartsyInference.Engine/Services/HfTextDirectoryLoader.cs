@@ -97,6 +97,9 @@ internal static class HfTextDirectoryLoader
     internal static bool IsQwen4(HfCheckpointInfo info) => string.Equals(info.ModelType, Qwen4TextModel.ModelType, StringComparison.Ordinal);
 
     /// <summary>Whether <paramref name="info"/> is an Ergo checkpoint (Amazon's native layout, MXFP4 or BF16).</summary>
+    /// <summary>Whether <paramref name="info"/> is a Nanbeige checkpoint (a Llama-shaped stack that runs more than once per token).</summary>
+    internal static bool IsNanbeige(HfCheckpointInfo info) => string.Equals(info.ModelType, NanbeigeHfConfigReader.ModelType, StringComparison.Ordinal);
+
     internal static bool IsErgo(HfCheckpointInfo info) => string.Equals(info.ModelType, ErgoModelType, StringComparison.Ordinal);
 
     /// <summary>Whether <paramref name="info"/> is a Kimi K3.1 checkpoint. Its backend follows the requested device rather than the CPU.</summary>
@@ -189,7 +192,9 @@ internal static class HfTextDirectoryLoader
         bool miniMax = string.Equals(info.ModelType, MiniMaxM3HfConfigReader.ModelType, StringComparison.Ordinal);
         bool ergo = IsErgo(info);
         if (ergo) RequireErgoRunnable(info);
-        if (!stateful && !miniMax && !ergo && !IsHostReferenceFamily(info))
+        bool nanbeige = IsNanbeige(info);
+        if (nanbeige) RequireNanbeigeRunnable(info);
+        if (!stateful && !miniMax && !ergo && !nanbeige && !IsHostReferenceFamily(info))
         {
             throw new HartsyInferenceException(
                 $"'{info.Root}' is a Hugging Face checkpoint with model_type '{info.ModelType}', which the Text path cannot load; "
@@ -210,6 +215,49 @@ internal static class HfTextDirectoryLoader
         // Kimi K3.1 and Qwen4 may carry tiktoken.model instead; their RequireRunnable checks have already looked for their tokenizer.
         if (!IsKimiK31(info) && !IsQwen4(info) && !File.Exists(Path.Combine(info.Root, "tokenizer.json")))
             throw new HartsyInferenceException($"'{info.Root}' has no tokenizer.json, which the Text path needs to build its prompt.");
+    }
+
+    /// <summary>Refuses a Nanbeige directory whose config the engine does not implement, that has no weights, or that has no chat template in <c>tokenizer_config.json</c>.</summary>
+    private static void RequireNanbeigeRunnable(HfCheckpointInfo info)
+    {
+        using (System.Text.Json.JsonDocument config = System.Text.Json.JsonDocument.Parse(File.ReadAllText(info.ConfigPath)))
+            NanbeigeHfConfigReader.FromHuggingFace(config.RootElement);
+        if (!Directory.EnumerateFiles(info.Root, "*.safetensors").Any())
+            throw new HartsyInferenceException($"'{info.Root}' has no *.safetensors file, which the nanbeige Text path needs.");
+        if (NanbeigeChatTemplate(info.Root) is null)
+            throw new HartsyInferenceException($"'{info.Root}' has no chat_template in tokenizer_config.json, which the nanbeige Text path needs.");
+    }
+
+    /// <summary>The <c>chat_template</c> string of the directory's <c>tokenizer_config.json</c>, or null when there is none.</summary>
+    private static string? NanbeigeChatTemplate(string root)
+    {
+        string path = Path.Combine(root, "tokenizer_config.json");
+        if (!File.Exists(path)) return null;
+        using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+        return doc.RootElement.TryGetProperty("chat_template", out System.Text.Json.JsonElement t) && t.ValueKind == System.Text.Json.JsonValueKind.String ? t.GetString() : null;
+    }
+
+    /// <summary>Loads a Nanbeige directory's looped decoder, tokenizer and chat template as the model object the transformer slot serves. BF16 matrices stay BF16 on a backend that reads them and are widened for the CPU.</summary>
+    internal static GgufLanguageModel LoadNanbeige(HfCheckpointInfo info, bool widenToF32)
+    {
+        NanbeigeHfLoader loader = NanbeigeHfLoader.Load(info.Root, widenToF32);
+        GenericTransformer? transformer = null;
+        try
+        {
+            transformer = new GenericTransformer(loader.Config);
+            transformer.LoadWeights(loader.Weights, "model");
+            (string? bos, string? eos) = HfChatAssets.SpecialTokenLiterals(info.Root);
+            ILlmTokenizer tokenizer = HfChatAssets.LoadTokenizer(info.Root, [], bos, eos);
+            // llama.cpp's GGUF path and transformers' add_bos_token both put exactly one BOS in front of a prompt; the template renders its own leading literal.
+            IChatTemplate template = new JinjaChatTemplate(NanbeigeChatTemplate(info.Root)!, prependBos: true, hfWhitespace: true);
+            return GgufLanguageModel.FromWeights(loader.Config, transformer, tokenizer, template, loader);
+        }
+        catch
+        {
+            transformer?.Dispose();
+            loader.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Refuses an Ergo directory the Text path cannot run for a reason visible without reading a weight: a config the engine does not implement (a layout refused by name), no shard index, or

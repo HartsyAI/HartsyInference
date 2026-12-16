@@ -629,6 +629,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         if (!EngineKnobs.ContinuousBatching.Value) return null;
         TransformerConfig cfg = model.Config;
+        // A looped stack needs a pool sized for every visit, and its decode is not batched: it runs on the sequential pipeline.
+        if (cfg.LoopCount > 1) return null;
         int[] headDimPerLayer = new int[cfg.NumLayers];
         for (int i = 0; i < cfg.NumLayers; i++) headDimPerLayer[i] = cfg.HeadDimFor(i);
         EngineOptions options = _engine.Options;
@@ -1373,6 +1375,11 @@ public sealed partial class TextService : ITextService, IDisposable
             LoadErgoDirectory(slot, ergoPlan, checkpoint, path);
             return;
         }
+        if (HfTextDirectoryLoader.IsNanbeige(checkpoint))
+        {
+            LoadNanbeigeDirectory(slot, deviceKey, checkpoint, path);
+            return;
+        }
         if (HfTextDirectoryLoader.IsStatefulFamily(checkpoint))
         {
             LoadStatefulDirectory(slot, deviceKey, checkpoint, path);
@@ -1904,6 +1911,35 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.PreloadRedundantWeightSplitsApplied = null;
         slot.LoadedPath = path;
         Logs.Info($"[TextService] Loaded MiniMax-M3 '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU backend.");
+    }
+
+    /// <summary>Loads a Nanbeige directory on one device as a looped-stack transformer. It decodes through the sequential pipeline only (a looped stack has no batched or graph decode), so the slot has no scheduler.</summary>
+    private void LoadNanbeigeDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
+    {
+        if (slot.ExtraStageBackends is not null)
+            DisposeStageBackends(slot);
+        if (ResolveShardDevices(deviceKey).Length >= 2)
+            throw new NotSupportedException("Nanbeige runs its layer stack more than once per token and has no split placement: load it on one device.");
+        IBackend backend = slot.Backend ??= CreateBackendFor(deviceKey);
+        GgufLanguageModel model = HfTextDirectoryLoader.LoadNanbeige(checkpoint, widenToF32: backend.Device.IsCpu);
+        try
+        {
+            backend.PreloadWeightGroups(model.Transformer.EnumerateWeightGroups(includeRedundantSplits: false));
+            slot.Pipeline = new TextGenerationPipeline(model.Transformer, model.Tokenizer, backend, model.Template);
+        }
+        catch
+        {
+            model.Dispose();
+            throw;
+        }
+        slot.Model = model;
+        slot.Scheduler = null;
+        slot.PlannedPlacement = null;
+        slot.PlacementRequested = null;
+        slot.CacheWeightCastsApplied = null;
+        slot.PreloadRedundantWeightSplitsApplied = false;
+        slot.LoadedPath = path;
+        Logs.Info($"[TextService] Loaded Nanbeige '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' ({model.Transformer.Config.LoopCount} loops) on {deviceKey}.");
     }
 
     /// <summary>Loads a stateful-family directory (LFM3, Spark-X) into the slot's SSM-style model, which carries its own state and KV cache, on the requested device.</summary>
