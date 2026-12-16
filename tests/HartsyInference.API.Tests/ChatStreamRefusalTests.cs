@@ -16,7 +16,8 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HartsyInference.API.Tests;
 
-/// <summary>A refusal on <c>/v1/chat/completions</c> answers the same way streamed as not: the status and body of the non-streamed route when the engine refuses
+/// <summary>A refusal on <c>/v1/chat/completions</c> answers the same way streamed as not: the status and body of the non-streamed route
+/// when the engine refuses
 /// before it generates, an error frame without a finish reason when it fails after, or after the stream committed at its deadline.</summary>
 public sealed class ChatStreamRefusalTests : IAsyncLifetime
 {
@@ -123,7 +124,8 @@ public sealed class ChatStreamRefusalTests : IAsyncLifetime
         return _http.PostAsync("/v1/chat/completions", body);
     }
 
-    private static JsonElement Json(string frame) => JsonDocument.Parse(frame.StartsWith("data: ", StringComparison.Ordinal) ? frame[6..] : frame).RootElement;
+    private static JsonElement Json(string frame) => JsonDocument.Parse(frame.StartsWith("data: ",
+        StringComparison.Ordinal) ? frame[6..] : frame).RootElement;
 
     private static Exception Make(string name) => name switch
     {
@@ -137,7 +139,8 @@ public sealed class ChatStreamRefusalTests : IAsyncLifetime
         _ => new InvalidOperationException("refused by name"),
     };
 
-    /// <summary>A text service that fails the way the engine does, through the real stream pump, so the streamed and non-streamed routes see one exception.</summary>
+    /// <summary>A text service that fails the way the engine does, through the real stream pump, so the streamed and non-streamed routes
+    /// see one exception.</summary>
     private sealed class ScriptedText : ITextService
     {
         public Exception? Fail { get; set; }

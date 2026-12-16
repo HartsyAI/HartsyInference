@@ -71,7 +71,8 @@ public sealed class Qwen4PrefixReuseTests
         const int ReplyLimit = 8;
         Random random = new(3);
         int[] turn1 = RandomIds(random, 1000, model.VocabSize);
-        Assert.True(model.Trunk.ContextFor(turn1.Length, ReplyLimit) > model.Trunk.ReservedContextTokens, "turn 1 fits the reserve; the case is not exercised");
+        Assert.True(model.Trunk.ContextFor(turn1.Length, ReplyLimit) > model.Trunk.ReservedContextTokens,
+            "turn 1 fits the reserve; the case is not exercised");
         Assert.Equal(0, model.ReusePrefix(turn1, ReplyLimit, "conversation"));
         List<int> held = [.. turn1, .. Generate(model, cpu, model.ForwardLastLogits(cpu, turn1), ReplyLimit)];
         int[] turn2 = [.. held, .. RandomIds(random, 30, model.VocabSize)];
@@ -155,7 +156,8 @@ public sealed class Qwen4PrefixReuseTests
 
     private static Qwen4SsmModel LoadPleGguf(IBackend backend, int reserve)
     {
-        int vocab = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_ple", "model", "config.json"))).VocabSize;
+        int vocab = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_ple", "model",
+            "config.json"))).VocabSize;
         return Qwen4SsmModel.Load(Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_gguf", "tiny_ple_qwen4exp_f32.gguf"), backend,
             new Qwen4LoadOptions { ReservedContextTokens = reserve }, vocab);
     }
@@ -177,7 +179,8 @@ public sealed class Qwen4PrefixReuseTests
         return fed;
     }
 
-    /// <summary>The indexer went live during the reply: its waiting rows are gone, so the state cannot go back to the mark and is left as it was.</summary>
+    /// <summary>The indexer went live during the reply: its waiting rows are gone, so the state cannot go back to the mark and is left as
+    /// it was.</summary>
     [Fact]
     public void Cpu_AnIndexerThatWentLiveAfterTheMark_RefusesToGoBack()
     {

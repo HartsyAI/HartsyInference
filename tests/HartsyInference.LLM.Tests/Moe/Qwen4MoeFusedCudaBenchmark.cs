@@ -102,8 +102,10 @@ public sealed class Qwen4MoeFusedCudaBenchmark(ITestOutputHelper output)
                     + 3 * Tensor.ComputeByteSize(new TensorShape(SharedInter, Hidden), DType.Q8_0);
                 fusedUs.Sort();
                 denseUs.Sort();
-                output.WriteLine($"fused {gateUp}/{down}: min {fusedUs[0]:F1} median {fusedUs[3]:F1} us per call ({bytes / fusedUs[0] / 1e3:F0} GB/s at the min); "
-                    + $"dense GEMVs of the same bytes: min {denseUs[0]:F1} median {denseUs[3]:F1} us ({bytes / denseUs[0] / 1e3:F0} GB/s); {bytes / 1e6:F2} MB");
+                output.WriteLine($"fused {gateUp}/{down}: min {fusedUs[0]:F1} median {fusedUs[3]:F1} us per call " +
+                    $"({bytes / fusedUs[0] / 1e3:F0} GB/s at the min); "
+                    + $"dense GEMVs of the same bytes: min {denseUs[0]:F1} median {denseUs[3]:F1} us ({bytes / denseUs[0] / 1e3:F0} GB/s); " +
+                        $"{bytes / 1e6:F2} MB");
             }
             finally
             {
@@ -139,7 +141,8 @@ public sealed class Qwen4MoeFusedCudaBenchmark(ITestOutputHelper output)
         float[] values = new float[(long)rows * cols];
         for (int i = 0; i < values.Length; i++) values[i] = (float)(rng.NextDouble() * 2 - 1) / MathF.Sqrt(cols);
         Tensor t = new(new TensorShape(rows, cols), type);
-        fixed (float* src = values) HartsyInference.ModelAssets.Gguf.Codecs.GgufCodecRegistry.Get(type).QuantizeFromF32(src, (byte*)t.DataPointer, values.Length);
+        fixed (float* src = values) HartsyInference.ModelAssets.Gguf.Codecs.GgufCodecRegistry.Get(type).QuantizeFromF32(src,
+            (byte*)t.DataPointer, values.Length);
         return t;
     }
 

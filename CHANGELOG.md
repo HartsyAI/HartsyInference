@@ -3,6 +3,14 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.480
+
+- FLUX.3 Klein (distilled and Base; FLUX Kommunity License: non-commercial, with limited commercial use of outputs) runs text-to-image and edits with reference images (one and two were run; the upsampler reads up to ten) through `hartsy image -m flux3` / `-m flux3-klein-base`, in int8 and BF16, on an RTX 3060 and an RTX 4090; `--prompt-upsampler default` first rewrites a short prompt with BFL's caption model (`hartsy pull flux3-klein-upsampler`). An edit with one reference on a GPU keeps its reference, and a held pipeline keeps its activations when an idle one is released.
+
+## alpha.479
+
+- Ideogram 4.6 dev (gated weights, Ideogram 4.6 Non-Commercial licence: serving the model to others needs an agreement with Ideogram) runs text-to-image and editing with reference images through `hartsy image -m ideogram4.6-dev` (`--reference-image`, optional `--magic-prompt`), with 512x512 edits that match Ideogram's own code at 45 to 49 dB; a 1024x1024 image takes about 15 s on an RTX 4090 once the files are in memory, and it streams on a 12 GB card.
+
 ## alpha.478
 
 - Qwen4-35B-A3B (`qwen4exp`) prefills, decodes and continues conversations faster. Prompt processing is 2.2 to 2.5 times faster (8,192 tokens: 7.3 s to 3.0 s on an RTX A6000): the MoE experts are read straight from the quantized stacks, and the Gated DeltaNet scan, the n-gram layer and the gated reads run on the device for many rows. Past the 2,048-token selection budget, the prefill attention takes 16 rows at a time against their shared pages, another 8 to 10 percent at 8k and 32k tokens. Decode through the API server on an A40 goes from 53 to 70 tokens a second at a 448-token prompt and from 59 to 61 at 6,500 tokens: step graphs are on by default (`numerics.qwen4StepGraph=false` turns them off), and the n-gram layer, lm_head and the grouped Q8_0 projections run on the device. A follow-up turn keeps the conversation's state and prefills only its new tokens, and the same prompt sent again goes back to a mark 16 tokens before its end (time to first token on a 6,500-token conversation on an A40: 2.0 s to 0.08 s); `vram.textPrefixReuse=false` turns that off.

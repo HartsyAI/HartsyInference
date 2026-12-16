@@ -5,7 +5,9 @@ using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
+using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Video.Pipelines;
 using Xunit;
 
@@ -115,6 +117,60 @@ public sealed class BerniniRecipeTests
         Assert.Equal(files, ModelCatalog.Find(id)!.Assets.Count());
         Assert.IsType<BerniniRecipe>(VideoRecipeRegistry.Resolve(id));
     }
+
+    [Theory]
+    [InlineData(0, 24)]
+    [InlineData(-1, 24)]
+    [InlineData(10, 0)]
+    [InlineData(10, double.NaN)]
+    public void ASourceWithoutFramesIsRefusedByName(int totalFrames, double fps) =>
+        Assert.Contains("no frames", Assert.Throws<ArgumentException>(() => BerniniRequestRules.SampleFrames(totalFrames, fps, 16, 81)).Message,
+            StringComparison.Ordinal);
+
+    [Fact]
+    public void OneExpertOfThePairIsRefusedAlone()
+    {
+        int pair = WanVideoConfig.T2V_A14B.InnerDim, small = WanVideoConfig.T2V_1_3B.InnerDim;
+        InvalidOperationException refusal = Assert.Throws<InvalidOperationException>(() => BerniniRequestRules.RequireBothExperts(pair, "high.safetensors", null));
+        Assert.Contains("high.safetensors", refusal.Message, StringComparison.Ordinal);
+        Assert.Contains("low-noise", refusal.Message, StringComparison.Ordinal);
+        BerniniRequestRules.RequireBothExperts(pair, "high.safetensors", "low.safetensors");
+        BerniniRequestRules.RequireBothExperts(small, "small.safetensors", null);
+    }
+
+    [Theory]
+    [InlineData("bernini_low", true, true)]
+    [InlineData(null, true, false)]
+    [InlineData(null, false, true)]
+    [InlineData("bernini_low", false, false)]
+    public void ALowNoiseFileMustBelongToItsPair(string? modelType, bool inContext, bool fits)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"wan-low-{Guid.NewGuid():N}.safetensors");
+        using Tensor patch = new(new TensorShape([4L, 16, 1, 2, 2]), DType.F32);
+        SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { ["patch_embedding.weight"] = patch },
+            modelType is null ? null : new Dictionary<string, string> { ["model_type"] = modelType });
+        try
+        {
+            Exception? refusal = Record.Exception(() => WanVideoRecipe.RequireFittingExpert(path, inContext));
+            if (fits) Assert.Null(refusal);
+            else Assert.Contains(path, Assert.IsType<NotSupportedException>(refusal).Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void AnEmptyNegativePromptBecomesTheModelsDefault(string? negative) =>
+        Assert.Equal(WanVideoRecipe.DefaultNegativePrompt, BerniniRequestRules.NegativePrompt(new VideoRequest { Prompt = "p", NegativePrompt = negative }));
+
+    [Fact]
+    public void AGivenNegativePromptIsKept() =>
+        Assert.Equal("blurry", BerniniRequestRules.NegativePrompt(new VideoRequest { Prompt = "p", NegativePrompt = "blurry" }));
 
     private static VideoRequest Request(int videos, int images, bool initImage) => new()
     {

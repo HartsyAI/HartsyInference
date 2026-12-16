@@ -539,7 +539,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <see cref="ArgumentException"/>: the request is valid and the backend cannot serve it, so the API answers 501. It applies whether or not the request would be admitted solo,
     /// because the backend is the reason, not the load. The greedy and no-JSON conditions mirror <see cref="AdmitAndPrefill"/>'s graph eligibility, the only sampling this graph serves.</summary>
     private NotSupportedException? GraphRefusal(GenerationRequest request) =>
-        (request.GraphDecode ?? EngineKnobs.GraphDecode.Value) && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
+        (request.GraphDecode ?? EngineKnobs.GraphDecode.Value) && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint &&
+            !request.Sampling.HasHostPenalty
             && _graphModel?.GraphDecodeRefusal(_backend) is { } reason
             ? new NotSupportedException(reason) : null;
 
@@ -574,10 +575,12 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         }
     }
 
-    /// <summary>True once graph admission is off for this scheduler's model: out of memory, or the capture budget ran out. Until then a refused capture only makes its own request decode eagerly.</summary>
+    /// <summary>True once graph admission is off for this scheduler's model: out of memory, or the capture budget ran out. Until then a
+    /// refused capture only makes its own request decode eagerly.</summary>
     private bool _graphCaptureUnavailable;
 
-    /// <summary>Counts failed captures for this model; once it is exhausted graph admission stops, so a capture that keeps failing is not retried by every request.</summary>
+    /// <summary>Counts failed captures for this model; once it is exhausted graph admission stops, so a capture that keeps failing is not
+    /// retried by every request.</summary>
     private readonly StepGraphFailureBudget _captureBudget = new();
 
     private ActiveSeq AdmitAndPrefill(PendingRequest pending, bool solo)
@@ -598,7 +601,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         // FixedKvCache instead of drawing from the shared pool — see DynamicBatchScheduler's class doc and
         // ActiveSeq's GraphSession field doc for why this is safe and why it's a one-way admission decision
         // (never converted later).
-        bool graphEligible = solo && !_graphCaptureUnavailable && req.Sampling.Greedy && !req.Sampling.HasJsonConstraint && !req.Sampling.HasHostPenalty
+        bool graphEligible = solo && !_graphCaptureUnavailable && req.Sampling.Greedy && !req.Sampling.HasJsonConstraint &&
+            !req.Sampling.HasHostPenalty
             && (req.GraphDecode ?? EngineKnobs.GraphDecode.Value)
             && _graphModel is not null
             && (TestForceSupportsGraphDecode ?? _graphModel.SupportsGraphDecode(_backend));
@@ -653,7 +657,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     // A refused or invalidated capture is not this request's failure: a legacy-stream copy on another thread
                     // in the same context can invalidate it. The sequence decodes eagerly, as TextGenerationPipeline does, and
                     // the budget turns graph admission off once the failures repeat.
-                    Logs.Warning($"DynamicBatchScheduler: CUDA-graph capture failed for a solo-eligible sequence ({captureEx.Message}); this request decodes eagerly.");
+                    Logs.Warning($"DynamicBatchScheduler: CUDA-graph capture failed for a solo-eligible sequence ({captureEx.Message}); " +
+                        $"this request decodes eagerly.");
                     if (StepGraphCapture.RecordFailure(_captureBudget, "DynamicBatchScheduler")) _graphCaptureUnavailable = true;
                 }
             }

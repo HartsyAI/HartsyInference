@@ -3,10 +3,14 @@ using HartsyInference.LLM.OutputParsing;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>Cuts a reply's content at the first stop string. It sits between the reply parser and the chunk translator: content deltas pass through it, holding back only
-/// the tail that could still grow into a stop string, so no part of one is ever emitted. Reasoning and tool-call events pass through untouched, and are never searched.</summary>
-/// <remarks>llama.cpp's server searches the whole decoded text, reasoning and tool-call markup included; here only the answer is searched, since a stop string inside a think
-/// block would otherwise end the reply before it began. A stop string spread over several deltas, or over a multi-byte character the parser held back, is found because the
+/// <summary>Cuts a reply's content at the first stop string. It sits between the reply parser and the chunk translator: content deltas
+/// pass through it, holding back only
+/// the tail that could still grow into a stop string, so no part of one is ever emitted. Reasoning and tool-call events pass through
+/// untouched, and are never searched.</summary>
+/// <remarks>llama.cpp's server searches the whole decoded text, reasoning and tool-call markup included; here only the answer is
+/// searched, since a stop string inside a think
+/// block would otherwise end the reply before it began. A stop string spread over several deltas, or over a multi-byte character the
+/// parser held back, is found because the
 /// match runs on the joined text, not on the deltas. The earliest-starting match wins when several stop strings complete in one delta.</remarks>
 internal sealed class StopSequenceGate
 {
