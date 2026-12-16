@@ -57,9 +57,9 @@ internal static class MusicRequestValidator
     /// <summary>Refuses an input the family never reads and a silent result would hide (a source clip, a video, a LoRA), and
     /// returns the names of the other unread inputs the caller set. A recipe that declares no <see cref="MusicInputs"/> passes everything.</summary>
     /// <exception cref="NotSupportedException">The request sets an input the family cannot honour.</exception>
-    internal static IReadOnlyList<string> CheckInputs(string modelId, IMusicRecipe recipe, MusicRequest request)
+    internal static IReadOnlyList<string> CheckInputs(string modelId, MusicConstraints constraints, MusicRequest request)
     {
-        if (recipe.Constraints.Inputs is not MusicInputs read)
+        if (constraints.Inputs is not MusicInputs read)
         {
             return [];
         }
@@ -71,22 +71,22 @@ internal static class MusicRequestValidator
             {
                 continue;
             }
-            (rule.Refuse ? refused : ignored).Add(rule.Name);
+            (rule.Refuse || (constraints.Refused & rule.Input) != 0 ? refused : ignored).Add(rule.Name);
         }
         if (refused.Count > 0)
         {
             throw new NotSupportedException(
                 $"The '{modelId}' music family does not read {string.Join(", ", refused)}. Drop {(refused.Count == 1 ? "it" : "them")}"
-                + $"{FamiliesHint(Rules.Where(r => refused.Contains(r.Name)).Select(r => r.Input))}.");
+                + $"{FamiliesHint(modelId, Rules.Where(r => refused.Contains(r.Name)).Select(r => r.Input))}.");
         }
         return ignored;
     }
 
     /// <summary>Refuses a score or budget request on a family that plans no score.</summary>
     /// <exception cref="NotSupportedException">The family declares inputs and has no score planning.</exception>
-    internal static void RequireScorePlanning(string modelId, IMusicRecipe recipe, string what)
+    internal static void RequireScorePlanning(string modelId, MusicConstraints constraints, string what)
     {
-        if (recipe.Constraints.Inputs is MusicInputs read && !read.HasFlag(MusicInputs.ScorePlanning))
+        if (constraints.Inputs is MusicInputs read && !read.HasFlag(MusicInputs.ScorePlanning))
         {
             throw new NotSupportedException($"The '{modelId}' music family plans no score, so it cannot {what}.");
         }
@@ -96,21 +96,31 @@ internal static class MusicRequestValidator
     /// <exception cref="ArgumentOutOfRangeException">The duration is above <see cref="MusicConstraints.MaxDurationSeconds"/>.</exception>
     internal static void CheckDuration(string modelId, MusicConstraints constraints, MusicRequest request)
     {
+        // A cover or a repaint takes its length from the source clip and never reads Duration.
+        if (Present(request.Cover) || Present(request.Repaint))
+        {
+            return;
+        }
         if (request.Duration is double seconds && constraints.MaxDurationSeconds is double max && seconds > max)
         {
             throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), seconds,
-                $"The '{modelId}' music family renders at most {max.ToString("0.###", CultureInfo.InvariantCulture)} s; "
+                $"The '{modelId}' music family renders at most {Shown(max)} s; "
                 + $"{seconds.ToString("0.###", CultureInfo.InvariantCulture)} s was requested. Lower the duration.");
         }
     }
 
-    private static string FamiliesHint(IEnumerable<MusicInputs> inputs)
+    /// <summary>The limit as the message prints it: rounded DOWN at the shown precision, so the printed number is itself accepted.</summary>
+    internal static string Shown(double limit) =>
+        (Math.Floor((decimal)limit * 1000m) / 1000m).ToString("0.###", CultureInfo.InvariantCulture);
+
+    private static string FamiliesHint(string modelId, IEnumerable<MusicInputs> inputs)
     {
         MusicInputs wanted = inputs.Aggregate(MusicInputs.None, (all, input) => all | input);
         List<string> families = [];
         foreach (string name in MusicRecipeRegistry.RegisteredNames)
         {
-            if (MusicRecipeRegistry.Resolve(name) is { Constraints.Inputs: MusicInputs read } recipe && (read & wanted) != 0)
+            if (MusicRecipeRegistry.Resolve(name) is { Constraints.Inputs: MusicInputs read } recipe
+                && !recipe.Matches(modelId) && (read & wanted) != 0)
             {
                 families.Add(recipe.Name);
             }

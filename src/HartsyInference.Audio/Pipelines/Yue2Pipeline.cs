@@ -312,7 +312,7 @@ public sealed class Yue2Pipeline : IDisposable
 
         // Tiled, as the release decodes by default: exact cores, so the samples are identical to a whole-song
         // decode, but the decoder's activations are bounded by a tile instead of growing with the song.
-        using Tensor audio = _vae.DecodeTiled(backend, input, cancel: cancel);
+        using Tensor audio = _vae.DecodeTiled(backend, input, OobleckVae.DefaultCoreFrames, OobleckVae.DefaultHaloFrames, cancel);
         int samples = (int)audio.Shape[audio.Shape.Rank - 1];
         ReadOnlySpan<float> decoded = audio.AsReadOnlySpan<float>();
         float[] left = new float[samples], right = new float[samples];

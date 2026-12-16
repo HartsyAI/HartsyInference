@@ -99,11 +99,17 @@ public sealed class Yue2ArLm : IDisposable
 
     /// <summary>Runs <paramref name="tokenIds"/> through the stack and writes the final position's logits over the
     /// full vocabulary into <paramref name="logits"/>. <paramref name="posStart"/> is the cache length before this
-    /// call. <paramref name="cancel"/> is checked between layers, so pass it for a prefill and leave it off a one-token step.</summary>
+    /// call. The overload with a cancel token checks it between layers: pass it for a prefill, leave it off a one-token step.</summary>
     /// <remarks>The caller supplies the buffer because a song is up to 9,000 decode steps and the vocabulary is
     /// 184,704 wide — returning a fresh array per token would churn gigabytes through the GC.</remarks>
     public void Forward(IBackend backend, ReadOnlySpan<int> tokenIds, int posStart, IKvCache cache, Span<float> logits,
-        Yue2Phase phase, CancellationToken cancel = default)
+        Yue2Phase phase)
+        => Forward(backend, tokenIds, posStart, cache, logits, phase, CancellationToken.None);
+
+    /// <inheritdoc cref="Forward(IBackend, ReadOnlySpan{int}, int, IKvCache, Span{float}, Yue2Phase)"/>
+    /// <param name="cancel">Checked between layers.</param>
+    public void Forward(IBackend backend, ReadOnlySpan<int> tokenIds, int posStart, IKvCache cache, Span<float> logits,
+        Yue2Phase phase, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(cache);

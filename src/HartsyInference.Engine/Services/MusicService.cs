@@ -36,31 +36,11 @@ public sealed class MusicService : IMusicService
     /// <inheritdoc/>
     public Task<AudioResult> GenerateAsync(ModelSpec spec, MusicRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
-        if (!HasPromptOrConditioning(spec, request))
-        {
-            throw new ArgumentException("No prompt, genre, video or reference audio supplied to generate music.", nameof(request));
-        }
-        // SwarmUI's 2026-09-01 prompt-parser update now resolves <weight[N]:text>/<alternate:...>/<fromto[N]:...>
-        // as literal tags in the final prompt text handed to every backend, in place of the Comfy-native
-        // (word:1.5)/[a|b]/[a:b:N] syntax it used to emit. Flatten them here — MusicService has no existing
-        // defaults/resolution layer to hook this into, so this is the request's one normalization point before
-        // any model reads it. All three prose fields need it: for ACE-Step/YuE/HeartMuLa/MiniMax Music 3, Genre
-        // is itself a free-text style/caption prompt (not an enum), Prompt carries lyrics, and LmNegativePrompt
-        // is ACE-Step's LM planner negative prompt. No music model reaches a per-token CLIP conditioning
-        // sequence, so this is purely a tag-leak cleanup, not real weighting (same as video).
-        request = request with
-        {
-            Prompt = PromptTagFlattening.Flatten(request.Prompt, weightsAsParens: false),
-            Genre = PromptTagFlattening.Flatten(request.Genre, weightsAsParens: false),
-            LmNegativePrompt = PromptTagFlattening.Flatten(request.LmNegativePrompt, weightsAsParens: false),
-        };
-        AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        IMusicRecipe recipe = ResolveRecipe(selector);
-        ValidateEditingModes(request);
-        IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, recipe, request);
+        CheckedRequest checkedRequest = Check(spec, request, scoreWhat: null);
+        AudioModelSelector selector = checkedRequest.Selector;
+        IReadOnlyList<string> ignored = checkedRequest.Ignored;
+        request = checkedRequest.Request;
         LogIgnored(selector.Id, ignored);
-        request = WithRecipeDefaults(selector, recipe, request);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
@@ -91,6 +71,49 @@ public sealed class MusicService : IMusicService
             };
         }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
+
+    /// <inheritdoc/>
+    public void Validate(ModelSpec spec, MusicRequest request, bool scoreOnly = false)
+        => Check(spec, request, scoreOnly ? "plan a score" : null);
+
+    /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>
+    private readonly record struct CheckedRequest(AudioModelSelector Selector, MusicRequest Request, IReadOnlyList<string> Ignored);
+
+    /// <summary>The one request check behind <see cref="Validate"/>, <see cref="GenerateAsync"/>, <see cref="PlanScoreAsync"/> and <see cref="BudgetAsync"/>: it resolves the
+    /// family, its limits and inputs, and the defaults, and opens no backend, loads nothing and logs nothing. <paramref name="scoreWhat"/> is set for a score pass, which a family with no score planning refuses.</summary>
+    private static CheckedRequest Check(ModelSpec spec, MusicRequest request, string? scoreWhat)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (scoreWhat is null && !HasPromptOrConditioning(spec, request))
+        {
+            throw new ArgumentException("No prompt, genre, video or reference audio supplied to generate music.", nameof(request));
+        }
+        // SwarmUI's prompt-parser resolves <weight[N]:text>/<alternate:...>/<fromto[N]:...> as literal tags in the final prompt text;
+        // no music model reads a per-token weight, so this is a tag-leak cleanup, the request's one normalization point.
+        request = request with
+        {
+            Prompt = PromptTagFlattening.Flatten(request.Prompt, weightsAsParens: false),
+            Genre = PromptTagFlattening.Flatten(request.Genre, weightsAsParens: false),
+            LmNegativePrompt = PromptTagFlattening.Flatten(request.LmNegativePrompt, weightsAsParens: false),
+        };
+        AudioModelSelector selector = AudioModelSelector.Parse(spec);
+        IMusicRecipe recipe = ResolveRecipe(selector);
+        MusicConstraints constraints = ConstraintsOf(selector, recipe);
+        if (scoreWhat is not null)
+        {
+            MusicRequestValidator.RequireScorePlanning(selector.Id, constraints, scoreWhat);
+        }
+        ValidateEditingModes(request);
+        IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
+        request = WithRecipeDefaults(selector, recipe, constraints, request);
+        return new CheckedRequest(selector, request, ignored);
+    }
+
+    /// <summary>The limits and inputs the request runs under. A catalog variant is trusted by name; a placed file is asked what it is, from its header alone, because its name says nothing.</summary>
+    private static MusicConstraints ConstraintsOf(AudioModelSelector selector, IMusicRecipe recipe) =>
+        selector.LocalPath is null ? recipe.ConstraintsFor(selector.Variant)
+        : recipe.VariantOf(selector.LocalPath) is { } placed ? recipe.ConstraintsFor(placed)
+        : recipe.Constraints;
 
     /// <summary>The result notes: the three facts every run has, the settings the family did not read, then the model's own notes, which never shadow either.</summary>
     internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored)
@@ -127,19 +150,11 @@ public sealed class MusicService : IMusicService
     private Task<ScorePlanResult> RunSymbolicAsync(ModelSpec spec, MusicRequest request, string what,
         Func<IMusicRunner, IBackend, MusicRequest, CancellationToken, ScorePlanResult?> run, CancellationToken cancel)
     {
-        ArgumentNullException.ThrowIfNull(request);
-        request = request with
-        {
-            Prompt = PromptTagFlattening.Flatten(request.Prompt, weightsAsParens: false),
-            Genre = PromptTagFlattening.Flatten(request.Genre, weightsAsParens: false),
-        };
-        AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        IMusicRecipe recipe = ResolveRecipe(selector);
-        MusicRequestValidator.RequireScorePlanning(selector.Id, recipe, what);
-        ValidateEditingModes(request);
-        IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, recipe, request);
+        CheckedRequest checkedRequest = Check(spec, request, what);
+        AudioModelSelector selector = checkedRequest.Selector;
+        IReadOnlyList<string> ignored = checkedRequest.Ignored;
+        request = checkedRequest.Request;
         LogIgnored(selector.Id, ignored);
-        request = WithRecipeDefaults(selector, recipe, request);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
@@ -200,13 +215,12 @@ public sealed class MusicService : IMusicService
 
     /// <summary>Fills the request's unset fields from the family's recipe. A placed checkpoint's variant is not trusted for
     /// its defaults: the loader reads the checkpoint, because ACE-Step's v1 and 1.5 pipelines take different values.</summary>
-    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, IMusicRecipe recipe, MusicRequest request)
+    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, IMusicRecipe recipe, MusicConstraints constraints, MusicRequest request)
     {
         MusicDefaults defaults = selector.LocalPath is null ? recipe.DefaultsFor(selector.Variant) : recipe.Defaults;
         MusicRequest resolved = defaults.Apply(request);
         RejectInvalidTunables(resolved);
-        MusicRequestValidator.CheckDuration(selector.Id,
-            selector.LocalPath is null ? recipe.ConstraintsFor(selector.Variant) : recipe.Constraints, resolved);
+        MusicRequestValidator.CheckDuration(selector.Id, constraints, resolved);
         recipe.ValidateRequest(resolved);
         return resolved;
     }

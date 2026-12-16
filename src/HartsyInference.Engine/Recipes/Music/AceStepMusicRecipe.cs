@@ -38,14 +38,23 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
         LmTopP = 0.9,
     };
 
-    /// <inheritdoc/>
+    /// <remarks>The 1.5 pipeline. It has no ERG stage: its loader throws on the ERG toggles, so they are refused by name.</remarks>
     public MusicConstraints Constraints { get; } = new MusicConstraints
     {
         MaxDurationSeconds = 600,
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Shift | MusicInputs.Solver
-            | MusicInputs.GuidanceType | MusicInputs.Erg | MusicInputs.CfgInterval | MusicInputs.Metas
-            | MusicInputs.VocalLanguage | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint
-            | MusicInputs.Cover,
+            | MusicInputs.GuidanceType | MusicInputs.CfgInterval | MusicInputs.Metas | MusicInputs.VocalLanguage
+            | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint | MusicInputs.Cover,
+        Refused = MusicInputs.Erg,
+    };
+
+    /// <summary>The v1 pipeline: ERG on, no shift, no cfg interval, no metas, and no edit modes or LM planner (its loader throws on them).</summary>
+    private static readonly MusicConstraints V1Constraints = new MusicConstraints
+    {
+        MaxDurationSeconds = V1MaxDurationSeconds,
+        Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Solver | MusicInputs.GuidanceType
+            | MusicInputs.Erg | MusicInputs.VocalLanguage,
+        Refused = MusicInputs.LmPlanner,
     };
 
     /// <inheritdoc/>
@@ -57,11 +66,26 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
     /// <summary>The v1 pipeline renders at most 240 s, against the 1.5 model's 600.</summary>
     public const double V1MaxDurationSeconds = 240;
 
+    /// <summary>The name <see cref="VariantOf"/> gives a v1 checkpoint. No catalog id or alias selects v1: it is only ever a placed file.</summary>
+    public const string V1Variant = "v1";
+
     /// <inheritdoc/>
     public MusicConstraints ConstraintsFor(string variant) =>
-        string.Equals((variant ?? string.Empty).Trim(), "v1", StringComparison.OrdinalIgnoreCase)
-            ? Constraints with { MaxDurationSeconds = V1MaxDurationSeconds }
-            : Constraints;
+        string.Equals((variant ?? string.Empty).Trim(), V1Variant, StringComparison.OrdinalIgnoreCase) ? V1Constraints : Constraints;
+
+    /// <inheritdoc/>
+    public string? VariantOf(string checkpointPath)
+    {
+        try
+        {
+            return AceStepMusicModel.SniffHeader(checkpointPath).IsV1 ? V1Variant : null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Missing or unreadable: the family's own limits apply and the load reports the file.
+            return null;
+        }
+    }
 
     /// <inheritdoc/>
     public MusicDefaults DefaultsFor(string variant)

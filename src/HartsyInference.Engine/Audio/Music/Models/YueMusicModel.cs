@@ -204,7 +204,7 @@ internal static class YueMusicModel
             {
                 segmentPrompts.Add(tokenizer.EncodeSegmentPrompt(request.Prompt ?? string.Empty, isFirst: true));
             }
-            int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 5d, 300d) * config.FrameRateHz);
+            int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 5d, MusicRecipeRegistry.MaxDurationSeconds(AudioWeightsCatalog.YueId)) * config.FrameRateHz);
             int perSegment = Math.Max(config.FrameRateHz, maxFrames / segmentPrompts.Count);
             return MusicAudio.Mono(pipeline.Synthesize(backend, headIds, segmentPrompts, maxFramesPerSegment: perSegment,
                 seed: request.Seed,

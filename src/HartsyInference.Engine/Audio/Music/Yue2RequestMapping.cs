@@ -51,9 +51,29 @@ internal static class Yue2RequestMapping
     internal static void Validate(MusicRequest request)
     {
         Yue2Request yue2 = Build(request);
-        yue2.SemanticSampling.Validate();
-        yue2.AbcSampling.Validate();
+        yue2.SemanticSampling.Validate(SemanticField);
+        yue2.AbcSampling.Validate(AbcField);
     }
+
+    /// <summary>The request field the semantic pass's setting comes from, so an error names what the caller set.</summary>
+    private static string SemanticField(string setting) => setting switch
+    {
+        nameof(Yue2Sampling.PenaltyWindow) => nameof(MusicRequest.Yue2PenaltyWindow),
+        nameof(Yue2Sampling.MinTokens) => nameof(MusicRequest.Yue2MinTokens),
+        _ => setting,
+    };
+
+    /// <summary>The request field the score pass's setting comes from.</summary>
+    private static string AbcField(string setting) => setting switch
+    {
+        nameof(Yue2Sampling.Temperature) => nameof(MusicRequest.Yue2AbcTemperature),
+        nameof(Yue2Sampling.TopP) => nameof(MusicRequest.Yue2AbcTopP),
+        nameof(Yue2Sampling.TopK) => nameof(MusicRequest.Yue2AbcTopK),
+        nameof(Yue2Sampling.RepetitionPenalty) => nameof(MusicRequest.Yue2AbcRepetitionPenalty),
+        nameof(Yue2Sampling.PenaltyWindow) => nameof(MusicRequest.Yue2AbcPenaltyWindow),
+        nameof(Yue2Sampling.MaxTokens) => nameof(MusicRequest.Yue2AbcMaxTokens),
+        _ => setting,
+    };
 
     /// <summary>The planning mode named by <paramref name="value"/>; blank is <c>full</c>.</summary>
     internal static Yue2Cot ParseCot(string value) => value.Trim().ToLowerInvariant() switch

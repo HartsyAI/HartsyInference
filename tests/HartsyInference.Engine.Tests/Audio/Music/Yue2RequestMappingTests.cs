@@ -26,6 +26,31 @@ public sealed class Yue2RequestMappingTests
         }
     }
 
+    [Theory]
+    [InlineData(nameof(MusicRequest.TopK), -1)]
+    [InlineData(nameof(MusicRequest.Yue2AbcTopK), -1)]
+    [InlineData(nameof(MusicRequest.Yue2AbcMaxTokens), -1)]
+    [InlineData(nameof(MusicRequest.Yue2MinTokens), -1)]
+    [InlineData(nameof(MusicRequest.Yue2PenaltyWindow), 0)]
+    [InlineData(nameof(MusicRequest.Yue2AbcPenaltyWindow), 101)]
+    public void ASamplerErrorNamesTheRequestFieldTheCallerSet(string field, int value)
+    {
+        MusicRequest request = field switch
+        {
+            nameof(MusicRequest.TopK) => Filled() with { TopK = value },
+            nameof(MusicRequest.Yue2AbcTopK) => Filled() with { Yue2AbcTopK = value },
+            nameof(MusicRequest.Yue2AbcMaxTokens) => Filled() with { Yue2AbcMaxTokens = value },
+            nameof(MusicRequest.Yue2MinTokens) => Filled() with { Yue2MinTokens = value },
+            nameof(MusicRequest.Yue2PenaltyWindow) => Filled() with { Yue2PenaltyWindow = value },
+            _ => Filled() with { Yue2AbcPenaltyWindow = value },
+        };
+
+        ArgumentOutOfRangeException error = Assert.Throws<ArgumentOutOfRangeException>(() => Yue2RequestMapping.Validate(request));
+
+        Assert.Equal(field, error.ParamName);
+        Assert.Contains(field, error.Message);
+    }
+
     [Fact]
     public void TheRecipeHookRunsTheSameCheck()
     {

@@ -9,18 +9,18 @@ internal static class TinyOobleck
     internal static OobleckConfig Config => ConfigWith(4);
 
     /// <summary>The same two-stage shape at a wider <paramref name="channels"/> stem, for a test that needs weights worth measuring.</summary>
-    internal static OobleckConfig ConfigWith(int channels) => new()
+    internal static OobleckConfig ConfigWith(int channels, int inputChannels = 4) => new()
     {
         EncoderHiddenSize = 8,
         DownsamplingRatios = [2, 2],
         ChannelMultiples = [1, 2],
         DecoderChannels = channels,
-        DecoderInputChannels = 4,
+        DecoderInputChannels = inputChannels,
         AudioChannels = 2,
     };
 
     /// <summary>The decoder's weights in <paramref name="dtype"/>; <paramref name="omit"/> leaves one key out.</summary>
-    internal static Dictionary<string, Tensor> Weights(DType dtype, string? omit = null, int channels = 4)
+    internal static Dictionary<string, Tensor> Weights(DType dtype, string? omit = null, int channels = 4, int inputChannels = 4)
     {
         Random random = new(7);
         Dictionary<string, Tensor> w = [];
@@ -45,7 +45,7 @@ internal static class TinyOobleck
         }
 
         long[] dims = [2 * channels, channels, channels];
-        Conv("decoder.layers.0", dims[0], 4, 7);
+        Conv("decoder.layers.0", dims[0], inputChannels, 7);
         for (int i = 0; i < 2; i++)
         {
             string block = $"decoder.layers.{i + 1}";
@@ -74,9 +74,9 @@ internal static class TinyOobleck
     }
 
     /// <summary>Latents <c>[1, 4, frames]</c> of small deterministic values.</summary>
-    internal static Tensor Latent(int frames)
+    internal static Tensor Latent(int frames, int channels = 4)
     {
-        Tensor latent = new(new TensorShape(1, 4, frames), DType.F32);
+        Tensor latent = new(new TensorShape(1, channels, frames), DType.F32);
         Span<float> values = latent.AsSpan<float>();
         for (int i = 0; i < values.Length; i++) values[i] = MathF.Sin(i * 0.37f);
         return latent;

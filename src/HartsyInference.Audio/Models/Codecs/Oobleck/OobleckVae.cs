@@ -83,7 +83,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
     public const int DefaultHaloFrames = 16;
 
     /// <summary>Decodes in bounded tiles — same result as <see cref="Decode"/>, but peak activation memory is set by
-    /// the tile rather than by the song. <paramref name="cancel"/> is checked before each tile.</summary>
+    /// the tile rather than by the song. The overload with a cancel token checks it before each tile.</summary>
     /// <remarks><para>The halo is what makes each tile's core <b>exact</b> rather than blended: every output sample
     /// in a core has its whole input support inside that tile, so there is no crossfade, no boundary smoothing and
     /// no seam — tiled and whole-song decodes agree sample for sample. That is also why this is safe to make the
@@ -93,8 +93,12 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
     /// song's sample <c>left · HopLength</c>, and that composes through the stack. Lengths are <b>not</b> a plain
     /// multiple though — see <see cref="OobleckConfig.DecodedLength"/>, which YuE2's odd stride makes 64 samples
     /// short — so the last tile ends where the whole decode ends rather than at a round boundary.</para></remarks>
-    public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames = DefaultCoreFrames,
-        int haloFrames = DefaultHaloFrames, CancellationToken cancel = default)
+    public Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames = DefaultCoreFrames, int haloFrames = DefaultHaloFrames)
+        => DecodeTiled(backend, latent, coreFrames, haloFrames, CancellationToken.None);
+
+    /// <inheritdoc cref="DecodeTiled(IBackend, Tensor, int, int)"/>
+    /// <param name="cancel">Checked before each tile.</param>
+    public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames, int haloFrames, CancellationToken cancel)
     {
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();

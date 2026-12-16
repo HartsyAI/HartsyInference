@@ -3,13 +3,14 @@ using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.PlacementChecks;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Audio.Music;
 
 /// <summary>A request the family cannot run is refused before any model loads. The spec points at a small file that is no model, so
 /// a check that comes too late fails while loading it, and nothing can be downloaded.</summary>
-[Collection("MusicLogCapture")]
+[Collection(GlobalLogSink.Name)]
 public sealed class MusicServiceChecksTests : IDisposable
 {
     private static readonly AudioClip Clip = new() { Data = [1, 2, 3] };
@@ -29,6 +30,20 @@ public sealed class MusicServiceChecksTests : IDisposable
         File.WriteAllText(path, "not a model");
         return new ModelSpec { Requested = family, Modality = Modality.Music, LocalPath = path };
     }
+
+    /// <summary>A real safetensors file holding only the named tensors (one float each), so a header sniff reads it and nothing else can.</summary>
+    private string Safetensors(string name, params string[] keys)
+    {
+        string header = "{" + string.Join(",", keys.Select((key, i) => $"\"{key}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[{i * 4},{(i + 1) * 4}]}}")) + "}";
+        byte[] json = System.Text.Encoding.UTF8.GetBytes(header);
+        using FileStream file = File.Create(Path.Combine(_folder, name));
+        file.Write(BitConverter.GetBytes((long)json.Length));
+        file.Write(json);
+        file.Write(new byte[keys.Length * 4]);
+        return file.Name;
+    }
+
+    private static ModelSpec Placed(string path) => new() { Requested = "acestep", Modality = Modality.Music, LocalPath = path };
 
     private static MusicRequest Request() => new() { Prompt = "[verse]\nla la", Genre = "pop", Duration = 10 };
 
@@ -103,6 +118,74 @@ public sealed class MusicServiceChecksTests : IDisposable
         {
             Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
         }
+    }
+
+    [Fact]
+    public void ValidateRunsTheGenerateChecksWithoutLoadingOrWarning()
+    {
+        List<string> warnings = [];
+        Logs.SetLogger((level, message) =>
+        {
+            if (level == LogLevel.Warning) lock (warnings) warnings.Add(message);
+        });
+        try
+        {
+            ModelSpec musicgen = new() { Requested = "musicgen", Modality = Modality.Music };
+
+            _engine.Music.Validate(musicgen, Request() with { Duration = 30, NegativePrompt = "noise" });
+
+            Assert.DoesNotContain(warnings, w => w.Contains("does not read"));
+            Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(musicgen, Request() with { Duration = 31 }));
+            Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(musicgen, Request() with { Cover = Clip }));
+            Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(musicgen, Request(), scoreOnly: true));
+            Assert.Throws<ArgumentException>(() => _engine.Music.Validate(Spec("yue2"), Request() with { Yue2Cot = "sideways" }));
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+    }
+
+    [Fact]
+    public void ACoverOrRepaintOnACatalogVariantTakesItsLengthFromTheSource()
+    {
+        ModelSpec ace = new() { Requested = "acestep:turbo", Modality = Modality.Music };
+
+        _engine.Music.Validate(ace, Request() with { Duration = 700, Cover = Clip });
+        _engine.Music.Validate(ace, Request() with { Duration = 700, Repaint = Clip });
+        Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(ace, Request() with { Duration = 700, Continuation = Clip }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(ace, Request() with { Duration = 700 }));
+    }
+
+    [Fact]
+    public void APlacedV1FileRunsUnderTheV1LimitAndInputsBeforeItIsLoaded()
+    {
+        ModelSpec v1 = Placed(Safetensors("v1.safetensors", "model.diffusion_model.lyric_embs.weight"));
+        ModelSpec v15 = Placed(Safetensors("v15.safetensors", "decoder.layers.0.weight"));
+
+        _engine.Music.Validate(v1, Request() with { Duration = 240 });
+        ArgumentOutOfRangeException tooLong = Assert.Throws<ArgumentOutOfRangeException>(
+            () => _engine.Music.Validate(v1, Request() with { Duration = 300 }));
+        Assert.Contains("240", tooLong.Message);
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(v1, Request() with { Cover = Clip }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(v1, Request() with { LmModel = "0.6b" }));
+        _engine.Music.Validate(v1, Request() with { UseErgTag = true });
+
+        _engine.Music.Validate(v15, Request() with { Duration = 300, LmModel = "0.6b" });
+        _engine.Music.Validate(v15, Request() with { Duration = 700, Cover = Clip });
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(v15, Request() with { UseErgTag = true }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(v15, Request() with { Duration = 601 }));
+    }
+
+    [Fact]
+    public void AMissingOrUnreadablePlacedFileFallsBackToTheFamilyLimitsAndLeavesTheLoadToReportIt()
+    {
+        ModelSpec missing = Placed(Path.Combine(_folder, "absent.safetensors"));
+        ModelSpec garbage = Placed(Spec("acestep").LocalPath!);
+
+        _engine.Music.Validate(missing, Request() with { Duration = 300 });
+        _engine.Music.Validate(garbage, Request() with { Duration = 300 });
+        Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(missing, Request() with { Duration = 601 }));
     }
 
     [Fact]

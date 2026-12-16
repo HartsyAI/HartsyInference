@@ -10,4 +10,7 @@ public sealed record MusicConstraints
 
     /// <summary>The input groups the family reads. Null means the recipe does not declare them, which skips the unused-input check.</summary>
     public MusicInputs? Inputs { get; init; }
+
+    /// <summary>Inputs outside <see cref="Inputs"/> that are refused by name instead of reported, because the loader throws on them or a silent result would hide them.</summary>
+    public MusicInputs Refused { get; init; }
 }
