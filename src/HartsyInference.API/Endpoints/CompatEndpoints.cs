@@ -485,6 +485,8 @@ public static class CompatEndpoints
             throw new ArgumentException($"n={n} is not supported: the engine returns one choice per request.");
         if (req.LogitBias is { ValueKind: JsonValueKind.Object } bias && bias.EnumerateObject().Any())
             throw new ArgumentException("logit_bias is not supported yet. Remove 'logit_bias'.");
+        if ((req.MaxTokens ?? req.MaxCompletionTokens) is int maxTokens && maxTokens < 1)
+            throw new ArgumentException($"max_tokens must be at least 1; got {maxTokens}.");
         if (req.Logprobs == true)
             throw new ArgumentException("logprobs is not supported on the chat route yet; /v1/native/text returns token scores. Remove 'logprobs'.");
     }

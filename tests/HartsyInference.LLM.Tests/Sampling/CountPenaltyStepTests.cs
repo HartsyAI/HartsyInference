@@ -76,7 +76,8 @@ public sealed class CountPenaltyStepTests
     {
         float[] withFields = [4.0f, -2.0f, 1.0f];
         float[] before = [4.0f, -2.0f, 1.0f];
-        SamplerChain.FromOptions(new SamplingOptions { Greedy = true, RepetitionPenalty = 1.3f, PresencePenalty = 0f, FrequencyPenalty = 0f }).Next(withFields, [0, 1, 1]);
+        SamplerChain.FromOptions(new SamplingOptions { Greedy = true, RepetitionPenalty = 1.3f, PresencePenalty = 0f,
+            FrequencyPenalty = 0f }).Next(withFields, [0, 1, 1]);
         SamplerChain.FromSteps([new RepetitionPenaltyStep(1.3f)], greedy: true, seed: 0).Next(before, [0, 1, 1]);
         Assert.Equal(before, withFields);
     }
@@ -98,7 +99,8 @@ public sealed class CountPenaltyStepTests
     [InlineData(0f, 0f, -1, 1.1f, false)]
     public void TheDeviceGraphsAreLeftOnlyWhenAPenaltyNeedsTheHostHistory(float presence, float frequency, int lastN, float repetition, bool expected)
     {
-        SamplingOptions options = new() { PresencePenalty = presence, FrequencyPenalty = frequency, PenaltyLastN = lastN, RepetitionPenalty = repetition };
+        SamplingOptions options = new() { PresencePenalty = presence, FrequencyPenalty = frequency, PenaltyLastN = lastN,
+            RepetitionPenalty = repetition };
         Assert.Equal(expected, options.HasHostPenalty);
     }
 }

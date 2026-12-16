@@ -766,14 +766,17 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         TextResult full = await service.GenerateAsync(load.Spec, second with { TenantId = "qwen4-reuse-cold" });
         string[] lines =
         [
-            $"turn 1: prompt {one.PromptTokens}, cached {one.CachedPromptTokens}, ttft {one.PrefillMilliseconds:F0} ms, decode {one.Usage.DecodeTokensPerSecond:F1} tok/s",
-            $"turn 2 (reused): prompt {two.PromptTokens}, cached {two.CachedPromptTokens}, ttft {two.PrefillMilliseconds:F0} ms, decode {two.Usage.DecodeTokensPerSecond:F1} tok/s",
+            $"turn 1: prompt {one.PromptTokens}, cached {one.CachedPromptTokens}, ttft {one.PrefillMilliseconds:F0} ms, decode " +
+                $"{one.Usage.DecodeTokensPerSecond:F1} tok/s",
+            $"turn 2 (reused): prompt {two.PromptTokens}, cached {two.CachedPromptTokens}, ttft {two.PrefillMilliseconds:F0} ms, decode " +
+                $"{two.Usage.DecodeTokensPerSecond:F1} tok/s",
             $"turn 2 (full re-prefill): prompt {full.PromptTokens}, cached {full.CachedPromptTokens}, ttft {full.PrefillMilliseconds:F0} ms",
             $"turn 2 replies equal: {two.Text == full.Text}",
         ];
         foreach (string line in lines) output.WriteLine(line);
         if (ResolveOutput("QWEN4_REUSE_OUT") is { } outPath) File.WriteAllLines(outPath, lines);
-        Assert.True(two.CachedPromptTokens >= one.PromptTokens - Qwen4SsmModel.MarkLead, $"turn 2 reused {two.CachedPromptTokens} of {one.PromptTokens}");
+        Assert.True(two.CachedPromptTokens >= one.PromptTokens - Qwen4SsmModel.MarkLead,
+            $"turn 2 reused {two.CachedPromptTokens} of {one.PromptTokens}");
         Assert.Equal(0, full.CachedPromptTokens);
     }
 

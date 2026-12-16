@@ -81,6 +81,7 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Broaden native FP8 end-to-end validation and document default policy per GPU/model; existing paths are built.
 - [ ] W8A8: meet the existing end-to-end quality gate (SmoothQuant previously failed SSIM 0.95).
   Investigate grouped-K, mixed-precision layer selection, or timestep-aware calibration; do not weaken the gate.
+- [ ] Ideogram 4.6 weak edits at 1024x1024 are unmeasured. At 512x512 the horse edit came out fully white in both our output and Ideogram's code (49.4 dB); the partly white horse with a dark mane, tail and lower legs was seen only at 1024x1024, seed 4201. At 512x512 both codes share the small lake and the missing mountains of the two-reference edit (45.4 dB). Run the 1024 case through both (about 40 minutes of the RTX 3060, under its own ticket).
 - [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
   images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
@@ -106,6 +107,11 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   (`TextStreamPump`, alpha.220). Buffering is unbounded by decision: the sink runs on the decode thread inside
   the slot lock and device gate, so a blocking writer would stall decode while holding the GPU.
 - [ ] SSM recurrence profiling and long-context/quantized quality checks; per-architecture gaps are in LLM status.
+- [ ] Qwen4-35B-A3B (`qwen4exp`) open items (figures in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md)): decode and prefill speed against llama.cpp on 2 x RTX 4090 (the decode bar is not met); the series' exact-knob logits are not byte-identical to the pre-series main (cause not isolated); a turn past the reserved context prefills in full without a log line; the host RAM held after an unload (fixed by #1799; the planned 10-cycle pod run and a two-card re-measure are open); the evidence is in [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) and
+  [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md): the llama.cpp comparison re-run on the series head with all four prompts, and the
+  Hugging Face comparison (the runbook's `hf-reference`); the `split` and `offload` stages and the CLI and API stages as one gated pod
+  run; speed on a split and under expert offload on the 4090 + 3060 pair and on consumer cards; first-image latency and VRAM with the lazy tower; the 4090 + 3060
+  pair for the stage pipeline; MTP and speculative decoding, Vulkan, LoRA (refused by name).
 - [ ] Voice session (`HartsyInference.Voice`) follow-ups: partial transcripts need a streaming recognizer
   (`PartialTranscripts` is rejected until then); after a barge-in the history keeps the generated text rather than
   what the caller heard.

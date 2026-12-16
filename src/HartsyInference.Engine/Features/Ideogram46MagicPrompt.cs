@@ -15,10 +15,11 @@ namespace HartsyInference.Engine.Features;
 /// <summary>Ideogram 4.6 dev's magic prompt: a LoRA on the Qwen3-VL-8B the pipeline encodes prompts with, which writes a short request out as
 /// the JSON caption the transformer was trained on (the reference's <c>Qwen3VlLoraMagicPrompt</c>). Text-to-image takes two answers, a brief and
 /// then the caption; an edit takes one, with the reference images in front of the model.</summary>
-/// <remarks>The adapter folder is <c>magic_prompt_lora/</c> of an Ideogram 4.6 repository. It also holds the system prompts the LoRA was trained
+/// <remarks>The adapter folder is <c>magic_prompt_lora/</c> of an Ideogram 4.6 repository, or one with ComfyUI's LoRA file in place of the adapter pair
+/// (<see cref="Ideogram46MagicPromptLora"/>). It also holds the system prompts the LoRA was trained
 /// with and its sampling settings, so neither is copied here. The base weights come from the encoder file, which has to include the vision tower
 /// and <c>lm_head</c>; the ComfyUI INT8 build does.</remarks>
-public sealed class Ideogram46MagicPrompt : IDisposable
+public sealed class Ideogram46MagicPrompt : IIdeogram46MagicPrompt
 {
     /// <summary>The reference's cap on one answer.</summary>
     public const int MaxNewTokens = 4096;
@@ -55,6 +56,12 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         _sampling = sampling;
     }
 
+    /// <summary>The prompt tokens the language model has read, over all its answers.</summary>
+    public int TokensIn { get; private set; }
+
+    /// <summary>The tokens it has written.</summary>
+    public int TokensOut { get; private set; }
+
     /// <summary>One answer of the language model to a system prompt and a user text, with the reference images in front of the text.</summary>
     internal delegate string Answer(string systemPrompt, string userText);
 
@@ -66,10 +73,10 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(adapterFolder);
         ArgumentException.ThrowIfNullOrEmpty(encoderPath);
         ArgumentNullException.ThrowIfNull(backend);
-        foreach (string file in new[] { "system_prompts.json", "generation_config.json", "tokenizer.json", DuoIntentAdapterFile.ConfigFileName, DuoIntentAdapterFile.WeightsFileName })
+        foreach (string file in new[] { "system_prompts.json", "generation_config.json", "tokenizer.json" })
         {
             if (!File.Exists(Path.Combine(adapterFolder, file)))
-                throw new FileNotFoundException($"'{adapterFolder}' has no {file}. The magic prompt needs the whole magic_prompt_lora folder of an Ideogram 4.6 repository.", file);
+                throw new FileNotFoundException($"'{adapterFolder}' has no {file}. The magic prompt needs system_prompts.json, generation_config.json and tokenizer.json from the magic_prompt_lora folder of an Ideogram 4.6 repository, beside its LoRA.", file);
         }
         IReadOnlyDictionary<string, string> systemPrompts = ReadSystemPrompts(File.ReadAllText(Path.Combine(adapterFolder, "system_prompts.json")));
         SamplingOptions sampling = ReadSampling(File.ReadAllText(Path.Combine(adapterFolder, "generation_config.json")));
@@ -77,12 +84,11 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         using (FileStream stream = File.OpenRead(Path.Combine(adapterFolder, "tokenizer.json"))) tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
         configJson ??= Qwen3Vl8BConfig;
         // The chat model reads no processor_config.json; its defaults (mean and std 0.5, 65,536 to 16,777,216 pixels) are the values in the adapter folder's.
-        int vocabulary;
-        using (JsonDocument config = JsonDocument.Parse(configJson)) vocabulary = config.RootElement.GetProperty("text_config").GetProperty("vocab_size").GetInt32();
-        using DuoIntentAdapterFile adapter = DuoIntentAdapterFile.Open(adapterFolder);
+        // The chat model takes the factors over, also when it fails to open.
+        Ideogram46MagicPromptLora lora = Ideogram46MagicPromptLora.Open(adapterFolder);
         Qwen3VlChatModel chat = Qwen3VlChatModel.Open(adapterFolder, backend, new Qwen3VlChatModelOptions
         {
-            WeightsPath = encoderPath, ConfigJson = configJson, Tokenizer = tokenizer, TextAdapter = DuoIntentModel.ToTextAdapter(adapter, vocabulary),
+            WeightsPath = encoderPath, ConfigJson = configJson, Tokenizer = tokenizer, TextAdapter = new Qwen3VlTextAdapter { Deltas = lora.Text }, VisionDeltas = lora.Vision,
         });
         return new Ideogram46MagicPrompt(chat, systemPrompts, sampling);
     }
@@ -109,6 +115,8 @@ public sealed class Ideogram46MagicPrompt : IDisposable
             {
                 int[] ids = _chat.Tokenizer!.Encode(Qwen3VlPrompt.UserTurn(images + user, system), addSpecial: true);
                 Qwen3VlGeneration answer = _chat.Generate(ids, visuals, MaxNewTokens, sampling, cancel: cancel);
+                TokensIn += answer.PromptTokens;
+                TokensOut += answer.Tokens.Count;
                 Logs.Info($"[Ideogram4] Magic prompt: {answer.PromptTokens} tokens in, {answer.Tokens.Count} out.");
                 return !answer.HitTokenLimit ? answer.Text
                     : throw new InvalidDataException($"The magic prompt's answer was cut off at {MaxNewTokens} tokens; try another seed or a shorter request.");

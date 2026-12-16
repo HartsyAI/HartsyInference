@@ -79,7 +79,8 @@ public sealed class Qwen4PleDeviceTests
         }
         Assert.Equal(whole.Length, chunked.Count);
         for (int i = 0; i < whole.Length; i++)
-            Assert.True(BitConverter.SingleToInt32Bits(whole[i]) == BitConverter.SingleToInt32Bits(chunked[i]), $"element {i}: {whole[i]} vs {chunked[i]}");
+            Assert.True(BitConverter.SingleToInt32Bits(whole[i]) == BitConverter.SingleToInt32Bits(chunked[i]),
+                $"element {i}: {whole[i]} vs {chunked[i]}");
     }
 
     /// <summary>The many-row path (<see cref="Qwen4PleLayer.ForwardRows"/>: backend ops after the table reads, a history that keeps only the

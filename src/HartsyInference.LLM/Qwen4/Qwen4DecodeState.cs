@@ -61,7 +61,8 @@ internal sealed class Qwen4LayerState : IDisposable
     internal Qwen4Rows? PleGated { get; set; }
 
     /// <summary>PLE on a device stage: the normalized gated values of the last positions, <c>[history rows, hidden * hc]</c>, row
-    /// <c>position % rows</c>, which the device step reads and writes (<see cref="HartsyInference.Core.Backends.IBackend.NgramGateConvStep"/>).</summary>
+    /// <c>position % rows</c>, which the device step reads and writes
+    /// (<see cref="HartsyInference.Core.Backends.IBackend.NgramGateConvStep"/>).</summary>
     internal Tensor? PleRing { get; set; }
 
     /// <summary>PLE on a device stage: the step's n-gram embedding row <c>[1, E]</c>, written in place before each step.</summary>
