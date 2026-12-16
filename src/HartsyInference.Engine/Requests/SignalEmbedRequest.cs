@@ -21,6 +21,10 @@ public sealed record SignalEmbedRequest
     /// <summary>Seconds between window starts; null makes windows follow each other.</summary>
     public double? HopSeconds { get; init; }
 
+    /// <summary>The most values (float32) the result may hold, tokens and registers together; a request that would give more is refused before any work. Null takes
+    /// the model's own limit. A caller that must serialise the result (the HTTP route) sets what its format can carry.</summary>
+    public long? MaxOutputValues { get; init; }
+
     /// <summary>False takes the channels as already prepared the way the model expects (for EEG: filtered, resampled to the model's rate, scaled); true (default) prepares them.</summary>
     public bool Preprocess { get; init; } = true;
 }

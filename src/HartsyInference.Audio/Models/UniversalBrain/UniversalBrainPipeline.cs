@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Dsp.Filtering;
+using HartsyInference.Audio.Dsp.Windowing;
 using HartsyInference.Core.Backends;
 
 namespace HartsyInference.Audio.Models.UniversalBrain;
@@ -43,50 +44,52 @@ public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, Univer
         }
         float[] where = positions ?? new float[channels.Length * 3];
         double rate = config.SampleRateHz;
-        double[][] prepared = channels;
+        RecordingFilterConfig filterConfig = new()
+        {
+            TargetRate = rate,
+            NotchBase = options.NotchBase,
+            HighPassHz = options.HighPassHz,
+            LowPassHz = options.LowPassHz,
+        };
+        // Everything that can be refused for its size is refused here, by arithmetic, before the recording is filtered or anything is allocated.
+        int total;
         if (options.Preprocess)
         {
-            prepared = RecordingFilter.Process(channels, sampleRateHz, new RecordingFilterConfig
-            {
-                TargetRate = rate,
-                NotchBase = options.NotchBase,
-                HighPassHz = options.HighPassHz,
-                LowPassHz = options.LowPassHz,
-            });
+            total = RecordingFilter.PlanOutputSamples(channels.Length, channels[0].Length, sampleRateHz, filterConfig);
         }
         else if (Math.Abs(sampleRateHz - rate) > 1e-6)
         {
             throw new ArgumentException($"Without preprocessing the recording must already be at {rate} Hz, not {sampleRateHz} Hz.", nameof(sampleRateHz));
         }
-
-        int total = prepared[0].Length;
+        else
+        {
+            total = channels[0].Length;
+        }
         double windowSamples = Math.Round(options.WindowSeconds * rate);
         if (windowSamples < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "The window holds no samples.");
         }
         int window = (int)Math.Min(total, windowSamples);
-        long hop = Math.Max(1, (long)Math.Min(int.MaxValue, Math.Round((options.HopSeconds ?? options.WindowSeconds) * rate)));
+        long hop = Math.Max(1, (long)Math.Min(long.MaxValue / 2, Math.Round((options.HopSeconds ?? options.WindowSeconds) * rate)));
         int patches = (window + config.PatchSamples - 1) / config.PatchSamples;
         int width = config.Dim;
         int channelCount = channels.Length;
-        // The window count, and with it the size of the result, before anything is allocated. A tail shorter than a window is covered by one last
-        // window that ends with the recording, overlapping the one before.
-        long lastRegular = (total - window) / hop;
-        long windowCount = lastRegular + 1 + (lastRegular * hop + window < total ? 1 : 0);
+        // The window count, and with it the size of the result. A tail shorter than a window is covered by one last window that ends with the recording,
+        // overlapping the one before.
+        long windowCount = OverlapChunk.CountByStep(total, window, hop);
         long perWindow = ((long)channelCount * patches * width) + ((long)config.Registers * width);
-        if (windowCount * perWindow > MaxOutputValues)
+        long limit = Math.Min(MaxOutputValues, options.MaxOutputValues);
+        if (windowCount > limit || windowCount * perWindow > limit)
         {
             throw new ArgumentException(
-                $"{windowCount} windows of {perWindow} values are {windowCount * perWindow:N0} values; the limit is {MaxOutputValues:N0} (a window of {options.WindowSeconds} s every "
+                $"{windowCount:N0} windows of {perWindow:N0} values are {(double)windowCount * perWindow:N0} values; the limit is {limit:N0} (a window of {options.WindowSeconds} s every "
                 + $"{options.HopSeconds ?? options.WindowSeconds} s over {total / rate:0.#} s). Use a longer hop or a shorter recording.", nameof(options));
         }
-        int[] starts = new int[windowCount];
-        for (int i = 0; i < starts.Length; i++)
-        {
-            starts[i] = (int)Math.Min(i * hop, total - window);
-        }
+        int[] starts = OverlapChunk.StartsByStep(total, window, hop);
 
+        double[][] prepared = options.Preprocess ? RecordingFilter.Process(channels, sampleRateHz, filterConfig, cancel) : channels;
+        cancel.ThrowIfCancellationRequested();
         float[] tokens = new float[windowCount * channelCount * patches * width];
         float[] registers = new float[windowCount * config.Registers * width];
         double[] startSeconds = new double[starts.Length];

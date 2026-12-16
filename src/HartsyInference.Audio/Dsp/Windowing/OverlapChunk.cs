@@ -28,13 +28,38 @@ public readonly record struct OverlapChunk(int Start, int End, int KeepFrom, int
     /// one chunk.</summary>
     public static int[] Starts(int frames, int chunk, int overlap)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunk);
         ArgumentOutOfRangeException.ThrowIfNegative(overlap);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(overlap, chunk);
-        int last = Math.Max(0, frames - chunk), step = chunk - overlap;
-        int[] starts = new int[(last + step - 1) / step + 1];
-        for (int i = 0; i < starts.Length; i++) starts[i] = Math.Min(i * step, last);
+        return StartsByStep(frames, chunk, chunk - overlap);
+    }
+
+    /// <summary>How many chunks <see cref="StartsByStep"/> gives, in <see langword="long"/> so that a tiny step over a long sequence can be refused before the
+    /// array is made.</summary>
+    public static long CountByStep(int frames, int chunk, long step)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunk);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(step);
+        long last = Math.Max(0, frames - chunk);
+        return ((last + step - 1) / step) + 1;
+    }
+
+    /// <summary>First frame of every chunk of <paramref name="chunk"/> frames when each starts <paramref name="step"/> frames after the one before; a step
+    /// longer than the chunk skips the frames in between. A tail that is left over gets one more chunk, moved back so that it is full and ends with the
+    /// sequence; a sequence no longer than one chunk is one chunk.</summary>
+    public static int[] StartsByStep(int frames, int chunk, long step)
+    {
+        long count = CountByStep(frames, chunk, step);
+        if (count > Array.MaxLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(step), step, $"{count} chunks are more than an array holds.");
+        }
+        long last = Math.Max(0, frames - chunk);
+        int[] starts = new int[count];
+        for (long i = 0; i < count; i++)
+        {
+            starts[i] = (int)Math.Min(i * step, last);
+        }
         return starts;
     }
 }

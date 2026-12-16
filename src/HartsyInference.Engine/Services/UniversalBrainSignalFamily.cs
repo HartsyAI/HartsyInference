@@ -58,6 +58,7 @@ internal sealed class UniversalBrainSignalFamily : ISignalModelFamily
                 WindowSeconds = request.WindowSeconds ?? defaults.WindowSeconds,
                 HopSeconds = request.HopSeconds,
                 Preprocess = request.Preprocess,
+                MaxOutputValues = request.MaxOutputValues ?? defaults.MaxOutputValues,
             };
             UniversalBrainEmbedding embedding = pipeline.Embed(backend, [.. request.Channels], request.SampleRateHz, positions, options, progress, cancel);
             return new SignalEmbedResult
