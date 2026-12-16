@@ -97,7 +97,7 @@ public sealed class AceFlashPipeline : IDisposable
             using AceFlashFlowModel.Song prepared = _flow.Prepare(backend, song.Codes, prompt, lyrics);
             using Tensor noise = new(new TensorShape(1, song.Codes.Length, AceFlashFlowModel.Channels), DType.F32);
             AceFlashNoise.Draw(song.Codes.Length, request.Seed).CopyTo(noise.AsSpan<float>());
-            return OnHost(backend, AceFlashSolver.Solve(backend, noise, (state, time) => prepared.Velocity(backend, state, time), steps, shift, done => progress?.Invoke("flow", done, steps), cancel));
+            return OnHost(backend, AceFlashSolver.Solve(backend, noise, prepared.Velocity, steps, shift, done => progress?.Invoke("flow", done, steps), cancel));
         });
         Report($"flow stage, {steps} intervals");
 
