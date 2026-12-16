@@ -83,7 +83,7 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
         int notes = 0;
         AceFlashSong written = loaded.Model.Write(cuda, new AceFlashSongRequest
         {
-            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11, KeyScale = "F# minor",
+            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11, KeyScale = "F# minor", WriteScore = true,
         }, (part, count, _) =>
         {
             if (part == AceFlashStage.Score) (plan, notes) = (count == 0 ? clock.Elapsed.TotalSeconds : plan, count);

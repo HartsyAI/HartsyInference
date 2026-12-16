@@ -27,8 +27,9 @@ public sealed record AceFlashSongRequest
     /// <summary>The language of the words as a code of two or three letters, such as <c>en</c>.</summary>
     public string? Language { get; init; }
 
-    /// <summary>Lets the model write a score before the music, as upstream does by default. It takes longer, and the music follows it.</summary>
-    public bool WriteScore { get; init; } = true;
+    /// <summary>Lets the model write a score before the music, which then follows it. Off, as both of upstream's clients have it; only the
+    /// defaults in their <c>options.py</c> have it on.</summary>
+    public bool WriteScore { get; init; }
 
     public AceFlashSampling PlanSampling { get; init; } = AceFlashSampling.Plan;
 

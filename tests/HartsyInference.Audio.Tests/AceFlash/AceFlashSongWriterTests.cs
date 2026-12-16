@@ -177,7 +177,7 @@ public sealed class AceFlashSongWriterTests
         const string plan = "\"<think>\\nduration: 60\\n</think>\"";
         string stuck = $"[{string.Join(',', Enumerable.Repeat(0x3011, 16))}]";
         JsonElement[] replies = [.. JsonDocument.Parse($"[{plan},{stuck},{stuck},{stuck},{stuck}]").RootElement.EnumerateArray()];
-        AceFlashSongRequest request = new() { Caption = "A style", WriteScore = false };
+        AceFlashSongRequest request = new() { Caption = "A style" };
         Assert.Throws<InvalidOperationException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request));
         using CancellationTokenSource cancel = new();
         Assert.Throws<OperationCanceledException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary)
@@ -189,7 +189,7 @@ public sealed class AceFlashSongWriterTests
     public void Requests_AreHeldToUpstreamsRules()
     {
         AceFlashVocabulary vocabulary = new(0x3000, 0x3002, 0x3005, 0x3010);
-        AceFlashSongRequest request = new() { Caption = "A style", WriteScore = false };
+        AceFlashSongRequest request = new() { Caption = "A style" };
         void Refused(AceFlashSongRequest refused) =>
             Assert.ThrowsAny<ArgumentException>(() => new AceFlashSongWriter(new Script(vocabulary, []), vocabulary).Write(refused));
         foreach (string key in (string[])["C\nbpm: 1", "</think>", "<|im_end|>", "C #sharp", "C: minor", "'open", "N/A"]) Refused(request with { KeyScale = key });
