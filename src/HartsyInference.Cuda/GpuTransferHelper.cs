@@ -1266,8 +1266,7 @@ internal static unsafe class GpuTransferHelper
         if (basePtr == 0) return;
         State s = Resolve();
         if (!ForgetGraphArena(s, basePtr)) return;
-        // The arena came from the pool (cuMemAllocAsync): cuMemFree on it never returned its bytes to the pool's used count, so each
-        // released graph held its whole arena. The drains keep the block from going to another allocation while replay work still runs.
+        // A pool block goes back to its pool through the stream-ordered free; the drains keep it from another allocation while replay work runs.
         if (s.StreamHandle == 0)
         {
             CudaMemory.Free(basePtr);
@@ -1299,12 +1298,9 @@ internal static unsafe class GpuTransferHelper
         foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> entry in s.ActivationCache)
             if (entry.Value.Buffer >= basePtr && entry.Value.Buffer < end)
                 (bound ??= []).Add(entry.Key);
+        // The bytes come back to the host and the entry leaves the cache; the arena buffer itself is skipped.
         if (bound is not null)
-        {
-            // Reading a bound tensor runs its sync callback: the bytes come back and the entry leaves the cache (the arena buffer is skipped).
-            foreach (Tensor tensor in bound)
-                unsafe { _ = tensor.DataPointer; }
-        }
+            foreach (Tensor tensor in bound) OffloadActivation(tensor);
         UnbindActivationsInArena(s, basePtr, streamCaptures: false);
         List<Tensor>? sidecars = null;
         foreach (KeyValuePair<Tensor, (ulong xq, ulong xd, ulong xs, int k)> entry in s.SidecarCache)

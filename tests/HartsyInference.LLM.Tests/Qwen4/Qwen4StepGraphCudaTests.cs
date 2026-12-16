@@ -262,8 +262,9 @@ public sealed class Qwen4StepGraphCudaTests
     }
 
     // Conversation after conversation on one model, each capturing and replaying its segments and releasing them with its state: the backend
-    // ends each one holding the activations, cached buffers, arena records and pool bytes it held after the first. Tolerance, fixed before the
-    // run: the counts exactly, the pool within 2 MiB over eight conversations (one leaked segment arena is 32 MiB).
+    // ends each one holding the activations and cached buffers it held after the first, no arena record, and the same pool and device bytes.
+    // Tolerance, fixed before the run: the counts exactly, pool use within 2 MiB, pool reservation and device free bytes within 8 MiB over
+    // eight conversations (one leaked segment arena is 32 MiB).
     [CudaFact]
     public void GraphSteps_OverManyConversations_LeaveNoArenaBindingsOrPoolBytesBehind()
     {
@@ -286,19 +287,25 @@ public sealed class Qwen4StepGraphCudaTests
 
         Conversation(100);
         backend.Sync();
-        int activations = state.ActivationCount, cached = state.CachedBufferCount, arenaAddresses = state.ArenaBuffers.Count;
-        long pool = backend.GetDeviceMemoryUsage().PoolUsedBytes, replays = graphed.StepGraphReplays;
+        int activations = state.ActivationCount, cached = state.CachedBufferCount;
+        DeviceMemoryUsage before = backend.GetDeviceMemoryUsage();
+        long replays = graphed.StepGraphReplays;
         for (int c = 1; c <= conversations; c++) Conversation(100 + c);
         backend.Sync();
+        DeviceMemoryUsage after = backend.GetDeviceMemoryUsage();
 
         Assert.True(graphed.StepGraphReplays > replays, "no conversation replayed a graph; the case is not exercised");
         Assert.Equal(0, graphed.CapturedStepSegments);
         Assert.Empty(state.LiveArenas);
+        Assert.Empty(state.ArenaBuffers);
         Assert.Equal(activations, state.ActivationCount);
         Assert.Equal(cached, state.CachedBufferCount);
-        Assert.Equal(arenaAddresses, state.ArenaBuffers.Count);
-        long grown = backend.GetDeviceMemoryUsage().PoolUsedBytes - pool;
-        Assert.True(grown < 2L << 20, $"the pool holds {grown >> 10} KiB more after {conversations} conversations");
+        Assert.True(after.PoolUsedBytes - before.PoolUsedBytes < 2L << 20,
+            $"the pool uses {(after.PoolUsedBytes - before.PoolUsedBytes) >> 10} KiB more after {conversations} conversations");
+        Assert.True(after.PoolReservedBytes - before.PoolReservedBytes < 8L << 20,
+            $"the pool reserves {(after.PoolReservedBytes - before.PoolReservedBytes) >> 20} MiB more after {conversations} conversations");
+        Assert.True(before.FreeBytes - after.FreeBytes < 8L << 20,
+            $"the device has {(before.FreeBytes - after.FreeBytes) >> 20} MiB less free after {conversations} conversations");
     }
 
     private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays, int pleLayer = -1)
