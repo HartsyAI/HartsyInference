@@ -479,8 +479,8 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     };
 
     /// <summary>A LoRA adjunct on a dense F32 projection on CUDA, one row (the decode step) and twelve rows (prefill), at rank 3 (the magic prompt's)
-    /// and rank 4, against the CPU. Splits the decode mismatch of the INT8 test: if this agrees, the defect is in the packed INT8 route. The bound
-    /// is the TF32 GEMM's own rounding (the device runs TF32 by default), measured here, not the defect's.</summary>
+    /// and rank 4, against the CPU, at one row and at twelve. The bound is the TF32 GEMM's own rounding (the device runs TF32 by default); the
+    /// measured values are about 1e-7.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void Cuda_AdjunctOnADenseProjection_MatchesTheCpuForDecodeAndPrefill()

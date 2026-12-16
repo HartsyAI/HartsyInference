@@ -830,7 +830,7 @@ mirror. Architecture, layouts and licence: [IDEOGRAM_4_6_ARCHITECTURE](../Resear
 
 - **Use.** `hartsy image "<prompt>" -m ideogram4.6-dev`. A plain prompt or a JSON caption works. `--reference-image` (repeatable) edits or
   combines images; snapback then restores the pixels the edit did not change (`--snapback off` keeps the raw output).
-  `--magic-prompt <folder>` first expands the prompt into a JSON caption with Ideogram's LoRA on the Qwen3-VL-8B encoder. The magic prompt runs on the INT8 encoder with its LoRA; the CPU and the 4090 runs of 2026-12-10 gave coherent captions (see [#1788](https://github.com/HartsyAI/HartsyInference/pull/1788)).
+  `--magic-prompt <folder>` first expands the prompt into a JSON caption with Ideogram's LoRA on the Qwen3-VL-8B encoder. On the RTX 3060 (2026-12-15) the real INT8 encoder and the real LoRA wrote a coherent caption for "a fox reading a newspaper on a park bench in autumn" (the text is in the PR body). The 4090 runs of 2026-12-10 wrote captions whose text was not checked.
 - **Checkpoints.** The INT8 ConvRot file (the catalog's) and the bf16 file ran. The fp8, nf4 and split-attention layouts are tested on
   tiny files only.
 - **RTX 4090** (INT8, 12 steps, 2026-12-10): 14 to 16 s for a 1024x1024 image or a one-reference edit with the files in memory, 40 s at
@@ -839,7 +839,7 @@ mirror. Architecture, layouts and licence: [IDEOGRAM_4_6_ARCHITECTURE](../Resear
 - **RTX 3060** (INT8): 512x512 and 1024x1024 images and two edits came out right or as on the RTX 4090. No usable speed figure: the
   disk was busy.
 - **Against Ideogram's code** (2026-12-10): two whole 512x512 edits from the same noise and INT8 weights match at 49.4 and 45.4 dB
-  ([numbers](PARITY_VERIFICATION.md)). Some edits come out weak, such as a horse asked to be white that keeps a dark mane, tail and lower legs. Measured at 512x512 only; **1024x1024 open**.
+  ([numbers](PARITY_VERIFICATION.md)). At 512x512 the horse edit came out fully white in both our output and Ideogram's code. The partly white horse (dark mane, tail and lower legs) was seen only at 1024x1024, seed 4201, and is **open**: it is not measured against Ideogram's code.
 - **Not run:** Vulkan, ComfyUI side by side, 4096x4096, SwarmUI.
 
 ### Flux.2 Klein 4B

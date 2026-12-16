@@ -81,8 +81,8 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Broaden native FP8 end-to-end validation and document default policy per GPU/model; existing paths are built.
 - [ ] W8A8: meet the existing end-to-end quality gate (SmoothQuant previously failed SSIM 0.95).
   Investigate grouped-K, mixed-precision layer selection, or timestep-aware calibration; do not weaken the gate.
-- [ ] Ideogram 4.6 weak edits at 1024x1024 are unmeasured: the comparison with Ideogram's code and the PSNR were run at 512x512 only (49.4 and 45.4 dB, same weakness in Ideogram's own code). Run the 1024 case (seed 4201, the A5 horse) through both, which needs about 40 minutes of the RTX 3060 under its own ticket.
-- [x] The packed INT8 Qwen3-VL decode with a LoRA adjunct: not a defect. The repro fed each side its own argmax, so a flipped prefill argmax (CPU 125, CUDA 434) made the two decode steps for different tokens. With one forced token the decode agrees (relRMS 1.15e-2, 3060, 2026-12-15). Test fixed in #1788.
+- [ ] Ideogram 4.6 weak edits at 1024x1024 are unmeasured. At 512x512 the horse edit came out fully white in both our output and Ideogram's code (49.4 dB); the partly white horse with a dark mane, tail and lower legs was seen only at 1024x1024, seed 4201. At 512x512 both codes share the small lake and the missing mountains of the two-reference edit (45.4 dB). Run the 1024 case through both (about 40 minutes of the RTX 3060, under its own ticket).
+- [x] A packed INT8 Qwen3-VL decode with a LoRA adjunct was checked on the RTX 3060 (2026-12-15) and agrees with the CPU when both sides decode the same token (relRMS 1.15e-2). An earlier comparison against the CPU looked like a defect because each side decoded its own argmax; that test is fixed in #1788.
 - [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
   images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
