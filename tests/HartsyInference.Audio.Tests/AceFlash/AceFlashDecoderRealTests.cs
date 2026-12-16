@@ -1,0 +1,52 @@
+using System.Diagnostics;
+using HartsyInference.Audio.Models.Music;
+using HartsyInference.Audio.Tests.VoiceIsolator;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.ModelAssets.Checkpoints;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Audio.Tests.AceFlash;
+
+/// <summary>The released ACE Music V1 Flash audio decoder against upstream's F32 (<c>tests/python-reference/dump_ace_flash_decoder_real.py</c>). <c>ACE_FLASH_DECODER_REFERENCE</c> is that
+/// script's output folder, <c>ACE_FLASH_RELEASE</c> the release folder (holds <c>decoder/</c>), <c>ACE_FLASH_COMFY</c> the ComfyUI file.</summary>
+[Trait("Category", "Integration")]
+public sealed class AceFlashDecoderRealTests(ITestOutputHelper output)
+{
+    [CudaRealWeightsFact("ACE_FLASH_DECODER_REFERENCE", "ACE_FLASH_RELEASE")]
+    public void ReleasedWeights_OnCuda_GiveUpstreamsSamples() =>
+        Compare(Path.Combine(Environment.GetEnvironmentVariable("ACE_FLASH_RELEASE")!, "decoder", "weights.safetensors"));
+
+    [CudaRealWeightsFact("ACE_FLASH_DECODER_REFERENCE", "ACE_FLASH_COMFY")]
+    public void ComfyWeights_OnCuda_GiveUpstreamsSamples() => Compare(Environment.GetEnvironmentVariable("ACE_FLASH_COMFY")!);
+
+    private void Compare(string path)
+    {
+        string folder = Environment.GetEnvironmentVariable("ACE_FLASH_DECODER_REFERENCE")!;
+        using CheckpointSource file = CheckpointSource.Open(path, new CheckpointOpenOptions()), flow = CheckpointSource.Open(Path.Combine(folder, "flow_reference.safetensors"), new CheckpointOpenOptions()),
+            expected = CheckpointSource.Open(Path.Combine(folder, "decoder_reference.safetensors"), new CheckpointOpenOptions());
+        using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        using AceFlashDecoder decoder = AceFlashDecoder.Load(file.Weights);
+        cuda.PreloadWeights(decoder.EnumerateWeights());
+        Tensor rows = flow.Weights["latents"];
+        using Tensor latents = new(new TensorShape(1, rows.Shape[0], rows.Shape[1]), DType.F32);
+        rows.AsReadOnlySpan<float>().CopyTo(latents.AsSpan<float>());
+        decoder.Decode(cuda, latents);
+        Stopwatch clock = Stopwatch.StartNew();
+        (float[] left, float[] right) = decoder.Decode(cuda, latents);
+        clock.Stop();
+        ReadOnlySpan<float> pcm = expected.Weights["pcm"].AsReadOnlySpan<float>();
+        Assert.Equal(pcm.Length, 2 * left.Length);
+        double error = 0, energy = 0;
+        for (int i = 0; i < left.Length; i++)
+        {
+            error += Math.Pow(pcm[2 * i] - left[i], 2) + Math.Pow(pcm[2 * i + 1] - right[i], 2);
+            energy += Math.Pow(pcm[2 * i], 2) + Math.Pow(pcm[2 * i + 1], 2);
+        }
+        string report = $"relRMS {Math.Sqrt(error / energy):E2}; {left.Length / (double)AceFlashDecoder.SampleRate:F1} s of audio in {clock.Elapsed.TotalSeconds:F2} s, "
+            + $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
+        output.WriteLine(report);
+        Assert.True(Math.Sqrt(error / energy) < 2e-3, report);
+    }
+}
