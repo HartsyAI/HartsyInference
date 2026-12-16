@@ -142,7 +142,7 @@ internal static class Haru122bModel
     }
 
     /// <summary>Gives the experts a device cache of whatever the dense weights left free, less <see cref="ReserveBytes"/>.</summary>
-    private static IDisposable AttachExperts(IBackend backend, Release release, HartsyInference.LLM.Transformer.IExpertOffloadTarget target)
+    internal static ExpertCacheScope AttachExperts(IBackend backend, Release release, HartsyInference.LLM.Transformer.IExpertOffloadTarget target)
     {
         long free = backend.FreeMemoryBytes();
         long budget = free - ReserveBytes;
@@ -167,8 +167,11 @@ internal static class Haru122bModel
     }
 
     /// <summary>The expert cache, and the backend's cast-caching switch put back when it goes.</summary>
-    private sealed class ExpertCacheScope(IDisposable offload, IBackend backend, bool castsBefore) : IDisposable
+    internal sealed class ExpertCacheScope(HartsyInference.Core.Moe.MoeExpertOffload offload, IBackend backend, bool castsBefore) : IDisposable
     {
+        /// <summary>The cache, for a caller that reads its counters.</summary>
+        internal HartsyInference.Core.Moe.MoeExpertOffload Offload => offload;
+
         public void Dispose()
         {
             offload.Dispose();
