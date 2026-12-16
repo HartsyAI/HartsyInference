@@ -63,16 +63,17 @@ public sealed class HaruPipeline : IDisposable
     {
         ArgumentNullException.ThrowIfNull(backend);
         HaruConfig config = HaruConfig.FromJson(File.ReadAllText(configPath));
-        HaruTextCodec text;
-        using (FileStream json = File.OpenRead(tokenizerPath))
-        {
-            text = HaruTextCodec.From(HaruTokenizer.Load(json, config));
-        }
         HfQuantCheckpoint checkpoint = HfQuantCheckpoint.OpenFiles([weightsPath]);
+        HaruTextCodec text;
         IReadOnlyDictionary<string, Tensor> weights;
         IDisposable owner;
         try
         {
+            RefuseUnreadableWeights(backend, checkpoint, precision);
+            using (FileStream json = File.OpenRead(tokenizerPath))
+            {
+                text = HaruTextCodec.From(HaruTokenizer.Load(json, config));
+            }
             (weights, owner) = HaruWeights.Load(checkpoint, precision, cachePath);
         }
         catch
@@ -88,6 +89,20 @@ public sealed class HaruPipeline : IDisposable
         {
             owner.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Refuses a precision whose quantized matrices <paramref name="backend"/> cannot multiply by, before a cache of them is written
+    /// (several GB) and the first step fails on the first weight.</summary>
+    private static void RefuseUnreadableWeights(IBackend backend, HfQuantCheckpoint checkpoint, HaruPrecision precision)
+    {
+        foreach (DType dtype in checkpoint.Weights.Values.Select(w => HaruWeights.TargetDType(w, precision)).Distinct())
+        {
+            if (dtype.IsQuantized && !backend.Capabilities.SupportsQuantizedType(dtype))
+            {
+                throw new NotSupportedException($"Haru at {precision} keeps matrices in {dtype.Name}, which {backend.Capabilities.Name} cannot "
+                    + "multiply by. Use the native (BF16) precision on this device, or a GPU backend.");
+            }
         }
     }
 
