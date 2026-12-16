@@ -99,7 +99,7 @@ public sealed class Qwen4VlGenerator
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
         // The prefill's time runs from here, with the prompt already built and tokenized; the caller adds the tower's time (TextService.RunVision).
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens);
+        float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens, cancel);
         IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
         return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent,
             prompt.Ids.Length, cancel, halted, started);

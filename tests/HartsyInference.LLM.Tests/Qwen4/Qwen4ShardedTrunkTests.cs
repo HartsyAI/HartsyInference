@@ -151,7 +151,7 @@ public sealed class Qwen4ShardedTrunkTests
     private static long ExpertBytes(Qwen4Config cfg) => 3L * cfg.MoeIntermediateSize * cfg.HiddenSize * sizeof(float);
 
     /// <summary>Runs a missed expert on the F32 reference over the weights the offload resolved, as <c>PackedExpertHostRunner</c> does for packed ones.</summary>
-    private sealed class F32HostRunner(Func<MoeExpertOffload> offload, int hidden, int intermediate) : IExpertHostRunner
+    internal sealed class F32HostRunner(Func<MoeExpertOffload> offload, int hidden, int intermediate) : IExpertHostRunner
     {
         public int Calls { get; private set; }
 
