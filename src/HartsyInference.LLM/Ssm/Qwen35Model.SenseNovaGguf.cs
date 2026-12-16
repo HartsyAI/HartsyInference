@@ -253,8 +253,9 @@ public sealed unsafe partial class Qwen35Model
     /// <summary>A copy of the <c>[out, in]</c> matrix <paramref name="src"/> whose input columns, grouped in heads of <paramref name="headCols"/>,
     /// are moved from tiled to grouped order. A quantized matrix keeps its type when its block width divides the head width (Q8_0, Q4_0, Q4_1, Q5_0,
     /// Q5_1 and NVFP4 against 128-wide heads), because a head is then a whole number of blocks and moves as bytes; one whose blocks are wider (the
-    /// K-quants, 256 elements) is widened to F16 first, since the permutation would cut through a block.</summary>
-    internal static Tensor UntileColumns(Tensor src, int keyHeads, int repeat, int headCols, List<Tensor> owned)
+    /// K-quants, 256 elements) is widened to F16 first, since the permutation would cut through a block. <paramref name="keepWholeBlocks"/> false widens
+    /// every quantized matrix, which is the route a caller takes when it wants F16 weights regardless.</summary>
+    internal static Tensor UntileColumns(Tensor src, int keyHeads, int repeat, int headCols, List<Tensor> owned, bool keepWholeBlocks = true)
     {
         if (repeat == 1) return src;   // identity: keep the file's quantization, no widening
         long rows = src.Shape[0], cols = src.Shape[1];
@@ -263,7 +264,7 @@ public sealed unsafe partial class Qwen35Model
         {
             throw new InvalidDataException($"{cols} columns do not divide into {heads} heads of {headCols}.");
         }
-        bool wholeBlocks = src.DType.IsQuantized && headCols % src.DType.BlockElementCount == 0;
+        bool wholeBlocks = keepWholeBlocks && src.DType.IsQuantized && headCols % src.DType.BlockElementCount == 0;
         Tensor source = src.DType.IsQuantized && !wholeBlocks ? GgufDequantizer.Dequantize(src, DType.F32) : src;
         // The unit a head is made of: one element of a plain tensor, one block of a block-quantized tensor whose width divides the head.
         long unitElements = wholeBlocks ? src.DType.BlockElementCount : 1;

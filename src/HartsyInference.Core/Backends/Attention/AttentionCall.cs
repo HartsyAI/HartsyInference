@@ -70,6 +70,12 @@ public readonly record struct AttentionCall
     /// batch. Only a row that declares <see cref="AttentionKernelCapability.SequenceLengths"/> reads such a call.</summary>
     public int[]? SequenceLengths { get; init; }
 
+    /// <summary>With <see cref="SequenceLengths"/>, the same lengths as an I32 <c>[B]</c> tensor on the device, which the kernels read
+    /// instead of an upload of the host values: a captured decode step reads whatever its owner wrote there before the replay. The host
+    /// values then only bound the work (the split geometry), so each must be at least its device value. Only a row that declares
+    /// <see cref="AttentionKernelCapability.DeviceSequenceLengths"/> reads such a call (CUDA's one-row-per-sequence decode).</summary>
+    public Tensor? DeviceSequenceLengths { get; init; }
+
     /// <summary>When set, receives every row's natural-log LSE (§3) as F32 <c>[B, Hq, Sq]</c>. Only a row that declares
     /// <see cref="AttentionKernelCapability.Lse"/> writes it.</summary>
     public Tensor? Lse { get; init; }
