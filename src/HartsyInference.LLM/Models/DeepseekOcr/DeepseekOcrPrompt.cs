@@ -4,6 +4,12 @@ namespace HartsyInference.LLM.Models.DeepseekOcr;
 
 /// <summary>The token layout of a DeepSeek-OCR-family prompt for one image: the begin-of-sentence token, then the text before the image, one
 /// placeholder per vision row, then the text after (the processor's <c>plain</c> template, which adds no role markers).</summary>
+/// <remarks><para>Scope: the Unlimited-SVG prompt (<c>&lt;image&gt; SVG:</c>), one global view, no tiles. The OCR modes of DeepSeek-OCR itself are
+/// not covered: upstream strips the prompt, maps <c>&lt;|grounding|&gt;</c> and <c>&lt;td&gt;</c> to one id each and keeps special tokens such as
+/// <c>&lt;td&gt;</c> in the reply, and this class and <c>DeepseekOcrDecoder</c> do none of that.</para>
+/// <para>Only the constant prompt is tokenized. The tokenizer's added tokens with <c>special: false</c> (User, Assistant, fill-in-the-middle and
+/// tool markers) match in any text given to it, so a path that tokenizes user text must escape them first; this model has no such path (the
+/// service ignores the request's text), and none is added here.</para></remarks>
 public static class DeepseekOcrPrompt
 {
     /// <summary>The literal the prompt text marks the image with; the processor's <c>image_token</c>.</summary>

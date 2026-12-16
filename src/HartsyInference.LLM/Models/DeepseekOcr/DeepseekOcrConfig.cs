@@ -47,8 +47,14 @@ public sealed record DeepseekOcrConfig
         HfConfigFields root = new(config, "config", "DeepSeek-OCR");
         HfConfigFields text = root.Object("language_config");
         JsonElement languageElement = config.GetProperty("language_config");
-        if (text.Bool("use_mla", false))
+        // An absent use_mla means true upstream (DeepseekV2Config), so the checkpoint has to say false.
+        if (text.Bool("use_mla", true))
             throw new HartsyInferenceException("DeepSeek-OCR config: language_config.use_mla must be false; the engine runs the plain multi-head variant.");
+        string activation = text.OptionalString("hidden_act") ?? "silu";
+        if (!string.Equals(activation, "silu", StringComparison.Ordinal))
+            throw new HartsyInferenceException($"DeepSeek-OCR config: hidden_act '{activation}' is not supported (silu only).");
+        if (text.Bool("attention_bias", false))
+            throw new HartsyInferenceException("DeepSeek-OCR config: attention_bias is not supported.");
         if (languageElement.TryGetProperty("rope_scaling", out JsonElement scaling) && scaling.ValueKind != JsonValueKind.Null)
             throw new HartsyInferenceException("DeepSeek-OCR config: rope_scaling is not supported.");
         string topk = text.OptionalString("topk_method") ?? "greedy";
