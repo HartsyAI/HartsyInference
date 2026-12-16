@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Tests.Shared;
@@ -9,8 +10,14 @@ namespace HartsyInference.LLM.Tests;
 
 /// <summary>Pins the three linear helpers <c>CudaBackend</c> shares since #1801 (<c>RunInt8GemmDequant</c>, <c>LaunchDp4aGemv</c>,
 /// <c>LinearOnHostDequant</c>) on small synthetic weights: every route is checked to have run, to repeat bit for bit, and (where a route has a
-/// twin) to match it bit for bit. Each output's SHA-256 prefix is written to the test output, so a refactor of these helpers can be compared
-/// with its parent commit on the same card by diffing the <c>HASH</c> lines.</summary>
+/// twin) to match it bit for bit. Each output's SHA-256 prefix is logged as a <c>HASH</c> line; no hash is asserted, so on its own the test
+/// shows only that every route ran, repeats bit for bit, and that the dp4a sidecar equals the own-quantize GEMV.</summary>
+/// <remarks>To check a change to these helpers, run this class at the change and at its parent commit on the same card, driver and cuBLAS
+/// (a diff across cards or drivers means nothing), then diff the sorted <c>HASH</c> lines:
+/// <c>dotnet test tests/HartsyInference.LLM.Tests/HartsyInference.LLM.Tests.csproj --filter FullyQualifiedName~CudaBackendSharedHelperHashTests --logger "console;verbosity=detailed"</c>.
+/// A changed <c>HASH</c> line means the change moved the numerics of the route that line names; find that route and decide whether
+/// the move was intended. On a card without the W8A8 kernels or the cuBLASLt int8 GEMM (pre-Turing), the W8A8 case fails with "did not run"
+/// rather than skipping, deliberately: a pin test must not pass without running its route.</remarks>
 [Trait("Category", "GpuIntegration")]
 public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
 {
@@ -43,13 +50,18 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         }
         backend.EnableW8A8 = false;
 
+        // The resident chain's other two GEMM routes must not run: no N tiling (vram.int8NChunk pinned to 0, which disables it), and
+        // no fused mma kernel (FusedInt8MmaCount unchanged; it takes only F16 outputs, and these are F32).
+        using IDisposable knobs = KnobProfileScope.Push(KnobProfile.Create("helper-hash").With(EngineKnobs.Int8NChunk, (int?)0));
         using Tensor int8 = Int8Weight(Rows, k, 14, out Tensor rowScale);
         using Tensor scale = rowScale;
         using Tensor residentInput = RandomF32(new TensorShape(16, k), 15);
         long before = backend.HostDequantCount;
+        long fusedBefore = backend.FusedInt8MmaCount;
         foreach ((string name, Tensor? bias) in new[] { ("int8-resident-nobias", (Tensor?)null), ("int8-resident-biasF32", biasF32) })
             Log(name, Repeat(name, () => RunLinear(backend, residentInput, int8, bias, 16)));
         Assert.Equal(before, backend.HostDequantCount);
+        Assert.Equal(fusedBefore, backend.FusedInt8MmaCount);
     }
 
     /// <summary>The dp4a decode GEMV for every dtype it admits: m = 1 fed by an <c>RmsNormEmitQ8</c> sidecar (the producer's Q8_1 bytes),
@@ -241,7 +253,7 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
     }
 
     /// <summary>An nvfp4 weight whose scale tensor has only <paramref name="rows"/> rows (the resident layout pads to 128), so the
-    /// resident unpack refuses it. Rows below 64 with at most four block columns stay inside that smaller tensor's swizzled index.</summary>
+    /// resident unpack refuses it. At most 64 rows with at most four block columns stay inside that smaller tensor's swizzled index.</summary>
     private static Tensor Nvfp4Weight(int rows, int columns, int seed, DType? dense, out Tensor blockScale, out Tensor globalScale)
     {
         Random rng = new(seed);
