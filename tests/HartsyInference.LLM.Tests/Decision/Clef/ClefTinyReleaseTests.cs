@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Ssm;
@@ -11,7 +12,8 @@ using Xunit;
 namespace HartsyInference.LLM.Tests.Decision.Clef;
 
 /// <summary>A tiny random Clef release folder (the tiny Qwen3.5 trunk of <c>Fixtures/Clef</c> with a 263-token vocabulary, a 32-wide joint head and a
-/// byte-level tokenizer) answered on the CPU backend. The answers must equal <c>clef_tiny_answers.json</c> byte for byte; that file was recorded before
+/// byte-level tokenizer) answered on the CPU backend, built through <see cref="ClefDecisionPipeline.Create"/> and opened through
+/// <see cref="ClefDecisionPipeline.Open"/>. The answers must equal <c>clef_tiny_answers.json</c> byte for byte; that file was recorded before
 /// the decision refactor, so a change to Clef's encoding, JSON rendering or scoring shows up here.</summary>
 public sealed class ClefTinyReleaseTests : IDisposable
 {
@@ -50,8 +52,55 @@ public sealed class ClefTinyReleaseTests : IDisposable
         Assert.Equal(expected, answer);
     }
 
+    [Fact]
+    public void Open_AnswersAsRecordedBeforeTheRefactor()
+    {
+        string expected = File.ReadAllText(Path.Combine(FixtureDir, "clef_tiny_answers.json")).Trim();
+        using CpuBackend backend = new();
+        using ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(_directory);
+
+        string answer = pipeline.Decide(backend, Request);
+
+        Assert.Equal(expected, answer);
+    }
+
+    [Fact]
+    public void Open_WithoutTheJointHead_IsRefusedNamingTheArchitecture()
+    {
+        File.Delete(Path.Combine(_directory, "joint_head.safetensors"));
+
+        HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => ClefDecisionPipeline.Open(_directory));
+
+        Assert.Equal($"'{_directory}' is not a Clef release (needs config.json, joint_head.safetensors and tokenizer.json); its architecture is "
+            + "'Qwen3_5ForConditionalGeneration', which no decision backend serves.", ex.Message);
+    }
+
+    [Fact]
+    public void Dispose_AfterADecision_ReleasesTheCheckpointFiles()
+    {
+        string shard = Path.Combine(_directory, "model-00001-of-00001.safetensors");
+        string head = Path.Combine(_directory, "joint_head.safetensors");
+        using (CpuBackend backend = new())
+        using (ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(_directory))
+        {
+            pipeline.Decide(backend, Request);
+            if (OperatingSystem.IsWindows())
+            {
+                // A mapped file cannot be deleted on Windows, so the deletes below only pass once the mapping is gone.
+                Exception? mapped = Record.Exception(() => File.Delete(shard));
+                Assert.True(mapped is IOException or UnauthorizedAccessException, $"deleting a mapped shard gave {mapped?.GetType().Name ?? "no error"}");
+            }
+        }
+
+        File.Delete(shard);
+        File.Delete(head);
+
+        Assert.False(File.Exists(shard));
+        Assert.False(File.Exists(head));
+    }
+
     /// <summary>The answers are rounded to four places; the token ids and spans pin the prompt itself, including the Python-style JSON of
-    /// the state (floats such as <c>1e-05</c> and <c>1e+16</c>, non-ASCII escapes).</summary>
+    /// the state (floats such as <c>1e-05</c> and <c>1e+16</c>, non-ASCII text left unescaped).</summary>
     [Fact]
     public void Encoder_TokensAsRecordedBeforeTheRefactor()
     {

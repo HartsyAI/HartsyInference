@@ -1,47 +1,15 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 
-namespace HartsyInference.Diffusion.Prompting;
+namespace HartsyInference.ModelAssets.Json;
 
-/// <summary>An integer literal kept as its digits, so a value past 64 bits survives like Python's <c>int</c>.</summary>
-internal readonly record struct PyInt(string Digits);
-
-/// <summary>An insertion-ordered JSON object; a repeated key keeps its first position and takes the last value, as a Python dict does.</summary>
-internal sealed class PyDict
-{
-    private readonly List<string> _keys = [];
-    private readonly Dictionary<string, object?> _values = new(StringComparer.Ordinal);
-
-    public int Count => _keys.Count;
-
-    public IReadOnlyList<string> Keys => _keys;
-
-    public bool ContainsKey(string key) => _values.ContainsKey(key);
-
-    public bool TryGetValue(string key, out object? value) => _values.TryGetValue(key, out value);
-
-    public void Set(string key, object? value)
-    {
-        if (!_values.ContainsKey(key))
-            _keys.Add(key);
-        _values[key] = value;
-    }
-
-    public object? Pop(string key)
-    {
-        if (!_values.Remove(key, out object? value))
-            return null;
-        _keys.Remove(key);
-        return value;
-    }
-
-    public object? Get(string key) => _values.TryGetValue(key, out object? value) ? value : null;
-}
-
-/// <summary>Python's <c>json.loads</c> and <c>json.dumps(separators=(",", ":"), ensure_ascii=False)</c>, because ComfyUI's Fibo 2.0
-/// caption handling goes through them: NaN and Infinity literals parse, floats print as <c>repr</c>, only control characters, quotes
-/// and backslashes are escaped. Values are null, bool, string, <see cref="PyInt"/>, double, <see cref="List{T}"/> and <see cref="PyDict"/>.</summary>
-internal static class PythonJson
+/// <summary>Python's <c>json.loads</c> and <c>json.dumps(..., ensure_ascii=False)</c>, for prompts whose exact characters are tokenized: NaN and
+/// Infinity literals parse, floats print as <c>repr</c>, only control characters, quotes and backslashes are escaped. The object model
+/// (<see cref="TryParse"/>, <see cref="Dumps(object?)"/>) holds null, bool, string, <see cref="PyInt"/>, double, <see cref="List{T}"/> and
+/// <see cref="PyDict"/> and prints compactly; the <see cref="JsonElement"/> forms print sorted and compact (<see cref="Render"/>) or with the
+/// default <c>", "</c> and <c>": "</c> separators in source order (<see cref="Dumps(JsonElement)"/>).</summary>
+public static class PythonJson
 {
     /// <summary>Parses <paramref name="text"/>; false when Python's decoder would raise <c>JSONDecodeError</c>.</summary>
     public static bool TryParse(string text, out object? value)
@@ -64,6 +32,35 @@ internal static class PythonJson
         StringBuilder builder = new();
         Write(builder, value);
         return builder.ToString();
+    }
+
+    /// <summary><c>json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)</c>; a string is used as is, unquoted.</summary>
+    public static string Render(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            return value.GetString()!;
+        }
+        StringBuilder sb = new();
+        WriteElement(sb, value, ",", ":", sortKeys: true);
+        return sb.ToString();
+    }
+
+    /// <summary><c>json.dumps(value, ensure_ascii=False)</c>: <c>", "</c> and <c>": "</c> separators, keys in source order. A string is quoted.</summary>
+    public static string Dumps(JsonElement value)
+    {
+        StringBuilder sb = new();
+        WriteElement(sb, value, ", ", ": ", sortKeys: false);
+        return sb.ToString();
+    }
+
+    /// <summary>Refuses an object that names a key twice, at any depth. Python's <c>json.loads</c> keeps the last value of a repeated key and
+    /// <see cref="JsonDocument"/> keeps both, so a repeated key would render another prompt than the reference does.</summary>
+    /// <exception cref="ArgumentException">A key is repeated.</exception>
+    public static void RejectDuplicateKeys(JsonElement value)
+    {
+        List<string> path = [];
+        if (FindDuplicate(value, path, out string? key)) throw new ArgumentException($"{string.Join(string.Empty, path)} names the key '{key}' twice; a JSON object must not repeat a key");
     }
 
     /// <summary>Python's <c>repr(float)</c>, with <c>json.dumps</c>'s spellings for the non-finite values.</summary>
@@ -166,7 +163,113 @@ internal static class PythonJson
         }
     }
 
-    private static void WriteString(StringBuilder builder, string text)
+    private static void WriteElement(StringBuilder sb, JsonElement value, string itemSeparator, string keySeparator, bool sortKeys)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                List<JsonProperty> props = [.. value.EnumerateObject()];
+                if (sortKeys)
+                {
+                    props.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                }
+                sb.Append('{');
+                for (int i = 0; i < props.Count; i++)
+                {
+                    if (i > 0)
+                    {
+                        sb.Append(itemSeparator);
+                    }
+                    WriteString(sb, props[i].Name);
+                    sb.Append(keySeparator);
+                    WriteElement(sb, props[i].Value, itemSeparator, keySeparator, sortKeys);
+                }
+                sb.Append('}');
+                break;
+            case JsonValueKind.Array:
+                sb.Append('[');
+                bool first = true;
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    if (!first)
+                    {
+                        sb.Append(itemSeparator);
+                    }
+                    first = false;
+                    WriteElement(sb, item, itemSeparator, keySeparator, sortKeys);
+                }
+                sb.Append(']');
+                break;
+            case JsonValueKind.String:
+                WriteString(sb, value.GetString()!);
+                break;
+            case JsonValueKind.Number:
+                sb.Append(Number(value.GetRawText()));
+                break;
+            case JsonValueKind.True:
+                sb.Append("true");
+                break;
+            case JsonValueKind.False:
+                sb.Append("false");
+                break;
+            default:
+                sb.Append("null");
+                break;
+        }
+    }
+
+    /// <summary>Walks the value; <paramref name="path"/> is filled (request, .name, [index]) only along the way down to a repeated key, so a request without one builds no strings.</summary>
+    private static bool FindDuplicate(JsonElement value, List<string> path, out string? key)
+    {
+        key = null;
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                HashSet<string> seen = new(StringComparer.Ordinal);
+                foreach (JsonProperty p in value.EnumerateObject())
+                {
+                    if (!seen.Add(p.Name))
+                    {
+                        path.Insert(0, "request");
+                        key = p.Name;
+                        return true;
+                    }
+                    if (FindDuplicate(p.Value, path, out key))
+                    {
+                        path.Insert(1, "." + p.Name);
+                        return true;
+                    }
+                }
+                return false;
+            case JsonValueKind.Array:
+                int index = 0;
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    if (FindDuplicate(item, path, out key))
+                    {
+                        path.Insert(1, $"[{index}]");
+                        return true;
+                    }
+                    index++;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>An integer literal keeps its digits; a literal with a fraction or exponent prints as <see cref="FloatRepr"/>.</summary>
+    private static string Number(string raw)
+    {
+        if (raw.AsSpan().IndexOfAny('.', 'e', 'E') < 0)
+        {
+            return raw;
+        }
+        return FloatRepr(double.Parse(raw, CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>Writes <paramref name="text"/> as a JSON string literal, escaping what Python escapes.</summary>
+    public static void WriteString(StringBuilder builder, string text)
     {
         builder.Append('"');
         foreach (char c in text)

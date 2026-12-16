@@ -10,7 +10,7 @@ namespace HartsyInference.LLM.Decision.Nemotron;
 public sealed record NemotronDecisionConfig
 {
     /// <summary>The attention layout this runtime reads: each question gets its own sequence of the shared state plus that question.</summary>
-    public const string OwnQuestionLayout = "state_sees_own_question";
+    public const string OwnQuestionLayout = SystemOneRequest.OwnQuestionLayout;
 
     /// <summary>The architecture name in <c>config.json</c>.</summary>
     public const string Architecture = "NemotronForDecision";
@@ -47,6 +47,13 @@ public sealed record NemotronDecisionConfig
 
     /// <summary>The layout of <c>decision.json</c>'s default.</summary>
     public string AttentionLayout { get; init; } = OwnQuestionLayout;
+
+    /// <summary>The limits a request is validated against: one option per label of its type.</summary>
+    internal SystemOneLimits SystemOneLimits => new()
+    {
+        MaxQuestions = MaxQuestions, MaxCandidatesPerRead = MaxCandidatesPerRead, NoulOptions = NoulOptions,
+        MaxOptions = Labels.ToDictionary(static kv => kv.Key, static kv => kv.Value.Length, StringComparer.Ordinal),
+    };
 
     /// <summary>Reads the two files' text.</summary>
     /// <exception cref="HartsyInferenceException">A field is missing, or the config is not a bidirectional Ministral-3 decision model.</exception>
