@@ -747,8 +747,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     /// <list type="bullet">
     /// <item><c>grow</c> (default): turn 2 grows the caches and reuses turn 1; a third turn grows again.</item>
     /// <item><c>refuse</c>: the growth has no room (the trunk's test hook), so turn 2 drops the conversation by name; turn 3 reuses turn 2.</item>
-    /// <item><c>image</c>: turn 1 also carries <c>QWEN4_IMAGE</c>; turn 2, its follow-up past the reserve, drops the image conversation by
-    /// name and equals the full prefill.</item>
+    /// <item><c>image</c>: turn 1 also carries <c>QWEN4_IMAGE</c>; turn 2, its follow-up past the reserve, prefills in full on the image
+    /// generator (no reuse) and equals the full prefill.</item>
     /// <item><c>old-routes</c>: the profile is applied before the load; turn 2 prefills in full with no reuse note.</item>
     /// </list>
     /// Turn 1 replies with one token. Each reused turn's greedy reply is compared with the same turn prefilled in full under another tenant,
@@ -833,7 +833,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 if (note is null || !note.Contains("growing the attention caches", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
                 break;
             case "image":
-                if (note is null || !note.Contains("image", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                // An image prompt runs on the image generator, which prefills in full and never offers the held state for reuse.
+                if (two.CachedPromptTokens != 0) failures.Add($"the image follow-up reused {two.CachedPromptTokens}");
+                if (note is not null && !note.Contains("image", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
                 if (two.Text != full.Text) failures.Add("the image follow-up differs from the full prefill");
                 break;
             case "old-routes":

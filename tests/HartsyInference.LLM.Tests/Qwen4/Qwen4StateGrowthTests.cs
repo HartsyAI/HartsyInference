@@ -121,7 +121,7 @@ public sealed class Qwen4StateGrowthTests
     }
 
     /// <summary>Captured decode steps, a growth, then more captured steps on CUDA: the segments over the moved caches are released and
-    /// recaptured (no replay of a freed buffer), and every row equals a state sized for the context from the start (graphs on both).
+    /// recaptured (no replay of a freed buffer), and every row equals eager steps on a state sized for the context from the start.
     /// A budget past the sequence keeps every step on the graph.</summary>
     [CudaFact]
     [Trait("Category", "GpuIntegration")]
@@ -129,27 +129,33 @@ public sealed class Qwen4StateGrowthTests
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
         // The packed real-shape trunk (the step-graph tests' model): the tiny F32 checkpoint's host matrices do not take a captured step.
-        using Qwen4Model model = Qwen4RealShapeModel.Build(cuda, [true, false], fileTypes: true, reservedContext: 32);
+        // The sized state steps on its own eager model: steps alternating between two states on one model never stay long enough to capture.
+        bool[] layers = [true, true, true, false];
+        using Qwen4Model model = Qwen4RealShapeModel.Build(cuda, layers, fileTypes: true, reservedContext: 32);
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(cuda, layers, fileTypes: true, reservedContext: 256);
         model.UseStepGraph = true;
+        eager.UseStepGraph = false;
         Random random = new(5);
         int[] ids = [.. Enumerable.Range(0, 40).Select(_ => random.Next(model.Config.VocabSize))];
-        using Qwen4DecodeState grown = model.NewState(32), sized = model.NewState(256);
-        List<float> got = [.. model.Advance(grown, ids[..24], null)], want = [.. model.Advance(sized, ids[..24], null)];
+        using Qwen4DecodeState grown = model.NewState(32), sized = eager.NewState(256);
+        List<float> got = [.. model.Advance(grown, ids[..24], null)], want = [.. eager.Advance(sized, ids[..24], null)];
         for (int t = 24; t < 30; t++)
         {
             got.AddRange(model.Advance(grown, ids[t..(t + 1)], null));
-            want.AddRange(model.Advance(sized, ids[t..(t + 1)], null));
+            want.AddRange(eager.Advance(sized, ids[t..(t + 1)], null));
         }
-        long recaptures = model.StepGraphStats.Recaptures, captures = model.StepGraphStats.Captures;
-        Assert.True(captures > 0, "no step was captured before the growth");
+        long recaptures = model.StepGraphStats.Recaptures, captures = model.StepGraphStats.Captures, replays = model.StepGraphReplays;
+        Assert.True(captures > 0 && replays > 0, "no step was captured and replayed before the growth");
         model.ReleaseStepGraphs(grown);
+        Assert.Equal(0, model.CapturedStepSegments);
         Assert.Null(model.TryGrowState(grown, 256, out _));
         for (int t = 30; t < 40; t++)
         {
             got.AddRange(model.Advance(grown, ids[t..(t + 1)], null));
-            want.AddRange(model.Advance(sized, ids[t..(t + 1)], null));
+            want.AddRange(eager.Advance(sized, ids[t..(t + 1)], null));
         }
         Assert.True(model.StepGraphStats.Captures + model.StepGraphStats.Recaptures > captures + recaptures, "nothing was captured after the growth");
+        Assert.True(model.StepGraphReplays > replays, "no step after the growth replayed a graph");
         Assert.Equal(0, model.StepGraphStats.OutOfMemoryBackoffs);
         Assert.Equal(want, got);
     }
