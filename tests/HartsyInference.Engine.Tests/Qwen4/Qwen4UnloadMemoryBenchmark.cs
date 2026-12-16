@@ -23,6 +23,8 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// <item><c>QWEN4_UNLOAD_FOLLOWUP</c>: 1 sends a second turn on the same conversation key, so the retained prefix cache is filled before
 /// the unload.</item>
 /// <item><c>QWEN4_UNLOAD_IMAGE</c>: 1 adds an image turn to each cycle (the model's mmproj sidecar must sit beside it).</item>
+/// <item><c>QWEN4_UNLOAD_ALWAYS_FREE</c>: 1 sends every request with <c>AlwaysFreeMemory</c>, so each request loads and frees the model
+/// and the cycle's records are taken after its last request.</item>
 /// <item><c>QWEN4_UNLOAD_DROP_CACHE</c>: 1 advises the model files' clean page cache away before each load, so a container whose memory limit
 /// counts the page cache admits the load on what processes hold.</item>
 /// <item><c>QWEN4_UNLOAD_OUT</c>: the report file; the report is also written to the test output.</item>
@@ -36,6 +38,9 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
 {
     private const int TopMappings = 14;
 
+    /// <summary>Every request frees its model when it ends (<see cref="TextRequest.AlwaysFreeMemory"/>), set from <c>QWEN4_UNLOAD_ALWAYS_FREE</c>.</summary>
+    private static bool _alwaysFree;
+
     [Qwen4RealWeightsFact(needsProbePrompt: false)]
     public async Task LoadAnswerUnload_Cycles_RecordsWhatTheProcessKeeps()
     {
@@ -47,11 +52,13 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         bool followUp = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_FOLLOWUP") == "1";
         bool dropCache = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_DROP_CACHE") == "1";
         bool image = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_IMAGE") == "1";
+        _alwaysFree = Environment.GetEnvironmentVariable("QWEN4_UNLOAD_ALWAYS_FREE") == "1";
         List<Snapshot> records = [];
         StringBuilder log = new();
         string knobs = Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS") ?? "";
         log.AppendLine(CultureInfo.InvariantCulture, $"model {Path.GetFileName(path)} device {device} placement {placement ?? "(auto)"} "
-            + $"cycles {cycles} tokens {tokens} followUp {followUp} image {image} serverGC {GCSettings.IsServerGC} knobs '{knobs}'");
+            + $"cycles {cycles} tokens {tokens} followUp {followUp} image {image} alwaysFree {_alwaysFree} "
+            + $"serverGC {GCSettings.IsServerGC} knobs '{knobs}'");
         records.Add(Snapshot.Take("start"));
         Exception? failure = null;
         using (InferenceEngine engine = new(device))
@@ -97,7 +104,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                     break;
                 }
                 records.Add(Snapshot.Take($"c{cycle} loaded"));
-                Assert.True(engine.Text.Unload(), $"Cycle {cycle}: Unload freed nothing.");
+                // With the per-request free every request already unloaded its model, so there is nothing left to unload.
+                if (!_alwaysFree) Assert.True(engine.Text.Unload(), $"Cycle {cycle}: Unload freed nothing.");
                 records.Add(Snapshot.Take($"c{cycle} unloaded"));
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
                 GC.WaitForPendingFinalizers();
@@ -153,6 +161,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         MaxTokens = tokens,
         EnableThinking = false,
         PrefixCacheKey = key,
+        AlwaysFreeMemory = _alwaysFree ? true : null,
     };
 
     /// <summary>Advises the clean page cache of every shard of the model away, so a container's memory limit sees only what processes hold.</summary>
@@ -179,7 +188,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         StringBuilder sb = new(header);
         sb.AppendLine();
         sb.AppendLine("MB             |   VmRSS |  RssAnon |  RssFile | RssShmem |   VmLck |  GC heap | GC commit | malloc used | "
-            + "malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies");
+            + "malloc free | mmapped | pinned(eng) | guard avail | cg anon | cg file | threads | native buf | mmap | host copies | meminfo avail");
         foreach (Snapshot r in records)
         {
             sb.AppendLine(CultureInfo.InvariantCulture,
@@ -187,7 +196,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                 + $"{r.GcHeapBytes >> 20,8} | {r.GcCommittedBytes >> 20,9} | {r.MallocUsedBytes >> 20,11} | {r.MallocFreeBytes >> 20,11} | "
                 + $"{r.MallocMappedBytes >> 20,7} | {r.EnginePinnedBytes >> 20,11} | {r.MemAvailableKb >> 10,11} | {r.CgroupAnonBytes >> 20,7} | "
                 + $"{r.CgroupFileBytes >> 20,7} | {r.Threads,7} | "
-                + $"{r.NativeBufferBytes >> 20,10} | {r.MappedBytes >> 20,4} | {r.HostCopyBytes >> 20,11}");
+                + $"{r.NativeBufferBytes >> 20,10} | {r.MappedBytes >> 20,4} | {r.HostCopyBytes >> 20,11} | {r.MeminfoAvailableKb >> 10,13}");
         }
         foreach (Snapshot r in records)
         {
@@ -206,7 +215,7 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
     private sealed record Snapshot(string Label, long RssKb, long RssAnonKb, long RssFileKb, long RssShmemKb, long VmLckKb, long GcHeapBytes,
         long GcCommittedBytes, long MallocUsedBytes, long MallocFreeBytes, long MallocMappedBytes, long EnginePinnedBytes, long MemAvailableKb,
         long CgroupAnonBytes, long CgroupFileBytes, int Threads, long NativeBufferBytes, long MappedBytes, long HostCopyBytes,
-        IReadOnlyList<Mapping> Top, string Kinds, string ThreadNames)
+        IReadOnlyList<Mapping> Top, string Kinds, string ThreadNames, long MeminfoAvailableKb)
     {
         /// <summary>One line for the progress log.</summary>
         public string Brief() =>
@@ -227,7 +236,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
                 status.GetValueOrDefault("VmLck"), GC.GetTotalMemory(false), GC.GetGCMemoryInfo().TotalCommittedBytes, used, free, mapped,
                 PinnedHostMemory.Bytes, (HostMemoryInfo.AvailableBytes() ?? -1024) >> 10, cgroup.GetValueOrDefault("anon"),
                 cgroup.GetValueOrDefault("file"), self.Threads.Count, NativeBuffer.LiveBytes, MmapHandle.LiveMappedBytes,
-                StreamedWeightHostCopies.ProcessBytesHeld, top, kinds, ReadThreadNames());
+                StreamedWeightHostCopies.ProcessBytesHeld, top, kinds, ReadThreadNames(),
+                ReadKeyed("/proc/meminfo").GetValueOrDefault("MemAvailable", -1));
         }
 
         private static Dictionary<string, long> ReadKeyed(string file)
