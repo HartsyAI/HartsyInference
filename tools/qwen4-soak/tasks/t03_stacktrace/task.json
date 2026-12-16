@@ -1,0 +1,7 @@
+{
+  "id": "t03_stacktrace",
+  "title": "Fix the crash in the expense report",
+  "ticket": "RPT-5520",
+  "prompt": "Running the March expense report crashes:\n\n```\n$ python -m report.cli data/march.csv\nTraceback (most recent call last):\n  File \"<frozen runpy>\", line 198, in _run_module_as_main\n  File \"<frozen runpy>\", line 88, in _run_code\n  File \"report/cli.py\", line 14, in <module>\n    main(sys.argv[1:])\n  File \"report/cli.py\", line 9, in main\n    for category, total in sorted(totals_by_category(rows).items()):\n                                  ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"report/totals.py\", line 21, in totals_by_category\n    out[row[\"category\"]] = out.get(row[\"category\"], 0.0) + float(row[\"amount\"])\n                                                                ~~~^^^^^^^^^^\nKeyError: 'amount'\n```\n\nThe March file comes from the legacy exporter, which names the money column `value` instead of `amount`. Fix `report/totals.py` so that both column names work everywhere in the module. While you are there: rows whose amount is empty must be skipped (not counted as zero, and not counted in averages), and amounts may have spaces around them. A category whose rows are all skipped must not appear in the results.",
+  "grading": {"kind": "unittest"}
+}

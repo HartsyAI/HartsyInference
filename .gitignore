@@ -79,6 +79,7 @@ Desktop.ini
 !/tests/HartsyInference.Audio.Tests/Fixtures/Haru/*.safetensors
 !/tests/HartsyInference.Audio.Tests/Fixtures/UniversalBrain/*.safetensors
 !/tests/HartsyInference.Audio.Tests/Fixtures/Qwen3Asr/*.safetensors
+!/tests/HartsyInference.Audio.Tests/Fixtures/Magenta/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/ovis_image_tiny/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/bernini_tiny/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/stable_audio_open1_tiny/*.safetensors

@@ -33,12 +33,16 @@ public sealed class GgufTokenizer : ILlmTokenizer
     private readonly Dictionary<string, int> _mergeRank;     // "left right" → rank (priority)
     private readonly Dictionary<string, int> _specialByLiteral;
     private readonly string[] _specialLiterals;              // sorted by length desc (longest-match)
+    private readonly string[] _guardedLiterals;              // the special literals plus the plain added tokens shaped like template markers
+    private readonly Dictionary<string, int>? _markerLiteralToId;
     private readonly HashSet<int> _specialIds;
     private readonly Regex? _preTokenRegex;                  // family-specific pre-token split
     private readonly PreTokenizerPipeline? _pipeline;        // multi-stage HF pre-tokenizer (wins over the regex)
     private readonly bool _normalizeNfc;                     // the tokenizer.json normalizer is NFC (Qwen3.5): composed text before the split
     private readonly bool _ignoreMerges;                     // emit a whole pre-token directly if it's in vocab
     private readonly byte[]?[] _tokenBytes;                  // lazily filled id → decoded bytes
+    private readonly Regex? _literalRegex;                   // plain added tokens, longest first: matched in the raw text before the split
+    private readonly Dictionary<string, int>? _literalToId;
 
     public int? BosId { get; }
     public int? EosId { get; }
@@ -49,7 +53,7 @@ public sealed class GgufTokenizer : ILlmTokenizer
     /// <summary>Builds from GGUF metadata arrays. <paramref name="tokens"/> is the full vocab (index = id); <paramref name="merges"/> are "left right" byte-level pairs in rank order; <paramref name="tokenType"/> (optional) marks control/user-defined tokens; <paramref name="extraStopIds"/> adds end-of-turn ids. <paramref name="preTokenizerRegex"/> overrides the default GPT-2 split regex (Llama-3 differs in digit grouping and contraction casing); <paramref name="ignoreMerges"/> mirrors HF's <c>ignore_merges</c> — a pre-token that is itself a vocab entry is emitted directly instead of being re-derived by BPE. <paramref name="preTokenizer"/> (HF multi-stage pipeline) takes precedence over <paramref name="preTokenizerRegex"/>; <paramref name="normalizeNfc"/> composes the text to Unicode NFC first, as the Qwen3.5 <c>tokenizer.json</c> normalizer does.</summary>
     public GgufTokenizer(string[] tokens, string[]? merges, int[]? tokenType, int? bosId, int? eosId,
         IReadOnlyList<int>? extraStopIds = null, string? preTokenizerRegex = null, bool ignoreMerges = false,
-        PreTokenizerPipeline? preTokenizer = null, bool normalizeNfc = false)
+        PreTokenizerPipeline? preTokenizer = null, bool normalizeNfc = false, IReadOnlyDictionary<int, string>? literals = null)
     {
         _pipeline = preTokenizer;
         _normalizeNfc = normalizeNfc;
@@ -87,6 +91,30 @@ public sealed class GgufTokenizer : ILlmTokenizer
             }
         }
         _specialLiterals = _specialByLiteral.Keys.OrderByDescending(s => s.Length).ToArray();
+        if (literals is { Count: > 0 })
+        {
+            // Hugging Face "added tokens" that are not special: the encoder finds them in the raw text, ahead of the split, whether or not
+            // special tokens are being added; the decoder treats them as ordinary text, so they are not in the special set.
+            _literalToId = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach ((int id, string text) in literals)
+            {
+                if (id >= 0 && id < tokens.Length && text.Length > 0 && !_specialIds.Contains(id))
+                    _literalToId.TryAdd(text, id);
+            }
+            // A template-shaped token (<|User|>, <｜Assistant｜>) is ordinary text to the decoder, but a chat template renders it as a turn
+            // boundary. It is therefore not found in raw text: ordinary encoding would turn a message's own "<｜User｜>" into the marker, whatever the
+            // escaper did. A template names it through SpecialId, and SpecialLiterals lists it for the escaper that guards message content.
+            Dictionary<string, int> markers = _literalToId.Where(kv => LooksTemplateSpecial(kv.Key) || LooksFullWidthTemplateSpecial(kv.Key))
+                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+            foreach (string marker in markers.Keys) _literalToId.Remove(marker);
+            if (markers.Count > 0) _markerLiteralToId = markers;
+            if (_literalToId.Count > 0)
+                _literalRegex = new Regex(string.Join('|', _literalToId.Keys.OrderByDescending(k => k.Length).ThenBy(k => k, StringComparer.Ordinal).Select(Regex.Escape)),
+                    RegexOptions.CultureInvariant);
+            else _literalToId = null;
+        }
+
+        _guardedLiterals = _markerLiteralToId is null ? _specialLiterals : [.. _specialLiterals.Concat(_markerLiteralToId.Keys).OrderByDescending(l => l.Length)];
 
         BosId = bosId;
         EosId = eosId;
@@ -101,15 +129,32 @@ public sealed class GgufTokenizer : ILlmTokenizer
         StopIds = stops.ToArray();
     }
 
-    public int? SpecialId(string token) => _specialByLiteral.TryGetValue(token, out int id) ? id : null;
+    public int? SpecialId(string token) =>
+        _specialByLiteral.TryGetValue(token, out int id) ? id : _markerLiteralToId is not null && _markerLiteralToId.TryGetValue(token, out int marker) ? marker : null;
 
     /// <inheritdoc/>
-    public IReadOnlyList<string> SpecialLiterals => _specialLiterals;
+    public IReadOnlyList<string> SpecialLiterals => _guardedLiterals;
 
     public int[] EncodeOrdinary(string text)
     {
         if (text.Length == 0) return [];
         if (_normalizeNfc) text = NfcText.Compose(text);
+        if (_literalRegex is null) return EncodeSegment(text);
+        List<int> found = [];
+        int at = 0;
+        foreach (Match m in _literalRegex.Matches(text))
+        {
+            if (m.Index > at) found.AddRange(EncodeSegment(text[at..m.Index]));
+            found.Add(_literalToId![m.Value]);
+            at = m.Index + m.Length;
+        }
+        if (at < text.Length) found.AddRange(EncodeSegment(text[at..]));
+        return [.. found];
+    }
+
+    /// <summary>The pre-token split and BPE of text that holds no plain added token.</summary>
+    private int[] EncodeSegment(string text)
+    {
         List<int> ids = [];
         if (_pipeline is not null)
         {
@@ -206,6 +251,15 @@ public sealed class GgufTokenizer : ILlmTokenizer
 
     private static bool LooksSpecial(string token)
         => token.Length >= 2 && ((token[0] == '<' && token[^1] == '>') || (token[0] == '[' && token[^1] == ']'));
+
+    /// <summary>DeepSeek's spelling of the template-token shape: <c>&lt;｜...｜&gt;</c> with the full-width bar U+FF5C.</summary>
+    private static bool LooksFullWidthTemplateSpecial(string token)
+    {
+        if (token.Length < 4 || token[0] != '<' || token[1] != '\uFF5C' || token[^2] != '\uFF5C' || token[^1] != '>') return false;
+        for (int i = 2; i < token.Length - 2; i++)
+            if (token[i] == '<' || token[i] == '>' || token[i] == '\uFF5C') return false;
+        return true;
+    }
 
     /// <summary>Strict template-token shape: <c>&lt;|...|&gt;</c> with no nested angle brackets or pipes.</summary>
     private static bool LooksTemplateSpecial(string token)
