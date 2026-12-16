@@ -56,11 +56,25 @@ public static class ModelDownloader
     /// <summary>The file under each spelling of the asset's folder, in the order <see cref="ModelFolders.Spellings"/> gives.</summary>
     private static string? ExistingInFolders(string root, string targetSubdir, string fileName, bool ignoreCase)
     {
-        foreach (string folder in ModelFolders.Spellings(targetSubdir))
+        IReadOnlyList<string> folders = ModelFolders.Spellings(targetSubdir);
+        foreach (string folder in folders)
         {
             string? found = Existing(root, Path.Combine(folder, fileName), ignoreCase);
             if (found is not null)
                 return found;
+        }
+        if (!ignoreCase)
+            return null;
+        // A case-sensitive store can hold one folder under two spellings (a Linux install with both VAE/ and vae/). The case-insensitive
+        // lookup above keeps the spelling that exists, so every spelling is searched here too.
+        foreach (string folder in folders)
+        {
+            foreach (string directory in CaseInsensitivePath.DirectoryCandidates(root, folder))
+            {
+                string path = Path.Combine(directory, fileName);
+                if (File.Exists(path))
+                    return path;
+            }
         }
         return null;
     }
