@@ -18,7 +18,7 @@ namespace HartsyInference.Engine.Tests.Audio;
 /// time against the 133 ms frame, the expert cache's hits, admissions and per-call uploads (count, MiB and the host time waited) per frame, peak device
 /// memory and peak process memory. Before the conversation it runs the trunk alone on a plain chat turn in Japanese and in English
 /// (<c>HARU122B_TEXT_ONLY=0</c> turns that off) and writes <c>textonly.txt</c>. A pass is a run to the end with finite audio that holds speech, which is
-/// at least one second whose RMS is above -45 dBFS, and a text stream; speed is reported, not asserted. <c>HARU122B_FRAMES</c> defaults to 160.</summary>
+/// at least one second of separate 100 ms windows whose RMS is above -45 dBFS, and a text stream; speed is reported, not asserted. <c>HARU122B_FRAMES</c> defaults to 160.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class Haru122bRealRunTests(ITestOutputHelper output)
 {
@@ -156,9 +156,9 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         output.WriteLine($"first frame {seconds[0] * 1000:F0} ms; stages: {session.Stages.Describe(budget)}");
         output.WriteLine($"expert cache: {totalHits} hits, {totalStreamed} misses served from a per-call upload (hit rate {hitRate:P1}; {totalStreamedBytes / 1048576.0:F0} MiB, "
             + $"{totalWaitMs:F0} ms of host time waiting), {totalAdmitted} experts admitted ({totalBytes / 1048576.0:F0} MiB uploaded into the cache)");
-        (double sound, double rms, double peak, int firstFrame) = Speech(reply.AsSpan(0, seconds.Count * frameSamples), frameSamples);
-        output.WriteLine($"reply: {sound:F2} s above -45 dBFS in 1 s windows, first frame with sound {(firstFrame < 0 ? "none" : firstFrame.ToString())}, "
-            + $"RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS, peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS");
+        (double sound, double rms, double peak, double firstSound, string spans) = Speech(reply.AsSpan(0, seconds.Count * frameSamples), 24000);
+        output.WriteLine($"reply: {sound:F1} s of speech (separate 100 ms windows above -45 dBFS), first at {(firstSound < 0 ? "none" : firstSound.ToString("F1") + " s")}, "
+            + $"spans [{spans}] s, RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS, peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS");
         output.WriteLine("frames: " + Environment.NewLine + string.Join(Environment.NewLine, trace.Take(24)));
         output.WriteLine($"peak device {(total - minFree) / 1048576.0:F0} MiB of {total / 1048576.0:F0}; peak process working set {peakRam / 1048576.0:F0} MiB (mapped file pages count)");
         output.WriteLine($"text: {text}");
@@ -171,7 +171,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
             firstFrameMs = seconds[0] * 1000, hits = totalHits, streamedMisses = totalStreamed, streamedMiB = totalStreamedBytes / 1048576.0,
             streamedWaitMs = totalWaitMs, admitted = totalAdmitted, hitRate, admittedMiB = totalBytes / 1048576.0,
             secondsAboveMinus45 = sound, replyRmsDbfs = 20 * Math.Log10(Math.Max(rms, 1e-9)), replyPeakDbfs = 20 * Math.Log10(Math.Max(peak, 1e-9)),
-            firstFrameWithSound = firstFrame, frameTrace = trace,
+            firstSoundSeconds = firstSound, speechSpans = spans, frameTrace = trace,
             peakDeviceMiB = (total - minFree) / 1048576.0, totalDeviceMiB = total / 1048576.0, peakWorkingSetMiB = peakRam / 1048576.0,
             perFrameMs = seconds.Select(static s => s * 1000), perFrameStreamedMisses = cache.Select(static c => c.Streamed), perFrameStreamedMiB = cache.Select(static c => c.StreamedBytes / 1048576.0),
             perFrameWaitMs = cache.Select(static c => c.WaitMs), perFrameAdmitted = cache.Select(static c => c.Admitted), perFrameHits = cache.Select(static c => c.Hits),
@@ -179,50 +179,55 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
 
         Assert.All(reply, static v => Assert.True(float.IsFinite(v), "the reply holds a NaN or infinity"));
         Assert.True(scope is null || totalStreamed + totalHits > 0, "the expert cache was never asked for an expert");
-        Assert.True(sound >= 1.0, $"the reply holds no speech: {sound:F2} s above -45 dBFS (peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS, RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS)");
+        Assert.True(sound >= 1.0, $"the reply holds no speech: {sound:F1} s above -45 dBFS in 100 ms windows (peak {20 * Math.Log10(Math.Max(peak, 1e-9)):F1} dBFS, RMS {20 * Math.Log10(Math.Max(rms, 1e-9)):F1} dBFS)");
         Assert.False(string.IsNullOrWhiteSpace(text.ToString()), "the text stream is empty");
     }
 
-    /// <summary>The seconds of the reply that sit in one-second windows (8 frames, sliding by a frame) whose RMS is above -45 dBFS, the whole reply's
-    /// RMS and peak, and the first frame whose window is above that level (-1 for none).</summary>
-    private static (double Seconds, double Rms, double Peak, int FirstFrame) Speech(ReadOnlySpan<float> reply, int frameSamples)
+    /// <summary>The speech in a reply, measured in separate 100 ms windows (no overlap, so a burst is counted once): the seconds whose window RMS is above -45 dBFS,
+    /// the whole reply's RMS and peak, the time of the first such window in seconds (-1 for none), and the spans of consecutive loud windows as "from-to" seconds.</summary>
+    private static (double Seconds, double Rms, double Peak, double FirstSeconds, string Spans) Speech(ReadOnlySpan<float> reply, int sampleRate)
     {
-        int frames = reply.Length / frameSamples, window = 8;
-        double[] energy = new double[frames];
-        double total = 0, peak = 0;
-        for (int f = 0; f < frames; f++)
+        int window = sampleRate / 10, windows = reply.Length / window;
+        double limit = Math.Pow(10, -45 / 10.0), total = 0, peak = 0;
+        foreach (float v in reply)
         {
-            foreach (float v in reply.Slice(f * frameSamples, frameSamples))
-            {
-                energy[f] += (double)v * v;
-                peak = Math.Max(peak, Math.Abs(v));
-            }
-            total += energy[f];
+            total += (double)v * v;
+            peak = Math.Max(peak, Math.Abs(v));
         }
-        double limit = Math.Pow(10, -45 / 10.0) * frameSamples;
-        bool[] loud = new bool[frames];
-        int first = -1;
-        for (int f = 0; f + window <= frames; f++)
+        int loudCount = 0, spanStart = -1;
+        double first = -1;
+        List<string> spans = [];
+        for (int w = 0; w <= windows; w++)
         {
-            double sum = 0;
-            for (int k = 0; k < window; k++)
+            bool loud = false;
+            if (w < windows)
             {
-                sum += energy[f + k];
+                double sum = 0;
+                foreach (float v in reply.Slice(w * window, window))
+                {
+                    sum += (double)v * v;
+                }
+                loud = sum / window > limit;
             }
-            if (sum / window > limit)
+            if (loud)
             {
+                loudCount++;
                 if (first < 0)
                 {
-                    first = f;
+                    first = w / 10.0;
                 }
-                for (int k = 0; k < window; k++)
+                if (spanStart < 0)
                 {
-                    loud[f + k] = true;
+                    spanStart = w;
                 }
             }
+            else if (spanStart >= 0)
+            {
+                spans.Add($"{spanStart / 10.0:F1}-{w / 10.0:F1}");
+                spanStart = -1;
+            }
         }
-        double seconds = loud.Count(static l => l) * (double)frameSamples / 24000;
-        return (seconds, Math.Sqrt(total / Math.Max(1, reply.Length)), peak, first);
+        return (loudCount / 10.0, Math.Sqrt(total / Math.Max(1, reply.Length)), peak, first, string.Join(" ", spans));
     }
 
     private static double FrameRms(float[] user, int start, int length)
