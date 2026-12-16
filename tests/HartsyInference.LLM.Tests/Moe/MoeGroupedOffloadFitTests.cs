@@ -1,8 +1,13 @@
+using System.Reflection;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Moe.Residency;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Moe;
@@ -10,6 +15,7 @@ namespace HartsyInference.LLM.Tests.Moe;
 /// <summary>The room rule of the grouped offload route (<see cref="MoeFeedForward.GroupedOffloadFits"/>) on fake device-memory readings: the
 /// copies an earlier call released into a pool that keeps them count as room, so a layer after a cold one takes the route the first did,
 /// and the decline the loop runs instead is counted in the offload's stats.</summary>
+[Collection(MoeKnobCollection.Name)]
 public sealed class MoeGroupedOffloadFitTests
 {
     private const long MiB = 1L << 20, GiB = 1L << 30;
@@ -51,6 +57,64 @@ public sealed class MoeGroupedOffloadFitTests
         offload.RecordGroupedDecline();
         offload.RecordGroupedDecline();
         Assert.Equal(2, offload.Stats.GroupedDeclines);
+    }
+
+    /// <summary>The decision on a real quantized block with an offload attached, against a stand-in device that runs grouped experts and holds
+    /// none of the block's experts: with 1 MB free a 40-token batch declines for room and names its miss bytes (the caller counts that);
+    /// with the room it takes the route; with the route switched off it declines without naming room, so nothing is counted.</summary>
+    [Fact]
+    public void TheBlockDecides_FromTheDevicesReading()
+    {
+        using CpuBackend cpu = new();
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, 2, Hidden, Hidden, DType.Q8_0, DType.Q8_0, DType.Q8_0, patterns: Experts, seed: 3);
+        using MoeExpertOffload offload = new(new HostExpertCache(MiB), host: null, new DecayedLfuHysteresisPolicy(0.999, 0.25));
+        MoeFeedForward block = new(layer.Config, Hidden, lowVram: false) { FreeUploadBytes = 0 };
+        block.LoadWeights(layer.Weights, Qwen4MoeLayerFixture.Prefix);
+        block.AttachOffload(offload, layer: 0);
+        long expertBytes = 0;
+        foreach (Tensor w in block.EnumerateExpertWeights()) expertBytes += Tensor.ComputeByteSize(w.Shape, w.DType);
+
+        Assert.False(block.CanRunGroupedOffload(Device(cpu, free: MiB), Tokens, out long missing));
+        Assert.Equal(expertBytes, missing);
+        Assert.True(block.CanRunGroupedOffload(Device(cpu, free: 8 * GiB), Tokens, out missing));
+        Assert.Equal(0, missing);
+        try
+        {
+            KnobStore.Set(EngineKnobs.MoeGroupedOffload, false);
+            Assert.False(block.CanRunGroupedOffload(Device(cpu, free: MiB), Tokens, out missing));
+            Assert.Equal(0, missing);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.MoeGroupedOffload);
+        }
+    }
+
+    private const int Hidden = 256, Experts = 8, Tokens = 40;
+
+    /// <summary>The CPU backend as a device that runs grouped expert calls, holds no weight and has <paramref name="free"/> bytes free.</summary>
+    private static IBackend Device(IBackend cpu, long free)
+    {
+        NoRoomDevice reader = (NoRoomDevice)(object)DispatchProxy.Create<IBackend, NoRoomDevice>();
+        reader.Free = free;
+        return ForwardingBackend.Create(cpu, intercept: (IBackend)(object)reader, intercepted: new HashSet<string>(StringComparer.Ordinal)
+        {
+            nameof(IBackend.SupportsMoeExpertsGrouped), nameof(IBackend.IsWeightResident), nameof(IBackend.GetDeviceMemoryUsage),
+        });
+    }
+
+    /// <summary>A device reading for <see cref="Device"/>.</summary>
+    public class NoRoomDevice : DispatchProxy
+    {
+        public long Free { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            nameof(IBackend.SupportsMoeExpertsGrouped) => true,
+            nameof(IBackend.IsWeightResident) => false,
+            nameof(IBackend.GetDeviceMemoryUsage) => new DeviceMemoryUsage(Free, 24 * GiB, -1, -1, -1, -1),
+            _ => throw new NotSupportedException(targetMethod?.Name),
+        };
     }
 
     private static DeviceMemoryUsage Usage(long free, long reserved, long used) => new(free, 24 * GiB, reserved, used, -1, -1);

@@ -352,9 +352,13 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <param name="imageRows">The feature rows, <c>[placeholders, hidden]</c> host F32.</param>
     /// <param name="positions">Axis-major M-RoPE positions, <c>[3 · ids.Count]</c>.</param>
     /// <param name="replyTokens">The reply limit the attention caches are sized for beside the prompt (<see cref="ReserveContext"/>).</param>
-    /// <param name="cancel">Checked before the prefill and between its passes; a cancelled prefill drops the state.</param>
-    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens = 0,
-        CancellationToken cancel = default)
+    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens = 0) =>
+        PrefillWithImages(ids, imageTokenId, imageRows, positions, replyTokens, CancellationToken.None);
+
+    /// <summary><see cref="PrefillWithImages(IReadOnlyList{int}, int, float[], int[], int)"/>, checking <paramref name="cancel"/> before the
+    /// prefill and between its passes; a cancelled prefill drops the state.</summary>
+    public float[] PrefillWithImages(IReadOnlyList<int> ids, int imageTokenId, float[] imageRows, int[] positions, int replyTokens,
+        CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);

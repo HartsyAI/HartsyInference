@@ -54,15 +54,17 @@ public sealed class Qwen4StagePipelineTests
         using (model)
         {
             (float[] serial, _) = Run(model, ids, prompt, pipeline: false);
-            int firstStageAfterFailure = -1;
+            int firstStageAfterFailure = -1, split = model.Config.NumLayers / 2, secondStageLayer = split + 1, entered = 0;
             bool failed = false;
+            // Inside the second stage's layers of pass 1, so its pass is half run and its cleanup (the stream, the rotary tables) runs.
+            model.LayerHookForTest = (layer, _) =>
+            {
+                if (layer != secondStageLayer || Interlocked.Increment(ref entered) != 2) return;
+                Volatile.Write(ref failed, true);
+                throw new InvalidOperationException("injected stage-2 failure");
+            };
             model.PassHookForTest = (pass, stage) =>
             {
-                if (stage == 1 && pass == 1)
-                {
-                    failed = true;
-                    throw new InvalidOperationException("injected stage-2 failure");
-                }
                 if (stage == 0 && Volatile.Read(ref failed)) firstStageAfterFailure = pass;
             };
             try
@@ -79,6 +81,7 @@ public sealed class Qwen4StagePipelineTests
             finally
             {
                 model.PassHookForTest = null;
+                model.LayerHookForTest = null;
                 KnobStore.Clear(EngineKnobs.Qwen4StagePipeline);
             }
             (float[] after, long passes) = Run(model, ids, prompt, pipeline: true);

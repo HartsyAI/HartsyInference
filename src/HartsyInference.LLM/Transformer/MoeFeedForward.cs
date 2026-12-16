@@ -1309,19 +1309,23 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
                 if (!backend.IsWeightResident(w)) missing += Tensor.ComputeByteSize(w.Shape, w.DType);
         }
-        if (missing <= GroupedOffloadFreeUploadBytes || GroupedOffloadFits(missing, backend.GetDeviceMemoryUsage())) return true;
+        if (missing <= FreeUploadBytes || GroupedOffloadFits(missing, backend.GetDeviceMemoryUsage(), FreeUploadBytes)) return true;
         declinedMissing = missing;
         return false;
     }
 
+    /// <summary>Miss bytes this block's grouped offload calls upload without reading the device memory: <see cref="GroupedOffloadFreeUploadBytes"/>;
+    /// tests lower it so a small block reaches the memory rule.</summary>
+    internal long FreeUploadBytes { get; set; } = GroupedOffloadFreeUploadBytes;
+
     /// <summary>Whether a grouped offload call that uploads <paramref name="missingBytes"/> of misses fits the device: a mostly warm cache
-    /// (at most <see cref="GroupedOffloadFreeUploadBytes"/>) always does; otherwise the misses and <see cref="GroupedOffloadReserveBytes"/>
-    /// must fit what an allocation can take (<see cref="DeviceMemoryUsage.AvailableBytes"/>: the free bytes and the pool's idle bytes, so
-    /// the copies an earlier call released into a pool that keeps them count as room and the route does not depend on that history). A
-    /// device that reports no free memory keeps the loop.</summary>
-    internal static bool GroupedOffloadFits(long missingBytes, DeviceMemoryUsage usage)
+    /// (at most <paramref name="freeUploadBytes"/>) always does; otherwise the misses and <see cref="GroupedOffloadReserveBytes"/> must fit
+    /// what an allocation can take (<see cref="DeviceMemoryUsage.AvailableBytes"/>: the free bytes and the pool's idle bytes, so the copies
+    /// an earlier call released into a pool that keeps them count as room and the route does not depend on that history). A device that
+    /// reports no free memory keeps the loop.</summary>
+    internal static bool GroupedOffloadFits(long missingBytes, DeviceMemoryUsage usage, long freeUploadBytes = GroupedOffloadFreeUploadBytes)
     {
-        if (missingBytes <= GroupedOffloadFreeUploadBytes) return true;
+        if (missingBytes <= freeUploadBytes) return true;
         long available = usage.AvailableBytes;
         return available > 0 && missingBytes + GroupedOffloadReserveBytes <= available;
     }

@@ -77,6 +77,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _cfg = loaded.Config;
         _layerBackends = placement.BackendPerLayer();
         _outBackend = placement.LastBackend;
+        RetryOutOfMemoryPasses = _layerBackends.Any(static be => !be.Device.IsCpu);
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _ple = loaded.Ple;
@@ -1068,6 +1069,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 .CopyTo(hidden, 0);
             AdvancePass(st, second, null, imageTokenId, secondRows,
                 positions is null ? null : PositionsOf(positions, ids.Length, half, ids.Length - half)).CopyTo(hidden, half * _d);
+            // As the one pass would: text after the call resumes past the highest position of the whole call, not of its second half.
+            if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
             return hidden;
         }
         finally
@@ -1076,12 +1079,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
     }
 
-    /// <summary>The mark <see cref="AdvancePassRetrying"/> retries a pass from, or null when the pass is not retried: the host selection
-    /// route, a pass under <see cref="MinRetryRows"/> rows (a decode step), a call that collects the per-layer streams, or a mark the
-    /// memory cannot hold.</summary>
+    /// <summary>Whether a pass that runs out of device memory is retried (<see cref="AdvancePassRetrying"/>): when a layer runs on a device.
+    /// A placement of CPU stages only never takes the pre-pass mark; tests turn it on there.</summary>
+    internal bool RetryOutOfMemoryPasses { get; set; }
+
+    /// <summary>The mark <see cref="AdvancePassRetrying"/> retries a pass from, or null when the pass is not retried: retries off, the host
+    /// selection route, a pass under <see cref="MinRetryRows"/> rows (a decode step), a call that collects the per-layer streams, or a mark
+    /// the memory cannot hold. The mark copies every Gated DeltaNet layer's state (<see cref="Qwen4Config.DeltaNetStateBytes"/> each, on its
+    /// stage) and is released when the pass ends.</summary>
     private StateMark? RetryMark(Qwen4DecodeState st, int rows, List<float[]>? streams)
     {
-        if (HostSelection || rows < MinRetryRows || streams is not null) return null;
+        if (!RetryOutOfMemoryPasses || HostSelection || rows < MinRetryRows || streams is not null) return null;
         try
         {
             return Mark(st);
