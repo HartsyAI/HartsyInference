@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Dsp.Windowing;
 using HartsyInference.Core.Backends;
 
 namespace HartsyInference.Audio.Models.VoiceIsolator;
@@ -46,11 +47,11 @@ public static class VoiceIsolatorRenderer
             progress?.Invoke(1, 1);
             return network.Isolate(backend, audio, 0);
         }
-        List<int> starts = WindowStarts(n, chunk, overlap);
+        int[] starts = OverlapChunk.Starts(n, chunk, overlap);
         float[] output = new float[n];
         float[] weight = new float[n];
         float[] window = new float[chunk];
-        for (int index = 0; index < starts.Count; index++)
+        for (int index = 0; index < starts.Length; index++)
         {
             cancel.ThrowIfCancellationRequested();
             int start = starts[index];
@@ -61,7 +62,7 @@ public static class VoiceIsolatorRenderer
                 output[start + i] += rendered[i] * window[i];
                 weight[start + i] += window[i];
             }
-            progress?.Invoke(index + 1, starts.Count);
+            progress?.Invoke(index + 1, starts.Length);
         }
         for (int i = 0; i < n; i++)
         {
@@ -70,21 +71,9 @@ public static class VoiceIsolatorRenderer
         return output;
     }
 
-    /// <summary>First sample of every window of a clip of <paramref name="n"/> samples longer than one window.</summary>
-    internal static List<int> WindowStarts(int n, int chunk, int overlap)
-    {
-        List<int> starts = [];
-        for (int s = 0; s < n - chunk; s += chunk - overlap)
-        {
-            starts.Add(s);
-        }
-        starts.Add(n - chunk);
-        return starts;
-    }
-
     /// <summary>Fills window <paramref name="index"/>'s weights: zero where the window before still owns the clip, a linear fade-in
     /// over the overlap, one, then a fade-out unless the window ends the clip.</summary>
-    internal static void FillWindow(float[] window, List<int> starts, int index, int chunk, int overlap, int n)
+    internal static void FillWindow(float[] window, int[] starts, int index, int chunk, int overlap, int n)
     {
         Array.Fill(window, 1f);
         if (index > 0)

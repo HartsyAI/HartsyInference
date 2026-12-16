@@ -38,11 +38,13 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
         { "Q8_0", "Q8_0" },
     };
 
-    [Theory]
+    /// <summary>The direct route's module; on an SM 8.0 card with it built the route must run, so a decline fails rather than passes.</summary>
+    internal const string PtxFile = "moe_grouped_mma.ptx";
+
+    [CudaKernelTheory(PtxFile)]
     [MemberData(nameof(Cases))]
     public void DirectRoute_MatchesTheReference_AndTheDequantizedStackRoute(string gateUp, string down)
     {
-        if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
         DType gateType = Type(gateUp), downType = Type(down);
         using Qwen4MoeLayerFixture layer = new(Hidden, Experts, 8, Inter, 0, gateType, downType, DType.Q8_0, patterns: Experts, seed: 21);
@@ -67,8 +69,10 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
             KnobStore.Set(EngineKnobs.MoeGroupedMma, true);
             direct = Run(cuda, x, perm, offsets, gate, up, downW);
             again = Run(cuda, x, perm, offsets, gate, up, downW);
+            Assert.Equal((2L, 0L), (cuda.GroupedMmaCalls, cuda.GroupedMmaDeclines));
             KnobStore.Set(EngineKnobs.MoeGroupedMma, false);
             stack = Run(cuda, x, perm, offsets, gate, up, downW);
+            Assert.Equal((2L, 0L), (cuda.GroupedMmaCalls, cuda.GroupedMmaDeclines));
         }
         finally
         {
@@ -100,7 +104,7 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
     /// <summary>A prefill batch through <see cref="MoeFeedForward.Forward"/>: the grouped path with the direct route and with the cuBLAS route
     /// over a dequantized stack, against the host-routed loop (<c>numerics.moeIndexed=0</c>), on the owner's Q4_K/Q5_K mix with a Q8_0 shared
     /// expert, 32 experts and 300 tokens.</summary>
-    [CudaFact]
+    [CudaKernelFact(PtxFile)]
     public void GroupedBlock_MatchesTheHostRoutedLoop_OnBothExpertRoutes()
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
@@ -114,8 +118,10 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
         {
             KnobStore.Set(EngineKnobs.MoeGroupedMma, true);
             direct = Forward(block, cuda, x, tokens);
+            Assert.Equal((1L, 0L), (cuda.GroupedMmaCalls, cuda.GroupedMmaDeclines));
             KnobStore.Set(EngineKnobs.MoeGroupedMma, false);
             stack = Forward(block, cuda, x, tokens);
+            Assert.Equal(1L, cuda.GroupedMmaCalls);
             KnobStore.Set(EngineKnobs.MoeIndexed, false);
             host = Forward(block, cuda, x, tokens);
         }

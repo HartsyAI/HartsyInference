@@ -657,6 +657,7 @@ no bug, any more than one bad seed was proof there was one.
   PTX ISA 9.3; driver 580.x JIT caps at 9.0 → `CUDA error 222: Unsupported .version 9.3`. Fix: pin
   `nvidia-cuda-nvcc==13.0.88` **and** `nvidia-nvvm==13.0.*` (nvvm is the ISA-determining piece, not nvcc)
   into an isolated `pip --target` dir; **verify every emitted PTX starts `.version 9.0` before shipping.**
+  No Linux box: `tools/nvcc-container/build_nvcc_kernels.sh` does this pinned install in a Docker container and rebuilds `int8_attn_v2`.
 - **Pre-Ampere card (sm_75): `CUDA error 218: PTX JIT failed … requires .target sm_80`.** The shipped kernels are
   built for sm_80 (`build_common.sh` `KERNELS`), and PTX JITs forward only. `CudaKernels` reads each module's
   `.target` and skips what the device cannot load, logging `[Cuda] This device (SM 7.5) cannot load N kernel
