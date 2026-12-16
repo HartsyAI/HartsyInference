@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda.Profiling;
 using HartsyInference.Core.Backends.Gpu;
@@ -10,6 +11,21 @@ namespace HartsyInference.Cuda;
 // Single-latent sparse attention, indexer, hyper-connection, latent-cache quantization, window and rope primitives.
 public sealed partial class CudaBackend
 {
+    /// <summary>Query tokens from which <see cref="IndexerScores"/> over F32 keys takes the tiled kernel (a decode row keeps the warp
+    /// kernel).</summary>
+    private const int IndexerTiledMinTokens = 8;
+
+    /// <summary><see cref="IndexerScores"/> calls that ran the tiled kernel; tests read it.</summary>
+    internal long IndexerScoresTiledCalls { get; private set; }
+
+    /// <summary>Test hook: whether this device and PTX file run the tiled indexer-score kernel for these query shapes.</summary>
+    internal bool IndexerScoresTiledServedForTest(int heads, int dim)
+    {
+        using OpScope _op = EnterOp();
+        EnsureKernels();
+        return _kernels is { } k && k.CanRunIndexerScoresTiled(heads, dim);
+    }
+
     /// <inheritdoc />
     public void SparseLatentAttention(Tensor output, Tensor query, in LatentSource window, in LatentSource main,
         Tensor indices, int windowSlots, Tensor sink, float scale)
@@ -76,8 +92,16 @@ public sealed partial class CudaBackend
             UploadSource(keys, out pKc, out pKs);
             nuint bytes = GpuTransferHelper.ByteSize(scores);
             pOut = GpuTransferHelper.AllocateDevice(bytes);
-            _kernels!.LaunchIndexerScores(pOut, pQ, pKc, pKs, pW, pLen, pCand, tokens, heads, dim, keys.Rows, keys.Encoding,
-                scale, _stream.Handle);
+            // Many query tokens over F32 keys: the tiled kernel stages keys and queries in shared memory, the same values to the bit.
+            if (keys.Encoding == LatentEncoding.F32 && tokens >= IndexerTiledMinTokens && EngineKnobs.IndexerScoresTiled.Value
+                && _kernels!.CanRunIndexerScoresTiled(heads, dim))
+            {
+                _kernels.LaunchIndexerScoresTiled(pOut, pQ, pKc, pW, pLen, pCand, tokens, heads, dim, keys.Rows, scale, _stream.Handle);
+                IndexerScoresTiledCalls++;
+            }
+            else
+                _kernels!.LaunchIndexerScores(pOut, pQ, pKc, pKs, pW, pLen, pCand, tokens, heads, dim, keys.Rows, keys.Encoding,
+                    scale, _stream.Handle);
             GpuTransferHelper.CacheActivation(scores, pOut, bytes);
             cached = true;
         }

@@ -160,4 +160,74 @@ public sealed class GraphArenaReleaseCudaTests
             KnobStore.Clear(EngineKnobs.GraphArena);
         }
     }
+
+    // A capture whose decode row carries a Q8_1 sidecar (RmsNormEmitQ8) that is dropped inside the capture, with the sidecar outside any
+    // arena: the arena off, an 8 MB arena filled before the row, or an arena whose allocation ran out of memory. The capture records the
+    // sidecar's free, so the graph no longer owns those buffers: launching and releasing such graphs must free every buffer exactly once
+    // (a second free throws from the release) and leave the device's free bytes where they were. Tolerance: within 8 MiB over 40 graphs.
+    [CudaTheory]
+    [InlineData("off")]
+    [InlineData("overflow")]
+    [InlineData("refused")]
+    public void ASidecarDroppedInsideACaptureWithoutAnArena_IsFreedExactlyOnce(string arena)
+    {
+        const int Row = 4096, Filler = ((8 << 20) - 2048) / sizeof(float);
+        try
+        {
+            if (arena == "off") KnobStore.Set(EngineKnobs.GraphArena, false);
+            if (arena == "overflow") KnobStore.Set(EngineKnobs.GraphArenaMb, 8);
+            GpuTransferHelper.ArenaRefusedForTests = arena == "refused";
+            using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+            IBackend be = cuda;
+            using Tensor row = HostMath.Tensor([.. Enumerable.Range(0, Row).Select(static i => (i % 97) * 0.01f)], 1, Row);
+            using Tensor gain = HostMath.Tensor([.. Enumerable.Repeat(1f, Row)], Row);
+            using Tensor fill = HostMath.Tensor(new float[Filler], 1, Filler);
+            be.PreloadWeights([row, gain, fill]);
+            List<Tensor> outputs = [];
+            void Round()
+            {
+                Tensor? output = null, filled = null;
+                object? graph = be.CaptureGraph(() =>
+                {
+                    // Fills an 8 MB arena, so what follows lands outside it.
+                    filled = new Tensor(new TensorShape(1, Filler), DType.F32);
+                    be.Scale(filled, fill, 1f);
+                    using Tensor normed = new(new TensorShape(1, Row), DType.F32);
+                    be.RmsNormEmitQ8(normed, row, gain, 1e-6f);
+                    output = new Tensor(new TensorShape(1, Row), DType.F32);
+                    be.Scale(output, normed, 2f);
+                });
+                Assert.NotNull(graph);
+                outputs.Add(output!);
+                outputs.Add(filled!);
+                be.LaunchGraph(graph!);
+                be.DisposeGraph(graph!);
+            }
+            long Free()
+            {
+                be.Sync();
+                CudaDriverApi.cuDeviceGraphMemTrim(0).ThrowOnError();
+                return be.GetDeviceMemoryUsage().FreeBytes;
+            }
+            try
+            {
+                Round();
+                long before = Free();
+                for (int i = 0; i < Rounds; i++) Round();
+                long after = Free();
+                Assert.Empty(cuda.TransferState.GraphAllocations);
+                Assert.True(before - after < Bound, $"the device has {(before - after) >> 20} MiB less free after {Rounds} released graphs");
+            }
+            finally
+            {
+                foreach (Tensor output in outputs) output.Dispose();
+            }
+        }
+        finally
+        {
+            GpuTransferHelper.ArenaRefusedForTests = false;
+            KnobStore.Clear(EngineKnobs.GraphArenaMb);
+            KnobStore.Clear(EngineKnobs.GraphArena);
+        }
+    }
 }

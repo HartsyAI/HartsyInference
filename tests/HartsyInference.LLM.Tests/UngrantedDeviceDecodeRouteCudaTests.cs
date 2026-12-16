@@ -14,6 +14,7 @@ namespace HartsyInference.LLM.Tests;
 /// over 1 key head, 8 over 2, and 16 over 2. Tolerance against the host-length decode, fixed before the run: 2e-5 of the largest output.
 /// Skipped when CUDA is absent.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection(Qwen4.Qwen4StepGraphCollection.Name)]
 public sealed class UngrantedDeviceDecodeRouteCudaTests
 {
     private const int HeadDim = 256, Capacity = 1024, Length = 700;

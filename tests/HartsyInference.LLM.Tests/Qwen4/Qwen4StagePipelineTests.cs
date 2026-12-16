@@ -169,6 +169,7 @@ public sealed class Qwen4StagePipelineTests
             model.LayerHookForTest = null;
             for (int t = prompt; t < ids.Length; t++) got.AddRange(model.Advance(st, [ids[t]], null));
             Assert.Equal(1, model.RetriedPasses);
+            AssertReadAheadsJoined(model);
             int from = model.LastPipelineRetryFrom;
             Assert.Equal(budget > 0 ? 21 : 0, from);
             Assert.Equal(budget > 0 ? 1 : 0, model.PipelineRemarks);
@@ -221,6 +222,7 @@ public sealed class Qwen4StagePipelineTests
                 Assert.ThrowsAny<OperationCanceledException>(() => model.Advance(st, ids[..prompt], null, cancel: cts.Token));
                 Assert.True(st.Faulted);
                 Assert.Equal(new[] { 0, 1 }, started);
+                AssertReadAheadsJoined(model);
             }
             finally
             {
@@ -230,6 +232,16 @@ public sealed class Qwen4StagePipelineTests
             (float[] after, _) = Run(model, ids, prompt, pipeline: true);
             Assert.Equal(serial, after);
         }
+    }
+
+    /// <summary>The first stage's n-gram rows read a pass ahead: some were read, every one has finished by the time the call returned or
+    /// threw (the call joins it), and no rows read ahead are still held.</summary>
+    private static void AssertReadAheadsJoined(Qwen4Model model)
+    {
+        (long startedReads, long settled, bool held) = model.PleReadAheads;
+        Assert.True(startedReads > 0, "The fixture's first stage should read its n-gram rows ahead.");
+        Assert.Equal(startedReads, settled);
+        Assert.False(held);
     }
 
     /// <summary>Both stages under an expert offload each (a host cache for two experts, misses on the F32 host runner): the pipelined passes

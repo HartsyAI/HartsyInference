@@ -370,11 +370,37 @@ public static partial class EngineKnobs
     /// pass N + 1.</summary>
     public static readonly Knob<bool> Qwen4StagePipeline =
         Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics,
-            "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (up to 2,048 rows each) as a pipeline: the " +
-            "second stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order on " +
-            "the inputs the serial passes give it, so the rows are the serial result to the bit when both take the same routes (a grouped " +
-            "expert call declined for room is the one thing that can differ). =0 runs the passes one after another. Off while " +
-            "diagnostics.stageProfile is on.");
+            "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes as a pipeline: the second stage works on " +
+            "pass N on its own thread while the first stage runs pass N + 1. The passes are the same with the pipeline on or off (their " +
+            "size is the prefill's rule: numerics.qwen4SplitPasses on a split, else 2,048 rows halved on an out-of-memory retry). Each " +
+            "stage runs its passes in order on the inputs the serial passes give it, so the rows are the serial result to the bit when " +
+            "both take the same routes (a grouped expert call declined for room is the one thing that can differ). =0 runs the passes " +
+            "one after another. Off while diagnostics.stageProfile is on.");
+
+    /// <summary>Whether a Qwen4 prompt on a two-stage split is cut into 512- or 1,024-row passes (the pipeline's sizes) instead of 2,048.</summary>
+    public static readonly Knob<bool> Qwen4SplitPasses =
+        Bool("numerics.qwen4SplitPasses", false, KnobScope.Runtime, KnobDomain.Numerics,
+            "On a Qwen4 placement whose layers sit on exactly two stages, cuts a prompt of 1,024 rows or more into passes of 512 rows " +
+            "(up to 4,096 rows) or 1,024 rows (longer) instead of 2,048, whether or not the passes are pipelined, so the second stage " +
+            "starts sooner. On a device the partition moves rounding (the passes' GEMMs and the selection see different row counts). " +
+            "Off by default (it did not pass the parity gate set for it; the measurements are in the PR that added it): 2,048-row passes " +
+            "of a single stage. Either size is halved only when a pass runs out of device memory. The exact knobs keep their own sizes.");
+
+    /// <summary>Whether a Qwen4 pass whose keys are all visible attends through the paged union prefill kernel (F16 tensor cores) instead of
+    /// the F32 per-row decode.</summary>
+    public static readonly Knob<bool> Qwen4DensePaged =
+        Bool("numerics.qwen4DensePaged", false, KnobScope.Runtime, KnobDomain.Numerics,
+            "On the device selection route, a Qwen4 pass of 64 or more rows whose keys are all visible (below the indexer budget) " +
+            "attends through the paged union prefill kernel with each row's page line the identity: the same keys, read 16 rows at a " +
+            "time on F16 tensor cores (F16 query, key and probability operands, F32 accumulation). Changes numerics. Off by default (it " +
+            "did not pass the parity gate set for it; the measurements are in the PR that added it): the F32 per-row decode over the " +
+            "cache. The exact knobs take the host route and never reach it.");
+
+    /// <summary>Kill-switch for the tiled CUDA indexer-score kernel (many query tokens over F32 keys; bit-identical to the warp kernel).</summary>
+    public static readonly Knob<bool> IndexerScoresTiled =
+        Bool("numerics.indexerScoresTiled", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Scores 8 or more query tokens against F32 indexer keys (the Qwen4 selection prefill) with a kernel that stages 32 keys " +
+            "and 8 tokens per block in shared memory; the values are the warp-per-score kernel's to the bit. =0 keeps the warp kernel.");
 
     /// <summary>Kill-switch for the register-resident RMSNorm + Q8_1 sidecar kernels (bit-identical to the shared-memory ones) used by LLM graph decode.</summary>
     public static readonly Knob<bool> NormFast =
@@ -438,7 +464,8 @@ public static partial class EngineKnobs
             "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A " +
             "stage with an expert offload runs eagerly (StepGraphCounters counts it). A text step past the attention budget replays when it " +
             "selects on the device (numerics.qwen4DeviceSelectionStep); past the budget a step after an image, or one on the multi-row " +
-            "selection, runs eagerly. A text step after an image within the budget replays too, rotating from its own device position. The replay runs the eager step's kernels, so the " +
+            "selection, runs eagerly. A text step after an image within the budget replays too, rotating from its own device position. " +
+            "The replay runs the eager step's kernels, so the " +
             "results are the same. The capture is thread-local (CaptureGraph): another thread's or another model's allocations during it " +
             "are not refused; a failed capture runs that step eagerly, and repeated failures turn the graphs off for the model. A capture " +
             "or launch that runs out of device memory is not counted: every graph on that device is released and that stretch of layers " +

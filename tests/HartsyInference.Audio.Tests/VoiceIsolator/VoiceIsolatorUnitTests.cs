@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Dsp.Windowing;
 using HartsyInference.Audio.Models.VoiceIsolator;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
@@ -93,10 +94,10 @@ public sealed class VoiceIsolatorUnitTests : IDisposable
     {
         foreach ((int n, int chunk, int overlap) in new[] { (100_000, 30_000, 8_000), (65_001, 30_000, 15_000), (30_001, 30_000, 8_000) })
         {
-            List<int> starts = VoiceIsolatorRenderer.WindowStarts(n, chunk, overlap);
+            int[] starts = OverlapChunk.Starts(n, chunk, overlap);
             float[] total = new float[n];
             float[] window = new float[chunk];
-            for (int i = 0; i < starts.Count; i++)
+            for (int i = 0; i < starts.Length; i++)
             {
                 VoiceIsolatorRenderer.FillWindow(window, starts, i, chunk, overlap, n);
                 for (int j = 0; j < chunk; j++)
@@ -183,7 +184,7 @@ public sealed class VoiceIsolatorUnitTests : IDisposable
         float[] rendered = VoiceIsolatorRenderer.Render(network, backend, longClip, progress: (_, total) => windows = total);
         Assert.Equal(longClip.Length, rendered.Length);
         Assert.All(rendered, v => Assert.True(float.IsFinite(v)));
-        Assert.Equal(VoiceIsolatorRenderer.WindowStarts(4_100, 1_600, 400).Count, windows);
+        Assert.Equal(OverlapChunk.Starts(4_100, 1_600, 400).Length, windows);
     }
 
     [Fact]
