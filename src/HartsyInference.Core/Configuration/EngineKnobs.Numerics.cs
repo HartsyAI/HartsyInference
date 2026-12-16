@@ -441,6 +441,14 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeFused =
         Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops. Under expert offload the fused stage also needs numerics.moeIndexed.");
 
+    /// <summary>Loads a Qwen4 GGUF's Gated DeltaNet output projection as its Q8_0 blocks and runs it on a GEMV that keeps the F32 input.</summary>
+    public static readonly Knob<bool> Qwen4SsmOutQ8 =
+        Bool("numerics.qwen4SsmOutQ8", false, KnobScope.Construction, KnobDomain.Numerics,
+            "Loads a Qwen4 GGUF's Gated DeltaNet output projection (ssm_out) with its Q8_0 blocks moved to grouped order and runs it on a " +
+            "Q8_0 GEMV that reads the F32 input (IBackend.LinearF32Input), half the bytes per token; off by default: against a reference " +
+            "with the same weights its mean KL over 97 forced steps rose by 7% at 2k and 92% at 8k (top-1 no lower), past the 10% gate. " +
+            "=0 widens it to F16 for the permutation.");
+
     /// <summary>Runs a Qwen4 one-token text step past the attention budget as device-position work (<c>Qwen4Model.SelectedAttentionStep</c>).</summary>
     public static readonly Knob<bool> Qwen4DeviceSelectionStep =
         Bool("numerics.qwen4DeviceSelectionStep", true, KnobScope.Runtime, KnobDomain.Numerics,
