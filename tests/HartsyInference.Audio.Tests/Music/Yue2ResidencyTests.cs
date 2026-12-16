@@ -120,6 +120,28 @@ public sealed class Yue2ResidencyTests
         Assert.Equal(0, recorder.VramReads);
     }
 
+    [Theory]
+    [InlineData(LowVramMode.ForceOn, 0)]
+    [InlineData(LowVramMode.Auto, 1L << 40)]
+    public void ARunAfterOneWithLowVramOffFirstFreesEveryStageThatRunLeft(LowVramMode second, long free)
+    {
+        using ResidencyRecorder recorder = ResidencyRecorder.Create();
+        using TinyYue2.YuePartsOf parts = TinyYue2.Parts();
+        recorder.Vram = (free, free);
+        Yue2Result off, next;
+        using (recorder.Mode(LowVramMode.ForceOff)) off = parts.Pipeline.Generate(recorder.Backend, Request());
+        Assert.Empty(recorder.Calls);
+
+        using (recorder.Mode(second)) next = parts.Pipeline.Generate(recorder.Backend, Request());
+
+        AssertSameSong(off, next);
+        Assert.Equal(["free", "free", "free"], recorder.Events.Take(3));
+        Assert.True(Set(parts.Ar.EnumerateWeights()).SetEquals(recorder.Calls[0].Tensors));
+        Assert.True(Set(parts.Acoustic.EnumerateWeights()).SetEquals(recorder.Calls[1].Tensors));
+        Assert.True(Set(parts.Vae.EnumerateDecoderWeights()).SetEquals(recorder.Calls[2].Tensors));
+        Assert.Equal(second == LowVramMode.ForceOn ? "free,free,free,preload,free,preload,free,preload,free,preload,free" : "free,free,free", Kinds(recorder));
+    }
+
     [Fact]
     public void OnRunsTheStagesOneAtATimeInOrderAndNeverHoldsTheLanguageModelWithTheAcousticStack()
     {

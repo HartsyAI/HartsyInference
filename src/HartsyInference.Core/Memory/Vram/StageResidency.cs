@@ -52,6 +52,10 @@ public sealed class StageResidency
     /// <summary>The backend <see cref="_residentBytes"/> was measured against.</summary>
     private IBackend? _residentBackend;
 
+    /// <summary>The backend the last unmanaged run used. That run may have left weights there which <see cref="_residentBytes"/> does not count, so the next managed
+    /// plan frees every stage on it once.</summary>
+    private IBackend? _unmanagedBackend;
+
     /// <summary>Set once a resident run genuinely ran out of VRAM; <see cref="StageResidencyRequest.Auto"/> then never chooses resident again.</summary>
     private bool _residentDisabledByOom;
 
@@ -83,12 +87,16 @@ public sealed class StageResidency
     public StagePlacement Plan(IBackend backend, StageResidencyRequest request, long weightBytes, long workingBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        if (request == StageResidencyRequest.Unmanaged)
+        {
+            _unmanagedBackend = backend;
+            return StagePlacement.Unmanaged;
+        }
+        FreeUnmanaged();
         switch (request)
         {
-            case StageResidencyRequest.Unmanaged:
-                return StagePlacement.Unmanaged;
             case StageResidencyRequest.Resident:
-                // Nothing is read or freed, but the bytes are recorded because the run will not free them.
+                // The free memory is not read, but the bytes are recorded because the run will not free them.
                 ReconcileBackend(backend);
                 _residentBytes = Math.Max(_residentBytes, weightBytes);
                 return StagePlacement.Resident;
@@ -152,7 +160,8 @@ public sealed class StageResidency
         if (placement == StagePlacement.Resident && IsOutOfVram(error)) _residentDisabledByOom = true;
     }
 
-    /// <summary>Frees what a resident run left on the device and forgets it. For a reload (the old tensors are about to be replaced) and for disposal.</summary>
+    /// <summary>Frees what a resident run left on the device and forgets it. For a reload (the old tensors are about to be replaced) and for disposal.
+    /// What an unmanaged run left stays the caller's: the device copies go with their tensors.</summary>
     public void Release()
     {
         if (_residentBackend is not null && _residentBytes > 0) FreeAll(_residentBackend);
@@ -218,6 +227,15 @@ public sealed class StageResidency
     {
         if (_residentBytes > 0) FreeAll(backend);
         _residentBytes = 0;
+    }
+
+    /// <summary>Frees every stage on the backend an unmanaged run used, before a managed one counts on the memory.</summary>
+    private void FreeUnmanaged()
+    {
+        if (_unmanagedBackend is null) return;
+        FreeAll(_unmanagedBackend);
+        if (ReferenceEquals(_unmanagedBackend, _residentBackend)) _residentBytes = 0;
+        _unmanagedBackend = null;
     }
 
     private void FreeAll(IBackend backend)

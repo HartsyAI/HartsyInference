@@ -40,6 +40,47 @@ public sealed class StageResidencyTests : IDisposable
         Assert.Equal(0, _recorder.VramReads);
     }
 
+    [Theory]
+    [InlineData(StageResidencyRequest.Sequential, 10_000, StagePlacement.Sequential, 0)]
+    [InlineData(StageResidencyRequest.Auto, 10_000, StagePlacement.Resident, 100)]
+    [InlineData(StageResidencyRequest.Auto, 10, StagePlacement.Sequential, 0)]
+    public void TheFirstManagedPlanAfterAnUnmanagedRunFreesEveryStageOnce(StageResidencyRequest request, long free, StagePlacement expected, long resident)
+    {
+        StageResidency residency = Residency(preloadResident: false);
+        _recorder.Vram = (free, 20_000);
+        residency.Plan(_recorder.Backend, StageResidencyRequest.Unmanaged, 100);
+
+        Assert.Equal(expected, residency.Plan(_recorder.Backend, request, 100));
+
+        // Before the free memory is read, so what the unmanaged run left does not count as someone else's.
+        Assert.Equal(["free", "free"], _recorder.Events.Take(2));
+        Assert.Equal(_first, _recorder.Calls[0].Tensors);
+        Assert.Equal(_second, _recorder.Calls[1].Tensors);
+        Assert.Equal(resident, residency.ResidentBytes);
+        _recorder.Clear();
+        residency.Plan(_recorder.Backend, request, 100);
+        Assert.Empty(_recorder.Calls);
+    }
+
+    [Fact]
+    public void AnUnmanagedRunIsFreedOnItsOwnBackendAndTakesTheResidentCountOfThatBackendWithIt()
+    {
+        StageResidency residency = Residency(preloadResident: false);
+        using ResidencyRecorder other = ResidencyRecorder.Create();
+        residency.Plan(_recorder.Backend, StageResidencyRequest.Resident, 5_000);
+        residency.Plan(_recorder.Backend, StageResidencyRequest.Unmanaged, 100);
+
+        // The 5,000 counted before went with the free; a figure that stayed would count as free memory here.
+        _recorder.Vram = (100, 20_000);
+        Assert.Equal(StagePlacement.Sequential, residency.Plan(_recorder.Backend, StageResidencyRequest.Auto, 1_000));
+        Assert.Equal("free,free", Kinds());
+
+        residency.Plan(_recorder.Backend, StageResidencyRequest.Unmanaged, 100);
+        residency.Plan(other.Backend, StageResidencyRequest.Sequential, 0);
+        Assert.Equal("free,free,free,free", Kinds());
+        Assert.Empty(other.Calls);
+    }
+
     [Fact]
     public void ASequentialStageUploadsItsWeightsAndFreesThemWhenItReturnsThrowsOrIsCancelled()
     {
