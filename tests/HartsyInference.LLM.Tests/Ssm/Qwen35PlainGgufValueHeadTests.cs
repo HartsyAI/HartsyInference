@@ -54,7 +54,7 @@ public sealed unsafe class Qwen35PlainGgufValueHeadTests
     }
 
     [Fact]
-    public void QuantizedSsmOut_KeepsItsTypeWhenTheBlocksDivideTheHeadWidth()
+    public void QuantizedSsmOut_KeepsItsTypeWhenAskedAndTheBlocksDivideTheHeadWidth()
     {
         // 128-wide heads against Q8_0's 32-element blocks: a head is four whole blocks, so the columns move as bytes and the type stays.
         const int keyHeads = 2, repeat = 2, headCols = 128, rows = 6, cols = keyHeads * repeat * headCols;
@@ -63,7 +63,7 @@ public sealed unsafe class Qwen35PlainGgufValueHeadTests
         using Tensor tiledValues = GgufDequantizer.Dequantize(tiled, DType.F32);
         float[] expected = TileColumns(tiledValues.AsReadOnlySpan<float>().ToArray(), rows, headCols, keyHeads, repeat, inverse: true);
         List<Tensor> owned = [];
-        Tensor back = Qwen35Model.UntileColumns(tiled, keyHeads, repeat, headCols, owned);
+        Tensor back = Qwen35Model.UntileColumns(tiled, keyHeads, repeat, headCols, owned, keepWholeBlocks: true);
         Assert.Equal(DType.Q8_0, back.DType);
         using Tensor widened = GgufDequantizer.Dequantize(back, DType.F32);
         Assert.Equal(expected, widened.AsReadOnlySpan<float>().ToArray());
@@ -162,7 +162,7 @@ public sealed unsafe class Qwen35PlainGgufValueHeadTests
                 CheckAgainst(w, tiled, $"{g}.ssm_dt.bias", Flat(hf[$"{h}.dt_bias"]), 1e-5);
                 float[] aLog = Flat(hf[$"{h}.A_log"]);
                 CheckAgainst(w, tiled, $"{g}.ssm_a", aLog.Select(static v => -MathF.Exp(v)).ToArray(), 1e-5);
-                Assert.Equal(DType.Q8_0, w[$"{g}.ssm_out.weight"].DType);   // the column move kept the file's quantization
+                Assert.Equal(DType.F16, w[$"{g}.ssm_out.weight"].DType);   // widened: the default, as on every route before this one
             }
         }
         finally
