@@ -533,7 +533,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
 
             // After the untile, which replaces the tensors it moves: a scale set earlier would stay on the superseded view.
-            outputScales.ApplyToTensors(w);
+            outputScales.ApplyToTensors(w, converted);
             if (expertCount > 0)
             {
                 int expertFfn = (int)m.GetUInt32($"{arch}.expert_feed_forward_length", 0u);

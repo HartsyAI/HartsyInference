@@ -9,7 +9,7 @@ namespace HartsyInference.LLM.Ssm;
 /// them and never uses them.</summary>
 /// <remarks>A product scale equals a scale on the weight. A weight expanded to F32 by this load takes it in place. A weight that stays packed
 /// carries it as <see cref="Tensor.Fp8ScaleFactor"/>, which a backend that multiplies by packed weights applies in the GEMM's alpha, after the
-/// accumulate and outside the packed values, so no value is rounded by it. A stacked tensor's per-expert scales go to each expert's view as it is
+/// accumulate and outside the packed values, so no value is rounded by it. A packed weight the load widens to F16 afterwards (the value-head untile) takes it in its values. A stacked tensor's per-expert scales go to each expert's view as it is
 /// split (<see cref="TakeStack"/>). A scale nothing applied is refused by <see cref="EnsureAllApplied"/> rather than loaded wrong.</remarks>
 internal sealed class GgufOutputScales
 {
@@ -64,9 +64,13 @@ internal sealed class GgufOutputScales
         return scales;
     }
 
-    /// <summary>Sets each remaining single scale on its weight as <see cref="Tensor.Fp8ScaleFactor"/>. Call after the weights are in their final
-    /// tensors: a tensor a later step replaces would take its scale with it. A stacked tensor's scales stay for <see cref="TakeStack"/>.</summary>
-    internal void ApplyToTensors(IReadOnlyDictionary<string, Tensor> weights)
+    /// <summary>Applies each remaining single scale to its weight. A weight still packed carries it as <see cref="Tensor.Fp8ScaleFactor"/>. A
+    /// weight this load widened to F16 or F32 (one of <paramref name="owned"/>, as the value-head untile makes of a packed one) takes it in its
+    /// values instead: the CPU GEMM reads the factor only for FP8 weights, so a factor left on a widened tensor would be dropped there. Call after
+    /// the weights are in their final tensors: a tensor a later step replaces would take its scale with it. A stacked tensor's scales stay for
+    /// <see cref="TakeStack"/>.</summary>
+    /// <exception cref="InvalidDataException">The scaled values do not fit the F16 a widened weight holds.</exception>
+    internal void ApplyToTensors(IReadOnlyDictionary<string, Tensor> weights, IReadOnlyList<Tensor>? owned = null)
     {
         ArgumentNullException.ThrowIfNull(weights);
         foreach ((string key, float[] values) in _pending.ToList())
@@ -75,8 +79,34 @@ internal sealed class GgufOutputScales
             {
                 continue;
             }
-            weight.Fp8ScaleFactor *= values[0];
+            if (owned is not null && IsOwned(owned, weight) && (weight.DType == DType.F16 || weight.DType == DType.F32))
+            {
+                ScaleValues(weight, values[0], key);
+            }
+            else
+            {
+                weight.Fp8ScaleFactor *= values[0];
+            }
             _pending.Remove(key);
+        }
+    }
+
+    private static void ScaleValues(Tensor weight, float scale, string key)
+    {
+        if (weight.DType == DType.F32)
+        {
+            foreach (ref float value in weight.AsSpan<float>()) value *= scale;
+            return;
+        }
+        Span<Half> halves = weight.AsSpan<Half>();
+        foreach (ref Half value in halves)
+        {
+            float scaled = (float)value * scale;
+            if (!float.IsFinite(scaled) || MathF.Abs(scaled) > (float)Half.MaxValue)
+            {
+                throw new InvalidDataException($"'{key}' times its output scale {scale} does not fit F16.");
+            }
+            value = (Half)scaled;
         }
     }
 
