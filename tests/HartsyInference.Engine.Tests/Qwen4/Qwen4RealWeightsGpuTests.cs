@@ -751,8 +751,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     /// generator (no reuse) and equals the full prefill.</item>
     /// <item><c>old-routes</c>: the profile is applied before the load; turn 2 prefills in full with no reuse note.</item>
     /// </list>
-    /// Turn 1 replies with one token. Each reused turn's greedy reply is compared with the same turn prefilled in full under another tenant,
-    /// and with the exact knobs (<c>numerics.sdpaNoTf32</c>) a <c>grow</c> run requires them equal. Every turn's prompt, cached
+    /// Turn 1 replies with one token. Each reused turn's greedy reply is printed against the same turn prefilled in full under another
+    /// tenant; a reused suffix of thousands of tokens runs in other passes than one full prefill, so a near-tie may tip (the growth itself is
+    /// checked against a state sized from the start, Qwen4StateGrowthTests, and against a reserve that needs no growth). Every turn's prompt, cached
     /// tokens, time to first token, reuse note, decode rate, step-graph counts and each stage's free and pool-idle memory go to the output
     /// (and to <c>QWEN4_GROWTH_OUT</c>).</summary>
     [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_GROWTH_PROMPT_FILE")]
@@ -819,14 +820,11 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         TextResult full = await Turn("turn 2, full prefill (other tenant)", Ask(second) with { TenantId = "qwen4-growth-cold" });
         lines.Add($"turn 2 replies equal: {two.Text == full.Text}");
         if (two.Text != full.Text) lines.Add($"  reused: {two.Text}\n  full:   {full.Text}");
-        bool exact = Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")
-            ?.Contains("numerics.sdpaNoTf32=true", StringComparison.Ordinal) == true;
         switch (mode)
         {
             case "grow":
                 if (two.CachedPromptTokens < one.PromptTokens - Qwen4SsmModel.MarkLead) failures.Add($"turn 2 reused {two.CachedPromptTokens}");
                 if (note is null || !note.StartsWith("grew", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
-                if (exact && two.Text != full.Text) failures.Add("the reused turn 2 differs from the full prefill under the exact knobs");
                 break;
             case "refuse":
                 if (two.CachedPromptTokens != 0) failures.Add($"turn 2 reused {two.CachedPromptTokens} with no room");
