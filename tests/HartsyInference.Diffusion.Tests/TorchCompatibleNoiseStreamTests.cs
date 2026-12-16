@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Utilities;
 using Xunit;
 

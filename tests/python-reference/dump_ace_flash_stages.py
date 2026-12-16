@@ -24,7 +24,8 @@ from acemusic.lm import contract, stages
 
 # One id per character below 0x3000, then the control tokens, then the music tokens.
 TEXT_END, TURN_END, THINK_END, FIRST = 0x3000, 0x3002, 0x3005, 0x3010
-SPECIAL = {"<|endoftext|>": TEXT_END, "<|im_start|>": TEXT_END + 1, "<|im_end|>": TURN_END, "<think>": THINK_END - 1, "</think>": THINK_END}
+SPECIAL = {"<|endoftext|>": TEXT_END, "<|im_start|>": TEXT_END + 1, "<|im_end|>": TURN_END, "<think>": THINK_END - 1, "</think>": THINK_END,
+           ">\n": THINK_END + 2}   # one token that ends the score's marker and goes on, as the real tokenizer has
 
 lyrics = [
     "", "   \n\t\n", "[Verse 1]\n  Hello there \r\nworld\rnow", "[Instrumental]", "[ * ]\n[Intro] [Solo]\n", "[00:12] [Chorus]", "[00:12] words",
@@ -35,7 +36,8 @@ for caption in ("A warm jazz ballad", "\ufeff  two\nlines  "):
     for text in lyrics:
         user = contract.prepare_user_prompt(caption, text)
         prompts.append(dict(caption=caption, lyrics=text, instrumental=contract.is_instrumental_lyric(text),
-                            chat=contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: false")))
+                            chat=contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: false"),
+                            chat_score=contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: true")))
 
 long = "A nostalgic indie folk ballad with fingerpicked acoustic guitar, soft brushed drums and a breathy female voice that rises into a wide, hopeful chorus."
 captions = [
@@ -78,6 +80,11 @@ base = "<think>\nbpm: 90\ncaption: A song\n  in two lines\nduration: 120\nkeysca
 for text in (base, "<think>\ncaption: A song\n</think>", "<think>\nbpm: 90\nlanguage: en\n</think>"):
     for given in ({}, {"bpm": "90"}, {"bpm": "91"}, {"duration": "60"}, {"keyscale": "C major", "language": "'no'"}, {"timesignature": "4"}, {"duration": "120", "timesignature": "'4'"}):
         given_cases.append(dict(text=text, given=given, forced=stages.given_plan_prefix(text, given)))
+
+head = "X:1\nT:A | song\nM:4/4\nK:C\n"
+scores = [dict(text=text, bars=stages.completed_abc_prefix(text)) for text in (
+    head + "CDEF|GABc|de", head + "CDEF|GABc||", head + "CDEF|GABc|]\n", head + "|:CDEF:|G", head + "z4|", head + "|", head + "CDEF", "CDEF|GABc|", "K:C",
+    head + '"A|B"CDEF', head + 'CD|"C|"E', head + "CD|\n% a comment | here\nEF", head + "CD|\nw: la | la\n", head + "CD|\n  V:2 | x\nEF|G", head + "xy|", "")]
 
 
 def mlx_truncate():
@@ -134,11 +141,12 @@ class Script(stages.LMStages):
     def __init__(self, replies):
         self.tokenizer = Characters()
         self.first, self.last, self.think_id = FIRST, FIRST + contract.MUSIC_TOKEN_VOCAB - 1, THINK_END
-        self.replies, self.calls = list(replies), []
+        self.replies, self.calls, self.recipes = list(replies), [], {}
 
     def sample(self, state, *, seed, limit, cancel, emit):
         stage = state["stage"]
         self.calls.append(dict(stage=stage, prefix=self.decode(state["prefix"] + state["ids"]), seed=seed, limit=limit))
+        self.recipes[stage] = self.sampling[stage]
         ends = {TEXT_END, TURN_END} | ({THINK_END} if stage == "plan" else set())
         reply = self.replies.pop(0)
         for token in (self.encode(reply) if isinstance(reply, str) else reply):
@@ -151,6 +159,8 @@ class Script(stages.LMStages):
             if stage == "music":
                 state["music_tokens"].extend(codes)
             emit("delta", stage=stage, ids=[token], music_tokens=codes, text="")
+            if stage == "abc" and "</abc>" in self.decode(state["ids"][-6:]):
+                return "stop", "</abc>"
             if token in ends:
                 return "stop", token
         if cancel.exists():
@@ -175,9 +185,16 @@ for name, options, replies in (
     ("budget", {"duration": 0.2}, [good, "</think>", [FIRST + i for i in range(40)]]),
     ("stuck once", {}, [good, stuck, music]),
     ("stuck at once", {}, [good, [FIRST + 7] * 20, music]),
+    ("a score", {"abc": True}, [good, head + "CDEF|GABc|]\n</abc>", music]),
+    ("a score whose last token goes on", {"abc": True, "duration": 12.5},
+     [good, "keyscale: C major\nlanguage: en\n</think>", head + "CDEF|</abc>\n", music]),
+    ("a score that ends too soon", {"abc": True}, [good, head + "CDEF|GA<|im_end|>", music]),
+    ("a score without an end", {"abc": True}, [good, head + "C|" * 5000, music]),
+    ("a score without a bar", {"abc": True}, [good, "no score<|im_end|>", music]),
+    ("a score and stuck music", {"abc": True}, [good, head + "CDEF|</abc>", stuck, music]),
 ):
     model = Script(replies)
-    job = {"options": dict(seed=77, caption="A style", lyrics="[Verse]\nla", abc=False, music=True, **options)}
+    job = {"options": dict(seed=77, caption="A style", lyrics="[Verse]\nla", **{"abc": False, "music": True, **options})}
     state = {}
     def emit(event, **fields):
         if event == "checkpoint":
@@ -185,9 +202,9 @@ for name, options, replies in (
     result = model.run(dict(job, cancel="cancel"), emit)
     assert result["status"] == "complete" and not model.replies, (name, result, model.replies)
     runs.append(dict(name=name, options=options, replies=[r if isinstance(r, str) else [int(t) for t in r] for r in replies], calls=model.calls,
-                     plan=state["plan"], duration=state["condition"]["duration_seconds"], codes=state["music_tokens"]))
+                     plan=state["plan"], score=state.get("abc"), duration=state["condition"]["duration_seconds"], codes=state["music_tokens"]))
 
 with open(sys.argv[3], "w", encoding="utf-8", newline="\n") as out:
     json.dump(dict(ids=dict(text_end=TEXT_END, turn_end=TURN_END, plan_end=THINK_END, first_music=FIRST), special=SPECIAL, prompts=prompts, plans=plans,
-                   malformed=malformed, given=given_cases, cuts=cuts, runs=runs), out, indent=0)
+                   malformed=malformed, scores=scores, sampling=stages.SAMPLING_DEFAULTS, given=given_cases, cuts=cuts, runs=runs), out, indent=0)
 print(len(prompts), "prompts", len(plans), "plans", len(given_cases), "given", len(cuts), "cuts", len(runs), "runs")

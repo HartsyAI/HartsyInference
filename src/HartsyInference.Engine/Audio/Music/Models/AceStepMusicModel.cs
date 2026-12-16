@@ -13,6 +13,7 @@ using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Music;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -38,6 +39,7 @@ internal static class AceStepMusicModel
         ManagesOwnWeights = false,
         CacheKey = selector => MusicCatalog.ResolveLocalCheckpoint(AudioWeightsCatalog.AceStepId, selector),
         LoadAsync = LoadAsync,
+        Stages = Stages,
     };
 
     /// <summary>Reads the checkpoint header alone: whether it is the v1 all-in-one, and the model id the converter stamped into it. The loader and the recipe share this one sniff.</summary>
@@ -47,6 +49,12 @@ internal static class AceStepMusicModel
         sniff.Load(path);
         return (AceStepCheckpointConverter.IsV1AllInOne(sniff.Descriptors), sniff.Metadata?.GetValueOrDefault("hartsy.model_id"));
     }
+
+    /// <summary>The 5 Hz planner runs only on 1.5, when a planner is selected; the sampler always runs.</summary>
+    private static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
+        => MusicRequestValidator.PlannerSelected(request.LmModel)
+            ? [(MusicStageNames.Score, 30), (MusicStageNames.Denoise, 70)]
+            : [(MusicStageNames.Denoise, 1)];
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -184,7 +192,7 @@ internal static class AceStepMusicModel
             return sliced;
         }
 
-        MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend device, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             // A placed checkpoint reaches here without the variant's steps, shift and guidance: they are the 1.5 values.
@@ -241,7 +249,8 @@ internal static class AceStepMusicModel
                         TopP = (float)request.LmTopP.Filled(),
                         NegativePrompt = request.LmNegativePrompt ?? string.Empty,
                         Seed = request.Seed,
-                    }, ct);
+                    }, ct,
+                        progress is null ? null : (done, total) => progress.Report(MusicStageNames.Score, done, total));
                     device.Sync();
                     device.FreeWeights(planner.EnumerateWeights());
                     Tensor raw = detokenizer.Decode(device, codes);   // [1, codes*5, 64]
@@ -266,7 +275,8 @@ internal static class AceStepMusicModel
                 try
                 {
                     (float[] left, float[] right, int _, int _) =
-                        pipeline.Generate(textHidden, lyricHidden, duration, options, editPlan, lmHints: lmHints, cancel: ct);
+                        pipeline.Generate(textHidden, lyricHidden, duration, options, editPlan, lmHints: lmHints,
+                        onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps), cancel: ct);
                     return MusicAudio.Stereo(left, right);
                 }
                 finally
@@ -534,7 +544,7 @@ internal static class AceStepMusicModel
         Logs.Info($"[Audio][ACE-Step] Loaded v1 3.5B all-in-one '{Path.GetFileName(mainPath)}' "
             + "(44.1 kHz stereo; DiT, DCAE, vocoder and UMT5 all from the selected checkpoint).");
 
-        MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend device, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             if (request.Continuation is not null || request.Repaint is not null || request.Cover is not null)
@@ -604,7 +614,8 @@ internal static class AceStepMusicModel
                     seed: request.Seed,
                     ergTextEmbeds: ergTextEmbeds,
                     useErgLyric: ergLyric,
-                    useErgDiffusion: ergDiffusion);
+                    useErgDiffusion: ergDiffusion,
+                    onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps));
                 return MusicAudio.Stereo(left, right);
             }
             finally

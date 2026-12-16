@@ -1,10 +1,13 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using HartsyInference.Audio.Io;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Diagnostics;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Features;
@@ -71,8 +74,77 @@ public static class GenerationDispatch
             Modality.VoiceConvert => await VoiceConvertAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
             Modality.Fx => await FxAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
             Modality.Restore => await RestoreAsync(engine, spec, prompt, parameters, outputDir, quiet, cancel).ConfigureAwait(false),
+            Modality.Signal => await SignalAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             _ => throw new NotSupportedException($"The '{Modalities.ToCliName(spec.Modality)}' modality has no CLI dispatch."),
         };
+    }
+
+    /// <summary>Encodes a <c>.npy</c> recording (channels x samples) through <see cref="ISignalService"/>; the tokens are saved as a <c>.npy</c> with the register tokens beside them.</summary>
+    private static async Task<GeneratedArtifact> SignalAsync(
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
+    {
+        string path = prompt.Trim().Trim('"');
+        if (!File.Exists(path))
+        {
+            throw new FileNotFoundException($"Recording not found: {path}");
+        }
+        double[] samples = NpyFile.ReadFloat64(await File.ReadAllBytesAsync(path, cancel).ConfigureAwait(false), out int[] shape);
+        if (shape.Length != 2)
+        {
+            throw new ArgumentException($"The recording must be a 2-D array (channels x samples); {path} has {shape.Length} dimension(s).");
+        }
+        double[][] channels = new double[shape[0]][];
+        for (int c = 0; c < channels.Length; c++)
+        {
+            channels[c] = samples.AsSpan(c * shape[1], shape[1]).ToArray();
+        }
+        float[][]? positions = null;
+        if (parameters.Get("positions") is { Length: > 0 } positionsPath)
+        {
+            double[] flat = NpyFile.ReadFloat64(await File.ReadAllBytesAsync(positionsPath, cancel).ConfigureAwait(false), out int[] positionShape);
+            if (positionShape.Length != 2 || positionShape[1] != 3 || positionShape[0] != channels.Length)
+            {
+                throw new ArgumentException($"Positions must be {channels.Length} x 3 (MNI305 metres); {positionsPath} is {string.Join('x', positionShape)}.");
+            }
+            positions = new float[channels.Length][];
+            for (int c = 0; c < positions.Length; c++)
+            {
+                positions[c] = [(float)flat[c * 3], (float)flat[c * 3 + 1], (float)flat[c * 3 + 2]];
+            }
+        }
+        SignalEmbedRequest request = new SignalEmbedRequest
+        {
+            Device = parameters.Get("device") ?? "eeg",
+            SampleRateHz = parameters.GetDoubleOrNull("sample-rate") ?? throw new ArgumentException("--sample-rate is required."),
+            Channels = channels,
+            Positions = positions,
+            WindowSeconds = parameters.GetDoubleOrNull("window"),
+            HopSeconds = parameters.GetDoubleOrNull("hop"),
+            Preprocess = parameters.GetBool("preprocess", true),
+        };
+        ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("window");
+        SignalEmbedResult result;
+        try
+        {
+            result = await engine.Signals.EmbedAsync(spec, request, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
+
+        GeneratedArtifact artifact = new GeneratedArtifact
+        {
+            Kind = ArtifactKind.Data,
+            Extension = "npy",
+            FileBytes = NpyFile.Float32(result.Tokens, [result.Windows, result.Channels, result.Patches, result.Width]),
+            Companions = [("registers.npy", NpyFile.Float32(result.RegisterTokens, [result.Windows, result.Registers, result.Width]))],
+            SlugHint = Path.GetFileNameWithoutExtension(path),
+            Text = $"{result.Windows} window(s) x {result.Channels} channel(s) x {result.Patches} patches x {result.Width}. {result.Notice}",
+        };
+        artifact.Meta["tokens"] = $"{result.Windows}x{result.Channels}x{result.Patches}x{result.Width}";
+        artifact.Meta["rate"] = result.SampleRateHz.ToString("R", CultureInfo.InvariantCulture);
+        return artifact;
     }
 
     /// <summary>Text-to-image through <see cref="IImagesService"/>; the RGB result is PNG-encoded for saving and kept raw for preview.</summary>
@@ -179,10 +251,24 @@ public static class GenerationDispatch
         File.WriteAllText(path, sb.ToString());
     }
 
+    /// <summary>The token limit the CLI sets on a text request, or null to leave it to the engine: the length of a forced reply, else the one the caller
+    /// chose with <c>--max-tokens</c>, else 256, except for a model that writes long replies by nature, which fills in its own. The seeded 256 of the
+    /// parameter table is not a choice.</summary>
+    internal static int? RequestedLimit(ParamState parameters, int forcedCount, bool returnsSvg)
+    {
+        if (forcedCount > 0)
+            return forcedCount;
+        if (parameters.WasChosen("max-tokens") && parameters.GetIntOrNull("max-tokens") is int chosen)
+            return chosen;
+        return returnsSvg ? null : 256;
+    }
+
     /// <summary>Turns a stream's failed end into the exception the one-shot path would have thrown, so the CLI reports it and exits non-zero:
     /// an error (a refusal included) as <see cref="InvalidOperationException"/> with the engine's message, a cancellation as <see cref="OperationCanceledException"/>.</summary>
-    internal static void ThrowIfFailed(StopReason stop, string? message)
+    internal static void ThrowIfFailed(StopReason stop, string? message, Exception? fault = null)
     {
+        // A reply the model wrote but the engine could not use keeps its type, so the caller can save the reply.
+        if (stop == StopReason.Error && fault is UnusableReplyException unusable) throw unusable;
         if (stop == StopReason.Error) throw new InvalidOperationException(string.IsNullOrEmpty(message) ? "Text generation failed." : message);
         if (stop == StopReason.Cancelled) throw new OperationCanceledException();
     }
@@ -199,7 +285,7 @@ public static class GenerationDispatch
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
         {
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                images.Add(LoadImage(path));
+                images.Add(LoadUprightImage(path));
         }
         IReadOnlyList<TextMessage>? conversation = null;
         IReadOnlyList<ToolDefinition>? conversationTools = null;
@@ -233,7 +319,6 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetInt("max-tokens", 256),
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
@@ -258,7 +343,14 @@ public static class GenerationDispatch
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
         };
+        // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.
+        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
+        int? requestedLimit = RequestedLimit(parameters, forced?.Count ?? 0, returnsSvg);
+        if (requestedLimit is int limit)
+            request = request with { MaxTokens = limit };
 
+        IReadOnlyList<string>? removed = null;
+        string? rawText = null;
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
         TextUsage? usage = null;
@@ -270,6 +362,8 @@ public static class GenerationDispatch
             // Scores ride the one-shot result, so a scored run takes this path even without --quiet.
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
+            removed = result.Removed;
+            rawText = result.RawText;
             stop = result.Stop;
             usage = result.Usage;
             if (scoresOut is not null)
@@ -306,9 +400,11 @@ public static class GenerationDispatch
                     case TextChunkKind.Result when chunk.Text is not null:
                         text.Clear();
                         text.Append(chunk.Text);
+                        removed = chunk.Removed;
+                        rawText = chunk.RawText;
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
-                        ThrowIfFailed(reason, chunk.Text);
+                        ThrowIfFailed(reason, chunk.Text, chunk.Fault);
                         stop = reason;
                         break;
                     case TextChunkKind.Usage when chunk.Usage is { } counted:
@@ -326,11 +422,16 @@ public static class GenerationDispatch
         {
             Kind = ArtifactKind.Text,
             Text = text.ToString(),
-            Extension = "txt",
+            // Only an image-to-SVG model's reply is saved as a .svg file, and only when it is one well-formed document.
+            Extension = returnsSvg && LLM.OutputParsing.SvgOutput.IsDocument(text.ToString()) ? "svg" : "txt",
             Streamed = !quiet,
+            // The reply as the model wrote it goes beside a cleaned one, as <name>.raw.txt.
+            Companions = rawText is null ? [] : [("raw.txt", new System.Text.UTF8Encoding(false).GetBytes(rawText))],
             SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
+        if (removed is { Count: > 0 })
+            artifact.Meta["svg_removed"] = string.Join("; ", removed);
         if (usage is { } u)
         {
             artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
@@ -462,6 +563,11 @@ public static class GenerationDispatch
         return StemsArtifact(stems, outputDir, Path.GetFileNameWithoutExtension(prompt.Trim().Trim('"')));
     }
 
+    private static WavSampleFormat? ParseWavFormat(string? value)
+        => MusicArtifact.TryParseWavFormat(value, out WavSampleFormat? format, out string? error)
+            ? format
+            : throw new ArgumentException(error);
+
     /// <summary>Text-to-music through <see cref="IMusicService"/>.</summary>
     private static async Task<GeneratedArtifact> MusicAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
@@ -471,7 +577,16 @@ public static class GenerationDispatch
         // asking for alone: write it out, edit it, feed it back with --abc.
         if (parameters.GetBool("score-only", false))
         {
-            ScorePlanResult plan = await engine.Music.PlanScoreAsync(spec, request, cancel).ConfigureAwait(false);
+            ConsoleStepProgress? scoreProgress = quiet ? null : new ConsoleStepProgress("score");
+            ScorePlanResult plan;
+            try
+            {
+                plan = await engine.Music.PlanScoreAsync(spec, request, cancel, scoreProgress).ConfigureAwait(false);
+            }
+            finally
+            {
+                scoreProgress?.Finish();
+            }
             GeneratedArtifact score = new GeneratedArtifact
             {
                 Kind = ArtifactKind.Text,
@@ -489,6 +604,7 @@ public static class GenerationDispatch
         }
         ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("generate");
         AudioResult result;
+        Stopwatch clock = Stopwatch.StartNew();
         try
         {
             result = await engine.Music.GenerateAsync(spec, request, progress, cancel).ConfigureAwait(false);
@@ -497,12 +613,12 @@ public static class GenerationDispatch
         {
             progress?.Finish();
         }
-        return AudioArtifact(result, "music");
+        return MusicArtifact.Build(result, clock.Elapsed);
     }
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
     /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
-    private static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
+    internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
         return new MusicRequest
         {
@@ -517,6 +633,11 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             TopP = parameters.GetDoubleOrNull("top-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            Bpm = parameters.GetIntOrNull("bpm"),
+            KeyScale = parameters.GetStringOrNull("key"),
+            TimeSignature = parameters.GetStringOrNull("time-signature"),
+            VocalLanguage = parameters.GetStringOrNull("language"),
+            WholeSong = parameters.GetBool("whole-song", false),
             Yue2Cot = parameters.Get("cot"),
             Yue2Abc = parameters.Get("abc"),
             Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),
@@ -526,6 +647,7 @@ public static class GenerationDispatch
             Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
+            WavFormat = ParseWavFormat(parameters.Get("wav-format")),
         };
     }
 
@@ -2071,6 +2193,19 @@ public static class GenerationDispatch
         if (mask.Width != image.Width || mask.Height != image.Height)
             throw new ArgumentException($"The mask is {mask.Width} x {mask.Height} but the image is {image.Width} x {image.Height}; they must match.");
         return image with { Alpha = Sam3dObjectsRequestMapper.AlphaFromMask(mask.Rgb, mask.Width, mask.Height) };
+    }
+
+    /// <summary>An image for a text request: a PNG is read with its alpha and EXIF orientation applied (the vision models' own loaders flatten and rotate
+    /// their input), anything else as <see cref="LoadImage"/> reads it.</summary>
+    private static ImageData LoadUprightImage(string promptPath)
+    {
+        string path = promptPath.Trim().Trim('"');
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Input image not found: {path}");
+        byte[] bytes = File.ReadAllBytes(path);
+        if (path.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) || JpegDecoder.IsJpeg(bytes))
+            return LoadImage(promptPath);
+        return ImageDataCodec.DecodeUprightWithAlpha(bytes);
     }
 
     /// <summary>Reads an image file (PNG or BMP) into the engine's RGB24 <see cref="ImageData"/> contract.</summary>

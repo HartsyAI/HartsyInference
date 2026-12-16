@@ -61,6 +61,38 @@ public sealed class Yue2PipelineTests
     }
 
     [Fact]
+    public void TheProgressCallbackPassesSemanticAcousticAndDecodeInOrderAndChangesNoSample()
+    {
+        using CpuBackend cpu = new();
+        using Yue2Pipeline pipeline = TinyYue2.Pipeline();
+        List<(string Stage, int Done, int Total)> ticks = [];
+
+        Yue2Result watched = pipeline.Generate(cpu, Request(), (stage, done, total) => ticks.Add((stage, done, total)));
+        Yue2Result silent = pipeline.Generate(cpu, Request());
+
+        Assert.Equal(["semantic", "acoustic", "decode"], ticks.Select(t => t.Stage).Distinct());
+        int[] rank = [.. ticks.Select(t => Array.IndexOf(new[] { "semantic", "acoustic", "decode" }, t.Stage))];
+        Assert.Equal(rank.Order(), rank);
+        foreach (IGrouping<string, (string Stage, int Done, int Total)> stage in ticks.GroupBy(t => t.Stage))
+        {
+            int[] done = [.. stage.Select(t => t.Done)];
+            Assert.Equal(done.Order(), done);
+            Assert.All(stage, t => Assert.InRange(t.Done, 1, t.Total));
+        }
+        // Semantic may stop on the end token before its budget; the acoustic steps and the decode tiles always finish.
+        (string Stage, int Done, int Total) semantic = ticks.Last(t => t.Stage == "semantic");
+        Assert.True(semantic.Done <= semantic.Total);
+        Assert.All(new[] { "acoustic", "decode" }, name =>
+        {
+            (string Stage, int Done, int Total) last = ticks.Last(t => t.Stage == name);
+            Assert.Equal(last.Total, last.Done);
+        });
+        Assert.NotEmpty(watched.Left);
+        Assert.Equal(silent.Left, watched.Left);
+        Assert.Equal(silent.Right, watched.Right);
+    }
+
+    [Fact]
     public void ADisposedPipelineRefusesAFurtherCall()
     {
         using CpuBackend cpu = new();

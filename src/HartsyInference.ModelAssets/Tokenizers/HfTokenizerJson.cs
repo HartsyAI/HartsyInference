@@ -27,9 +27,12 @@ public static class HfTokenizerJson
         return false;
     }
 
-    /// <summary>Parses a byte-level-BPE <c>tokenizer.json</c> stream into a ready <see cref="GgufTokenizer"/>. The caller owns <paramref name="json"/> (this does not dispose it). <paramref name="extraStopIds"/> is forwarded to the tokenizer for end-of-turn handling. <paramref name="bosToken"/> / <paramref name="eosToken"/> name the added-token literals for families that do not use the Llama-3 names.</summary>
+    /// <summary>Parses a byte-level-BPE <c>tokenizer.json</c> stream into a ready <see cref="GgufTokenizer"/>. The caller owns <paramref name="json"/> (this does not dispose it). <paramref name="extraStopIds"/> is forwarded to the tokenizer for end-of-turn handling. <paramref name="bosToken"/> / <paramref name="eosToken"/> name the added-token literals for families that do not use the Llama-3 names.
+    /// <paramref name="plainAddedTokensAreText"/> follows the file's <c>special</c> flag on added tokens as Hugging Face does: an added token that is not special
+    /// is found in the raw text when encoding and decodes as ordinary text (the SVG model adds about 3,500 such tokens, <c>&lt;svg</c> and <c>&lt;path</c> among them);
+    /// off (the default) marks every added token as control, as before.</summary>
     public static GgufTokenizer LoadByteLevelBpe(Stream json, IReadOnlyList<int>? extraStopIds = null,
-        string? bosToken = null, string? eosToken = null)
+        string? bosToken = null, string? eosToken = null, bool plainAddedTokensAreText = false)
     {
         ArgumentNullException.ThrowIfNull(json);
         using JsonDocument doc = JsonDocument.Parse(json);
@@ -54,6 +57,7 @@ public static class HfTokenizerJson
             entries.Add((kv.Name, kv.Value.GetInt32()));
 
         int? bosId = null, eosId = null;
+        Dictionary<int, string> plainTokens = [];
         if (root.TryGetProperty("added_tokens", out JsonElement addedTokens)
             && addedTokens.ValueKind == JsonValueKind.Array)
         {
@@ -62,6 +66,17 @@ public static class HfTokenizerJson
                 int id = t.GetProperty("id").GetInt32();
                 string content = t.GetProperty("content").GetString()
                     ?? throw new InvalidOperationException("added_token has null content.");
+                if (plainAddedTokensAreText && t.TryGetProperty("special", out JsonElement special) && special.ValueKind == JsonValueKind.False)
+                {
+                    // Matching is literal here; a token that eats neighbouring spaces or only matches whole words needs matching this loader does not do.
+                    foreach (string flag in new[] { "lstrip", "rstrip", "single_word" })
+                        if (t.TryGetProperty(flag, out JsonElement on) && on.ValueKind == JsonValueKind.True)
+                            throw new NotSupportedException($"Added token {id} ('{content}') sets {flag}, which plainAddedTokensAreText does not support.");
+                    // Stored in its byte-level form so the decoder reads it back as text; the file's vocab may hold the raw text instead.
+                    plainTokens[id] = content;
+                    entries.Add((ByteLevelCodec.Encode(content), id));
+                    continue;
+                }
                 added.Add((content, id));
                 entries.Add((content, id));
                 if (bosToken is null && content == "<|begin_of_text|>") bosId = id;
@@ -88,7 +103,7 @@ public static class HfTokenizerJson
             && im.ValueKind == JsonValueKind.True;
 
         return new GgufTokenizer(tokens, merges, tokenType, bosId, eosId, extraStopIds,
-            ignoreMerges: ignoreMerges, preTokenizer: pipeline, normalizeNfc: ReadNormalizer(root));
+            ignoreMerges: ignoreMerges, preTokenizer: pipeline, normalizeNfc: ReadNormalizer(root), literals: plainTokens);
     }
 
     /// <summary>True when the <c>normalizer</c> is NFC (Qwen's files), which composes decomposed text before the split as Hugging Face

@@ -61,6 +61,7 @@ internal static class TtsCatalog
         ["drama3"] = FishAudioDrama3Model.Descriptor,
         ["haru"] = HaruModel.Descriptor,
         ["haru-4b"] = HaruModel.Descriptor,
+        ["haru-122b"] = Haru122bModel.Descriptor,
         ["breeze"] = BreezeTtsModel.Descriptor,
         ["cosyvoice"] = CosyVoiceModel.Descriptor,
         ["f5"] = F5TtsModel.Descriptor,

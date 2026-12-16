@@ -66,12 +66,12 @@ internal static class HaruModel
     }
 
     /// <summary>The loaded model as a speech runner that only opens conversations.</summary>
-    private sealed class HaruRunner(HaruPipeline pipeline) : IDuplexSpeechRunner
+    internal sealed class HaruRunner(HaruPipeline pipeline) : IDuplexSpeechRunner
     {
         public int SampleRate => pipeline.SampleRate;
 
         public float[] Synthesize(IBackend backend, TtsJob job) =>
-            throw new NotSupportedException("Haru-4B is a full-duplex speech-to-speech model: it answers a user's audio and does not read text aloud. "
+            throw new NotSupportedException("Haru is a full-duplex speech-to-speech model: it answers a user's audio and does not read text aloud. "
                 + "Open a conversation with ISpeechService.OpenDuplexAsync, or run 'hartsy duplex'.");
 
         public IDuplexSpeechSession Open(DuplexSpeechRequest request, float[]? referenceMono24k)

@@ -209,7 +209,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The placements <see cref="LoadedPlacements"/> reports for <paramref name="slots"/>.</summary>
     internal static IReadOnlyList<LoadedModelPlacement> PlacementsOf(IEnumerable<KeyValuePair<string, TextDeviceSlot>> slots) =>
-        [.. slots.Where(entry => entry.Value.LoadedPath is not null && (entry.Value.PlannedPlacement is not null || entry.Value.MossVl is not null))
+        [.. slots.Where(entry => entry.Value.LoadedPath is not null && (entry.Value.PlannedPlacement is not null || entry.Value.MossVl is not null || entry.Value.DeepseekOcr is not null))
             .Select(entry => new LoadedModelPlacement(entry.Key, entry.Value.LoadedPath!, entry.Value.PlannedPlacement ?? SingleDevicePlacement(entry.Key)))];
 
     /// <summary>The placement reported for a model that loads on one device without a planner: it follows the slot's device key.</summary>
@@ -383,6 +383,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 CachedPromptTokens = outcome.CachedPromptTokens,
                 Reasoning = outcome.Reasoning,
                 TokenScores = outcome.TokenScores,
+                RawText = outcome.RawText,
+                Removed = outcome.Removed,
             };
         }
         catch (OperationCanceledException)
@@ -405,7 +407,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 GenOutcome outcome = await RunAsync(spec, request, sink, token).ConfigureAwait(false);
                 return
                 [
-                    new TextChunk { Kind = TextChunkKind.Result, Text = outcome.Text },
+                    new TextChunk { Kind = TextChunkKind.Result, Text = outcome.Text, RawText = outcome.RawText, Removed = outcome.Removed },
                     new TextChunk { Kind = TextChunkKind.StopReason, Stop = outcome.Stop },
                     new TextChunk { Kind = TextChunkKind.Usage, Usage = outcome.Usage },
                 ];
@@ -433,7 +435,7 @@ public sealed partial class TextService : ITextService, IDisposable
             try
             {
                 ILlmTokenizer? tokenizer = slot.Model?.Tokenizer ?? slot.SsmModel?.Tokenizer ?? slot.Looped?.Tokenizer ?? slot.HostReference?.Tokenizer
-                    ?? slot.MossVl?.Model.Tokenizer;
+                    ?? slot.MossVl?.Model.Tokenizer ?? slot.DeepseekOcr?.Tokenizer;
                 if (tokenizer is not null)
                     return tokenizer.EncodeOrdinary(text).Length;
             }
@@ -455,6 +457,8 @@ public sealed partial class TextService : ITextService, IDisposable
         ReplyBudget.RequirePositive(request.MaxTokens);
         ValidateForcedTool(request);
         ValidatePenalties(request);
+        // Before the slot lock and the load: a request the image-to-SVG model cannot honour is refused without reading its weights.
+        RefuseUnsupportedBeforeLoad(spec, request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
         request = request with { TenantId = TenantContext.Resolve(request.TenantId) };
         long diagnosticId = _engine.StartDiagnostics();
@@ -497,8 +501,10 @@ public sealed partial class TextService : ITextService, IDisposable
         Logs.Info(usage.PrefillMilliseconds > 0
             ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens} (cached {usage.CachedPromptTokens}), "
                 + $"ttft_ms {usage.PrefillMilliseconds:F0} (on the model), prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, "
-                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}.")
-            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} (this route does not time its prefill).");
+                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}{(outcome.ReuseNote is { } note ? $", reuse: {note}" : "")}.")
+            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} "
+                + "(this route does not time its prefill)"
+                + $"{(outcome.ReuseNote is { } untimed ? $", reuse: {untimed}" : "")}.");
         return outcome;
     }
 
@@ -558,7 +564,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
-                outcome = slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
+                outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
+                    : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
                     : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
@@ -629,6 +636,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         if (!EngineKnobs.ContinuousBatching.Value) return null;
         TransformerConfig cfg = model.Config;
+        // A looped stack needs a pool sized for every visit, and its decode is not batched: it runs on the sequential pipeline.
+        if (cfg.LoopCount > 1) return null;
         int[] headDimPerLayer = new int[cfg.NumLayers];
         for (int i = 0; i < cfg.NumLayers; i++) headDimPerLayer[i] = cfg.HeadDimFor(i);
         EngineOptions options = _engine.Options;
@@ -890,7 +899,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// (<see cref="SsmLanguageModel.SupportsLayerSplit"/>), so it is not single-device-only.</summary>
     private static bool SingleDeviceOnly(string architecture) =>
         (SsmLanguageModel.IsSsmArchitecture(architecture) && !SsmLanguageModel.SupportsLayerSplit(architecture))
-        || LoopedLanguageModel.IsLoopedArchitecture(architecture);
+        || LoopedLanguageModel.IsLoopedArchitecture(architecture)
+        || GgufConfigFactory.RunsLayersInLoops(architecture);
 
     /// <summary>Loads a looped (latent-recurrent) GGUF decoder onto <paramref name="backend"/>: every weight resident, the pipeline over the model's own
     /// generation adapter, and a scheduler whose pool is sized for the model's largest loop count.</summary>
@@ -1106,11 +1116,11 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 return new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                    { CachedPromptTokens = result.ReusedPromptTokens };
+                    { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
                 result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                { CachedPromptTokens = result.ReusedPromptTokens };
+                { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
         }
 
         /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
@@ -1123,7 +1133,7 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason stop = calls.Count == 0 ? StopReason.Stop : StopReason.ToolCall;
             return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, result?.PromptTokens ?? PromptTokens, result?.TokenIds.Count ?? Count, calls,
                 result?.PrefillMilliseconds ?? 0, result?.DecodeMilliseconds ?? 0, Parser?.Result.Reasoning ?? "", ToLogProbs(result?.TokenScores))
-                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0 };
+                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0, ReuseNote = result?.PrefixReuseNote };
         }
 
         public void Dispose() => StopSource?.Dispose();
@@ -1208,7 +1218,7 @@ public sealed partial class TextService : ITextService, IDisposable
             default:
                 return null;
         }
-        if (tokenizer.SpecialId(markers[1]) is not int close) return null;
+        if (tokenizer.AddedTokenId(markers[1]) is not int close) return null;
         return state.ReasoningOpen ? close : null;
     }
 
@@ -1225,7 +1235,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         foreach (string marker in SpecialLiteralEscaper.ReasoningMarkers)
         {
-            if (tokenizer.SpecialId(marker) is { } id) ids.Add(id);
+            if (tokenizer.AddedTokenId(marker) is { } id) ids.Add(id);
         }
         return ids.Count == 0 ? null : ids;
     }
@@ -1363,6 +1373,8 @@ public sealed partial class TextService : ITextService, IDisposable
             RequireRunnableGlm5NextPlacement(ResolveShardDevices(deviceKey), _engine.Placement.TensorParallelDegree);
         // Planned from the checkpoint's bytes and each device's free memory, and refused by name when it does not fit. An empty slot is planned before anything changes; a slot that holds a model is
         // unloaded first, because the free figures would otherwise count the memory of the model being replaced and refuse a load that fits once it is gone (so a refusal there leaves the slot empty).
+        // A looped stack has no split placement: refuse before the slot's current model is unloaded.
+        if (HfTextDirectoryLoader.IsNanbeige(checkpoint)) RequireSingleDeviceNanbeige(deviceKey);
         bool ergoCheckpoint = HfTextDirectoryLoader.IsErgo(checkpoint);
         bool slotOccupied = slot.LoadedPath is not null;
         ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
@@ -1371,6 +1383,11 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ergoPlan is not null)
         {
             LoadErgoDirectory(slot, ergoPlan, checkpoint, path);
+            return;
+        }
+        if (HfTextDirectoryLoader.IsNanbeige(checkpoint))
+        {
+            LoadNanbeigeDirectory(slot, deviceKey, checkpoint, path);
             return;
         }
         if (HfTextDirectoryLoader.IsStatefulFamily(checkpoint))
@@ -1906,6 +1923,51 @@ public sealed partial class TextService : ITextService, IDisposable
         Logs.Info($"[TextService] Loaded MiniMax-M3 '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU backend.");
     }
 
+    private void RequireSingleDeviceNanbeige(string deviceKey)
+    {
+        if (ResolveShardDevices(deviceKey).Length >= 2)
+            throw new NotSupportedException("Nanbeige runs its layer stack more than once per token and has no split placement: load it on one device.");
+    }
+
+    /// <summary>Refuses a CPU load whose widened (F32) weights, twice the size of the BF16 shards in <paramref name="directory"/>, do not fit in free host RAM.</summary>
+    private static void EnsureRamHeadroomForWidenedShards(string directory)
+    {
+        long availableKb = ReadAvailableMemoryKb();
+        if (availableKb < 0) return;
+        long shardBytes = Directory.GetFiles(directory, "*.safetensors").Sum(static f => LinkedFileLength.Of(f));
+        RequireHostRam(availableKb * 1024.0, shardBytes * 2.0 + (1L << 29), shardBytes, shardBytes, directory, dequantizesEverything: true, expandQuantizedToF32: false);
+    }
+
+    /// <summary>Loads a Nanbeige directory on one device as a looped-stack transformer. It decodes through the sequential pipeline only (a looped stack has no batched or graph decode), so the slot has no scheduler.</summary>
+    private void LoadNanbeigeDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
+    {
+        if (slot.ExtraStageBackends is not null)
+            DisposeStageBackends(slot);
+        RequireSingleDeviceNanbeige(deviceKey);
+        IBackend backend = slot.Backend ??= CreateBackendFor(deviceKey);
+        // The CPU path widens the BF16 weights to F32, which is twice the shards' size in host memory.
+        if (backend.Device.IsCpu) EnsureRamHeadroomForWidenedShards(path);
+        GgufLanguageModel model = HfTextDirectoryLoader.LoadNanbeige(checkpoint, widenToF32: backend.Device.IsCpu);
+        try
+        {
+            backend.PreloadWeightGroups(model.Transformer.EnumerateWeightGroups(includeRedundantSplits: false));
+            slot.Pipeline = new TextGenerationPipeline(model.Transformer, model.Tokenizer, backend, model.Template);
+        }
+        catch
+        {
+            model.Dispose();
+            throw;
+        }
+        slot.Model = model;
+        slot.Scheduler = null;
+        slot.PlannedPlacement = null;
+        slot.PlacementRequested = null;
+        slot.CacheWeightCastsApplied = null;
+        slot.PreloadRedundantWeightSplitsApplied = false;
+        slot.LoadedPath = path;
+        Logs.Info($"[TextService] Loaded Nanbeige '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' ({model.Transformer.Config.LoopCount} loops) on {deviceKey}.");
+    }
+
     /// <summary>Loads a stateful-family directory (LFM3, Spark-X) into the slot's SSM-style model, which carries its own state and KV cache, on the requested device.</summary>
     private void LoadStatefulDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
     {
@@ -1950,6 +2012,17 @@ public sealed partial class TextService : ITextService, IDisposable
                 $"(looked under '{RepoPaths.ModelsRoot()}').");
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
+            if (string.Equals(hfCheckpoint.ModelType, LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType, StringComparison.Ordinal) && DeepseekOcrRuntime.Recognizes(path))
+            {
+                if (KeepsLoadedModel(slot, path, hfDirectory: true))
+                {
+                    LogLoadTimeSettingMismatch(slot, deviceKey, "CacheWeightCasts", request.CacheWeightCasts, slot.CacheWeightCastsApplied);
+                    return;
+                }
+                UnloadSlot(slot, reclaim: true);
+                LoadDeepseekOcr(slot, deviceKey, path, request);
+                return;
+            }
             if (string.Equals(hfCheckpoint.ModelType, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
             {
                 if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -2153,7 +2226,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// before a load uses it too (<see cref="ReplacesLoadedModel"/>), so the wait and the reload cannot disagree. A Hugging Face directory keeps only a host reference model
     /// loaded from it; a GGUF keeps any model loaded from it. Paths compare ordinally, since a case-only difference names another file on a case-sensitive filesystem.</summary>
     private static bool KeepsLoadedModel(TextDeviceSlot slot, string path, bool hfDirectory) =>
-        string.Equals(slot.LoadedPath, path, StringComparison.Ordinal) && (slot.MossVl is not null || (hfDirectory
+        string.Equals(slot.LoadedPath, path, StringComparison.Ordinal) && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
             ? slot.HostReference is not null || slot.SsmModel is not null || slot.Model is not null
             : slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null));
 
@@ -2864,7 +2937,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         slot.ExpertOffloads.Clear();
         if (slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null
-            || slot.MossVl is not null)
+            || slot.MossVl is not null || slot.DeepseekOcr is not null)
         {
             if (slot.Backend is not null)
             {
@@ -2896,6 +2969,8 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.HostReference = null;
         slot.MossVl?.Dispose();
         slot.MossVl = null;
+        slot.DeepseekOcr?.Dispose();
+        slot.DeepseekOcr = null;
         slot.ResidencyPlan = null;
         slot.PlannedPlacement = null;
         slot.PlacementRequested = null;
@@ -3067,6 +3142,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 HfCheckpointInfo? folder = HfCheckpointDirectory.TryProbe(localPath);
                 if (folder?.ModelType == LLM.Models.MossVl.MossVlConfig.ModelType)
                     return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
+                if (folder?.ModelType == LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType && DeepseekOcrRuntime.Recognizes(localPath))
+                    return new TextInputCapabilities(Images: true, Video: false, RealtimeSession: false);
                 // A Kimi K3.1 folder takes images when its files would let the vision route load (the same checks, no tower load).
                 if (folder is not null && HfTextDirectoryLoader.IsKimiK31(folder) && KimiVisionInput.RefusalFromFiles(localPath) is null)
                     return new TextInputCapabilities(Images: true, Video: false, RealtimeSession: false);
@@ -3506,10 +3583,14 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The outcome of one generation: full text, stop reason, token counts, and the tool call a stream filter completed (null without one).</summary>
     internal readonly record struct GenOutcome(string Text, StopReason Stop, int PromptTokens, int CompletionTokens, IReadOnlyList<NativeToolCall>? ToolCalls = null,
-        double PrefillMilliseconds = 0, double DecodeMilliseconds = 0, string Reasoning = "", IReadOnlyList<TokenLogProb>? TokenScores = null)
+        double PrefillMilliseconds = 0, double DecodeMilliseconds = 0, string Reasoning = "", IReadOnlyList<TokenLogProb>? TokenScores = null,
+        string? RawText = null, IReadOnlyList<string>? Removed = null)
     {
         /// <summary>The last tool call the generation completed, or null.</summary>
         public NativeToolCall? ToolCall => ToolCalls is { Count: > 0 } calls ? calls[^1] : null;
+
+        /// <summary>What happened to a held conversation the request could have reused (<see cref="GenerationResult.PrefixReuseNote"/>).</summary>
+        public string? ReuseNote { get; init; }
 
         /// <summary>Prompt tokens a reused prefix supplied, so the prefill did not run them (<see cref="GenerationResult.ReusedPromptTokens"/>).</summary>
         public int CachedPromptTokens { get; init; }

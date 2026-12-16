@@ -23,7 +23,7 @@ public sealed class T5Tokenizer : IDisposable
     private static readonly Regex SpaceRuns = new(" {2,}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     // Exactly one of the two is set. The byte-fallback wrapper is used for a unigram model with byte pieces, where
-    // the library's byte-fallback ids are wrong; any other model uses the library's ids as they are.
+    // the library's byte-fallback ids are wrong; any other model uses the library's ids with unknown runs merged.
     private readonly SentencePieceTokenizer? _tokenizer;
     private readonly SentencePieceByteFallbackTokenizer? _byteFallback;
     private readonly SentencePieceIdOptions _options;
@@ -160,10 +160,14 @@ public sealed class T5Tokenizer : IDisposable
         IReadOnlyList<int> ids = _byteFallback is null
             ? _tokenizer!.EncodeToIds(text)
             : _byteFallback.EncodeToIds(text);
-        return _options.OneUnknownPerRun ? OneUnknownPerRun(ids) : ids;
+        // sentencepiece covers a run of characters no piece has with one unknown piece, and the library gives one per
+        // character, so its ids always merge; a byte-fallback model merges only when its options ask (a Hugging Face
+        // fast tokenizer without byte fallback), keeping sentencepiece's byte pieces otherwise.
+        return _byteFallback is null || _options.OneUnknownPerRun ? OneUnknownPerRun(ids) : ids;
     }
 
-    /// <summary>Replaces each run of unknown or byte-fallback ids with one unknown id.</summary>
+    /// <summary>Replaces each run of unknown ids, and of byte-fallback ids on a byte-fallback model, with one unknown
+    /// id.</summary>
     private List<int> OneUnknownPerRun(IReadOnlyList<int> ids)
     {
         int unknown = _byteFallback?.UnknownId ?? _tokenizer!.UnknownId;
@@ -219,7 +223,7 @@ public sealed class T5Tokenizer : IDisposable
     }
 
     /// <summary>Patches T5 SentencePiece protobuf to work around bos_id=-1 causing IndexOutOfRangeException in Microsoft.ML.Tokenizers. T5 models set bos_id=-1 in TrainerSpec meaning "no BOS token", but the library interprets -1 as a vocabulary index.</summary>
-    private static MemoryStream PatchT5ProtobufStream(Stream source)
+    internal static MemoryStream PatchT5ProtobufStream(Stream source)
     {
         MemoryStream ms = new MemoryStream();
         source.CopyTo(ms);

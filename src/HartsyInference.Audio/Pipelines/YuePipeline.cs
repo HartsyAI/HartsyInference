@@ -92,7 +92,7 @@ public sealed unsafe class YuePipeline : IDisposable
     /// stops at its own &lt;EOA&gt;; the song is their concatenation. Then Stage-2 + vocoders as usual.</summary>
     public float[] Synthesize(IBackend backend, int[] headIds, IReadOnlyList<int[]> segmentPrompts,
         int maxFramesPerSegment = 1500, int seed = 0, float? temperature = null, int? topK = null, float? topP = null,
-        float? repetitionPenalty = null, float? guidanceScale = null)
+        float? repetitionPenalty = null, float? guidanceScale = null, Action<string, int, int>? onProgress = null)
     {
         ThrowIfDisposed();
         Stopwatch sw = Stopwatch.StartNew();
@@ -121,7 +121,8 @@ public sealed unsafe class YuePipeline : IDisposable
             float segCfg = s == 0 ? cfg : (cfg > 1f ? 1.2f : cfg);
             int[] uncond = segCfg > 1f && inputArr.Length > 0 ? [inputArr[^1]] : [];
             (List<int> v, List<int> a, List<int> rawTokens) = _stage1.GenerateSegment(backend, inputArr,
-                maxFramesPerSegment, seed + s, temperature, topK, topP, repetitionPenalty, segCfg, uncond);
+                maxFramesPerSegment, seed + s, temperature, topK, topP, repetitionPenalty, segCfg, uncond,
+                onProgress is null ? null : (done, _) => onProgress("tokens", s * maxFramesPerSegment * 2 + done, segmentPrompts.Count * maxFramesPerSegment * 2));
             allVocal.AddRange(v);
             allAccomp.AddRange(a);
             // Next segment's context = this segment's input + its generated tokens + trailing <EOA> (infer.py raw_output).
@@ -135,6 +136,7 @@ public sealed unsafe class YuePipeline : IDisposable
         Logs.Info($"YuE S1: {allVocal.Count} frames total (vocal+accomp cb0) over {segmentPrompts.Count} segments in {sw.ElapsedMilliseconds}ms.");
         if (allVocal.Count == 0) return [];
         FreeStage1(backend);
+        onProgress?.Invoke("decode", 0, 1);
         return DecodeAndMix(backend, allVocal, allAccomp, sw);
     }
 
