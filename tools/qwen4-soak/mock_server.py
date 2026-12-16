@@ -53,8 +53,11 @@ def render_message(m):
     return "".join(parts) + "<|end|>"
 
 
-def render(messages, tools):
-    return json.dumps(tools, sort_keys=True) + "".join(render_message(m) for m in messages)
+def render(messages, tools, thinking=True):
+    """The prompt text. Like the Qwen4 template (Qwen4ChatEncoder), it starts with the reasoning mode, so a request that
+    switches thinking on or off shares no prefix with the conversation the server retained."""
+    mode = "high" if thinking else "off"
+    return f"Reasoning effort is set to {mode}." + json.dumps(tools, sort_keys=True) + "".join(render_message(m) for m in messages)
 
 
 class MockModel:
@@ -170,7 +173,8 @@ class MockModel:
                     if not ok:
                         return "error", (400, {"error": {"message": f"Qwen4 tool call '{call['function']['name']}' has arguments that are not valid JSON",
                                                          "type": "invalid_request_error"}})
-            prompt_tokens = len(render(messages, tools) + "<|assistant|>") // 4 + 1
+            thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking") is not False
+            prompt_tokens = len(render(messages, tools, thinking) + "<|assistant|>") // 4 + 1
             if self.context_limit and prompt_tokens + (body.get("max_tokens") or 0) > self.context_limit:
                 return "error", (400, {"error": {"message": f"prompt {prompt_tokens} + max_tokens {body.get('max_tokens')} exceeds the reserved context {self.context_limit}",
                                                  "type": "invalid_request_error"}})
@@ -189,7 +193,7 @@ class MockModel:
                     self.bad_json_left -= 1
                     args = args[: max(1, len(args) // 2)]
                 tool_calls.append({"id": f"call_{n}_{i}", "type": "function", "function": {"name": name, "arguments": args}})
-            prompt_text = render(messages, tools) + "<|assistant|>"
+            prompt_text = render(messages, tools, thinking) + "<|assistant|>"
             prompt_tokens = len(prompt_text) // 4 + 1
             if "cache_miss" in self.faults:
                 cached = 0
@@ -199,7 +203,7 @@ class MockModel:
             reply = {"role": "assistant", "content": content if (content or not tool_calls) else None, "reasoning_content": reasoning}
             if tool_calls:
                 reply["tool_calls"] = tool_calls
-            self.retained = render(messages, tools) + render_message(reply)
+            self.retained = render(messages, tools, thinking) + render_message(reply)
             completion = (len(reasoning) + len(content) + sum(len(c["function"]["arguments"]) for c in tool_calls)) // 4 + 1
             evaluated = prompt_tokens - cached
             prompt_ms = 4500.0 + evaluated * 0.4 if "slow_ttft" in self.faults else 20.0 + evaluated * 0.4

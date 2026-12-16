@@ -937,8 +937,9 @@ class Session:
         max_tokens, stubbed = self.fit_reply(want)
         body = {"model": cfg["model"], "messages": conv["messages"], "stream": True,
                 "stream_options": {"include_usage": True}, "tools": TOOLS, "max_tokens": max_tokens}
-        if side and not cfg["probe_thinking"]:
-            # Probes and the summary are asked with thinking off: short replies, so the end of a full conversation fits.
+        if side and cfg["probe_thinking"] in ("off", False):
+            # Optional: probes and the summary with thinking off. The Qwen4 prompt's first line names the reasoning mode
+            # ("Reasoning effort is set to ...", Qwen4ChatEncoder), so this switch costs one full re-prefill each time.
             body["chat_template_kwargs"] = {"enable_thinking": False}
         res = None
         for attempt_no in range(1 + cfg["retries"]):
@@ -1335,12 +1336,15 @@ def _verdict(name, status, value, threshold, detail=""):
     return {"name": name, "status": status, "value": value, "threshold": threshold, "detail": detail}
 
 
-def build_summary(out_dir):
-    events = _read_jsonl(os.path.join(out_dir, "events.jsonl"))
-    samples = _read_jsonl(os.path.join(out_dir, "samples.jsonl"))
+def build_summary(out_dir, events_path=None):
+    """The verdicts of a run, from its events.jsonl and samples.jsonl (events_path may name another events file; its
+    samples.jsonl is read from the same folder)."""
+    events_path = events_path or os.path.join(out_dir, "events.jsonl")
+    events = _read_jsonl(events_path)
+    samples = _read_jsonl(os.path.join(os.path.dirname(os.path.abspath(events_path)), "samples.jsonl"))
     start = next((e for e in events if e["kind"] == "session_start"), None)
     if start is None:
-        raise SystemExit(f"{out_dir}: no session_start record")
+        raise SystemExit(f"{events_path}: no session_start record")
     th = dict(DEFAULT_THRESHOLDS, **start["thresholds"])
     cfg = start["config"]
     requests = [e for e in events if e["kind"] == "request"]
@@ -1390,12 +1394,24 @@ def build_summary(out_dir):
     # excluded). Gated on reuse = cached_tokens / the previous prompt of the same conversation (capped at 1): that prompt is a
     # prefix of this one, so an engine that keeps the conversation reuses all of it. cached/prompt is reported too, but it
     # cannot gate: a turn that appends a 3k-token file to a 6k-token conversation is at most 67% cached with perfect reuse.
-    last_prompt = {}
+    # A follow-up whose previous request in the conversation used another thinking mode is a mode switch: the Qwen4 prompt
+    # starts with "Reasoning effort is set to ...", so the whole prefix changes and one full re-prefill is the engine's
+    # expected cost. Switches are counted and timed apart and do not gate. Records without thinking_off (older harness)
+    # count as thinking on.
+    last_prompt, last_mode = {}, {}
+    switches = []
     for r in ok:
         prev = last_prompt.get(r["conv"])
-        r["reuse"] = (min(1.0, r["cached_tokens"] / prev) if (r["follow_up"] and prev and r["cached_tokens"] is not None) else None)
+        mode = bool(r.get("thinking_off"))
+        reuse = (min(1.0, r["cached_tokens"] / prev) if (r["follow_up"] and prev and r["cached_tokens"] is not None) else None)
+        r["mode_switch"] = reuse is not None and r["conv"] in last_mode and last_mode[r["conv"]] != mode
+        r["reuse"] = None if r["mode_switch"] else reuse
+        if r["mode_switch"]:
+            r["switch_reuse"] = reuse
+            switches.append(r)
         if r["prompt_tokens"]:
             last_prompt[r["conv"]] = r["prompt_tokens"]
+        last_mode[r["conv"]] = mode
     follow = [r for r in ok if r["reuse"] is not None]
     if len(follow) >= 5:
         low = [r for r in follow if r["reuse"] < th["cache_ratio"]]
@@ -1408,6 +1424,13 @@ def build_summary(out_dir):
                                  f"<= {th['cache_allow_fraction']:.0%} below", "worst: " + ", ".join(f"seq {r['seq']} {r['reuse']:.2f}" for r in sorted(low, key=lambda r: r['reuse'])[:5])))
     else:
         verdicts.append(_verdict("cache_reuse", "NO DATA", f"{len(follow)} follow-ups with usage", f">= {th['cache_ratio']}", "needs 5"))
+    switch_ttft = [r["ttft_ms"] for r in switches if (r["ttft_ms"] or 0) > 0]
+    mode_switches = {"count": len(switches),
+                     "median_reuse": statistics.median(r["switch_reuse"] for r in switches) if switches else None,
+                     "median_ttft_ms": statistics.median(switch_ttft) if switch_ttft else None,
+                     "max_ttft_ms": max(switch_ttft) if switch_ttft else None,
+                     "rows": [{"seq": r["seq"], "conv": r["conv"], "purpose": r["purpose"], "thinking_off": bool(r.get("thinking_off")),
+                               "prompt_tokens": r["prompt_tokens"], "cached_tokens": r["cached_tokens"], "ttft_ms": r["ttft_ms"]} for r in switches]}
 
     # 4. Time to first token on cache-hit turns.
     # A prompt_ms of 0 or less is an untimed reply (TextUsage reports 0 then), not a fast one.
@@ -1555,14 +1578,14 @@ def build_summary(out_dir):
                    "over_reservation": sum(1 for r in requests if r.get("over_reservation")),
                    "stubbed_results": sum(r.get("stubbed_results", 0) for r in requests)},
         "quarters": quarters, "per_task": per_task, "conversations": list(convs.values()), "vram": vram_rows,
-        "rss": rss_detail, "warmup_end_seq": warm_seq,
+        "rss": rss_detail, "warmup_end_seq": warm_seq, "mode_switches": mode_switches,
         "probes": [{k: p[k] for k in ("probe", "conv", "expected", "answer", "correct")} for p in probes],
         "compaction_events": [{k: c[k] for k in ("seq", "reason", "from_conv", "to_conv", "prompt_tokens_before", "summary_chars", "summary_fallback", "mid_task")} for c in compactions],
     }
 
 
-def write_report(summary, out_dir):
-    write_text(os.path.join(out_dir, "summary.json"), json.dumps(summary, indent=2))
+def write_report(summary, out_dir, suffix=""):
+    write_text(os.path.join(out_dir, f"summary{suffix}.json"), json.dumps(summary, indent=2))
     t, cfg = summary["totals"], summary["config"]
     lines = [f"# Qwen4 long-session soak: {summary['overall']}", "",
              f"- Server `{cfg['base_url']}`, model `{cfg['model']}`, context limit {cfg['context_limit']}, max_tokens {cfg['max_tokens']}",
@@ -1575,6 +1598,15 @@ def write_report(summary, out_dir):
              "## Verdicts", "", "| Verdict | Status | Value | Threshold | Detail |", "|---|---|---|---|---|"]
     for v in summary["verdicts"]:
         lines.append(f"| {v['name']} | {v['status']} | {v['value']} | {v['threshold']} | {v['detail']} |".replace("\n", " "))
+    ms = summary.get("mode_switches") or {}
+    if ms.get("count"):
+        lines += ["", "## Thinking-mode switches (excluded from cache_reuse)", "",
+                  f"{ms['count']} follow-ups used another thinking mode than the request before them, so the engine re-prefilled the "
+                  f"whole prompt: median reuse {ms['median_reuse']:.2f}, time to first token median "
+                  + (f"{ms['median_ttft_ms']:.0f} ms, max {ms['max_ttft_ms']:.0f} ms." if ms.get("median_ttft_ms") is not None else "n/a."),
+                  "", "| Seq | Conv | Purpose | Thinking off | Prompt tokens | Cached | TTFT ms |", "|---|---|---|---|---|---|---|"]
+        for r in ms["rows"]:
+            lines.append(f"| {r['seq']} | {r['conv']} | {r['purpose']} | {r['thinking_off']} | {r['prompt_tokens']} | {r['cached_tokens']} | {r['ttft_ms']} |")
     if summary["quarters"]:
         lines += ["", "## Decode speed per quarter (main arm)", "", "| Quarter | Requests | Median decode tok/s (timings) | Median wall decode tok/s | Median prompt tokens |", "|---|---|---|---|---|"]
         for q in summary["quarters"]:
@@ -1603,7 +1635,7 @@ def write_report(summary, out_dir):
         if summary["rss"]:
             lines += ["", "Server memory (MiB): " + ", ".join(f"{k} {v:.0f}" for k, v in summary["rss"].items() if v is not None)]
     lines += ["", "## Thresholds", "", "```", json.dumps(summary["thresholds"], indent=2), "```", ""]
-    write_text(os.path.join(out_dir, "report.md"), "\n".join(lines))
+    write_text(os.path.join(out_dir, f"report{suffix}.md"), "\n".join(lines))
 
 
 def print_verdicts(summary):
@@ -1612,6 +1644,9 @@ def print_verdicts(summary):
         print(f"  {v['status']:<8} {v['name']:<24} {v['value']}  (threshold {v['threshold']})")
     t = summary["totals"]
     rate = f"{t['main_pass_rate']:.1%}" if t["main_pass_rate"] is not None else "n/a"
+    ms = summary.get("mode_switches") or {}
+    if ms.get("count"):
+        print(f"  thinking-mode switches (not gated): {ms['count']}, TTFT median {ms['median_ttft_ms']} ms, max {ms['max_ttft_ms']} ms", flush=True)
     print(f"  main-arm pass rate {rate} of {t['main_attempts']}; control {t['control_passed']}/{t['control_run']}; "
           f"{t['requests']} requests, {t['compactions']} compactions, {t['elapsed_h']} h", flush=True)
 
@@ -1658,7 +1693,10 @@ def precheck_sampler(cfg):
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--out", required=True, help="output directory (events.jsonl, samples.jsonl, state.json, workspace/, report)")
+    p.add_argument("--out", help="output directory (events.jsonl, samples.jsonl, state.json, workspace/, report)")
+    p.add_argument("--rescore", metavar="EVENTS_JSONL",
+                   help="recompute every verdict offline from an existing events.jsonl (samples.jsonl beside it); writes "
+                        "summary-rescored.json and report-rescored.md to --out, or beside the file")
     p.add_argument("--base-url", default="http://127.0.0.1:5077")
     p.add_argument("--model", help="the model string the server resolves (the GGUF path for the HartsyInference API)")
     p.add_argument("--context-limit", type=int, default=32768, help="the server's reserved context (vram.textContextTokens)")
@@ -1679,9 +1717,13 @@ def parse_args(argv):
     p.add_argument("--stall-timeout", type=float, default=900.0,
                    help="no bytes for this long is a timeout (until the first answer, --request-timeout applies: a cold load is silent)")
     p.add_argument("--max-consecutive-errors", type=int, default=10, help="stop with exit 4 after this many unanswered requests in a row")
-    p.add_argument("--probe-max-tokens", type=int, default=256, help="max_tokens of a recall probe or the needle")
-    p.add_argument("--summary-max-tokens", type=int, default=2048, help="max_tokens of the compaction summary")
-    p.add_argument("--probe-thinking", action="store_true", help="leave thinking on for probes and the summary (default: off)")
+    p.add_argument("--probe-thinking", choices=["same", "off"], default="same",
+                   help="thinking mode of the probes, the needle and the summary: 'same' as the task turns (default; a switch "
+                        "inside a conversation changes the Qwen4 prompt's first line and costs a full re-prefill) or 'off'")
+    p.add_argument("--probe-max-tokens", type=int, default=None,
+                   help="max_tokens of a recall probe or the needle (default 1024 with thinking, 256 with --probe-thinking off)")
+    p.add_argument("--summary-max-tokens", type=int, default=None,
+                   help="max_tokens of the compaction summary (default 3072 with thinking, 2048 with --probe-thinking off)")
     p.add_argument("--compact-every", type=int, default=0,
                    help="also compact a main-arm conversation after this many requests (0: only by size); for the dry run")
     p.add_argument("--retries", type=int, default=1)
@@ -1702,6 +1744,17 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.rescore:
+        events_path = os.path.abspath(args.rescore)
+        target = os.path.abspath(args.out or os.path.dirname(events_path))
+        os.makedirs(target, exist_ok=True)
+        summary = build_summary(target, events_path)
+        write_report(summary, target, suffix="-rescored")
+        print_verdicts(summary)
+        print(f"rescored {events_path}: {target}/summary-rescored.json, report-rescored.md", flush=True)
+        return 0 if summary["overall"] == "PASS" else 1
+    if not args.out:
+        raise SystemExit("--out is required")
     out = os.path.abspath(args.out)
     if args.report_only:
         summary = build_summary(out)
@@ -1739,7 +1792,8 @@ def main(argv=None):
                "request_timeout": args.request_timeout, "stall_timeout": args.stall_timeout, "retries": args.retries,
                "retry_wait": args.retry_wait, "test_timeout": args.test_timeout, "python_timeout": args.python_timeout,
                "drop_reasoning": args.drop_reasoning, "max_consecutive_errors": args.max_consecutive_errors,
-               "probe_max_tokens": args.probe_max_tokens, "summary_max_tokens": args.summary_max_tokens,
+               "probe_max_tokens": args.probe_max_tokens or (256 if args.probe_thinking == "off" else 1024),
+               "summary_max_tokens": args.summary_max_tokens or (2048 if args.probe_thinking == "off" else 3072),
                "probe_thinking": args.probe_thinking, "compact_every": args.compact_every, "seed": args.seed, "server_pid": args.server_pid,
                "sample_interval": args.sample_interval, "sample_source": args.sample_source,
                "thresholds": {k: getattr(args, "t_" + k) for k in DEFAULT_THRESHOLDS}}
