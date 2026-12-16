@@ -82,6 +82,7 @@ Desktop.ini
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/stable_audio_open1_tiny/*.safetensors
 !/tests/HartsyInference.Vision.Tests/Fixtures/swin_tiny.safetensors
 !/tests/HartsyInference.Vision.Tests/Fixtures/grounding_dino_swin_tiny.safetensors
+!/tests/HartsyInference.Vision.Tests/Fixtures/vit_deepencoder_tiny.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Clef/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/SenseNovaLoop/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/AceFlash/*.safetensors
