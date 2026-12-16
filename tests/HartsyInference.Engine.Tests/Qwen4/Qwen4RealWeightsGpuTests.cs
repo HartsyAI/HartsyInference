@@ -747,10 +747,12 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     /// <list type="bullet">
     /// <item><c>grow</c> (default): turn 2 grows the caches and reuses turn 1; a third turn grows again.</item>
     /// <item><c>refuse</c>: the growth has no room (the trunk's test hook), so turn 2 drops the conversation by name; turn 3 reuses turn 2.</item>
-    /// <item><c>image</c>: turn 1 also carries <c>QWEN4_IMAGE</c>; turn 2, text only, drops the image conversation by name.</item>
+    /// <item><c>image</c>: turn 1 also carries <c>QWEN4_IMAGE</c>; turn 2, its follow-up past the reserve, drops the image conversation by
+    /// name and equals the full prefill.</item>
     /// <item><c>old-routes</c>: the profile is applied before the load; turn 2 prefills in full with no reuse note.</item>
     /// </list>
-    /// Each reused turn's greedy reply is compared with the same turn prefilled in full under another tenant. Every turn's prompt, cached
+    /// Turn 1 replies with one token. Each reused turn's greedy reply is compared with the same turn prefilled in full under another tenant,
+    /// and with the exact knobs (<c>numerics.sdpaNoTf32</c>) a <c>grow</c> run requires them equal. Every turn's prompt, cached
     /// tokens, time to first token, reuse note, decode rate, step-graph counts and each stage's free and pool-idle memory go to the output
     /// (and to <c>QWEN4_GROWTH_OUT</c>).</summary>
     [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_GROWTH_PROMPT_FILE")]
@@ -798,28 +800,33 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         {
             string imagePath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
             DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(imagePath));
-            firstMessage = new() { Role = TextRole.User, Content = "What is in this image? Answer in one sentence.",
-                Images = [new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height }] };
+            firstMessage = firstMessage with
+            {
+                Images = [new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height }],
+            };
         }
         List<TextMessage> history = [firstMessage];
-        TextResult one = await Turn("turn 1", Ask(history));
+        // A one-token turn 1 leaves a state built by prefill alone, so the reused turn 2 can equal the full prefill; a longer reply's state
+        // is built by decode steps, whose summation order differs from a prefill's and can tip a long-context near-tie.
+        TextResult one = await Turn("turn 1", Ask(history) with { MaxTokens = 1 });
         if (mode == "refuse") model.Trunk.GrowRoomForTest = 0;
         string more = text[Math.Min(firstChars, text.Length)..Math.Min(firstChars + moreChars, text.Length)];
-        List<TextMessage> second = mode == "image"
-            ? [new TextMessage { Role = TextRole.User, Content = text[..Math.Min(firstChars, text.Length)] + "\n\nWhat does this code do?" }]
-            : [.. history, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
-                new TextMessage { Role = TextRole.User, Content = more + "\n\nAnd this part? One sentence." }];
+        List<TextMessage> second = [.. history, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
+            new TextMessage { Role = TextRole.User, Content = more + "\n\nAnd this part? One sentence." }];
         TextResult two = await Turn("turn 2", Ask(second));
         string? note = model.LastReuseNote;
         model.Trunk.GrowRoomForTest = null;
         TextResult full = await Turn("turn 2, full prefill (other tenant)", Ask(second) with { TenantId = "qwen4-growth-cold" });
         lines.Add($"turn 2 replies equal: {two.Text == full.Text}");
         if (two.Text != full.Text) lines.Add($"  reused: {two.Text}\n  full:   {full.Text}");
+        bool exact = Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")
+            ?.Contains("numerics.sdpaNoTf32=true", StringComparison.Ordinal) == true;
         switch (mode)
         {
             case "grow":
                 if (two.CachedPromptTokens < one.PromptTokens - Qwen4SsmModel.MarkLead) failures.Add($"turn 2 reused {two.CachedPromptTokens}");
                 if (note is null || !note.StartsWith("grew", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                if (exact && two.Text != full.Text) failures.Add("the reused turn 2 differs from the full prefill under the exact knobs");
                 break;
             case "refuse":
                 if (two.CachedPromptTokens != 0) failures.Add($"turn 2 reused {two.CachedPromptTokens} with no room");
@@ -827,6 +834,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 break;
             case "image":
                 if (note is null || !note.Contains("image", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                if (two.Text != full.Text) failures.Add("the image follow-up differs from the full prefill");
                 break;
             case "old-routes":
                 if (two.CachedPromptTokens != 0 || note is not null) failures.Add($"old-routes reused {two.CachedPromptTokens}, note {note}");
@@ -836,10 +844,11 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         {
             // A third turn on the conversation turn 2 left (grown, or rebuilt after the drop) reuses it, and a long one grows it again.
             string further = text[Math.Min(firstChars + moreChars, text.Length)..Math.Min(firstChars + 2 * moreChars, text.Length)];
-            List<TextMessage> third = [.. second, new TextMessage { Role = TextRole.Assistant, Content = two.Text },
+            // The full turn 2 under the other tenant replaced the held conversation; turn 2 again under the default tenant rebuilds it, and
+            // turn 3 carries that rebuilt turn's reply, the one the held state ends with.
+            TextResult again = await Turn("turn 2 again (rebuilds the conversation)", Ask(second));
+            List<TextMessage> third = [.. second, new TextMessage { Role = TextRole.Assistant, Content = again.Text },
                 new TextMessage { Role = TextRole.User, Content = further + "\n\nAnd this? One sentence." }];
-            // The full turn 2 under the other tenant replaced the held conversation; turn 2 again under the default tenant rebuilds it.
-            await Turn("turn 2 again (rebuilds the conversation)", Ask(second));
             TextResult three = await Turn("turn 3", Ask(third));
             if (three.CachedPromptTokens == 0) failures.Add("turn 3 reused nothing");
         }
