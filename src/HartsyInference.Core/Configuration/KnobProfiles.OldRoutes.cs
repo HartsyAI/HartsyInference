@@ -25,6 +25,9 @@ public static partial class KnobProfiles
         .With(EngineKnobs.Qwen4DeviceNgramRows, false)
         .With(EngineKnobs.HcGatedRows, false)
         .With(EngineKnobs.Qwen4StagePipeline, false)
+        // The tiled indexer scores are bit-identical but belong to the same series. (numerics.qwen4SplitPasses and numerics.qwen4DensePaged
+        // are off by default, so they need no pin.)
+        .With(EngineKnobs.IndexerScoresTiled, false)
         .With(EngineKnobs.Qwen4StepGraph, false)
         // A follow-up turn prefills in other passes than a fresh one.
         .With(EngineKnobs.TextPrefixReuse, false);
