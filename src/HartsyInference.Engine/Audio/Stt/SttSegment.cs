@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Text;
 namespace HartsyInference.Engine.Audio;
 
 /// <summary>One timestamped span of a transcript: a single word when <see cref="IsWord"/> (Whisper, aligned through
@@ -24,6 +25,6 @@ internal sealed record SttSegment
         {
             return string.Concat(spans.Select(span => span.Text)).Trim();
         }
-        return string.Join(" ", spans.Select(span => span.Text.Trim())).Trim();
+        return TranscriptJoiner.Join(spans.Select(span => span.Text));
     }
 }
