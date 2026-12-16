@@ -1,16 +1,20 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using Microsoft.AspNetCore.OpenApi;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.OpenApi;
 
 namespace HartsyInference.API.Endpoints;
 
-/// <summary>Native audio routes: speech synthesis, music generation, transcription, voice conversion, and fx (stem separation / enhancement). All one-shot (no step-preview progress, unlike image/video), so none of these have a <c>/stream</c> variant. <see cref="AudioResult"/>/<see cref="TranscriptResult"/>/<see cref="StemsResult"/> already carry encoded bytes (or plain text/timestamps) — no PNG-style re-encoding step needed, just pass the native result straight through as JSON.</summary>
+/// <summary>Native audio routes: speech synthesis, music generation, transcription, voice conversion, and fx (stem separation / enhancement). Only music reports progress, over <c>/v1/native/music/stream</c>; the other routes are one-shot. <see cref="AudioResult"/>/<see cref="TranscriptResult"/>/<see cref="StemsResult"/> already carry encoded bytes (or plain text/timestamps) — no PNG-style re-encoding step needed, just pass the native result straight through as JSON.</summary>
 public static class AudioEndpoints
 {
-    /// <summary>Maps <c>/v1/native/speech</c>, <c>/music</c>, <c>/transcribe</c>, <c>/voice-convert</c>, and <c>/fx/*</c>.</summary>
+    /// <summary>Maps <c>/v1/native/speech</c>, <c>/music</c> (with <c>/stream</c>, <c>/score</c> and <c>/budget</c>), <c>/transcribe</c>, <c>/voice-convert</c>, and <c>/fx/*</c>.</summary>
     public static void MapAudioEndpoints(this WebApplication app)
     {
         app.MapPost("/v1/native/speech", async (NativeSpeechRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
@@ -58,7 +62,7 @@ public static class AudioEndpoints
 
         // Music had no native route until MiniMax Music 3 landed: every music model was reachable from the CLI
         // and the SwarmUI extension but not over HTTP.
-        app.MapPost("/v1/native/music", async (NativeMusicRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
+        app.MapPost("/v1/native/music", async (NativeMusicRequest req, IInferenceEngine engine, [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue, CancellationToken ct) =>
         {
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
             try
@@ -72,9 +76,44 @@ public static class AudioEndpoints
             }
         });
 
+        // The same run as /v1/native/music with its progress as events. A request the engine refuses before it loads anything gets the
+        // status the plain route gives, because nothing has been written yet.
+        app.MapPost("/v1/native/music/stream", async Task<IResult> (NativeMusicRequest req, IInferenceEngine engine,
+            [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue, HttpContext ctx, CancellationToken ct) =>
+        {
+            await SseHelpers.RunAsync(ctx, queue, async (writer, jsonOptions) =>
+            {
+                bool written = false;
+                IProgress<StepPreview> progress = SseHelpers.InlineProgress<StepPreview>(p =>
+                {
+                    written = true;
+                    writer.TryWrite(SseHelpers.Event("progress", StepPreviewPayload.Create(p), jsonOptions));
+                });
+                try
+                {
+                    ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
+                    AudioResult result = await engine.Music.GenerateAsync(spec, req.Request, progress, ct);
+                    writer.TryWrite(SseHelpers.Event("complete",
+                        WithSavedPath(result, ArtifactPersistence.Save(req, result.Data, req.Request.Prompt, result.Format)), jsonOptions));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Loader and recipe messages can name host paths; the client gets none, the log keeps the whole error.
+                    Logs.Error("[NativeMusic] Generation failed.", ex);
+                    string message = NativeVideoPlanResponse.SanitizeError(ex.Message);
+                    if (!written)
+                        throw new PreStreamRefusalException(ex, message);
+                    throw new HartsyInferenceException(message);
+                }
+            }, ct);
+            return Results.Empty;
+        })
+            .Produces(StatusCodes.Status200OK, contentType: "text/event-stream")
+            .AddOpenApiOperationTransformer(DocumentStreamResponseAsync);
+
         // The score is the editable half of a YuE2 song and costs seconds where the render costs minutes, so it
         // gets its own routes. They cannot ride /v1/native/music: that path rejects a result with no audio.
-        app.MapPost("/v1/native/music/score", async (NativeMusicScoreRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
+        app.MapPost("/v1/native/music/score", async (NativeMusicScoreRequest req, IInferenceEngine engine, [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue, CancellationToken ct) =>
         {
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
             try
@@ -87,7 +126,7 @@ public static class AudioEndpoints
             }
         });
 
-        app.MapPost("/v1/native/music/budget", async (NativeMusicScoreRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
+        app.MapPost("/v1/native/music/budget", async (NativeMusicScoreRequest req, IInferenceEngine engine, [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue, CancellationToken ct) =>
         {
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
             try
@@ -159,14 +198,55 @@ public static class AudioEndpoints
     }
 
     /// <summary>Re-emits the native audio fields plus where the file landed. Property names match <see cref="AudioResult"/> exactly, so this is additive for existing clients.</summary>
-    private static object WithSavedPath(AudioResult result, string? savedPath) => new
+    private static NativeMusicCompleteEvent WithSavedPath(AudioResult result, string? savedPath) => new()
     {
-        result.Data,
-        result.Format,
-        result.DurationSeconds,
-        result.SampleRate,
-        result.Turns,
-        result.Meta,
-        savedPath,
+        Data = result.Data,
+        Format = result.Format,
+        DurationSeconds = result.DurationSeconds,
+        SampleRate = result.SampleRate,
+        Turns = result.Turns,
+        Meta = result.Meta,
+        SavedPath = savedPath,
     };
+
+    /// <summary>Documents the named SSE events of the music stream with the payload types it writes.</summary>
+    private static async Task DocumentStreamResponseAsync(OpenApiOperation operation,
+        OpenApiOperationTransformerContext context, CancellationToken cancel)
+    {
+        if (operation.Responses is null
+            || !operation.Responses.TryGetValue(StatusCodes.Status200OK.ToString(), out IOpenApiResponse? response)
+            || response is not OpenApiResponse documentedResponse || context.Document is not OpenApiDocument document)
+        {
+            return;
+        }
+
+        OpenApiSchema progress = await context.GetOrCreateSchemaAsync(typeof(StepPreviewPayload), null, cancel).ConfigureAwait(false);
+        OpenApiSchema complete = await context.GetOrCreateSchemaAsync(typeof(NativeMusicCompleteEvent), null, cancel).ConfigureAwait(false);
+        OpenApiSchema error = await context.GetOrCreateSchemaAsync(typeof(NativeSseErrorEvent), null, cancel).ConfigureAwait(false);
+        document.AddComponent(nameof(StepPreviewPayload), progress);
+        document.AddComponent(nameof(NativeMusicCompleteEvent), complete);
+        document.AddComponent(nameof(NativeSseErrorEvent), error);
+
+        documentedResponse.Content ??= new Dictionary<string, OpenApiMediaType>(StringComparer.OrdinalIgnoreCase);
+        documentedResponse.Content["text/event-stream"] = new OpenApiMediaType
+        {
+            Schema = new OpenApiSchema
+            {
+                Description = "A sequence of Server-Sent Events. Each message uses `event: <name>` followed by a JSON `data:` payload. "
+                    + "progress repeats with the stage, its step count and the overall fraction; complete is the terminal success event "
+                    + "and carries the same JSON as /v1/native/music; error is terminal when generation fails after streaming begins. "
+                    + "A request refused before any event is answered with an ordinary 4xx/5xx JSON error instead.",
+                OneOf =
+                [
+                    VideoEndpoints.EventPayload("progress", "Stage, step and overall progress of the run.",
+                        new OpenApiSchemaReference(nameof(StepPreviewPayload), document)),
+                    VideoEndpoints.EventPayload("complete", "The finished audio, as /v1/native/music returns it.",
+                        new OpenApiSchemaReference(nameof(NativeMusicCompleteEvent), document)),
+                    VideoEndpoints.EventPayload("error", "Terminal generation failure after the SSE response has begun.",
+                        new OpenApiSchemaReference(nameof(NativeSseErrorEvent), document)),
+                ],
+            },
+        };
+        operation.Responses[StatusCodes.Status200OK.ToString()] = documentedResponse;
+    }
 }

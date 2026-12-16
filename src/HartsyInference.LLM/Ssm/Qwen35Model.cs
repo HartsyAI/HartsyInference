@@ -506,7 +506,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 throw new NotSupportedException("A SenseNova-Loop GGUF with routed experts is not supported (the dense Loop trunk only).");
 
             // SenseNova-Loop: execution slots with shared weights, hyper-connection routers, tiled value heads and fused projections.
-            // Plain qwen35 files load exactly as before: no RoPE scaling is applied to them.
+            // Plain qwen35 / qwen35moe files get the same value-head untile and fused-projection split below (llama.cpp's converter writes both for them
+            // too); no RoPE scaling is applied to them.
             SenseNovaLoopConfig? loop = null;
             Dictionary<int, MhcRouterWeights>? routers = null;
             RopeScaling ropeScaling = RopeScaling.None;

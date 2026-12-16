@@ -35,7 +35,11 @@ public sealed class Trellis2SparseStructureFlow : IDisposable
 
     /// <summary>As <see cref="Forward(IBackend, Tensor, float, Tensor)"/> for a projection flow, which also takes <paramref name="proj"/>
     /// <c>[1, R³, ProjInChannels]</c>, one feature row per cell in the latent's x-major order.</summary>
-    public Tensor Forward(IBackend backend, Tensor latent, float tModel, Tensor cond, Tensor? proj)
+    public Tensor Forward(IBackend backend, Tensor latent, float tModel, Tensor cond, Tensor? proj) => Forward(backend, latent, tModel, cond, proj, null);
+
+    /// <summary>As above, with <paramref name="residuals"/> (<c>[1, R³, ModelChannels]</c> each, in the latent's x-major order) added to the tokens before the blocks of their
+    /// index: a point-conditioned flow's adapters.</summary>
+    public Tensor Forward(IBackend backend, Tensor latent, float tModel, Tensor cond, Tensor? proj, IReadOnlyList<Tensor>? residuals)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
@@ -52,7 +56,7 @@ public sealed class Trellis2SparseStructureFlow : IDisposable
         Tensor h = _core.Embed(backend, rows);
         _rope ??= Trellis2RopeTable.Build(_config.HeadDim, Trellis2RopeTable.DenseGridPositions(r), tokens);
         using Tensor mod = _core.SharedModulation(backend, tModel);
-        Tensor blocks = _core.RunBlocks(backend, h, mod, cond, proj, _rope);
+        Tensor blocks = _core.RunBlocks(backend, h, mod, cond, proj, _rope, residuals);
         using Tensor projected = _core.Project(backend, blocks);
         using Tensor back = new(new TensorShape(1, _config.OutChannels, tokens), DType.F32);
         backend.Transpose2D(back, projected, tokens, _config.OutChannels);

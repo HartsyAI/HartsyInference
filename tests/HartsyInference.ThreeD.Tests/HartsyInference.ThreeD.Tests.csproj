@@ -32,6 +32,7 @@
   <ItemGroup>
     <None Include="CoLa3D\Fixtures\*.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Pixal3D\Fixtures\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Grog3D\Fixtures\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

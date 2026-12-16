@@ -105,7 +105,7 @@ public static class ModelResolver
         if (catalog is { Assets.Count: > 0 } && ModelDownloader.PrimaryAsset(catalog) is ModelAsset asset
             && (ModelDownloader.FindExisting(asset, ignoreCase) ?? ModelDownloader.FindRepacked(asset)) is string primary)
         {
-            return Path.GetFullPath(primary);
+            return Path.GetFullPath(ModelDownloader.CheckpointLocation(catalog, primary)!);
         }
 
         string subdir = ModalitySubdir.TryGetValue(modality, out string? s) ? s : "";

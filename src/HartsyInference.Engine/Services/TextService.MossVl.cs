@@ -20,21 +20,7 @@ public sealed partial class TextService
         DType? plainPrecision;
         try { plainPrecision = LLM.Transformer.DenseTextWeightPolicy.ParsePlainPrecision(request.WeightPrecision); }
         catch (ArgumentException ex) { throw new HartsyInferenceException(ex.Message, ex); }
-        if (slot.ExtraStageBackends is not null)
-            DisposeStageBackends(slot);
-        string buildSelector = string.IsNullOrWhiteSpace(request.Device) ? PrimaryDeviceKey() : request.Device.Trim().ToLowerInvariant();
-        string[] shardDevices = ResolveShardDevices(deviceKey);
-        if (shardDevices.Length >= 2)
-        {
-            // The cross-attention decoder has no layer split. A composite key passed whole to CreateBackendFor would parse its
-            // ordinal from "0+cuda:1" and silently land on ordinal 0, so build on the first listed device and say so.
-            Logs.Warning($"[TextService] '{deviceKey}' requests a {shardDevices.Length}-way split, but MOSS-VL loads on one device. "
-                + $"Loading on '{shardDevices[0]}' only; the rest of the device list is ignored.");
-            deviceKey = shardDevices[0];
-            buildSelector = shardDevices[0];
-        }
-        IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
-        ApplyCacheWeightCastsOverride(slot, request, [backend]);
+        IBackend backend = BackendForSingleDeviceLoad(slot, ref deviceKey, request, "MOSS-VL");
         bool cpu = backend is Core.Backends.Cpu.CpuBackend;
         // A GGUF dequantizes everything on the CPU (about 42 GB for this model); on a GPU the packed projections stay packed.
         if (File.Exists(path))
@@ -52,17 +38,10 @@ public sealed partial class TextService
         }
         catch
         {
-            // A preload that ran out of memory part-way leaves weights resident in the backend's cache. Disposing the host tensors
-            // does not release them, and with slot.MossVl unset the next UnloadSlot would skip the device cleanup.
-            try { backend.FreeAllDeviceMemory(); }
-            catch (Exception freeError) { Logs.Warning($"[TextService] Freeing device memory after a failed MOSS-VL load failed: {freeError.Message}"); }
+            FreeAfterFailedLoad(backend, "MOSS-VL");
             throw;
         }
-        slot.Scheduler = null;
-        slot.PlannedPlacement = null;
-        slot.PlacementRequested = null;
-        slot.PreloadRedundantWeightSplitsApplied = null;
-        slot.LoadedPath = path;
+        MarkSingleDeviceModelLoaded(slot, path);
         Logs.Info($"[TextService] Loaded MOSS-VL '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' "
             + $"({(slot.MossVl.Model.IsGguf ? "GGUF" : "checkpoint")}, decoder and vision tower) on {deviceKey}.");
     }
@@ -111,26 +90,15 @@ public sealed partial class TextService
         return frames;
     }
 
-    /// <summary>Refuses a MOSS-VL checkpoint folder on the CPU when the host cannot hold it widened: the CPU path keeps every projection as
-    /// F32, twice the BF16 shards (about 42 GB for the released model), plus a fixed margin for activations and the mapped shards' pages.</summary>
+    /// <summary>Refuses a MOSS-VL checkpoint folder on the CPU when the host cannot hold it widened (see <see cref="EnsureRamHeadroomForWidenedShardsOnCpu"/>).</summary>
     /// <param name="availableKb">Free host RAM in KiB; below zero means unknown, and nothing is refused. Zero is a known, exhausted budget.</param>
     internal static void EnsureRamHeadroomForMossVlFolderOnCpu(string folder, long availableKb)
     {
-        if (availableKb < 0 || !Directory.Exists(folder))
-            return;
-        long shardBytes = Directory.EnumerateFiles(folder, "*.safetensors").Sum(LinkedFileLength.Of);
-        const long MarginBytes = 4L << 30;
         // BF16 shards widen 2x. A quantized folder widens 4x (FP8) to 8x (NF4) per quantized projection, but its shards also hold
         // BF16 layers (cross-attention, the first and last blocks, the vision tower) that widen only 2x, and the quantized
         // projections are decoded one at a time into the disk cache and mapped, not held at once; 4x the shards bounds the peak.
         long widen = ModelAssets.Checkpoints.HfQuantCheckpoint.DeclaresQuantization(folder) ? 4 : 2;
-        long requiredBytes = widen * shardBytes + MarginBytes;
-        long availableBytes = availableKb * 1024;
-        if (availableBytes < requiredBytes)
-            throw new HartsyInferenceException(
-                $"Not enough free host RAM to load MOSS-VL '{Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU: "
-                + $"{availableBytes / (double)(1L << 30):0.0} GB free, need about {requiredBytes / (double)(1L << 30):0.0} GB "
-                + $"(the {shardBytes / (double)(1L << 30):0.0} GB of shards widened to F32, plus a margin). Use a GPU device or the GGUF.");
+        EnsureRamHeadroomForWidenedShardsOnCpu(folder, availableKb, "MOSS-VL", widen, "Use a GPU device or the GGUF.");
     }
 
     /// <summary>Notes once per slot that a kept MOSS-VL model was loaded with a different low-VRAM setting than this request asks for.</summary>

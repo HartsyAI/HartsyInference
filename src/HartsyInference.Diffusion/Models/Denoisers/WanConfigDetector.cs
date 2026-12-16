@@ -1,4 +1,5 @@
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Heads;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
@@ -30,9 +31,14 @@ public static class WanConfigDetector
         (int T, int H, int W) patchSize = ((int)patch.Shape[2], (int)patch.Shape[3], (int)patch.Shape[4]);
         int patchVol = patchSize.T * patchSize.H * patchSize.W;
 
-        if (!w.TryGetValue("proj_out.weight", out Tensor? projOut))
+        bool predictsPixels = !w.ContainsKey("proj_out.weight") && w.ContainsKey(ConvPixelHeadWeights.BottleneckKey);
+        int outChannels;
+        if (predictsPixels)
+            outChannels = (int)w[ConvPixelHeadWeights.OutputKey].Shape[0];
+        else if (w.TryGetValue("proj_out.weight", out Tensor? projOut))
+            outChannels = (int)(projOut.Shape[0] / patchVol);
+        else
             throw new ArgumentException("Not a Wan DiT: missing proj_out.weight.", nameof(w));
-        int outChannels = (int)(projOut.Shape[0] / patchVol);
 
         int numLayers = 0;
         while (w.ContainsKey($"blocks.{numLayers}.ffn.net.0.proj.weight")) numLayers++;
@@ -57,7 +63,7 @@ public static class WanConfigDetector
         }
 
         int z = outChannels;                        // predicted VAE latent width
-        int spatialCompression = z >= 48 ? 16 : 8;  // Wan2.2 z=48 VAE is 16×; Wan2.1 z=16 VAE is 8×
+        int spatialCompression = predictsPixels ? 1 : z >= 48 ? 16 : 8;  // Wan2.2 z=48 VAE is 16×; Wan2.1 z=16 VAE is 8×
 
         // S2V: the causal audio encoder + audio injector (post-converter names are the raw checkpoint names — the
         // converter's rule table doesn't touch them). The inject-layer INDICES are a config fact, not a weight fact;
@@ -134,6 +140,8 @@ public static class WanConfigDetector
             NumLayers = numLayers,
             VaeLatentChannels = z,
             VaeSpatialCompression = spatialCompression,
+            VaeTemporalCompression = predictsPixels ? 1 : new WanVideoConfig().VaeTemporalCompression,
+            PredictsPixels = predictsPixels,
             ImageDim = imageDim,
             AddedKvProjDim = addedKv,
             PosEmbedSeqLen = posLen,
@@ -147,7 +155,8 @@ public static class WanConfigDetector
     /// <summary>Human-readable one-line summary of a detected/loaded config (for logs + status reporting).</summary>
     public static string Describe(WanVideoConfig c) =>
         $"Wan DiT: inner={c.InnerDim} ({c.NumHeads}h×{c.HeadDim}) layers={c.NumLayers} ffn={c.FfnDim} " +
-        $"in={c.InChannels} out={c.OutChannels} z={c.VaeLatentChannels}/{c.VaeSpatialCompression}× " +
+        $"in={c.InChannels} out={c.OutChannels} " +
+        (c.PredictsPixels ? $"pixels, {c.PatchSize.H}×{c.PatchSize.W} patches " : $"z={c.VaeLatentChannels}/{c.VaeSpatialCompression}× ") +
         (c.HasImageConditioning ? $"I2V-CLIP(img={c.ImageDim},pos={c.PosEmbedSeqLen}) " : "") +
         (c.InChannels > c.OutChannels ? "concat-I2V " : "") +
         (c.VaceLayers.Length > 0 ? $"VACE(in={c.VaceInChannels},blocks={c.VaceLayers.Length}) " : "") +

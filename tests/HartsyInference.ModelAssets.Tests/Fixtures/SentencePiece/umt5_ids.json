@@ -1,0 +1,463 @@
+{
+ "sentencepiece": "0.2.3",
+ "models": {
+  "umt5": {
+   "sha256": "e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458",
+   "first_byte_piece": 17,
+   "cases": [
+    {
+     "prompt": "a cat sitting on a windowsill at sunset, cinematic lighting",
+     "kind": "ordinary",
+     "ids": [
+      289,
+      6283,
+      83267,
+      369,
+      289,
+      14766,
+      15263,
+      367,
+      8239,
+      2371,
+      275,
+      17443,
+      8378,
+      76320
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "A red sports car drives along a coastal road, 4K, highly detailed.",
+     "kind": "ordinary",
+     "ids": [
+      320,
+      4062,
+      15024,
+      1983,
+      102398,
+      11941,
+      289,
+      57949,
+      610,
+      16902,
+      275,
+      273,
+      285,
+      629,
+      275,
+      27494,
+      54705,
+      274
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "Portrait of an old fisherman, oil painting, dramatic shadows",
+     "kind": "ordinary",
+     "ids": [
+      119444,
+      329,
+      501,
+      6830,
+      36085,
+      68118,
+      275,
+      11241,
+      91067,
+      275,
+      90669,
+      114931,
+      281
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "naïve café, crème brûlée",
+     "kind": "ordinary",
+     "ids": [
+      317,
+      3252,
+      819,
+      12831,
+      275,
+      61477,
+      116235,
+      1879
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "Straße über München",
+     "kind": "ordinary",
+     "ids": [
+      36601,
+      1380,
+      18405
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "¿Dónde está la biblioteca?",
+     "kind": "ordinary",
+     "ids": [
+      2075,
+      102969,
+      1348,
+      298,
+      39555,
+      318
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "Кошка спит на диване",
+     "kind": "ordinary",
+     "ids": [
+      123311,
+      912,
+      273,
+      137532,
+      328,
+      79699,
+      383
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "Η γάτα κοιμάται",
+     "kind": "ordinary",
+     "ids": [
+      1654,
+      64637,
+      5725,
+      62307,
+      3342,
+      59870
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "一只猫坐在窗台上",
+     "kind": "ordinary",
+     "ids": [
+      273,
+      858,
+      9457,
+      14985,
+      44856,
+      869,
+      55745,
+      2081,
+      947
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "猫が窓辺に座っている",
+     "kind": "ordinary",
+     "ids": [
+      273,
+      14985,
+      409,
+      19810,
+      24657,
+      435,
+      5398,
+      7937
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "고양이가 창가에 앉아 있다",
+     "kind": "ordinary",
+     "ids": [
+      4678,
+      3213,
+      734,
+      925,
+      27423,
+      925,
+      812,
+      273,
+      146249,
+      2160,
+      3971
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "قطة تجلس على النافذة",
+     "kind": "ordinary",
+     "ids": [
+      273,
+      239886,
+      809,
+      73337,
+      608,
+      453,
+      71960,
+      570
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "बिल्ली खिड़की पर बैठी है",
+     "kind": "ordinary",
+     "ids": [
+      135927,
+      4785,
+      191413,
+      91876,
+      1193,
+      1495,
+      89891,
+      1193,
+      805
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "Hello, world! (test) [x] {y} \"quoted\" 'single' - dash; colon: 50% & more? #tag @name",
+     "kind": "ordinary",
+     "ids": [
+      23231,
+      275,
+      3914,
+      332,
+      293,
+      4918,
+      294,
+      492,
+      464,
+      423,
+      1488,
+      313,
+      1824,
+      335,
+      20710,
+      355,
+      347,
+      839,
+      49639,
+      306,
+      297,
+      592,
+      442,
+      338,
+      38061,
+      283,
+      273,
+      284,
+      276,
+      358,
+      579,
+      1106,
+      318,
+      394,
+      4981,
+      1194,
+      3239
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "1234567890 3.14159 1,000,000 2026-12-16 10:30",
+     "kind": "ordinary",
+     "ids": [
+      273,
+      277,
+      278,
+      282,
+      285,
+      284,
+      287,
+      290,
+      288,
+      286,
+      276,
+      273,
+      282,
+      274,
+      277,
+      285,
+      277,
+      284,
+      286,
+      273,
+      277,
+      275,
+      276,
+      276,
+      276,
+      275,
+      276,
+      276,
+      276,
+      273,
+      278,
+      276,
+      278,
+      287,
+      280,
+      277,
+      278,
+      280,
+      277,
+      287,
+      273,
+      277,
+      276,
+      283,
+      282,
+      276
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "multiple   spaces   between words",
+     "kind": "ordinary",
+     "ids": [
+      18949,
+      273,
+      273,
+      103613,
+      273,
+      273,
+      5002,
+      18765
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "",
+     "kind": "ordinary",
+     "ids": [],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "   ",
+     "kind": "ordinary",
+     "ids": [
+      18481
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": " \t\n ",
+     "kind": "ordinary",
+     "ids": [
+      273,
+      273,
+      26,
+      27,
+      273
+     ],
+     "byte_fallback": true
+    },
+    {
+     "prompt": "𝄞 musical symbol",
+     "kind": "rare",
+     "ids": [
+      273,
+      257,
+      174,
+      149,
+      175,
+      19983,
+      21125
+     ],
+     "byte_fallback": true
+    },
+    {
+     "prompt": "ᚠᛇᚻ runes",
+     "kind": "rare",
+     "ids": [
+      273,
+      242,
+      171,
+      177,
+      242,
+      172,
+      152,
+      242,
+      171,
+      204,
+      7938,
+      354
+     ],
+     "byte_fallback": true
+    },
+    {
+     "prompt": "𐍈 gothic letter",
+     "kind": "rare",
+     "ids": [
+      273,
+      257,
+      161,
+      158,
+      153,
+      1569,
+      137599,
+      25270
+     ],
+     "byte_fallback": true
+    },
+    {
+     "prompt": "ꙮ",
+     "kind": "rare",
+     "ids": [
+      273,
+      251,
+      170,
+      191
+     ],
+     "byte_fallback": true
+    },
+    {
+     "prompt": "a flamingo 🦩 at dawn",
+     "kind": "rare",
+     "ids": [
+      289,
+      82636,
+      439,
+      304,
+      273,
+      257,
+      176,
+      183,
+      186,
+      367,
+      89680
+     ],
+     "byte_fallback": true
+    },
+    {
+     "prompt": "𓀀",
+     "kind": "rare",
+     "ids": [
+      273,
+      254129
+     ],
+     "byte_fallback": false
+    },
+    {
+     "prompt": "mixed: café 𝄞 猫",
+     "kind": "rare",
+     "ids": [
+      83821,
+      283,
+      12831,
+      273,
+      257,
+      174,
+      149,
+      175,
+      273,
+      14985
+     ],
+     "byte_fallback": true
+    }
+   ]
+  }
+ }
+}

@@ -11,6 +11,12 @@ public sealed record TextChunk
     /// <summary>Text payload (incremental for Chunk, full for Result, status string for Status); null otherwise.</summary>
     public string? Text { get; init; }
 
+    /// <summary>With <see cref="TextChunkKind.Result"/>: the model's reply as written, when <see cref="Text"/> is that reply cleaned; null otherwise.</summary>
+    public string? RawText { get; init; }
+
+    /// <summary>With <see cref="TextChunkKind.Result"/>: what the cleaning left out of <see cref="Text"/> or did to it; null or empty when it changed nothing.</summary>
+    public IReadOnlyList<string>? Removed { get; init; }
+
     /// <summary>Stop reason, set when <see cref="Kind"/> is <see cref="TextChunkKind.StopReason"/>.</summary>
     public StopReason? Stop { get; init; }
 

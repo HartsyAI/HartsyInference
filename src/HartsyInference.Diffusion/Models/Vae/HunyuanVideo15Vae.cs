@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Streaming;
+using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Diffusion.Models.Vae;
 
@@ -178,7 +179,7 @@ public sealed class HunyuanVideo15Vae : IDisposable
         h = Next(h, _encMid2!.Forward(backend, h));
 
         Tensor shortcut = HunyuanVideo15VaeShuffle.GroupMean(h, 2 * z);
-        Tensor normed = HunyuanVideo15VaeResnet.Silu(backend, _encNormOut!.Forward(backend, h));
+        Tensor normed = ConsumingOps.Silu(backend, _encNormOut!.Forward(backend, h));
         h.Dispose();
         Tensor convOut = _encConvOut!.Forward(backend, normed);
         normed.Dispose();
@@ -291,7 +292,7 @@ public sealed class HunyuanVideo15Vae : IDisposable
             foreach (HunyuanVideo15VaeResnet resnet in level.Resnets) h = Next(h, resnet.Forward(backend, h, cache));
             if (level.Upsample is not null) h = Next(h, level.Upsample.Forward(backend, h, cache));
         }
-        Tensor normed = HunyuanVideo15VaeResnet.Silu(backend, _decNormOut!.Forward(backend, h));
+        Tensor normed = ConsumingOps.Silu(backend, _decNormOut!.Forward(backend, h));
         h.Dispose();
         Tensor output = _decConvOut!.ForwardStreaming(backend, normed, cache);
         normed.Dispose();
