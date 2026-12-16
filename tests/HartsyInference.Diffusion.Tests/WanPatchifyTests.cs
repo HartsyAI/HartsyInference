@@ -105,13 +105,14 @@ public sealed class WanPatchifyTests(ITestOutputHelper output)
         Assert.Equal(0, backend.GetD2hSyncCount());
     }
 
-    /// <summary>Prints the time of the host loop and of the device copy for a 480p Wan latent and a 480p pixel-space clip that already live on
-    /// the device, as they do between denoising steps.</summary>
+    /// <summary>Prints the time of the host loop and of the device copy for 480p Wan latents and a 480p pixel-space clip, each on the device and on the
+    /// host. The Wan pipelines' UniPC sampler steps on the host, so their latent starts there; a device sampler leaves it on the device.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuBenchmark")]
     public void Cuda_TimeAgainstTheHostLoop()
     {
         using CudaBackend backend = GpuDevices.OpenCuda();
+        Report(backend, 16, 9, 60, 104, 2, 1536);
         Report(backend, 16, 21, 60, 104, 2, 1536);
         Report(backend, 36, 21, 60, 104, 2, 5120);
         Report(backend, 3, 21, 480, 832, 16, 1536);
@@ -123,12 +124,19 @@ public sealed class WanPatchifyTests(ITestOutputHelper output)
     public void Vulkan_TimeAgainstTheHostLoop()
     {
         using IBackend backend = GpuDevices.OpenVulkan();
+        Report(backend, 16, 9, 60, 104, 2, 1536);
         Report(backend, 16, 21, 60, 104, 2, 1536);
         Report(backend, 36, 21, 60, 104, 2, 5120);
         Report(backend, 3, 21, 480, 832, 16, 1536);
     }
 
     private void Report(IBackend backend, int channels, int frames, int height, int width, int patch, int dim)
+    {
+        Report(backend, channels, frames, height, width, patch, dim, onDevice: true);
+        Report(backend, channels, frames, height, width, patch, dim, onDevice: false);
+    }
+
+    private void Report(IBackend backend, int channels, int frames, int height, int width, int patch, int dim, bool onDevice)
     {
         const int Runs = 9;
         using Tensor host = Random(1, 1, channels, frames, height, width), weight = Random(2, dim, channels * patch * patch), bias = Random(3, dim);
@@ -145,13 +153,14 @@ public sealed class WanPatchifyTests(ITestOutputHelper output)
         }
         Array.Sort(before);
         Array.Sort(after);
-        output.WriteLine($"{channels}x{frames}x{height}x{width}, patch {patch}, width {dim}: host loop {before[Runs / 2]:F1} ms ({before[0]:F1} to {before[^1]:F1}), "
+        output.WriteLine($"{channels}x{frames}x{height}x{width}, patch {patch}, width {dim}, latent on the {(onDevice ? "device" : "host")}: host loop {before[Runs / 2]:F1} ms ({before[0]:F1} to {before[^1]:F1}), "
             + $"device {after[Runs / 2]:F1} ms ({after[0]:F1} to {after[^1]:F1})");
 
         double Time(Func<Tensor, Tensor> patchify)
         {
             using Tensor latent = new(host.Shape, DType.F32);
-            backend.CopyInto(latent, host);
+            if (onDevice) backend.CopyInto(latent, host);
+            else host.AsReadOnlySpan<float>().CopyTo(latent.AsSpan<float>());
             backend.Sync();
             long start = Stopwatch.GetTimestamp();
             using Tensor tokens = patchify(latent);
