@@ -20,7 +20,7 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
 {
     private const string TokenizerKey = "text_encoders.ace_lm_tokenizer_json";
 
-    private static string Env(string name) => Environment.GetEnvironmentVariable(name)!;
+    private static string Env(string name) => RealWeightsFactAttribute.Resource(name);
 
     [RealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
     public void Tokenizer_GivesUpstreamsIds()
@@ -50,13 +50,15 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
         Assert.Equal(Ids("music_prompt_ids"), loaded.Model.Encode($"{opened}{ended}\n\n"));
     }
 
+    /// <summary>The score's logits. Measured on an RTX 3060: relative RMS 3.92e-4, the same best token at 49 of 49 positions.</summary>
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
     public void ReleasedWeights_OnCuda_GiveUpstreamsScoreLogits() =>
-        Compare(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend), 6e-3, 47, AceFlashStage.Score);
+        Compare(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend), 2e-3, 47, AceFlashStage.Score);
 
+    /// <summary>Measured on an RTX 3060: relative RMS 8.16e-3, the same best token at 49 of 49 positions.</summary>
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_COMFY")]
     public void Int8Weights_OnCuda_StayNearUpstreamsScoreLogits() =>
-        Compare(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend), 6e-2, 43, AceFlashStage.Score);
+        Compare(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend), 2.5e-2, 43, AceFlashStage.Score);
 
     /// <summary>The released BF16 weights. Measured on an RTX 3060: relative RMS 1.44e-3, the same best token at 49 of 49 positions.</summary>
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]

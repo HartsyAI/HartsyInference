@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.Json;
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Audio.Models.Music;
+using HartsyInference.Audio.Notation;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using Xunit;
 
@@ -75,7 +77,7 @@ public sealed class AceFlashSongWriterTests
     [Fact]
     public void AScoreThatStops_KeepsTheBarsUpstreamKeeps()
     {
-        foreach (JsonElement c in Cases("scores")) Assert.Equal(Text(c, "bars"), AceFlashScore.CompleteBars(Text(c, "text")!) ?? "");
+        foreach (JsonElement c in Cases("scores")) Assert.Equal(Text(c, "bars"), AbcNotation.ThroughLastBar(Text(c, "text")!) ?? "");
     }
 
     [Fact]
@@ -184,6 +186,31 @@ public sealed class AceFlashSongWriterTests
         Assert.Throws<OperationCanceledException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary)
             .Write(request, (stage, written, _) => { if (stage == AceFlashStage.Music && written == 3) cancel.Cancel(); }, cancel.Token));
         Assert.Throws<ArgumentOutOfRangeException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request with { Duration = 601 }));
+    }
+
+    /// <summary>A score shares the model's context with the music, so a long one can end a long song early.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AScoreThatTakesTheMusicsRoom_WarnsOnce(bool score)
+    {
+        AceFlashVocabulary vocabulary = new(0x3000, 0x3002, 0x3005, 0x3010);
+        string notes = $"X:1\nK:C\n{string.Concat(Enumerable.Repeat("C|", 4200))}";
+        object[] script = score ? ["<think>\nduration: 600\n</think>", notes, new[] { 0x3011 }] : ["<think>\nduration: 600\n</think>", new[] { 0x3011 }];
+        JsonElement[] replies = [.. JsonSerializer.SerializeToElement(script).EnumerateArray()];
+        AceFlashSongRequest request = new() { Caption = "A style", Lyrics = new string('a', 2000), Duration = 600, WriteScore = score };
+        List<string> warnings = [];
+        Logs.SetLogger((level, message) => { if (level == LogLevel.Warning) lock (warnings) warnings.Add(message); });
+        try
+        {
+            AceFlashSong song = new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request);
+            Assert.Equal((score, 600), (song.ScoreTruncated, song.Duration));
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+        Assert.Equal(score ? 1 : 0, warnings.Count(message => message.Contains("ends early", StringComparison.Ordinal)));
     }
 
     [Fact]
