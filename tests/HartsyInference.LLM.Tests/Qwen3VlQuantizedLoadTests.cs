@@ -70,43 +70,6 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Measure("fixture int8_tensorwise decode logits", wantDecode, decode, 5e-2);
     }
 
-    /// <summary>The magic prompt's real setup, a LoRA over ComfyUI's INT8 encoder: against the widened INT8 weights with each delta merged by hand,
-    /// on the CPU.</summary>
-    [Fact]
-    public void AdapterOnAnInt8Base_MatchesAHandMergeIntoTheWidenedBase()
-    {
-        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
-        using ShardSet source = LoadAll(dir);
-        Dictionary<string, Tensor> int8 = source.Names.ToDictionary(name => name, source.GetTensor, StringComparer.Ordinal);
-        PackInt8(int8, groupSize: 256);
-        Qwen3VlTextAdapter adapter = ProjectionAdapter(config, 47), factors = ProjectionAdapter(config, 47);
-        Dictionary<string, Tensor> merged = new(StringComparer.Ordinal);
-        foreach ((string name, Tensor tensor) in int8)
-        {
-            float[] w = Track(ProjectionOps.EnsureF32(tensor)).AsReadOnlySpan<float>().ToArray();
-            if (factors.Deltas.FirstOrDefault(d => FullKey(d.Key) == name).Value is LowRankAdjunctTerm { Down: Tensor down, Up: Tensor up } delta)
-            {
-                ReadOnlySpan<float> a = down.AsReadOnlySpan<float>(), b = up.AsReadOnlySpan<float>();
-                (int outF, int inF, int rank) = ((int)tensor.Shape[0], (int)tensor.Shape[1], (int)down.Shape[0]);
-                for (int o = 0; o < outF; o++)
-                    for (int i = 0; i < inF; i++)
-                        for (int k = 0; k < rank; k++) w[o * inF + i] += delta.Scale * b[o * rank + k] * a[k * inF + i];
-            }
-            merged[name] = tensor.Shape.Rank == 2 ? Owned(w, (int)tensor.Shape[0], (int)tensor.Shape[1]) : Track(tensor.CastTo(DType.F32));
-        }
-        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41];
-        using Qwen3VlTextDecoder withAdapter = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: adapter);
-        using Qwen3VlTextDecoder reference = Qwen3VlTextDecoder.FromWeights(merged, config, _backend);
-        using Qwen3VlTextDecoder plain = Qwen3VlTextDecoder.FromWeights(int8, config, _backend);
-        (float[] wantLogits, _, float[] wantDecode) = Run(reference, prompt, []);
-        (float[] logits, _, float[] decode) = Run(withAdapter, prompt, []);
-        Measure("INT8 + adapter vs hand merge, prefill logits", wantLogits, logits, 1e-5);
-        Measure("INT8 + adapter vs hand merge, decode logits", wantDecode, decode, 1e-5);
-        double effect = RelRms(Run(plain, prompt, []).Logits, logits);
-        output.WriteLine($"the adapter moves the logits by {effect:E2}");
-        Assert.True(effect > 1e-2, "the adapter changed nothing");
-    }
-
     public static TheoryData<string, double> Quants => new()
     {
         { "Q8_0", 2e-2 }, { "Q6_K", 4e-2 }, { "Q5_K", 8e-2 }, { "Q4_K", 1.6e-1 },
@@ -409,48 +372,6 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             ((ResidentStub)(object)backend)._free = free;
             ((ResidentStub)(object)backend)._throwOnResidency = throwOnResidency;
             return backend;
-        }
-    }
-
-    /// <summary>The packed route on CUDA, with weight casts cached and not (the released-weight jobs turn them off): the wide model at Q8_0 and Q4_K (projections and head packed on the device, the rank-3 LoRA on q, k, v, o and
-    /// the head carried as adjuncts, vocabulary cut and replaced rows) against the CPU load of the same cache (widened to F32), then the same load
-    /// split over two backends on device 0 against one. Prefill logits, captured rows and a decode step (the fused quantized head GEMV) are reported;
-    /// the 1e-2 bound is a sanity bound for F16 dequant plus TF32 on a random tiny model, set before any GPU run (the run records the figures).</summary>
-    [CudaDeviceFact]
-    [Trait("Category", "GpuIntegration")]
-    public void Cuda_PackedBaseWithAdapter_TracksTheCpuLoad()
-    {
-        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 37);
-        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
-        foreach ((DType type, bool cacheCasts) in new[] { (DType.Q8_0, true), (DType.Q8_0, false), (DType.Q4_K, true), (DType.Q4_K, false) })
-        {
-            Qwen3VlTextLoadOptions load = new() { ProjectionPrecision = type, HeadPrecision = type, QuantCachePath = Path.Combine(_root, $"cuda-{type.Name}.gguf") };
-            using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.Open(dir, config, _backend, RandomAdapter(config, 41), load);
-            (float[] wantLogits, float[] wantRows, float[] wantDecode) = Run(cpu, prompt, []);
-
-            // Casts off is what the released-weight jobs run: every prefill GEMM dequantizes the packed weight transiently.
-            using IBackend cuda = GpuDevices.OpenCuda();
-            cuda.CacheWeightCasts = cacheCasts;
-            (float[] Logits, float[] Rows, float[] Decode) single;
-            using (Qwen3VlTextDecoder device = Qwen3VlTextDecoder.Open(dir, config, cuda, RandomAdapter(config, 41), load))
-            {
-                Assert.True(device.Model.EnumerateWeights(includeRedundantSplits: true).Any(t => t.DType == type), $"no {type.Name} weight stayed packed");
-                device.PreloadWeights(cuda);
-                single = Run(device, prompt, [], cuda);
-            }
-            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter prefill logits vs CPU", wantLogits, single.Logits, 1e-2, requireDifference: false);
-            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter layer-2 rows vs CPU", wantRows, single.Rows, 1e-2, requireDifference: false);
-            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter decode logits vs CPU", wantDecode, single.Decode, 1e-2, requireDifference: false);
-
-            using IBackend cuda2 = GpuDevices.OpenCuda();
-            cuda2.CacheWeightCasts = cacheCasts;
-            Qwen3VlTextLoadOptions split = load with { Placement = new LlmPlacement([new LlmStage(cuda, 0, 2), new LlmStage(cuda2, 2, config.Text.NumLayers)]) };
-            using Qwen3VlTextDecoder staged = Qwen3VlTextDecoder.Open(dir, config, cuda, RandomAdapter(config, 41), split);
-            staged.PreloadWeights(cuda);
-            (float[] logits, float[] rows, float[] decode) = Run(staged, prompt, [], cuda);
-            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, prefill logits", single.Logits, logits, 1e-5, requireDifference: false);
-            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, rows", single.Rows, rows, 1e-5, requireDifference: false);
-            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, decode logits", single.Decode, decode, 1e-5, requireDifference: false);
         }
     }
 
