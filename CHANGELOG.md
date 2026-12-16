@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.483
+
+- Unlimited-SVG (`unlimited-svg`, Baidu, MIT) turns one picture into SVG text: `hartsy text -m unlimited-svg --image pic.png` writes a `.svg`, and `POST /v1/chat/completions` takes one `image_url` part. On an RTX 3060 a picture took about 30 s and peaked at 8.34 GiB; shapes and large text come out close to exact, but circles in logos can bend, "&" can become "S" and a shape can take its neighbour's colour. Against a float32 reference its 263-token reply matched at every position; speed against upstream and Vulkan end to end were not run. The SVG is text and is never run.
+
 ## alpha.482
 
 - A Qwen4-35B-A3B (`qwen4exp`) follow-up turn that outgrows the reserved context (`vram.textContextTokens`, or the context planned for the request) now grows the attention caches in place and keeps the retained conversation, so it prefills only its new tokens; before, the whole conversation was prefilled again, one full prefill each time it crossed the reservation. On two A40s a 28,154-token conversation growing from 32,768 to 45,056 tokens reached its first token in 1.5 s against 7.0 s for the full prefill. Growth is all or nothing per stage and passes the same memory check as a new context; with no room the conversation is dropped by name, with the numbers, and the turn prefills in full. Each growth or drop writes one `[Qwen4] Conversation reuse:` log line. Switching the thinking mode inside a conversation (high to off) still costs one full prefill, because the template renders the reasoning effort as the first message.
