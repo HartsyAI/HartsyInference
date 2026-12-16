@@ -2046,7 +2046,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 new KvAttentionCall
                 {
                     KvLength = posStart + t, QueryOffset = posStart, SlidingWindow = window, Softcap = _cfg.AttnLogitSoftcap,
-                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias, Bidirectional = _cfg.Bidirectional,
+                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias, Bidirectional = _cfg.Bidirectional, Numerics = _cfg.AttentionNumerics,
                 });
             blockBias?.Dispose();
             attn = NormHeads(backend, attn);

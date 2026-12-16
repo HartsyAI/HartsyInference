@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Rope;
@@ -308,6 +309,10 @@ public sealed record TransformerConfig
     /// Only a single prefill from an empty cache at position 0 is defined; graph decode and batched decode refuse it, and <see cref="GenericTransformer.ForwardEmbeds"/> refuses a
     /// chunked or continued call by name.</summary>
     public bool Bidirectional { get; init; }
+
+    /// <summary>The approximations the model grants its attention calls (<see cref="AttentionNumerics.F16Saturating"/> lets an unmasked prefill run on F16 tensor cores);
+    /// <see cref="AttentionNumerics.Exact"/>, F32 everywhere, by default. Granted per model, after its parity has been measured with it.</summary>
+    public AttentionNumerics AttentionNumerics { get; init; }
 
     /// <summary>Whether the output (o_proj) and FFN (up/down/gate) projections carry a bias; <c>true</c> for the GPT-2/Falcon/BLOOM/MPT/StarCoder lineage, <c>false</c> for Llama/Qwen/Gemma. Loaded only when the bias tensors are present, so a stray <c>true</c> on a biasless model is harmless.</summary>
     public bool FfnBias { get; init; }

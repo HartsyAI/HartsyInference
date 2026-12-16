@@ -151,7 +151,8 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             if ((uint)ids[s] >= (uint)_config.Trunk.VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[s]} is outside the vocabulary.");
             Qwen35Model.CopyEmbeddingRow(_embedding, ids[s], hidden, (float*)embeds.DataPointer + (long)s * hidden);
         }
-        using KvCache cache = new(_config.Trunk.NumLayers, 1, _config.Trunk.NumKvHeads, _config.Trunk.HeadDim);
+        // One read that is never continued: no K/V is kept per layer (4.5 GB at 16,384 tokens).
+        using NoKvCache cache = new(_config.Trunk.NumLayers);
         using Tensor states = _trunk.ForwardEmbeds(backend, embeds, ids.Length, 0, cache, applyFinalNorm: true, cancel: cancel);
         ReadOnlySpan<float> last = states.AsReadOnlySpan<float>().Slice((ids.Length - 1) * hidden, hidden);
         int[] codes = _prompt.Labels(q.Type);
