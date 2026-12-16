@@ -50,9 +50,12 @@ public sealed unsafe partial class Qwen35Model
         {
             Dictionary<string, Tensor> w = new(StringComparer.Ordinal)
             {
-                ["token_embd.weight"] = Require(hf, $"{prefix}.embed_tokens.weight"),
                 ["output_norm.weight"] = OnePlus(Require(hf, $"{prefix}.norm.weight"), owned),
             };
+            if (cfg.VocabSize > 0)   // zero: a trunk whose caller makes the input rows itself
+            {
+                w["token_embd.weight"] = Require(hf, $"{prefix}.embed_tokens.weight");
+            }
             if (!cfg.TieWordEmbeddings && lmHeadKey is not null)
             {
                 w["output.weight"] = Require(hf, lmHeadKey);
