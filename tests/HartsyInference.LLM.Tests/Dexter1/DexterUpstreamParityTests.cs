@@ -11,24 +11,19 @@ namespace HartsyInference.LLM.Tests.Dexter1;
 /// Run here on the CPU backend. These tests compare the code with upstream; nothing in them is computed by the code under test.</summary>
 public sealed class DexterUpstreamParityTests : IDisposable
 {
-    private static readonly JsonDocument Reference = JsonDocument.Parse(
+    internal static readonly JsonDocument Reference = JsonDocument.Parse(
         File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Dexter1", "dexter_reference.json")));
 
     private readonly CpuBackend _backend = new();
-    private readonly List<IDisposable> _owned = [];
 
     public void Dispose()
     {
-        foreach (IDisposable owned in _owned)
-        {
-            owned.Dispose();
-        }
         _backend.Dispose();
     }
 
-    private static float[] Floats(JsonElement array) => array.EnumerateArray().Select(e => e.GetSingle()).ToArray();
+    internal static float[] Floats(JsonElement array) => array.EnumerateArray().Select(e => e.GetSingle()).ToArray();
 
-    private static int[] Ints(JsonElement array) => array.EnumerateArray().Select(e => e.GetInt32()).ToArray();
+    internal static int[] Ints(JsonElement array) => array.EnumerateArray().Select(e => e.GetInt32()).ToArray();
 
     private static int[] Axes(JsonElement positions)
     {
@@ -51,7 +46,7 @@ public sealed class DexterUpstreamParityTests : IDisposable
         return DexterPrefixLayoutTests.Tiny with { HistoryRows = rows, ChunkSize = wide ? 8 : 4, ActionOffset = wide ? 3 : 2 };
     }
 
-    private static (DexterPrefixLayout Layout, List<string> Texts) Build(JsonElement layout)
+    internal static (DexterPrefixLayout Layout, List<string> Texts) Build(JsonElement layout)
     {
         float[] box = Floats(layout.GetProperty("fovea_box"));
         double[] times = layout.GetProperty("row_times").EnumerateArray().Select(e => e.GetDouble()).ToArray();
@@ -75,7 +70,7 @@ public sealed class DexterUpstreamParityTests : IDisposable
     public static IEnumerable<object[]> LayoutNames() =>
         Reference.RootElement.GetProperty("layouts").EnumerateArray().Select(l => new object[] { l.GetProperty("name").GetString()! });
 
-    private static JsonElement Layout(string name) =>
+    internal static JsonElement Layout(string name) =>
         Reference.RootElement.GetProperty("layouts").EnumerateArray().First(l => l.GetProperty("name").GetString() == name);
 
     [Fact]
@@ -117,7 +112,7 @@ public sealed class DexterUpstreamParityTests : IDisposable
         AssertClose(Floats(expected.GetProperty("image_sizes")), layout.ImageSizes, 1e-6f);
     }
 
-    private static void AssertClose(float[] expected, float[] actual, float tolerance)
+    internal static void AssertClose(float[] expected, float[] actual, float tolerance)
     {
         Assert.Equal(expected.Length, actual.Length);
         for (int i = 0; i < expected.Length; i++)
@@ -126,43 +121,15 @@ public sealed class DexterUpstreamParityTests : IDisposable
         }
     }
 
-    private Tensor Tensor2(float[] values, params long[] shape)
-    {
-        Tensor tensor = new(new TensorShape(shape), DType.F32);
-        values.CopyTo(tensor.AsSpan<float>());
-        _owned.Add(tensor);
-        return tensor;
-    }
-
     [Fact]
     public void TheHeadsMatchUpstreamsHeadsOnRandomWeights()
     {
-        JsonElement reference = Reference.RootElement.GetProperty("heads");
-        int hidden = reference.GetProperty("hidden_size").GetInt32(), attn = reference.GetProperty("attention_size").GetInt32();
-        Dictionary<string, Tensor> weights = [];
-        foreach (JsonProperty weight in reference.GetProperty("weights").EnumerateObject())
-        {
-            weights[$"model.{weight.Name}"] = Tensor2(Floats(weight.Value.GetProperty("values")),
-                weight.Value.GetProperty("shape").EnumerateArray().Select(e => e.GetInt64()).ToArray());
-        }
-        // The state projection is not part of upstream's HeadsOnly; it carries arbitrary weights here and is not read by this test.
-        weights["model.state_proj.weight"] = Tensor2(new float[hidden * 5], hidden, 5);
-        weights["model.state_proj.bias"] = Tensor2(new float[hidden], hidden);
-        DexterConfig config = DexterPrefixLayoutTests.Tiny with { PointerHiddenSize = attn };
-        using DexterHeads heads = new(config, hidden, weights);
-        JsonElement expectedLayout = Layout("tiny");
-        (DexterPrefixLayout layout, _) = Build(expectedLayout);
-        Tensor states = Tensor2(Floats(reference.GetProperty("hidden")), layout.Length, hidden);
+        DexterHeadsReference.Differences worst = DexterHeadsReference.Run(_backend);
 
-        DexterHeadReadout read = heads.Read(_backend, states, layout);
-        DexterHeads.PatchScores scored = heads.Score(_backend, states, layout, layout.Length - 2, 2);
-
-        AssertClose(Floats(reference.GetProperty("patch_scores")), scored.Scores, 1e-4f);
-        AssertClose(Floats(reference.GetProperty("status_probabilities")), read.StatusProbabilities, 1e-4f);
-        AssertClose(Floats(reference.GetProperty("gesture_logits")), read.GestureLogits, 1e-4f);
-        float[] pointer = Floats(reference.GetProperty("pointer_xy"));
-        Assert.Equal(pointer[0], read.PointerX, 3);
-        Assert.Equal(pointer[1], read.PointerY, 3);
+        Assert.True(worst.Scores <= 1e-4f, $"patch scores {worst.Scores}");
+        Assert.True(worst.Status <= 1e-4f, $"status probabilities {worst.Status}");
+        Assert.True(worst.Gesture <= 1e-4f, $"gesture logits {worst.Gesture}");
+        Assert.True(worst.Pointer <= 1e-3f, $"pointer {worst.Pointer}");
     }
 
     [Fact]

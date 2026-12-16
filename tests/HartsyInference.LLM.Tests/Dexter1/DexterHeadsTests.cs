@@ -26,7 +26,9 @@ public sealed class DexterHeadsTests : IDisposable
         _backend.Dispose();
     }
 
-    private DexterHeads Build()
+    private DexterHeads Build() => new(_config, Hidden, Weights());
+
+    private Dictionary<string, Tensor> Weights()
     {
         Random random = new(7);
         Dictionary<string, Tensor> tensors = [];
@@ -57,7 +59,7 @@ public sealed class DexterHeadsTests : IDisposable
         Add("model.pointer_head.key.bias", Attn);
         Add("model.pointer_head.prompt_query.weight", Attn, Hidden);
         Add("model.pointer_head.prompt_query.bias", Attn);
-        return new DexterHeads(_config, Hidden, tensors);
+        return tensors;
     }
 
     private static double[] LayerNorm(double[] row)
@@ -168,16 +170,44 @@ public sealed class DexterHeadsTests : IDisposable
         Assert.InRange(readout.PointerY, 0f, 1f);
     }
 
-    [Fact]
-    public void AScoreThatIsNotFiniteIsRefusedInsteadOfReturnedAsAnAction()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(10)]
+    [InlineData(20)]
+    [InlineData(22)]
+    [InlineData(23)]
+    public void ANanInAnyRowTheHeadsReadIsRefusedAsAScoreThatIsNotFinite(int slot)
     {
         using DexterHeads heads = Build();
         DexterPrefixLayout layout = DexterPrefixLayoutTests.DefaultLayout();
         float[] hidden = RandomHidden(layout.Length);
-        hidden[(layout.Length - 1) * Hidden] = float.NaN;
+        hidden[(slot * Hidden) + 1] = float.NaN;
         using Tensor hiddenTensor = AsTensor(hidden, layout.Length);
 
         Assert.Throws<InvalidDataException>(() => heads.Read(_backend, hiddenTensor, layout));
+    }
+
+    [Fact]
+    public void AMissingWeightRefusesTheConstructionByNameAndLeavesTheCallersTensorsUsable()
+    {
+        Dictionary<string, Tensor> weights = Weights();
+        foreach (string key in weights.Keys.Where(k => k.StartsWith("model.state_proj", StringComparison.Ordinal)).ToArray())
+        {
+            Tensor narrow = weights[key].CastTo(DType.BF16);
+            _tensors.Add(narrow);
+            weights[key] = narrow;
+        }
+        weights.Remove("model.pointer_head.prompt_query.bias");
+
+        InvalidDataException refused = Assert.Throws<InvalidDataException>(() => new DexterHeads(_config, Hidden, weights));
+
+        Assert.Contains("prompt_query.bias", refused.Message, StringComparison.Ordinal);
+        foreach (Tensor tensor in weights.Values)
+        {
+            Assert.True(tensor.AsReadOnlySpan<byte>().Length > 0);
+        }
     }
 
     [Fact]

@@ -33,22 +33,30 @@ public sealed class DexterHeads : IDisposable
             throw new ArgumentOutOfRangeException(nameof(hiddenSize));
         }
         _hidden = hiddenSize;
-        DexterHeadTokens tokens = config.HeadTokens;
-        int action = tokens.ActionCount * hiddenSize, status = tokens.StatusCount * hiddenSize, attn = config.PointerHiddenSize;
-        _stateWeight = Take(weights, "model.state_proj.weight", hiddenSize, DexterConfig.ActionDim);
-        _stateBias = Take(weights, "model.state_proj.bias", hiddenSize);
-        _headTokens = Take(weights, "model.head_tokens.weight", tokens.Total, hiddenSize);
-        _statusWeight = Take(weights, "model.task_status_head.projection.weight", StatusClasses, status);
-        _statusBias = Take(weights, "model.task_status_head.projection.bias", StatusClasses);
-        _gestureWeight = Take(weights, "model.step_expert.projection.weight", GestureClasses, action);
-        _gestureBias = Take(weights, "model.step_expert.projection.bias", GestureClasses);
-        _queryWeight = Take(weights, "model.pointer_head.query.weight", attn, action);
-        _queryBias = Take(weights, "model.pointer_head.query.bias", attn);
-        _keyBias = Take(weights, "model.pointer_head.key.bias", attn);
-        _promptWeight = Take(weights, "model.pointer_head.prompt_query.weight", attn, hiddenSize);
-        _promptBias = Take(weights, "model.pointer_head.prompt_query.bias", attn);
-        Tensor key = Take(weights, "model.pointer_head.key.weight", attn, hiddenSize + 2);
-        (_keyWeight, _keyPositionWeight) = SplitKey(key, attn, hiddenSize);
+        try
+        {
+            DexterHeadTokens tokens = config.HeadTokens;
+            int action = tokens.ActionCount * hiddenSize, status = tokens.StatusCount * hiddenSize, attn = config.PointerHiddenSize;
+            _stateWeight = Take(weights, "model.state_proj.weight", hiddenSize, DexterConfig.ActionDim);
+            _stateBias = Take(weights, "model.state_proj.bias", hiddenSize);
+            _headTokens = Take(weights, "model.head_tokens.weight", tokens.Total, hiddenSize);
+            _statusWeight = Take(weights, "model.task_status_head.projection.weight", StatusClasses, status);
+            _statusBias = Take(weights, "model.task_status_head.projection.bias", StatusClasses);
+            _gestureWeight = Take(weights, "model.step_expert.projection.weight", GestureClasses, action);
+            _gestureBias = Take(weights, "model.step_expert.projection.bias", GestureClasses);
+            _queryWeight = Take(weights, "model.pointer_head.query.weight", attn, action);
+            _queryBias = Take(weights, "model.pointer_head.query.bias", attn);
+            _keyBias = Take(weights, "model.pointer_head.key.bias", attn);
+            _promptWeight = Take(weights, "model.pointer_head.prompt_query.weight", attn, hiddenSize);
+            _promptBias = Take(weights, "model.pointer_head.prompt_query.bias", attn);
+            Tensor key = Take(weights, "model.pointer_head.key.weight", attn, hiddenSize + 2);
+            (_keyWeight, _keyPositionWeight) = SplitKey(key, attn, hiddenSize);
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     /// <summary>Every weight tensor the heads run on, for a backend to keep resident.</summary>
@@ -160,6 +168,8 @@ public sealed class DexterHeads : IDisposable
                 products[(q * n) + i] += (centres[2 * i] * positionTerms[2 * q]) + (centres[(2 * i) + 1] * positionTerms[(2 * q) + 1]);
             }
         }
+        RequireFinite(products, "pointer");
+        RequireFinite(positionTerms, "pointer");
         float[] scores = new float[n];
         LogSumExp.OverRows(products, 1 + prompt, n, MathF.Sqrt(attn), scores);
         return new PatchScores(scores, centres, sizes, crop);
