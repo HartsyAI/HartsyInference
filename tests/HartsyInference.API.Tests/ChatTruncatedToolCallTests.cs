@@ -14,11 +14,14 @@ using Xunit;
 
 namespace HartsyInference.API.Tests;
 
-/// <summary>A reply the token limit cut inside a tool call reaches <c>/v1/chat/completions</c> as the end of <c>content</c>, the same streamed as not:
-/// <c>finish_reason</c> keeps its reason, no partial call is in <c>tool_calls</c>, and <c>timings.tool_call_truncated</c> says what happened.</summary>
+/// <summary>A reply the token limit cut inside a tool call reaches <c>/v1/chat/completions</c> as the end of <c>content</c>, the same
+/// streamed as not:
+/// <c>finish_reason</c> keeps its reason, no partial call is in <c>tool_calls</c>, and <c>timings.tool_call_truncated</c> says what
+/// happened.</summary>
 public sealed class ChatTruncatedToolCallTests : IAsyncLifetime
 {
-    private const string CallText = "<tool_call>\n<function=write_file>\n<parameter=path>\ntests/test_app.py\n</parameter>\n<parameter=content>\nimport pytest\n";
+    private const string CallText =
+        "<tool_call>\n<function=write_file>\n<parameter=path>\ntests/test_app.py\n</parameter>\n<parameter=content>\nimport pytest\n";
     private readonly TruncatedText _text = new();
     private WebApplication? _app;
     private HttpClient _http = null!;   // set in InitializeAsync
@@ -47,7 +50,8 @@ public sealed class ChatTruncatedToolCallTests : IAsyncLifetime
     {
         using JsonDocument plain = JsonDocument.Parse(await (await Post(stream: false)).Content.ReadAsStringAsync());
         string body = await (await Post(stream: true)).Content.ReadAsStringAsync();
-        JsonElement[] frames = [.. body.Split("\n\n", StringSplitOptions.RemoveEmptyEntries).Where(f => f != "data: [DONE]").Select(f => JsonDocument.Parse(f[6..]).RootElement)];
+        JsonElement[] frames = [.. body.Split("\n\n", StringSplitOptions.RemoveEmptyEntries).Where(f => f != "data: [DONE]")
+            .Select(f => JsonDocument.Parse(f[6..]).RootElement)];
 
         JsonElement choice = plain.RootElement.GetProperty("choices")[0];
         Assert.Equal(CallText, choice.GetProperty("message").GetProperty("content").GetString());
@@ -62,7 +66,8 @@ public sealed class ChatTruncatedToolCallTests : IAsyncLifetime
         JsonElement finish = frames[^1];
         Assert.Equal("length", finish.GetProperty("choices")[0].GetProperty("finish_reason").GetString());
         Assert.True(finish.GetProperty("timings").GetProperty("tool_call_truncated").GetBoolean());
-        Assert.Equal(plain.RootElement.GetProperty("timings").GetProperty("predicted_n").GetInt32(), finish.GetProperty("timings").GetProperty("predicted_n").GetInt32());
+        Assert.Equal(plain.RootElement.GetProperty("timings").GetProperty("predicted_n").GetInt32(),
+            finish.GetProperty("timings").GetProperty("predicted_n").GetInt32());
     }
 
     [Fact]
@@ -87,18 +92,21 @@ public sealed class ChatTruncatedToolCallTests : IAsyncLifetime
 
     private Task<HttpResponseMessage> Post(bool stream)
     {
-        StringContent body = new($$"""{"model":"qwen3","stream":{{(stream ? "true" : "false")}},"max_tokens":16,"messages":[{"role":"user","content":"Write the tests."}]}""",
-            Encoding.UTF8, "application/json");
+        string flag = stream ? "true" : "false";
+        string json = $$"""{"model":"qwen3","stream":{{flag}},"max_tokens":16,"messages":[{"role":"user","content":"Write the tests."}]}""";
+        StringContent body = new(json, Encoding.UTF8, "application/json");
         return _http.PostAsync("/v1/chat/completions", body);
     }
 
-    /// <summary>Replays what the text service returns for a reply cut inside a call: the call's text as the last content, a length stop, and the flag on
+    /// <summary>Replays what the text service returns for a reply cut inside a call: the call's text as the last content, a length stop,
+    /// and the flag on
     /// the usage.</summary>
     private sealed class TruncatedText : ITextService
     {
         private static readonly TextUsage Usage = new(40, 16) { PrefillMilliseconds = 20, DecodeMilliseconds = 150, ToolCallTruncated = true };
 
-        public Task<TextResult> GenerateAsync(ModelSpec spec, TextRequest request, CancellationToken cancel = default) => Task.FromResult(new TextResult
+        public Task<TextResult> GenerateAsync(ModelSpec spec, TextRequest request, CancellationToken cancel = default) =>
+            Task.FromResult(new TextResult
         {
             Text = CallText, Stop = StopReason.Length, PromptTokens = 40, CompletionTokens = 16, PrefillMilliseconds = 20, DecodeMilliseconds = 150,
             ToolCallTruncated = true,

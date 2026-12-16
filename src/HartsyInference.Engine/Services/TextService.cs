@@ -509,7 +509,8 @@ public sealed partial class TextService : ITextService, IDisposable
         return outcome;
     }
 
-    /// <summary>The request line's note for a reply that ended inside a tool call (<see cref="TextUsage.ToolCallTruncated"/>); empty otherwise.</summary>
+    /// <summary>The request line's note for a reply that ended inside a tool call (<see cref="TextUsage.ToolCallTruncated"/>); empty
+    /// otherwise.</summary>
     internal static string TruncatedNote(TextUsage usage) => usage.ToolCallTruncated ? ", tool_call_truncated" : "";
 
     /// <summary>Loads the request's model onto <paramref name="slot"/>. Returns the scheduler when the request takes the scheduled route, with a lease on it already taken; null when it takes the pipeline route. Caller holds <see cref="TextDeviceSlot.Lock"/>.</summary>
@@ -1116,15 +1117,11 @@ public sealed partial class TextService : ITextService, IDisposable
             if (calls.Count == 0 && Translator is not null) calls = Translator.Calls;
             if (ForcedToolName is { Length: > 0 } forced) calls = calls.Where(c => c.Name == forced).ToList();
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
-            if (FilterSink is null)
-            {
-                return WithTruncatedToolCall(new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
-                    result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                    { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote }, Translator);
-            }
-            return WithTruncatedToolCall(new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
+            string text = FilterSink is null ? Stops?.Text ?? FinalText(Parser, result.Text) : FilterSink.Text;
+            GenOutcome outcome = new GenOutcome(text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
                 result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote }, Translator);
+                { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
+            return WithTruncatedToolCall(outcome, Translator, Parser?.Result.ToolCallTruncated == true);
         }
 
         /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
@@ -1143,22 +1140,26 @@ public sealed partial class TextService : ITextService, IDisposable
         public void Dispose() => StopSource?.Dispose();
     }
 
-    /// <summary>Marks <paramref name="outcome"/> when the parser returned an unclosed tool call as text (<see cref="ParsedEventTranslator.ToolCallTruncated"/>)
-    /// and logs the one warning line for it; any other outcome is returned unchanged.</summary>
-    internal static GenOutcome WithTruncatedToolCall(GenOutcome outcome, ParsedEventTranslator? translator)
+    /// <summary>Marks <paramref name="outcome"/> when the parser returned an unclosed tool call as text and logs the one warning line for it;
+    /// any other outcome is returned unchanged.</summary>
+    /// <param name="parserTruncated">The parser's own flag (<c>ParsedAssistant.ToolCallTruncated</c>), which holds even when an event filter
+    /// between the parser and <paramref name="translator"/> dropped the truncation event.</param>
+    internal static GenOutcome WithTruncatedToolCall(GenOutcome outcome, ParsedEventTranslator? translator, bool parserTruncated = false)
     {
-        if (translator is not { ToolCallTruncated: true }) return outcome;
-        Logs.Warning(TruncatedToolCallWarning(translator.TruncatedToolName, outcome.CompletionTokens, outcome.Stop));
+        if (translator is not { ToolCallTruncated: true } && !parserTruncated) return outcome;
+        Logs.Warning(TruncatedToolCallWarning(translator?.TruncatedToolName, outcome.CompletionTokens, outcome.Stop));
         return outcome with { ToolCallTruncated = true };
     }
 
-    /// <summary>The warning for a reply that ended inside a tool call; <paramref name="stop"/> is reported in the API's <c>finish_reason</c> words.</summary>
+    /// <summary>The warning for a reply that ended inside a tool call; <paramref name="stop"/> is reported in the API's
+    /// <c>finish_reason</c> words.</summary>
     internal static string TruncatedToolCallWarning(string? name, int completionTokens, StopReason stop)
     {
         string call = name is null ? "no function name yet" : $"'{name}'";
         string finish = stop switch { StopReason.Length => "length", StopReason.ToolCall => "tool_calls", _ => "stop" };
         return string.Create(CultureInfo.InvariantCulture,
-            $"Reply ended inside a tool call ({call}, {completionTokens} tokens generated, finish_reason {finish}): returned as text, not executed.");
+            $"Reply ended inside a tool call ({call}, {completionTokens} tokens generated, finish_reason {finish}): "
+            + $"returned as text, not executed.");
     }
 
     /// <summary>The terminal text of a request without a filter: the parser's content, which is what streamed and holds no reasoning or call markup; the raw decode only when no parser ran.</summary>
@@ -3617,7 +3618,8 @@ public sealed partial class TextService : ITextService, IDisposable
         /// <summary>Prompt tokens a reused prefix supplied, so the prefill did not run them (<see cref="GenerationResult.ReusedPromptTokens"/>).</summary>
         public int CachedPromptTokens { get; init; }
 
-        /// <summary>True when the reply ended inside a tool call that never closed; its text is the end of <see cref="Text"/> (<see cref="TextResult.ToolCallTruncated"/>).</summary>
+        /// <summary>True when the reply ended inside a tool call that never closed; its text is the end of <see cref="Text"/>
+        /// (<see cref="TextResult.ToolCallTruncated"/>).</summary>
         public bool ToolCallTruncated { get; init; }
 
         /// <summary>The request's usage with its timings: the one place its rates are defined from.</summary>

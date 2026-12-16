@@ -37,8 +37,10 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
     {
     }
 
-    /// <summary>Creates a parser as above whose <paramref name="readOpenCallName"/> names a call the reply ended inside (for the truncation warning).</summary>
-    /// <param name="readOpenCallName">Reads the function name from the start of a call body that never closed, or null when the header did not get that
+    /// <summary>Creates a parser as above whose <paramref name="readOpenCallName"/> names a call the reply ended inside (for the truncation
+    /// warning).</summary>
+    /// <param name="readOpenCallName">Reads the function name from the start of a call body that never closed, or null when the header did
+    /// not get that
     /// far; null reads the JSON body's <c>"name"</c>.</param>
     /// <exception cref="InvalidOperationException">The tokenizer lacks one of the markers as a control token.</exception>
     public ControlTokenOutputParser(ILlmTokenizer tokenizer, ControlTokenMarkers markers, OutputParserState state, ToolCallBodyReader? readToolCall,
@@ -67,7 +69,8 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
             .All(literal => tokenizer.SpecialId(literal) is not null);
 
     /// <inheritdoc />
-    public ParsedAssistant Result => new(_reasoning.ToString(), _content.ToString(), [.. _calls], _malformed, _completed) { ToolCallTruncated = _truncated };
+    public ParsedAssistant Result =>
+        new(_reasoning.ToString(), _content.ToString(), [.. _calls], _malformed, _completed) { ToolCallTruncated = _truncated };
 
     /// <inheritdoc />
     public void Push(int tokenId, Action<ParsedEvent> sink)
@@ -91,7 +94,8 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
         Emit(_detok.Push(tokenId), sink);
     }
 
-    /// <summary>Ends the reply. A tool call still open (the token limit, a stop token or a cancel cut it) is not a call: its text from the open marker on
+    /// <summary>Ends the reply. A tool call still open (the token limit, a stop token or a cancel cut it) is not a call: its text from the
+    /// open marker on
     /// becomes the end of the content and a <see cref="ParsedEventKind.ToolCallTruncated"/> event follows it, so the client sees what the model wrote
     /// instead of an empty reply, as llama.cpp's server returns it.</summary>
     public void Finish(Action<ParsedEvent> sink)
@@ -160,7 +164,10 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
         string body = _toolBody.ToString();
         _toolBody.Clear();
         _section = OutputParserSection.Content;
-        Emit(_toolOpenLiteral + body, sink);
+        string text = _toolOpenLiteral + body;
+        _content.Append(text);
+        // The call's index marks this delta as a cut call's text, which stop strings do not search (StopSequenceGate).
+        sink(new ParsedEvent(ParsedEventKind.ContentDelta, text, _calls.Count));
         _truncated = true;
         sink(new ParsedEvent(ParsedEventKind.ToolCallTruncated, _readOpenCallName(body), _calls.Count));
     }

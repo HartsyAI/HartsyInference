@@ -142,14 +142,16 @@ public sealed class ControlTokenOutputParserTests
         Assert.False(result.ToolCallTruncated);
     }
 
-    /// <summary>A call the token limit cut used to be reported malformed and dropped, so a reply that was nothing but a long call came back empty. It is
+    /// <summary>A call the token limit cut used to be reported malformed and dropped, so a reply that was nothing but a long call came back
+    /// empty. It is
     /// now the end of the content, from its open marker on, and never a call.</summary>
     [Fact]
     public void AToolCallThatNeverCloses_IsReturnedAsContent_NotAsACall()
     {
         SentencePieceBpeTokenizer t = Tokenizer();
 
-        (List<ParsedEvent> events, ParsedAssistant result) = Run(OutputParserState.Content, Text(t, "ok "), [Id(t, "<ctrl3>")], Text(t, """{"name":"x","argu"""));
+        (List<ParsedEvent> events, ParsedAssistant result) =
+            Run(OutputParserState.Content, Text(t, "ok "), [Id(t, "<ctrl3>")], Text(t, """{"name":"x","argu"""));
 
         Assert.Empty(result.ToolCalls);
         Assert.Equal("""ok <ctrl3>{"name":"x","argu""", result.Content);
@@ -159,7 +161,8 @@ public sealed class ControlTokenOutputParserTests
         Assert.Equal(result.Content, string.Concat(events.Where(static e => e.Kind == ParsedEventKind.ContentDelta).Select(static e => e.Text)));
         ParsedEvent truncated = Assert.Single(events, static e => e.Kind == ParsedEventKind.ToolCallTruncated);
         Assert.Equal(("x", 0), (truncated.Text, truncated.ToolCallIndex));
-        Assert.Equal([ParsedEventKind.ContentDelta, ParsedEventKind.ToolCallTruncated, ParsedEventKind.Stop], events.TakeLast(3).Select(static e => e.Kind));
+        Assert.Equal([ParsedEventKind.ContentDelta, ParsedEventKind.ToolCallTruncated, ParsedEventKind.Stop],
+            events.TakeLast(3).Select(static e => e.Kind));
         Assert.DoesNotContain(events, static e => e.Kind is ParsedEventKind.ToolCallBegin or ParsedEventKind.Malformed);
     }
 
@@ -184,7 +187,8 @@ public sealed class ControlTokenOutputParserTests
     {
         SentencePieceBpeTokenizer t = Tokenizer();
 
-        (_, ParsedAssistant result) = Run(OutputParserState.Content, [Id(t, "<ctrl3>")], Text(t, """{"name":"x"""), [Id(t, "<ctrl100>")], Text(t, "ignored"));
+        (_, ParsedAssistant result) =
+            Run(OutputParserState.Content, [Id(t, "<ctrl3>")], Text(t, """{"name":"x"""), [Id(t, "<ctrl100>")], Text(t, "ignored"));
 
         Assert.Empty(result.ToolCalls);
         Assert.Equal("""<ctrl3>{"name":"x""", result.Content);

@@ -72,7 +72,8 @@ public sealed partial class Qwen4ToolCallReader
         return true;
     }
 
-    /// <summary>The function name at the start of a call body that never closed, once its <c>&lt;function=…&gt;</c> header was written in full; null before.</summary>
+    /// <summary>The function name at the start of a call body that never closed, once its <c>&lt;function=…&gt;</c> header was written in
+    /// full; null before.</summary>
     public static string? ReadOpenCallName(string body)
     {
         ArgumentNullException.ThrowIfNull(body);

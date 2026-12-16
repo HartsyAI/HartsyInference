@@ -369,7 +369,8 @@ public static class GenerationDispatch
         return artifact;
     }
 
-    /// <summary>The lines a text run prints after its answer for <paramref name="u"/>: token counts, rates, and a reply cut inside a tool call.</summary>
+    /// <summary>The lines a text run prints after its answer for <paramref name="u"/>: token counts, rates, and a reply cut inside a tool
+    /// call.</summary>
     internal static void AddUsageMeta(Dictionary<string, string> meta, TextUsage u)
     {
         meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);

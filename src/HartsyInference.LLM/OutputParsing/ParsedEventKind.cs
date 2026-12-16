@@ -6,7 +6,8 @@ public enum ParsedEventKind
     /// <summary>Incremental reasoning text (inside the model's think block).</summary>
     ReasoningDelta,
 
-    /// <summary>Incremental user-visible answer text.</summary>
+    /// <summary>Incremental user-visible answer text. A <see cref="ParsedEvent.ToolCallIndex"/> of 0 or more marks the text of a tool call the reply
+    /// ended inside (see <see cref="ToolCallTruncated"/>), the model's partial call rather than its answer.</summary>
     ContentDelta,
 
     /// <summary>A tool call opened; <see cref="ParsedEvent.Text"/> is its bare name.</summary>
