@@ -9,7 +9,7 @@ refuses every other global; no tensor data fetched, nothing executed).
 
 | Item | Revision |
 |---|---|
-| Code `facebookresearch/grog3d` (GitHub, default branch `main`) | read on 2026-12-16; pin the commit when the first code PR lands |
+| Code `facebookresearch/grog3d` (GitHub, default branch `main`) | commit `0522624e62ed656937bc6124c1ad338ef4ed14f0` (2026-12-11), the head read on 2026-12-16 |
 | Weights `facebook/grog3d` (Hugging Face, not gated, 24.8 GB) | `cd266d849fcde16b141d33b156cf7b60841634c9` |
 
 - Grog3D code and weights: FAIR Noncommercial Research License (`LICENSE`; Hugging Face id `fair-noncommercial-research-license`). The repository
@@ -26,7 +26,7 @@ refuses every other global; no tensor data fetched, nothing executed).
 | `ss_dec_conv3d_16l8_fp16.safetensors` (+json) | 148 MB | sha256 `1c76d4a4...`: **identical** to the TRELLIS.2 / Pixal3D catalog pin |
 | `shape_dec_next_dc_f16c32_fp16.safetensors` (+json) | 948 MB | sha256 `e3b718d3...`: **identical** to the pin we have |
 | `tex_dec_next_dc_f16c32_fp16.safetensors` (+json) | 948 MB | sha256 `97ea69ad...`: **identical** to the Pixal3D pin |
-| `shape_enc_next_dc_f16c32_fp16.safetensors` (+json) | 709 MB | not used at inference by the release code paths read so far (encoder of the shape VAE; `ShapeVaeEncoder` exists) |
+| `shape_enc_next_dc_f16c32_fp16.safetensors` (+json) | 709 MB | used only for texture: `texture.py` encodes the repaired mesh back to a shape latent that the texture DiT is conditioned on (`ShapeVaeEncoder` exists) |
 | `dinov3-vitl16-pretrain-lvd1689m/model.safetensors` | 1.2 GB | sha256 `dcb2e451...`: **identical** to the DINOv3 pin (Hugging Face transformers layout) |
 
 So the shared assets are the four decoders/encoders and DINOv3 (catalog rows must point at the existing files, not copy them); only the three flows and
@@ -71,9 +71,9 @@ Tex flow is the Geo architecture with `in_channels = 64` (noisy PBR latent conca
 |---|---|---|---|
 | Image encoder | DINOv3 ViT-L/16 (HF transformers), 512 tall, LANCZOS, ImageNet mean/std, final `F.layer_norm` | `Dinov3ImageConditioner` / `Dinov3VisionEncoder` | reuse; check non-square input and V views |
 | VGGT-Omega patch embed | a DINOv3-style ViT (24 blocks, 1024, 16 heads, LayerScale, 4 storage tokens, RoPE base 100 "max"-normalised), original (non-HF) key names | `Dinov3VisionEncoder` | likely reuse with a key map; verify |
-| VGGT-Omega aggregator | 24 frame blocks and 24 inter-frame blocks (per-head q/k LayerNorm, LayerScale, RoPE on frame blocks only), 16 register + 1 camera token per view, "register" attention at blocks 2, 6, 9, 14, 20, taps at 4, 11, 17, 23 | attention and block parts exist (DINOv3, DA3) | new `VggtOmega*` model, shared blocks where they match |
-| Camera head | 4 trunk blocks at 2048, token norm, camera branch, 9-value pose encoding | `Da3CameraDecoder` (same 9-value encoding) | reuse the decoder; trunk new |
-| Dense head | DPT-style: 4 projects, resize layers, refinenets, depth + confidence heads (`proj`, `proj_conf`) | DA3 DPT head (`DepthAnything3`) | likely reuse with config; verify the activations (confidence `1 + exp`) |
+| VGGT-Omega aggregator | 24 frame blocks (RoPE on the patch tokens) and 24 inter-frame blocks (no RoPE; global attention over all views' tokens, except "register" blocks 2, 6, 9, 14, 20 where only the 17 camera and register tokens of every view attend to each other); per-head q/k LayerNorm (64), LayerScale, `bias_mask` buffers that multiply the qkv bias; 1 camera + 16 register tokens per view; outputs tapped after blocks 4, 11, 17, 23 as `[frame tokens, inter-frame tokens]` (2048) | blocks like DINOv3's, plus q/k norm | new `VggtOmega*` model; shared block code where it matches |
+| Camera head | token LayerNorm, 4 blocks at 2048 over every view's camera + register tokens (no RoPE, no q/k norm), trunk norm on the camera token, MLP 2048 -> 1024 -> 9; 9 values = translation 3, quaternion 4, FoV h and w (`relu + 0.01`); `encoding_to_camera` builds extrinsics and intrinsics | `Da3CameraDecoder` has the same 9-value encoding | decode shared; trunk new |
+| Dense head | DPT-style: LayerNorm 2048, four 1x1 projects (256, 512, 1024, 1024), resize layers (4x and 2x transposed conv, identity, stride-2 conv), UV position embedding x 0.1, four fusion blocks with bilinear (align corners) upsampling, 16-channel depth and confidence heads, pixel shuffle 4; `depth = exp(x)`, `confidence = 1 + exp(x)` | `DptHead` (DepthAnything, DepthPro2) has fusion blocks and resize layers; no pixel shuffle or UV embedding | reuse the fusion blocks if their op set matches, else add; verify |
 | Point packing | `utils/points.py`, `fps.py` (CUDA FPS), `voxelize.py`, `grid_crossings.cu` | none | new, CPU and GPU, plain C# first |
 | SS flow | dense DiT + multi-view context + point residual | `Trellis2SparseStructureFlow`, `Trellis2FlowBlock` | config plus two new inputs |
 | Geo / Tex flow | sparse DiT | `Trellis2SlatFlow`, `Trellis2TextureFlow` | same |
@@ -84,11 +84,16 @@ Tex flow is the Geo architecture with `in_channels = 64` (noisy PBR latent conca
 
 ## Reference runs without installs
 
-Upstream needs flash-attn, xformers, flex_gemm, cumesh, nvdiffrast and two compiled ops. Nothing is installed. The reference scripts under
-`tools/parity/` run the vendored Python files with stubs, as the TRELLIS.2 and Pixal3D references did: attention through `torch.nn.functional.scaled_dot_product_attention`,
-sparse ops through the engine's existing plain-torch paths, FPS and grid crossings through a small torch/numpy transcription whose own invariants are tested.
-Stages that only exist as CUDA (mesh repair, atlas, bake) are checked against invariants (watertightness, face budget, texel coverage), and the
-parity table says so.
+Upstream needs flash-attn, xformers, flex_gemm, cumesh, nvdiffrast and two compiled ops. Nothing is installed on the PC. Precedent in the repository:
+`tests/python-reference/trellis2_stage_parity` runs upstream TRELLIS.2 as is on the CPU with stand-in modules for the CUDA libraries (`shims/flash_attn`, `flex_gemm`,
+`cumesh`, `o_voxel`), and `dump_pixal3d_*.py` run the vendored flows with `ATTN_BACKEND=sdpa` on the host Python with the real checkpoints. The Grog3D references
+follow that: VGGT-Omega already uses `scaled_dot_product_attention`, so it runs unchanged on CPU; the flows run through the `trellis2_lite` copy with the same shims and
+`flash_attn_varlen_func` replaced by a per-voxel SDPA loop in the shim (slow but exact); FPS and grid crossings are small torch/numpy transcriptions whose
+own invariants are tested. A Docker reference image (`hartsy-ref:grog3d`, pinned packages, `--network none`) is allowed if a package is missing. Stages that only exist as
+CUDA (CuMesh repair, atlas, nvdiffrast bake) are checked against invariants (watertightness, face budget, texel coverage), and the parity table says so.
+
+**Numeric contract.** Upstream runs the aggregator under CUDA bf16 autocast with fp32 heads and both flows under bf16 autocast; a CPU F32 reference is a different contract. Parity is
+stated per stage against the CPU F32 reference (same weights, same inputs saved to disk), and the bf16 path is checked on its own (C# bf16 against C# F32, and against a CUDA bf16 reference run when the 4090 is available).
 
 ## Memory and speed
 
