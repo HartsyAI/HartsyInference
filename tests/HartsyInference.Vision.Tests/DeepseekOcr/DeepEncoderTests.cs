@@ -44,7 +44,7 @@ public sealed class DeepEncoderTests
             max = MathF.Max(max, MathF.Abs(e[i] - a[i]));
         }
 
-        Assert.True(max < 2e-4f, $"max difference {max}");
+        Assert.True(max < 2e-5f, $"max difference {max}");
     }
 
     [Fact]
