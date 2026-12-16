@@ -15,6 +15,9 @@ public sealed partial class Qwen4Model
     /// the cache with the causal or selection mask.</summary>
     private const int DecodeAttentionRows = 8;
 
+    /// <summary>The device-position decode's numerics: F32 throughout, with the grouped decode kernel's fast exponential granted.</summary>
+    private static readonly AttentionNumerics FastExpDecode = new() { FastExp = true };
+
     /// <summary>Dense causal attention with the query gate and partial rotary, where the sparse indexer's selection is an additive mask of
     /// <c>-∞</c> on every key a query does not see (docs/ATTENTION_CONTRACT.md §4). The <paramref name="T"/> rows are the new positions;
     /// the keys and values of the earlier positions are the layer's device cache (<see cref="Qwen4AttentionCache"/>), and the new ones are
@@ -56,7 +59,7 @@ public sealed partial class Qwen4Model
         // are then the same device work at every position (a captured step replays it).
         // A text row after an image rotates at its position (the row index plus the image's offset, from its own device buffer).
         bool textStep = positions is not null && _ropeDelta != 0 && T == 1 && positions[0] == P + _ropeDelta;
-        ulong devicePos = T == 1 && (positions is null || textStep) && allVisible ? DevicePosFor(be) : 0;
+        ulong devicePos = T == 1 && (positions is null || textStep) && allVisible && _devicePosRow == P ? DevicePosFor(be) : 0;
         ulong ropePos = !textStep || devicePos == 0 ? devicePos : WrittenRopePos(be);
         if (devicePos != 0 && ropePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table)
             && table.Cos.Shape[0] > P + (textStep ? _ropeDelta : 0))
@@ -72,8 +75,9 @@ public sealed partial class Qwen4Model
             using Tensor ctx1 = new(new TensorShape(1, Hq, 1, hd), DType.F32);
             using (StageProfiler.Begin(be, StageName, "attn.decode_dev"))
             {
+                // The grouped decode kernel's fast exponential is measured for this model (Qwen4DeviceDecodeAttentionCudaTests), not for others.
                 be.Attention(AttentionCall.FromFlashAttentionDev(ctx1, q1, cache.Keys, cache.Values, total, causal: true, qOffset: P,
-                    1f / MathF.Sqrt(hd), devicePos, softcap: 0f, slidingWindow: 0));
+                    1f / MathF.Sqrt(hd), devicePos, softcap: 0f, slidingWindow: 0) with { Numerics = FastExpDecode });
             }
             // One head-major query row is the token-major context row.
             using StageProfiler.Scope outScope = StageProfiler.Begin(be, StageName, "attn.out");
