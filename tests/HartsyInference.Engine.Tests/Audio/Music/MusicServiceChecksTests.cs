@@ -152,7 +152,7 @@ public sealed class MusicServiceChecksTests : IDisposable
         ModelSpec ace = new() { Requested = "acestep:turbo", Modality = Modality.Music };
 
         _engine.Music.Validate(ace, Request() with { Duration = 700, Cover = Clip });
-        _engine.Music.Validate(ace, Request() with { Duration = 700, Repaint = Clip });
+        _engine.Music.Validate(ace, Request() with { Duration = 700, Repaint = Clip, RepaintStart = 0, RepaintEnd = 5 });
         Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(ace, Request() with { Duration = 700, Continuation = Clip }));
         Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(ace, Request() with { Duration = 700 }));
     }
@@ -186,6 +186,28 @@ public sealed class MusicServiceChecksTests : IDisposable
         _engine.Music.Validate(missing, Request() with { Duration = 300 });
         _engine.Music.Validate(garbage, Request() with { Duration = 300 });
         Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(missing, Request() with { Duration = 601 }));
+    }
+
+    [Fact]
+    public void AcestepRefusesItsOwnBadValuesBeforeAnyLoadWithTheRightKindOfError()
+    {
+        ModelSpec v1 = Placed(Safetensors("v1b.safetensors", "model.diffusion_model.lyric_embs.weight"));
+        ModelSpec v15 = Placed(Safetensors("v15b.safetensors", "decoder.layers.0.weight"));
+
+        ArgumentException v1Guidance = Assert.Throws<ArgumentException>(() => _engine.Music.Validate(v1, Request() with { GuidanceType = "zzz" }));
+        Assert.Equal(nameof(MusicRequest.GuidanceType), v1Guidance.ParamName);
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(v1, Request() with { GuidanceType = "adg" }));
+        _engine.Music.Validate(v1, Request() with { GuidanceType = "CFG", InferMethod = "Heun" });
+        Assert.Throws<ArgumentException>(() => _engine.Music.Validate(v1, Request() with { InferMethod = "dpm" }));
+
+        Assert.Throws<ArgumentException>(() => _engine.Music.Validate(v15, Request() with { GuidanceType = "zzz" }));
+        _engine.Music.Validate(v15, Request() with { GuidanceType = "adg" });
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(v15, Request() with { LmModel = "0.6b", Cover = Clip }));
+        _engine.Music.Validate(v15, Request() with { LmModel = "None", Cover = Clip });
+        _engine.Music.Validate(v15, Request() with { LmModel = " DISABLED ", Cover = Clip });
+        Assert.Throws<ArgumentException>(() => _engine.Music.Validate(v15, Request() with { Repaint = Clip, RepaintStart = 5, RepaintEnd = 5 }));
+        Assert.Throws<ArgumentException>(() => _engine.Music.Validate(v15, Request() with { Repaint = Clip, RepaintStart = -1, RepaintEnd = 4 }));
+        _engine.Music.Validate(v15, Request() with { Repaint = Clip, RepaintStart = 1, RepaintEnd = 4 });
     }
 
     [Fact]

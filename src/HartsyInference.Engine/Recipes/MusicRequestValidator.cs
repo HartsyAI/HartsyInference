@@ -96,8 +96,8 @@ internal static class MusicRequestValidator
     /// <exception cref="ArgumentOutOfRangeException">The duration is above <see cref="MusicConstraints.MaxDurationSeconds"/>.</exception>
     internal static void CheckDuration(string modelId, MusicConstraints constraints, MusicRequest request)
     {
-        // A cover or a repaint takes its length from the source clip and never reads Duration.
-        if (Present(request.Cover) || Present(request.Repaint))
+        // An input the family says sets the length itself (a clip it follows) leaves Duration unread.
+        if (Rules.Any(rule => (constraints.LengthFromSource & rule.Input) != 0 && rule.IsSet(request)))
         {
             return;
         }
@@ -132,6 +132,9 @@ internal static class MusicRequestValidator
 
     private static bool Present(AudioClip? clip) => clip is { Data.Length: > 0 };
 
-    private static bool PlannerSelected(string? model) =>
-        model is not null && Text(model) && !string.Equals(model.Trim(), "none", StringComparison.OrdinalIgnoreCase);
+    /// <summary>Whether <paramref name="model"/> names a planner: blank, "none" and "disabled" all mean none.</summary>
+    internal static bool PlannerSelected(string? model)
+        => model is not null && Text(model)
+            && !string.Equals(model.Trim(), "none", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(model.Trim(), "disabled", StringComparison.OrdinalIgnoreCase);
 }

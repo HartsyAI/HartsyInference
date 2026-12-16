@@ -1,3 +1,5 @@
+using HartsyInference.Engine.Requests;
+
 namespace HartsyInference.Engine.Recipes;
 
 /// <summary>What one music family can generate, as opposed to what it recommends (<see cref="MusicDefaults"/>). A
@@ -13,4 +15,7 @@ public sealed record MusicConstraints
 
     /// <summary>Inputs outside <see cref="Inputs"/> that are refused by name instead of reported, because the loader throws on them or a silent result would hide them.</summary>
     public MusicInputs Refused { get; init; }
+
+    /// <summary>Inputs that set the clip's length themselves (a source clip the output follows), so <see cref="MusicRequest.Duration"/> is not checked while one of them is set.</summary>
+    public MusicInputs LengthFromSource { get; init; }
 }

@@ -6,6 +6,9 @@ internal sealed class LoadScope : IDisposable
 {
     private readonly List<IDisposable> _parts = [];
 
+    /// <summary>A test seam: while set for the current async flow, called with each part right after the scope freed it.</summary>
+    internal static readonly AsyncLocal<Action<IDisposable>?> Freed = new();
+
     /// <summary>Registers <paramref name="part"/> if it is disposable, and returns it.</summary>
     internal T Add<T>(T part)
     {
@@ -25,6 +28,7 @@ internal sealed class LoadScope : IDisposable
         for (int i = _parts.Count - 1; i >= 0; i--)
         {
             _parts[i].Dispose();
+            Freed.Value?.Invoke(_parts[i]);
         }
         _parts.Clear();
     }

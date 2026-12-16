@@ -98,22 +98,21 @@ public sealed class MusicService : IMusicService
         };
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
         IMusicRecipe recipe = ResolveRecipe(selector);
-        MusicConstraints constraints = ConstraintsOf(selector, recipe);
+        string variant = VariantOf(selector, recipe);
+        MusicConstraints constraints = recipe.ConstraintsFor(variant);
         if (scoreWhat is not null)
         {
             MusicRequestValidator.RequireScorePlanning(selector.Id, constraints, scoreWhat);
         }
         ValidateEditingModes(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
-        request = WithRecipeDefaults(selector, recipe, constraints, request);
+        request = WithRecipeDefaults(selector, recipe, variant, constraints, request);
         return new CheckedRequest(selector, request, ignored);
     }
 
-    /// <summary>The limits and inputs the request runs under. A catalog variant is trusted by name; a placed file is asked what it is, from its header alone, because its name says nothing.</summary>
-    private static MusicConstraints ConstraintsOf(AudioModelSelector selector, IMusicRecipe recipe) =>
-        selector.LocalPath is null ? recipe.ConstraintsFor(selector.Variant)
-        : recipe.VariantOf(selector.LocalPath) is { } placed ? recipe.ConstraintsFor(placed)
-        : recipe.Constraints;
+    /// <summary>The variant the request runs under, resolved once for the limits, the inputs and the family's own checks. A catalog variant is trusted by name; a placed file is asked what it is, from its header alone, because its name says nothing (empty when it cannot tell).</summary>
+    private static string VariantOf(AudioModelSelector selector, IMusicRecipe recipe) =>
+        selector.LocalPath is null ? selector.Variant : recipe.VariantOf(selector.LocalPath) ?? string.Empty;
 
     /// <summary>The result notes: the three facts every run has, the settings the family did not read, then the model's own notes, which never shadow either.</summary>
     internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored)
@@ -215,13 +214,13 @@ public sealed class MusicService : IMusicService
 
     /// <summary>Fills the request's unset fields from the family's recipe. A placed checkpoint's variant is not trusted for
     /// its defaults: the loader reads the checkpoint, because ACE-Step's v1 and 1.5 pipelines take different values.</summary>
-    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, IMusicRecipe recipe, MusicConstraints constraints, MusicRequest request)
+    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, IMusicRecipe recipe, string variant, MusicConstraints constraints, MusicRequest request)
     {
         MusicDefaults defaults = selector.LocalPath is null ? recipe.DefaultsFor(selector.Variant) : recipe.Defaults;
         MusicRequest resolved = defaults.Apply(request);
         RejectInvalidTunables(resolved);
         MusicRequestValidator.CheckDuration(selector.Id, constraints, resolved);
-        recipe.ValidateRequest(resolved);
+        recipe.ValidateRequest(resolved, variant);
         return resolved;
     }
 

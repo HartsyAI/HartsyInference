@@ -31,5 +31,5 @@ public sealed class Yue2MusicRecipe : IMusicRecipe
     };
 
     /// <inheritdoc/>
-    public void ValidateRequest(MusicRequest request) => Yue2RequestMapping.Validate(request);
+    public void ValidateRequest(MusicRequest request, string variant) => Yue2RequestMapping.Validate(request);
 }

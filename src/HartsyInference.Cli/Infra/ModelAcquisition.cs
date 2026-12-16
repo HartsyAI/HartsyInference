@@ -43,10 +43,17 @@ public static class ModelAcquisition
     /// just removes the data-race on the collection itself.</remarks>
     private static readonly ConcurrentDictionary<string, byte> _audioAssetsConfirmed = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>How many times the calling thread reached the fetch step; a test seam that shows a refused request never got there.</summary>
+    internal static int FetchSteps => _fetchSteps;
+
+    [ThreadStatic]
+    private static int _fetchSteps;
+
     /// <summary>Downloads <paramref name="spec"/>'s catalog assets if missing (with confirmation). No-op for models with no preset assets.</summary>
     /// <returns>The spec pointed at the now-present primary file, to be disposed when the run ends.</returns>
     public static AcquiredModel EnsurePresent(ModelSpec spec)
     {
+        _fetchSteps++;
         // A Duo run also needs a backbone no catalog file provides, so it is refused before anything is offered.
         if (DuoRecipe.BackboneRefusal(spec) is { } refusal)
         {

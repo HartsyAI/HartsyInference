@@ -91,8 +91,12 @@ CudaDriverApi.cuLaunchKernel(func, grid, 1, 1, 256, 1, 1, 0, stream, (nint)args,
   request); a recipe that declares none skips the check. Before any backend, download or load, `MusicService.Validate` (the one check
   behind generate, score and budget, which the CLI also runs before fetching a model) refuses an unread source clip, video or LoRA by name,
   reports every other unread setting once, and refuses a duration past `MaxDurationSeconds`. `ConstraintsFor(variant)` gives a variant its
-  own limits and inputs; `VariantOf(path)` names a placed file's variant from its header alone, never throwing; `ValidateRequest` is the
-  hook for a family's own value checks, which must fail with `ArgumentException`.
+  own limits and inputs; `VariantOf(path)` names a placed file's variant from its header alone, never throwing; `ValidateRequest(request, variant)` is the
+  hook for a family's own checks that need neither the source clip nor the loaded model: `ArgumentException` for a bad value,
+  `NotSupportedException` for a combination the model cannot do; the loader and the hook share one rule, never a copy. `Refused` lists inputs
+  outside `Inputs` that are refused by name instead of reported; `LengthFromSource` lists inputs that set the clip's length themselves, so
+  `Duration` is not checked while one is set. `MusicService` resolves the variant once (the selector's, or `VariantOf` for a placed file) and
+  uses it for the limits, the inputs and `ValidateRequest`.
 
 ## GPU Weight Management
 - Preload with `backend.PreloadWeights(model.EnumerateWeights())`; dispose CPU weight tensors afterwards only if

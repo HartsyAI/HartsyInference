@@ -72,5 +72,7 @@ public sealed class Yue2PipelineTests
 
         Assert.Throws<ObjectDisposedException>(() => pipeline.Generate(cpu, Request()));
         Assert.Throws<ObjectDisposedException>(() => pipeline.BudgetFor(Request()));
+        // Planning is off in this request: only the guard itself can refuse it.
+        Assert.Throws<ObjectDisposedException>(() => pipeline.PlanScore(cpu, Request()));
     }
 }

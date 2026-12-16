@@ -190,6 +190,35 @@ public sealed class MusicRequestChecksTests
     }
 
     [Fact]
+    public void OnlyAnInputTheFamilyDeclaresAsSettingTheLengthSkipsTheDurationLimit()
+    {
+        MusicConstraints declared = new() { MaxDurationSeconds = 10, Inputs = MusicInputs.Cover | MusicInputs.Genre, LengthFromSource = MusicInputs.Cover };
+        MusicConstraints undeclared = declared with { LengthFromSource = MusicInputs.None };
+        MusicRequest request = new() { Prompt = "a", Duration = 20, Cover = Clip };
+
+        MusicRequestValidator.CheckDuration("made-up", declared, request);
+        Assert.Throws<ArgumentOutOfRangeException>(() => MusicRequestValidator.CheckDuration("made-up", undeclared, request));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MusicRequestValidator.CheckDuration("made-up", declared, request with { Cover = null }));
+        Assert.Equal(MusicInputs.Cover | MusicInputs.Repaint, Recipe("acestep").Constraints.LengthFromSource);
+        Assert.Equal(MusicInputs.None, Of("acestep", "v1").LengthFromSource);
+        Assert.Equal(MusicInputs.None, Recipe("yue2").Constraints.LengthFromSource);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("  ", false)]
+    [InlineData("none", false)]
+    [InlineData("None", false)]
+    [InlineData(" NONE ", false)]
+    [InlineData("disabled", false)]
+    [InlineData("Disabled", false)]
+    [InlineData("0.6b", true)]
+    [InlineData("5Hz-LM", true)]
+    public void AnyCaseOfBlankNoneOrDisabledNamesNoPlanner(string? model, bool selected) =>
+        Assert.Equal(selected, MusicRequestValidator.PlannerSelected(model));
+
+    [Fact]
     public void ALimitWithMoreThanThreeDecimalsIsPrintedRoundedDown()
     {
         MusicConstraints constraints = new() { MaxDurationSeconds = 11.8886 };

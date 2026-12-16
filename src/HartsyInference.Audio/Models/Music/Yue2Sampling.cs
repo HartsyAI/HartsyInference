@@ -57,7 +57,7 @@ public sealed record Yue2Sampling
         if (MaxTokens < 1)
             throw new ArgumentOutOfRangeException(maxTokens, MaxTokens, $"{maxTokens} must be at least 1.");
         if (MinTokens < 0 || MinTokens > MaxTokens)
-            throw new ArgumentOutOfRangeException(minTokens, MinTokens, $"{minTokens} must be between 0 and {maxTokens}.");
+            throw new ArgumentOutOfRangeException(minTokens, MinTokens, $"{minTokens} must be between 0 and {MaxTokens} (the token budget of this pass).");
     }
 }
 

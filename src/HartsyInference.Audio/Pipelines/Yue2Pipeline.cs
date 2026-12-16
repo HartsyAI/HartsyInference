@@ -92,6 +92,7 @@ public sealed class Yue2Pipeline : IDisposable
         Action<int, int>? onProgress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ThrowIfDisposed();
         if (request.Cot == Yue2Cot.Off) return ("", [], false);
         int[] promptIds = _tokenizer.Encode(Yue2Protocol.PromptText(request.Cot, request.Style, request.Lyrics));
         int[] prefix = Yue2Protocol.TokenPrefix(request.Cot, promptIds, null);

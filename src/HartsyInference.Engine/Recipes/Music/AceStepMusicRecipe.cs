@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Audio;
 
 namespace HartsyInference.Engine.Recipes.Music;
@@ -46,6 +47,7 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
             | MusicInputs.GuidanceType | MusicInputs.CfgInterval | MusicInputs.Metas | MusicInputs.VocalLanguage
             | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint | MusicInputs.Cover,
         Refused = MusicInputs.Erg,
+        LengthFromSource = MusicInputs.Cover | MusicInputs.Repaint,
     };
 
     /// <summary>The v1 pipeline: ERG on, no shift, no cfg interval, no metas, and no edit modes or LM planner (its loader throws on them).</summary>
@@ -70,8 +72,10 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
     public const string V1Variant = "v1";
 
     /// <inheritdoc/>
-    public MusicConstraints ConstraintsFor(string variant) =>
-        string.Equals((variant ?? string.Empty).Trim(), V1Variant, StringComparison.OrdinalIgnoreCase) ? V1Constraints : Constraints;
+    public MusicConstraints ConstraintsFor(string variant) => IsV1(variant) ? V1Constraints : Constraints;
+
+    private static bool IsV1(string variant) =>
+        string.Equals((variant ?? string.Empty).Trim(), V1Variant, StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc/>
     public string? VariantOf(string checkpointPath)
@@ -86,6 +90,10 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
             return null;
         }
     }
+
+    /// <inheritdoc/>
+    public void ValidateRequest(MusicRequest request, string variant) =>
+        AceStepRequestRules.Validate(request, IsV1(variant));
 
     /// <inheritdoc/>
     public MusicDefaults DefaultsFor(string variant)

@@ -52,12 +52,24 @@ public sealed class Yue2RequestMappingTests
     }
 
     [Fact]
+    public void AMinimumTokenCountPastTheBudgetPrintsTheNumberAndNamesNoInternalSetting()
+    {
+        ArgumentOutOfRangeException error = Assert.Throws<ArgumentOutOfRangeException>(
+            () => Yue2RequestMapping.Validate(Filled() with { Yue2MinTokens = 9_999_999 }));
+
+        Assert.Equal(nameof(MusicRequest.Yue2MinTokens), error.ParamName);
+        Assert.DoesNotContain("MaxTokens", error.Message);
+        Assert.Contains("token budget", error.Message);
+        Assert.Contains("9999999", error.Message);
+    }
+
+    [Fact]
     public void TheRecipeHookRunsTheSameCheck()
     {
         IMusicRecipe recipe = MusicRecipeRegistry.Resolve("yue2")!;
 
-        recipe.ValidateRequest(Filled());
-        Assert.Throws<ArgumentException>(() => recipe.ValidateRequest(Filled() with { Yue2Cot = "x" }));
+        recipe.ValidateRequest(Filled(), string.Empty);
+        Assert.Throws<ArgumentException>(() => recipe.ValidateRequest(Filled() with { Yue2Cot = "x" }, string.Empty));
     }
 
     [Theory]

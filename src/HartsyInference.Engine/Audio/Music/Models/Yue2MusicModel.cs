@@ -63,51 +63,35 @@ internal static class Yue2MusicModel
         Logs.Info($"[YuE2] loading {path}");
         // One container for either format, and the fold that attaches a quantized weight's scale has to run before
         // the converter renames anything — a converter renames `.weight` and has no rule for `.weight_scale`.
-        CheckpointSource source = CheckpointSource.Open(path);
-        IDisposable held = source;
-        Yue2Pipeline pipeline;
-        Yue2ArLm? ar = null;
-        Yue2AcousticTransformer? acoustic = null;
-        OobleckVae? vae = null;
-        Yue2Weights weights;
-        try
+        // A failed load frees what it built, newest first: the VAE, the acoustic stack, the AR stack, then the weights and the container.
+        using LoadScope scope = new();
+        CheckpointSource source = scope.Add(CheckpointSource.Open(path));
+        if (!Yue2CheckpointConverter.IsComfyCheckpoint(source.Header.Descriptors))
         {
-            if (!Yue2CheckpointConverter.IsComfyCheckpoint(source.Header.Descriptors))
-            {
-                throw new NotSupportedException(
-                    $"'{path}' is not a YuE2 checkpoint. Expected the Comfy-Org single-file repack "
-                    + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
-            }
-            weights = Yue2CheckpointConverter.Convert(source.Weights);
-            held = new CompositeDisposable(weights, source);
-
-            // Both stacks run on the primary backend — YuE2 reads no ShardStages — so any quant it has no packed-weight
-            // kernel for widens here rather than failing inside the first GEMM, minutes into a song.
-            QuantizedWeightPolicy.PreparedWeights preparedAr =
-                QuantizedWeightPolicy.PrepareForBackend(weights.Ar, context.Backend);
-            held = new CompositeDisposable(preparedAr, weights, source);
-            QuantizedWeightPolicy.PreparedWeights preparedNar =
-                QuantizedWeightPolicy.PrepareForBackend(weights.Nar, context.Backend);
-            held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
-
-            Yue2Config config = Yue2Config.V1;
-            Yue2Tokenizer tokenizer = new Yue2Tokenizer(weights.TokenizerJson);
-            ar = new Yue2ArLm(config);
-            ar.LoadWeights(weights.Ar);
-            acoustic = new Yue2AcousticTransformer(config);
-            acoustic.LoadWeights(weights.Nar);
-            vae = new OobleckVae(OobleckConfig.Yue2);
-            vae.LoadWeights(weights.Vae);
-            pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
+            throw new NotSupportedException(
+                $"'{path}' is not a YuE2 checkpoint. Expected the Comfy-Org single-file repack "
+                + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
         }
-        catch
-        {
-            vae?.Dispose();
-            acoustic?.Dispose();
-            ar?.Dispose();
-            held.Dispose();
-            throw;
-        }
+        Yue2Weights weights = scope.Add(Yue2CheckpointConverter.Convert(source.Weights));
+
+        // Both stacks run on the primary backend — YuE2 reads no ShardStages — so any quant it has no packed-weight
+        // kernel for widens here rather than failing inside the first GEMM, minutes into a song.
+        QuantizedWeightPolicy.PreparedWeights preparedAr =
+            scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights.Ar, context.Backend));
+        QuantizedWeightPolicy.PreparedWeights preparedNar =
+            scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights.Nar, context.Backend));
+
+        Yue2Config config = Yue2Config.V1;
+        Yue2Tokenizer tokenizer = new Yue2Tokenizer(weights.TokenizerJson);
+        Yue2ArLm ar = scope.Add(new Yue2ArLm(config));
+        ar.LoadWeights(weights.Ar);
+        Yue2AcousticTransformer acoustic = scope.Add(new Yue2AcousticTransformer(config));
+        acoustic.LoadWeights(weights.Nar);
+        OobleckVae vae = scope.Add(new OobleckVae(OobleckConfig.Yue2));
+        vae.LoadWeights(weights.Vae);
+        Yue2Pipeline pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
+        IDisposable held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
+        scope.Commit();
 
         MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
         {

@@ -227,16 +227,10 @@ internal static class AceStepMusicModel
                 // Optional 5 Hz LM planner: caption+lyrics → FSQ codes → detokenized 25 Hz hints.
                 Tensor? lmHints = null;
                 bool lmThink = false;
-                string lmKind = (request.LmModel ?? string.Empty).Trim().ToLowerInvariant();
-                if (edit is not null && lmKind is not ("" or "none" or "disabled"))
+                AceStepRequestRules.PlannerWithEdit(request);
+                if (MusicRequestValidator.PlannerSelected(request.LmModel))
                 {
-                    throw new NotSupportedException(
-                        $"ACE-Step '{edit.Mode}' and the 5 Hz LM planner both occupy the src_latents slot — "
-                        + "disable the planner (LmModel = \"none\") to use an audio-conditioned edit mode.");
-                }
-                if (lmKind is not ("" or "none" or "disabled"))
-                {
-                    AceStepLmPlanner planner = plannerHolder.GetOrLoad(lmKind);
+                    AceStepLmPlanner planner = plannerHolder.GetOrLoad(request.LmModel!.Trim().ToLowerInvariant());
                     lmThink = request.Thinking.Filled();
                     (int[] codes, string _) = planner.Plan(device, caption, lyrics, duration, new AceStepPlannerOptions
                     {
@@ -356,12 +350,8 @@ internal static class AceStepMusicModel
         }
         if (mode == "repaint")
         {
-            if (request.RepaintEnd <= request.RepaintStart)
-            {
-                throw new ArgumentException(
-                    $"ACE-Step 'repaint' needs RepaintEnd > RepaintStart; got [{request.RepaintStart:0.00}, {request.RepaintEnd:0.00}] s.", nameof(request));
-            }
-            if (request.RepaintStart < 0d || request.RepaintStart >= sourceSeconds)
+            AceStepRequestRules.RepaintSpan(request);
+            if (request.RepaintStart >= sourceSeconds)
             {
                 throw new ArgumentException(
                     $"ACE-Step 'repaint' span starts at {request.RepaintStart:0.00}s, outside the {sourceSeconds:0.0}s source.", nameof(request));
@@ -552,7 +542,7 @@ internal static class AceStepMusicModel
                     "ACE-Step v1 has no audio-conditioned edit path — continuation/repaint/cover are ACE-Step 1.5 features. "
                     + "Pick a 1.5 checkpoint or remove the Source Audio.");
             }
-            if (!string.IsNullOrEmpty(request.LmModel) && request.LmModel != "none")
+            if (MusicRequestValidator.PlannerSelected(request.LmModel))
             {
                 throw new NotSupportedException("The 5 Hz LM planner is ACE-Step 1.5 only — set ACE-Step LM Planner to none for v1 checkpoints.");
             }
@@ -562,22 +552,8 @@ internal static class AceStepMusicModel
                 throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), request.Duration,
                     $"ACE-Step v1 renders at most {v1Limit:0} s; {request.Duration:0.###} s was requested. Lower the duration.");
             }
-            string guidanceType = string.IsNullOrEmpty(request.GuidanceType) ? "apg" : request.GuidanceType.ToLowerInvariant();
-            AceStepPipeline.GuidanceMode guidanceMode = guidanceType switch
-            {
-                "apg" => AceStepPipeline.GuidanceMode.Apg,
-                "cfg" => AceStepPipeline.GuidanceMode.Cfg,
-                _ => throw new NotSupportedException(
-                    $"ACE-Step v1 guidance types are apg and cfg; '{guidanceType}' is ACE-Step 1.5 only."),
-            };
-            AceStepPipeline.SamplerMode sampler = (request.InferMethod ?? string.Empty).Trim().ToLowerInvariant() switch
-            {
-                "" or "ode" or "euler" => AceStepPipeline.SamplerMode.Euler,
-                "heun" => AceStepPipeline.SamplerMode.Heun,
-                "sde" or "pingpong" => AceStepPipeline.SamplerMode.PingPong,
-                string other => throw new NotSupportedException(
-                    $"Unknown ACE-Step v1 solver '{other}' — expected ode (Euler), heun, or sde (ping-pong)."),
-            };
+            AceStepPipeline.GuidanceMode guidanceMode = AceStepRequestRules.V1Guidance(request.GuidanceType);
+            AceStepPipeline.SamplerMode sampler = AceStepRequestRules.V1Solver(request.InferMethod);
 
             // Upstream v1 conditions on the raw tag string via UMT5 (no SFT prompt template — that is 1.5's).
             // ERG defaults ON, matching upstream pipeline_ace_step.py.
