@@ -7,7 +7,8 @@ namespace HartsyInference.Vision.VggtOmega;
 
 /// <summary>VGGT-Omega's camera head: the last tap's camera and register tokens of every view (LayerNorm, then four attention blocks over all views' tokens together, no RoPE,
 /// no Q/K norm) and a two-layer MLP on each view's camera token, <c>2 * dim → dim → 9</c>. The nine values are translation (3), a scalar-last quaternion (4) and the vertical
-/// and horizontal field of view (2, <c>relu + 0.01</c>); the extrinsics are camera-from-world as they stand.</summary>
+/// and horizontal field of view (2, <c>relu + 0.01</c>); the extrinsics are camera-from-world as they stand.
+/// <para>Non-commercial: VGGT-Omega is released under a research-only licence (see docs/Research/GROG3D_ARCHITECTURE.md); this code is for research use, not for a hosted service.</para></summary>
 public sealed class VggtOmegaCameraHead : IDisposable
 {
     private const float FovFloor = 0.01f;

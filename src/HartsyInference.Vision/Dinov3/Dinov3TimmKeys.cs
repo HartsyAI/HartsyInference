@@ -64,8 +64,8 @@ public static class Dinov3TimmKeys
     }
 
     /// <summary>One timm-layout block (<c>norm1</c>, <c>attn.qkv</c>, <c>attn.proj</c>, LayerScale, <c>norm2</c>, <c>mlp</c>) under <paramref name="source"/> added to
-    /// <paramref name="result"/> in the HF layout <c>Dinov3Layer</c> reads under <paramref name="target"/>. VGGT-Omega builds more blocks than its ViT from this layout: its
-    /// frame and inter-frame blocks (with <paramref name="qkNorm"/>: <c>attn.q_norm</c> and <c>attn.k_norm</c>, a per-head LayerNorm) and the camera head's trunk.</summary>
+    /// <paramref name="result"/> in the HF layout <c>Dinov3Layer</c> reads under <paramref name="target"/>. Networks that reuse this block layout beyond the ViT (blocks with <paramref name="qkNorm"/>:
+    /// <c>attn.q_norm</c> and <c>attn.k_norm</c>, a per-head LayerNorm; attention trunks of a head) read their blocks through here too.</summary>
     /// <param name="source">The checkpoint prefix of the block, ending in a dot.</param>
     /// <param name="target">The HF prefix of the block, ending in a dot.</param>
     /// <param name="qkvBias">Whether the query and value projections have a bias; a file's bias with this off is refused.</param>
@@ -157,9 +157,8 @@ public static class Dinov3TimmKeys
         return tensor;
     }
 
-    // The released files store the key-bias mask as a buffer and multiply the fused bias by it. The camera trunk's mask is 1/0/1 (query and value biases kept, key
-    // bias off); the 72 aggregator blocks' masks are all zero, so those blocks run without any q, k or v bias. A bias whose key third the mask does not zero cannot
-    // be expressed in the HF layout.
+    // A file may store the key-bias mask as a buffer that the reference multiplies the fused bias by: 1/0/1 keeps the query and value biases and drops the key
+    // bias, all zero runs the block without any q, k or v bias. A bias whose key third the mask does not zero cannot be expressed in the HF layout.
     private static unsafe (Tensor Query, Tensor Value) MaskedQueryValueBias(
         IReadOnlyDictionary<string, Tensor> weights, string maskKey, Tensor bias, int d, ICollection<Tensor>? owned)
     {
@@ -167,6 +166,8 @@ public static class Dinov3TimmKeys
             return (bias.SliceRows(0, d), bias.SliceRows(2L * d, d));
         if (mask.DType != DType.F32 || mask.ElementCount != 3L * d)
             throw new NotSupportedException($"'{maskKey}' is not a float32 mask of {3 * d} values.");
+        if (bias.DType != DType.F32 || bias.ElementCount != 3L * d)
+            throw new NotSupportedException($"The bias under '{maskKey}' is {bias.DType}, {bias.ElementCount} values; a float32 bias of {3 * d} values is needed to apply the mask.");
         float* m = (float*)mask.DataPointer, b = (float*)bias.DataPointer;
         for (int i = d; i < 2 * d; i++)
         {

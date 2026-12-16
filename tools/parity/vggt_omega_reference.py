@@ -1,5 +1,8 @@
 """Reference forward of VGGT-Omega (the vendored copy in facebookresearch/grog3d, third_party/vggt-omega) on the CPU in float32.
 
+Licence: VGGT-Omega and the Grog3D code it ships in are released for non-commercial research only (FAIR Noncommercial Research License). This script is a research
+tool for checking the engine against them; nothing it produces is for a hosted service.
+
 Runs the upstream modules unchanged (no flash-attn or xformers is involved: the attention is torch's scaled_dot_product_attention), calling the
 aggregator and the two heads the way `VGGTOmega.forward` does, but without its CUDA autocast, so the numbers are the float32 contract.
 
