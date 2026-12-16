@@ -402,6 +402,22 @@ public sealed unsafe partial class CudaBackend
         IReadOnlyList<Tensor> gateExperts, IReadOnlyList<Tensor> upExperts, IReadOnlyList<Tensor> downExperts, bool gelu)
     {
         if (!EngineKnobs.MoeGroupedMma.Value) return false;
+        bool taken = TryExpertsGroupedMmaRoute(pOut, permX, rows, experts, offsets, hidden, inter, gateExperts, upExperts, downExperts, gelu);
+        if (taken) GroupedMmaCalls++;
+        else GroupedMmaDeclines++;
+        return taken;
+    }
+
+    /// <summary>Grouped expert calls the direct quantized route (<see cref="TryExpertsGroupedMma"/>) ran; tests assert the route with it.</summary>
+    public long GroupedMmaCalls { get; private set; }
+
+    /// <summary>Grouped expert calls with <c>numerics.moeGroupedMma</c> on that the direct route declined (a type, size, alignment or residency
+    /// it has no kernel for), so the cuBLAS route ran them.</summary>
+    public long GroupedMmaDeclines { get; private set; }
+
+    private bool TryExpertsGroupedMmaRoute(ulong pOut, ulong permX, int rows, int experts, ReadOnlySpan<int> offsets, int hidden, int inter,
+        IReadOnlyList<Tensor> gateExperts, IReadOnlyList<Tensor> upExperts, IReadOnlyList<Tensor> downExperts, bool gelu)
+    {
         DType gateType = gateExperts[0].DType, downType = downExperts[0].DType;
         if (upExperts[0].DType != gateType || !_kernels!.HasMoeGroupedMma(gateType) || !_kernels.HasMoeGroupedMma(downType)) return false;
         if (hidden % CudaKernels.MoeGroupedTileColumns != 0 || inter % CudaKernels.MoeGroupedTileColumns != 0

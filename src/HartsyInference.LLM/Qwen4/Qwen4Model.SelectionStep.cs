@@ -1,3 +1,4 @@
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Latent;
@@ -14,8 +15,7 @@ public sealed partial class Qwen4Model
     /// <summary>Per backend, the selected step's device inputs, written before each step: the complete groups (I32 <c>[1]</c>, the indexer's
     /// visible count and the window merge's position), the attended length (I32 <c>[1]</c>), the pooled group's index (a position buffer),
     /// and the step's two rotary rows (<c>[2, rotary dim]</c> cos and sin: the row's position, then its group's first token) with the two
-    /// constant position buffers that read them. The rows replace a table of every position, which at long context cost tens of
-    /// milliseconds to build and upload on the first step past the budget.</summary>
+    /// constant position buffers that read them, in place of a rotary table of every position.</summary>
     private sealed class SelectionStepInputs
     {
         public required Tensor Limits, Lengths, HeadWeights, Cos, Sin;
@@ -26,8 +26,14 @@ public sealed partial class Qwen4Model
     private readonly HashSet<IBackend> _selectionStepWritten = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Runs a one-token text step past the budget through <see cref="SelectedAttentionStep"/> where it can; false keeps the
-    /// multi-row selection route for every step (tests compare the two).</summary>
-    internal bool DeviceSelectionStep { get; set; } = true;
+    /// multi-row selection route for every step. <see cref="EngineKnobs.Qwen4DeviceSelectionStep"/> unless a test sets it.</summary>
+    internal bool DeviceSelectionStep
+    {
+        get => _deviceSelectionStep ?? EngineKnobs.Qwen4DeviceSelectionStep.Value;
+        set => _deviceSelectionStep = value;
+    }
+
+    private bool? _deviceSelectionStep;
 
     /// <summary>Attention layers that took <see cref="SelectedAttentionStep"/> (eager or recorded into a capture); tests read it.</summary>
     internal long DeviceSelectionSteps { get; private set; }

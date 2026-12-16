@@ -3,8 +3,7 @@
 //   ssm_gdn_rows_f32        blocks (h, y) for value head h: the causal conv + SiLU of the channels the head reads (its key head's q
 //                           and k, its own v), the per-head L2 norms of q and k, the decay and beta gates, and the delta-rule update
 //                           of the state rows block y holds (16 rows: a half-warp each), writing each row's readout to the output.
-//                           The conv input row is read in place from the qk and v projections (no concatenation). Splitting a head's
-//                           rows over blocks fills the card: one block per head left most of it idle on a one-token step.
+//                           The conv input row is read in place from the qk and v projections (no concatenation).
 //   ssm_gdn_norm_history_f32  blocks 0..hv-1: the gated RMS norm of head h's readout, in place; the blocks after them advance the
 //                           conv carry by the token, after every block of the first launch has read the old carry.
 //

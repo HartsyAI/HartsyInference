@@ -63,6 +63,13 @@ Without the causal rule every row attends all `lengths[b]` keys. Such a call lea
 carries no other position-dependent or additive term: a window, a block size, a bias, a softcap, sinks and ALiBi are
 refused.
 
+The lengths may also be **on the device** (`AttentionCall.DeviceSequenceLengths`, an I32 `[B]` tensor beside the host
+lengths): the kernel reads them there, so a captured decode step attends whatever its owner wrote before the replay. The
+host lengths then only bound the work (the split geometry) and must each be at least the device value; the result is the
+call with the device lengths. Only a row that declares `DeviceSequenceLengths` takes such a call: every other row
+excludes it (it would attend up to the host bound), and a backend without such a row refuses it. CUDA's
+`flash.decode.lengths` (F.9) and `flash.decode.lengths.paged` (F.10) declare it; the host reference and Vulkan do not.
+
 A call with sequence lengths may also be **paged** (`AttentionCall.FromPagedDecodeWithLengths`): its `B` sequences share
 one layer's page buffers (key and value batch 1, whatever `B` is), and the I32 page table holds one line of equal width
 per sequence, `[B, pages per line]`. Row `r` of sequence `b` is buffer row `table[b, r / pageSize] × pageSize + r mod
@@ -154,6 +161,7 @@ less precision than F16; INT8 error depends on scales, grouping and clipping).
 | Operand storage | per operand: F32, BF16, F16, INT8 (with a stated scale granularity), FP8 E4M3 |
 | QK and PV multiply format | F32, TF32, BF16, F16, INT8, FP8 |
 | Accumulation and softmax | F32 required unless a lower format is permitted explicitly |
+| Fast exponential | the softmax may use a hardware exponential in F32 (`AttentionNumerics.FastExp`), granted by a caller that measured the kernel for its model; CUDA's grouped device-position decode (V.6) runs only under it |
 | Saturating conversion | permits clipping an out-of-range value to the format's maximum. It prevents an overflow and introduces clipping error; it is an approximation, never a correctness fix |
 | Quantization | INT8/FP8 for Q/K, for P, for V, each separately, with the smoothing it may use |
 | Determinism | bitwise run-to-run on one device and build: required or not |

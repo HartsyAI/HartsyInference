@@ -202,7 +202,7 @@ public static class CudaMemory
             GpuTransferHelper.State owner = GpuTransferHelper.CurrentState;
             // Every recovery below synchronizes, which invalidates an open capture on this stream. Fail instead: the
             // capture's owner falls back to an eager step, where the same recovery is legal.
-            if (owner.TrackCaptureWindow && stream == owner.StreamHandle)
+            if ((owner.TrackCaptureWindow && stream == owner.StreamHandle) || StreamCaptures(stream))
             {
                 LogOomDiagnostic("OOM inside a step-graph capture", byteSize);
                 ThrowExhausted(result, byteSize);
@@ -249,6 +249,24 @@ public static class CudaMemory
             result.ThrowOnError();
         }
         return dptr;
+    }
+
+    /// <summary>True when <paramref name="stream"/> is recording a graph; a failed query reads as capturing, since a recovery that synchronizes
+    /// is then unsafe either way.</summary>
+    private static bool StreamCaptures(nint stream) =>
+        stream != 0 && (CudaDriverApi.cuStreamIsCapturing(stream, out int status) != 0 || status != 0);
+
+    /// <summary>Raises a graph operation's CUDA_ERROR_OUT_OF_MEMORY as the typed <see cref="OutOfVramException"/>, so an owner that can run its
+    /// step eagerly tells device memory pressure from a refused capture; every other code stays a <see cref="CudaException"/>.</summary>
+    internal static void ThrowOnGraphError(int result, string operation)
+    {
+        if (result == 0) return;
+        if (result == 2)
+        {
+            LogOomDiagnostic($"OOM in {operation}", 0);
+            ThrowExhausted(result, 0);
+        }
+        result.ThrowOnError();
     }
 
     /// <summary>Frees device memory asynchronously on the given stream.</summary>

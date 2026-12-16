@@ -94,15 +94,57 @@ public sealed class StepGraphCaptureFallbackTests
     }
 
     [Fact]
-    public void AnOutOfMemoryInsideAnAggregate_Propagates_AndIsNotCountedAgainstTheBudget()
+    public void DeviceOutOfMemory_IsTheVramFailure_AloneOrInAnAggregate_AndNotTheHostOne()
+    {
+        Assert.True(StepGraphCapture.IsDeviceOutOfMemory(new OutOfVramException(1024, 0)));
+        Assert.True(StepGraphCapture.IsDeviceOutOfMemory(new AggregateException(new InvalidOperationException(), new OutOfVramException(1024, 0))));
+        Assert.False(StepGraphCapture.IsDeviceOutOfMemory(new OutOfMemoryException("simulated")));
+        Assert.False(StepGraphCapture.IsDeviceOutOfMemory(new InvalidOperationException("capture invalidated")));
+    }
+
+    [Fact]
+    public void AnOutOfMemoryBackoff_CountsNoFailure_DoublesUpToItsCap_AndShortensAfterACapture()
+    {
+        StepGraphFailureBudget budget = new();
+        Assert.False(budget.TakeBackoffStep());
+
+        int expected = StepGraphFailureBudget.InitialBackoffSteps;
+        for (int run = 0; run < 12; run++)
+        {
+            Assert.Equal(expected, budget.RecordOutOfMemory());
+            for (int step = 0; step < expected; step++) Assert.True(budget.TakeBackoffStep(), $"back-off {run} ended at step {step}");
+            Assert.False(budget.TakeBackoffStep());
+            expected = Math.Min(expected * 2, StepGraphFailureBudget.MaxBackoffSteps);
+        }
+        Assert.False(budget.Exhausted);
+
+        budget.RecordCaptured();
+        Assert.Equal(StepGraphFailureBudget.InitialBackoffSteps, budget.RecordOutOfMemory());
+    }
+
+    // A capture that runs out of device memory (alone or inside an aggregate, as an aborted capture reports it) is not a refusal and does not
+    // fail the request: the step runs eagerly (null), no failure is counted, and the next captures are skipped for the back-off.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADeviceOutOfMemoryCapture_RunsEagerly_CountsNoFailure_AndBacksOff(bool aggregate)
     {
         using CpuBackend cpu = new();
         (IBackend backend, CaptureStandIn capture) = CaptureStandIn.Over(cpu);
-        capture.Fault = new AggregateException("end capture failed", new OutOfVramException(1024, 0));
+        OutOfVramException vram = new(1024, 0);
+        capture.Fault = aggregate ? new AggregateException("end capture failed", vram) : vram;
         StepGraphFailureBudget budget = new();
 
-        Assert.Throws<AggregateException>(() => StepGraphCapture.TryCapture(backend, NoWork, budget, "test"));
-
+        Assert.Null(StepGraphCapture.TryCapture(backend, NoWork, budget, "test"));
+        Assert.Equal(1, capture.Calls);
         Assert.False(budget.Exhausted);
+
+        capture.Fault = null;
+        capture.Handle = new object();
+        for (int step = 0; step < StepGraphFailureBudget.InitialBackoffSteps; step++)
+            Assert.Null(StepGraphCapture.TryCapture(backend, NoWork, budget, "test"));
+        Assert.Equal(1, capture.Calls);
+        Assert.Same(capture.Handle, StepGraphCapture.TryCapture(backend, NoWork, budget, "test"));
+        Assert.Equal(2, capture.Calls);
     }
 }

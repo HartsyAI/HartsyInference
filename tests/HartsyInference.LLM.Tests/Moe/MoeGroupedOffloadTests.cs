@@ -37,11 +37,10 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
         { "mixed, Q8_0", 8, 16, "Q8_0", "Q8_0" },
     };
 
-    [Theory]
+    [CudaTheory]
     [MemberData(nameof(Cases))]
     public void OnePass_EqualsTheResidentPath_AndKeepsTheLoopsStats(string name, int first, int count, string gateUp, string down)
     {
-        if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
         using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, Type(gateUp), Type(down), DType.Q8_0,
             patterns: Experts, seed: 31);
         using Tensor x = Qwen4MoeLayerFixture.Input(Tokens, Hidden, 7);
@@ -70,12 +69,11 @@ public sealed class MoeGroupedOffloadTests(ITestOutputHelper output)
     /// <summary>Six prefill passes of differently steered routing through two layers sharing one cache, with eager admission (every miss may
     /// displace a resident expert), so the cache admits and evicts between passes: the grouped path must leave the loop's cache and offload
     /// stats behind pass by pass, and a second run must repeat the first bit for bit.</summary>
-    [Theory]
+    [CudaTheory]
     [InlineData(true)]
     [InlineData(false)]
     public void Sequence_AdmissionAndEviction_MatchTheLoop_AndRepeat(bool hostRunner)
     {
-        if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
         using Qwen4MoeLayerFixture firstLayer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q4_K, DType.Q5_K, DType.Q8_0,
             patterns: Experts, seed: 9);
         using Qwen4MoeLayerFixture secondLayer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q5_K, DType.Q6_K, DType.Q8_0,

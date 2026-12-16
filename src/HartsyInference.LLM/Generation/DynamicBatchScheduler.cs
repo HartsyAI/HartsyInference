@@ -605,7 +605,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             !req.Sampling.HasHostPenalty
             && (req.GraphDecode ?? EngineKnobs.GraphDecode.Value)
             && _graphModel is not null
-            && (TestForceSupportsGraphDecode ?? _graphModel.SupportsGraphDecode(_backend));
+            && (TestForceSupportsGraphDecode ?? _graphModel.SupportsGraphDecode(_backend))
+            // Last, so only a request that would capture counts down a back-off after a capture ran out of device memory.
+            && !_captureBudget.TakeBackoffStep();
 
         // Throws KvPoolExhaustedException if the pool can't fit the prompt (PagedKvCache path only) —
         // propagates to the caller's SubmitAsync task as a fault, the reject policy PagedKvPool documents.
@@ -643,11 +645,19 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 try
                 {
                     session = CaptureGraphSession(cache, promptIds.Length, next, req.Sampling.RepetitionPenalty);
+                    _captureBudget.RecordCaptured();
+                }
+                catch (Exception captureEx) when (StepGraphCapture.IsDeviceOutOfMemory(captureEx))
+                {
+                    // The capture's own memory did not fit (its arena, instantiation or launch): the sequence decodes eagerly, which
+                    // reuses the pool's blocks, and the next captures wait a back-off. Not a refusal, so the budget is not charged.
+                    int steps = _captureBudget.RecordOutOfMemory();
+                    Logs.Warning($"DynamicBatchScheduler: CUDA-graph capture ran out of device memory ({captureEx.Message}); this request "
+                        + $"decodes eagerly and the next {steps} graph-eligible requests do too.");
                 }
                 catch (Exception captureEx) when (StepGraphCapture.IsOutOfMemory(captureEx))
                 {
-                    // Out of memory keeps its handling: eager decode needs the same memory, so graph admission is off for this
-                    // model and this request fails.
+                    // Host out of memory keeps its handling: graph admission is off for this model and this request fails.
                     _graphCaptureUnavailable = true;
                     Logs.Error("DynamicBatchScheduler: CUDA-graph capture failed for a solo-eligible sequence; disabling further graph-decode admission for this model", captureEx);
                     throw;
