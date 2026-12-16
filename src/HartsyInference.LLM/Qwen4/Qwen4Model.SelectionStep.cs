@@ -11,10 +11,18 @@ namespace HartsyInference.LLM.Qwen4;
 // device buffers written before the step. The step graph captures it; an eager step runs the same work, so the two give the same bits.
 public sealed partial class Qwen4Model
 {
-    /// <summary>Per backend, the selected step's device inputs: the complete groups (I32 <c>[1]</c>, the indexer's visible count and the
-    /// window merge's position), the attended length (I32 <c>[1]</c>) and the pooled group's index and first row (a position buffer).</summary>
-    private readonly Dictionary<IBackend, (Tensor Limits, Tensor Lengths, ulong GroupPos, Tensor HeadWeights)> _selectionStep =
-        new(ReferenceEqualityComparer.Instance);
+    /// <summary>Per backend, the selected step's device inputs, written before each step: the complete groups (I32 <c>[1]</c>, the indexer's
+    /// visible count and the window merge's position), the attended length (I32 <c>[1]</c>), the pooled group's index (a position buffer),
+    /// and the step's two rotary rows (<c>[2, rotary dim]</c> cos and sin: the row's position, then its group's first token) with the two
+    /// constant position buffers that read them. The rows replace a table of every position, which at long context cost tens of
+    /// milliseconds to build and upload on the first step past the budget.</summary>
+    private sealed class SelectionStepInputs
+    {
+        public required Tensor Limits, Lengths, HeadWeights, Cos, Sin;
+        public required ulong GroupPos, RowRope, GroupRope;
+    }
+
+    private readonly Dictionary<IBackend, SelectionStepInputs> _selectionStep = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<IBackend> _selectionStepWritten = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Runs a one-token text step past the budget through <see cref="SelectedAttentionStep"/> where it can; false keeps the
@@ -35,29 +43,62 @@ public sealed partial class Qwen4Model
     private bool SelectionStepReady(IBackend be, Qwen4AttentionCache cache) =>
         _selectionStepWritten.Contains(be) && SelectionStepEligible(be, cache) && cache.FitsOneMore;
 
-    /// <summary>For a step at position <paramref name="p"/> past the budget on <paramref name="be"/>: room for the row, the rotary table, and
-    /// the step's device inputs written (once per backend and step).</summary>
+    /// <summary>For a step at position <paramref name="p"/> past the budget on <paramref name="be"/>: room for the row and the step's device
+    /// inputs written (once per backend and step).</summary>
     private void PrepareSelectionStep(IBackend be, Qwen4AttentionCache cache, int p)
     {
         cache.EnsureRoomForOne(be);
         if (!PagedStepAdmitted(be, cache)) return;
-        EnsureRopeTable(be, p + 1);
         if (!_selectionStepWritten.Add(be)) return;
-        if (!_selectionStep.TryGetValue(be, out (Tensor Limits, Tensor Lengths, ulong GroupPos, Tensor HeadWeights) inputs))
+        if (!_selectionStep.TryGetValue(be, out SelectionStepInputs? inputs))
         {
-            inputs = (new Tensor(new TensorShape(1), DType.I32), new Tensor(new TensorShape(1), DType.I32), be.AllocDevicePos(),
-                new Tensor(new TensorShape(1, _cfg.IndexerHeads), DType.F32));
+            int R = _cfg.RotaryDim;
+            inputs = new SelectionStepInputs
+            {
+                Limits = new Tensor(new TensorShape(1), DType.I32), Lengths = new Tensor(new TensorShape(1), DType.I32),
+                HeadWeights = new Tensor(new TensorShape(1, _cfg.IndexerHeads), DType.F32),
+                Cos = new Tensor(new TensorShape(2, R), DType.F32), Sin = new Tensor(new TensorShape(2, R), DType.F32),
+                GroupPos = be.AllocDevicePos(), RowRope = be.AllocDevicePos(), GroupRope = be.AllocDevicePos(),
+            };
             be.ResidentAllocateKv(inputs.Limits);
             be.ResidentAllocateKv(inputs.Lengths);
+            be.ResidentAllocateKv(inputs.Cos);
+            be.ResidentAllocateKv(inputs.Sin);
             // The indexer sums its heads unweighted: one weight per head, on the device before any capture reads it.
             inputs.HeadWeights.AsSpan<float>().Fill(1f);
             be.PreloadWeights([inputs.HeadWeights]);
+            // The rotations read row 0 (the row's position) and row 1 (its group's first token) of the step's two-row tables.
+            be.WriteDevicePos(inputs.RowRope, 1, 0);
+            be.WriteDevicePos(inputs.GroupRope, 2, 1);
             _selectionStep[be] = inputs;
         }
         int G = _cfg.IndexerCompressRatio, seen = p + 1, complete = seen / G, kept = Math.Min(_cfg.IndexerBudget / G, complete);
         WriteCount(be, inputs.Limits, complete);
         WriteCount(be, inputs.Lengths, kept * G + seen - complete * G);
         be.WriteDevicePos(inputs.GroupPos, p / G, p / G * G);
+        WriteRopeRows(be, inputs, p, p / G * G);
+    }
+
+    /// <summary>The cos and sin rows of text positions <paramref name="row"/> and <paramref name="group"/>, as <see cref="EnsureRopeTable"/>
+    /// computes a table row, into the step's two-row tables.</summary>
+    private void WriteRopeRows(IBackend be, SelectionStepInputs inputs, int row, int group)
+    {
+        int R = _cfg.RotaryDim, half = R / 2;
+        using Tensor cos = new(new TensorShape(2, R), DType.F32);
+        using Tensor sin = new(new TensorShape(2, R), DType.F32);
+        Span<float> c = cos.AsSpan<float>(), s = sin.AsSpan<float>();
+        for (int j = 0; j < half; j++)
+        {
+            float invFreq = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
+            for (int r = 0; r < 2; r++)
+            {
+                float ang = (r == 0 ? row : group) * invFreq;
+                c[r * R + j] = c[r * R + j + half] = MathF.Cos(ang);
+                s[r * R + j] = s[r * R + j + half] = MathF.Sin(ang);
+            }
+        }
+        be.CopyInto(inputs.Cos, cos);
+        be.CopyInto(inputs.Sin, sin);
     }
 
     /// <summary>The attention of one text row past the budget with every count read on the device: the rotation and append at the
@@ -72,16 +113,16 @@ public sealed partial class Qwen4Model
         int G = _cfg.IndexerCompressRatio, Hq = _cfg.NumHeads, hd = _cfg.HeadDim, R = _cfg.RotaryDim, Hi = _cfg.IndexerHeads, Di = _cfg.IndexerHeadDim;
         int kept = _cfg.IndexerBudget / G;
         ulong devicePos = DevicePosFor(be);
-        (Tensor cos, Tensor sin) = _ropeFull[be];
-        (Tensor limits, Tensor lengths, ulong groupPos, Tensor ones) = _selectionStep[be];
+        SelectionStepInputs inputs = _selectionStep[be];
+        (Tensor cos, Tensor sin, Tensor limits, Tensor lengths, Tensor ones) = (inputs.Cos, inputs.Sin, inputs.Limits, inputs.Lengths, inputs.HeadWeights);
         using Tensor qRot = qNorm.IntoShape(new TensorShape(1, 1, Hq, hd));
         Tensor table;
         using (StageProfiler.Begin(be, StageName, "attn.select"))
         {
-            be.Rotary(RotaryCall.DecodeStep(qRot, cos, sin, R, interleaved: false, devicePos));
-            be.Rotary(RotaryCall.DecodeStep(kNorm, cos, sin, R, interleaved: false, devicePos));
+            be.Rotary(RotaryCall.DecodeStep(qRot, cos, sin, R, interleaved: false, inputs.RowRope));
+            be.Rotary(RotaryCall.DecodeStep(kNorm, cos, sin, R, interleaved: false, inputs.RowRope));
             cache.AppendAtDevicePosition(be, kNorm, vT, null, devicePos);
-            cache.AppendIndexerKeyAtDevicePosition(be, xT, w, devicePos, groupPos, cos, sin);
+            cache.AppendIndexerKeyAtDevicePosition(be, xT, w, devicePos, inputs.GroupPos, inputs.GroupRope, cos, sin);
 
             using Tensor queries = Project(be, xT, 1, Hi * Di, w.QueryProjection);
             using Tensor queryRows = queries.IntoShape(new TensorShape(Hi, Di));
@@ -89,7 +130,7 @@ public sealed partial class Qwen4Model
             be.RmsNorm(normed, queryRows, w.QueryNorm, _cfg.RmsNormEps);
             // The rotation writes the view in place; the scores read that view.
             using Tensor rotated = normed.IntoShape(new TensorShape(1, 1, Hi, Di));
-            be.Rotary(RotaryCall.DecodeStep(rotated, cos, sin, R, interleaved: false, devicePos));
+            be.Rotary(RotaryCall.DecodeStep(rotated, cos, sin, R, interleaved: false, inputs.RowRope));
             int slots = (int)cache.PooledKeys.Shape[0];
             using Tensor scores = new(new TensorShape(1, slots), DType.F32);
             using (Tensor q3 = rotated.IntoShape(new TensorShape(1, Hi, Di)))
@@ -156,11 +197,15 @@ public sealed partial class Qwen4Model
     /// <summary>Frees the selected step's device inputs.</summary>
     private void ReleaseSelectionStepInputs()
     {
-        foreach ((IBackend be, (Tensor Limits, Tensor Lengths, ulong GroupPos, Tensor HeadWeights) inputs) in _selectionStep)
+        foreach ((IBackend be, SelectionStepInputs inputs) in _selectionStep)
         {
             inputs.Limits.Dispose();
             inputs.Lengths.Dispose();
+            inputs.Cos.Dispose();
+            inputs.Sin.Dispose();
             be.FreeDevicePos(inputs.GroupPos);
+            be.FreeDevicePos(inputs.RowRope);
+            be.FreeDevicePos(inputs.GroupRope);
             be.FreeWeights([inputs.HeadWeights]);
             inputs.HeadWeights.Dispose();
         }
