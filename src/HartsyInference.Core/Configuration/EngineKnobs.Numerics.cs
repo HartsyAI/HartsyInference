@@ -363,6 +363,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> Qwen4StagePipeline =
         Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (2,048 rows each) as a pipeline: the second stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order, so the rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
 
+    /// <summary>Kill-switch for the tiled CUDA indexer-score kernel (many query tokens over F32 keys; bit-identical to the warp kernel).</summary>
+    public static readonly Knob<bool> IndexerScoresTiled =
+        Bool("numerics.indexerScoresTiled", true, KnobScope.Runtime, KnobDomain.Numerics, "Scores 8 or more query tokens against F32 indexer keys (the Qwen4 selection prefill) with a kernel that stages 32 keys and 8 tokens per block in shared memory; the values are the warp-per-score kernel's to the bit. =0 keeps the warp kernel.");
+
     /// <summary>Kill-switch for the register-resident RMSNorm + Q8_1 sidecar kernels (bit-identical to the shared-memory ones) used by LLM graph decode.</summary>
     public static readonly Knob<bool> NormFast =
         Bool("numerics.lmNormFast", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the fused RMSNorm and add-RMSNorm Q8_1 kernels of LLM decode in registers with two barriers instead of nine; outputs are bit-identical. =0 returns to the shared-memory tree.");
