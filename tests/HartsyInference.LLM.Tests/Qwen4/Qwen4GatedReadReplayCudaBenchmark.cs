@@ -81,7 +81,8 @@ public sealed class Qwen4GatedReadReplayCudaBenchmark(ITestOutputHelper output)
                     be.Linear(b[s], low, up[s], null);
                 }
             }
-            foreach ((string name, Action work) in new[] { ("HcGatedRead Q8_0", (Action)Read), ("HcGatedWrite", Write), ("dense GEMVs, same bytes", Dense) })
+            foreach ((string name, Action work) in new[] { ("HcGatedRead Q8_0", (Action)Read), ("HcGatedWrite", Write),
+                ("dense GEMVs, same bytes", Dense) })
             {
                 work();
                 be.Sync();

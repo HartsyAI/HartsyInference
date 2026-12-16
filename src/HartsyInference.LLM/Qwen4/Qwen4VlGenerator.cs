@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Sampling;
@@ -59,13 +60,17 @@ public sealed class Qwen4VlGenerator
     /// <param name="maxTokens">The most tokens to generate.</param>
     /// <param name="sampling">The sampler settings.</param>
     /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
-    /// <param name="tools">The tools the model may call, rendered into the prompt by the same encoder as text; the reply's calls come out of its parser as events.</param>
-    /// <param name="onEvent">Receives each reasoning and content delta as its token is decoded, from the reply parser the text route uses. The result holds the same texts whole.</param>
-    /// <param name="halted">Polled after each token's events; true ends the reply there, as a stop token would (a stop string matched in the content).</param>
+    /// <param name="tools">The tools the model may call, rendered into the prompt by the same encoder as text; the reply's calls come out
+    /// of its parser as events.</param>
+    /// <param name="onEvent">Receives each reasoning and content delta as its token is decoded, from the reply parser the text route
+    /// uses. The result holds the same texts whole.</param>
+    /// <param name="halted">Polled after each token's events; true ends the reply there, as a stop token would (a stop string matched in
+    /// the content).</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
     public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool? enableThinking, int? reasoningEffort, int maxTokens,
-        SamplingOptions sampling, out bool reasoningOpen, IReadOnlyList<ToolSpec>? tools = null, Action<ParsedEvent>? onEvent = null, Func<bool>? halted = null, CancellationToken cancel = default)
+        SamplingOptions sampling, out bool reasoningOpen, IReadOnlyList<ToolSpec>? tools = null, Action<ParsedEvent>? onEvent = null,
+            Func<bool>? halted = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(messages);
@@ -81,6 +86,11 @@ public sealed class Qwen4VlGenerator
         if (prompt.ImageSpans.Count != 1)
             throw new ArgumentException($"The conversation renders {prompt.ImageSpans.Count} images; the Qwen4 image path takes one.", nameof(messages));
         int[] positions = MRopePositions.Build(prompt.Ids, _layout.ImagePad, [features.Grid], out _);
+        int fitted = ReplyBudget.Fit(maxTokens, prompt.Ids.Length, _model.ContextWindow, _model.DeclaredContext);
+        if (fitted < maxTokens)
+            Logs.Info($"[Qwen4VlGenerator] max_tokens {maxTokens:N0} cut to {fitted:N0}: the {prompt.Ids.Length:N0}-token prompt and the reply "
+                + $"must fit {ReplyBudget.Describe(_model.ContextWindow, _model.DeclaredContext)}.");
+        maxTokens = fitted;
         reasoningOpen = prompt.InitialParserState.ReasoningOpen;
         Logs.Info($"[Qwen4VlGenerator] image grid {features.Grid.H}x{features.Grid.W} ({features.Tokens} tokens); prompt {prompt.Ids.Length} tokens; "
             + $"max new tokens {maxTokens}; reasoning open {prompt.InitialParserState.ReasoningOpen}.");
@@ -91,18 +101,24 @@ public sealed class Qwen4VlGenerator
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions, maxTokens);
         IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
-        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel, halted, started);
+        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent,
+            prompt.Ids.Length, cancel, halted, started);
     }
 
-    /// <summary>The decode loop of an image reply. Each generated token goes through <paramref name="parser"/>, so its reasoning and content deltas reach
-    /// <paramref name="onEvent"/> as they are decoded and the result holds the parser's whole reasoning and content: what a stream sent, joined, is the result.</summary>
+    /// <summary>The decode loop of an image reply. Each generated token goes through <paramref name="parser"/>, so its reasoning and
+    /// content deltas reach
+    /// <paramref name="onEvent"/> as they are decoded and the result holds the parser's whole reasoning and content: what a stream sent,
+    /// joined, is the result.</summary>
     /// <param name="firstLogits">The prefill's last-row logits.</param>
     /// <param name="step">Feeds one token back and returns the next row of logits.</param>
     /// <param name="promptTokens">The rows the prefill consumed, for the result.</param>
-    /// <param name="started">The <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/> the prefill began at; the result's prefill time runs from it to the
+    /// <param name="started">The <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/> the prefill began at; the result's prefill time
+    /// runs from it to the
     /// first sampled token. Null starts it at this call.</param>
-    internal static VisionGeneration DecodeReply(float[] firstLogits, Func<int, float[]> step, SamplerChain sampler, IReadOnlySet<int> stops, int maxTokens,
-        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null, long? started = null)
+    internal static VisionGeneration DecodeReply(float[] firstLogits, Func<int, float[]> step, SamplerChain sampler,
+        IReadOnlySet<int> stops, int maxTokens,
+        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null,
+            long? started = null)
     {
         long prefillStarted = started ?? System.Diagnostics.Stopwatch.GetTimestamp();
         bool haltedByCaller = false;

@@ -2498,6 +2498,94 @@
 ]
 },
 {
+"name": "a sharp key",
+"options": {
+"keyscale": "F# minor"
+},
+"replies": [
+"<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: C major\nlanguage: en\ntimesignature: '4'\n</think>",
+"language: en\n</think>",
+[
+12309,
+12313,
+12313,
+12306,
+12290
+]
+],
+"calls": [
+{
+"stage": "plan",
+"prefix": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\nA style\n\n# Lyric\n[Verse]\nla\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n",
+"seed": 77,
+"limit": 1024
+},
+{
+"stage": "plan",
+"prefix": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\nA style\n\n# Lyric\n[Verse]\nla\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: F# minor\n",
+"seed": 77,
+"limit": 1024
+},
+{
+"stage": "music",
+"prefix": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\nA style\n\n# Lyric\n[Verse]\nla\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: F# minor\nlanguage: en\n</think>\n\n",
+"seed": 78,
+"limit": 15000
+}
+],
+"plan": "<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: F# minor\nlanguage: en\n</think>",
+"duration": 120.0,
+"codes": [
+5,
+9,
+9,
+2
+]
+},
+{
+"name": "a plan without an end",
+"options": {},
+"replies": [
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+"<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: C major\nlanguage: en\ntimesignature: '4'\n</think>",
+[
+12309,
+12313,
+12313,
+12306,
+12290
+]
+],
+"calls": [
+{
+"stage": "plan",
+"prefix": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\nA style\n\n# Lyric\n[Verse]\nla\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n",
+"seed": 77,
+"limit": 1024
+},
+{
+"stage": "plan",
+"prefix": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\nA style\n\n# Lyric\n[Verse]\nla\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n",
+"seed": 1000080,
+"limit": 1024
+},
+{
+"stage": "music",
+"prefix": "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n# Caption\nA style\n\n# Lyric\n[Verse]\nla\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: C major\nlanguage: en\ntimesignature: '4'\n</think>\n\n",
+"seed": 78,
+"limit": 15000
+}
+],
+"plan": "<think>\nbpm: 90\ncaption: A song\nduration: 120\nkeyscale: C major\nlanguage: en\ntimesignature: '4'\n</think>",
+"duration": 120.0,
+"codes": [
+5,
+9,
+9,
+2
+]
+},
+{
 "name": "broken plans",
 "options": {},
 "replies": [

@@ -4,7 +4,8 @@ using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
 
-/// <summary>Stop strings over synthetic reply streams: the answer is cut before the first match, only the tail that could still become a stop string is held back,
+/// <summary>Stop strings over synthetic reply streams: the answer is cut before the first match, only the tail that could still become a
+/// stop string is held back,
 /// and the streamed deltas joined are the result.</summary>
 public sealed class StopSequenceGateTests
 {
@@ -106,7 +107,8 @@ public sealed class StopSequenceGateTests
         gate.Flush();
 
         Assert.False(gate.Matched);
-        Assert.Equal([ParsedEventKind.ReasoningDelta, ParsedEventKind.ContentDelta, ParsedEventKind.ContentDelta, ParsedEventKind.ToolCallBegin], events.Select(e => e.Kind));
+        Assert.Equal([ParsedEventKind.ReasoningDelta, ParsedEventKind.ContentDelta, ParsedEventKind.ContentDelta,
+            ParsedEventKind.ToolCallBegin], events.Select(e => e.Kind));
         Assert.Equal(["thinking STOP here", "answer ", "ST", "get_weather"], events.Select(e => e.Text));
         Assert.Equal("answer ST", gate.Text);
     }
