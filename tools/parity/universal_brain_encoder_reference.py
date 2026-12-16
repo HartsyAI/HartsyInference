@@ -121,8 +121,16 @@ def _load(package: str, name: str, path: Path) -> types.ModuleType:
     return module
 
 
-def main() -> None:
-    upstream, checkpoint, out = (Path(a) for a in sys.argv[1:4])
+class Upstream(tp.NamedTuple):
+    named: types.ModuleType
+    pos_embedding: types.ModuleType
+    patching: types.ModuleType
+    projections: types.ModuleType
+    titan: types.ModuleType
+    transformer: types.ModuleType
+
+
+def load_upstream(upstream: Path) -> Upstream:
     _install_stubs()
     _module("ubref")
     named = _load("ubref", "named", upstream / "named.py")
@@ -141,18 +149,14 @@ def main() -> None:
     titan = _load("ubref", "_titan", upstream / "_titan.py")
     transformer = sys.modules["ubref.transformer"]
 
-    weights = load_file(str(checkpoint))
-    torch.manual_seed(0)
+    return Upstream(named, pos_embedding, patching, projections, titan, transformer)
 
-    # --- inputs: 6 channels (one without a known position, one padding), 1650 samples ---
-    channels, samples = 6, 1650
-    x = (torch.randn(1, channels, samples) * 2.0).clamp(-20, 20)
-    x[0, 2, 300:400] = 0.0  # a zero patch inside a live channel stays a valid token
-    x[0, 5] = 0.0  # padding channel
-    positions = (torch.rand(1, channels, 3) - 0.5) * 0.18
-    positions[0, 3] = 0.0  # unknown position -> learned embedding
-    positions[0, 5] = INVALID_VALUE  # padding channel
 
+def encode(up: Upstream, weights: dict, x: torch.Tensor, positions: torch.Tensor) -> tuple:
+    """One window: x (1, channels, samples) and positions (1, channels, 3) through the upstream modules. Returns the stage dict, the output tokens, the encoder output, the valid mask and the patch count."""
+    named, pos_embedding, patching, projections = up.named, up.pos_embedding, up.patching, up.projections
+    titan, transformer = up.titan, up.transformer
+    channels, samples = x.shape[1], x.shape[2]
     # --- patchify (upstream NonOverlapping, applied as TokenizerModule.patchify does) ---
     pad = (-samples) % 100
     x_padded = torch.nn.functional.pad(x, (0, pad))
@@ -255,6 +259,25 @@ def main() -> None:
         "registers": encoded[:, -4:],
         "omega": theirs["omega"],
     }
+    return result, out_tokens, encoded, valid_flat, n_time
+
+
+def main() -> None:
+    upstream, checkpoint, out = (Path(a) for a in sys.argv[1:4])
+    up = load_upstream(upstream)
+    weights = load_file(str(checkpoint))
+    torch.manual_seed(0)
+
+    # --- inputs: 6 channels (one without a known position, one padding), 1650 samples ---
+    channels, samples = 6, 1650
+    x = (torch.randn(1, channels, samples) * 2.0).clamp(-20, 20)
+    x[0, 2, 300:400] = 0.0  # a zero patch inside a live channel stays a valid token
+    x[0, 5] = 0.0  # padding channel
+    positions = (torch.rand(1, channels, 3) - 0.5) * 0.18
+    positions[0, 3] = 0.0  # unknown position -> learned embedding
+    positions[0, 5] = INVALID_VALUE  # padding channel
+
+    result, out_tokens, encoded, valid_flat, n_time = encode(up, weights, x, positions)
     save_file({k: v.detach().contiguous().float() for k, v in result.items()}, str(out))
     print("tokens", tuple(out_tokens.shape), "registers", tuple(encoded[:, -4:].shape))
     print("n_time", n_time, "valid tokens", int(valid_flat.sum()))

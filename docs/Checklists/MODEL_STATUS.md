@@ -5,7 +5,7 @@ Load only the modality needed. Cross-cutting work: [ROADMAP](ROADMAP.md); numeri
 | Modality | Status + open work |
 |---|---|
 | **Image** (diffusion T2I) | [MODEL_STATUS_IMAGE.md](MODEL_STATUS_IMAGE.md) |
-| **Audio** (TTS / STT / codec / VC / music / separation) | [MODEL_STATUS_AUDIO.md](MODEL_STATUS_AUDIO.md) |
+| **Audio** (TTS / STT / codec / VC / music / separation / EEG signal encoder) | [MODEL_STATUS_AUDIO.md](MODEL_STATUS_AUDIO.md) |
 | **Video** (T2V / I2V) | [MODEL_STATUS_VIDEO.md](MODEL_STATUS_VIDEO.md) |
 | **World / interactive** | [MODEL_STATUS_WORLD.md](MODEL_STATUS_WORLD.md) |
 | **3D** (image → mesh) | [MODEL_STATUS_3D.md](MODEL_STATUS_3D.md) |

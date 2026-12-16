@@ -1,0 +1,68 @@
+using HartsyInference.Audio.Models.UniversalBrain;
+using HartsyInference.Audio.Tests.VoiceIsolator;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Numerics;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Checkpoints;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Audio.Tests.UniversalBrain;
+
+/// <summary>A real recording through the whole pipeline against MNE plus the upstream modules
+/// (<c>tools/parity/universal_brain_recording_reference.py</c>, run on PhysioNet motor-imagery <c>S001R01</c>: 64 channels, 160 Hz, 61 s).
+/// <c>UNIVERSAL_BRAIN_BASE</c> names <c>model.safetensors</c>; <c>UNIVERSAL_BRAIN_RECORDING_REFERENCE</c> names the reference file, with
+/// <c>eeg.npy</c> and <c>positions.npy</c> (from <c>universal_brain_edf_to_npy.py</c>) in its folder. Too large to keep in the repository.</summary>
+[Trait("Category", "Integration")]
+public sealed unsafe class UniversalBrainRecordingParityTests(ITestOutputHelper output)
+{
+    /// <summary>Measured on CPU (net10.0, float32, 2026-12-16): tokens at most 7.7e-6 (window 0) and 1.0e-5 (window 1), registers at most 6.2e-6.</summary>
+    [RealWeightsFact("UNIVERSAL_BRAIN_BASE", "UNIVERSAL_BRAIN_RECORDING_REFERENCE")]
+    public void ARealRecording_GivesTheTokensOfMnePlusTheUpstreamModules()
+    {
+        string referencePath = Environment.GetEnvironmentVariable("UNIVERSAL_BRAIN_RECORDING_REFERENCE")!;
+        string folder = Path.GetDirectoryName(referencePath)!;
+        double[] flat = NpyFile.ReadFloat64(File.ReadAllBytes(Path.Combine(folder, "eeg.npy")), out int[] shape);
+        double[] where = NpyFile.ReadFloat64(File.ReadAllBytes(Path.Combine(folder, "positions.npy")), out int[] positionShape);
+        Assert.Equal([64, 9760], shape);
+        Assert.Equal([64, 3], positionShape);
+        double[][] channels = [.. Enumerable.Range(0, shape[0]).Select(c => flat.AsSpan(c * shape[1], shape[1]).ToArray())];
+
+        using CheckpointSource weights = CheckpointSource.Open(Environment.GetEnvironmentVariable("UNIVERSAL_BRAIN_BASE")!, new CheckpointOpenOptions());
+        using CheckpointSource expected = CheckpointSource.Open(referencePath, new CheckpointOpenOptions());
+        using UniversalBrainEncoder encoder = new(UniversalBrainConfig.Base, weights.Weights);
+        UniversalBrainPipeline pipeline = new(encoder, UniversalBrainConfig.Base);
+
+        UniversalBrainEmbedding embedding = pipeline.Embed(new CpuBackend(), channels, 160, [.. where.Select(v => (float)v)]);
+
+        Assert.Equal(8, embedding.Windows);
+        Assert.Equal(16, embedding.Patches);
+        int windowTokens = embedding.Channels * embedding.Patches * embedding.Width;
+        for (int w = 0; w < 2; w++)
+        {
+            double tokens = MaxAbsDiff(embedding.Tokens.AsSpan(w * windowTokens, windowTokens), Read(expected.Weights, $"tokens{w}"));
+            double registers = MaxAbsDiff(embedding.RegisterTokens.AsSpan(w * 4 * 768, 4 * 768), Read(expected.Weights, $"registers{w}"));
+            output.WriteLine($"window {w}: tokens {tokens:E2}, registers {registers:E2}");
+            Assert.True(tokens < 2e-5, $"window {w} tokens differ by {tokens}");
+            Assert.True(registers < 2e-5, $"window {w} registers differ by {registers}");
+        }
+        Assert.All(embedding.Tokens, v => Assert.True(float.IsFinite(v)));
+    }
+
+    private static float[] Read(IReadOnlyDictionary<string, Tensor> tensors, string name)
+    {
+        Tensor t = tensors[name];
+        return new ReadOnlySpan<float>((void*)t.DataPointer, (int)t.ElementCount).ToArray();
+    }
+
+    private static double MaxAbsDiff(ReadOnlySpan<float> got, ReadOnlySpan<float> want)
+    {
+        Assert.Equal(want.Length, got.Length);
+        double worst = 0;
+        for (int i = 0; i < got.Length; i++)
+        {
+            worst = Math.Max(worst, Math.Abs(got[i] - want[i]));
+        }
+        return worst;
+    }
+}

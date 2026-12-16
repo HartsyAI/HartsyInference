@@ -22,7 +22,7 @@ internal static class UniversalBrainCatalog
         Id = BaseId, Modality = Modality.Signal,
         DisplayName = "Universal Brain base (EEG encoder; research use, CC-BY-NC-4.0 non-commercial, not a medical device)",
         Architecture = "per-patch conv CNN, Fourier channel-position and time embeddings, 12 bidirectional pre-norm RMSNorm/SwiGLU blocks, 4 register tokens",
-        Status = ModelStatus.ValidationPending, CliDrivable = true, HuggingFaceRepo = Repo,
+        Status = ModelStatus.ValidationPending, CliDrivable = true, LoadsFromFolder = true, HuggingFaceRepo = Repo,
         Assets =
         [
             new() { Repo = Repo, RepoPath = "model.safetensors", Revision = Revision, TargetSubdir = Folder, Role = "transformer",

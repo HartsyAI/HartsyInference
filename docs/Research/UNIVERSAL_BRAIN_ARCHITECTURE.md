@@ -1,0 +1,54 @@
+# Universal Brain (Meta FAIR): EEG encoder
+
+A research encoder: it turns a brain recording into tokens. It is **not a medical device** and its output is not a diagnosis, a
+measurement of a person, or advice. The weights are **CC-BY-NC-4.0 (non-commercial)**; running them locally for research is fine, hosting
+them on hartsy.ai or any paid service is not covered.
+
+## Pins
+
+| What | Value |
+|---|---|
+| Weights | `facebook/universal-brain-base` @ `dacd78fe5461a94a094c3fbba84858eff74de3a7`, `model.safetensors` (521,567,528 bytes, F32, sha256 `43ff00ec…ad83`) and `config.json` (sha256 `e60b67f7…21b8fb`) |
+| Code | `facebookresearch/universal-brain` @ `8bb91c7d`; the encoder modules come from the neuroai monorepo `48fad9f85bcaa8b83b753b1a9a8be2677099e33f` and torchtitan v0.2.2 |
+| Licence | CC-BY-NC-4.0 |
+| Catalog row | `universal-brain-base` (`Modality.Signal`, folder `Signal/universal-brain-base`) |
+
+## What runs
+
+One window of `C` channels at 200 Hz (padded with zeros to a multiple of 100 samples) becomes one 768-wide token per channel and 100-sample
+patch (0.5 s), plus four register tokens:
+
+1. **Patch CNN** (`Models/UniversalBrain/UniversalBrainPatchCnn`): four `Conv1d` (kernels 9, 7, 3, 3, strides 5, 4, 2, 2, 128 channels) each with
+   `GroupNorm(8)` and exact GELU, flattened (256) to a linear layer of width 768.
+2. **Channel position**: a Fourier embedding of the channel's `[x, y, z]` (MNI305 metres, coordinate scale 5, 128 frequencies from the checkpoint,
+   `[sin, cos]` per coordinate, three coordinates = 768). All-zero coordinates take the learned unknown-position vector; all `-0.1` marks a padding
+   channel, which makes no tokens.
+3. **Time**: `[sin, cos]` of the token's centre second (`k / 2 + 0.2475`) over 384 frequencies from the checkpoint, then the modality vector.
+4. **Encoder**: tokens in channel-major order, four register tokens appended, 12 bidirectional pre-norm blocks (RMSNorm 1e-5, 12 heads of 64,
+   no biases, SwiGLU hidden 2048, no position code) and a final RMSNorm. Only valid tokens attend; a window of all zeros has no valid tokens.
+
+The released preprocessing runs first, over the whole recording (`Audio/Dsp/Filtering/RecordingFilter`, MNE-parity): notch at 50 and 60 Hz and
+their harmonics, 0.1 to 75 Hz band-pass (zero-phase FIR, so a recording must be longer than about 33 s), resample to 200 Hz, robust scaling
+(median, inter-quartile range). Windows are then cut (8 s by default, as in pretraining; the time embedding is relative to the window) and clamped
+to ±20.
+
+## Surfaces
+
+- Library: `engine.Signals.EmbedAsync(spec, new SignalEmbedRequest { SampleRateHz, Channels, Positions, ... })`.
+- CLI: `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy -m universal-brain-base` (a `.npy` of channels x samples in volts; writes
+  `eeg-0001.npy` with the tokens `[windows, channels, patches, 768]` and `eeg-0001.registers.npy`).
+- API: `POST /v1/native/signal/embed`; tokens come back as base64 float32 with their shapes.
+
+## Scope: what is not built
+
+- Only **EEG**. MEG, iEEG, fMRI and fNIRS are refused by name (`NotSupportedException`, API 400) with the reason: their tokenizers have other input
+  layers, extractors and position conventions that were not ported.
+- No file readers (EDF, FIF, MNE objects, CIFTI): the input is an array. `tools/parity/universal_brain_edf_to_npy.py` shows one way to get it.
+- No electrode-name to position table: the caller supplies positions (or none, and every channel takes the unknown-position embedding).
+- Upstream's flash varlen attention on CUDA runs in BF16; this port runs F32, so it was compared with upstream's CPU (SDPA) branch only.
+- Float16 cache storage and MNE's IIR and annotation paths are not reproduced.
+
+## Evidence
+
+See `PARITY_VERIFICATION.md` (Universal Brain rows): the filters against MNE 1.13.2, every encoder stage against the upstream modules, and a real 61 s
+recording through the whole pipeline against MNE plus the upstream modules.
