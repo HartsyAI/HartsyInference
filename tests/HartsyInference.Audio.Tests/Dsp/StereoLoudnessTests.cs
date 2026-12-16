@@ -3,7 +3,7 @@ using Xunit;
 
 namespace HartsyInference.Audio.Tests.Dsp;
 
-/// <summary>The stereo loudness at 48 kHz and the soft clipper. Their agreement with a reference is checked on a whole song's level in AceFlashDecoderTests.</summary>
+/// <summary>The stereo loudness at 48 kHz and the soft clipper. AceFlashDecoderTests checks both against a reference master.</summary>
 public sealed class StereoLoudnessTests
 {
     /// <summary>ITU-R BS.1770: a 997 Hz sine at full scale in one front channel reads -3.01 LKFS.</summary>
@@ -37,5 +37,25 @@ public sealed class StereoLoudnessTests
         Assert.Throws<ArgumentOutOfRangeException>(() => OversampledSoftClip.Apply(quiet, 1f, 0.0, -0.01));
     }
 
-    private static float[] Sine(double level) => [.. Enumerable.Range(0, 96_000).Select(i => (float)(level * Math.Sin(2 * Math.PI * 997 * i / 48_000)))];
+    /// <summary>The clipper works in blocks; a signal that ends just after one, or starts a new one anywhere, must not show it.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(69)]
+    [InlineData(1000)]
+    public void TheSoftClip_GivesTheSameSamplesWhereverItsBlocksFall(int extra)
+    {
+        Random random = new(3);
+        float[] whole = new float[OversampledSoftClip.BlockSamples + extra];
+        for (int i = 0; i < whole.Length; i++) whole[i] = (float)(random.NextDouble() * 2 - 1);
+        const int offset = 5000;
+        float[] moved = [.. whole[offset..]];
+        OversampledSoftClip.Apply(whole, 1.5f, -2.0, -0.01);
+        OversampledSoftClip.Apply(moved, 1.5f, -2.0, -0.01);
+        // The first samples of the shorter signal lack their neighbours; everything after the filters' reach is the same.
+        Assert.Equal(whole[(offset + 70)..], moved[70..]);
+    }
+
+    private static float[] Sine(double level) =>
+        [.. Enumerable.Range(0, 96_000).Select(i => (float)(level * Math.Sin(2 * Math.PI * 997 * i / 48_000)))];
 }

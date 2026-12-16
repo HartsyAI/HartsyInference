@@ -3,7 +3,8 @@ using HartsyInference.Audio.Dsp.Loudness;
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The listening level of ACE Music V1 Flash: one gain for the whole song to -16 LUFS, then a soft knee at -2 dB.</summary>
-/// <remarks>Follows <c>acemusic/audio_output.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
+/// <remarks>Follows <c>acemusic/audio_output.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit
+/// 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 public static class AceFlashMaster
 {
     private const double TargetLufs = -16.0, KneeDb = -2.0, CeilingDb = -0.01;

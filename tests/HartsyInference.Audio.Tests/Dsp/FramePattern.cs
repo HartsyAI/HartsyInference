@@ -1,7 +1,8 @@
 namespace HartsyInference.Audio.Tests.Dsp;
 
-/// <summary>Finds what a frame-based audio decoder adds at its own frame rate: a waveform that repeats every frame, which is heard as a buzz or static under the music. The level is the RMS
-/// of the median frame, in dB against the RMS of the whole signal; the same measure at a period that is not the decoder's says what the music alone gives.</summary>
+/// <summary>Finds what a frame-based audio decoder adds at its own frame rate: a waveform that repeats every frame. The level is the RMS of
+/// the median frame, in dB against the RMS of the whole signal; the same measure at a period that is not the decoder's says what the music
+/// alone gives.</summary>
 internal static class FramePattern
 {
     /// <param name="samples">One channel.</param>
@@ -17,7 +18,8 @@ internal static class FramePattern
             signal[0] = 0;
         }
         int frames = signal.Length / period;
-        if (frames < 8) throw new ArgumentException($"A pattern needs at least 8 frames of {period} samples; got {samples.Length} samples.", nameof(samples));
+        if (frames < 8)
+            throw new ArgumentException($"A pattern needs at least 8 frames of {period} samples; got {samples.Length} samples.", nameof(samples));
         double[] column = new double[frames];
         double pattern = 0, energy = 0;
         for (int at = 0; at < period; at++)

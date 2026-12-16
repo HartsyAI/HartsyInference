@@ -11,24 +11,33 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Audio.Tests.AceFlash;
 
-/// <summary>A tiny random ACE Music V1 Flash audio decoder and the listening level against upstream (<c>tests/python-reference/dump_ace_flash_decoder_tiny.py</c>).</summary>
+/// <summary>A tiny random ACE Music V1 Flash audio decoder and the listening level against upstream
+/// (<c>tests/python-reference/dump_ace_flash_decoder_tiny.py</c>).</summary>
 public sealed class AceFlashDecoderTests(ITestOutputHelper output)
 {
-    private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "AceFlash", name);
+    private static CheckpointSource Open(string name) =>
+        CheckpointSource.Open(Path.Combine(AppContext.BaseDirectory, "Fixtures", "AceFlash", name), new CheckpointOpenOptions());
 
-    [Fact]
-    public void Decoder_OnCpu_MatchesUpstream()
+    private static CheckpointSource Expected() => Open("ace_flash_decoder_tiny_expected.safetensors");
+
+    /// <summary>Several chunks, less than one, and exactly one.</summary>
+    [Theory]
+    [InlineData(23, "pcm")]
+    [InlineData(1, "pcm_1")]
+    [InlineData(12, "pcm_12")]
+    public void Decoder_OnCpu_MatchesUpstream(int frames, string name)
     {
         using CpuBackend cpu = new();
-        Check(cpu, 5e-5);
+        Check(cpu, 5e-5, frames, name);
     }
 
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
-    public void Decoder_OnCudaWithExactProducts_MatchesUpstream()
+    public void Decoder_OnCuda_MatchesUpstream()
     {
         using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        // Without the scope cuDNN's 3x3 convolutions round to TF32, as upstream's do on CUDA: 5.9e-3 on these random weights, 9e-4 on the released ones.
+        // CUDA rounds its products to TF32 by default, which random weights amplify; exact products show that nothing else differs.
+        Check(cuda, 1e-2);
         using ExactGemmScope exact = new(cuda);
         Check(cuda, 5e-5);
     }
@@ -41,12 +50,58 @@ public sealed class AceFlashDecoderTests(ITestOutputHelper output)
         Check(vulkan, 5e-5);
     }
 
+    /// <summary>The ComfyUI file holds the same weights under another prefix, channels first.</summary>
+    [Fact]
+    public void TheComfyLayout_GivesTheSameSamples()
+    {
+        using CpuBackend cpu = new();
+        using CheckpointSource weights = Open("ace_flash_decoder_tiny.safetensors"), expected = Expected();
+        Dictionary<string, Tensor> comfy = weights.Weights.ToDictionary(w => "vae." + w.Key, w => ChannelsFirst(w.Key, w.Value));
+        try
+        {
+            using AceFlashDecoder release = AceFlashDecoder.Load(weights.Weights, 12, 4), other = AceFlashDecoder.Load(comfy, 12, 4);
+            using Tensor latents = Latents(expected.Weights["latents"], 2);
+            (float[] left, float[] right) = release.Decode(cpu, latents);
+            (float[] otherLeft, float[] otherRight) = other.Decode(cpu, latents);
+            Assert.Equal(left, otherLeft);
+            Assert.Equal(right, otherRight);
+        }
+        finally
+        {
+            foreach (Tensor tensor in comfy.Values) tensor.Dispose();
+        }
+    }
+
+    /// <summary>Without its projection a block whose channels do not change would still run, and give wrong audio.</summary>
+    [Theory]
+    [InlineData("decoder_stream.2.projection.weight")]
+    [InlineData("pre_split_block.conv1.bias")]
+    [InlineData("bottleneck_block.act2.inverse_beta")]
+    [InlineData("output_conv.weight")]
+    public void ACheckpointThatMissesATensor_IsRefused(string name)
+    {
+        using CheckpointSource weights = Open("ace_flash_decoder_tiny.safetensors");
+        Dictionary<string, Tensor> some = weights.Weights.Where(w => w.Key != name).ToDictionary();
+        Assert.Contains(name, Assert.Throws<InvalidDataException>(() => AceFlashDecoder.Load(some)).Message);
+    }
+
+    [Fact]
+    public void LatentsItCannotDecode_AreRefused()
+    {
+        using CpuBackend cpu = new();
+        using CheckpointSource weights = Open("ace_flash_decoder_tiny.safetensors");
+        using AceFlashDecoder decoder = AceFlashDecoder.Load(weights.Weights);
+        using Tensor half = new(new TensorShape(1, 2, 128), DType.BF16), narrow = new(new TensorShape(1, 2, 64), DType.F32);
+        Assert.Throws<NotSupportedException>(() => decoder.Decode(cpu, half));
+        Assert.Throws<ArgumentException>(() => decoder.Decode(cpu, narrow));
+    }
+
     [Theory]
     [InlineData(1, "mastered")]
     [InlineData(3, "clipped")]
     public void ListeningLevel_IsUpstreams(int louder, string expectedName)
     {
-        using CheckpointSource expected = CheckpointSource.Open(Fixture("ace_flash_decoder_tiny_expected.safetensors"), new CheckpointOpenOptions());
+        using CheckpointSource expected = Expected();
         double want = expected.Weights["gain"].AsReadOnlySpan<double>()[0];
         int length = 48000 * 5 + 777;
         float[] left = new float[length], right = new float[length];
@@ -64,7 +119,10 @@ public sealed class AceFlashDecoderTests(ITestOutputHelper output)
         ReadOnlySpan<float> samples = expected.Weights[expectedName].AsReadOnlySpan<float>();
         double worst = 0;
         for (int i = 0; i < samples.Length / 2; i++)
-            worst = Math.Max(worst, Math.Max(Math.Abs(samples[2 * i] - left[70 * i]), Math.Abs(samples[2 * i + 1] - right[70 * i])));
+        {
+            double error = Math.Max(Math.Abs(samples[2 * i] - left[70 * i]), Math.Abs(samples[2 * i + 1] - right[70 * i]));
+            worst = Math.Max(worst, error);
+        }
         output.WriteLine($"largest difference {worst:E2}");
         Assert.True(worst < 2e-6, $"largest difference {worst:E2}");
     }
@@ -78,24 +136,53 @@ public sealed class AceFlashDecoderTests(ITestOutputHelper output)
         Assert.All(left, v => Assert.Equal(0f, v));
     }
 
-    private void Check(IBackend backend, double bound)
+    private static Tensor Latents(Tensor rows, int frames)
     {
-        using CheckpointSource weights = CheckpointSource.Open(Fixture("ace_flash_decoder_tiny.safetensors"), new CheckpointOpenOptions());
-        using CheckpointSource expected = CheckpointSource.Open(Fixture("ace_flash_decoder_tiny_expected.safetensors"), new CheckpointOpenOptions());
+        Tensor latents = new(new TensorShape(1, frames, rows.Shape[1]), DType.F32);
+        rows.AsReadOnlySpan<float>()[..latents.AsSpan<float>().Length].CopyTo(latents.AsSpan<float>());
+        return latents;
+    }
+
+    /// <summary>The release keeps convolutions as <c>[out, rows, columns, in]</c>; the ComfyUI file as PyTorch does.</summary>
+    private static Tensor ChannelsFirst(string name, Tensor source)
+    {
+        TensorShape shape = source.Shape;
+        if (shape.Rank == 2 && name.EndsWith("weight", StringComparison.Ordinal))
+            shape = name.StartsWith("bottleneck", StringComparison.Ordinal) ? new(shape[0], shape[1], 1) : new(shape[0], shape[1], 1, 1);
+        bool convolution = source.Shape.Rank == 4, transposed = name.Contains("transposed", StringComparison.Ordinal);
+        if (convolution) shape = transposed ? new(shape[3], shape[0], shape[1], shape[2]) : new(shape[0], shape[3], shape[1], shape[2]);
+        Tensor result = new(shape, DType.F32);
+        ReadOnlySpan<float> from = source.AsReadOnlySpan<float>();
+        Span<float> to = result.AsSpan<float>();
+        if (!convolution)
+        {
+            from.CopyTo(to);
+            return result;
+        }
+        int outer = (int)source.Shape[0], taps = (int)(source.Shape[1] * source.Shape[2]), inner = (int)source.Shape[3];
+        for (int i = 0; i < from.Length; i++)
+        {
+            int channel = i % inner, tap = i / inner % taps, o = i / inner / taps;
+            to[(transposed ? channel * outer + o : o * inner + channel) * taps + tap] = from[i];
+        }
+        return result;
+    }
+
+    private void Check(IBackend backend, double bound, int frames = 23, string name = "pcm")
+    {
+        using CheckpointSource weights = Open("ace_flash_decoder_tiny.safetensors"), expected = Expected();
         using AceFlashDecoder decoder = AceFlashDecoder.Load(weights.Weights, 12, 4);
-        Tensor rows = expected.Weights["latents"];
-        using Tensor latents = new(new TensorShape(1, rows.Shape[0], rows.Shape[1]), DType.F32);
-        rows.AsReadOnlySpan<float>().CopyTo(latents.AsSpan<float>());
+        using Tensor latents = Latents(expected.Weights["latents"], frames);
         (float[] left, float[] right) = decoder.Decode(backend, latents);
-        Assert.Equal(rows.Shape[0] * AceFlashDecoder.SamplesPerFrame, left.Length);
-        ReadOnlySpan<float> pcm = expected.Weights["pcm"].AsReadOnlySpan<float>();
+        Assert.Equal(frames * AceFlashDecoder.SamplesPerFrame, left.Length);
+        ReadOnlySpan<float> pcm = expected.Weights[name].AsReadOnlySpan<float>();
         double error = 0, energy = 0;
         for (int i = 0; i < pcm.Length / 2; i++)
         {
             error += Math.Pow(pcm[2 * i] - left[7 * i], 2) + Math.Pow(pcm[2 * i + 1] - right[7 * i], 2);
             energy += Math.Pow(pcm[2 * i], 2) + Math.Pow(pcm[2 * i + 1], 2);
         }
-        string report = $"relRMS {Math.Sqrt(error / energy):E2}";
+        string report = $"{frames} frames: relRMS {Math.Sqrt(error / energy):E2}";
         output.WriteLine(report);
         Assert.True(Math.Sqrt(error / energy) < bound, report);
     }

@@ -54,6 +54,15 @@ public sealed class SubpixelConvTranspose2dTests
         Assert.Throws<NotSupportedException>(() => new SubpixelConvTranspose2d(weight, null, 2, 2, 0, 0));
     }
 
+    [Fact]
+    public void RefusesAnInputThatIsNotF32()
+    {
+        using CpuBackend cpu = new();
+        using Tensor weight = new(new TensorShape(2, 3, 2, 2), DType.F32), input = new(new TensorShape(1, 2, 2, 2), DType.BF16);
+        using SubpixelConvTranspose2d layer = new(weight, null, 2, 2, 0, 0);
+        Assert.Throws<NotSupportedException>(() => layer.Forward(cpu, input));
+    }
+
     private static readonly Case[] DeviceCases =
     [
         new(16, 8, 7, 9, 4, 4, 2, 2, 1, 1, true),
@@ -61,7 +70,8 @@ public sealed class SubpixelConvTranspose2dTests
         new(6, 4, 5, 3, 3, 6, 1, 4, 1, 1, false),
     ];
 
-    private readonly record struct Case(int Inner, int Outer, int Rows, int Columns, int KernelH, int KernelW, int StrideH, int StrideW, int PadH, int PadW, bool Bias);
+    private readonly record struct Case(
+        int Inner, int Outer, int Rows, int Columns, int KernelH, int KernelW, int StrideH, int StrideW, int PadH, int PadW, bool Bias);
 
     private static void Check(IBackend backend, Case c, double bound)
     {

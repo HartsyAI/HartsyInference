@@ -11,7 +11,8 @@ public sealed class FramePatternTests
         // The median of n frames of noise keeps about 1.6/n of its power, so 6,000 frames put the floor near -36 dB.
         const int period = 480, frames = 6000;
         Random random = new(5);
-        float[] frame = [.. Enumerable.Range(0, period).Select(_ => (float)(random.NextDouble() - 0.5))], music = new float[period * frames], both = new float[period * frames];
+        float[] frame = [.. Enumerable.Range(0, period).Select(_ => (float)(random.NextDouble() - 0.5))];
+        float[] music = new float[period * frames], both = new float[period * frames];
         for (int i = 0; i < music.Length; i++)
         {
             music[i] = (float)(random.NextDouble() - 0.5);

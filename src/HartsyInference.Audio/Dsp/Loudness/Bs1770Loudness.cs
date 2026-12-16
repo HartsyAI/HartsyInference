@@ -42,8 +42,9 @@ public static class Bs1770Loudness
         return Loudness(double.IsNaN(gated) ? 0.0 : gated);
     }
 
-    /// <summary>The integrated loudness of a stereo signal at 48 kHz in LUFS, with the filter table the standard prints for that rate and blocks on exact 100 ms steps. Shorter audio
-    /// counts as one block padded with silence; negative infinity when every block is gated out.</summary>
+    /// <summary>The integrated loudness of a stereo signal at 48 kHz in LUFS, with the filter table the standard prints for that rate and
+    /// blocks on exact 100 ms steps. Audio shorter than a block counts as one block padded with silence; negative infinity when every
+    /// block is gated out.</summary>
     /// <remarks>It filters as it goes, so a song of ten minutes needs no copy of itself.</remarks>
     /// <exception cref="InvalidOperationException">A sample is not finite.</exception>
     public static double IntegratedStereo48k(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
