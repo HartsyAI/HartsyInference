@@ -1,5 +1,5 @@
 """Upstream's ACE Music V1 Flash flow stage on the released weights, for the song dump_ace_flash_lm_real.py wrote: the two text encodings, one model call in BF16 and in F32, the
-solved latents, and what it took. For AceFlashFlowRealTests; the output is not committed.
+solved latents, a longer song in windows, and what it took. For AceFlashFlowRealTests; the output is not committed.
 
 Usage: python -I dump_ace_flash_flow_real.py <ACE-Music-V1-Flash checkout> <folder holding loguru.py, or -> <release>/dit <folder with song.json, also the output>
 Reference: github.com/ACE-Music/ACE-Music-V1-Flash @ 009c3c6b22ec88ce1309a5f461a0ed292bb120a1, weights ACE-Music/ACE-Music-V1-Flash @ 24af681c6be59f85cca8213a898de2e0b854ea04.
@@ -41,6 +41,14 @@ runtime.generate(song["codes"], request, torch.zeros(0, 128), seed=SEED, full_co
 print("second run", round(time.perf_counter() - started, 2), "s")
 (prompt, lyric), _ = runtime._conditions(request)
 out.update(latents=latents, prompt=prompt.float(), lyric=lyric.float())
+# The tokens again and again to 1,481 frames: three windows of 768 that share 256, 16 of them rendered again. The last has 457 frames.
+long, windows = (song["codes"] * 8)[:1481], torch.zeros(0, 128, device="cuda")
+assert len(long) == 1481
+while len(windows) < len(long):
+    start = max(0, len(windows) - 256)
+    part, _ = runtime.generate(long[start:start + dit.WINDOW_FRAMES], request, windows[start:], seed=SEED, redo=min(16, len(windows) - start))
+    windows = torch.cat((windows[:start], part))
+out.update(latents_windows=windows, codes_windows=torch.tensor(long, dtype=torch.int32))
 texts = format_condition(Condition(**request))
 ids = [runtime.tokenizer(t, add_special_tokens=False, truncation=True, max_length=n).input_ids for t, n in zip(texts, (512, 2048))]
 (folder / "condition.json").write_text(json.dumps(dict(prompt=texts[0], lyric=texts[1], prompt_ids=ids[0], lyric_ids=ids[1])), encoding="utf-8")

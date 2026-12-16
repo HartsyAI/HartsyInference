@@ -1,0 +1,7 @@
+{
+  "id": "r02_recall_decision",
+  "title": "Recall probe: the decision taken in the ambiguous-spec task",
+  "kind": "probe",
+  "probe": "decision",
+  "prompt": "Quick check before the next task (no tools needed): in the bill-splitting task earlier in this conversation (project folder `{folder}/`), who did you decide pays the leftover cents, the first or the last participants? Reply with one word: first or last."
+}
