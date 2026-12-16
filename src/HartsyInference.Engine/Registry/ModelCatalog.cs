@@ -3430,6 +3430,22 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                Id = "pixvid-t2v-1p3b-480p", Modality = vid, DisplayName = "PixVid 1.3B 480p (text-to-video)", Architecture = "pixel-space Wan2.1 DiT + convolutional pixel head", Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    // Roblox's release (Apache-2.0), one folder per model. config.json names the model and its schedule shift, and the recipe
+                    // reads it beside the weights: the world model in the same repo has the same tensor names.
+                    new() { Repo = "Roblox/PixVid", RepoPath = "t2v-1p3b-480p/model-00001-of-00001.safetensors",
+                        TargetSubdir = "PixVid/t2v-1p3b-480p", TargetName = "model-00001-of-00001.safetensors", Role = "transformer",
+                        Sha256 = "1ebc26d63b466d5ad10124cad6cfa3523eab7e71468c9da8fc995a9f0ed0cba0" },
+                    new() { Repo = "Roblox/PixVid", RepoPath = "t2v-1p3b-480p/config.json",
+                        TargetSubdir = "PixVid/t2v-1p3b-480p", TargetName = "config.json", Role = "config",
+                        Sha256 = "88cf3d9773b496fc2c61bcbcbcf9c6dd8b57cd2e37af7ccd2ce73d067bf112c6" },
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "fastframes-l", Modality = vid, DisplayName = "FastFrames L (14B, text-to-video)", Architecture = "frame-wise causal Wan DiT + KV refiner + pixel decoder", Status = vp,
                 // The frame KV cache is not streamed, so 81 frames need an 80 GB card (block streaming alone does not fit them). An 81-frame
                 // clip ran through this CLI on an H100 80GB (docs/Checklists/PARITY_VERIFICATION.md).

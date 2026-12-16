@@ -101,6 +101,8 @@ public static class SamplingCapabilities
         ["wan-21-14b"] = SolverOwned,
         // FastFrames runs its own released schedule; no sampler or scheduler is selectable.
         ["fastframes"] = SolverOwned,
+        // PixVid steps Euler on velocities floored at the release's sigma_min, which a higher-order solver would misread.
+        ["pixvid"] = SolverOwned,
         ["wan-vace"] = SolverOwned,
         ["wan-s2v"] = SolverOwned,
         ["bernini-r"] = SolverOwned,

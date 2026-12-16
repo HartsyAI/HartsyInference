@@ -51,11 +51,14 @@ public sealed record ConvPixelHeadWeights(Tensor BottleneckWeight, Tensor? Bottl
 public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 {
     private const int FrameAxis = 2;
+    // What a backend holds beside the tensors of a step, fitted to the measurements in FramesPerChunk: a second copy of each, and a constant.
+    private const int WorkspaceFactor = 2;
+    private const long WorkspaceFixedBytes = 1280L << 20;
     private readonly int _inputDim;
     private readonly CausalConv3d _bottleneck;
     private readonly List<UpBlock> _blocks = [];
     private readonly CausalConv3d _output;
-    private readonly int _framesPerChunk;
+    private int _framesPerChunk;
     private int _disposed;
 
     /// <summary>Validates the weight shapes against <paramref name="inputDim"/> and builds the head, with its own F32 copies of the weights.</summary>
@@ -111,15 +114,40 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     /// <para>The last up block sets the memory: its convolution holds its input, a padded copy of it and its output at full size, and a
     /// backend adds its own copies and workspace. For 21 frames of 480x832 with the 1.3B model's widths, CUDA used 2.9 GiB above the weights
     /// with 1 frame a chunk, 4.5 GiB with 3 and 5.4 GiB with 6 (RTX 3060, F32). The whole clip at once was not measured; those three
-    /// tensors alone are 10.4 GiB.</para></summary>
+    /// tensors alone are 10.4 GiB. <see cref="ChunkFramesFor"/> picks a size from the free memory. Do not change it during a forward.</para></summary>
     public int FramesPerChunk
     {
         get => _framesPerChunk;
-        init
+        set
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
             _framesPerChunk = value;
         }
+    }
+
+    /// <summary>The device memory one chunk of <paramref name="frames"/> frames needs above the weights, for a token grid of
+    /// <paramref name="gridHeight"/> x <paramref name="gridWidth"/>: the largest up block's convolution (its input, the copy padded with two frames
+    /// of history, its output), with the backend's share. An upper estimate: it is 3.0, 4.9 and 7.7 GiB where 2.9, 4.5 and 5.4 GiB were measured.</summary>
+    public long WorkspaceBytes(int gridHeight, int gridWidth, int frames)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frames);
+        long largest = 0, pixels = (long)gridHeight * gridWidth;
+        foreach (UpBlock block in _blocks)
+        {
+            pixels *= 4;
+            long padded = block.Weight.Shape[1] * (2L * frames + 2), output = (long)block.Conv.OutChannels * frames;
+            largest = Math.Max(largest, (padded + output) * pixels * sizeof(float));
+        }
+        return WorkspaceFactor * largest + WorkspaceFixedBytes;
+    }
+
+    /// <summary>The largest <see cref="FramesPerChunk"/> whose <see cref="WorkspaceBytes"/> is inside <paramref name="budgetBytes"/>, at least 1;
+    /// 0 when the whole clip of <paramref name="frames"/> frames fits at once.</summary>
+    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes)
+    {
+        long history = WorkspaceBytes(gridHeight, gridWidth, 0);
+        int chunk = ChunkPlanner.FramesThatFit(budgetBytes, WorkspaceBytes(gridHeight, gridWidth, 1) - history, frames, history);
+        return chunk == frames && WorkspaceBytes(gridHeight, gridWidth, frames) <= budgetBytes ? 0 : chunk;
     }
 
     /// <inheritdoc/>
@@ -129,6 +157,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     public Tensor Forward(IBackend backend, Tensor hidden, Tensor timestepEmbedding, (int T, int H, int W) grid)
     {
         Validate(backend, hidden, timestepEmbedding, grid);
+        using StageProfiler.Scope _ = StageProfiler.Begin(backend, "pixelHead", "forward");
         if (_framesPerChunk == 0 || grid.T <= _framesPerChunk)
             return Render(backend, hidden, timestepEmbedding, grid, 0, grid.T, null);
 

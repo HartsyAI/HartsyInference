@@ -144,17 +144,44 @@ def smooth_frames(rng, frames, height, width):
     return torch.nn.functional.interpolate(coarse, size=(frames, height, width), mode="trilinear").permute(0, 2, 1, 3, 4)
 
 
-def real(weights: Path, out: Path) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    rng = torch.Generator().manual_seed(20261216)
+def load_released(weights: Path):
+    """The released 1.3B model in its stored dtypes, and those dtypes by name."""
     with torch.device("meta"):
         model = model_3d_pixel_wan2p1(RELEASED).to(dtype=torch.bfloat16)
     stored = released_dtypes(RELEASED)
     # assign keeps one copy of the weights; upstream's loader copies them into an allocated model, with the same values and dtypes.
     model.load_state_dict(load_state_dict(str(weights)), strict=True, assign=True)
     assert {k: v.dtype for k, v in model.state_dict().items()} == stored
-    model.eval().requires_grad_(False)
+    return model.eval().requires_grad_(False), stored
 
+
+def set_dtype(model, stored, dtype):
+    """Runs the model in dtype: the shared modules are cast now, each block around its own forward. Returns the hooks to remove."""
+    for name, child in model.named_children():
+        if name != "block_list":
+            cast(child, f"{name}.", stored, dtype)
+    hooks = []
+    for i, blk in enumerate(model.block_list):
+        at = f"block_list.{i}."
+        hooks.append(blk.register_forward_pre_hook(lambda m, x, at=at: cast(m, at, stored, dtype)))
+        hooks.append(blk.register_forward_hook(lambda m, x, o, at=at: cast(m, at, stored, torch.bfloat16)))
+    return hooks
+
+
+def encode_context(model, stored, text, dtype):
+    """Upstream's encode_context, one block at a time in dtype."""
+    projected, context = model.w_text(text), []
+    for i, blk in enumerate(model.block_list):
+        cast(blk.cross_attn, f"block_list.{i}.cross_attn.", stored, dtype)
+        context.append(blk.cross_attn.project_context(projected))
+        cast(blk, f"block_list.{i}.", stored, torch.bfloat16)
+    return context
+
+
+def real(weights: Path, out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    rng = torch.Generator().manual_seed(20261216)
+    model, stored = load_released(weights)
     frames, height, width = 3, 96, 128
     clean = smooth_frames(rng, frames, height, width)
     noise = torch.randn(1, frames, 3, height, width, generator=rng)
@@ -164,18 +191,8 @@ def real(weights: Path, out: Path) -> None:
 
     with torch.no_grad():
         for dtype, prefix in ((torch.float32, "f32"), (torch.bfloat16, "bf16")):
-            for name, child in model.named_children():
-                if name != "block_list":
-                    cast(child, f"{name}.", stored, dtype)
-            widen = []
-            projected, context = model.w_text(text), []
-            for i, blk in enumerate(model.block_list):
-                prefix_i = f"block_list.{i}."
-                cast(blk.cross_attn, prefix_i + "cross_attn.", stored, dtype)
-                context.append(blk.cross_attn.project_context(projected))
-                cast(blk, prefix_i, stored, torch.bfloat16)
-                widen.append(blk.register_forward_pre_hook(lambda m, x, at=prefix_i: cast(m, at, stored, dtype)))
-                widen.append(blk.register_forward_hook(lambda m, x, o, at=prefix_i: cast(m, at, stored, torch.bfloat16)))
+            widen = set_dtype(model, stored, dtype)
+            context = encode_context(model, stored, text, dtype)
             for step in REAL_TIMESTEPS:
                 sigma = step / 1000
                 x = (1 - sigma) * clean + sigma * noise

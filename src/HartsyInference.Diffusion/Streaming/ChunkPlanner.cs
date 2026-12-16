@@ -70,6 +70,17 @@ public sealed class ChunkPlanner
     /// <summary>Whether <paramref name="index"/> is the last chunk of a bounded plan; always false for an unbounded stream.</summary>
     public bool IsLast(int index) => _boundaries is not null && index == _boundaries.Length - 2;
 
+    /// <summary>The most frames a chunk can have inside <paramref name="budgetBytes"/>, from 1 to <paramref name="maxFrames"/>. One frame is
+    /// the floor also when it does not fit: a pass cannot run on less.</summary>
+    /// <param name="bytesPerFrame">What one more frame adds to the pass's memory.</param>
+    /// <param name="fixedBytes">What the pass holds whatever the chunk's length (history frames, a backend's workspace).</param>
+    public static int FramesThatFit(long budgetBytes, long bytesPerFrame, int maxFrames, long fixedBytes = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxFrames, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(fixedBytes);
+        return (int)Math.Clamp((budgetBytes - fixedBytes) / Math.Max(1L, bytesPerFrame), 1L, maxFrames);
+    }
+
     /// <summary>Chunk boundaries <c>[0, c1, …, total]</c> of a bounded sequence.</summary>
     /// <exception cref="ArgumentException">The total is shorter than one base chunk under
     /// <see cref="ChunkSplitStrategy.FirstAbsorbsRemainder"/>.</exception>
