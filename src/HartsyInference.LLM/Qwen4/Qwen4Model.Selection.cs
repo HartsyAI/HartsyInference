@@ -133,13 +133,15 @@ public sealed partial class Qwen4Model
         using Tensor ones = new(new TensorShape(T, Hi), DType.F32);
         be.Fill(ones, 1f);
         using Tensor scores = new(new TensorShape(T, groups), DType.F32);
+        using (StageProfiler.Begin(be, StageName, "attn.select.scores"))
         using (Tensor q3 = rotated.IntoShape(new TensorShape(T, Hi, Di)))
         {
             be.IndexerScores(scores, q3, new LatentSource(LatentEncoding.F32, cache.PooledKeys, null, groups, Di), ones, limits, null,
                 1f / MathF.Sqrt(Di));
         }
         using Tensor topk = new(new TensorShape(T, kept), DType.I32);
-        be.SparseTopK(topk, scores, limits, kept, 0);
+        using (StageProfiler.Begin(be, StageName, "attn.select.topk"))
+            be.SparseTopK(topk, scores, limits, kept, 0);
         Tensor table = new(new TensorShape(T, kept + 1), DType.I32);
         be.MergeWindowTopK(table, topk, limits, 1);
         return table;

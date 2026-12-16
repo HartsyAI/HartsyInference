@@ -807,14 +807,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
         int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
+        // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
+        int? pipeline = imageRows is null && positions is null && streams is null && st.PositionDelta == 0 ? PipelineBoundary() : null;
+        if (pipeline is not null && MaxPassRows == int.MaxValue) rows = Math.Min(rows, PipelinePassRows(ids.Length));
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
 
         // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
         // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
-        // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
-        if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
-            return AdvancePipelined(st, ids, size, boundary);
+        if (pipeline is int boundary) return AdvancePipelined(st, ids, size, boundary);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -856,6 +857,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return boundary > 0 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]) && ReferenceEquals(_outBackend, _layerBackends[^1])
             ? boundary : null;
     }
+
+    /// <summary>Rows of one pipelined pass for a call of <paramref name="rows"/> rows: smaller passes than <see cref="DevicePassRows"/>, so the
+    /// second stage starts sooner and the stages overlap longer. Measured on 2 x RTX 4090 (21 + 19 layers, every expert resident): 2,048 rows
+    /// in passes of 512 took 319 ms (one pass: 385); 8,192 in passes of 1,024 took 837 to 861 ms (2,048: 1,020); 32,768 in passes of 1,024
+    /// took 3,521 ms (2,048: 3,651; 512: 4,179). Below 1,024 rows the call stays one pass.</summary>
+    internal static int PipelinePassRows(int rows) => rows < 1024 ? DevicePassRows : rows <= 4096 ? 512 : 1024;
 
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
     internal long PipelinedPasses { get; private set; }
