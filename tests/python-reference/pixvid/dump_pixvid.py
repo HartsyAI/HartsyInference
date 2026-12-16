@@ -128,7 +128,9 @@ def tiny(out: Path) -> None:
         store["srgb"], store["oklab"] = srgb, srgb_to_oklab(srgb, torch.float32)
         store["normalized"] = model.lift.normalize(srgb, torch.float32)
         store["denormalized"] = model.lift.denormalize(store["normalized"], torch.float32)
-        store["clamped_v"] = gamut_clamp(model, x, store["uniform.v"], 0.6)
+        # The random model's own prediction is inside the gamut, so the clamp gets a prediction that mostly is not.
+        store["wide_x0"] = 2 * torch.randn(x.shape, generator=rng)
+        store["clamped_v"] = gamut_clamp(model, x, (x - store["wide_x0"]) / 0.6, 0.6)
 
     save_file({k: v.detach().float().clone().contiguous() for k, v in store.items()}, str(out / "reference.safetensors"))
     (out / "meta.json").write_text(json.dumps({

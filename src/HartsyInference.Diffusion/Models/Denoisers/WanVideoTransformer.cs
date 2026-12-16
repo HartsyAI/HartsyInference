@@ -334,9 +334,11 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
 
         if (OutputHead is { } head)
         {
-            Tensor headOutput = head.Forward(backend, cur, temb, (gt, gh, gw));
-            cur.Dispose();
-            temb.Dispose();
+            Tensor headOutput;
+            // The head's last layers are the memory peak of a pixel model, so a caller may catch its failure and retry.
+            using (cur)
+            using (temb)
+                headOutput = head.Forward(backend, cur, temb, (gt, gh, gw));
             WanVideoDebugDump.DumpOutput(headOutput);
             return headOutput;
         }

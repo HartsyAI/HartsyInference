@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Heads;
+using HartsyInference.Diffusion.Sampling;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -41,7 +42,9 @@ internal sealed class PixVidReference : IDisposable
 
     public Tensor Get(string name) => _reference.GetTensor(name);
 
-    /// <summary>The relative RMS error of each stage and of the velocity (<c>v</c>) for one recorded run.</summary>
+    /// <summary>The relative RMS error of each stage for one recorded run, from a forward that dumps its stages. Dumping turns off a
+    /// shortcut of the Wan block, so a second forward without it, the one a generation runs, gives <c>plain.x0</c> and, when every
+    /// frame has the same timestep, the velocity (<c>v</c>) the sampler takes from it.</summary>
     /// <param name="prefix">The run's prefix in the reference file, without the dot.</param>
     /// <param name="input">The name of the noisy sample, <c>[1, T, C, H, W]</c>.</param>
     /// <param name="timesteps">Upstream's timesteps (0 to 1000): one for the clip, or one per frame.</param>
@@ -61,16 +64,28 @@ internal sealed class PixVidReference : IDisposable
             {
                 // A chunked head dumps its last chunk only, so its inner stages have nothing to compare with.
                 AddStages(errors, prefix, dumpDir, (int)sample.Shape[1], headStages: framesPerChunk == 0);
-                float[] clean = FramesFirst(x0);
-                errors["x0"] = RelativeRms(Read($"{prefix}.x0"), clean);
-                errors["v"] = RelativeRms(Read($"{prefix}.v"), Velocity(sample, clean, timesteps));
+                errors["x0"] = RelativeRms(Read($"{prefix}.x0"), FramesFirst(x0));
             }
+            Tensor plain = Forward(backend, modelInput, text, timesteps, framesPerChunk);
+            errors["plain.x0"] = RelativeRms(Read($"{prefix}.x0"), FramesFirst(plain));
+            if (timesteps.Distinct().Count() == 1) errors["v"] = RelativeRms(Read($"{prefix}.v"), Velocity(backend, sample, plain, timesteps[0] / 1000f));
+            else plain.Dispose();
         }
         finally
         {
             if (Directory.Exists(dumpDir)) Directory.Delete(dumpDir, recursive: true);
         }
         return errors;
+    }
+
+    /// <summary>The velocity the engine's sampler takes from a clean-frame prediction, in upstream's axis order. Disposes the prediction.</summary>
+    /// <param name="x0"><c>[1, C, T, H, W]</c>.</param>
+    public float[] Velocity(IBackend backend, Tensor sample, Tensor x0, float sigma, X0FlowPredictor.GuidedX0Transform? transform = null)
+    {
+        using Tensor x = ChannelFirst(sample);
+        X0FlowPredictor predictor = new(backend, (_, _, _) => (x0, null), guidanceScale: 1f, SigmaFloor, guidedX0Transform: transform);
+        DenoisePrediction prediction = predictor.Predict(x, sigma, 0);
+        using (prediction.Cond) return FramesFirst(prediction.Cond);
     }
 
     /// <summary>The model's clean-frame prediction <c>[1, C, T, H, W]</c>, with the weights preloaded as a generation does.</summary>
@@ -95,7 +110,14 @@ internal sealed class PixVidReference : IDisposable
     }
 
     /// <summary>Upstream's noisy sample <c>[1, T, C, H, W]</c> as the model sees it: channel first, scaled by each frame's calibration.</summary>
-    public Tensor ModelInput(Tensor sample, float[] timesteps)
+    public Tensor ModelInput(Tensor sample, float[] timesteps) =>
+        ChannelFirst(sample, frame => Calibration.InputScale(timesteps[timesteps.Length == 1 ? 0 : frame] / 1000f));
+
+    /// <summary>Upstream's <c>[1, T, C, H, W]</c> as the engine's <c>[1, C, T, H, W]</c>.</summary>
+    public static Tensor ChannelFirst(Tensor sample) => ChannelFirst(sample, _ => 1f);
+
+    // [1, T, C, H, W] -> [1, C, T, H, W], each frame times its scale.
+    private static Tensor ChannelFirst(Tensor sample, Func<int, float> frameScale)
     {
         (int frames, int channels, int plane) = Layout(sample);
         Tensor input = new(new TensorShape([1L, channels, frames, sample.Shape[3], sample.Shape[4]]), DType.F32);
@@ -103,7 +125,7 @@ internal sealed class PixVidReference : IDisposable
         Span<float> to = input.AsSpan<float>();
         for (int t = 0; t < frames; t++)
         {
-            float scale = Calibration.InputScale(At(timesteps, t) / 1000f);
+            float scale = frameScale(t);
             for (int c = 0; c < channels; c++)
                 for (int i = 0; i < plane; i++) to[(c * frames + t) * plane + i] = from[(t * channels + c) * plane + i] * scale;
         }
@@ -140,8 +162,6 @@ internal sealed class PixVidReference : IDisposable
     private static (int Frames, int Channels, int Plane) Layout(Tensor sample) =>
         ((int)sample.Shape[1], (int)sample.Shape[2], (int)(sample.Shape[3] * sample.Shape[4]));
 
-    private static float At(float[] timesteps, int frame) => timesteps[timesteps.Length == 1 ? 0 : frame];
-
     private float[] Read(string name)
     {
         using Tensor tensor = Get(name);
@@ -158,17 +178,6 @@ internal sealed class PixVidReference : IDisposable
             for (int c = 0; c < channels; c++)
                 from.Slice((c * frames + t) * plane, plane).CopyTo(to.AsSpan((t * channels + c) * plane, plane));
         return to;
-    }
-
-    // v = (x - x0) / max(sigma, floor), frames first.
-    private static float[] Velocity(Tensor sample, float[] clean, float[] timesteps)
-    {
-        (int frames, int channels, int plane) = Layout(sample);
-        ReadOnlySpan<float> x = sample.AsReadOnlySpan<float>();
-        float[] velocity = new float[x.Length];
-        for (int i = 0; i < velocity.Length; i++)
-            velocity[i] = (x[i] - clean[i]) / Math.Max(At(timesteps, i / (channels * plane) % frames) / 1000f, SigmaFloor);
-        return velocity;
     }
 
     private void AddStages(Dictionary<string, double> errors, string prefix, string dumpDir, int frames, bool headStages)

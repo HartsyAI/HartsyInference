@@ -3,6 +3,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Heads;
 using HartsyInference.Diffusion.Streaming;
+using HartsyInference.Diffusion.Utilities;
 using Xunit;
 using static HartsyInference.Diffusion.Tests.TinyWanCheckpoint;
 
@@ -130,14 +131,9 @@ public sealed class ConvPixelHeadTests
         using CpuBackend backend = new();
         // A pixel DiT: 3-channel frames, 1x4x4 patches, no proj_out / scale_shift_table in the checkpoint.
         using TinyWanCheckpoint checkpoint = new(inChannels: 3, patchHeight: 4, patchWidth: 4, withProjection: false);
-        WanVideoConfig config = new()
-        {
-            NumHeads = Heads, HeadDim = HeadDim, NumLayers = Layers, FfnDim = Ffn, InChannels = 3, OutChannels = 3,
-            VaeLatentChannels = 3, TextDim = TextDim, FreqDim = FreqDim, PatchSize = (1, 4, 4),
-        };
         using Weights headWeights = new(Inner, [8, 6], withBias: true, seed: 9);
         using ConvPixelHead head = new(Inner, headWeights.Build());
-        using WanVideoTransformer transformer = new(config) { OutputHead = head };
+        using WanVideoTransformer transformer = new(PixelConfig) { OutputHead = head };
         transformer.LoadWeights(checkpoint.Weights);
         List<Tensor> shared = transformer.EnumerateSharedWeights().ToList();
         Assert.All(head.EnumerateWeights(), weight => Assert.Contains(weight, shared));
@@ -168,14 +164,9 @@ public sealed class ConvPixelHeadTests
     {
         using Weights oneBlock = new(Inner, [8], withBias: false, seed: 9);
         using ConvPixelHead head = new(Inner, oneBlock.Build());
-        WanVideoConfig patch4 = new()
-        {
-            NumHeads = Heads, HeadDim = HeadDim, NumLayers = Layers, FfnDim = Ffn, InChannels = 3, OutChannels = 3,
-            VaeLatentChannels = 3, TextDim = TextDim, FreqDim = FreqDim, PatchSize = (1, 4, 4),
-        };
 
         Assert.Equal((1, 2, 2), head.Upsample);
-        Assert.Throws<ArgumentException>(() => new WanVideoTransformer(patch4) { OutputHead = head });
+        Assert.Throws<ArgumentException>(() => new WanVideoTransformer(PixelConfig) { OutputHead = head });
     }
 
     [Fact]
@@ -241,18 +232,38 @@ public sealed class ConvPixelHeadTests
     }
 
     [Fact]
+    public void ContextParallelismWithAHeadIsRefused()
+    {
+        using CpuBackend backend = new();
+        using TinyWanCheckpoint checkpoint = new(inChannels: 3, patchHeight: 4, patchWidth: 4, withProjection: false);
+        using Weights headWeights = new(Inner, [8, 6], withBias: false, seed: 9);
+        using ConvPixelHead head = new(Inner, headWeights.Build());
+        using WanVideoTransformer transformer = new(PixelConfig) { OutputHead = head };
+        transformer.LoadWeights(checkpoint.Weights);
+        using Tensor frames = IrisZTestData.Random(new Random(11), 1, 3, 3, 8, 8);
+        using Tensor text = IrisZTestData.Random(new Random(12), 5, TextDim);
+        CpSequencePlan plan = CpSequencePlan.Create(frames: 3, tokensPerFrame: 4, weights: [1, 1]);
+        CpForwardContext context = new() { Rank = 0, Plan = plan, Exchange = new CpKvExchange(plan) };
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => transformer.Forward(backend, frames, text, 300f, cp: context));
+        Assert.Contains("context parallelism", error.Message);
+    }
+
+    /// <summary>A pixel DiT over <see cref="TinyWanCheckpoint"/>: 3-channel frames and 1x4x4 patches.</summary>
+    internal static WanVideoConfig PixelConfig => new()
+    {
+        NumHeads = Heads, HeadDim = HeadDim, NumLayers = Layers, FfnDim = Ffn, InChannels = 3, OutChannels = 3,
+        VaeLatentChannels = 3, TextDim = TextDim, FreqDim = FreqDim, PatchSize = (1, 4, 4),
+    };
+
+    [Fact]
     public void PerFrameTimestepsThatAreAllEqualGiveTheSingleTimestepResult()
     {
         using CpuBackend backend = new();
         using TinyWanCheckpoint checkpoint = new(inChannels: 3, patchHeight: 4, patchWidth: 4, withProjection: false);
-        WanVideoConfig config = new()
-        {
-            NumHeads = Heads, HeadDim = HeadDim, NumLayers = Layers, FfnDim = Ffn, InChannels = 3, OutChannels = 3,
-            VaeLatentChannels = 3, TextDim = TextDim, FreqDim = FreqDim, PatchSize = (1, 4, 4),
-        };
         using Weights headWeights = new(Inner, [8, 6], withBias: false, seed: 9);
         using ConvPixelHead head = new(Inner, headWeights.Build());
-        using WanVideoTransformer transformer = new(config) { OutputHead = head };
+        using WanVideoTransformer transformer = new(PixelConfig) { OutputHead = head };
         transformer.LoadWeights(checkpoint.Weights);
         using Tensor frames = IrisZTestData.Random(new Random(11), 1, 3, 3, 8, 8);
         using Tensor text = IrisZTestData.Random(new Random(12), 5, TextDim);
@@ -395,23 +406,23 @@ public sealed class ConvPixelHeadTests
 
         public ConvPixelHeadWeights Build() => new(BottleneckWeight, BottleneckBias, Blocks, OutputWeight, OutputBias);
 
-        /// <summary>The weights as the release stores them: its key names, BF16, and a temporal axis of 1 on the transposed convolutions.</summary>
+        /// <summary>The weights as the release stores them, under the engine's names: BF16, and a temporal axis of 1 on the transposed convolutions.</summary>
         public Dictionary<string, Tensor> AsReleased()
         {
             Dictionary<string, Tensor> released = new()
             {
-                ["head.bottleneck.weight"] = Narrow(BottleneckWeight), ["head.bottleneck.bias"] = Narrow(BottleneckBias!),
-                ["head.out.weight"] = Narrow(OutputWeight), ["head.out.bias"] = Narrow(OutputBias!),
+                ["pixel_head.bottleneck.weight"] = Narrow(BottleneckWeight), ["pixel_head.bottleneck.bias"] = Narrow(BottleneckBias!),
+                ["pixel_head.output.weight"] = Narrow(OutputWeight), ["pixel_head.output.bias"] = Narrow(OutputBias!),
             };
             for (int i = 0; i < Blocks.Count; i++)
             {
                 Tensor up = Blocks[i].TransposeWeight;
                 Tensor withTime = Own(new Tensor(new TensorShape([up.Shape[0], up.Shape[1], 1L, 2L, 2L]), DType.F32));
                 up.AsReadOnlySpan<float>().CopyTo(withTime.AsSpan<float>());
-                released[$"head.up_list.{i}.weight"] = Narrow(withTime);
-                released[$"head.up_list.{i}.bias"] = Narrow(Blocks[i].TransposeBias!);
-                released[$"head.conv_list.{i}.weight"] = Narrow(Blocks[i].ConvWeight);
-                released[$"head.conv_list.{i}.bias"] = Narrow(Blocks[i].ConvBias!);
+                released[$"pixel_head.up_blocks.{i}.transpose.weight"] = Narrow(withTime);
+                released[$"pixel_head.up_blocks.{i}.transpose.bias"] = Narrow(Blocks[i].TransposeBias!);
+                released[$"pixel_head.up_blocks.{i}.conv.weight"] = Narrow(Blocks[i].ConvWeight);
+                released[$"pixel_head.up_blocks.{i}.conv.bias"] = Narrow(Blocks[i].ConvBias!);
             }
             return released;
         }

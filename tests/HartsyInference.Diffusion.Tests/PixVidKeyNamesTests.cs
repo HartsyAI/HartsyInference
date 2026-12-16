@@ -47,24 +47,36 @@ public sealed class PixVidKeyNamesTests
         using TinyWanCheckpoint wan = new(inChannels: 3, patchHeight: 4, patchWidth: 4, withProjection: false);
         IEnumerable<string> keys = reference.Weights.Keys;
 
-        Assert.Equal(wan.Weights.Keys.Order(), keys.Where(key => !key.StartsWith("head.") && !key.StartsWith("lift.")).Order());
+        Assert.Equal(wan.Weights.Keys.Order(), keys.Where(key => !key.StartsWith("pixel_head.") && !key.StartsWith("lift.")).Order());
         Assert.Equal(["lift.mean", "lift.scale", "lift.std"], keys.Where(key => key.StartsWith("lift.")).Order());
-        Assert.Equal(12, keys.Count(key => key.StartsWith("head.")));
+        string[] layers = ["bottleneck", "output", "up_blocks.0.conv", "up_blocks.0.transpose", "up_blocks.1.conv", "up_blocks.1.transpose"];
+        Assert.Equal(layers.SelectMany(layer => new[] { $"pixel_head.{layer}.bias", $"pixel_head.{layer}.weight" }).Order(),
+            keys.Where(key => key.StartsWith("pixel_head.")).Order());
         foreach (string prefix in _prefixes)
             Assert.Equal("blocks.17.attn2.to_out.0.bias", PixVidKeyNames.MapKey(prefix + "block_list.17.cross_attn.wo.bias"));
     }
 
-    [Fact]
-    public void AKeyTheEngineDoesNotKnowIsRefused()
+    [Theory]
+    [InlineData("block_list.0.self_attn.camera.weight")]
+    [InlineData("block_list.0.self_attn.norm_v.weight")]
+    [InlineData("block_list.0.modulation_x.bias")]
+    [InlineData("block_list.x.self_attn.wq.weight")]
+    [InlineData("head.norm.weight")]
+    [InlineData("head.up_list.0.extra.weight")]
+    [InlineData("head.conv_list.weight")]
+    [InlineData("head.bottleneck.scale")]
+    [InlineData("lift.gamma")]
+    [InlineData("w_camera.weight")]
+    public void AKeyTheEngineDoesNotKnowIsRefused(string unknown)
     {
         using Tensor one = new(new TensorShape(1), DType.F32);
         Dictionary<string, Tensor> weights = new()
         {
             ["w_x.weight"] = one, ["block_list.0.self_attn.wq.weight"] = one, ["head.bottleneck.weight"] = one,
-            ["block_list.0.self_attn.camera.weight"] = one,
+            [unknown] = one,
         };
 
-        Assert.Throws<InvalidDataException>(() => WanVideoCheckpointConverter.Convert(weights));
+        Assert.Contains(unknown, Assert.Throws<InvalidDataException>(() => WanVideoCheckpointConverter.Convert(weights)).Message);
     }
 
     /// <summary>A loader that does not know the pixel head must stop with the reason, not with a missing key.</summary>

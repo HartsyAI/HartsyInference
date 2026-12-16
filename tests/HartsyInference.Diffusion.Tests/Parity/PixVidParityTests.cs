@@ -86,6 +86,32 @@ public sealed class PixVidParityTests(ITestOutputHelper output)
         Assert.InRange(PixVidReference.RelativeRms(back.AsReadOnlySpan<float>(), values), 0, 5e-6);
     }
 
+    /// <summary>Upstream's <c>gamut_clamp</c>: the velocity of a prediction clamped to the sRGB range, through the predictor's x0 transform.</summary>
+    [Fact]
+    public void TheClampedVelocityMatchesUpstream()
+    {
+        using CpuBackend backend = new();
+        using PixVidReference reference = PixVidReference.Tiny();
+        using Tensor sample = reference.Get("x"), prediction = reference.Get("wide_x0"), expected = reference.Get("clamped_v");
+        OkLabNormalization normalization = new(reference.Weights["lift.mean"].AsReadOnlySpan<float>(),
+            reference.Weights["lift.std"].AsReadOnlySpan<float>());
+
+        float[] unclamped = reference.Velocity(backend, sample, PixVidReference.ChannelFirst(prediction), 0.6f);
+        float[] actual = reference.Velocity(backend, sample, PixVidReference.ChannelFirst(prediction), 0.6f, (clean, _) =>
+        {
+            Span<float> values = clean.AsSpan<float>();
+            int pixels = values.Length / 3;
+            normalization.Denormalize(values, pixels);
+            OkLab.ToSrgbPlanar(values, values, pixels, clip: true);
+            OkLab.FromSrgbPlanar(values, values, pixels);
+            normalization.Normalize(values, pixels);
+            return clean;
+        });
+
+        Assert.InRange(PixVidReference.RelativeRms(expected.AsReadOnlySpan<float>(), actual), 0, Tolerance);
+        Assert.True(PixVidReference.RelativeRms(expected.AsReadOnlySpan<float>(), unclamped) > 0.1, "the clamp changes nothing here");
+    }
+
     private static void AssertCalibration(PixVidReference reference, string run, SnrCalibration calibration, float[] sigmas, float pooling)
     {
         using Tensor scale = reference.Get($"{run}.k"), level = reference.Get($"{run}.tau");
