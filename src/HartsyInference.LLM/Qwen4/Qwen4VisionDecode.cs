@@ -28,15 +28,23 @@ public static class Qwen4VisionDecode
         List<int> ids = [.. prompt];
         int[] generated = new int[maxNewTokens];
         using Qwen4DecodeState state = model.NewState();
-        float[] rows = model.AdvanceWithImages(state, prompt, imageTokenId, imageRows, positions);
-        float[] last = rows.AsSpan((prompt.Length - 1) * hidden, hidden).ToArray();
-        for (int step = 0; step < maxNewTokens; step++)
+        try
         {
-            int next = sampler.Next(model.Project(last, 1), ids);
-            generated[step] = next;
-            ids.Add(next);
-            if (step + 1 < maxNewTokens) last = model.Advance(state, [next], null);
+            float[] rows = model.AdvanceWithImages(state, prompt, imageTokenId, imageRows, positions);
+            float[] last = rows.AsSpan((prompt.Length - 1) * hidden, hidden).ToArray();
+            for (int step = 0; step < maxNewTokens; step++)
+            {
+                int next = sampler.Next(model.Project(last, 1), ids);
+                generated[step] = next;
+                ids.Add(next);
+                if (step + 1 < maxNewTokens) last = model.Advance(state, [next], null);
+            }
+            return generated;
         }
-        return generated;
+        finally
+        {
+            // The decode steps may capture step graphs against this one-off state; they go with it rather than wait for the next step.
+            model.ReleaseStepGraphs(state);
+        }
     }
 }

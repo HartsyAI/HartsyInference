@@ -27,7 +27,7 @@ public sealed partial class WanVideoRecipePipeline
         int frames = settings.Frames;
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, BerniniRequestRules.SizeStride);
 
-        string negativePrompt = string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt : request.NegativePrompt;
+        string negativePrompt = BerniniRequestRules.NegativePrompt(request);
 
         List<Tensor> videos = [], images = [];
         Tensor? promptEmbeds = null, negativeEmbeds = null;

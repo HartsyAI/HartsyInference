@@ -206,6 +206,9 @@ public sealed unsafe class CsmModel : IDisposable
     {
         internal FixedKvCache Backbone { get; }
         internal FixedKvCache? Uncond { get; }
+        // One capture budget for the session's graph streams: a refusal in any of them counts here, so a noisy context costs at most three
+        // refused captures per session, not three in each stream.
+        internal readonly StepGraphFailureBudget CaptureBudget = new();
         internal GraphStream? CondGraph;     // lazily created on the first graph-eligible (single-row) frame
         internal GraphStream? UncondGraph;
         // CFG dual-stream backbone graph (see BackboneLastDual): ONE [1,2,bh] fixed in/out buffer pair + one
@@ -342,7 +345,7 @@ public sealed unsafe class CsmModel : IDisposable
             return DecodeFrameTail(backend, lastB, uLastB, ref rng, temperature, topK, topP, cfgScale, session, graphEnabled);
         }
 
-        Tensor last = BackboneLast(backend, session.Backbone, ref session.CondGraph, condNewEmbeds, graphEnabled, bh);
+        Tensor last = BackboneLast(backend, session.Backbone, ref session.CondGraph, condNewEmbeds, graphEnabled, bh, session.CaptureBudget);
 
         Tensor? uLast = null;
         if (useCfg)
@@ -358,7 +361,7 @@ public sealed unsafe class CsmModel : IDisposable
             else
             {
                 FixedKvCache uc = session.Uncond ?? throw new InvalidOperationException("CFG StepFrame needs a CFG session (useCfg:true).");
-                uLast = BackboneLast(backend, uc, ref session.UncondGraph, uncondNewEmbeds!, graphEnabled, bh);
+                uLast = BackboneLast(backend, uc, ref session.UncondGraph, uncondNewEmbeds!, graphEnabled, bh, session.CaptureBudget);
             }
         }
 
@@ -406,7 +409,7 @@ public sealed unsafe class CsmModel : IDisposable
     /// position OUTSIDE any capture, warms a couple of frames eagerly-through-the-fixed-buffers so weights/buffers are
     /// resident, then captures the single-frame step once and replays it every subsequent frame — reading the hidden
     /// back with a non-freeing DtoH and returning a device copy the frame tail can consume and dispose.</summary>
-    private Tensor BackboneLast(IBackend backend, FixedKvCache cache, ref GraphStream? gs, Tensor newEmbeds, bool graphEnabled, int bh)
+    private Tensor BackboneLast(IBackend backend, FixedKvCache cache, ref GraphStream? gs, Tensor newEmbeds, bool graphEnabled, int bh, StepGraphFailureBudget budget)
     {
         int tNew = (int)newEmbeds.Shape[1];
         // Eager for prefill (many rows) or when graphing is off. The graph path also advances the cache length, so
@@ -435,8 +438,8 @@ public sealed unsafe class CsmModel : IDisposable
             // Capture records the step without executing it; launch runs this frame. One capture is valid for every
             // later frame because RoPE/KV-append/attention read the position from gs.DevicePos (refreshed per frame).
             GraphStream s = gs;
-            gs.Graph = backend.CaptureGraph(() =>
-                _backbone.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden));
+            gs.Graph = StepGraphCapture.TryCapture(backend, () =>
+                _backbone.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden), budget, "CsmModel");
             if (gs.Graph is not null)
             {
                 backend.LaunchGraph(gs.Graph);   // captured — run this frame via replay
@@ -495,8 +498,8 @@ public sealed unsafe class CsmModel : IDisposable
         else if (gs.Warmed >= warmup)
         {
             GraphStream s = gs;
-            gs.Graph = backend.CaptureGraph(() =>
-                _backbone.ForwardGraphDecodeStepDualEmbeds(backend, s.InEmbed, cond, uncond, cos, sin, s.DevicePos, s.OutHidden));
+            gs.Graph = StepGraphCapture.TryCapture(backend, () =>
+                _backbone.ForwardGraphDecodeStepDualEmbeds(backend, s.InEmbed, cond, uncond, cos, sin, s.DevicePos, s.OutHidden), session.CaptureBudget, "CsmModel");
             if (gs.Graph is not null)
             {
                 backend.LaunchGraph(gs.Graph);   // captured — run this frame via replay
@@ -613,8 +616,8 @@ public sealed unsafe class CsmModel : IDisposable
                 {
                     if (depthGraph)
                     {
-                        dLast = DepthStepGraph(backend, _audioEmbed[cb]!, cbVal, bh, dh, dCache, ref session!.DepthCondGraph);
-                        if (useCfg) uLastDec = DepthStepGraph(backend, _audioEmbed[cb]!, cbVal, bh, dh, uCache!, ref session!.DepthUncondGraph);
+                        dLast = DepthStepGraph(backend, _audioEmbed[cb]!, cbVal, bh, dh, dCache, ref session!.DepthCondGraph, session!.CaptureBudget);
+                        if (useCfg) uLastDec = DepthStepGraph(backend, _audioEmbed[cb]!, cbVal, bh, dh, uCache!, ref session!.DepthUncondGraph, session!.CaptureBudget);
                     }
                     else
                     {
@@ -666,28 +669,28 @@ public sealed unsafe class CsmModel : IDisposable
     /// decoder body runs via the captured single-frame graph (or eagerly during warmup). The projected-input →
     /// last-hidden step is identical math to <see cref="DepthStep"/>; only the launch mechanics differ. Advances the
     /// persistent depth cache by one and returns a fresh owned last hidden <c>[1,1,dh]</c>.</summary>
-    private Tensor DepthStepGraph(IBackend backend, Tensor table, int id, int bh, int dh, FixedKvCache cache, ref GraphStream? gs)
+    private Tensor DepthStepGraph(IBackend backend, Tensor table, int id, int bh, int dh, FixedKvCache cache, ref GraphStream? gs, StepGraphFailureBudget budget)
     {
         Tensor embed = EmbedRow(table, id);                                              // [1,1,bh] host-built
         Tensor decInput = WhisperOps.ProjectLinear(backend, embed, _projW!, bias: null, 1, 1, bh, dh);
         embed.Dispose();
-        return DepthStepGraphProjected(backend, decInput, dh, cache, ref gs);
+        return DepthStepGraphProjected(backend, decInput, dh, cache, ref gs, budget);
     }
 
     /// <summary>Gather-fed <see cref="DepthStepGraph"/>: the codebook embedding is gathered on the device from its token
     /// buffer, so the depth step after a draw needs no host read.</summary>
-    private Tensor DepthStepGraphGather(IBackend backend, Tensor table, ulong token, int bh, int dh, FixedKvCache cache, ref GraphStream? gs)
+    private Tensor DepthStepGraphGather(IBackend backend, Tensor table, ulong token, int bh, int dh, FixedKvCache cache, ref GraphStream? gs, StepGraphFailureBudget budget)
     {
         Tensor embed = new(new TensorShape(1, 1, bh), DType.F32);
         backend.EmbedGatherDecodeStep(embed, table, token);
         Tensor decInput = WhisperOps.ProjectLinear(backend, embed, _projW!, bias: null, 1, 1, bh, dh);
         embed.Dispose();
-        return DepthStepGraphProjected(backend, decInput, dh, cache, ref gs);
+        return DepthStepGraphProjected(backend, decInput, dh, cache, ref gs, budget);
     }
 
     /// <summary>Steps the depth decoder's captured graph on an already projected input and returns a fresh last hidden;
     /// disposes <paramref name="decInput"/>.</summary>
-    private Tensor DepthStepGraphProjected(IBackend backend, Tensor decInput, int dh, FixedKvCache cache, ref GraphStream? gs)
+    private Tensor DepthStepGraphProjected(IBackend backend, Tensor decInput, int dh, FixedKvCache cache, ref GraphStream? gs, StepGraphFailureBudget budget)
     {
         gs ??= new GraphStream(backend, dh);
         int pos = cache.CurrentLength;
@@ -704,8 +707,8 @@ public sealed unsafe class CsmModel : IDisposable
         else if (gs.Warmed >= warmup)
         {
             GraphStream s = gs;
-            gs.Graph = backend.CaptureGraph(() =>
-                _decoder.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden));
+            gs.Graph = StepGraphCapture.TryCapture(backend, () =>
+                _decoder.ForwardGraphDecodeStepEmbeds(backend, s.InEmbed, cache, cos, sin, s.DevicePos, s.OutHidden), budget, "CsmModel");
             if (gs.Graph is not null) backend.LaunchGraph(gs.Graph);
             else _decoder.ForwardGraphDecodeStepEmbeds(backend, gs.InEmbed, cache, cos, sin, gs.DevicePos, gs.OutHidden);
         }
@@ -807,10 +810,10 @@ public sealed unsafe class CsmModel : IDisposable
                 uCbLogits?.Dispose();
                 if (cb < _cfg.NumCodebooks - 1)
                 {
-                    dLast = DepthStepGraphGather(backend, _audioEmbed[cb]!, tokens[cb], bh, dh, dCache, ref session.DepthCondGraph);
+                    dLast = DepthStepGraphGather(backend, _audioEmbed[cb]!, tokens[cb], bh, dh, dCache, ref session.DepthCondGraph, session.CaptureBudget);
                     if (useCfg)
                     {
-                        uDLast = DepthStepGraphGather(backend, _audioEmbed[cb]!, tokens[cb], bh, dh, uCache!, ref session.DepthUncondGraph);
+                        uDLast = DepthStepGraphGather(backend, _audioEmbed[cb]!, tokens[cb], bh, dh, uCache!, ref session.DepthUncondGraph, session.CaptureBudget);
                     }
                 }
             }

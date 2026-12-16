@@ -345,6 +345,35 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeGroupedGemm =
         Bool("numerics.moeGroupedGemm", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the expert GEMMs of a large MoE batch as three grouped cuBLAS calls per row batch over one dequantized stack of the layer's experts; =0 returns to one GEMM per expert.");
 
+    /// <summary>Kill-switch for the Gated DeltaNet prefill scan that stages its tokens in shared memory (ssm_prefill_f32.ptx).</summary>
+    public static readonly Knob<bool> SsmScanStaged =
+        Bool("numerics.ssmScanStaged", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the CUDA Gated DeltaNet prefill scan with a half-warp per state row and 16-token chunks of k, q, v and the per-token " +
+            "gates staged in shared memory; =0 returns to one warp per state row reading every token from global memory.");
+
+    /// <summary>Kill-switch for the MoE prefill expert GEMMs that read the quantized expert stacks directly (moe_grouped_mma).</summary>
+    public static readonly Knob<bool> MoeGroupedMma =
+        Bool("numerics.moeGroupedMma", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the expert GEMMs of a large MoE batch from the resident quantized expert stacks, dequantizing each weight tile into " +
+            "shared memory as BF16 for mma.sync (Q4_K, Q5_K, Q6_K, Q8_0); =0 returns to the grouped cuBLAS calls over a dequantized stack.");
+
+    /// <summary>Under expert offload, whether a large MoE batch (prefill) runs its routed experts as one grouped device call over the cached
+    /// experts and the misses uploaded for the call, instead of the host-routed per-expert loop.</summary>
+    public static readonly Knob<bool> MoeGroupedOffload =
+        Bool("numerics.moeGroupedOffload", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Under expert offload, routes a large MoE batch (more than 16 tokens) on the device and runs every routed expert in one " +
+            "grouped call: the experts the device cache holds from their cached copies, the misses from copies uploaded in one batch for " +
+            "the call and released after it (the cache's plan, pins, admissions and stats are the loop's; misses count as streamed). =0 " +
+            "returns to the host-routed per-expert loop with its CPU experts. Needs numerics.moeIndexed.");
+
+    /// <summary>Pipelines a many-pass Qwen4 prefill across a two-stage layer split: the second stage runs pass N while the first runs
+    /// pass N + 1.</summary>
+    public static readonly Knob<bool> Qwen4StagePipeline =
+        Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (2,048 rows each) as a pipeline: the second " +
+            "stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order, so the " +
+            "rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
+
     /// <summary>Kill-switch for the register-resident RMSNorm + Q8_1 sidecar kernels (bit-identical to the shared-memory ones) used by LLM graph decode.</summary>
     public static readonly Knob<bool> NormFast =
         Bool("numerics.lmNormFast", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the fused RMSNorm and add-RMSNorm Q8_1 kernels of LLM decode in registers with two barriers instead of nine; outputs are bit-identical. =0 returns to the shared-memory tree.");
@@ -369,6 +398,13 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> Fa2Prefill =
         Bool("numerics.fa2Prefill", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs causal LLM attention over a block of 16 or more query rows with the F16 tensor-core FlashAttention-2 kernel (F32 accumulate); =0 returns to the per-row F32 kernel.");
 
+    /// <summary>Kill-switch for the paged block attention (CUDA row F.11): many one-row sequences over shared pages, such as a sparse
+    /// selection's prefill, attended 16 rows at a time on F16 tensor cores (F32 accumulate). Off returns them to the per-row F32 decode.</summary>
+    public static readonly Knob<bool> PagedPrefillF16 =
+        Bool("numerics.pagedPrefillF16", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Attends many one-row sequences over shared pages (a sparse selection's prefill) 16 rows at a time with the F16 tensor-core " +
+            "kernel (F32 accumulate); =0 returns them to the per-row F32 decode.");
+
     /// <summary>Kill-switch for the device-resident routed-expert stage of MoE decode (router, expert ids and expert GEMVs stay on the device).</summary>
     public static readonly Knob<bool> MoeIndexed =
         Bool("numerics.moeIndexed", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed experts of a small MoE batch (decode) entirely on the device with expert-indexed GEMVs; =0 returns to the host-routed per-expert loop.");
@@ -379,14 +415,20 @@ public static partial class EngineKnobs
 
     /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
     public static readonly Knob<bool> Qwen4StepGraph =
-        Bool("numerics.qwen4StepGraph", false, KnobScope.Runtime, KnobDomain.Numerics, "=1 replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it (a stage with an expert offload, a layer past the attention budget and the n-gram layer run eagerly). The replay runs the eager step's kernels, so the results are the same. Off by default until verified on real weights: a capture is process-wide (global mode), so another thread's device allocation during it fails.");
+        Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A " +
+            "stage with an expert offload, a step past the attention budget and a step after an image run eagerly (StepGraphCounters " +
+            "counts them). The replay runs the eager step's kernels, so the results are the same. The capture is thread-local " +
+            "(CaptureGraph): another thread's or another model's allocations during it are not refused; a failed capture runs that step " +
+            "eagerly, and repeated failures turn the graphs off for the model. A settings change (or a request's own knob profile) " +
+            "captures again, so a replay runs the kernels the settings choose now.");
 
-    /// <summary>Optional expert-offload admission mode: a missed expert admitted after this many misses, displacing the least recently used
-    /// resident; 0 keeps the default (decayed-frequency score admission and eviction).</summary>
-    public static readonly Knob<int> MoeAdmitAfterMisses =
-        Int("numerics.moeAdmitAfterMisses", 0, KnobScope.Construction, KnobDomain.Numerics,
-            "Expert offload admission mode, read when the offload is created: with K > 0 a missed routed expert is admitted into the full device cache once it has missed K times since its last admission (at most one per layer per step), and the least recently used resident is evicted; 0 (default) keeps the decayed-frequency score rule for both.",
-            static v => Math.Max(0, v));
+    /// <summary>Runs the Qwen4 n-gram layer of a one-token text step on its device stage (see <c>Qwen4Model.DeviceNgram</c>).</summary>
+    public static readonly Knob<bool> Qwen4DeviceNgram =
+        Bool("numerics.qwen4DeviceNgram", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the gate and dilated conv of the Qwen4 n-gram layer of a one-token text step on the device (the host still hashes the " +
+            "ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode " +
+            "(numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
 
     /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
     public static readonly Knob<bool> MoeFusedStreamMisses =

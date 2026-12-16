@@ -6,7 +6,7 @@ namespace HartsyInference.Engine.Features;
 /// <summary>Translates <c>&lt;region:x,y,w,h,strength&gt;</c> / <c>&lt;object:…&gt;</c> prompt parts into a <see cref="RegionalPlan"/>: each part's fractional bbox becomes a pixel-space <see cref="RectMask"/> and its prompt is encoded via the supplied delegate, which the engine turns into a per-step attention bias. Returns null when the prompt carries no region/object parts, so callers keep the plain single-conditioning path byte-identical.</summary>
 public static class RegionalPromptResolver
 {
-    /// <summary>Builds the plan from the RAW (un-stripped) prompt, or null when it has no region/object parts. <paramref name="encodeRegion"/> encodes one region's text into a <c>[1, L, featDim]</c> caption embedding using the same encoder path as the global prompt; the caller owns disposal via <see cref="DisposeRegions"/>.</summary>
+    /// <summary>Builds the plan from the RAW (un-stripped) prompt, or null when it has no region/object parts. <paramref name="encodeRegion"/> encodes one region's text into a <c>[1, L, featDim]</c> caption embedding using the same encoder path as the global prompt; the plan holds it host-resident, and the caller owns disposal via <see cref="DisposeRegions"/>.</summary>
     public static RegionalPlan? Resolve(
         string? rawPrompt, Tensor baseCond, int width, int height, int steps,
         Func<string, Tensor> encodeRegion)
@@ -31,6 +31,12 @@ public static class RegionalPromptResolver
             int rh = Math.Clamp((int)MathF.Round(part.Height * height), 1, height - ry);
             RegionMask mask = RegionMask.FromRect(new RectMask(rx, ry, rw, rh), width, height);
             Tensor cond = encodeRegion(part.Prompt);
+            // Read back here, for every family: the recipe encodes its base prompt next, and on a cache miss that sweeps the device's
+            // activations, which drops a tensor whose only copy is there. The region would then condition on zeros.
+            unsafe
+            {
+                _ = cond.DataPointer;
+            }
             regions.Add(new RegionConditioning(cond, mask, (float)part.Strength, 0, steps));
         }
         if (regions.Count == 0)

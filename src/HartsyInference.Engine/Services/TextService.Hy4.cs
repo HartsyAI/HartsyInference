@@ -15,6 +15,7 @@ public sealed partial class TextService
     private static GenOutcome RunHy4Vision(Hy4FlashTextModel hy4, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        RequireNoStopStrings(request, "the Hy4 Flash image route");
         int lastUser = request.Messages.Count - 1;
         while (lastUser >= 0 && request.Messages[lastUser].Role != TextRole.User) lastUser--;
         for (int i = 0; i < request.Messages.Count; i++)
@@ -51,7 +52,7 @@ public sealed partial class TextService
 
         // A reply inside a reasoning block is streamed only after it is split, so its reasoning never reads as the answer.
         Action<string>? stream = sink is null || reasoningOpen ? null : delta => sink(new TextChunk { Kind = TextChunkKind.Chunk, Text = delta });
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         Hy4FlashVisionGenerator generator = new(hy4.Model, hy4.Vision, hy4.Tokenizer);
         Hy4FlashVisionReply reply = generator.Generate(promptIds, patched, BuildVisionSampling(request), maxTokens, stream, cancel);
 

@@ -135,6 +135,70 @@ public sealed class Qwen4PackedQ8Tests
         foreach (IDisposable d in loaded.Owned) d.Dispose();
     }
 
+    /// <summary>A CUDA backend without the Q8_0 gated read (a PTX folder without hc_gated_q8_0) loading a checkpoint that also holds its gated
+    /// projections packed keeps their F32 copies: the logits equal, bit for bit, those of the same checkpoint without the packed keys, where
+    /// reading the packed ones would have been refused.</summary>
+    [CudaFact]
+    public void Cuda_ABackendWithoutTheQ8_0GatedRead_KeepsTheF32GatedProjections()
+    {
+        string full = CudaPtxDirectory.Resolve();
+        string partial = Path.Combine(Path.GetTempPath(), "hartsy-ptx-no-q8-gated-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(partial);
+        Qwen4Weights plain = Qwen4ReferenceModel.LoadWeights(Dir, null), packed = Qwen4ReferenceModel.LoadWeights(Dir, null);
+        try
+        {
+            foreach (string file in Directory.GetFiles(full))
+            {
+                string name = Path.GetFileName(file);
+                if (!name.StartsWith("hc_gated_q8_0", StringComparison.Ordinal)) File.Copy(file, Path.Combine(partial, name));
+            }
+            using (CudaBackend withQ8 = new(0, full)) Assert.True(withQ8.HcGatedReadsQ8_0);
+            using CudaBackend noQ8 = new(0, partial);
+            Assert.False(noQ8.HcGatedReadsQ8_0);
+            Assert.True(AddPackedGatedProjections(packed) > 0, "no gated projection was packed");
+            int[] ids = Qwen4EngineParityTests.ReadIds(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny"));
+            float[] want;
+            using (Qwen4Model model = Qwen4Model.FromWeights(noQ8, plain)) want = model.Logits(ids);
+            using (Qwen4Model model = Qwen4Model.FromWeights(noQ8, packed)) Assert.Equal(want, model.Logits(ids));
+        }
+        finally
+        {
+            foreach (IDisposable d in plain.Owned.Concat(packed.Owned)) d.Dispose();
+            Directory.Delete(partial, recursive: true);
+        }
+    }
+
+    /// <summary>Adds every gated residual's projections as Q8_0 blocks under the packed keys a GGUF load gives them, beside the F32 weights.
+    /// Returns the count of gated residuals.</summary>
+    private static int AddPackedGatedProjections(Qwen4Weights loaded)
+    {
+        const string Down = "input_mix_weight_down.weight";
+        int d = loaded.Config.HiddenSize, n = loaded.Config.HcCount, D = n * d, r = loaded.Config.HcLowRank, count = 0;
+        foreach (string key in loaded.Weights.Keys.Where(static k => k.EndsWith(Down, StringComparison.Ordinal)).ToList())
+        {
+            string hc = key[..^Down.Length];
+            loaded.Matrices[hc + "input_mix_weight_down" + Qwen4Model.PackedSuffix] = Pack(loaded, key, r, D);
+            loaded.Matrices[hc + "input_mix_weight_up" + Qwen4Model.PackedSuffix] = Pack(loaded, hc + "input_mix_weight_up.weight", D, r);
+            if (loaded.Weights.ContainsKey(hc + "block_inject_weight.weight"))
+                loaded.Matrices[hc + "block_inject_weight" + Qwen4Model.PackedSuffix] = Pack(loaded, hc + "block_inject_weight.weight", n, D);
+            count++;
+        }
+        return count;
+    }
+
+    private static Tensor Pack(Qwen4Weights loaded, string key, long rows, long cols)
+    {
+        float[] src = loaded.Weights[key];
+        Assert.Equal(rows * cols, src.Length);
+        Tensor q = new(new TensorShape(rows, cols), DType.Q8_0);
+        unsafe
+        {
+            fixed (float* s = src) GgufCodecRegistry.Get(DType.Q8_0).QuantizeFromF32(s, (byte*)q.DataPointer, rows * cols);
+        }
+        loaded.Owned.Add(q);
+        return q;
+    }
+
     /// <summary>Replaces each F32 matrix whose input width is whole Q8_0 blocks with its Q8_0 blocks, owned by the weights. Returns the count.</summary>
     internal static int PackMatrices(Qwen4Weights loaded, Func<string, bool>? only = null)
     {

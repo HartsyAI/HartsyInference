@@ -105,7 +105,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly MoeFeedForward?[] _moe;
     private readonly bool _isMoe;
     /// <inheritdoc/>
-    public bool GraphDecodeReady => !_isMoe;
+    public bool GraphDecodeReady => !_isMoe && _injection is null;   // the boundary's initial state is read on the host, one row per position
 
     // Gated DeltaNet per-layer recurrent state (null for regular-attention layers). Carried across calls so
     // ForwardLastLogits can be fed only the NEW tokens each call, same contract as every other ISsmModel.
@@ -642,8 +642,14 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             ownsStep = true;
         }
         Tensor? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
+        using InjectionPass? boundary = _injection is null ? null : new InjectionPass();
         for (int i = 0; i < NumLayers; i++)
         {
+            if (boundary is not null && _injection!.Plan.StartsVisit(i))
+            {
+                Tensor input = Inject(backend, h, seq, boundary);
+                h.Dispose(); h = input;
+            }
             if (_loop is { } loop && loop.IsMhcSlot(i))
             {
                 Tensor? left = MhcBlock(backend, h, ref streams, i, seq, ropeCos, ropeSin);
@@ -939,6 +945,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     public void ForwardGraphDecodeStep(IBackend backend, Tensor embedTable, Tensor cosTable, Tensor sinTable,
         ulong devicePos, ulong deviceTokenId)
     {
+        if (_injection is not null) throw new NotSupportedException("A model with a learned loop boundary decodes eagerly; see GraphDecodeReady.");
         int d = DModel;
         Tensor h = new(new TensorShape(1, 1, d), DType.F32);
         backend.EmbedGatherDecodeStep(h, embedTable, deviceTokenId);

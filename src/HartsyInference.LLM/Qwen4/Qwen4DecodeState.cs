@@ -60,12 +60,28 @@ internal sealed class Qwen4LayerState : IDisposable
     /// <summary>PLE: the normalized, gated values of every position, <c>[tokens, hidden * hc]</c>, read back by the dilated conv.</summary>
     internal Qwen4Rows? PleGated { get; set; }
 
+    /// <summary>PLE on a device stage: the normalized gated values of the last positions, <c>[history rows, hidden * hc]</c>, row
+    /// <c>position % rows</c>, which the device step reads and writes
+    /// (<see cref="HartsyInference.Core.Backends.IBackend.NgramGateConvStep"/>).</summary>
+    internal Tensor? PleRing { get; set; }
+
+    /// <summary>PLE on a device stage: the step's n-gram embedding row <c>[1, E]</c>, written in place before each step.</summary>
+    internal Tensor? PleEmbedding { get; set; }
+
+    /// <summary>The positions before this one have their gated values in <see cref="PleRing"/> (as far back as it holds); a device step
+    /// advances it, and <see cref="PleGated"/> catches up from the ring before the host layer runs again.</summary>
+    internal int PleRingThrough { get; set; }
+
     /// <inheritdoc/>
     public void Dispose()
     {
         ConvHistory?.Dispose();
         Recurrent?.Dispose();
         Attention?.Dispose();
+        PleRing?.Dispose();
+        PleEmbedding?.Dispose();
+        PleRing = null;
+        PleEmbedding = null;
         ConvHistory = null;
         Recurrent = null;
         Attention = null;
@@ -96,6 +112,19 @@ internal sealed class Qwen4Rows
     /// <summary>Rows appended so far.</summary>
     internal int Count { get; private set; }
 
+    /// <summary>The first row still held.</summary>
+    internal int First => _first;
+
+    /// <summary>Counts <paramref name="rows"/> more rows without holding them: a table with a retention whose reader will never ask for them.
+    /// Every row held before is dropped with them.</summary>
+    internal void Skip(int rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(rows);
+        if (_keep == 0) throw new InvalidOperationException("A table that keeps every row cannot skip rows.");
+        Count += rows;
+        _first = Count;
+    }
+
     /// <summary>Row <paramref name="r"/>; only rows already appended, and still held, may be read.</summary>
     internal ReadOnlySpan<float> Row(int r)
     {
@@ -108,6 +137,14 @@ internal sealed class Qwen4Rows
     {
         if (_first != 0) throw new InvalidOperationException("The table no longer holds its first rows.");
         return _data.AsSpan(0, checked(rows * Width));
+    }
+
+    /// <summary>An independent copy: the same rows held, the same retention.</summary>
+    internal Qwen4Rows Clone()
+    {
+        Qwen4Rows copy = new(Width, 1, _keep) { _first = _first, Count = Count };
+        copy._data = (float[])_data.Clone();
+        return copy;
     }
 
     /// <summary>Appends one row of <see cref="Width"/> values.</summary>
@@ -139,5 +176,25 @@ internal sealed class Qwen4Rows
         }
         rows.CopyTo(_data.AsSpan(checked(held * Width)));
         Count += rows.Length / Width;
+    }
+
+    /// <summary>Appends <paramref name="count"/> rows of which only the last ones are given (<paramref name="tail"/>, at least every row the
+    /// retention keeps, or all <paramref name="count"/>): a table that keeps a window never reads the rows before it.</summary>
+    internal void AddTail(int count, ReadOnlySpan<float> tail)
+    {
+        int given = tail.Length / Width;
+        if (tail.Length % Width != 0 || given > count || given < count && (_keep == 0 || given < _keep))
+            throw new ArgumentException($"A tail of {given} rows cannot stand for {count} appended rows (the table keeps {_keep}).", nameof(tail));
+        if (given == count)
+        {
+            AddRows(tail);
+            return;
+        }
+        // Every row held now falls out of the window: the table restarts at the first given row.
+        _first = Count + count - given;
+        Count = _first;
+        if ((long)given * Width > _data.Length) _data = new float[(long)given * Width];
+        tail.CopyTo(_data);
+        Count += given;
     }
 }
