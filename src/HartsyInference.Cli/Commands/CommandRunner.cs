@@ -30,6 +30,8 @@ public static class CommandRunner
             : new InferenceEngine(backendSelector);
         try
         {
+            // Before the fetch: a request the model cannot run must not cost a download.
+            GenerationDispatch.Validate(engine, spec, prompt, parameters);
             using AcquiredModel acquired = ModelAcquisition.EnsurePresent(spec);
             spec = acquired.Spec;
 

@@ -41,6 +41,8 @@ public static class AudioModelCache
     /// <see cref="GetRepoDirectory"/>). See the class doc for the resolution order.</summary>
     public static string CacheRoot { get; } = ResolveCacheRoot();
 
+    private const string VerifiedMemoFileName = ".verified-sha256.json";
+
     /// <summary>Returns the local directory that holds files for <paramref name="hfRepoId"/>
     /// (e.g. <c>"openai/whisper-large-v3-turbo"</c>) under <paramref name="category"/>
     /// (<c>"tts"</c>/<c>"stt"</c>/<c>"music"</c>/<c>"clone"</c>/<c>"fx"</c>/<c>"misc"</c>). The
@@ -246,7 +248,9 @@ public static class AudioModelCache
         {
             try
             {
-                VerifySha256(path, sha256);
+                // A file that already passed its pin and has not changed since is not hashed again: the real releases are tens of gigabytes. A file
+                // just downloaded is always hashed.
+                VerifiedHashMemo.VerifyOrSkip(Path.Combine(CacheRoot, VerifiedMemoFileName), path, sha256, VerifySha256, alwaysVerify: downloaded);
             }
             catch (HartsyInference.Core.Exceptions.HartsyInferenceException) when (downloaded)
             {
