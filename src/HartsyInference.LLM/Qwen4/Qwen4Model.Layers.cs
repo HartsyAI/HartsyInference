@@ -190,8 +190,8 @@ public sealed partial class Qwen4Model
         Tensor q = qRot.IntoShape(new TensorShape(T, Hq, 1, hd));
         try
         {
-            AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pass.Pages, pass.Lengths, causal: true,
-                scale);
+            AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pass.Pages, pass.Lengths,
+                causal: true, scale);
             // The first attention layer of the pass asks the backend once whether its paged union row takes the call; the rest reuse that.
             // Every page a row reads (from its length) must lie whole in the buffer: the kernel's page union is sized by whole pages.
             pass.Admitted ??= (P + T + G - 1) / G <= cache.Keys.Shape[2] / G && be.PlanAttention(in call).Row?.Capability is

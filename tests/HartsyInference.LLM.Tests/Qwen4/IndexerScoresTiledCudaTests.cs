@@ -12,7 +12,8 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// it replaces: the scores must be equal bit for bit (the same products, the same lane partials and the same butterfly tree), across head
 /// counts, head dims, key counts that leave partial tiles, token counts that leave partial tiles, closed groups past each row's limit and
 /// candidate flags. Every caller of <c>IndexerScores</c> with F32 keys reaches the shared route (Qwen4's selection, DeepSeek-V4.1, the GLM-5
-/// key-pool indexer and DSA), so their shapes are listed too: a shape whose tiles do not fit 48 KB of shared memory must keep the warp kernel.</summary>
+/// key-pool indexer and DSA), so their shapes are listed too: a shape whose tiles do not fit 48 KB of shared memory must keep the warp
+/// kernel.</summary>
 [Trait("Category", "GpuIntegration")]
 [Collection(MoeKnobCollection.Name)]
 public sealed class IndexerScoresTiledCudaTests

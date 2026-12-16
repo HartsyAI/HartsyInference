@@ -11,7 +11,8 @@ namespace HartsyInference.Cuda;
 // Single-latent sparse attention, indexer, hyper-connection, latent-cache quantization, window and rope primitives.
 public sealed partial class CudaBackend
 {
-    /// <summary>Query tokens from which <see cref="IndexerScores"/> over F32 keys takes the tiled kernel (a decode row keeps the warp kernel).</summary>
+    /// <summary>Query tokens from which <see cref="IndexerScores"/> over F32 keys takes the tiled kernel (a decode row keeps the warp
+    /// kernel).</summary>
     private const int IndexerTiledMinTokens = 8;
 
     /// <summary><see cref="IndexerScores"/> calls that ran the tiled kernel; tests read it.</summary>

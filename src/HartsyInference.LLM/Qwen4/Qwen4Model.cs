@@ -1049,7 +1049,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             second?.GetAwaiter().GetResult();
             double ms = 1000.0 / Stopwatch.Frequency;
             Logs.Debug($"Qwen4 pipelined prefill: {ids.Length} rows in passes of {size}, {(Stopwatch.GetTimestamp() - began) * ms:F0} ms; "
-                + $"stage 1 worked {firstTicks * ms:F0} ms and waited {waitTicks * ms:F0} ms for stage 2, stage 2 worked {Interlocked.Read(ref secondTicks) * ms:F0} ms.");
+                + $"stage 1 worked {firstTicks * ms:F0} ms and waited {waitTicks * ms:F0} ms for stage 2, "
+                + $"stage 2 worked {Interlocked.Read(ref secondTicks) * ms:F0} ms.");
             return hidden;
         }
         catch (OutOfVramException ex) when (mark is not null)

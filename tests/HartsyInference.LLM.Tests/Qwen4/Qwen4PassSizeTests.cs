@@ -9,7 +9,8 @@ using Xunit;
 namespace HartsyInference.LLM.Tests.Qwen4;
 
 /// <summary>The rows of a many-pass prefill against its pass size: on the CPU every op is per row or causal over the carried state, so passes
-/// of 5, 8 or all rows give the same hidden rows to the bit; on CUDA they can round differently. The device route keeps 2,048-row passes (on a two-stage split, numerics.qwen4SplitPasses' 512 or 1,024; Qwen4SplitPassesTests) and
+/// of 5, 8 or all rows give the same hidden rows to the bit; on CUDA they can round differently. The device route keeps 2,048-row passes
+/// (on a two-stage split with numerics.qwen4SplitPasses, 512 or 1,024; Qwen4SplitPassesTests) and
 /// only an out-of-memory pass runs again as two halves (serial and pipelined), checked here with the failure injected mid-pass.</summary>
 public sealed class Qwen4PassSizeTests(Xunit.Abstractions.ITestOutputHelper output)
 {

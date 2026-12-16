@@ -10,7 +10,8 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 
 /// <summary>The pass partition of a two-stage split (<c>numerics.qwen4SplitPasses</c>) is a function of the call's length and the placement
 /// alone: the pipeline knob never changes it, so the rows, the decode after them, a follow-up turn replayed from a retained mark and an
-/// image prefill are the same with the pipeline on and off, and the pass counts follow the real sizing rule (no <c>MaxPassRows</c> override).</summary>
+/// image prefill are the same with the pipeline on and off, and the pass counts follow the real sizing rule (no <c>MaxPassRows</c>
+/// override).</summary>
 [Collection(MoeKnobCollection.Name)]
 public sealed class Qwen4SplitPassesTests
 {
@@ -58,7 +59,8 @@ public sealed class Qwen4SplitPassesTests
             using IBackend second = new CpuBackend();
             int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(Model, "config.json"))).NumLayers;
             using Qwen4Model model = Qwen4Model.Load(Model,
-                new LlmPlacement([new LlmStage(first, 0, layers / 2), new LlmStage(second, layers / 2, layers)]), new Qwen4LoadOptions { ResidentWeights = true });
+                new LlmPlacement([new LlmStage(first, 0, layers / 2), new LlmStage(second, layers / 2, layers)]),
+                new Qwen4LoadOptions { ResidentWeights = true });
             long pipelinedBefore = model.PipelinedPasses, passesBefore = model.AdvancePasses;
             using Qwen4DecodeState st = model.NewState();
             List<float> rows = [.. model.Advance(st, prompt, null)];

@@ -121,7 +121,8 @@ public sealed partial class CudaKernels
     public unsafe void LaunchIndexerScoresTiled(ulong scores, ulong query, ulong keys, ulong headWeights, ulong compressLens, ulong candidates,
         int tokens, int heads, int dim, int keyRows, float scale, nint stream)
     {
-        if (!CanRunIndexerScoresTiled(heads, dim)) throw new InvalidOperationException($"indexer_scores_tiled_f32 does not run {heads} x {dim} queries.");
+        if (!CanRunIndexerScoresTiled(heads, dim))
+            throw new InvalidOperationException($"indexer_scores_tiled_f32 does not run {heads} x {dim} queries.");
         ulong sA = scores, qA = query, kA = keys, hwA = headWeights, clA = compressLens, cA = candidates;
         int tA = tokens, hA = heads, dA = dim, nA = keyRows;
         float scaleA = scale;
