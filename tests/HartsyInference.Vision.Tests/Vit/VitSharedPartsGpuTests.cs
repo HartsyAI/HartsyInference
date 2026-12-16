@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -84,6 +85,9 @@ public sealed class VitSharedPartsGpuTests(ITestOutputHelper output)
 
     [VulkanFact]
     public void Sam_AfterASweepOfTheDeviceActivations_GivesTheSameResultOnVulkan() => SamSurvivesSweeps(new VulkanBackend());
+
+    [VulkanFact]
+    public void Clip_AfterASweepOfTheDeviceActivations_GivesTheSameResultOnVulkan() => ClipSurvivesSweeps(new VulkanBackend());
 
     private void SamMatches(IBackend backend)
     {
@@ -183,16 +187,33 @@ public sealed class VitSharedPartsGpuTests(ITestOutputHelper output)
         using VitBlock onCpu = new(config, weights, string.Empty, keys, "test");
         using Tensor expected = onCpu.Forward(cpu, input, gridH, gridW);
 
-        using CudaBackend cuda = OpenCuda();
-        using VitBlock onCuda = new(config, weights, string.Empty, keys, "test");
-        using Tensor actual = onCuda.Forward(cuda, input, gridH, gridW);
-        cuda.Sync();
+        try
+        {
+            using CudaBackend cuda = OpenCuda();
+            using VitBlock onCuda = new(config, weights, string.Empty, keys, "test");
+            string[] rows;
+            float diff, scale;
+            using (AttentionEvidenceSession evidence = AttentionEvidence.Begin(256))
+            {
+                using Tensor actual = onCuda.Forward(cuda, input, gridH, gridW);
+                cuda.Sync();
+                rows = evidence.Snapshot().Where(e => e.Kind == AttentionEvidenceKind.Execution).Select(e => e.Implementation ?? "?").Distinct().ToArray();
+                diff = MaxDiff(expected, actual);
+                scale = expected.AsReadOnlySpan<float>().ToArray().Max(MathF.Abs);
+            }
 
-        float diff = MaxDiff(expected, actual);
-        float scale = expected.AsReadOnlySpan<float>().ToArray().Max(MathF.Abs);
-        output.WriteLine($"Block at head width 64 ({(windowed ? "windowed, relative positions" : "plain")}): CUDA against CPU max |difference| {diff:E3}, output scale {scale:F2}");
-        Assert.True(diff < 1e-2f * scale, $"CUDA differs from the CPU by {diff} on outputs up to {scale}");
-        foreach (Tensor t in weights.Values) t.Dispose();
+            string label = windowed ? "windowed, relative positions" : "plain";
+            output.WriteLine($"Block at head width 64 ({label}): attention rows that ran [{string.Join(", ", rows)}]; CUDA against CPU max |difference| {diff:E3}, output scale {scale:F2}");
+            Assert.True(diff < 1e-2f * scale, $"CUDA differs from the CPU by {diff} on outputs up to {scale}");
+            // The test exists for the BF16-cast cuDNN row; a machine whose attention took another row proves nothing about it, so it says so
+            // instead of passing quietly (the plain block must reach cuDNN where the library is present).
+            if (!rows.Contains("cudnn.f32.bf16"))
+                output.WriteLine($"NOT PROVEN: the cuDNN F32-to-BF16 row did not run for the {label} block; the number above says nothing about that route.");
+        }
+        finally
+        {
+            foreach (Tensor t in weights.Values) t.Dispose();
+        }
     }
 
     private static Dictionary<string, Tensor> RandomBlockWeights(Random rng, VitBlockConfig c, VitBlockKeys keys)

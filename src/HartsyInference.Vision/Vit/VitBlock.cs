@@ -132,60 +132,65 @@ public sealed class VitBlock : IDisposable
         int window = _config.Window;
         bool windowed = window > 0;
         int h = gridH, w = gridW, windows = 1;
-        Tensor rows;
-        Tensor? padded = null, gathered = null;
         int[]? restore = null;
-        if (windowed)
+        // Every scratch tensor is registered the moment it exists, so an op that throws leaves none of them behind. A tensor whose storage was
+        // handed over by IntoShape is spent and disposes as a no-op.
+        List<Tensor> scratch = [];
+        Tensor Track(Tensor t)
         {
-            int padH = (window - gridH % window) % window, padW = (window - gridW % window) % window;
-            int paddedH = gridH + padH, paddedW = gridW + padW;
-            Tensor source;
-            if (padH > 0 || padW > 0)
-            {
-                padded = new Tensor(new TensorShape(1, paddedH, paddedW, d), DType.F32);
-                using Tensor grid = normed.IntoShape(new TensorShape(1, gridH, gridW, d));
-                backend.Pad(padded, grid, new PadSpec(PadMode.Zero, [0, 0, 0, 0], [0, padH, padW, 0]));
-                padded = padded.IntoShape(new TensorShape(paddedH * paddedW, d));
-                source = padded;
-            }
-            else
-            {
-                source = normed.IntoShape(new TensorShape(gridH * gridW, d));
-                padded = source;
-            }
-
-            (int[] gather, int[] back) = VitWindowOrder.Indices(gridH, gridW, paddedW, window);
-            restore = back;
-            windows = (paddedH / window) * (paddedW / window);
-            gathered = new Tensor(new TensorShape(windows * window * window, d), DType.F32);
-            backend.GatherRows(gathered, source, gather);
-            rows = gathered;
-            h = w = window;
-        }
-        else
-        {
-            rows = normed.IntoShape(new TensorShape(gridH * gridW, d));
+            scratch.Add(t);
+            return t;
         }
 
         try
         {
+            Tensor rows;
+            if (windowed)
+            {
+                int padH = (window - gridH % window) % window, padW = (window - gridW % window) % window;
+                int paddedH = gridH + padH, paddedW = gridW + padW;
+                Tensor source;
+                if (padH > 0 || padW > 0)
+                {
+                    Tensor padded = Track(new Tensor(new TensorShape(1, paddedH, paddedW, d), DType.F32));
+                    Tensor grid = Track(normed.IntoShape(new TensorShape(1, gridH, gridW, d)));
+                    backend.Pad(padded, grid, new PadSpec(PadMode.Zero, [0, 0, 0, 0], [0, padH, padW, 0]));
+                    source = Track(padded.IntoShape(new TensorShape(paddedH * paddedW, d)));
+                }
+                else
+                {
+                    source = Track(normed.IntoShape(new TensorShape(gridH * gridW, d)));
+                }
+
+                (int[] gather, int[] back) = VitWindowOrder.Indices(gridH, gridW, paddedW, window);
+                restore = back;
+                windows = (paddedH / window) * (paddedW / window);
+                rows = Track(new Tensor(new TensorShape(windows * window * window, d), DType.F32));
+                backend.GatherRows(rows, source, gather);
+                h = w = window;
+            }
+            else
+            {
+                rows = Track(normed.IntoShape(new TensorShape(gridH * gridW, d)));
+            }
+
             int tokens = windows * h * w;
-            Tensor qkv = new(new TensorShape(1, tokens, 3 * d), DType.F32);
-            using Tensor rowsIn = rows.IntoShape(new TensorShape(1, tokens, d));
+            Tensor qkv = Track(new Tensor(new TensorShape(1, tokens, 3 * d), DType.F32));
+            Tensor rowsIn = Track(rows.IntoShape(new TensorShape(1, tokens, d)));
             backend.Linear(qkv, rowsIn, _qkvWeight, _qkvBias);
-            using Tensor packed = qkv.IntoShape(new TensorShape(1, tokens, 3, d));
-            using Tensor q = new(new TensorShape(1, tokens, 1, d), DType.F32);
-            using Tensor k = new(new TensorShape(1, tokens, 1, d), DType.F32);
-            using Tensor v = new(new TensorShape(1, tokens, 1, d), DType.F32);
+            Tensor packed = Track(qkv.IntoShape(new TensorShape(1, tokens, 3, d)));
+            Tensor q = Track(new Tensor(new TensorShape(1, tokens, 1, d), DType.F32));
+            Tensor k = Track(new Tensor(new TensorShape(1, tokens, 1, d), DType.F32));
+            Tensor v = Track(new Tensor(new TensorShape(1, tokens, 1, d), DType.F32));
             backend.Split([q, k, v], packed, 2);
 
-            using Tensor attended = new(new TensorShape(tokens, d), DType.F32);
+            Tensor attended = Track(new Tensor(new TensorShape(tokens, d), DType.F32));
             if (_config.UsesRelPos)
             {
                 VitRelPosAttention attention = RelPosFor(h, w);
-                using Tensor q2 = q.IntoShape(new TensorShape(tokens, d));
-                using Tensor k2 = k.IntoShape(new TensorShape(tokens, d));
-                using Tensor v2 = v.IntoShape(new TensorShape(tokens, d));
+                Tensor q2 = Track(q.IntoShape(new TensorShape(tokens, d)));
+                Tensor k2 = Track(k.IntoShape(new TensorShape(tokens, d)));
+                Tensor v2 = Track(v.IntoShape(new TensorShape(tokens, d)));
                 attention.Run(backend, q2, k2, v2, windows, attended);
             }
             else
@@ -196,20 +201,20 @@ public sealed class VitBlock : IDisposable
             Tensor projected = new(new TensorShape(1, gridH * gridW, d), DType.F32);
             try
             {
+                Tensor restoredIn;
                 if (windowed)
                 {
-                    Tensor restored = new(new TensorShape(gridH * gridW, d), DType.F32);
+                    Tensor restored = Track(new Tensor(new TensorShape(gridH * gridW, d), DType.F32));
                     backend.GatherRows(restored, attended, restore!);
-                    using Tensor restoredIn = restored.IntoShape(new TensorShape(1, gridH * gridW, d));
-                    backend.Linear(projected, restoredIn, _projWeight, _projBias);
+                    restoredIn = Track(restored.IntoShape(new TensorShape(1, gridH * gridW, d)));
                 }
                 else
                 {
-                    using Tensor attendedIn = attended.IntoShape(new TensorShape(1, gridH * gridW, d));
-                    backend.Linear(projected, attendedIn, _projWeight, _projBias);
+                    restoredIn = Track(attended.IntoShape(new TensorShape(1, gridH * gridW, d)));
                 }
 
-    return projected;
+                backend.Linear(projected, restoredIn, _projWeight, _projBias);
+                return projected;
             }
             catch
             {
@@ -219,8 +224,7 @@ public sealed class VitBlock : IDisposable
         }
         finally
         {
-            padded?.Dispose();
-            gathered?.Dispose();
+            foreach (Tensor t in scratch) t.Dispose();
         }
     }
 

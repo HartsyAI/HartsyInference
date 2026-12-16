@@ -93,7 +93,7 @@ public sealed class VitRelPosAttention : IDisposable
         {
             using Tensor slice = new(new TensorShape(batch * _gridW, c), DType.F32);
             backend.SliceRows(slice, queryRows, qh * batch * _gridW);
-            Tensor queryHeads4 = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
+            using Tensor queryHeads4 = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
             backend.Permute0213(queryHeads4, slice, _gridW, _heads, _headDim);
 
             using Tensor relH = new(new TensorShape(rowQueries, _gridH), DType.F32);
@@ -107,17 +107,17 @@ public sealed class VitRelPosAttention : IDisposable
             backend.BatchedMatMul(relWColumns, byColumn, _widthTables);
             using Tensor relWBatch = new(new TensorShape(batch, _gridW, _heads, _gridW), DType.F32);
             backend.Permute0213(relWBatch, relWColumns, _gridW, batch, _heads * _gridW);
-            Tensor relWHeads = new(new TensorShape(batch, _heads, _gridW, _gridW), DType.F32);
+            using Tensor relWHeads = new(new TensorShape(batch, _heads, _gridW, _gridW), DType.F32);
             backend.Permute0213(relWHeads, relWBatch, _gridW, _heads, _gridW);
             using Tensor relW = relWHeads.IntoShape(new TensorShape(rowQueries, _gridW));
 
-            Tensor bias2 = new(new TensorShape((long)rowQueries * _gridH, _gridW), DType.F32);
+            using Tensor bias2 = new(new TensorShape((long)rowQueries * _gridH, _gridW), DType.F32);
             backend.GatherRows(bias2, relW, _gatherIndex!);
             using Tensor relHFlat = relH.IntoShape(new TensorShape((long)rowQueries * _gridH));
             backend.BroadcastAdd(bias2, relHFlat, rowQueries * _gridH, _gridW);
             using Tensor bias = bias2.IntoShape(new TensorShape(batch, _heads, _gridW, n));
 
-            Tensor attended4 = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
+            using Tensor attended4 = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
             backend.ScaledDotProductAttention(attended4, queryHeads, keyHeads, valueHeads, bias, scale);
             using Tensor attended = attended4.IntoShape(new TensorShape(1, batch * _heads, _gridW, _headDim));
             backend.ScatterSeqHeadMajor(outputHeads, attended, qh * _gridW);
