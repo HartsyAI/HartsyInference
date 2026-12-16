@@ -110,9 +110,8 @@ public sealed class AudioDecodeStageTests
         Assert.Equal(["preload", "free"], recorder.Calls.Select(c => c.Kind));
     }
 
-    private static StableAudioPipeline StablePipeline(IBackend backend, IAudioLatentDecoder decoder, out StableAudioDit dit, out Tensor text)
+    private static StableAudioPipeline StablePipeline(IBackend backend, IAudioLatentDecoder decoder, SafeTensorsLoader file, out StableAudioDit dit, out Tensor text)
     {
-        using SafeTensorsLoader file = new();
         file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
         Dictionary<string, Tensor> all = file.GetAllTensors();
         StableAudioDitConfig config = new()
@@ -137,7 +136,8 @@ public sealed class AudioDecodeStageTests
     {
         using ResidencyRecorder recorder = ResidencyRecorder.Create();
         PartsDecoder decoder = new(parts: 1) { FailAtPart = 1 };
-        using StableAudioPipeline pipeline = StablePipeline(recorder.Backend, decoder, out StableAudioDit dit, out Tensor text);
+        using SafeTensorsLoader file = new();
+        using StableAudioPipeline pipeline = StablePipeline(recorder.Backend, decoder, file, out StableAudioDit dit, out Tensor text);
         using StableAudioDit ownedDit = dit;
         using Tensor ownedText = text;
 
@@ -154,7 +154,8 @@ public sealed class AudioDecodeStageTests
     {
         using ResidencyRecorder recorder = ResidencyRecorder.Create();
         PartsDecoder decoder = new(parts: 2);
-        using StableAudioPipeline pipeline = StablePipeline(recorder.Backend, decoder, out StableAudioDit dit, out Tensor text);
+        using SafeTensorsLoader file = new();
+        using StableAudioPipeline pipeline = StablePipeline(recorder.Backend, decoder, file, out StableAudioDit dit, out Tensor text);
         using StableAudioDit ownedDit = dit;
         using Tensor ownedText = text;
         using CancellationTokenSource cancel = new();
@@ -173,7 +174,8 @@ public sealed class AudioDecodeStageTests
     {
         using ResidencyRecorder recorder = ResidencyRecorder.Create();
         PartsDecoder decoder = new(parts: 3);
-        using StableAudioPipeline pipeline = StablePipeline(recorder.Backend, decoder, out StableAudioDit dit, out Tensor text);
+        using SafeTensorsLoader file = new();
+        using StableAudioPipeline pipeline = StablePipeline(recorder.Backend, decoder, file, out StableAudioDit dit, out Tensor text);
         using StableAudioDit ownedDit = dit;
         using Tensor ownedText = text;
         using CancellationTokenSource cancel = new();
