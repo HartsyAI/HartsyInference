@@ -27,3 +27,6 @@ no reference, which is off-distribution. These files are for the same real run i
 | `card_none.txt` | an empty card, for the "reference only" run | | |
 
 Run with `HARU122B_INPUT=ja_ask_24k.wav HARU_REFERENCE=ja_reference_24k.wav HARU122B_CARD_FILE=card_ja.txt HARU122B_FRAMES=300` (13.8 s question, then about 25 s of silence for the answer, as in the 2026-11-17 verified runs).
+
+English pair (same engine, Kokoro-82M, Apache-2.0, seed 0, CPU): `en_ask_24k.wav` (voice `af_heart`, 10.1 s): "Hi Haru, it has been a while. I am planning a small birthday party for my daughter, and she loves chocolate and
+strawberries. What kind of cake do you think I should make?"; `en_reference_24k.wav` (voice `af_bella`, 12.5 s): "I grew up in a small town by the sea, and every morning my grandmother made fresh bread. We would sit on the porch, drink warm tea, and watch the boats come in. It was a quiet and happy time."; `card_en.txt` is upstream's English card template. Run with `HARU122B_TEMPERATURE=0.7` (upstream's default; greedy, the test's default, makes the model nearly mute) and `HARU122B_SEED`.
