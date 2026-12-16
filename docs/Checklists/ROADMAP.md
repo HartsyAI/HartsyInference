@@ -159,6 +159,7 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
   upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
 - [ ] FLUX.3 Klein on real weights: Vulkan, LoRA, layout boxes and inpainting have not run.
+- [ ] Wan 14B fp8 on a 12 GB RTX 3060 (848x480, 81 frames, #1798): after one forward of 4 blocks the converted fp8 weights keep 1,412 MiB on the card, growing with each converted block, while the activations (5,478 MiB) stay within the 6,753 MiB reserve. The cache, not the activations, crowds the card. The full 40-block model was not measured.
 - [ ] Tiled VAE decoding shifts the colours. FLUX.2 Klein 4B at 768², RTX 3060, 2026-12-10: the same latent decoded whole and in tiles
   (`vram.vaeFullres` true and false) differs by 6.98 levels on average, mean RGB 104.3/164.4/133.3 against 110.6/164.0/127.9. `VaeDecoder` picks
   by free memory, so a loaded model can change colour from one run to the next: the third of three identical requests did. GroupNorm and
