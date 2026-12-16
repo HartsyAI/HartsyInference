@@ -10,7 +10,8 @@ namespace HartsyInference.Audio.Pipelines;
 
 /// <summary>A song from ACE Music V1 Flash.</summary>
 /// <param name="Song">The plan, the score and the music tokens behind the audio.</param>
-public sealed record AceFlashResult(float[] Left, float[] Right, AceFlashSong Song);
+/// <param name="PatternRemoved">Whether the cleanup found the decoder's frame pattern and took it out; null without a cleanup.</param>
+public sealed record AceFlashResult(float[] Left, float[] Right, AceFlashSong Song, bool? PatternRemoved = null);
 
 /// <summary>ACE Music V1 Flash from a description and lyrics to 48 kHz stereo: the language model writes a plan, a score if asked, and music tokens,
 /// the flow stage turns them into audio latents and the decoder into samples. The stages take turns on the device, so the card needs room for
@@ -124,18 +125,19 @@ public sealed class AceFlashPipeline : IDisposable
         (float[] left, float[] right) = Stage(backend, _decoder.EnumerateWeights(), () =>
             _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decoder", done, chunks), cancel));
         Report("audio decoder");
+        bool? patternRemoved = null;
         if (cleanup != AudioCleanupLevel.Off)
         {
             progress?.Invoke("cleanup", 0, 1);
             AudioCleanupSettings settings = new() { Level = cleanup, PeriodSamples = AceFlashDecoder.SamplesPerFrame };
             AudioCleanupResult cleaned = AudioCleanup.Apply([left, right], AceFlashDecoder.SampleRate, settings, cancel);
-            (left, right) = (cleaned.Channels[0], cleaned.Channels[1]);
+            (left, right, patternRemoved) = (cleaned.Channels[0], cleaned.Channels[1], cleaned.PatternRemoved);
             progress?.Invoke("cleanup", 1, 1);
             Report($"cleanup ({cleanup}), frame pattern {(cleaned.PatternRemoved ? "removed" : "not found")}");
         }
         float gain = AceFlashMaster.Apply(left, right);
         Report($"loudness, {left.Length / (double)AceFlashDecoder.SampleRate:0.0} s of audio, gain {gain:0.00}");
-        return new AceFlashResult(left, right, song);
+        return new AceFlashResult(left, right, song, patternRemoved);
 
         Tensor Encode(AceFlashTextEncoder encoder, string text)
         {

@@ -114,8 +114,9 @@ internal static class AceFlashMusicModel
     private static MusicAudio Generate(AceFlashPipeline pipeline, IBackend backend, MusicRequest request, CancellationToken cancel)
     {
         AceFlashSongRequest song = BuildRequest(request);
+        AudioCleanupLevel cleanup = AudioCleanupSettings.Parse(request.Cleanup);
         AceFlashResult result = pipeline.Generate(backend, song, request.InferSteps.Filled(), (float)request.Shift.Filled(), request.WholeSong,
-            AudioCleanupSettings.Parse(request.Cleanup), (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}"), cancel);
+            cleanup, (stage, done, total) => Logs.Debug($"{Tag} {stage} {done}/{total}"), cancel);
         Dictionary<string, string> meta = new(StringComparer.Ordinal)
         {
             ["attribution"] = AceFlashPipeline.Attribution,
@@ -123,6 +124,11 @@ internal static class AceFlashMusicModel
             ["score"] = result.Song.Score ?? "",
             ["plannedSeconds"] = result.Song.Duration.ToString("0.###", CultureInfo.InvariantCulture),
         };
+        if (result.PatternRemoved is { } removed)
+        {
+            meta["cleanup"] = cleanup.ToString().ToLowerInvariant();
+            meta["cleanupPatternRemoved"] = removed ? "true" : "false";
+        }
         return MusicAudio.Stereo(result.Left, result.Right) with { Meta = meta };
     }
 

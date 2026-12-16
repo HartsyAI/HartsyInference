@@ -2,6 +2,7 @@ using HartsyInference.Audio.Models.Music;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.Audio;
 
@@ -62,5 +63,12 @@ public sealed class AceFlashMusicModelTests
         Assert.Contains("guidance", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { CfgScale = 4 })).Message, StringComparison.Ordinal);
         Assert.Contains("ABC", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { Yue2Abc = "X:1" })).Message, StringComparison.Ordinal);
         Assert.Contains("midpoint", Assert.Throws<NotSupportedException>(() => AceFlashMusicModel.BuildRequest(Request() with { InferMethod = "ode" })).Message, StringComparison.Ordinal);
+    }
+    [Fact]
+    public void AnUnknownCleanupWord_IsRefusedBeforeAModelLoads()
+    {
+        foreach (string? word in (string?[])[null, "", "off", "Buzz", "light", "strong"]) MusicService.RejectInvalidTunables(Request() with { Cleanup = word });
+        ArgumentException error = Assert.Throws<ArgumentException>(() => MusicService.RejectInvalidTunables(Request() with { Cleanup = "medium" }));
+        Assert.Contains("off, buzz, light or strong", error.Message, StringComparison.Ordinal);
     }
 }

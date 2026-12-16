@@ -1,4 +1,3 @@
-using HartsyInference.Audio.Dsp.Alignment;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Numerics;
 
@@ -6,10 +5,13 @@ namespace HartsyInference.Audio.Dsp.Cleanup;
 
 /// <summary>Takes out of finished audio the waveform that a frame-based decoder repeats with every latent frame, which sounds like a buzz under
 /// the music. It only needs the length of a frame; shape and loudness of the pattern are measured in the audio itself.</summary>
-/// <remarks>Audio without such a pattern comes back as it was: each band must show the pattern in frames its estimate never saw, and nothing is
-/// taken out unless enough bands do. Cuts and changes of speed after the decoder break the period, and then nothing is found. A held note on a
-/// multiple of the frame rate looks like the pattern; a limit on single lines protects most of it.</remarks>
-public static class PeriodicNoiseRemover
+/// <remarks>Each band must show the pattern in frames its estimate never saw, and the audio comes back as it was unless enough bands do. Cuts and
+/// changes of speed after the decoder break the period, and then nothing is found.
+/// <para>Music can repeat with the frames too. Drum samples on a beat of whole frames are kept by learning the pattern from the frames between
+/// them, which leaves nothing to learn from when they come every second frame. A note held for most of the song whose overtones fall on
+/// multiples of the frame rate is kept by a limit on single lines; the lower the note, the less that helps, and one at the frame rate itself
+/// cannot be told from the pattern. Such a note can also open the test by itself, so audio without a pattern may be changed by it.</para></remarks>
+internal static class PeriodicNoiseRemover
 {
     /// <summary>Shortest audio with enough frames for the test; shorter audio is returned as it is.</summary>
     public const double MinSeconds = 4;
@@ -18,7 +20,9 @@ public static class PeriodicNoiseRemover
     // Sounds last longer at low frequencies, so a frame's neighbours are left out further there.
     private const double LowBandsUntilHz = 4000, LowExcludedSeconds = 1, HighExcludedSeconds = 0.24;
     private const double ReachSeconds = 2.4, BlockSeconds = 0.48, CapSeconds = 0.12;
-    private const double BandScore = 4, BandsNeeded = 0.4, AllowedRise = 0.01, LineLimitDb = 15, QuietFraction = 0.02, PowerFloor = 1e-14;
+    private const double BandScore = 4, BandsNeeded = 0.4, AllowedRise = 0.01, QuietFraction = 0.02, PowerFloor = 1e-14;
+    // A line is compared with the weak ones around it, because every second one may belong to the same held note.
+    private const double LineQuantile = 0.2, LineLimitDb = 18, LineTargetDb = 3;
     private const int LineNeighbours = 41;
 
     /// <summary>Removes the pattern with a period of <paramref name="period"/> samples. The input arrays are not written to.</summary>
@@ -112,7 +116,16 @@ public static class PeriodicNoiseRemover
 
         float[] re = new float[band.Re.Length], im = new float[band.Im.Length];
         double excluded = band.From < LowBandsUntilHz ? LowExcludedSeconds : HighExcludedSeconds;
-        bool any = new PatternFit(band.Re, band.Im, weight, energy, values).Estimate(re, im, InFrames(excluded), InFrames(ReachSeconds));
+        PatternFit fit = new(band.Re, band.Im, weight, energy, values);
+        bool any = fit.Estimate(re, im, InFrames(excluded), InFrames(ReachSeconds));
+        if (any && fit.FramesBetweenHits() is { } between)
+        {
+            for (int k = 0; k < frames; k++)
+                if (!between[k]) weight.AsSpan(k * values, values).Clear();
+            fit = new PatternFit(band.Re, band.Im, weight, energy, values, between);
+            // When these frames do not agree either, what repeats is rhythm.
+            any = fit.Estimate(re, im, InFrames(excluded), InFrames(ReachSeconds)) && fit.FramesBetweenHits() is null;
+        }
         band.Found = any && Score(band, weight, re, im, InFrames(BlockSeconds)) >= BandScore;
         if (band.Found)
         {
@@ -176,29 +189,32 @@ public static class PeriodicNoiseRemover
         }
     }
 
-    /// <summary>Keeps every single line of the pattern near the level of the lines around it: a held note on a multiple of the frame rate stands
-    /// out far more than the pattern does.</summary>
+    /// <summary>Lowers every line of the pattern that stands far over the lines around it to near their level: a held note on a multiple of the
+    /// frame rate stands out more than the pattern does.</summary>
     private static void LimitLines(Band[] bands, int first, int end)
     {
-        const int edge = LineNeighbours / 2;
         int lines = end - first;
-        double[] level = new double[lines];
+        double[] level = new double[lines], typical = new double[lines];
         foreach (Band band in bands)
             for (int at = 0; at < band.Re.Length; at++)
                 level[band.First - first + at % band.Values / band.Channels]
                     += ((double)band.Re[at] * band.Re[at] + (double)band.Im[at] * band.Im[at]) / (band.Frames * band.Channels);
-        // The filter mirrors at its ends; here the first and the last line are repeated instead.
-        float[] median = new float[lines + 2 * edge];
-        for (int i = 0; i < median.Length; i++) median[i] = (float)level[Math.Clamp(i - edge, 0, lines - 1)];
-        MedianFilter.Rows(median, 1, median.Length, LineNeighbours);
-        double limit = Math.Pow(10, LineLimitDb / 10);
+        float[] near = new float[Math.Min(LineNeighbours, lines)];
+        for (int line = 0; line < lines; line++)
+        {
+            int from = Math.Clamp(line - near.Length / 2, 0, lines - near.Length);
+            for (int i = 0; i < near.Length; i++) near[i] = (float)level[from + i];
+            Array.Sort(near);
+            typical[line] = SampleQuantile.OfSorted(near, LineQuantile);
+        }
+        double limit = Math.Pow(10, LineLimitDb / 10), target = Math.Pow(10, LineTargetDb / 10);
         foreach (Band band in bands)
         {
             float[] scale = new float[band.Values];
             for (int v = 0; v < scale.Length; v++)
             {
                 int line = band.First - first + v / band.Channels;
-                scale[v] = (float)Math.Sqrt(Math.Min(1, limit * median[line + edge] / (level[line] + 1e-30)));
+                scale[v] = level[line] > limit * typical[line] ? (float)Math.Sqrt(target * typical[line] / level[line]) : 1;
             }
             for (int at = 0; at < band.Re.Length; at++)
             {

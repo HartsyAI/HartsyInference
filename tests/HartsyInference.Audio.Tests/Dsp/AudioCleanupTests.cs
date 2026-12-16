@@ -10,11 +10,12 @@ public sealed class AudioCleanupTests
     private const double Seconds = 24;
 
     [Theory]
-    [InlineData(48000, 1920.0, 2)]
-    [InlineData(48000, 1920.0, 1)]
-    [InlineData(44100, 1764.0, 2)]
-    [InlineData(44100, 1837.5, 2)]
-    public void Buzz_TakesOutThePattern_AndLeavesTheMusic(int rate, double period, int channels)
+    [InlineData(48000, 1920.0, 2, -8.0)]
+    // The estimate is never louder than the audio shows it to be. One channel gives that comparison half as many values, so it cuts more.
+    [InlineData(48000, 1920.0, 1, -7.0)]
+    [InlineData(44100, 1764.0, 2, -8.0)]
+    [InlineData(44100, 1837.5, 2, -8.0)]
+    public void Buzz_TakesOutThePattern_AndLeavesTheMusic(int rate, double period, int channels, double leftDb)
     {
         float[][] music = Music(rate, channels, Seconds), pattern = Pattern(music, rate, period);
         float[][] song = Sum(music, pattern);
@@ -23,7 +24,7 @@ public sealed class AudioCleanupTests
         Assert.True(result.PatternShare > 0.9, $"pattern found in {result.PatternShare:P0} of the bands");
 
         double before = Power(pattern), left = Power(Difference(result.Channels, music));
-        Assert.True(10 * Math.Log10(left / before) < -8, $"{10 * Math.Log10(left / before):0.0} dB of the pattern is left");
+        Assert.True(10 * Math.Log10(left / before) < leftDb, $"{10 * Math.Log10(left / before):0.0} dB of the pattern is left");
         Assert.True(10 * Math.Log10(left / Power(music)) < -35, $"the music moved by {10 * Math.Log10(left / Power(music)):0.0} dB");
     }
 
@@ -54,6 +55,77 @@ public sealed class AudioCleanupTests
         float[][] music = Music(48000, 1, Seconds);
         float[][] song = Sum(music, Pattern(music, 48000, 1920));
         Assert.Same(song, AudioCleanup.Apply(song, 48000, Settings(AudioCleanupLevel.Buzz, 1931)).Channels);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Buzz_KeepsSounds_ThatRepeatWithTheFrames(int channels)
+    {
+        const int rate = 48000;
+        // A drum sample on sixteenths at 125 BPM, which is every third frame, and tones held on overtones of the frame rate.
+        float[] hit = Hit(0.12), drums = new float[(int)(rate * Seconds)];
+        for (int at = 0; at < drums.Length; at += 3 * 1920)
+            for (int i = 0; i < hit.Length && at + i < drums.Length; i++) drums[at + i] += hit[i];
+        Assert.InRange(Taken(channels, drums), -0.05, 0.05);
+        Assert.InRange(Taken(channels, Tones(Seconds, 1, 2200, 2201)), -0.05, 0.05);
+        // Shorter notes differ from each other; a frame must not learn them from its neighbours.
+        Assert.InRange(Taken(channels, Tones(1.5, 12, 500, 3750)), -0.015, 0.015);
+
+        float[] Tones(double noteSeconds, int together, int lowest, int highest)
+        {
+            Random random = new(4);
+            float[] notes = new float[(int)(rate * Seconds)];
+            int length = (int)(noteSeconds * rate);
+            for (int at = 0; at + length <= notes.Length; at += length)
+                for (int tone = 0; tone < together; tone++)
+                {
+                    double pitch = 25 * random.Next(lowest / 25, highest / 25 + 1), phase = 2 * Math.PI * random.NextDouble();
+                    for (int i = 0; i < length; i++)
+                    {
+                        double level = 0.005 * Math.Min(1, Math.Min(i, length - i) / 480.0);
+                        notes[at + i] += (float)(level * Math.Sin(2 * Math.PI * pitch * i / rate + phase));
+                    }
+                }
+            return notes;
+        }
+    }
+
+    [Fact]
+    public void Buzz_PutsNothingIntoSilence_BeforeAnAttack()
+    {
+        const int rate = 48000, silent = rate / 2;
+        float[][] music = Music(rate, 2, Seconds), song = Sum(music, Pattern(music, rate, 1920));
+        List<int> attacks = [];
+        for (int at = 2 * rate + 700; at + rate < song[0].Length; at += 3 * rate + 311) attacks.Add(at);
+        foreach (int at in attacks)
+            foreach (float[] channel in song) Array.Clear(channel, at - silent, silent);
+        AudioCleanupResult result = AudioCleanup.Apply(song, rate, Settings(AudioCleanupLevel.Buzz, 1920));
+        Assert.True(result.PatternRemoved);
+        double loudest = attacks.Max(at => Power([.. result.Channels.Select(channel => channel[(at - 1920)..(at - 48)])]));
+        double attack = attacks.Average(at => Power([.. result.Channels.Select(channel => channel[at..(at + 1920)])]));
+        double before = 10 * Math.Log10(loudest / attack + 1e-30);
+        Assert.True(before < -54, $"the silence before an attack holds {before:0.0} dB of it");
+    }
+
+    [Fact]
+    public void Buzz_FindsNoPattern_InDrumsAlone()
+    {
+        float[] hit = Hit(0.12), bar = new float[48000 * 24];
+        for (int at = 0; at < bar.Length; at += 3 * 1920)
+            for (int i = 0; i < hit.Length && at + i < bar.Length; i++) bar[at + i] += hit[i];
+        float[][] song = [bar];
+        Assert.Same(song, AudioCleanup.Apply(song, 48000, Settings(AudioCleanupLevel.Buzz, 1920)).Channels);
+    }
+
+    [Theory]
+    [InlineData(AudioCleanupLevel.Buzz, float.NaN)]
+    [InlineData(AudioCleanupLevel.Strong, float.PositiveInfinity)]
+    public void AudioThatIsNotFinite_IsLeftAsItIs(AudioCleanupLevel level, float bad)
+    {
+        float[][] song = Music(48000, 2, 5);
+        song[1][100_000] = bad;
+        Assert.Same(song, AudioCleanup.Apply(song, 48000, Settings(level, 1920)).Channels);
     }
 
     [Fact]
@@ -170,6 +242,43 @@ public sealed class AudioCleanupTests
     public void Parse_RefusesAnotherWord_AndNamesTheChoices(string word) =>
         Assert.Contains(AudioCleanupSettings.Words, Assert.Throws<ArgumentException>(() => AudioCleanupSettings.Parse(word)).Message);
 
+    /// <summary>How much of <paramref name="part"/> is lost when it plays over a song with the pattern: 0 for nothing, 1 for all of it.</summary>
+    private static double Taken(int channels, float[] part)
+    {
+        float[][] music = Music(48000, channels, Seconds), song = Sum(music, Pattern(music, 48000, 1920));
+        float[][] mix = Sum(song, [.. song.Select(_ => part)]);
+        float[] alone = Cleaned(song), together = Cleaned(mix);
+        double product = 0, size = 0;
+        for (int i = 0; i < part.Length; i++)
+        {
+            product += (part[i] + alone[i] - together[i]) * (double)part[i];
+            size += (double)part[i] * part[i];
+        }
+        return product / size;
+
+        static float[] Cleaned(float[][] audio)
+        {
+            AudioCleanupResult result = AudioCleanup.Apply(audio, 48000, Settings(AudioCleanupLevel.Buzz, 1920));
+            Assert.True(result.PatternRemoved);
+            return result.Channels[0];
+        }
+    }
+
+    /// <summary>A burst of high noise that dies away in 20 ms steps, as a closed hi-hat does.</summary>
+    private static float[] Hit(double level)
+    {
+        Random random = new(5);
+        float[] hit = new float[5760];
+        double last = 0;
+        for (int i = 0; i < hit.Length; i++)
+        {
+            double noise = 2 * random.NextDouble() - 1;
+            hit[i] = (float)(level * (noise - last) * Math.Exp(-i / 960.0));
+            last = noise;
+        }
+        return hit;
+    }
+
     private static AudioCleanupSettings Settings(AudioCleanupLevel level, double period) => new() { Level = level, PeriodSamples = period };
 
     /// <summary>Plucked notes with eight partials each, none on a multiple of 25 Hz, and broad noise that follows their loudness.</summary>
@@ -198,7 +307,8 @@ public sealed class AudioCleanupTests
     private static float[][] Pattern(float[][] music, int rate, double period)
     {
         Random random = new(9);
-        int harmonics = (int)(0.4 * period);
+        // Up to 20 kHz, the end of the last band that is searched.
+        int harmonics = (int)(20000 * period / rate);
         double[] phase = [.. Enumerable.Range(0, harmonics).Select(_ => 2 * Math.PI * random.NextDouble())];
         // One period in fine steps, read at the fraction of the period that each sample falls on.
         const int fine = 1 << 14;

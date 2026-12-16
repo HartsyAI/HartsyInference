@@ -7,7 +7,7 @@ namespace HartsyInference.Audio.Dsp.Cleanup;
 /// <remarks>The noise is estimated twice, between the partials of each frame and as the steady floor of each frequency over some seconds, and
 /// only sounds near it are lowered, only above 1 kHz and only where the band is far under its loud parts. One gain serves all channels, so the
 /// stereo image stays. It cannot tell soft treble from hiss: in quiet passages of clean music it makes the treble darker.</remarks>
-public static class HissReducer
+internal static class HissReducer
 {
     private const double FadeFromHz = 1000, FadeToHz = 2000, HighestHz = 21000, BandRatio = 1.26, PowerFloor = 1e-12;
     private const double ValleyHz = 280, ValleyPart = 1 / 12.0, ValleyQuantile = 0.25, ValleyScale = 1.6;
@@ -39,7 +39,7 @@ public static class HissReducer
         public Pass(float[][] channels, int sampleRate, HissReduction settings, CancellationToken cancel)
         {
             (_channels, _settings, _cancel, _samples, _rate) = (channels, settings, cancel, channels[0].Length, sampleRate);
-            // About 43 ms at every rate.
+            // The next power of two over 30 ms: 43 ms at 48 kHz, and never more than 60 ms.
             _size = Fft.NextPow2((int)(0.03 * sampleRate));
             (_hop, _bins) = (_size / 4, _size / 2 + 1);
             _frames = (_samples + 2 * _size) / _hop + 1;

@@ -7,7 +7,7 @@ namespace HartsyInference.Audio.Dsp.Cleanup;
 /// <param name="QuietFromDb">How far a moment must lie under the loud parts of its band before anything happens.</param>
 /// <param name="QuietFullDb">How far under them the full depth is allowed.</param>
 /// <param name="SmoothFrames">Frames the gain is averaged over, an odd number, against musical noise.</param>
-public sealed record HissReduction(double DepthDb, double KeepAboveDb, double QuietFromDb, double QuietFullDb, int SmoothFrames)
+internal sealed record HissReduction(double DepthDb, double KeepAboveDb, double QuietFromDb, double QuietFullDb, int SmoothFrames)
 {
     /// <summary>Distance to the noise up to which a sound gets the full depth.</summary>
     public const double FullBelowDb = 3;

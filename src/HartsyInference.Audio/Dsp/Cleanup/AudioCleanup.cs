@@ -1,3 +1,5 @@
+using HartsyInference.Core.Logging;
+
 namespace HartsyInference.Audio.Dsp.Cleanup;
 
 /// <summary>Optional cleanup of generated audio, for any model: first the pattern a frame-based decoder repeats with every frame
@@ -6,7 +8,8 @@ namespace HartsyInference.Audio.Dsp.Cleanup;
 public static class AudioCleanup
 {
     /// <summary>Cleans one piece of audio. Its arrays are never written to.</summary>
-    /// <param name="channels">One array for each channel, all of one length.</param>
+    /// <param name="channels">One array for each channel, all of one length. Audio with a value that is not a finite number is returned as it is,
+    /// with a warning, because one such value would spread over the frames around it.</param>
     /// <exception cref="ArgumentException">A level that removes the pattern alone, without a period; or channels of unequal length.</exception>
     public static AudioCleanupResult Apply(float[][] channels, int sampleRate, AudioCleanupSettings settings, CancellationToken cancel = default)
     {
@@ -18,6 +21,11 @@ public static class AudioCleanup
         cancel.ThrowIfCancellationRequested();
         AudioCleanupResult result = new(channels, 0, false);
         if (settings.Level == AudioCleanupLevel.Off || channels.Length == 0) return result;
+        if (channels.Any(channel => channel.Any(value => !float.IsFinite(value))))
+        {
+            Logs.Warning("[Audio][Cleanup] The audio holds values that are not finite numbers, so it is left as it is.");
+            return result;
+        }
         if (settings.PeriodSamples is { } period) result = PeriodicNoiseRemover.Remove(channels, sampleRate, period, cancel);
         else if (settings.Level == AudioCleanupLevel.Buzz)
             throw new ArgumentException("Removing the repeating pattern needs its period in samples.", nameof(settings));

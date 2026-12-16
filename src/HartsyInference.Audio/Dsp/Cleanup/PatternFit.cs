@@ -12,22 +12,28 @@ internal sealed class PatternFit
 {
     private const int Classes = 8, Rounds = 4;
     private const float LoudnessWidth = 0.7f;
+    private const double SharedPart = 0.8, SharedErrors = 4;
+    // Their multiples need no test of their own: a sound that returns every 6th frame also sets the groups of 2 and 3 apart.
+    private static readonly int[] Cycles = [2, 3, 4, 5, 7];
 
     private readonly int _frames, _values;
     private readonly float[] _re, _im, _weight;
     private readonly double[] _loudness, _centres;
     private readonly int[] _class;
+    private double[] _gain = [];
 
     /// <param name="re">Real parts, one row of <paramref name="values"/> for each frame. Read only.</param>
     /// <param name="im">Imaginary parts, laid out the same.</param>
     /// <param name="weight">How much each value counts in the fit.</param>
     /// <param name="energy">Loudness of the band in each frame, above 0.</param>
-    public PatternFit(float[] re, float[] im, float[] weight, ReadOnlySpan<double> energy, int values)
+    /// <param name="used">The frames to learn from, when not all of them; the others must have no weight. The pattern is still written for every
+    /// frame.</param>
+    public PatternFit(float[] re, float[] im, float[] weight, ReadOnlySpan<double> energy, int values, bool[]? used = null)
     {
         (_re, _im, _weight, _values, _frames) = (re, im, weight, values, energy.Length);
         _loudness = new double[_frames];
         for (int i = 0; i < _frames; i++) _loudness[i] = Math.Log(energy[i]);
-        (_class, _centres) = Classify(_loudness);
+        (_class, _centres) = Classify(_loudness, used);
     }
 
     /// <summary>Writes the pattern of every frame.</summary>
@@ -64,6 +70,7 @@ internal sealed class PatternFit
 
         Template(gain, excluded, patternRe, patternIm);
         Project(_re, _im, patternRe, patternIm, match, size);
+        _gain = gain;
         double matched = 0, scale = 0;
         for (int k = 0; k < _frames; k++)
         {
@@ -76,17 +83,49 @@ internal sealed class PatternFit
         return true;
     }
 
+    /// <summary>Looks for sounds that return on the beat, such as a drum sample, which repeat as exactly as the pattern when the beat falls on
+    /// whole frames. The pattern is in every frame; they are not. So the frames are dealt into groups by their place in a short cycle, and each
+    /// group is compared with the others. Call it after <see cref="Estimate"/>.</summary>
+    /// <returns>The frames of the group that holds least of what the others share, or null when all groups hold it alike.</returns>
+    public bool[]? FramesBetweenHits()
+    {
+        double least = SharedPart;
+        int cycle = 0, chosen = 0, width = 3 * _values;
+        foreach (int groups in Cycles)
+        {
+            double[] sums = new double[groups * width], total = new double[width];
+            for (int k = 0; k < _frames; k++) AddFrame(sums.AsSpan(k % groups * width, width), k, _gain[k], 1);
+            for (int at = 0; at < sums.Length; at++) total[at % width] += sums[at];
+            for (int group = 0; group < groups; group++)
+            {
+                double match = 0, size = 0;
+                for (int at = 0; at < width; at += 3)
+                {
+                    int own = group * width + at;
+                    double others = total[at + 2] - sums[own + 2] + 1e-30;
+                    double re = (total[at] - sums[own]) / others, im = (total[at + 1] - sums[own + 1]) / others;
+                    match += sums[own] * re + sums[own + 1] * im;
+                    size += sums[own + 2] * (re * re + im * im);
+                }
+                // A weight is one over the power of its value, which makes this the standard error of the factor.
+                double error = 1 / Math.Sqrt(2 * size + 1e-30), factor = match / (size + 1e-30) + SharedErrors * error;
+                if (factor < least) (least, cycle, chosen) = (factor, groups, group);
+            }
+        }
+        return cycle == 0 ? null : [.. Enumerable.Range(0, _frames).Select(k => k % cycle == chosen)];
+    }
+
     /// <summary>For every frame the weighted mean shape of all others but its neighbours, as if its gain were 1.</summary>
     private void Template(double[] gain, int excluded, float[] shapeRe, float[] shapeIm)
     {
         int width = 3 * _values;
         double[] total = new double[width], near = new double[width];
-        for (int k = 0; k < _frames; k++) Add(total, k, 1);
-        for (int k = 0; k < Math.Min(excluded, _frames); k++) Add(near, k, 1);
+        for (int k = 0; k < _frames; k++) AddFrame(total, k, gain[k], 1);
+        for (int k = 0; k < Math.Min(excluded, _frames); k++) AddFrame(near, k, gain[k], 1);
         for (int k = 0; k < _frames; k++)
         {
-            if (k + excluded < _frames) Add(near, k + excluded, 1);
-            if (k - excluded - 1 >= 0) Add(near, k - excluded - 1, -1);
+            if (k + excluded < _frames) AddFrame(near, k + excluded, gain[k + excluded], 1);
+            if (k - excluded - 1 >= 0) AddFrame(near, k - excluded - 1, gain[k - excluded - 1], -1);
             int row = k * _values;
             for (int v = 0; v < _values; v++)
             {
@@ -95,18 +134,19 @@ internal sealed class PatternFit
                 shapeIm[row + v] = (float)((total[3 * v + 1] - near[3 * v + 1]) / weight);
             }
         }
+    }
 
-        void Add(double[] sums, int frame, int sign)
+    /// <summary>Adds one frame to the sums behind a weighted mean shape: real part, imaginary part and weight of every value.</summary>
+    private void AddFrame(Span<double> sums, int frame, double gain, int sign)
+    {
+        int row = frame * _values;
+        double g = sign * gain, square = g * gain;
+        for (int v = 0; v < _values; v++)
         {
-            int row = frame * _values;
-            double g = sign * gain[frame], square = g * gain[frame];
-            for (int v = 0; v < _values; v++)
-            {
-                double w = _weight[row + v];
-                sums[3 * v] += g * w * _re[row + v];
-                sums[3 * v + 1] += g * w * _im[row + v];
-                sums[3 * v + 2] += square * w;
-            }
+            double w = _weight[row + v];
+            sums[3 * v] += g * w * _re[row + v];
+            sums[3 * v + 1] += g * w * _im[row + v];
+            sums[3 * v + 2] += square * w;
         }
     }
 
@@ -208,10 +248,10 @@ internal sealed class PatternFit
         return curve[above - 1] + (curve[above] - curve[above - 1]) * part;
     }
 
-    /// <summary>Sorts the frames into classes that hold equally many, and leaves out classes that stay empty.</summary>
-    private static (int[] Class, double[] Centres) Classify(double[] loudness)
+    /// <summary>Sorts the frames into classes that hold equally many used frames, and leaves out classes that stay empty.</summary>
+    private static (int[] Class, double[] Centres) Classify(double[] loudness, bool[]? used)
     {
-        float[] sorted = [.. loudness.Select(value => (float)value)];
+        float[] sorted = [.. loudness.Where((_, k) => used is null || used[k]).Select(value => (float)value)];
         Array.Sort(sorted);
         double[] edges = [.. Enumerable.Range(0, Classes).Select(i => SampleQuantile.OfSorted(sorted, i / (double)Classes))];
         int[] chosen = new int[loudness.Length], count = new int[Classes], place = new int[Classes];
@@ -221,6 +261,7 @@ internal sealed class PatternFit
             int at = Classes - 1;
             while (at > 0 && edges[at] > (float)loudness[k]) at--;
             chosen[k] = at;
+            if (used is not null && !used[k]) continue;
             count[at]++;
             sum[at] += loudness[k];
         }
@@ -230,7 +271,7 @@ internal sealed class PatternFit
             place[i] = centres.Count;
             if (count[i] > 0) centres.Add(sum[i] / count[i]);
         }
-        for (int k = 0; k < chosen.Length; k++) chosen[k] = place[chosen[k]];
+        for (int k = 0; k < chosen.Length; k++) chosen[k] = Math.Min(place[chosen[k]], centres.Count - 1);
         return (chosen, [.. centres]);
     }
 
