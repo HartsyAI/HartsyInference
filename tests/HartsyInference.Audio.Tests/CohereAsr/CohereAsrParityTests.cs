@@ -55,15 +55,13 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
         string model = Environment.GetEnvironmentVariable(modelVariable)!;
         string reference = Environment.GetEnvironmentVariable(referenceVariable)!;
         using CohereAsrModel asr = CohereAsrModel.Load(model);
+        // The stages run under the same exact-float32 setting Transcribe uses (HARTSY_COHERE_ASR_TF32=1 measures the engine-wide TF32 GEMMs instead).
+        using ExactGemmScope exact = new(backend, Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_TF32") != "1");
         asr.PreloadWeights(backend);
         foreach ((string name, string wav, string language) in Clips)
         {
             string dump = Path.Combine(reference, name + ".safetensors");
-            if (!File.Exists(dump))
-            {
-                output.WriteLine($"{name}: no dump at {dump}");
-                continue;
-            }
+            Assert.True(File.Exists(dump), $"{name}: the official-reference dump '{dump}' is missing (make it with tests/python-reference/cohere-asr/official_ref.py)");
             using SafeTensorsLoader loader = new();
             loader.Load(dump);
             Dictionary<string, Tensor> expected = loader.GetAllTensors();

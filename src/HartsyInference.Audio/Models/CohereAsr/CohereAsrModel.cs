@@ -100,6 +100,9 @@ public sealed class CohereAsrModel : IDisposable
         }
     }
 
+    /// <summary>Whether a transcription runs its GEMMs in exact float32 (no TF32), as the reference does. Public so a test can measure the other setting.</summary>
+    public bool ExactGemms { get; set; } = true;
+
     /// <summary>Transcribes mono 16 kHz audio of any length.</summary>
     /// <param name="language">A language code, or null to let the model detect it.</param>
     /// <param name="verbatim">The verbatim style (as spoken, no normalization) rather than the clean one.</param>
@@ -107,6 +110,9 @@ public sealed class CohereAsrModel : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
+        // The reference runs in float32 with the checkpoint's BF16 weights widened: without the exact scope CUDA multiplies in TF32/BF16 and a Japanese
+        // clip's encoder drifts to a few percent, enough to drop a token (measured on the 3060, see the PR text).
+        using ExactGemmScope exact = new(backend, ExactGemms);
         PreloadWeights(backend);
         int[] prompt = Tokenizer.Prompt(language, verbatim);
         if (audio.Length / (double)CohereAsrConfig.SampleRate <= LongAudioThresholdSeconds)
