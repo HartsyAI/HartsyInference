@@ -1,3 +1,4 @@
+using HartsyInference.LLM.Decision;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.LLM.Decision.Nemotron;
@@ -30,10 +31,10 @@ public sealed class NemotronDecisionAnswersTests
     [Fact]
     public void Probabilities_AreASoftmaxOfTheTemperedLogits()
     {
-        double[] p = NemotronDecisionAnswers.Probabilities([1f, 2f, 3f], 1.0);
+        double[] p = DecisionMath.Softmax([1f, 2f, 3f], 1.0);
         Assert.Equal(1.0, p.Sum(), 12);
         Assert.Equal(Math.Exp(-2) / (Math.Exp(-2) + Math.Exp(-1) + 1), p[0], 12);
-        double[] hot = NemotronDecisionAnswers.Probabilities([0f, 2f], 2.0);
+        double[] hot = DecisionMath.Softmax([0f, 2f], 2.0);
         Assert.Equal(1 / (1 + Math.E), hot[0], 12);
     }
 

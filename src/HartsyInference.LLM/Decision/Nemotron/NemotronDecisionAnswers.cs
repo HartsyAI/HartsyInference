@@ -6,15 +6,6 @@ namespace HartsyInference.LLM.Decision.Nemotron;
 /// <c>decode_decision</c> returns).</summary>
 internal static class NemotronDecisionAnswers
 {
-    /// <summary>Softmax of <paramref name="logits"/> divided by <paramref name="temperature"/>.</summary>
-    internal static double[] Probabilities(float[] logits, double temperature)
-    {
-        double max = logits.Max() / temperature;
-        double[] p = [.. logits.Select(l => Math.Exp(l / temperature - max))];
-        double sum = p.Sum();
-        return [.. p.Select(v => v / sum)];
-    }
-
     /// <summary>Writes the answer object of <paramref name="q"/>: a boolean gives the probability of <c>true</c>; a choice its best option, a confidence rescaled so
     /// uniform is 0, and every probability; a score the expected level, the levels' descriptions, a confidence from the distance to the best level, and every probability.</summary>
     internal static void Write(Utf8JsonWriter w, NemotronDecisionQuestion q, double[] probabilities)
@@ -35,7 +26,7 @@ internal static class NemotronDecisionAnswers
         {
             w.WriteString("choice", q.Options[best]);
             w.WriteNumber("confidence", n == 1 ? 1.0 : Math.Max(0.0, (probabilities[best] - 1.0 / n) / (1 - 1.0 / n)));
-            WriteProbabilities(w, q, probabilities);
+            DecisionResponse.WriteProbabilities(w, q.Options, probabilities);
         }
         else
         {
@@ -57,18 +48,7 @@ internal static class NemotronDecisionAnswers
             }
             w.WriteEndObject();
             w.WriteNumber("confidence", n == 1 ? 1.0 : Math.Max(0.0, 1 - distance / uniform));
-            WriteProbabilities(w, q, probabilities);
-        }
-        w.WriteEndObject();
-    }
-
-    private static void WriteProbabilities(Utf8JsonWriter w, NemotronDecisionQuestion q, double[] probabilities)
-    {
-        w.WritePropertyName("probabilities");
-        w.WriteStartObject();
-        for (int i = 0; i < probabilities.Length; i++)
-        {
-            w.WriteNumber(q.Options[i], probabilities[i]);
+            DecisionResponse.WriteProbabilities(w, q.Options, probabilities);
         }
         w.WriteEndObject();
     }

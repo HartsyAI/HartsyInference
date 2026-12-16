@@ -42,8 +42,9 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
     }
 
     /// <summary>Answers a <c>/v1/systemone</c> request body with the matching response body.</summary>
-    public string Decide(IBackend backend, string requestJson)
+    public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
         using JsonDocument doc = JsonDocument.Parse(requestJson);
         JsonElement request = doc.RootElement;
         if (request.ValueKind != JsonValueKind.Object || !request.TryGetProperty("model", out JsonElement model)
@@ -73,28 +74,16 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
         float[] hidden = _backbone.ForwardHiddenStates(backend, record.InputIds);
         float[][] logits = _head.Forward(backend, hidden, record.InputIds.Length, record.InputIds, record.Questions, OutputRow);
 
-        using MemoryStream stream = new();
-        using (Utf8JsonWriter w = new(stream))
+        return DecisionResponse.Write(model.GetString(), w =>
         {
-            w.WriteStartObject();
-            w.WriteString("model", model.GetString());
-            w.WritePropertyName("answers");
-            w.WriteStartObject();
             for (int i = 0; i < record.Questions.Length; i++)
             {
                 ClefQuestionSpans span = record.Questions[i];
                 w.WritePropertyName(span.QuestionId);
-                WriteAnswer(w, questions.GetProperty(span.QuestionId), span.OptionIds, Softmax(logits[i]));
+                WriteAnswer(w, questions.GetProperty(span.QuestionId), span.OptionIds, DecisionMath.Softmax(logits[i]));
             }
-            w.WriteEndObject();
-            w.WritePropertyName("usage");
-            w.WriteStartObject();
-            w.WriteNumber("input_tokens", record.InputIds.Length);
-            w.WriteNumber("output_tokens", 0);
-            w.WriteEndObject();
-            w.WriteEndObject();
-        }
-        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+            return record.InputIds.Length;
+        });
     }
 
     /// <summary>Releases the trunk and head.</summary>
@@ -126,14 +115,6 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
         JsonValueKind.String => criteria.GetString() is { Length: 0 },
         _ => false,
     };
-
-    private static double[] Softmax(float[] logits)
-    {
-        double max = logits.Max();
-        double[] p = logits.Select(l => Math.Exp(l - max)).ToArray();
-        double sum = p.Sum();
-        return p.Select(v => v / sum).ToArray();
-    }
 
     private static double Round(double value) => Math.Round(value, 4, MidpointRounding.ToEven);
 
@@ -192,13 +173,5 @@ public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
     }
 
     private static void WriteProbabilities(Utf8JsonWriter w, string[] keys, Dictionary<string, double> byOption)
-    {
-        w.WritePropertyName("probabilities");
-        w.WriteStartObject();
-        foreach (string key in keys)
-        {
-            w.WriteNumber(key, Round(byOption[key]));
-        }
-        w.WriteEndObject();
-    }
+        => DecisionResponse.WriteProbabilities(w, keys, [.. keys.Select(k => Round(byOption[k]))]);
 }

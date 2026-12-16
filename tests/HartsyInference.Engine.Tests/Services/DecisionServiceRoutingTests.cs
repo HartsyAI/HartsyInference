@@ -42,10 +42,23 @@ public sealed class DecisionServiceRoutingTests : IDisposable
     }
 
     [Fact]
-    public async Task ANemotronConfigWithoutTheDecisionContract_IsNotMistakenForOne()
+    public async Task ANemotronConfigWithoutTheDecisionContract_IsRefusedNamingTheMissingFile()
     {
         File.WriteAllText(Path.Combine(_directory, "config.json"), """{"architectures":["NemotronForDecision"]}""");
+        File.WriteAllBytes(Path.Combine(_directory, "model.safetensors"), []);
 
-        await Assert.ThrowsAsync<HartsyInferenceException>(Decide);
+        FileNotFoundException ex = await Assert.ThrowsAsync<FileNotFoundException>(Decide);
+
+        Assert.Contains("'decision.json' is missing", ex.Message);
+    }
+
+    [Fact]
+    public async Task AnUnknownArchitecture_IsRefusedByName()
+    {
+        File.WriteAllText(Path.Combine(_directory, "config.json"), """{"architectures":["SomethingElseForDecision"]}""");
+
+        HartsyInferenceException ex = await Assert.ThrowsAsync<HartsyInferenceException>(Decide);
+
+        Assert.Contains("SomethingElseForDecision", ex.Message);
     }
 }

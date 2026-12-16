@@ -2,12 +2,12 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
-namespace HartsyInference.LLM.Decision.Clef;
+namespace HartsyInference.LLM.Decision;
 
 /// <summary>Renders JSON the way Python's <c>json.dumps(ensure_ascii=False, ...)</c> does, because the exact characters are what get
 /// tokenized. Clef uses <c>separators=(",", ":"), sort_keys=True</c> (<see cref="Render"/>); Nemotron Decision uses the defaults, <c>", "</c> and
 /// <c>": "</c> in request order (<see cref="Dumps"/>).</summary>
-internal static class ClefJson
+internal static class PythonJson
 {
     /// <summary>A string is used as is; anything else is serialized canonically.</summary>
     internal static string Render(JsonElement value)

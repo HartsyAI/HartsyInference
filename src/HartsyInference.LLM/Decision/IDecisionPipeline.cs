@@ -8,5 +8,6 @@ public interface IDecisionPipeline : IDisposable
 {
     /// <summary>Answers a <c>/v1/systemone</c> request body with the matching response body.</summary>
     /// <exception cref="ArgumentException">The request is malformed (the API reports it as a 400).</exception>
-    string Decide(IBackend backend, string requestJson);
+    /// <exception cref="OperationCanceledException"><paramref name="cancel"/> was cancelled; a pipeline checks it between questions and between layers.</exception>
+    string Decide(IBackend backend, string requestJson, CancellationToken cancel = default);
 }

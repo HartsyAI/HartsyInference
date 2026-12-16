@@ -128,6 +128,10 @@ public sealed record NemotronDecisionConfig
             ?? throw new HartsyInferenceException("Nemotron Decision decision.json: state_end_token_id is required.");
         if (stateEnd == readout) throw new HartsyInferenceException("Nemotron Decision decision.json: state_end_token_id must differ from readout_token_id.");
 
+        string layout = dec.OptionalString("decision_attention_layout") ?? OwnQuestionLayout;
+        if (layout != OwnQuestionLayout)
+            throw new HartsyInferenceException($"Nemotron Decision decision.json: decision_attention_layout '{layout}' is not supported; this runtime reads {OwnQuestionLayout} only (the packed layouts need block attention masks and per-block positions).");
+
         return new NemotronDecisionConfig
         {
             Trunk = trunk,
@@ -140,7 +144,7 @@ public sealed record NemotronDecisionConfig
             MaxQuestions = dec.Int("max_questions", 512),
             MaxInputTokens = dec.Int("max_input_tokens", 131_072),
             MaxCandidatesPerRead = dec.Int("max_candidates_per_read", 1_024),
-            AttentionLayout = dec.OptionalString("decision_attention_layout") ?? OwnQuestionLayout,
+            AttentionLayout = layout,
         };
     }
 

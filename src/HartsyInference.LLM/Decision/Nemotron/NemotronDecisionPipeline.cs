@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
@@ -87,7 +86,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
     public NemotronDecisionConfig Config => _config;
 
     /// <inheritdoc/>
-    public string Decide(IBackend backend, string requestJson)
+    public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         using JsonDocument doc = JsonDocument.Parse(requestJson);
@@ -95,40 +94,36 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(request, _config, out JsonElement state);
         int[] stateIds = _prompt.StateIds(state);
 
-        // Ministral 3 scales each query by 1 + beta * ln(1 + floor(position / original_max_position_embeddings)); the shared attention does not, so a read
-        // past that position (16,384) would be silently wrong.
+        // Every question is rendered and measured before the first read, as upstream's prepare_decisions does, so a request that is too long fails at once and not after
+        // the early questions have been scored. Ministral 3 scales each query by 1 + beta * ln(1 + floor(position / original_max_position_embeddings)); the shared
+        // attention does not, so a read past that position (16,384) would be silently wrong.
         int limit = Math.Min(_config.MaxInputTokens, _config.UnscaledPositions);
-        using MemoryStream stream = new();
-        using Utf8JsonWriter writer = new(stream);
-        writer.WriteStartObject();
-        if (request.TryGetProperty("model", out JsonElement model) && model.ValueKind == JsonValueKind.String)
+        int[][] reads = new int[questions.Length][];
+        for (int i = 0; i < questions.Length; i++)
         {
-            writer.WriteString("model", model.GetString());
-        }
-        writer.WritePropertyName("answers");
-        writer.WriteStartObject();
-        long inputTokens = 0;
-        foreach (NemotronDecisionQuestion q in questions)
-        {
+            NemotronDecisionQuestion q = questions[i];
             int[] ids = [.. stateIds, .. _prompt.QuestionIds(q)];
             if (ids.Length > _config.MaxInputTokens)
                 throw new ArgumentException($"{q.Name}: {ids.Length} tokens exceed max_input_tokens={_config.MaxInputTokens}; input is not truncated");
             if (ids.Length > limit)
                 throw new NotSupportedException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the position where Ministral 3 starts scaling its queries (llama_4_scaling_beta), which this runtime does not apply yet.");
-            float[] logits = Score(backend, ids, q);
-            inputTokens += ids.Length;
-            writer.WritePropertyName(q.Name);
-            NemotronDecisionAnswers.Write(writer, q, NemotronDecisionAnswers.Probabilities(logits, _config.Temperature[q.Type]));
+            reads[i] = ids;
         }
-        writer.WriteEndObject();
-        writer.WritePropertyName("usage");
-        writer.WriteStartObject();
-        writer.WriteNumber("input_tokens", inputTokens);
-        writer.WriteNumber("output_tokens", 0);
-        writer.WriteEndObject();
-        writer.WriteEndObject();
-        writer.Flush();
-        return Encoding.UTF8.GetString(stream.ToArray());
+        string? model = request.TryGetProperty("model", out JsonElement m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
+        return DecisionResponse.Write(model, writer =>
+        {
+            long inputTokens = 0;
+            for (int i = 0; i < questions.Length; i++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                NemotronDecisionQuestion q = questions[i];
+                float[] logits = Score(backend, reads[i], q, cancel);
+                inputTokens += reads[i].Length;
+                writer.WritePropertyName(q.Name);
+                NemotronDecisionAnswers.Write(writer, q, DecisionMath.Softmax(logits, _config.Temperature[q.Type]));
+            }
+            return inputTokens;
+        });
     }
 
     /// <inheritdoc/>
@@ -140,7 +135,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
     }
 
     /// <summary>Final hidden states of the last position of <paramref name="ids"/>, then the label rows of <c>lm_head</c> dotted with it.</summary>
-    internal float[] Score(IBackend backend, int[] ids, NemotronDecisionQuestion q)
+    internal float[] Score(IBackend backend, int[] ids, NemotronDecisionQuestion q, CancellationToken cancel = default)
     {
         int hidden = _config.Trunk.HiddenSize;
         using Tensor embeds = new(new TensorShape(1, ids.Length, hidden), DType.F32);
@@ -150,7 +145,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             Qwen35Model.CopyEmbeddingRow(_embedding, ids[s], hidden, (float*)embeds.DataPointer + (long)s * hidden);
         }
         using KvCache cache = new(_config.Trunk.NumLayers, 1, _config.Trunk.NumKvHeads, _config.Trunk.HeadDim);
-        using Tensor states = _trunk.ForwardEmbeds(backend, embeds, ids.Length, 0, cache, applyFinalNorm: true);
+        using Tensor states = _trunk.ForwardEmbeds(backend, embeds, ids.Length, 0, cache, applyFinalNorm: true, cancel: cancel);
         ReadOnlySpan<float> last = states.AsReadOnlySpan<float>().Slice((ids.Length - 1) * hidden, hidden);
         int[] codes = _prompt.Labels(q.Type);
         float[] logits = new float[q.Options.Length];
