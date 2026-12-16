@@ -11,7 +11,8 @@ public sealed unsafe partial class Qwen35Model
     /// reuse it for every denoising step.</summary>
     public sealed class WholeSequence : IDisposable
     {
-        internal WholeSequence(int length, int memoryStart, Tensor cos, Tensor sin, Tensor reversed, IReadOnlyDictionary<int, (Tensor Key, Tensor Value, float Scale)> memories)
+        internal WholeSequence(int length, int memoryStart, Tensor cos, Tensor sin, Tensor reversed, IReadOnlyDictionary<int, (Tensor Key, Tensor Value, float Scale)> memories,
+            IReadOnlyDictionary<int, Tensor> unread)
         {
             Length = length;
             MemoryStart = memoryStart;
@@ -19,6 +20,7 @@ public sealed unsafe partial class Qwen35Model
             Sin = sin;
             Reversed = reversed;
             Memories = memories;
+            Unread = unread;
         }
 
         /// <summary>Rows of the sequence.</summary>
@@ -34,6 +36,9 @@ public sealed unsafe partial class Qwen35Model
 
         internal IReadOnlyDictionary<int, (Tensor Key, Tensor Value, float Scale)> Memories { get; }
 
+        /// <summary>Zeros for the rows that read no memory, <c>[1, MemoryStart, width]</c> by width.</summary>
+        internal IReadOnlyDictionary<int, Tensor> Unread { get; }
+
         public void Dispose()
         {
             Cos.Dispose();
@@ -44,6 +49,7 @@ public sealed unsafe partial class Qwen35Model
                 key.Dispose();
                 value.Dispose();
             }
+            foreach (Tensor zeros in Unread.Values) zeros.Dispose();
         }
     }
 
@@ -56,11 +62,18 @@ public sealed unsafe partial class Qwen35Model
         ArgumentOutOfRangeException.ThrowIfNegative(memoryStart);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(memoryStart, length);
         Dictionary<int, (Tensor, Tensor, float)> heads = [];
+        Dictionary<int, Tensor> unread = [];
         if (memories is not null)
         {
             foreach ((int layer, LayerMemory memory) in memories)
             {
                 int count = _isLinear[layer] ? NumKHeads : NumHeads, width = _isLinear[layer] ? HeadKDim : AttnHeadDim;
+                if (memoryStart > 0 && !unread.ContainsKey(count * width))
+                {
+                    Tensor zeros = new(new TensorShape(1, memoryStart, count * width), DType.F32);
+                    zeros.AsSpan<float>().Clear();
+                    unread[count * width] = zeros;
+                }
                 heads[layer] = (HeadMajor(memory.Key, count, width), HeadMajor(memory.Value, count, width), memory.Scale);
             }
         }
@@ -70,7 +83,7 @@ public sealed unsafe partial class Qwen35Model
         BuildRope(cos, sin, length, 0, AttnHeadDim, RotaryDim, RopeTheta);
         int[] reversed = new int[length];
         for (int i = 0; i < length; i++) reversed[i] = length - 1 - i;
-        return new WholeSequence(length, memoryStart, cos, sin, IndexTensor.Rows(reversed), heads);
+        return new WholeSequence(length, memoryStart, cos, sin, IndexTensor.Rows(reversed), heads, unread);
     }
 
     /// <summary>Runs <paramref name="rows"/> (<c>[1, length, DModel]</c>, taken over) through every layer as one complete sequence and returns the final-norm hidden state
@@ -96,7 +109,7 @@ public sealed unsafe partial class Qwen35Model
             Tensor mixed = _isLinear[i] ? ScanWhole(backend, h, i, sequence, tap) : FullAttnCore(backend, h, i, seq, sequence.Cos, sequence.Sin, tap);
             if (remembers)
             {
-                Tensor read = ReadMemory(backend, tap.Query!, memory.Key, memory.Value, sequence.MemoryStart);
+                Tensor read = ReadMemory(backend, tap.Query!, memory.Key, memory.Value, sequence);
                 Tensor sum = new(flat, DType.F32);
                 backend.AffineMix(sum, mixed, read, 1f, memory.Scale);
                 mixed.Dispose(); read.Dispose();
@@ -139,10 +152,10 @@ public sealed unsafe partial class Qwen35Model
         return output;
     }
 
-    /// <summary>Attends every row's query to a layer's learned rows; the rows before <paramref name="first"/> get zeros.</summary>
-    private static Tensor ReadMemory(IBackend backend, Tensor query, Tensor key, Tensor value, int first)
+    /// <summary>Attends every row's query to a layer's learned rows; the rows before <see cref="WholeSequence.MemoryStart"/> get zeros.</summary>
+    private static Tensor ReadMemory(IBackend backend, Tensor query, Tensor key, Tensor value, WholeSequence sequence)
     {
-        int seq = (int)query.Shape[1], heads = (int)key.Shape[1], width = (int)key.Shape[3], flat = heads * width, count = seq - first;
+        int first = sequence.MemoryStart, seq = (int)query.Shape[1], heads = (int)key.Shape[1], width = (int)key.Shape[3], flat = heads * width, count = seq - first;
         using Tensor reading = new(new TensorShape(count, flat), DType.F32);
         backend.SliceRows(reading, query, first);
         using Tensor q = reading.IntoShape(new TensorShape(1, count, heads, width));
@@ -153,10 +166,8 @@ public sealed unsafe partial class Qwen35Model
         Tensor read = new(new TensorShape(1, count, flat), DType.F32);
         backend.Permute0213(read, attended, heads, count, width);
         if (first == 0) return read;
-        using Tensor none = new(new TensorShape(1, first, flat), DType.F32);
-        none.AsSpan<float>().Clear();
         Tensor all = new(new TensorShape(1, seq, flat), DType.F32);
-        backend.Concat(all, [none, read], 1);
+        backend.Concat(all, [sequence.Unread[flat], read], 1);
         read.Dispose();
         return all;
     }

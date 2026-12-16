@@ -7,7 +7,8 @@ namespace HartsyInference.Audio.Models.Music;
 /// <summary>The flow stage of ACE Music V1 Flash: 24 Qwen3.5 layers over the text, the time step and one row for each music token, which predict the velocity of the audio
 /// latents. The whole song is one sequence.</summary>
 /// <remarks>The Gated DeltaNet layers scan forwards and backwards in turn, the attention layers see every row, and layers 18 to 23 also read 16 learned rows each. The weights
-/// stay the caller's and must outlive the model.</remarks>
+/// stay the caller's and must outlive the model. Follows <c>dit_model.py</c> and <c>dit_tower.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit
+/// 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0); the weights have a licence of their own, see <see cref="AceFlashLanguageModel"/>.</remarks>
 public sealed class AceFlashFlowModel : IDisposable
 {
     /// <summary>Channels of an audio latent.</summary>
@@ -16,7 +17,17 @@ public sealed class AceFlashFlowModel : IDisposable
     /// <summary>Latent frames, and music tokens, in a second.</summary>
     public const int FramesPerSecond = 25;
 
-    private const int FirstRefined = 18, TimeFrequencies = 256, MarkEvery = 5;
+    /// <summary>The longest song: 600 seconds.</summary>
+    public const int MaxFrames = 600 * FramesPerSecond;
+
+    private const int Layers = 24, FirstRefined = 18, TimeFrequencies = 256, MarkEvery = 5;
+
+    /// <summary>What <see cref="Song.Velocity"/> and <see cref="Prepare"/> multiply with besides the trunk and the parts of <c>proj_in.weight</c> and <c>proj_out.weight</c>.</summary>
+    private static readonly string[] StepWeights =
+        ["target_proj.weight", "target_proj.bias", "t_embed.mlp.0.weight", "t_embed.mlp.0.bias", "t_embed.mlp.2.weight", "t_embed.mlp.2.bias", "proj_out.bias", "flow_head.weight", "flow_head.bias"];
+
+    private static readonly string[] SongWeights =
+        ["src_proj.weight", "src_proj.bias", "prompt_proj.weight", "prompt_proj.bias", "lyric_proj.weight", "lyric_proj.bias", "proj_in.bias", "embeddings.music_token_proj.weight"];
 
     private readonly Qwen35Model _trunk;
     private readonly Dictionary<int, LayerMemory> _memories = [];
@@ -33,9 +44,11 @@ public sealed class AceFlashFlowModel : IDisposable
         _timeMarks = Get("embeddings.time_embed.weight");
         _maskEmbedding = Get("embeddings.mask_embed.weight");
         _nullVocal = Get("vocal_ref_encoder.null_token");
+        foreach (string name in (string[])[.. StepWeights, .. SongWeights]) Get(name);
         Dictionary<string, Tensor> trunk = Under(weights, "layers.", "flow.layers.");
         trunk["flow.norm.weight"] = Get("final_norm.weight");
         Qwen35HfConfig config = Qwen35HfConfig.FromWeights(trunk, "flow");
+        if (config.NumLayers != Layers) throw new InvalidDataException($"The flow stage of ACE Music V1 Flash has {Layers} layers; this checkpoint has {config.NumLayers} in a row.");
         for (int i = FirstRefined; i < config.NumLayers; i++)
         {
             using Tensor scale = Get($"layers.{i}.refiner_scale").CastTo(DType.F32);
@@ -85,15 +98,12 @@ public sealed class AceFlashFlowModel : IDisposable
         foreach (Tensor t in _trunk.EnumerateWeights()) yield return t;
         yield return _targetIn;
         yield return _projectOut;
-        foreach (string name in (string[])["target_proj.weight", "target_proj.bias", "t_embed.mlp.0.weight", "t_embed.mlp.0.bias", "t_embed.mlp.2.weight", "t_embed.mlp.2.bias",
-                                           "proj_out.bias", "flow_head.weight", "flow_head.bias"])
-        {
-            yield return Get(name);
-        }
+        foreach (string name in StepWeights) yield return Get(name);
     }
 
     /// <summary>Prepares a song: everything that does not change between steps.</summary>
-    /// <param name="codes">The music tokens, one for each latent frame. An odd number gets one silent frame more, which the result leaves out.</param>
+    /// <param name="codes">The music tokens, one for each latent frame. An odd number gets one silent frame more, which the result leaves out. At most
+    /// <see cref="MaxFrames"/>.</param>
     /// <param name="prompt">The caption's encoding, <c>[1, tokens, 1024]</c>.</param>
     /// <param name="lyrics">The lyrics' encoding, <c>[1, tokens, 1024]</c>.</param>
     public Song Prepare(IBackend backend, IReadOnlyList<int> codes, Tensor prompt, Tensor lyrics)
@@ -104,6 +114,11 @@ public sealed class AceFlashFlowModel : IDisposable
         ArgumentNullException.ThrowIfNull(lyrics);
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentOutOfRangeException.ThrowIfZero(codes.Count, nameof(codes));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(codes.Count, MaxFrames, nameof(codes));
+        foreach (int code in codes)
+        {
+            if ((uint)code >= (uint)_musicEmbedding.Shape[0]) throw new ArgumentOutOfRangeException(nameof(codes), code, $"A music token is in [0, {_musicEmbedding.Shape[0]}).");
+        }
         int frames = codes.Count, rows = frames + frames % 2, hidden = Hidden;
         int promptRows = (int)prompt.Shape[1], lyricRows = (int)lyrics.Shape[1], audioStart = promptRows + lyricRows + 2;
 
@@ -125,7 +140,7 @@ public sealed class AceFlashFlowModel : IDisposable
             backend.Concat(prefix, [promptIn, lyricIn, vocal], 1);
         }
         Tensor? pad = frames == rows ? null : Rows(_silence, 1, _ => frames % (int)_silence.Shape[1]);
-        return new Song(this, frames, rows, audioStart, prefix, fixedPart, pad, _trunk.PrepareWholeSequence(audioStart + rows, _memories, audioStart));
+        return new Song(this, backend, frames, rows, audioStart, prefix, fixedPart, pad, _trunk.PrepareWholeSequence(audioStart + rows, _memories, audioStart));
     }
 
     public void Dispose()
@@ -167,6 +182,10 @@ public sealed class AceFlashFlowModel : IDisposable
     /// <summary>A block of a matrix's columns, in the matrix's own type.</summary>
     private static Tensor Columns(Tensor matrix, int first, int count)
     {
+        if (matrix.QuantInfo is not null || !(matrix.DType == DType.F32 || matrix.DType == DType.BF16 || matrix.DType == DType.F16))
+        {
+            throw new NotSupportedException($"The flow stage of ACE Music V1 Flash takes its input and output projections in F32, BF16 or F16; this checkpoint has one in {matrix.DType}.");
+        }
         int rows = (int)matrix.Shape[0], width = (int)matrix.Shape[1], size = matrix.DType.SizeInBytes;
         Tensor output = new(new TensorShape(rows, count), matrix.DType);
         ReadOnlySpan<byte> source = matrix.AsReadOnlySpan<byte>();
@@ -194,14 +213,16 @@ public sealed class AceFlashFlowModel : IDisposable
     public sealed class Song : IDisposable
     {
         private readonly AceFlashFlowModel _model;
+        private readonly IBackend _backend;
         private readonly int _rows, _audioStart;
         private readonly Tensor _prefix, _fixed;
         private readonly Tensor? _pad;
         private readonly Qwen35Model.WholeSequence _sequence;
 
-        internal Song(AceFlashFlowModel model, int frames, int rows, int audioStart, Tensor prefix, Tensor fixedPart, Tensor? pad, Qwen35Model.WholeSequence sequence)
+        internal Song(AceFlashFlowModel model, IBackend backend, int frames, int rows, int audioStart, Tensor prefix, Tensor fixedPart, Tensor? pad, Qwen35Model.WholeSequence sequence)
         {
             _model = model;
+            _backend = backend;
             Frames = frames;
             _rows = rows;
             _audioStart = audioStart;
@@ -209,14 +230,18 @@ public sealed class AceFlashFlowModel : IDisposable
             _fixed = fixedPart;
             _pad = pad;
             _sequence = sequence;
+            // Both live only on the device and serve every step.
+            backend.PinActivation(prefix);
+            backend.PinActivation(fixedPart);
         }
 
         /// <summary>Latent frames.</summary>
         public int Frames { get; }
 
         /// <summary>The velocity at flow time <paramref name="time"/> (1 is noise, 0 the song) for the noisy latents, both <c>[1, frames, 128]</c>. The caller owns the result.</summary>
-        public Tensor Velocity(IBackend backend, Tensor latents, double time)
+        public Tensor Velocity(Tensor latents, double time)
         {
+            IBackend backend = _backend;
             AceFlashFlowModel m = _model;
             int hidden = m.Hidden;
             Tensor? padded = null;
@@ -259,6 +284,8 @@ public sealed class AceFlashFlowModel : IDisposable
 
         public void Dispose()
         {
+            _backend.UnpinActivation(_prefix);
+            _backend.UnpinActivation(_fixed);
             _prefix.Dispose();
             _fixed.Dispose();
             _pad?.Dispose();
