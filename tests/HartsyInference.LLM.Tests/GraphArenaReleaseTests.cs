@@ -104,6 +104,39 @@ public sealed class GraphArenaReleaseTests
         Assert.Empty(state.ArenaBuffers);
     }
 
+    // A capture with no arena (or one that overflowed) records its allocations as graph memory, which the graph frees with itself. Once the
+    // graph goes, nothing may stay bound there or be freed by a cache: an activation, a sidecar, a cached cast, a cached-set entry or a parked
+    // orphan at one of those addresses is dropped, and anything outside them is kept.
+    [Fact]
+    public void ReleasedGraphMemory_LeavesNoBindingsSidecarsCastsOrOrphans_AndKeepsTheRest()
+    {
+        GpuTransferHelper.State state = new();
+        GpuTransferHelper.BeginGraphAllocations(state);
+        ulong output = 0x500000, sidecar = 0x500100, cast = 0x500200, orphan = 0x500300, outside = 0x900000;
+        foreach (ulong p in (ulong[])[output, sidecar, sidecar + 32, sidecar + 64, cast, orphan]) state.CaptureGraphAllocations!.Add(p);
+        HashSet<ulong>? graphMemory = GpuTransferHelper.EndGraphAllocations(state, live: true);
+        Assert.NotNull(graphMemory);
+        Assert.Equal(graphMemory, state.GraphAllocations);
+        Tensor bound = new(new TensorShape(16), DType.F32), kept = new(new TensorShape(16), DType.F32);
+        Tensor weight = new(new TensorShape(16, 16), DType.Q8_0);
+        state.ActivationCache[bound] = (output, 64);
+        state.ActivationCache[kept] = (outside, 64);
+        state.CachedPointers.UnionWith([output, outside, cast, orphan]);
+        state.SidecarCache[kept] = (sidecar, sidecar + 32, sidecar + 64, 32);
+        state.WeightCastCache[weight] = new() { [DType.F16] = (cast, 512) };
+        state.Orphans[orphan] = 32;
+
+        GpuTransferHelper.ForgetGraphAllocations(state, graphMemory, readBack: false);
+
+        Assert.False(state.ActivationCache.ContainsKey(bound));
+        Assert.True(state.ActivationCache.ContainsKey(kept));
+        Assert.Empty(state.SidecarCache);
+        Assert.Empty(state.WeightCastCache);
+        Assert.Empty(state.Orphans);
+        Assert.Equal([outside], state.CachedPointers);
+        Assert.Empty(state.GraphAllocations);
+    }
+
     private static void Activate(GpuTransferHelper.State state, ulong arena)
     {
         state.LiveArenas.Add((arena, Capacity));

@@ -9156,6 +9156,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         const int mode = CudaDriverApi.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
         try
         {
+            // What the capture allocates outside an arena becomes the graph's own memory, tracked so no cache frees or keeps it.
+            GpuTransferHelper.BeginGraphAllocations();
             if (EngineKnobs.GraphArena.Value)
             {
                 graph.ArenaBase = GpuTransferHelper.BeginGraphArena();
@@ -9166,11 +9168,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             {
                 graph.Capture(recordWork, mode);
             }
+            graph.GraphAllocations = GpuTransferHelper.EndGraphAllocations(live: true);
         }
         catch
         {
             // The caller never receives this graph, so nothing else would release what it leased, nor the arena it was captured into.
             ReleaseGraphLeases(graph);
+            // Host-side only, so safe while the stream still captures: nothing may stay bound to memory the failed graph never made.
+            GpuTransferHelper.ForgetGraphAllocations(_transferState, GpuTransferHelper.EndGraphAllocations(live: false), readBack: false);
             // Best-effort: this runs while the capture's own failure unwinds, so a failure here must not replace that exception.
             if (graph.ArenaBase != 0)
             {
@@ -9217,6 +9222,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         using OpScope _op = EnterOp();
         try
         {
+            // The graph's own memory goes with it: what is bound there is read back first (if the graph ever ran) and unbound.
+            HashSet<ulong>? allocations = graph.GraphAllocations;
+            graph.GraphAllocations = null;
+            GpuTransferHelper.ForgetGraphAllocations(_transferState, allocations, readBack: graph.Launched);
             graph.Dispose();
         }
         finally

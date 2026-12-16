@@ -26,6 +26,13 @@ public sealed class CudaGraph : IDisposable
     /// <summary>Base pointer of this graph's capture arena (0 = none) — set by CudaBackend.CaptureGraph, released via GpuTransferHelper.FreeGraphArena in DisposeGraph.</summary>
     internal ulong ArenaBase;
 
+    /// <summary>Allocations the capture made outside its arena (no arena, or one that overflowed): graph memory, which the graph owns and frees
+    /// with itself. Null when none were recorded.</summary>
+    internal HashSet<ulong>? GraphAllocations;
+
+    /// <summary>True once a launch succeeded, so the graph's own memory holds what the replay wrote.</summary>
+    internal bool Launched { get; private set; }
+
     /// <summary><c>CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH</c>: the executable graph automatically frees any memory its allocation nodes produced in the previous launch before relaunching. Required to replay a graph that captured stream-ordered activation allocations (the backend's per-op <c>cuMemAllocAsync</c>) more than once — without it the second <c>cuGraphLaunch</c> re-allocs still-live graph memory and fails with INVALID_VALUE. Addresses stay stable across launches, so pointers cached at capture time remain valid.</summary>
     private const ulong FlagAutoFreeOnLaunch = 1;
 
@@ -197,6 +204,7 @@ public sealed class CudaGraph : IDisposable
         if (_graphExec == 0)
             throw new InvalidOperationException("CudaGraph.Launch called before Capture. Capture a graph first.");
         CudaMemory.ThrowOnGraphError(CudaDriverApi.cuGraphLaunch(_graphExec, _stream), "graph launch");
+        Launched = true;
     }
 
     private void DestroyExec(bool throwOnError = true)
