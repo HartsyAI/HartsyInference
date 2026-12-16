@@ -69,7 +69,7 @@ catalog files. Read
 [LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
 
 Typed decisions (Clef-Flash and NVIDIA Nemotron 3.5 Decision 8B NVFP4) answer choice, score and yes/no questions with label probabilities through
-`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight run matched a transcription of its upstream code on the CPU only.
+`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight runs (CPU, and an RTX 3060) matched a transcription of its upstream code, not upstream's own run.
 
 ## CLI and HTTP
 

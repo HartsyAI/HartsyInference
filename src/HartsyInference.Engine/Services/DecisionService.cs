@@ -54,8 +54,10 @@ public sealed class DecisionService : IDecisionService, IDisposable
         string configPath = Path.Combine(dir, "config.json");
         if (File.Exists(configPath) && File.Exists(Path.Combine(dir, "decision.json")) && NemotronDecisionPipeline.IsNemotronDecision(File.ReadAllText(configPath)))
         {
-            // NVFP4 groups stay packed where the backend multiplies them natively and are held as fp8 on any other device; the host keeps F16 (exact).
-            CheckpointOpenOptions options = backend.Device == DeviceKind.Cpu ? new CheckpointOpenOptions() : CheckpointOpenOptions.ForNvfp4Consumer(backend);
+            // The host widens NVFP4 groups to F16. A device that can hold a group packed keeps it packed and unpacks it per GEMM to the same dense weight (exact), which on the
+            // RTX 3060 fits the 8B trunk in under 9 GB; only a device that cannot falls back to ForNvfp4Consumer's fp8 fold, which rounds each weight once more (3.5 times the
+            // probability error on the saved requests, 2026-12-16).
+            CheckpointOpenOptions options = backend.Device == DeviceKind.Cpu ? new CheckpointOpenOptions() : ResidentOrFolded(backend);
             return new Loaded(NemotronDecisionPipeline.Open(dir, options), []);
         }
         string head = Path.Combine(dir, "joint_head.safetensors");
@@ -107,6 +109,12 @@ public sealed class DecisionService : IDecisionService, IDisposable
             }
             throw;
         }
+    }
+
+    private static CheckpointOpenOptions ResidentOrFolded(IBackend backend)
+    {
+        CheckpointOpenOptions resident = CheckpointOpenOptions.ForResidentNvfp4([backend]);
+        return resident.ResidentNvfp4 ? resident : CheckpointOpenOptions.ForNvfp4Consumer(backend);
     }
 
     private sealed class Loaded(IDecisionPipeline pipeline, List<SafeTensorsLoader> loaders) : IDisposable
