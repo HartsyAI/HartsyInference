@@ -59,8 +59,7 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
         shape = e.Shape;
         long bytes = e.End - e.Begin;
         byte[] raw = new byte[bytes];
-        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
-        _stream.ReadExactly(raw);
+        ReadAt(_dataStart + e.Begin, raw);
         switch (e.Dtype)
         {
             case "F32":
@@ -89,8 +88,7 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
     {
         if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");
         byte[] raw = new byte[e.End - e.Begin];
-        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
-        _stream.ReadExactly(raw);
+        ReadAt(_dataStart + e.Begin, raw);
         return raw;
     }
 
@@ -105,8 +103,7 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
         long rowBytes = (long)width * elem;
         if (firstRow < 0 || firstRow + rowCount > e.Shape[0]) throw new ArgumentOutOfRangeException(nameof(firstRow), $"Rows {firstRow}+{rowCount} are outside '{key}' ({e.Shape[0]} rows).");
         byte[] raw = new byte[rowBytes * rowCount];
-        _stream.Seek(_dataStart + e.Begin + firstRow * rowBytes, SeekOrigin.Begin);
-        _stream.ReadExactly(raw);
+        ReadAt(_dataStart + e.Begin + firstRow * rowBytes, raw);
         float[] f = new float[(long)width * rowCount];
         if (e.Dtype == "F32")
         {
@@ -133,8 +130,7 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
         if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");
         shape = e.Shape;
         byte[] raw = new byte[e.End - e.Begin];
-        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
-        _stream.ReadExactly(raw);
+        ReadAt(_dataStart + e.Begin, raw);
         return raw;
     }
 
@@ -145,8 +141,7 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
         if (e.Dtype != "I64") throw new InvalidDataException($"Tensor '{key}' has dtype {e.Dtype}; expected I64.");
         long bytes = e.End - e.Begin;
         byte[] raw = new byte[bytes];
-        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
-        _stream.ReadExactly(raw);
+        ReadAt(_dataStart + e.Begin, raw);
         long[] v = new long[bytes / 8];
         for (int i = 0; i < v.Length; i++) v[i] = BinaryPrimitives.ReadInt64LittleEndian(raw.AsSpan(i * 8, 8));
         return v;
@@ -155,6 +150,22 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
     /// <summary>Shape of a tensor in this file.</summary>
     public int[] ShapeOf(string key) =>
         _entries.TryGetValue(key, out Entry e) ? e.Shape : throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+
+    /// <summary>Every read is positioned on the file handle (no shared seek), so the two stages of a pipelined prefill may read at once.</summary>
+    public bool ConcurrentReads => true;
+
+    /// <summary>Fills <paramref name="buffer"/> from <paramref name="offset"/> with positioned reads on the handle, leaving the stream's
+    /// position alone.</summary>
+    private void ReadAt(long offset, byte[] buffer)
+    {
+        int done = 0;
+        while (done < buffer.Length)
+        {
+            int read = RandomAccess.Read(_stream.SafeFileHandle, buffer.AsSpan(done), offset + done);
+            if (read == 0) throw new EndOfStreamException($"The file ends before byte {offset + buffer.Length}.");
+            done += read;
+        }
+    }
 
     public void Dispose() => _stream.Dispose();
 }
