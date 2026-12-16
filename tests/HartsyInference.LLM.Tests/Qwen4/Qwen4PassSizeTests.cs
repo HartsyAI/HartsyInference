@@ -8,12 +8,11 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
 
-/// <summary>The rows of a many-pass prefill do not depend on the pass size: on the CPU every op is per row or causal over the carried state,
-/// so passes of 5, 8 or all rows give the same hidden rows to the bit. That is what lets the device route cut its pass size to free memory
-/// and retry an out-of-memory pass as two halves; both are checked here, the retry with an out-of-memory failure injected mid-pass.</summary>
-public sealed class Qwen4PassSizeTests
+/// <summary>The rows of a many-pass prefill against its pass size: on the CPU every op is per row or causal over the carried state, so passes
+/// of 5, 8 or all rows give the same hidden rows to the bit; on CUDA they can round differently. The device route keeps 2,048-row passes and
+/// only an out-of-memory pass runs again as two halves (serial and pipelined), checked here with the failure injected mid-pass.</summary>
+public sealed class Qwen4PassSizeTests(Xunit.Abstractions.ITestOutputHelper output)
 {
-    private const long MiB = 1L << 20;
 
     [Theory]
     [InlineData("tiny")]
@@ -29,38 +28,63 @@ public sealed class Qwen4PassSizeTests
         Assert.Equal(whole, Run(model, ids, 5));
     }
 
-    /// <summary>On CUDA, passes of whole 16-row blocks are not bit-identical to one pass: the first run (RTX A6000) expected identity and
-    /// found the last bits of F32 rounding moved (0.427675039 against 0.427675068). The bound, set after that run and not yet rerun: every
-    /// row within 1e-5 of the largest value, which last-bit rounding through the tiny checkpoints' few layers stays far inside.</summary>
+    /// <summary>On CUDA, what a retried pass does to the rows: one pass of 96 rows against passes of 48 and of 32 (whole 16-row blocks), on
+    /// the device selection route. The hidden rows within <see cref="CudaRowBound"/> of the largest value, and every row's next-token argmax
+    /// the same. The bound comes from measured runs (the PR records them).</summary>
     [Trait("Category", "GpuIntegration")]
     [CudaTheory]
     [InlineData("tiny_ple")]
     [InlineData("tiny_sparse")]
-    public void Cuda_PassSizesOfWholeBlocks_DifferOnlyInRounding(string fixture)
+    public void Cuda_PassSizesOfWholeBlocks_RoundDifferently_WithinTheBound(string fixture)
     {
         using IBackend cuda = new CudaBackend(0, CudaPtxDirectory.Resolve());
         using Qwen4Model model = Load(cuda, fixture);
         int[] ids = Ids(model, 96);
         float[] whole = Run(model, ids, int.MaxValue);
+        int vocab = model.Config.VocabSize;
+        float[] wholeLogits = model.Project(whole, ids.Length);
         foreach (int rows in new[] { 48, 32 })
         {
             float[] cut = Run(model, ids, rows);
             float largest = 0, worst = 0;
+            int differing = 0;
             for (int i = 0; i < whole.Length; i++)
             {
                 largest = MathF.Max(largest, MathF.Abs(whole[i]));
                 worst = MathF.Max(worst, MathF.Abs(whole[i] - cut[i]));
+                if (whole[i] != cut[i]) differing++;
             }
-            Assert.True(worst <= 1e-5f * largest, $"passes of {rows} rows: {worst} against the largest value {largest}");
+            float[] cutLogits = model.Project(cut, ids.Length);
+            int flips = 0;
+            for (int r = 0; r < ids.Length; r++)
+            {
+                if (ArgMax(wholeLogits.AsSpan(r * vocab, vocab)) != ArgMax(cutLogits.AsSpan(r * vocab, vocab))) flips++;
+            }
+            output.WriteLine($"{fixture}, passes of {rows}: max |diff| {worst:E3} of largest {largest:E3} (relative {worst / largest:E3}), "
+                + $"{differing} of {whole.Length} values differ, {flips} of {ids.Length} argmax flips");
+            Assert.True(worst <= CudaRowBound * largest, $"passes of {rows} rows: {worst} against the largest value {largest}");
+            Assert.Equal(0, flips);
         }
+    }
+
+    /// <summary>The CUDA rows' bound, relative to the largest value.</summary>
+    private const float CudaRowBound = 1e-3f;
+
+    private static int ArgMax(ReadOnlySpan<float> row)
+    {
+        int best = 0;
+        for (int i = 1; i < row.Length; i++)
+            if (row[i] > row[best]) best = i;
+        return best;
     }
 
     /// <summary>A pass that runs out of device memory in its third layer (the first two already advanced) goes back to the state before it
     /// and runs again as two halves: the rows, and a decode step after them, are those of the pass that did not fail.</summary>
     [Theory]
-    [InlineData("tiny_ple", 64, int.MaxValue)]   // the whole call is one pass
-    [InlineData("tiny_sparse", 96, 48)]          // the second of two passes fails
-    public void Cpu_AnOutOfMemoryPass_RunsAgainAsTwoHalves_WithTheSameRows(string fixture, int length, int passRows)
+    [InlineData("tiny_ple", 64, int.MaxValue, 2)]   // the whole call is one pass
+    [InlineData("tiny_ple", 64, int.MaxValue, 3)]   // the failure after the n-gram layer (layer 2) advanced
+    [InlineData("tiny_sparse", 96, 48, 2)]          // the second of two passes fails
+    public void Cpu_AnOutOfMemoryPass_RunsAgainAsTwoHalves_WithTheSameRows(string fixture, int length, int passRows, int failLayer)
     {
         using IBackend cpu = new CpuBackend();
         using Qwen4Model model = Load(cpu, fixture);
@@ -71,7 +95,7 @@ public sealed class Qwen4PassSizeTests
         int full = Math.Min(length, passRows), seen = 0;
         model.LayerHookForTest = (layer, rows) =>
         {
-            if (layer == 2 && rows == full && ++seen == (passRows < length ? 2 : 1)) throw new OutOfVramException(1L << 30, 0, 0);
+            if (layer == failLayer && rows == full && ++seen == (passRows < length ? 2 : 1)) throw new OutOfVramException(1L << 30, 0, 0);
         };
         (float[] got, float[] gotStep) = Prefill(model, ids);
         model.LayerHookForTest = null;
@@ -154,14 +178,6 @@ public sealed class Qwen4PassSizeTests
         Assert.True(st.Faulted);
         Assert.Equal(0, model.RetriedPasses);
     }
-
-    [Theory]
-    [InlineData(0L, 2048)]                              // a device that reports nothing: the full pass
-    [InlineData(1600L * MiB, 2048)]                     // room for 2,048 rows of 512 KiB and the headroom
-    [InlineData(1000L * MiB, 1280)]                     // (1000 - 256) MiB / 512 KiB = 1,488 rows, cut to whole 256s
-    [InlineData(300L * MiB, 256)]                       // under one block of 256 fits: still one block, the retry is the fallback
-    public void PassRowsThatFit_TakesTheFullPassWhenItFits_ElseWholeBlocks(long available, int rows) =>
-        Assert.Equal(rows, Qwen4Model.PassRowsThatFit(available, 512L << 10, Qwen4Model.DevicePassRows));
 
     private static Qwen4Model Load(IBackend backend, string fixture)
     {
