@@ -65,5 +65,29 @@ out = {
     "scaler_center": scaler.center_,
     "scaler_scale": scaler.scale_,
 }
+
+
+def extra_rate(prefix, sfreq, seconds, seed):
+    """One channel at another sample rate through the same chain: 160 Hz upsamples to 200 Hz (PhysioNet's motor set; 75 Hz plus its transition ends exactly at
+    Nyquist), 1000 Hz downsamples with both mains bases (300 Hz is then in the notch list twice)."""
+    gen = np.random.default_rng(seed)
+    count = int(seconds * sfreq)
+    tt = np.arange(count) / sfreq
+    x = 2e-6 * np.sin(2 * np.pi * 10.0 * tt) + 1e-6 * np.sin(2 * np.pi * 50.0 * tt) + 8e-7 * np.sin(2 * np.pi * 60.0 * tt) + 5e-7 * np.sin(2 * np.pi * 300.0 * tt) \
+        + 1e-6 * np.cumsum(gen.standard_normal(count)) * 0.05 + 1e-6 * gen.standard_normal(count)
+    r = mne.io.RawArray(x[None].copy(), mne.create_info(["Cz"], sfreq, "eeg"), verbose=False)
+    freqs = []
+    for base in (50.0, 60.0):
+        freqs.extend(f for f in np.arange(base, min(sfreq / 2, 301), base).tolist() if f * 1.0025 + 0.5 < sfreq / 2)
+    r = r.notch_filter(freqs, picks="all", phase="zero", filter_length="auto", n_jobs=1, verbose=False)
+    notched = r.get_data().copy()
+    r.filter(0.1, 75.0, picks="all", skip_by_annotation=("edge", "bad_acq_skip"), n_jobs=1, verbose=False)
+    r = r.resample(TARGET, n_jobs=1, verbose=False)
+    final = RobustScaler().fit_transform(r._data.T).T
+    return {prefix + "_in": x[None], prefix + "_notch": notched, prefix + "_final": final, prefix + "_notch_freqs": np.array(freqs)}
+
+
+out.update(extra_rate("r160", 160.0, 40.0, 160))
+out.update(extra_rate("r1000", 1000.0, 34.0, 1000))
 save_file({k: np.ascontiguousarray(v, dtype=np.float64) for k, v in out.items()}, out_path)
 print({k: v.shape for k, v in out.items()}, "mne", mne.__file__)

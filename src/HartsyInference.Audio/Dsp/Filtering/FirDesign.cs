@@ -1,8 +1,9 @@
+// Transcribed and modified in part from MNE-Python 1.13.2 mne/filter.py (BSD-3-Clause); see NOTICE in this folder.
 namespace HartsyInference.Audio.Dsp.Filtering;
 
 /// <summary>Linear-phase FIR design by the window method, with automatic transition bands and lengths: high-pass, low-pass, band-pass and
-/// multi-band stop (notch) kernels as a Hamming-window <c>firwin</c> design builds them. Frequencies are in Hz. The rules follow the
-/// reference design of the EEG/MEG toolboxes, so a recording filtered here matches one filtered there.</summary>
+/// multi-band stop (notch) kernels as a Hamming-window <c>firwin</c> design builds them. Frequencies are in Hz. The rules are those of
+/// MNE-Python 1.13.2 (<c>create_filter</c>), so a recording filtered here matches one filtered there.</summary>
 public static class FirDesign
 {
     /// <summary>Window-length factor of a Hamming window (Ifeachor and Jervis): taps = factor / transition width in cycles per sample.</summary>

@@ -1,3 +1,6 @@
+// Transcribed and modified in part from MNE-Python 1.13.2 mne/filter.py and mne/cuda.py (BSD-3-Clause); see NOTICE in this folder.
+using HartsyInference.Audio.Preprocessing;
+
 namespace HartsyInference.Audio.Dsp.Filtering;
 
 /// <summary>Zero-phase FIR filtering of a long signal by FFT overlap-add, with the edges extended by <see cref="EdgePadding.ReflectLimited"/>

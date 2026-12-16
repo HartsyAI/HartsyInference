@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Dsp.Filtering;
+using HartsyInference.Audio.Preprocessing;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -172,5 +173,86 @@ public sealed unsafe class RecordingFilterTests(ITestOutputHelper output)
         Assert.Throws<ArgumentException>(() => RecordingFilter.Process(shortRecording, Rate, config));
         double[][] dropped = RecordingFilter.Process(shortRecording, Rate, config with { RejectKernelLongerThanRecording = false });
         Assert.Equal(FourierResampler.OutputLength(2000, Rate, Target), dropped[0].Length);
+    }
+
+    [Theory]
+    [InlineData("r160", 160.0)]
+    [InlineData("r1000", 1000.0)]
+    public void WholeChain_MatchesMneAtOtherRecordingRates(string prefix, double rate)
+    {
+        // 160 Hz upsamples to 200 Hz (bins are added; 75 Hz plus its transition ends exactly at Nyquist); 1000 Hz downsamples and lists 300 Hz twice (both mains bases).
+        using SafeTensorsLoader want = new();
+        want.Load(Reference);
+        double[][] input = Rows(Read(want, prefix + "_in"), 1);
+        RecordingFilterConfig config = new() { TargetRate = Target, NotchBase = [50.0, 60.0], HighPassHz = 0.1, LowPassHz = 75.0 };
+        double[] frequencies = Read(want, prefix + "_notch_freqs");
+        Assert.Equal(frequencies, RecordingFilter.NotchFrequencies(config.NotchBase, rate / 2).ToArray());
+        double[] notched = ZeroPhaseFirFilter.Apply(input[0], FirDesign.NotchBands(rate, frequencies.ToList()));
+        double dNotch = MaxAbsDiff(notched, Read(want, prefix + "_notch"));
+        double[][] processed = RecordingFilter.Process(input, rate, config);
+        double dFinal = MaxAbsDiff(processed, Read(want, prefix + "_final"));
+        output.WriteLine($"{rate} Hz -> {Target} Hz: notch max|diff| {dNotch:E2}, whole chain {dFinal:E2}");
+        Assert.True(dNotch < 1e-18, $"notch {dNotch:E2}");
+        Assert.True(dFinal < 1e-13, $"chain {dFinal:E2}");
+    }
+
+    [Fact]
+    public void Process_RefusesNonFiniteSamplesAndRatesThatAreNotPositive()
+    {
+        RecordingFilterConfig config = new() { TargetRate = Target, HighPassHz = 0.1 };
+        double[][] good = [new double[4000], new double[4000]];
+        double[][] bad = [new double[4000], new double[4000]];
+        bad[1][1234] = double.NaN;
+        ArgumentException nan = Assert.Throws<ArgumentException>(() => RecordingFilter.Process(bad, Rate, config));
+        Assert.Contains("Channel 1", nan.Message);
+        Assert.Contains("1234", nan.Message);
+        bad[1][1234] = double.PositiveInfinity;
+        Assert.Throws<ArgumentException>(() => RecordingFilter.Process(bad, Rate, config));
+        foreach (double rate in new[] { 0.0, -256.0, double.NaN, double.PositiveInfinity })
+        {
+            Assert.Throws<ArgumentException>(() => RecordingFilter.Process(good, rate, config));
+            Assert.Throws<ArgumentException>(() => RecordingFilter.Process(good, Rate, config with { TargetRate = rate }));
+        }
+    }
+
+    [Fact]
+    public void Process_GivesTheSameChannelsWhetherTheyRunTogetherOrAlone()
+    {
+        Random rng = new(5);
+        double[][] channels = new double[5][];
+        for (int c = 0; c < channels.Length; c++)
+        {
+            channels[c] = Enumerable.Range(0, 3000).Select(_ => rng.NextDouble() - 0.5).ToArray();
+        }
+        RecordingFilterConfig config = new() { TargetRate = Target, NotchBase = [50.0], HighPassHz = 1.0, LowPassHz = 70.0, RobustScale = false };
+        double[][] together = RecordingFilter.Process(channels, Rate, config);
+        for (int c = 0; c < channels.Length; c++)
+        {
+            Assert.Equal(together[c], RecordingFilter.Process([channels[c]], Rate, config)[0]);
+        }
+    }
+
+    /// <summary>One measurement for the pull request, not a regression test: 64 channels of 10 minutes at 1000 Hz through the whole chain, with time and peak memory.</summary>
+    [Fact]
+    public void Process_SpeedOnALongRecording()
+    {
+        if (Environment.GetEnvironmentVariable("HARTSY_FILTER_BENCH") != "1")
+        {
+            return;
+        }
+        Random rng = new(9);
+        double[][] channels = new double[64][];
+        for (int c = 0; c < channels.Length; c++)
+        {
+            channels[c] = Enumerable.Range(0, 600_000).Select(_ => rng.NextDouble() - 0.5).ToArray();
+        }
+        RecordingFilterConfig config = new() { TargetRate = Target, NotchBase = [50.0, 60.0], HighPassHz = 0.1, LowPassHz = 75.0 };
+        long before = GC.GetTotalAllocatedBytes(true);
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        double[][] processed = RecordingFilter.Process(channels, 1000.0, config);
+        watch.Stop();
+        using System.Diagnostics.Process self = System.Diagnostics.Process.GetCurrentProcess();
+        output.WriteLine($"64 x 600000 samples at 1000 Hz: {watch.Elapsed.TotalSeconds:0.0} s, allocated {(GC.GetTotalAllocatedBytes(true) - before) / 1e9:0.0} GB, peak working set {self.PeakWorkingSet64 / 1e9:0.0} GB, {Environment.ProcessorCount} logical cores");
+        Assert.Equal(120_000, processed[0].Length);
     }
 }
