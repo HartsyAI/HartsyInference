@@ -61,9 +61,16 @@ public sealed class DexterModel : IDisposable
         string configText = ReadRequired(Path.Combine(model, "config.json"));
         string visionConfigText = ReadRequired(Path.Combine(processor, "config.json"));
         string preprocessorText = ReadRequired(Path.Combine(processor, "preprocessor_config.json"));
-        DexterConfig config = DexterConfig.FromJson(configText);
         DexterVisionSettings vision = DexterVisionSettings.FromJson(configText);
         (float[] mean, float[] std, long minPixels, long maxPixels) = ReadPreprocessor(preprocessorText);
+        long frameLimit = Math.Min(maxPixels, vision.MaxImagePixels);
+        if (frameLimit < minPixels)
+        {
+            throw new InvalidDataException(
+                $"The checkpoint's max_image_pixels ({vision.MaxImagePixels}) and the processor's pixel range ({minPixels} to {maxPixels}) " +
+                "contradict each other: the frame limit is below the minimum.");
+        }
+        DexterConfig config = DexterConfig.FromJson(configText);
         string weightsPath = Path.Combine(model, "model.safetensors");
         if (!File.Exists(weightsPath))
         {
@@ -72,19 +79,21 @@ public sealed class DexterModel : IDisposable
         CheckpointSource source = CheckpointSource.OpenShards([weightsPath]);
         Qwen35VisionTower? tower = null;
         DexterTrunk? trunk = null;
+        DexterHeads? heads = null;
         try
         {
             tower = Qwen35VisionTower.FromWeights(source.Weights, TowerPrefix, visionConfigText);
             Qwen35HfConfig text = Qwen35HfConfig.FromJson(visionConfigText);
             trunk = DexterTrunk.FromWeights(source.Weights, text, maxPrefixLength);
-            DexterHeads heads = new(config, text.HiddenSize, source.Weights);
+            heads = new DexterHeads(config, text.HiddenSize, source.Weights);
             // The frame is capped at the checkpoint's own pixel limit, inside the processor's range; every resize is antialiased, as upstream's is.
-            Qwen3VlImageProcessor images = new(tower.Config, checked((int)minPixels), checked((int)Math.Min(maxPixels, vision.MaxImagePixels)),
+            Qwen3VlImageProcessor images = new(tower.Config, checked((int)minPixels), checked((int)frameLimit),
                 maxSideLength: 0, mean, std, resample: VisionResample.BilinearAntialias);
             return new DexterModel(source, config, vision, tower, trunk, heads, images);
         }
         catch
         {
+            heads?.Dispose();
             trunk?.Dispose();
             tower?.Dispose();
             source.Dispose();

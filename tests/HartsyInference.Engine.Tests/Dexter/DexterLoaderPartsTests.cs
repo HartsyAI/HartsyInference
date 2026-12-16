@@ -1,4 +1,5 @@
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Features;
 using HartsyInference.LLM.Models.Dexter1;
 using HartsyInference.LLM.Ssm;
 using Xunit;
@@ -83,4 +84,29 @@ public sealed class DexterLoaderPartsTests
          "partial_rotary_factor": 0.25, "tie_word_embeddings": false, "attn_output_gate": true,
          "rope_parameters": {"mrope_interleaved": true, "mrope_section": [1, 1, 0], "rope_theta": 10000000, "rope_type": "default"}}
         """;
+
+    [Fact]
+    public void Load_RefusesAFrameLimitBelowTheProcessorsMinimumByName()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "dexter-limits-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(folder, "pretrained_model"));
+        Directory.CreateDirectory(Path.Combine(folder, "processor"));
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "pretrained_model", "config.json"),
+                """{"fovea_crop_px": 224, "fovea_render_px": 672, "max_image_pixels": 1000}""");
+            File.WriteAllText(Path.Combine(folder, "processor", "config.json"), "{}");
+            File.WriteAllText(Path.Combine(folder, "processor", "preprocessor_config.json"), """
+                {"size": {"shortest_edge": 65536, "longest_edge": 16777216}, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}
+                """);
+
+            InvalidDataException refused = Assert.Throws<InvalidDataException>(() => DexterModel.Load(folder));
+
+            Assert.Contains("max_image_pixels", refused.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
 }
