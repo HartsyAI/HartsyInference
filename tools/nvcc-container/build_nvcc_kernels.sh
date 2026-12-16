@@ -9,17 +9,22 @@
 # The source is exported from git with core.autocrlf off, not read from the working tree: a Windows checkout has CRLF
 # endings, which break the bash scripts and change the bytes the comparison is made against. Exit 0 only when both built
 # files equal the committed ones (or, with --install, after copying them); a kernel change must be committed to be built.
+# --install with --ref copies that revision's build into the current working tree. A half-filled tool volume after an
+# interrupted first run is reset with: docker volume rm hartsy-cuda-tools-13.0.88
 set -euo pipefail
 
 REF=HEAD
 INSTALL=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --ref)     REF="$2"; shift 2 ;;
+        --ref)     [[ $# -ge 2 ]] || { echo "--ref needs a revision" >&2; exit 2; }; REF="$2"; shift 2 ;;
         --install) INSTALL=true; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if ! command -v docker >/dev/null 2>&1; then echo "ERROR: Docker is not installed (or not on PATH); this tool builds in a Linux container." >&2; exit 1; fi
+if ! docker info >/dev/null 2>&1; then echo "ERROR: the Docker daemon is not running; start Docker Desktop (or the docker service) and retry." >&2; exit 1; fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(git -C "$HERE" rev-parse --show-toplevel)"

@@ -28,7 +28,7 @@ command -v gcc >/dev/null || { echo "ERROR: no host compiler in the image (nvcc 
 KDIR=/work/src/HartsyInference.Cuda/Kernels/attention
 cd "$KDIR"
 rm -f int8_attn_v2.ptx int8_attn_v2.sm89.ptx
-./build.sh --no-install int8_attn_v2
+# --arch sm_89 also builds the sm_80 baseline first (build_all), so one call yields both files.
 ./build.sh --arch sm_89 --no-install int8_attn_v2
 for f in int8_attn_v2.ptx int8_attn_v2.sm89.ptx; do
     [[ -s "$f" ]] || { echo "ERROR: $f was not produced (UNVERIFIED above?)" >&2; exit 1; }
