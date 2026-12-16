@@ -242,7 +242,7 @@ public sealed record Qwen35HfConfig
     public static Qwen35HfConfig FromWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix)
     {
         ArgumentNullException.ThrowIfNull(weights);
-        Tensor embed = Require(weights, $"{prefix}.embed_tokens.weight");
+        weights.TryGetValue($"{prefix}.embed_tokens.weight", out Tensor? embed);   // none: a trunk that takes ready-made rows
         int layers = 0;
         while (weights.ContainsKey($"{prefix}.layers.{layers}.input_layernorm.weight")) layers++;
         if (layers == 0)
@@ -270,8 +270,8 @@ public sealed record Qwen35HfConfig
         Tensor conv = Require(weights, $"{la}.conv1d.weight");
         return new Qwen35HfConfig
         {
-            HiddenSize = (int)embed.Shape[1],
-            VocabSize = (int)embed.Shape[0],
+            HiddenSize = (int)(embed is null ? Require(weights, $"{prefix}.norm.weight").ElementCount : embed.Shape[1]),
+            VocabSize = embed is null ? 0 : (int)embed.Shape[0],
             NumLayers = layers,
             NumHeads = (int)(Require(weights, $"{sa}.q_proj.weight").Shape[0] / (2 * headDim)),
             NumKvHeads = (int)(Require(weights, $"{sa}.k_proj.weight").Shape[0] / headDim),
@@ -283,7 +283,7 @@ public sealed record Qwen35HfConfig
             LinearValueHeadDim = valueDim,
             LinearNumKeyHeads = keyTotal / valueDim,
             LinearNumValueHeads = valueHeads,
-            TieWordEmbeddings = !weights.ContainsKey("lm_head.weight"),
+            TieWordEmbeddings = embed is not null && !weights.ContainsKey("lm_head.weight"),
         };
     }
 
