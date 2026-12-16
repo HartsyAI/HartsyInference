@@ -40,8 +40,10 @@ public sealed class DptHead
 
     /// <summary>Loads the official checkpoint's <c>depth_head.*</c> tensors. <paramref name="coarsestHasSkipUnit"/> false is for a checkpoint whose coarsest
     /// fusion block has no <c>resConfUnit1</c> (Depth Anything 3 builds it without one); every other block always needs it. <paramref name="skyHead"/> also loads the
-    /// <c>scratch.sky_output_conv2</c> decoder of Depth Anything 3's mono and metric models (<see cref="ForwardWithSky"/>).</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head", bool coarsestHasSkipUnit = true, bool skyHead = false)
+    /// <c>scratch.sky_output_conv2</c> decoder of Depth Anything 3's mono and metric models (<see cref="ForwardWithSky"/>). <paramref name="outputConvs"/> false is for a head
+    /// with its own output layers (VGGT-Omega's <c>proj</c> and <c>proj_conf</c>), which loads only the reassemble, unify and fusion parts.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head", bool coarsestHasSkipUnit = true, bool skyHead = false,
+        bool outputConvs = true)
     {
         string p = prefix.Length == 0 ? "" : prefix + ".";
         for (int i = 0; i < 4; i++)
@@ -57,6 +59,7 @@ public sealed class DptHead
         _resize1B = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.1.bias"]);
         _resize3W = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.3.weight"]);
         _resize3B = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.3.bias"]);
+        if (!outputConvs) return;
         _outConv1W = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv1.weight"]);
         _outConv1B = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv1.bias"]);
         _outConv2AW = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv2.0.weight"]);
@@ -163,16 +166,17 @@ public sealed class DptHead
     }
 
     /// <summary>Coarse→fine fusion through <paramref name="refinenets"/>. refinenet4 has no skip input; refinenet1 upsamples by exactly 2×. Disposes
-    /// <paramref name="rn"/> unless <paramref name="ownsRn"/> is false (a second chain reads the same features); the caller owns the result (the output of refinenet1).</summary>
+    /// <paramref name="rn"/> unless <paramref name="ownsRn"/> is false (a second chain reads the same features); the caller owns the result (the output of refinenet1).
+    /// <paramref name="finestScale"/> is how much refinenet1 upsamples (2 for Depth Anything; VGGT-Omega's keeps the finest feature's size, 1).</summary>
     internal static Tensor Fuse(IBackend backend, Tensor[] rn, FusionBlock[] refinenets, int features, Action<string, Tensor>? tap, string tapSuffix = "",
-        bool ownsRn = true)
+        bool ownsRn = true, int finestScale = 2)
     {
         Tensor path = refinenets[3].Forward(backend, rn[3], null, (int)rn[2].Shape[2], (int)rn[2].Shape[3], features);
         tap?.Invoke("path_4" + tapSuffix, path);
         for (int i = 2; i >= 0; i--)
         {
-            int outH = i > 0 ? (int)rn[i - 1].Shape[2] : (int)rn[0].Shape[2] * 2;
-            int outW = i > 0 ? (int)rn[i - 1].Shape[3] : (int)rn[0].Shape[3] * 2;
+            int outH = i > 0 ? (int)rn[i - 1].Shape[2] : (int)rn[0].Shape[2] * finestScale;
+            int outW = i > 0 ? (int)rn[i - 1].Shape[3] : (int)rn[0].Shape[3] * finestScale;
             Tensor next = refinenets[i].Forward(backend, path, rn[i], outH, outW, features);
             path.Dispose();
             if (ownsRn) rn[i].Dispose();

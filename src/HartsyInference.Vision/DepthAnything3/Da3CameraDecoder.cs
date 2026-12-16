@@ -11,17 +11,8 @@ public sealed record Da3Camera(double[] WorldToCamera, double Fx, double Fy, dou
     /// (upstream <c>pose_encoding_to_extri_intri</c>, then <c>affine_inverse</c>): the network regresses camera-to-world, and the result is its inverse.</summary>
     public static Da3Camera FromPoseEncoding(ReadOnlySpan<float> encoding, int height, int width)
     {
-        double tx = encoding[0], ty = encoding[1], tz = encoding[2];
-        double i = encoding[3], j = encoding[4], k = encoding[5], r = encoding[6];
-        double twoS = 2.0 / (i * i + j * j + k * k + r * r);
-        // Camera-to-world rotation from the scalar-last quaternion, row-major.
-        double[] c2w =
-        [
-            1 - twoS * (j * j + k * k), twoS * (i * j - k * r), twoS * (i * k + j * r),
-            twoS * (i * j + k * r), 1 - twoS * (i * i + k * k), twoS * (j * k - i * r),
-            twoS * (i * k - j * r), twoS * (j * k + i * r), 1 - twoS * (i * i + j * j),
-        ];
-        double[] t = [tx, ty, tz];
+        double[] c2w = RotationFromQuaternion(encoding);
+        double[] t = [encoding[0], encoding[1], encoding[2]];
         // The inverse of [R | t] is [Rᵀ | -Rᵀ t].
         double[] w2c = new double[12];
         for (int row = 0; row < 3; row++)
@@ -34,9 +25,36 @@ public sealed record Da3Camera(double[] WorldToCamera, double Fx, double Fy, dou
             }
             w2c[row * 4 + 3] = translation;
         }
+        return WithIntrinsics(w2c, encoding, height, width);
+    }
+
+    /// <summary>The camera a pose encoding describes when the network regresses camera-from-world directly, as VGGT-Omega's does (upstream <c>encoding_to_camera</c>): the
+    /// extrinsics are <c>[R(q) | t]</c> as they are.</summary>
+    public static Da3Camera FromCameraFromWorldEncoding(ReadOnlySpan<float> encoding, int height, int width)
+    {
+        double[] r = RotationFromQuaternion(encoding);
+        double[] w2c = [r[0], r[1], r[2], encoding[0], r[3], r[4], r[5], encoding[1], r[6], r[7], r[8], encoding[2]];
+        return WithIntrinsics(w2c, encoding, height, width);
+    }
+
+    // The rotation of the scalar-last quaternion at encoding[3..7], row-major.
+    private static double[] RotationFromQuaternion(ReadOnlySpan<float> encoding)
+    {
+        double i = encoding[3], j = encoding[4], k = encoding[5], r = encoding[6];
+        double twoS = 2.0 / (i * i + j * j + k * k + r * r);
+        return
+        [
+            1 - twoS * (j * j + k * k), twoS * (i * j - k * r), twoS * (i * k + j * r),
+            twoS * (i * j + k * r), 1 - twoS * (i * i + k * k), twoS * (j * k - i * r),
+            twoS * (i * k - j * r), twoS * (j * k + i * r), 1 - twoS * (i * i + j * j),
+        ];
+    }
+
+    private static Da3Camera WithIntrinsics(double[] worldToCamera, ReadOnlySpan<float> encoding, int height, int width)
+    {
         double fy = height / 2.0 / Math.Max(Math.Tan(encoding[7] / 2.0), 1e-6);
         double fx = width / 2.0 / Math.Max(Math.Tan(encoding[8] / 2.0), 1e-6);
-        return new Da3Camera(w2c, fx, fy, width / 2.0, height / 2.0);
+        return new Da3Camera(worldToCamera, fx, fy, width / 2.0, height / 2.0);
     }
 }
 
