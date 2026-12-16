@@ -56,7 +56,8 @@ public sealed class MessagesFileTests : IDisposable
         NativeToolCall call = Assert.Single(messages[1].ToolCalls!);
         Assert.Equal(("call_1", "get_weather", "{\"city\":\"Rome\"}"), (call.Id, call.Name, call.Arguments));
         Assert.Equal(("call it", ""), (messages[1].ReasoningContent, messages[1].Content));
-        Assert.Equal((TextRole.Tool, "call_1", "get_weather", "sunny"), (messages[2].Role, messages[2].ToolCallId, messages[2].Name, messages[2].Content));
+        Assert.Equal((TextRole.Tool, "call_1", "get_weather", "sunny"), (messages[2].Role, messages[2].ToolCallId, messages[2].Name,
+            messages[2].Content));
     }
 
     [Fact]
@@ -115,7 +116,8 @@ public sealed class MessagesFileTests : IDisposable
         {
             Assert.Contains("--messages-file cannot be combined with", TextCommand.MessagesFileConflict(settings), StringComparison.Ordinal);
         }
-        Assert.Contains("not found", TextCommand.MessagesFileConflict(new TextCommand.Settings { MessagesFile = Path.Combine(_dir, "none.json") }), StringComparison.Ordinal);
+        Assert.Contains("not found", TextCommand.MessagesFileConflict(new TextCommand.Settings { MessagesFile = Path.Combine(_dir,
+            "none.json") }), StringComparison.Ordinal);
     }
 
     [Fact]

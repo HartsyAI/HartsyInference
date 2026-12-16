@@ -8,14 +8,16 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
 
-/// <summary>The Qwen4 image reply decodes through the text route's reply parser: reasoning deltas, then content deltas, one per token, and the result is those
+/// <summary>The Qwen4 image reply decodes through the text route's reply parser: reasoning deltas, then content deltas, one per token,
+/// and the result is those
 /// deltas joined. Logits are scripted so the reply is known, on the reference tokenizer.</summary>
 public sealed class Qwen4ImageReplyStreamTests
 {
     private const int ThinkClose = 248069, ImEnd = 248046, Vocab = 248100;
 
     private static readonly Lazy<GgufTokenizer> Tokenizer = new(() => TiktokenFileTokenizer.Load(
-        Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "chat", "tiktoken.model"), Qwen4ChatEncoder.PreTokenPattern, Qwen4ChatEncoder.Specials, bosId: null, eosId: ImEnd));
+        Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "chat", "tiktoken.model"), Qwen4ChatEncoder.PreTokenPattern,
+            Qwen4ChatEncoder.Specials, bosId: null, eosId: ImEnd));
 
     private static int[] Reply(string reasoning, string content) =>
         [.. Tokenizer.Value.EncodeOrdinary(reasoning), ThinkClose, .. Tokenizer.Value.EncodeOrdinary(content), ImEnd];
@@ -27,15 +29,18 @@ public sealed class Qwen4ImageReplyStreamTests
         return logits;
     }
 
-    private static VisionGeneration Run(int[] reply, bool reasoningOpen, int maxTokens, List<ParsedEvent>? events, CancellationToken cancel = default, Action<int>? onStep = null)
+    private static VisionGeneration Run(int[] reply, bool reasoningOpen, int maxTokens, List<ParsedEvent>? events,
+        CancellationToken cancel = default, Action<int>? onStep = null)
     {
         int next = 1;
-        IOutputParser parser = new Qwen4ConversationEncoder().CreateParser(Tokenizer.Value, reasoningOpen ? OutputParserState.Reasoning : OutputParserState.Content, tools: null);
+        IOutputParser parser = new Qwen4ConversationEncoder().CreateParser(Tokenizer.Value,
+            reasoningOpen ? OutputParserState.Reasoning : OutputParserState.Content, tools: null);
         return Qwen4VlGenerator.DecodeReply(OneHot(reply[0]), token =>
         {
             onStep?.Invoke(token);
             return OneHot(reply[next++]);
-        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, maxTokens, parser, events is null ? null : events.Add, promptTokens: 70, cancel);
+        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, maxTokens, parser,
+            events is null ? null : events.Add, promptTokens: 70, cancel);
     }
 
     [Fact]
@@ -47,8 +52,10 @@ public sealed class Qwen4ImageReplyStreamTests
 
         ParsedEvent[] reasoning = [.. events.Where(e => e.Kind == ParsedEventKind.ReasoningDelta)];
         ParsedEvent[] content = [.. events.Where(e => e.Kind == ParsedEventKind.ContentDelta)];
-        Assert.True(reasoning.Length >= 3 && content.Length >= 3, $"{reasoning.Length} reasoning and {content.Length} content deltas: the reply did not stream token by token");
-        Assert.True(events.FindLastIndex(e => e.Kind == ParsedEventKind.ReasoningDelta) < events.FindIndex(e => e.Kind == ParsedEventKind.ContentDelta));
+        Assert.True(reasoning.Length >= 3 && content.Length >= 3,
+            $"{reasoning.Length} reasoning and {content.Length} content deltas: the reply did not stream token by token");
+        Assert.True(events.FindLastIndex(e => e.Kind == ParsedEventKind.ReasoningDelta) < events.FindIndex(e =>
+            e.Kind == ParsedEventKind.ContentDelta));
         Assert.Equal("Two and two make four.", string.Concat(reasoning.Select(e => e.Text)));
         Assert.Equal("The answer is 4.", string.Concat(content.Select(e => e.Text)));
 
@@ -119,12 +126,14 @@ public sealed class Qwen4ImageReplyStreamTests
             if (steps++ == 0) firstStepAt = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             Thread.Sleep(5);
             return OneHot(reply[next++]);
-        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser, null, 70, CancellationToken.None, started: started);
+        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser, null, 70,
+            CancellationToken.None, started: started);
 
         Assert.Equal(reply.Length - 1, steps);
         Assert.True(result.PrefillMilliseconds >= 25, $"prefill {result.PrefillMilliseconds:F1} ms, but 30 ms passed before the first token");
         Assert.True(result.DecodeMilliseconds >= steps * 4, $"decode {result.DecodeMilliseconds:F1} ms over {steps} steps of at least 5 ms");
-        Assert.True(result.PrefillMilliseconds <= firstStepAt, $"prefill {result.PrefillMilliseconds:F1} ms ran past the first decode step at {firstStepAt:F1} ms");
+        Assert.True(result.PrefillMilliseconds <= firstStepAt,
+            $"prefill {result.PrefillMilliseconds:F1} ms ran past the first decode step at {firstStepAt:F1} ms");
     }
 
     [Fact]
@@ -137,7 +146,8 @@ public sealed class Qwen4ImageReplyStreamTests
         {
             steps++;
             return OneHot(reply[next++]);
-        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser, e => { if (e.Kind == ParsedEventKind.ReasoningDelta) tokensSeen++; },
+        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser,
+            e => { if (e.Kind == ParsedEventKind.ReasoningDelta) tokensSeen++; },
             70, CancellationToken.None, halted: () => tokensSeen >= 3);
 
         Assert.Equal(3, result.Tokens);

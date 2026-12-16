@@ -94,7 +94,8 @@ internal static class SseHelpers
     /// the channel while earlier progress callbacks are still waiting on the thread pool.</summary>
     internal static IProgress<T> InlineProgress<T>(Action<T> report) => new InlineProgressSink<T>(report);
 
-    /// <summary>The OpenAI-style error frame (<c>data: {"error":{...}}</c>, no event name) a chat stream ends with when generation fails after its first frame.</summary>
+    /// <summary>The OpenAI-style error frame (<c>data: {"error":{...}}</c>, no event name) a chat stream ends with when generation fails
+    /// after its first frame.</summary>
     internal static string DataErrorFrame(Exception ex, JsonSerializerOptions options) =>
         $"data: {JsonSerializer.Serialize(OpenAiError.Make(ex.Message, GenerationErrors.Classify(ex).Type), options)}\n\n";
 

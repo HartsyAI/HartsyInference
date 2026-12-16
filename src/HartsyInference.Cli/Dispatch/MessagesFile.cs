@@ -6,13 +6,17 @@ using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Cli.Dispatch;
 
-/// <summary>The conversation <c>text --messages-file</c> reads: a JSON array of OpenAI-style chat messages, or an object <c>{ "messages": [...], "tools": [...] }</c>.
-/// A message has a <c>role</c> (<c>system</c>, <c>user</c>, <c>assistant</c> or <c>tool</c>) and <c>content</c> as a string or an array of <c>text</c> and
-/// <c>image_url</c> parts; an assistant turn may carry <c>tool_calls</c> and a tool turn its <c>tool_call_id</c> and <c>name</c>. An image URL is a <c>data:</c> URI or a
+/// <summary>The conversation <c>text --messages-file</c> reads: a JSON array of OpenAI-style chat messages, or an object <c>{ "messages":
+/// [...], "tools": [...] }</c>.
+/// A message has a <c>role</c> (<c>system</c>, <c>user</c>, <c>assistant</c> or <c>tool</c>) and <c>content</c> as a string or an array
+/// of <c>text</c> and
+/// <c>image_url</c> parts; an assistant turn may carry <c>tool_calls</c> and a tool turn its <c>tool_call_id</c> and <c>name</c>. An
+/// image URL is a <c>data:</c> URI or a
 /// PNG or BMP path, relative to the file. Anything else is refused by name.</summary>
 internal static class MessagesFile
 {
-    /// <summary>The conversation in <paramref name="rawPath"/>, with <paramref name="finalUserText"/> appended as one more user turn when it is not empty.</summary>
+    /// <summary>The conversation in <paramref name="rawPath"/>, with <paramref name="finalUserText"/> appended as one more user turn when
+    /// it is not empty.</summary>
     /// <exception cref="FileNotFoundException">The file, or an image it names, does not exist.</exception>
     /// <exception cref="ArgumentException">The file is not a conversation this command can send.</exception>
     internal static (IReadOnlyList<TextMessage> Messages, IReadOnlyList<ToolDefinition>? Tools) Load(string rawPath, string? finalUserText)
@@ -37,7 +41,8 @@ internal static class MessagesFile
             List<ToolDefinition>? tools = null;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                array = root.TryGetProperty("messages", out JsonElement m) ? m : throw new ArgumentException($"Messages file '{path}' is an object without a 'messages' array.");
+                array = root.TryGetProperty("messages",
+                    out JsonElement m) ? m : throw new ArgumentException($"Messages file '{path}' is an object without a 'messages' array.");
                 if (root.TryGetProperty("tools", out JsonElement toolArray) && toolArray.ValueKind != JsonValueKind.Null)
                     tools = ReadTools(toolArray, path);
             }
@@ -52,7 +57,8 @@ internal static class MessagesFile
             if (messages.Count == 0)
                 throw new ArgumentException($"Messages file '{path}' holds no messages.");
             if (messages[^1].Role is not (TextRole.User or TextRole.Tool))
-                throw new ArgumentException($"The conversation in '{path}' ends with the {messages[^1].Role.ToString().ToLowerInvariant()} role's turn; it must end with a user or tool turn for the model to answer.");
+                throw new ArgumentException($"The conversation in '{path}' ends with the {messages[^1].Role.ToString().ToLowerInvariant()} " +
+                    $"role's turn; it must end with a user or tool turn for the model to answer.");
             return (messages, tools);
         }
     }
@@ -110,7 +116,8 @@ internal static class MessagesFile
             else if (type == "image_url")
                 images.Add(ReadImage(part, index, baseDirectory, path));
             else
-                throw new ArgumentException($"A content part of message {index} in '{path}' has type '{type}'; the CLI reads 'text' and 'image_url' parts (attach one video with --video).");
+                throw new ArgumentException($"A content part of message {index} in '{path}' has type '{type}'; the CLI reads 'text' and " +
+                    $"'image_url' parts (attach one video with --video).");
         }
     }
 
@@ -139,7 +146,8 @@ internal static class MessagesFile
 
     private static NativeToolCall ReadToolCall(JsonElement call, int index, string path)
     {
-        JsonElement function = call.TryGetProperty("function", out JsonElement f) ? f : throw new ArgumentException($"A tool call of message {index} in '{path}' has no 'function'.");
+        JsonElement function = call.TryGetProperty("function",
+            out JsonElement f) ? f : throw new ArgumentException($"A tool call of message {index} in '{path}' has no 'function'.");
         string name = Str(function, "name") ?? throw new ArgumentException($"A tool call of message {index} in '{path}' has no function name.");
         // OpenAI carries the arguments as a JSON string; an object is taken as written.
         string arguments = function.TryGetProperty("arguments", out JsonElement a)
@@ -155,7 +163,8 @@ internal static class MessagesFile
         List<ToolDefinition> result = [];
         foreach (JsonElement tool in tools.EnumerateArray())
         {
-            JsonElement function = tool.TryGetProperty("function", out JsonElement f) ? f : throw new ArgumentException($"A tool in '{path}' has no 'function'.");
+            JsonElement function = tool.TryGetProperty("function",
+                out JsonElement f) ? f : throw new ArgumentException($"A tool in '{path}' has no 'function'.");
             result.Add(new ToolDefinition
             {
                 Name = Str(function, "name") ?? throw new ArgumentException($"A tool in '{path}' has no function name."),
@@ -167,5 +176,6 @@ internal static class MessagesFile
     }
 
     private static string? Str(JsonElement element, string name) =>
-        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name,
+            out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 }

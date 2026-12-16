@@ -602,10 +602,12 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(0, one.CachedPromptTokens);
         TextRequest second = first with
         {
-            Messages = [.. first.Messages, new TextMessage { Role = TextRole.Assistant, Content = one.Text }, new TextMessage { Role = TextRole.User, Content = "and then?" }],
+            Messages = [.. first.Messages, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
+                new TextMessage { Role = TextRole.User, Content = "and then?" }],
         };
         TextResult two = await engine.Text.GenerateAsync(spec, second);
-        Assert.True(two.CachedPromptTokens >= one.PromptTokens - 16, $"the second turn reused {two.CachedPromptTokens} of the first prompt's {one.PromptTokens} tokens");
+        Assert.True(two.CachedPromptTokens >= one.PromptTokens - 16,
+            $"the second turn reused {two.CachedPromptTokens} of the first prompt's {one.PromptTokens} tokens");
         Assert.True(two.CachedPromptTokens < two.PromptTokens);
 
         using InferenceEngine freshEngine = new("cpu");
@@ -645,25 +647,33 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(0, a1.CachedPromptTokens);
         const int Lead = 16;   // Qwen4SsmModel.MarkLead: each prompt's mark sits this many tokens before its end
         // An appended turn: the first prompt is reused up to its mark (the reply as rendered differs from the ids generated).
-        TextResult a2 = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard"));
+        TextResult a2 = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard"));
         Assert.InRange(a2.CachedPromptTokens, a1.PromptTokens - Lead, a2.PromptTokens - 1);
         // The same prompt again (a regenerated reply): back to its mark.
-        TextResult again = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard"));
+        TextResult again = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard"));
         Assert.Equal(again.PromptTokens - Lead, again.CachedPromptTokens);
         // A third turn, then an edit of the second: back to the first prompt's mark.
-        TextResult a3 = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard", "third question about plums, figs and the summer harvest in the valley"));
+        TextResult a3 = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard",
+            "third question about plums, figs and the summer harvest in the valley"));
         Assert.True(a3.CachedPromptTokens >= a2.PromptTokens - Lead, $"third turn reused {a3.CachedPromptTokens}");
-        TextResult edited = await Ask(Chat("cpu", "first question about apples", "an edited second question about something else entirely, with more words", "third question about plums, figs and the summer harvest in the valley"));
+        TextResult edited = await Ask(Chat("cpu", "first question about apples",
+            "an edited second question about something else entirely, with more words",
+            "third question about plums, figs and the summer harvest in the valley"));
         Assert.Equal(a1.PromptTokens - Lead, edited.CachedPromptTokens);
 
         // A different conversation in between: the state is that conversation's, so the old one starts over.
         TextResult b1 = await Ask(Chat("cpu", "an unrelated conversation about the weather"));
         Assert.Equal(0, b1.CachedPromptTokens);
-        TextResult backToA = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard"));
+        TextResult backToA = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard"));
         Assert.Equal(0, backToA.CachedPromptTokens);
 
         // Another tenant or another prefix key does not start from this state, even with the same prompt.
-        TextRequest same = Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard");
+        TextRequest same = Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard");
         Assert.Equal(0, (await Ask(same with { TenantId = "someone-else" })).CachedPromptTokens);
         Assert.Equal(0, (await Ask(same with { PrefixCacheKey = "chat-2" })).CachedPromptTokens);
         Assert.Equal(0, (await Ask(same)).CachedPromptTokens);
@@ -684,7 +694,8 @@ public sealed class Qwen4TextPathTests : IDisposable
             {
             }
         }
-        TextResult afterCancel = await Ask(Chat("cpu", "first question about apples", "second question about pears, plums, cherries and the other fruits of the orchard", "after the cancel"));
+        TextResult afterCancel = await Ask(Chat("cpu", "first question about apples",
+            "second question about pears, plums, cherries and the other fruits of the orchard", "after the cancel"));
         Assert.True(afterCancel.CachedPromptTokens >= a2.PromptTokens - Lead, $"reused {afterCancel.CachedPromptTokens} after a cancelled reply");
 
         // Unloading drops the state: AlwaysFreeMemory unloads after the request, and the next load starts over.
@@ -775,8 +786,10 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PrefillMilliseconds > 0 && streamed.PrefillMilliseconds > 0,
             $"prefill {result.PrefillMilliseconds} ms, streamed {streamed.PrefillMilliseconds} ms");
         Assert.True(result.Usage.PromptTokensPerSecond > 0);
-        if (result.CompletionTokens > 1) Assert.True(result.DecodeMilliseconds > 0 && result.Usage.DecodeTokensPerSecond > 0, $"decode {result.DecodeMilliseconds} ms");
-        Assert.Contains(log, m => m.Contains($"[TextService] Request: prompt_tokens {result.PromptTokens} (cached 0), ttft_ms", StringComparison.Ordinal));
+        if (result.CompletionTokens > 1) Assert.True(result.DecodeMilliseconds > 0 && result.Usage.DecodeTokensPerSecond > 0,
+            $"decode {result.DecodeMilliseconds} ms");
+        Assert.Contains(log, m => m.Contains($"[TextService] Request: prompt_tokens {result.PromptTokens} (cached 0), ttft_ms",
+            StringComparison.Ordinal));
     }
 
     /// <summary>The GGUF mmproj tower and the image prefill on CUDA against the CPU (F32 both sides; tolerance 1e-3, stated before the run): the
@@ -943,7 +956,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Contains("one image per request", ex.Message);
     }
 
-    /// <summary>Tools no longer refuse an image request: the conversation keeps its tool turns, and a forced tool is named in the system turn as on the text route.</summary>
+    /// <summary>Tools no longer refuse an image request: the conversation keeps its tool turns, and a forced tool is named in the system
+    /// turn as on the text route.</summary>
     [Fact]
     public void VisionMessages_TakeToolsAndToolTurns_AndForceTheNamedTool()
     {
@@ -968,7 +982,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal("call_1", Assert.Single(messages[2].ToolCalls!).Id);
         Assert.Equal("call_1", messages[3].ToolCallId);
 
-        Assert.Throws<HartsyInference.Core.Exceptions.HartsyInferenceException>(() => TextService.Qwen4VisionMessages(request with { ForceToolId = "missing" }));
+        Assert.Throws<HartsyInference.Core.Exceptions.HartsyInferenceException>(() =>
+            TextService.Qwen4VisionMessages(request with { ForceToolId = "missing" }));
     }
 
     /// <summary>The image becomes block 0 ahead of its turn's text, and the system prompt leads the conversation.</summary>

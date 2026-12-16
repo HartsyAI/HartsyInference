@@ -229,7 +229,8 @@ public static partial class EngineKnobs
     /// new tokens. <c>false</c> prefills every request's whole prompt, so a gate can compare answers with reuse on and off.</summary>
     public static readonly Knob<bool> TextPrefixReuse =
         Bool("vram.textPrefixReuse", true, KnobScope.Runtime, KnobDomain.Vram,
-            "Lets Qwen4 start a follow-up turn from its last conversation's state and prefill only the new tokens; false prefills every prompt in full.");
+            "Lets Qwen4 start a follow-up turn from its last conversation's state and prefill only the new tokens; false prefills every " +
+                "prompt in full.");
 
     /// <summary>The context, in tokens, a text model's load reserves memory for (llama.cpp's <c>-c</c>): the GGUF placement plan sizes the KV
     /// cache for it, and a <c>qwen4exp</c> load allocates each sequence's attention caches for it, so a request whose prompt and reply fit it

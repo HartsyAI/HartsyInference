@@ -26,7 +26,8 @@ public sealed record TextChunk
     /// <summary>Token accounting, set when <see cref="Kind"/> is <see cref="TextChunkKind.Usage"/>.</summary>
     public TextUsage? Usage { get; init; }
 
-    /// <summary>The exception behind an <see cref="StopReason.Error"/> stop, so a consumer can classify the failure (a refusal is not a server fault). Never serialized.</summary>
+    /// <summary>The exception behind an <see cref="StopReason.Error"/> stop, so a consumer can classify the failure (a refusal is not a
+    /// server fault). Never serialized.</summary>
     [JsonIgnore]
     public Exception? Fault { get; init; }
 }
