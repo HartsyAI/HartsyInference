@@ -114,6 +114,7 @@ public static class CompatEndpoints
                         }],
                         Usage = ChatUsage.From(result.Usage),
                         Timings = ChatTimings.From(result.Usage),
+                        HartsyReply = HartsyReplyDto.From(result.RawText, result.Removed),
                     });
                 }
                 catch (Exception ex)
@@ -164,6 +165,11 @@ public static class CompatEndpoints
                         // Queue position and prefill progress, as a named frame that OpenAI clients ignore.
                         writer.TryWrite(SseHelpers.Event("hartsy.status", HartsyStatusDto.From(status), jsonOptions));
                         continue;
+                    }
+                    if (chunk.Kind == TextChunkKind.Result && HartsyReplyDto.From(chunk.RawText, chunk.Removed) is { } reply)
+                    {
+                        // The reply as written and what cleaning removed, as a named frame that OpenAI clients ignore.
+                        writer.TryWrite(SseHelpers.Event("hartsy.reply", reply, jsonOptions));
                     }
                     foreach (ChatCompletionChunk frame in translator.Handle(chunk))
                         writer.TryWrite(RawDataFrame(frame, jsonOptions));
