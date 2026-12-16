@@ -31,8 +31,9 @@ The released preprocessing runs first, over the whole recording (`Audio/Dsp/Filt
 their harmonics, 0.1 to 75 Hz band-pass (zero-phase FIR, so a recording must be longer than about 33 s), resample to 200 Hz, robust scaling
 (median, inter-quartile range). Windows are then cut (8 s by default, as in pretraining; the time embedding is relative to the window) and clamped
 to ±20. Windows start every hop (the window length by default); when a tail shorter than a window is left, one more window **ends with the recording** and
-overlaps the one before. That tail window is the port's choice so that no sample goes unencoded; neuralset's `_overlap_slice` shifts a window that would run
-past the end back the same way, but how upstream's segmenter lays out windows in training is not part of this comparison. A window holds at most 8192
+overlaps the one before. That tail window is **our choice**, not upstream's rule: in pretraining upstream drops an incomplete window, and its extractor pads a window that runs past the end with
+zeros (a window at 56 s of a 61 s recording holds 5 s of data and 3 s of zeros). Ours holds real data only (53 s to 61 s) and equals upstream's window for a start at
+53 s, and no sample goes unencoded. So a parity figure for that window shows the encoder agreeing on our cut, not that upstream cuts the same way. A window holds at most 8192
 tokens (channels x patches), a result at most 2^28 values; larger requests are refused before any work.
 
 ## Surfaces
@@ -46,7 +47,7 @@ tokens (channels x patches), a result at most 2^28 values; larger requests are r
 
 - Only **EEG**. MEG, iEEG, fMRI and fNIRS are refused by name (`NotSupportedException`; the API answers 501) with the reason: their tokenizers have other input
   layers, extractors and position conventions that were not ported.
-- No file readers (EDF, FIF, MNE objects, CIFTI): the input is an array. `tools/parity/universal_brain_edf_to_npy.py` shows one way to get it.
+- No file readers (EDF, FIF, MNE objects, CIFTI): the input is an array. `tools/parity/universal_brain_edf_to_npy.py` shows one way to get it from a continuous EDF.
 - No electrode-name to position table: the caller supplies positions (or none, and every channel takes the unknown-position embedding).
 - Upstream's flash varlen attention on CUDA runs in BF16; this port runs F32, so it was compared with upstream's CPU (SDPA) branch only.
 - Float16 cache storage and MNE's IIR and annotation paths are not reproduced.
@@ -60,5 +61,7 @@ upstream's own preprocessing plus the upstream modules. All of it is **CPU, floa
 The preprocessing reference is not a transcription: `tools/parity/universal_brain_neuralset_prep.py` runs neuralset 0.5.0's `EegExtractor._preprocess_raw` (from PyPI,
 configured from the release's `config.json`, on MNE 1.13.2) in the `hartsy-ref:universal-brain` image. Its version is not the monorepo commit the encoder
 modules come from; the modules and the extractor agree on the settings in `config.json`, and the output matched the earlier hand transcription to 4e-9.
-The channel positions come from the same route as upstream (a `standard_1005` montage through `fsaverage_head_to_mni`); `tools/parity/universal_brain_positions.py`
-does it without the image.
+The channel positions in the reference come from upstream's route (a `standard_1005` montage through `fsaverage_head_to_mni`; `tools/parity/universal_brain_positions.py`
+does it without the image). The engine has no electrode table: the caller supplies positions, in MNI305 metres, from whichever template they use. Two standard templates
+differ by centimetres (17 mm at the largest of 64 channels between `standard_1005` and MNE's `fsaverage_1005.tsv`), so positions from another template give slightly different
+tokens; that is the caller's choice, not an error in either.

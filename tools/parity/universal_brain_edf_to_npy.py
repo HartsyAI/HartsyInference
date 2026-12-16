@@ -1,11 +1,12 @@
-"""Turns one EDF recording into the two .npy files `hartsy signal` reads: the signal (channels x samples, volts) and the
-channel positions (channels x 3, fsaverage metres) matched by name in an electrode table (MNE's fsaverage_1005.tsv).
+"""Turns one EDF recording into what `hartsy signal` and the parity scripts read: `eeg.npy` (channels x samples, volts, float32) and `channels.txt` (one name per line,
+dots stripped).
 
-Usage: python -I universal_brain_edf_to_npy.py <recording.edf> <fsaverage_1005.tsv> <out-folder>
+Usage: python -I universal_brain_edf_to_npy.py <recording.edf> <out-folder>
 
-Standard library plus numpy; reads plain EDF and continuous EDF+ only (the annotation channel is skipped; EDF+D, with gaps between records, is not handled). Channels whose name has no row in the table are dropped and named.
-These positions are in the table's own frame (fsaverage metres); for the positions upstream's route gives (a standard_1005 montage through
-fsaverage-trans.fif, as the release's EEG tokenizer does) use universal_brain_positions.py, which the recording parity run takes. Written for the run in the Universal Brain PR (PhysioNet EEG Motor Movement/Imagery S001R01, Open Data Commons Attribution 1.0).
+Standard library plus numpy; reads plain EDF and continuous EDF+ only (the annotation channel is skipped; EDF+D, with gaps between records, is not handled). Every
+channel must have the same rate. It writes no positions: the engine has no electrode table, and the positions upstream uses come from universal_brain_positions.py
+(a standard_1005 montage through fsaverage-trans.fif). Written for the run in the Universal Brain PR (PhysioNet EEG Motor Movement/Imagery S001R01, Open Data
+Commons Attribution 1.0).
 """
 import sys
 from pathlib import Path
@@ -55,29 +56,19 @@ def read_edf(path: Path):
 
 
 def main():
-    edf, table, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+    edf, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    rows = {}
-    for line in table.read_text().splitlines()[1:]:
-        name, x, y, z = line.split("\t")
-        rows[name.upper()] = (float(x), float(y), float(z))
-    names, series, coords, dropped, rate = [], [], [], [], None
+    names, series, rate = [], [], None
     for label, (values, hz) in read_edf(edf).items():
-        name = label.strip(".").upper()
-        if name not in rows:
-            dropped.append(label)
-            continue
         assert rate in (None, hz), "channels with different rates are not handled"
         rate = hz
-        names.append(name)
+        names.append(label.strip("."))
         series.append(values)
-        coords.append(rows[name])
-    np.save(out / "eeg.npy", np.stack(series).astype(np.float32))
-    positions = np.array(coords, dtype=np.float32)
-    assert np.abs(positions).max() < 0.2, f"the electrode table is not in metres (abs max {np.abs(positions).max()})"
-    np.save(out / "positions.npy", positions)
+    data = np.stack(series).astype(np.float32)
+    assert np.abs(data).max() < 1.0, f"the samples are not in volts (abs max {np.abs(data).max()})"
+    np.save(out / "eeg.npy", data)
     (out / "channels.txt").write_text("\n".join(names))
-    print(f"{len(names)} channels at {rate} Hz, {len(series[0])} samples ({len(series[0]) / rate:.1f} s); dropped {dropped}")
+    print(f"{len(names)} channels at {rate} Hz, {data.shape[1]} samples ({data.shape[1] / rate:.1f} s)")
 
 
 if __name__ == "__main__":
