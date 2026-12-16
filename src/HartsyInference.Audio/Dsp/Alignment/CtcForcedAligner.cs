@@ -1,7 +1,14 @@
 namespace HartsyInference.Audio.Dsp.Alignment;
 
 /// <summary>Forced alignment of a label sequence onto per-frame CTC log-probabilities: the highest-scoring path through the usual
-/// blank-interleaved lattice, with torchaudio's tie rules (stay on a tie, skip only when strictly better; the closing blank wins no tie).</summary>
+/// blank-interleaved lattice (Viterbi), in float32 as torchaudio's CPU kernel computes it (<c>torchaudio.functional.forced_align</c>,
+/// torchaudio 2.x, BSD-2-Clause; this is a re-implementation of that recursion, not a copy of its source).
+///
+/// <para><b>Ties</b> resolve as in that kernel: a state keeps its own previous score (the "stay" move) unless the "skip" move (two states back, allowed
+/// only into a label that differs from the one before it) is strictly better than both others, or the "advance" move (one state back) is strictly
+/// better than both others; when skip and advance tie above stay, stay is taken. At the end the last label's state wins only if it is strictly
+/// better than the closing blank's, so the path ends in the closing blank on a tie. Frames where several paths score the same (a lattice with free
+/// frames, as chunked audio makes) therefore align the same way torchaudio does.</para></summary>
 public static class CtcForcedAligner
 {
     private const float NegativeInfinity = float.NegativeInfinity;
@@ -22,12 +29,19 @@ public static class CtcForcedAligner
 
     /// <summary>Aligns <paramref name="targets"/> to <paramref name="logProbs"/>, a row-major <c>[frames, classes]</c> matrix.</summary>
     /// <returns>The label of every frame (the blank where none is emitted) and the log-probability the path takes at each frame.</returns>
-    /// <exception cref="ArgumentException">The targets need more frames than the input has, or a label is outside the classes.</exception>
+    /// <exception cref="ArgumentException">The targets need more frames than the input has, a label is outside the classes, or a score is not finite.</exception>
     public static (int[] Labels, float[] Scores) Align(ReadOnlySpan<float> logProbs, int frames, int classes, ReadOnlySpan<int> targets, int blank)
     {
-        if (frames <= 0 || classes <= 0 || logProbs.Length != frames * classes)
+        if (frames <= 0 || classes <= 0 || logProbs.Length != (long)frames * classes)
         {
             throw new ArgumentException($"{logProbs.Length} log-probabilities are not {frames} frames of {classes} classes.", nameof(logProbs));
+        }
+        foreach (float value in logProbs)
+        {
+            if (!float.IsFinite(value))
+            {
+                throw new ArgumentException("The log-probabilities must all be finite.", nameof(logProbs));
+            }
         }
         if (blank < 0 || blank >= classes)
         {
@@ -47,9 +61,15 @@ public static class CtcForcedAligner
         int needed = RequiredFrames(targets);
         if (frames < needed)
         {
-            throw new ArgumentException($"{frames} frames are too few for {targets.Length} labels ({needed} needed with the blanks between repeats).", nameof(frames));
+            throw new ArgumentException(
+                $"{frames} frames are too few for {targets.Length} labels ({needed} needed with the blanks between repeats).", nameof(frames));
         }
 
+        long cells = (long)frames * (2L * targets.Length + 1);
+        if (cells > int.MaxValue)
+        {
+            throw new ArgumentException($"{frames} frames of {2L * targets.Length + 1} states ({cells} cells) are too many to align at once.", nameof(frames));
+        }
         int states = 2 * targets.Length + 1;
         int[] stateLabels = new int[states];
         for (int s = 0; s < states; s++)
@@ -104,7 +124,8 @@ public static class CtcForcedAligner
         return (labels, scores);
     }
 
-    /// <summary>Merges runs of one non-blank label into spans, as torchaudio's <c>merge_tokens</c> does; a blank between two equal labels keeps them apart.</summary>
+    /// <summary>Merges runs of one non-blank label into spans, as torchaudio's <c>merge_tokens</c> does (end exclusive, score the mean of the frames' scores);
+    /// a blank between two equal labels keeps them apart.</summary>
     public static IReadOnlyList<CtcSpan> MergeTokens(ReadOnlySpan<int> labels, ReadOnlySpan<float> scores, int blank)
     {
         if (labels.Length != scores.Length)

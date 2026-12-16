@@ -1,3 +1,4 @@
+using System.Text.Json;
 using HartsyInference.Audio.Dsp.Alignment;
 using Xunit;
 
@@ -31,6 +32,53 @@ public sealed class CtcForcedAlignerTests
 
         Assert.Equal(targets, Collapse(labels));
         Assert.Equal(BestPathScore(logProbs, frames, targets), scores.Sum(), 4);
+    }
+
+    /// <summary>Lattices with exact ties and free frames, aligned by the torchaudio-style kernel written out in <c>official_ref.py</c> (float32, the same
+    /// tie rules): labels, scores and merged spans must be identical, not merely equally good.</summary>
+    [Fact]
+    public void TiesAndFreeFrames_ResolveAsTheTorchaudioKernelDoes()
+    {
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Conformer", "ctc_cases.json")));
+        foreach (JsonElement c in document.RootElement.EnumerateArray())
+        {
+            string name = c.GetProperty("name").GetString()!;
+            int frames = c.GetProperty("frames").GetInt32(), classes = c.GetProperty("classes").GetInt32(), blank = c.GetProperty("blank").GetInt32();
+            int[] targets = [.. c.GetProperty("targets").EnumerateArray().Select(static v => v.GetInt32())];
+            float[] logProbs = [.. c.GetProperty("logProbs").EnumerateArray().Select(static v => v.GetSingle())];
+            (int[] labels, float[] scores) = CtcForcedAligner.Align(logProbs, frames, classes, targets, blank);
+            Assert.True(c.GetProperty("labels").EnumerateArray().Select(static v => v.GetInt32()).SequenceEqual(labels), $"labels of '{name}'");
+            float[] expectedScores = [.. c.GetProperty("scores").EnumerateArray().Select(static v => v.GetSingle())];
+            for (int t = 0; t < frames; t++)
+            {
+                Assert.Equal(expectedScores[t], scores[t], 5);
+            }
+            IReadOnlyList<CtcSpan> spans = CtcForcedAligner.MergeTokens(labels, scores, blank);
+            JsonElement[] expectedSpans = [.. c.GetProperty("spans").EnumerateArray()];
+            Assert.Equal(expectedSpans.Length, spans.Count);
+            for (int i = 0; i < spans.Count; i++)
+            {
+                Assert.Equal((expectedSpans[i][0].GetInt32(), expectedSpans[i][1].GetInt32(), expectedSpans[i][2].GetInt32()), (spans[i].Label, spans[i].Start, spans[i].End));
+                Assert.Equal(expectedSpans[i][3].GetSingle(), spans[i].Score, 5);
+            }
+        }
+    }
+
+    [Fact]
+    public void NonFiniteScores_AndAnImpossibleSize_AreRefused()
+    {
+        float[] good = new float[4 * 3];
+        Array.Fill(good, -1.1f);
+        float[] nan = (float[])good.Clone();
+        nan[5] = float.NaN;
+        float[] infinite = (float[])good.Clone();
+        infinite[2] = float.NegativeInfinity;
+        Assert.Contains("finite", Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(nan, 4, 3, [1], 0)).Message);
+        Assert.Contains("finite", Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(infinite, 4, 3, [1], 0)).Message);
+        // frames x classes beyond int: the size is compared as a long, so the refusal names the mismatch instead of overflowing.
+        Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(good, 1_500_000_000, 3, [1], 0));
+        // a lattice of more than int.MaxValue cells (frames x states) is refused with its size.
+        Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(new float[3], 1, 3, new int[1_000_000_000], 0));
     }
 
     [Fact]
