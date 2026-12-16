@@ -29,11 +29,11 @@ public sealed class Dinov3RopeCache : IDisposable
         if (_cos is not null && _key == key && ReferenceEquals(_backend, keepOn)) return (_cos, _sin!, _crossCos, _crossSin);
         Release();
         (_cos, _sin) = Dinov3RopeTables.Build(key.Batch, key.Prefix, key.GridH, key.GridW, key.HeadDim, key.RoundPeriodsToBf16,
-            key.NormalizeByLongSide);
+            key.NormalizeByLongSide, key.StoredPeriods);
         if (key.CrossFrames is int frames)
         {
             (Tensor cos, Tensor sin) = Dinov3RopeTables.Build(1, 0, key.GridH, key.GridW, key.HeadDim, key.RoundPeriodsToBf16,
-                key.NormalizeByLongSide);
+                key.NormalizeByLongSide, key.StoredPeriods);
             if (frames == 0)
             {
                 (_crossCos, _crossSin) = (cos, sin);
@@ -86,7 +86,7 @@ public sealed class Dinov3RopeCache : IDisposable
         _cos = _sin = _crossCos = _crossSin = null;
     }
 
-    // CrossFrames is null when the run has no cross-frame block.
+    // CrossFrames is null when the run has no cross-frame block; StoredPeriods is the checkpoint's own periods (compared by reference) or null.
     internal readonly record struct Key(int Batch, int Prefix, int GridH, int GridW, int HeadDim, bool RoundPeriodsToBf16, bool NormalizeByLongSide,
-        int? CrossFrames);
+        int? CrossFrames, float[]? StoredPeriods = null);
 }

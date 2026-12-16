@@ -10,7 +10,7 @@ namespace HartsyInference.Audio.Models.CohereAsr;
 /// here is the part no other model does (the dither and the clip-wise standardization).
 ///
 /// <para>The dither is deterministic: upstream seeds a <c>torch.Generator</c> with the clip's sample count and adds <c>1e-5 x randn</c>, so a clip's
-/// features never depend on what else was in the batch. <see cref="TorchCpuRandn"/> draws the same numbers.</para>
+/// features never depend on what else was in the batch. <see cref="TorchCompatibleNoise"/> draws the same numbers.</para>
 ///
 /// <para>The STFT yields <c>length / 160 + 1</c> frames and upstream masks the last one out of the statistics and the encoder input, so it is
 /// not produced at all here.</para></summary>
@@ -105,7 +105,7 @@ public sealed class CohereAsrFeatureExtractor
         if (_config.Dither > 0 && dithered.Length >= 16)
         {
             float[] noise = new float[dithered.Length];
-            new TorchCpuRandn.Stream(dithered.Length).Fill(noise);
+            new TorchCompatibleNoise.Stream(dithered.Length).Fill(noise);
             for (int i = 0; i < dithered.Length; i++)
             {
                 dithered[i] += _config.Dither * noise[i];

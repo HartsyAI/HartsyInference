@@ -2,6 +2,7 @@ using HartsyInference.Audio.Models.CohereAsr;
 using HartsyInference.Audio.Tests.VoiceIsolator;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -35,6 +36,10 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
     // Measured 2026-12-16 against the official dumps (see the PR text); a change that moves one of these must say why.
     private static readonly Bounds CpuNano = new(6e-6f, 1.5e-5f, 9e-6f, 1e-6f, 6e-7f, 6e-7f);
     private static readonly Bounds CudaNano = new(6e-6f, 5e-3f, 3e-3f, 1e-6f, 6e-7f, 1.5e-4f);
+    // The same nano run with the cuDNN convolution knobs off (HARTSY_COHERE_ASR_EXACT_CONV=1): the conformer convolutions then stop using TF32 and the encoder
+    // lands where the CPU does (layers 1.2e-5, output 7.9e-6, measured 2026-12-16 on the RTX 3060); the wide CudaNano/CudaFull bounds are the default cuDNN arithmetic.
+    // The boundary head was not measured with exact convolutions, so it keeps the default bound.
+    private static readonly Bounds CudaNanoExactConv = new(6e-6f, 1.5e-5f, 1e-5f, 1e-6f, 6e-7f, 1.5e-4f);
     private static readonly Bounds CudaFull = new(6e-6f, 1.3e-2f, 1.7e-2f, 1e-6f, 6e-7f, 1.5e-4f);
 
     [RealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR")]
@@ -47,6 +52,7 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
     [CudaRealWeightsFact("HARTSY_COHERE_ASR_DIR", "HARTSY_COHERE_ASR_REF_DIR")]
     public void Full_EveryStage_MatchesUpstream_OnCuda()
     {
+        using ExactConvolutions conv = new();
         using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
         RunStages(backend, "HARTSY_COHERE_ASR_DIR", "HARTSY_COHERE_ASR_REF_DIR", CudaFull);
     }
@@ -54,8 +60,34 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
     [CudaRealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR")]
     public void Nano_EveryStage_MatchesUpstream_OnCuda()
     {
+        using ExactConvolutions conv = new();
         using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        RunStages(backend, "HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR", CudaNano);
+        RunStages(backend, "HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR", ExactConvolutions.Requested ? CudaNanoExactConv : CudaNano);
+    }
+
+    /// <summary>With <c>HARTSY_COHERE_ASR_EXACT_CONV=1</c>, turns the cuDNN convolution routes off (they run F32 convolutions through TF32 tensor cores) so the
+    /// stages measure the encoder with exact convolutions; set before the backend is made, restored on dispose.</summary>
+    private sealed class ExactConvolutions : IDisposable
+    {
+        public static bool Requested => Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_EXACT_CONV") == "1";
+
+        private readonly bool _on = Requested;
+
+        public ExactConvolutions()
+        {
+            if (!_on) return;
+            KnobStore.Set(EngineKnobs.AudioConvCudnn, false);
+            KnobStore.Set(EngineKnobs.ConvCudnn, false);
+            KnobStore.Set(EngineKnobs.ConvCudnnF32, false);
+        }
+
+        public void Dispose()
+        {
+            if (!_on) return;
+            KnobStore.Clear(EngineKnobs.AudioConvCudnn);
+            KnobStore.Clear(EngineKnobs.ConvCudnn);
+            KnobStore.Clear(EngineKnobs.ConvCudnnF32);
+        }
     }
 
     private void RunStages(IBackend backend, string modelVariable, string referenceVariable, Bounds bounds)

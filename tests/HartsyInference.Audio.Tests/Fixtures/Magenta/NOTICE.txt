@@ -1,0 +1,10 @@
+musiccoca_text.safetensors and musiccoca_text.json hold outputs of Magenta RealTime 3:
+token ids, embeddings, mapper inputs and outputs, and quantizer tokens for 12 test prompts.
+
+They were made by running the upstream code, magenta/magenta-realtime
+@ 2adbefaa4d312f8f795deb201d239560e58370eb (Apache License 2.0,
+https://github.com/magenta/magenta-realtime/blob/main/LICENSE), on the MusicCoCa weights of
+google/magenta-realtime-3 @ d432ee581d834114ee99e1b11cca1b1d91f5b61b. The weights are under
+Creative Commons Attribution 4.0 International (https://creativecommons.org/licenses/by/4.0/legalcode).
+Copyright 2026 Google LLC. The generating script is tools/magenta/dump_musiccoca_text.py.
+No weights are stored here; the engine reads them from the user's own copy of the checkpoint.

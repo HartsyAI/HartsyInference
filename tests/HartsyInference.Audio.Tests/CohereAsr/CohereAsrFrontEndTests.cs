@@ -28,11 +28,11 @@ public sealed class CohereAsrFrontEndTests(ITestOutputHelper output)
     [InlineData("randn_20_seed20", 20, 20)]
     [InlineData("randn_37_seed12345", 37, 12345)]
     [InlineData("randn_12800_seed12800", 12800, 12800)]
-    public void TorchCpuRandn_Fill_ReproducesTorchRandn(string key, int count, int seed)
+    public void TorchCompatibleNoise_Fill_ReproducesTorchRandn(string key, int count, int seed)
     {
         Dictionary<string, float[]> fixture = LoadFixture(out _);
         float[] actual = new float[count];
-        new TorchCpuRandn.Stream(seed).Fill(actual);
+        new TorchCompatibleNoise.Stream(seed).Fill(actual);
         float worst = 0f;
         for (int i = 0; i < count; i++)
         {
@@ -43,24 +43,39 @@ public sealed class CohereAsrFrontEndTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void TorchCompatibleNoise_StillDrawsTheSameNumbersAsTheCoreGenerator()
+    public void TorchCompatibleNoise_RandnAndStreamFill_DrawTheSameNumbers_AsTorch()
     {
-        // The Diffusion helper forwards to the Core generator the speech front end shares; its 23 callers must see the same draws.
+        // The one owner serves both callers: diffusion samplers take tensors (Randn), the speech dither fills a span. Same seed, same bits, and both equal torch.
         Dictionary<string, float[]> fixture = LoadFixture(out _);
-        using Tensor viaDiffusion = HartsyInference.Diffusion.Utilities.TorchCompatibleNoise.Randn(new TensorShape(37), 12345);
-        using Tensor viaCore = TorchCpuRandn.Randn(new TensorShape(37), 12345);
-        Assert.Equal(viaCore.AsReadOnlySpan<float>().ToArray(), viaDiffusion.AsReadOnlySpan<float>().ToArray());
+        using Tensor viaRandn = TorchCompatibleNoise.Randn(new TensorShape(37), 12345);
+        float[] viaFill = new float[37];
+        new TorchCompatibleNoise.Stream(12345).Fill(viaFill);
+        Assert.Equal(viaFill, viaRandn.AsReadOnlySpan<float>().ToArray());
         float[] expected = fixture["randn_37_seed12345"];
-        float[] actual = viaDiffusion.AsReadOnlySpan<float>().ToArray();
         for (int i = 0; i < expected.Length; i++)
         {
-            Assert.True(MathF.Abs(expected[i] - actual[i]) <= 3e-6f);
+            Assert.True(MathF.Abs(expected[i] - viaFill[i]) <= 3e-6f);
         }
     }
 
     [Fact]
-    public void TorchCpuRandn_RefusesCountsTorchDrawsByAnotherPath() =>
-        Assert.Throws<ArgumentOutOfRangeException>(() => new TorchCpuRandn.Stream(5).Fill(new float[5]));
+    public void TorchCompatibleNoise_FillContinuesTheStream_AsTwoTorchDrawsDo()
+    {
+        // Two Fill calls on one stream are the two halves of one longer draw only when the first count is a multiple of 16 (torch fills in blocks of 16).
+        float[] whole = new float[64];
+        new TorchCompatibleNoise.Stream(7).Fill(whole);
+        TorchCompatibleNoise.Stream stream = new(7);
+        float[] first = new float[32];
+        float[] second = new float[32];
+        stream.Fill(first);
+        stream.Fill(second);
+        Assert.Equal(whole[..32], first);
+        Assert.Equal(whole[32..], second);
+    }
+
+    [Fact]
+    public void TorchCompatibleNoise_RefusesCountsTorchDrawsByAnotherPath() =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new TorchCompatibleNoise.Stream(5).Fill(new float[5]));
 
     [Theory]
     [InlineData(1)]
