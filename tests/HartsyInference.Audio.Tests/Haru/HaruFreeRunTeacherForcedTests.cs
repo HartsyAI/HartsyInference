@@ -101,8 +101,9 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
             float stream = HaruReferenceModel.RelativeError(gotStream.AsSpan(k * 2, 2), wantStream.AsSpan(k * 2, 2));
             (float ourPad, float ourEop) = Probabilities(gotLogits.AsSpan(k * vocab, vocab), gotStream.AsSpan(k * 2, 2), pad, eop);
             JsonElement f = frames[k];
-            float upPad = f.GetProperty("pPad").GetSingle();
-            float upEop = f.GetProperty("pEop").GetSingle();
+            // Both sides from the raw dumped logits and the F32 stream logits: upstream's recorded pPad/pEop were taken after DRY, the EOP bias
+            // and the ban, which move with the history and say nothing about the model.
+            (float upPad, float upEop) = Probabilities(wantLogits.AsSpan(k * vocab, vocab), wantStream.AsSpan(k * 2, 2), pad, eop);
             worstHidden = MathF.Max(worstHidden, hidden);
             worstLogits = MathF.Max(worstLogits, logits);
             worstStream = MathF.Max(worstStream, stream);
@@ -116,6 +117,122 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         Assert.True(worstHidden < 2e-3f, $"hidden rows differ from upstream: {worstHidden:E2}");
         Assert.True(worstLogits < 2e-3f, $"text logits differ from upstream: {worstLogits:E2}");
         Assert.True(worstP < 5e-3f, $"p(PAD)/p(EOP) differ from upstream by {worstP:E2}");
+    }
+
+    /// <summary>What the session builds, against what upstream built for the same card, voice and user audio: the prompt's ids and masks (exact),
+    /// the reference span's latent means, the encoded-silence latent and the room tone of an opening turn, and the user latent means of every
+    /// frame from the same wav. Upstream draws codec noise from a generator that cannot be reproduced, so the comparison is on the means before
+    /// the noise: this side builds with zero noise. A shifted frame or a wrong order shows as a large error at the right index and a small one
+    /// at a neighbour.</summary>
+    [Fact]
+    public void SessionInputRows_MatchUpstream_OnItsOwnFreeRun()
+    {
+        string? weights = Environment.GetEnvironmentVariable("HARU_REAL_DIR");
+        string? run = Environment.GetEnvironmentVariable("HARU_FREE_REF_DIR");
+        if (string.IsNullOrEmpty(weights) || string.IsNullOrEmpty(run) || !File.Exists(Path.Combine(run, "rows.safetensors")))
+        {
+            Assert.False(Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1", "HARU_REAL_DIR or HARU_FREE_REF_DIR is not set.");
+            return;
+        }
+        using HaruReferenceModel model = new(Path.Combine(weights, "model.safetensors"), Path.Combine(weights, "config.json"), capacity: 512);
+        using SafeTensorsLoader rows = new();
+        rows.Load(Path.Combine(run, "rows.safetensors"));
+        Assert.True(rows.Descriptors.ContainsKey("prompt.reference_means"), "rows.safetensors has no means: the extra dumps of the reference run failed.");
+        using FileStream tokenizerJson = File.OpenRead(Path.Combine(weights, "tokenizer.json"));
+        HaruTextCodec text = HaruTextCodec.From(HaruTokenizer.Load(tokenizerJson, model.Config));
+        string card = File.ReadAllText(Path.Combine(run, "card.txt")).Trim();
+        int d = model.Config.LatentDim;
+        float[] user = HaruReferenceModel.Read(rows.GetTensor("in.user"));
+        float[] voice = HaruReferenceModel.Read(rows.GetTensor("in.voice"));
+        ZeroNoise zero = new();
+
+        // The main prompt: card, then the reference span, no opening turn.
+        model.Codec.Reset();
+        HaruPrompt prompt = HaruPrompt.Build(model.Config, text, model.Codec, zero, card, voice, speakFirst: false);
+        int[] wantTokens = HaruReferenceModel.ReadInts(rows.GetTensor("prompt.tokens"));
+        Assert.Equal(wantTokens, prompt.Tokens);
+        Assert.Equal(HaruReferenceModel.ReadInts(rows.GetTensor("prompt.model_mask")).Select(static m => m != 0), prompt.ModelMask);
+        Assert.Equal(HaruReferenceModel.ReadInts(rows.GetTensor("prompt.user_mask")).Select(static m => m != 0), prompt.UserMask);
+        float[] referenceMeans = HaruReferenceModel.Read(rows.GetTensor("prompt.reference_means"));
+        int cardLength = prompt.ModelMask.TakeWhile(static m => !m).Count();
+        float referenceError = HaruReferenceModel.RelativeError(prompt.ModelLatents.AsSpan(cardLength * d), referenceMeans);
+        Assert.True(prompt.ModelLatents.AsSpan(0, cardLength * d).ToArray().All(static v => v == 0f), "the card positions carry model audio");
+        Assert.True(prompt.UserLatents.All(static v => v == 0f), "the prompt carries user audio");
+        output.WriteLine($"prompt: {wantTokens.Length} positions ({cardLength} card, {wantTokens.Length - cardLength} reference), ids and masks equal; reference latent means rel {referenceError:E2}");
+        Assert.True(referenceError < 1e-3f, $"reference latent means differ: {referenceError:E2}");
+
+        // The user frames, streamed in order as the session does after Start.
+        float[] upstreamMeans = HaruReferenceModel.Read(rows.GetTensor("steps.user_means"));
+        int steps = upstreamMeans.Length / d;
+        float[][] ours = new float[steps][];
+        for (int i = 0; i < steps; i++)
+        {
+            ours[i] = model.Codec.EncodeFrame(user.AsSpan(i * model.Config.FrameSamples, model.Config.FrameSamples));
+        }
+        float worst = 0;
+        float smallestAtNeighbour = float.MaxValue;
+        StringBuilder table = new("user frame: rel error of the latent mean at the same index / one frame earlier / one frame later\n");
+        for (int i = 0; i < steps; i++)
+        {
+            float same = HaruReferenceModel.RelativeError(ours[i], upstreamMeans.AsSpan(i * d, d));
+            float earlier = i > 0 ? HaruReferenceModel.RelativeError(ours[i], upstreamMeans.AsSpan((i - 1) * d, d)) : float.NaN;
+            float later = i + 1 < steps ? HaruReferenceModel.RelativeError(ours[i], upstreamMeans.AsSpan((i + 1) * d, d)) : float.NaN;
+            worst = MathF.Max(worst, same);
+            if (!float.IsNaN(earlier) && !float.IsNaN(later))
+            {
+                smallestAtNeighbour = MathF.Min(smallestAtNeighbour, MathF.Min(earlier, later));
+            }
+            table.Append(CultureInfo.InvariantCulture, $"{i,3}: {same,8:E1} {earlier,8:E1} {later,8:E1}\n");
+        }
+        output.WriteLine(table.ToString());
+        output.WriteLine($"user latent means over {steps} frames: worst at the same index {worst:E2}; smallest error at a neighbouring index {smallestAtNeighbour:E2}");
+        Assert.True(worst < 1e-3f, $"user latent means differ from upstream: {worst:E2}");
+
+        // The opening turn of a model that speaks first: ids and masks, the silence latent, and the room tone is the reference frame upstream's is.
+        model.Codec.Reset();
+        HaruPrompt opening = HaruPrompt.Build(model.Config, text, model.Codec, zero, card, voice, speakFirst: true);
+        Assert.Equal(HaruReferenceModel.ReadInts(rows.GetTensor("speakfirst.tokens")), opening.Tokens);
+        Assert.Equal(HaruReferenceModel.ReadInts(rows.GetTensor("speakfirst.model_mask")).Select(static m => m != 0), opening.ModelMask);
+        Assert.Equal(HaruReferenceModel.ReadInts(rows.GetTensor("speakfirst.user_mask")).Select(static m => m != 0), opening.UserMask);
+        float[] silence = HaruReferenceModel.Read(rows.GetTensor("silence_latent"));
+        float silenceError = HaruReferenceModel.RelativeError(model.Codec.SilenceLatent(), silence);
+        float[] upstreamOpeningModel = HaruReferenceModel.Read(rows.GetTensor("speakfirst.model_latents"));
+        float[] upstreamOpeningUser = HaruReferenceModel.Read(rows.GetTensor("speakfirst.user_latents"));
+        int n = opening.Tokens.Length;
+        float gridSilence = HaruReferenceModel.RelativeError(opening.UserLatents.AsSpan((n - 1) * d, d), upstreamOpeningUser.AsSpan((n - 1) * d, d));
+        // Upstream's room tone is a noisy draw around one reference mean; the nearest mean is the frame it took, and must be this side's.
+        int ourFrame = Nearest(referenceMeans, opening.ModelLatents.AsSpan((n - 1) * d, d).ToArray(), d);
+        int theirFrame = Nearest(referenceMeans, upstreamOpeningModel.AsSpan((n - 1) * d, d).ToArray(), d);
+        output.WriteLine($"opening turn: ids and masks equal; silence latent rel {silenceError:E2}, user grid rows rel {gridSilence:E2}; room tone from reference frame {ourFrame} here, {theirFrame} upstream");
+        Assert.True(silenceError < 1e-3f, $"silence latent differs: {silenceError:E2}");
+        Assert.True(gridSilence < 1e-3f, $"the grid's user latent differs: {gridSilence:E2}");
+        Assert.Equal(theirFrame, ourFrame);
+    }
+
+    private static int Nearest(float[] means, float[] row, int d)
+    {
+        int best = 0;
+        double lowest = double.MaxValue;
+        for (int i = 0; i < means.Length / d; i++)
+        {
+            double sum = 0;
+            for (int j = 0; j < d; j++)
+            {
+                double diff = means[i * d + j] - row[j];
+                sum += diff * diff;
+            }
+            if (sum < lowest)
+            {
+                lowest = sum;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private sealed class ZeroNoise : IHaruNoise
+    {
+        public void FillGaussian(Span<float> destination) => destination.Clear();
     }
 
     private static bool IsZero(ReadOnlySpan<float> row)

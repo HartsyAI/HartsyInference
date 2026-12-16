@@ -132,7 +132,22 @@ rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
 original_embed = HaruModel.embed
 
 
+masks: list = []
+means: list[torch.Tensor] = []  # the codec means before the noise: the reference clip first, then one per user frame
+original_codec_sample = model.codec.sample
+
+
+def recording_codec_sample(mean, generator=None):
+    means.append(mean.detach().float().reshape(-1, mean.shape[-1]).clone())
+    return original_codec_sample(mean, generator)
+
+
+model.codec.sample = recording_codec_sample
+
+
 def recording_embed(self, tokens, model_latents, user_latents, *rest, **kwargs):
+    if not masks:
+        masks.append((rest[0].detach().reshape(-1).clone(), rest[1].detach().reshape(-1).clone()) if len(rest) >= 2 else None)
     rows.append((tokens.detach().reshape(-1).clone(), model_latents.detach().reshape(-1, model_latents.shape[-1]).clone(),
                  user_latents.detach().reshape(-1, user_latents.shape[-1]).clone()))
     return original_embed(self, tokens, model_latents, user_latents, *rest, **kwargs)
@@ -140,10 +155,12 @@ def recording_embed(self, tokens, model_latents, user_latents, *rest, **kwargs):
 
 HaruModel.embed = recording_embed
 stats: list[dict] = []
+sampler_inputs: list[torch.Tensor] = []
 original_sample = session_module.sample_token
 
 
 def recording_sample(logits, temperature, top_k, top_p, generator):
+    sampler_inputs.append(logits[0].detach().float().clone())
     p = torch.softmax(logits[0].float(), dim=-1)
     pad, eop = config.pad_token_id, config.eop_token_id
     text_p = p.clone()
@@ -185,6 +202,26 @@ tensors["frames.hidden"] = torch.stack(hiddens)
 tensors["frames.text_logits"] = torch.stack(raw_logits)
 tensors["frames.stream_logits"] = torch.stack(stream_logits)
 tensors["frames.tokens"] = torch.tensor([f.token for f in frames], dtype=torch.int32)
+try:
+    # Upstream's sampler input: what sample_token received (after DRY, the EOP bias and the ban), for the rest of the chain.
+    tensors["frames.sampler_logits"] = torch.stack(sampler_inputs)
+    if masks[0] is not None:
+        tensors["prompt.model_mask"] = masks[0][0].to(torch.int32)
+        tensors["prompt.user_mask"] = masks[0][1].to(torch.int32)
+    tensors["prompt.reference_means"] = means[0]
+    tensors["steps.user_means"] = torch.cat(means[1:])
+    # The opening turn (speak_first) built from the same card and voice: ids and masks, and the encoded-silence latent.
+    from haru.prompt import build_prompt, silence_latent  # noqa: E402
+
+    opening = build_prompt(config, model.codec, model.tokenizer, card, torch.as_tensor(voice), True, torch.Generator().manual_seed(1))
+    tensors["speakfirst.tokens"] = opening.tokens.to(torch.int32)
+    tensors["speakfirst.model_mask"] = opening.model_mask.to(torch.int32)
+    tensors["speakfirst.user_mask"] = opening.user_mask.to(torch.int32)
+    tensors["speakfirst.model_latents"] = opening.model_latents.float()
+    tensors["speakfirst.user_latents"] = opening.user_latents.float()
+    tensors["silence_latent"] = silence_latent(model.codec).float().reshape(-1)
+except Exception as error:  # the extras must not lose the run
+    log(f"extra dumps failed: {error!r}")
 tensors["in.user"] = torch.from_numpy(user)
 tensors["in.voice"] = torch.from_numpy(voice)
 save_file({k: v.contiguous() for k, v in tensors.items()}, str(out / "rows.safetensors"), metadata={"format": "pt"})
