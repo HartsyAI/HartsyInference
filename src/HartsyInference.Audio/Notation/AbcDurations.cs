@@ -12,10 +12,11 @@ public static class AbcDurations
     public static bool IsSupported(long units) => units is 1 or 2 or 3 or 4 or 6 or 8 or 12 or 16 or 24 or 32 or 48;
 
     /// <summary>Splits a length into supported values, largest first.</summary>
-    /// <returns>False when the length is not positive.</returns>
-    public static bool TrySplit(long units, List<int> parts)
+    /// <param name="maxParts">Refuses a length that needs more values than this, before any is added.</param>
+    /// <returns>False when the length is not positive or needs more than <paramref name="maxParts"/> values.</returns>
+    public static bool TrySplit(long units, List<int> parts, int maxParts = int.MaxValue)
     {
-        if (units <= 0) return false;
+        if (units <= 0 || units / 48 > maxParts) return false;
         long left = units;
         foreach (int part in _descending)
         {

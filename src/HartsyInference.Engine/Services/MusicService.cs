@@ -136,7 +136,7 @@ public sealed class MusicService : IMusicService
 
     /// <summary>The problems and warnings of a score the request brings, for a family that takes one. The score is still used exactly as written;
     /// this only reports. A request that turns the planning off ignores its score, so nothing is reported for it.</summary>
-    private static IReadOnlyList<string> ScoreProblems(MusicConstraints constraints, MusicRequest request)
+    internal static IReadOnlyList<string> ScoreProblems(MusicConstraints constraints, MusicRequest request)
     {
         if (constraints.Inputs is not MusicInputs read || !read.HasFlag(MusicInputs.ScorePlanning)
             || string.IsNullOrWhiteSpace(request.Yue2Abc) || string.Equals(request.Yue2Cot?.Trim(), "off", StringComparison.OrdinalIgnoreCase))

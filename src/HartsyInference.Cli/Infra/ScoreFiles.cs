@@ -23,7 +23,8 @@ internal static class ScoreFiles
     /// <exception cref="IOException">The output exists and <paramref name="overwrite"/> is not set, or it is the source file.</exception>
     internal static void Write(string path, string text, bool overwrite, string? source = null)
     {
-        if (source is not null && Path.GetFullPath(source) == Path.GetFullPath(path))
+        StringComparison comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (source is not null && string.Equals(Path.GetFullPath(source), Path.GetFullPath(path), comparison))
         {
             throw new IOException("Write a new file; do not overwrite the source.");
         }
@@ -32,10 +33,6 @@ internal static class ScoreFiles
         if (folder is not null) Directory.CreateDirectory(folder);
         File.WriteAllBytes(path, new UTF8Encoding(false).GetBytes(text));
     }
-
-    /// <summary>Parses a voice option: <c>vocal</c> or <c>ins</c>, any case.</summary>
-    internal static bool TryVoice(string? value, out ScoreVoiceName voice)
-        => Enum.TryParse(value, ignoreCase: true, out voice) && Enum.IsDefined(voice);
 
     internal static void PrintJson<T>(T value, JsonTypeInfo<T> info) => Console.WriteLine(JsonSerializer.Serialize(value, info));
 

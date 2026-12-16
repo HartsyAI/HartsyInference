@@ -33,10 +33,17 @@ public static class AbcScoreWriter
         long ticksPerUnit = AbcTime.TicksPerWholeNote / unit;
         List<string> ins = [];
         List<string> vocal = [];
-        foreach (BarPlan bar in plan)
+        int firstNote = 0;
+        int firstChord = 0;
+        for (int i = 0; i < plan.Count; i++)
         {
-            ins.Add(InsBar(bar, melody, ticksPerUnit));
-            vocal.Add(VocalBar(bar, harmony, ticksPerUnit));
+            BarPlan bar = plan[i];
+            // Both lists are sorted, so the first entry that can touch a bar only moves forward.
+            while (firstNote < melody.Count && melody[firstNote].Start + melody[firstNote].Duration <= bar.Start) firstNote++;
+            while (firstChord + 1 < harmony.Count && harmony[firstChord + 1].Time <= bar.Start) firstChord++;
+            BarTokens tokens = new BarTokens(i + 1);
+            ins.Add(InsBar(bar, melody, firstNote, ticksPerUnit, tokens));
+            vocal.Add(VocalBar(bar, harmony, firstChord, ticksPerUnit, tokens));
         }
         string text = Assemble(bpm, plan, unit, vocal, ins);
         CheckRoundTrip(text, melody, harmony);
@@ -79,7 +86,7 @@ public static class AbcScoreWriter
                 throw new ArgumentException($"Note {i + 1}: onset and duration are outside the score.", nameof(notes));
             }
         }
-        sorted.Sort(static (a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.Pitch != b.Pitch ? a.Pitch.CompareTo(b.Pitch) : a.Duration.CompareTo(b.Duration));
+        sorted.Sort(ScoreNote.Order);
         if (sorted.Count == 0) throw new ArgumentException("The score has no sounding notes.", nameof(notes));
         for (int i = 1; i < sorted.Count; i++)
         {
@@ -115,12 +122,29 @@ public static class AbcScoreWriter
     /// <summary>The denominator of a tick count taken as a fraction of a whole note.</summary>
     private static int WholeNoteDenominator(long ticks) => (int)(AbcTime.TicksPerWholeNote / AbcTime.Gcd(AbcTime.TicksPerWholeNote, ticks));
 
-    private static string Rests(long ticks, long ticksPerUnit)
+    /// <summary>The most length tokens one bar may need; a bar of a huge meter would otherwise spell millions of them.</summary>
+    internal const int MaxLengthTokensPerBar = 4096;
+
+    private sealed class BarTokens(int bar)
     {
-        List<int> parts = [];
-        AbcDurations.TrySplit(ticks / ticksPerUnit, parts);
+        private int _left = MaxLengthTokensPerBar;
+
+        /// <summary>Splits a length into tokens, refusing before it builds them when the bar's budget cannot hold them.</summary>
+        internal List<int> Split(long units)
+        {
+            List<int> parts = [];
+            if (!AbcDurations.TrySplit(units, parts, _left) || (_left -= parts.Count) < 0)
+            {
+                throw new InvalidOperationException($"Bar {bar} needs more than {MaxLengthTokensPerBar} length tokens; use a shorter meter or quantize the rhythm first.");
+            }
+            return parts;
+        }
+    }
+
+    private static string Rests(long ticks, long ticksPerUnit, BarTokens tokens)
+    {
         StringBuilder text = new StringBuilder();
-        foreach (int part in parts)
+        foreach (int part in tokens.Split(ticks / ticksPerUnit))
         {
             text.Append('z');
             if (part != 1) text.Append(part.ToString(CultureInfo.InvariantCulture));
@@ -128,21 +152,21 @@ public static class AbcScoreWriter
         return text.ToString();
     }
 
-    private static string InsBar(BarPlan bar, List<ScoreNote> notes, long ticksPerUnit)
+    private static string InsBar(BarPlan bar, List<ScoreNote> notes, int first, long ticksPerUnit, BarTokens tokens)
     {
         StringBuilder text = new StringBuilder();
         Dictionary<int, int> active = [];
         long cursor = bar.Start;
         bool any = false;
-        foreach (ScoreNote note in notes)
+        for (int n = first; n < notes.Count && notes[n].Start < bar.End; n++)
         {
-            if (note.Start >= bar.End || note.Start + note.Duration <= bar.Start) continue;
+            ScoreNote note = notes[n];
+            if (note.Start + note.Duration <= bar.Start) continue;
             any = true;
             long from = Math.Max(bar.Start, note.Start);
             long to = Math.Min(bar.End, note.Start + note.Duration);
-            if (from > cursor) text.Append(Rests(from - cursor, ticksPerUnit));
-            List<int> parts = [];
-            AbcDurations.TrySplit((to - from) / ticksPerUnit, parts);
+            if (from > cursor) text.Append(Rests(from - cursor, ticksPerUnit, tokens));
+            List<int> parts = tokens.Split((to - from) / ticksPerUnit);
             for (int i = 0; i < parts.Count; i++)
             {
                 bool tie = i < parts.Count - 1 || to < note.Start + note.Duration;
@@ -153,28 +177,25 @@ public static class AbcScoreWriter
             cursor = to;
         }
         if (!any) return "Z";
-        if (cursor < bar.End) text.Append(Rests(bar.End - cursor, ticksPerUnit));
+        if (cursor < bar.End) text.Append(Rests(bar.End - cursor, ticksPerUnit, tokens));
         return text.ToString();
     }
 
-    private static string VocalBar(BarPlan bar, List<ScoreChord> chords, long ticksPerUnit)
+    /// <param name="first">Index of the last chord that starts at or before the bar, or 0.</param>
+    private static string VocalBar(BarPlan bar, List<ScoreChord> chords, int first, long ticksPerUnit, BarTokens tokens)
     {
-        string? current = null;
-        foreach (ScoreChord chord in chords)
-        {
-            if (chord.Time <= bar.Start) current = chord.Symbol;
-        }
+        string? current = chords.Count > 0 && chords[first].Time <= bar.Start ? chords[first].Symbol : null;
         List<(long When, string? Symbol)> changes = [(bar.Start, current)];
-        foreach (ScoreChord chord in chords)
+        for (int i = first; i < chords.Count && chords[i].Time < bar.End; i++)
         {
-            if (chord.Time > bar.Start && chord.Time < bar.End) changes.Add((chord.Time, chord.Symbol));
+            if (chords[i].Time > bar.Start) changes.Add((chords[i].Time, chords[i].Symbol));
         }
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < changes.Count; i++)
         {
             long stop = i + 1 < changes.Count ? changes[i + 1].When : bar.End;
             if (changes[i].Symbol is { } symbol) text.Append('"').Append(symbol).Append('"');
-            text.Append(Rests(stop - changes[i].When, ticksPerUnit));
+            text.Append(Rests(stop - changes[i].When, ticksPerUnit, tokens));
         }
         return changes.Exists(change => change.Symbol is not null) ? text.ToString() : "Z";
     }
@@ -241,19 +262,8 @@ public static class AbcScoreWriter
         {
             if (!parsed.Ins.Notes[i].Sounds(notes[i])) throw new InvalidOperationException("Internal fault: the written notes did not read back.");
         }
-        List<(long, string)> written = Runs(parsed.Vocal.Chords.Select(c => (c.Time, c.Symbol)));
-        List<(long, string)> wanted = Runs(chords.Select(c => (c.Time, c.Symbol)));
+        List<(long, string)> written = AbcChordRuns.Of(parsed.Vocal.Chords);
+        List<(long, string)> wanted = AbcChordRuns.Of(chords);
         if (!written.SequenceEqual(wanted)) throw new InvalidOperationException("Internal fault: the written chords did not read back.");
-    }
-
-    /// <summary>Keeps the first event of each run of one symbol: repeating the active chord at a bar start is how the format writes it.</summary>
-    private static List<(long, string)> Runs(IEnumerable<(long Time, string Symbol)> events)
-    {
-        List<(long, string)> result = [];
-        foreach ((long time, string symbol) in events)
-        {
-            if (result.Count == 0 || result[^1].Item2 != symbol) result.Add((time, symbol));
-        }
-        return result;
     }
 }

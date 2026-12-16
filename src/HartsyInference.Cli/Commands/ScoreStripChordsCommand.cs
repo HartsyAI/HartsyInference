@@ -40,7 +40,7 @@ public sealed class ScoreStripChordsCommand : Command<ScoreStripChordsCommand.Se
         ScoreVoiceName? keep = null;
         if (settings.KeepVoice is not null)
         {
-            if (!Infra.ScoreFiles.TryVoice(settings.KeepVoice, out ScoreVoiceName voice))
+            if (!ScoreNames.TryVoice(settings.KeepVoice, out ScoreVoiceName voice))
             {
                 AnsiConsole.MarkupLine("[red]--keep-voice takes vocal or ins.[/]");
                 return 1;

@@ -160,18 +160,20 @@ public static class AudioEndpoints
                 switch (req.Operation)
                 {
                     case "stripChords":
+                        if (req.Overlap is not null) throw new ArgumentException("overlap does not apply to stripChords.");
+                        if (req.DropChords) throw new ArgumentException("dropChords does not apply to stripChords.");
                         ScoreVoiceName? keep = null;
                         if (req.KeepVoice is not null)
                         {
-                            if (!Enum.TryParse(req.KeepVoice, ignoreCase: true, out ScoreVoiceName voice) || !Enum.IsDefined(voice))
+                            if (!ScoreNames.TryVoice(req.KeepVoice, out ScoreVoiceName voice))
                                 throw new ArgumentException("keepVoice must be vocal or ins.");
                             keep = voice;
                         }
                         return Results.Ok(new NativeScoreTransformResponse { Text = engine.Score.StripChords(req.Text, keep) });
                     case "instrumental":
+                        if (req.KeepVoice is not null) throw new ArgumentException("keepVoice does not apply to instrumental.");
                         OverlapPolicy overlap = OverlapPolicy.Vocal;
-                        if (req.Overlap is not null
-                            && (!Enum.TryParse(req.Overlap, ignoreCase: true, out overlap) || !Enum.IsDefined(overlap)))
+                        if (req.Overlap is not null && !ScoreNames.TryOverlap(req.Overlap, out overlap))
                             throw new ArgumentException("overlap must be vocal or error.");
                         InstrumentalResult result = engine.Score.Instrumental(req.Text, overlap, !req.DropChords);
                         return Results.Ok(new NativeScoreTransformResponse

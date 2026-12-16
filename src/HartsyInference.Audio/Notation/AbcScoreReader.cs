@@ -8,8 +8,6 @@ namespace HartsyInference.Audio.Notation;
 /// and drops an open tie, so it causes no follow-up error. A header or layout problem ends the reading.</para></summary>
 internal sealed class AbcScoreReader
 {
-    private const int NoAccidental = int.MinValue;
-
     private readonly string _text;
     private readonly List<AbcText.LineSpan> _spans;
     private readonly string[] _lines;
@@ -277,7 +275,7 @@ internal sealed class AbcScoreReader
         long barStart = voice.Time;
         long offset = 0;
         int[] local = new int[7];
-        Array.Fill(local, NoAccidental);
+        Array.Fill(local, AbcTokenizer.NoAccidental);
         (int, string, bool)? problem = null;
         SourceRange range = new SourceRange(lineNumber, start + 1, lineNumber, end + 1);
         if (rest)
@@ -348,7 +346,7 @@ internal sealed class AbcScoreReader
             voice.Key = key;
             voice.KeyAccidentals = accidentals;
             voice.Keys.Add(new ScoreKey(barStart + offset, key, range));
-            Array.Fill(local, NoAccidental);
+            Array.Fill(local, AbcTokenizer.NoAccidental);
             return null;
         }
         long units = 1;
@@ -377,7 +375,7 @@ internal sealed class AbcScoreReader
         if (ups > 0 && downs > 0) return (column, "Mixed octave marks.", false);
         if (token.Note == 'z')
         {
-            if (token.Accidental != NoAccidental || ups + downs > 0 || token.Tie)
+            if (token.Accidental != AbcTokenizer.NoAccidental || ups + downs > 0 || token.Tie)
             {
                 return (column, "A rest cannot have accidentals, octave marks or ties.", false);
             }
@@ -387,8 +385,8 @@ internal sealed class AbcScoreReader
         }
         int letter = AbcKeySignatures.Letters.IndexOf(char.ToUpperInvariant(token.Note));
         int written = 60 + AbcKeySignatures.NaturalPitchClasses[letter] + (char.IsLower(token.Note) ? 12 : 0) + 12 * (ups - downs);
-        int alteration = local[letter] != NoAccidental ? local[letter] : voice.KeyAccidentals[letter];
-        if (token.Accidental != NoAccidental)
+        int alteration = local[letter] != AbcTokenizer.NoAccidental ? local[letter] : voice.KeyAccidentals[letter];
+        if (token.Accidental != AbcTokenizer.NoAccidental)
         {
             alteration = token.Accidental;
             local[letter] = alteration;
@@ -397,7 +395,7 @@ internal sealed class AbcScoreReader
         if (voice.Pending is { } pending)
         {
             // An unmarked continuation keeps its tied accidental across a barline; later untied notes use the new bar's state.
-            if (token.Accidental == NoAccidental && written == pending.Written) pitch = pending.Pitch;
+            if (token.Accidental == AbcTokenizer.NoAccidental && written == pending.Written) pitch = pending.Pitch;
             if (pitch != pending.Pitch) return (column, $"A tie changes the pitch from {pending.Pitch} to {pitch}.", false);
             NoteBuilder last = voice.Notes[^1];
             last.Duration += duration;

@@ -45,7 +45,7 @@ public sealed class ScoreCompareCommand : Command<ScoreCompareCommand.Settings>
         IReadOnlyList<ScoreVoiceName>? voices = null;
         if (!string.Equals(settings.Voice, "both", StringComparison.OrdinalIgnoreCase))
         {
-            if (!Infra.ScoreFiles.TryVoice(settings.Voice, out ScoreVoiceName voice))
+            if (!ScoreNames.TryVoice(settings.Voice, out ScoreVoiceName voice))
             {
                 AnsiConsole.MarkupLine("[red]--voice takes vocal, ins or both.[/]");
                 return 1;

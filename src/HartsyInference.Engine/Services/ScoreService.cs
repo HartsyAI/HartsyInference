@@ -6,8 +6,11 @@ namespace HartsyInference.Engine.Services;
 /// <summary>The score tools behind <see cref="IScoreService"/>. It holds no state and loads nothing.</summary>
 public sealed class ScoreService : IScoreService
 {
-    /// <summary>The longest score text accepted, in characters; a real score is a few thousand.</summary>
-    public const int MaxTextChars = 1_000_000;
+    /// <summary>The longest score text accepted, in characters; a real score is under 30,000.</summary>
+    public const int MaxTextChars = 200_000;
+
+    /// <summary>The most problem lines <see cref="Describe"/> returns before it summarises the rest.</summary>
+    internal const int MaxDescribedLines = 20;
 
     /// <inheritdoc/>
     public ScoreValidationReport Validate(string text)
@@ -58,9 +61,16 @@ public sealed class ScoreService : IScoreService
         if (text.Length > MaxTextChars) return [$"The score is longer than {MaxTextChars} characters and was not checked."];
         ScoreValidation result = AbcScoreParser.Validate(text);
         List<string> lines = [];
-        foreach (ScoreProblem error in result.Errors) lines.Add($"Score error, line {error.Line}, column {error.Column}: {error.Message}");
-        foreach (ScoreProblem warning in result.Warnings) lines.Add($"Score warning, line {warning.Line}, column {warning.Column}: {warning.Message}");
+        int total = 0;
+        foreach (ScoreProblem error in result.Errors) Add($"Score error, line {error.Line}, column {error.Column}: {error.Message}");
+        foreach (ScoreProblem warning in result.Warnings) Add($"Score warning, line {warning.Line}, column {warning.Column}: {warning.Message}");
+        if (total > MaxDescribedLines) lines.Add($"and {total - MaxDescribedLines} more");
         return lines;
+
+        void Add(string line)
+        {
+            if (total++ < MaxDescribedLines) lines.Add(line);
+        }
     }
 
     private static string Checked(string? text)

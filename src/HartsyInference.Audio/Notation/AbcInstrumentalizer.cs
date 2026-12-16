@@ -18,12 +18,17 @@ public static class AbcInstrumentalizer
         if (vocal.Notes.Count == 0 && ins.Notes.Count == 0) throw new InvalidOperationException("The score contains no sounding notes.");
         List<ScoreNote> merged = [.. vocal.Notes];
         List<ChangedInsNote> changed = [];
+        List<(long Start, long End)> pieces = [];
         int unchanged = 0;
+        int firstVocal = 0;
+        // Both note lists are sorted and hold no overlap inside a voice, so a moving index replaces a search per note.
         for (int index = 0; index < ins.Notes.Count; index++)
         {
             ScoreNote note = ins.Notes[index];
-            List<(long Start, long End)> pieces = Subtract(note.Start, note.Duration, vocal.Notes);
-            if (pieces.Count == 1 && pieces[0].Start == note.Start && pieces[0].End == note.Start + note.Duration)
+            long end = note.Start + note.Duration;
+            while (firstVocal < vocal.Notes.Count && vocal.Notes[firstVocal].Start + vocal.Notes[firstVocal].Duration <= note.Start) firstVocal++;
+            Subtract(note.Start, end, vocal.Notes, firstVocal, pieces);
+            if (pieces.Count == 1 && pieces[0].Start == note.Start && pieces[0].End == end)
             {
                 unchanged++;
             }
@@ -35,27 +40,25 @@ public static class AbcInstrumentalizer
                 }
                 changed.Add(new ChangedInsNote(index, note, [.. pieces.Select(p => new ScoreSpan(p.Start, p.End - p.Start))]));
             }
-            foreach ((long start, long end) in pieces)
+            foreach ((long start, long stop) in pieces)
             {
-                merged.Add(new ScoreNote(start, note.Pitch, end - start, note.Range));
+                merged.Add(new ScoreNote(start, note.Pitch, stop - start, note.Range));
             }
         }
-        merged.Sort(static (a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : a.Pitch != b.Pitch ? a.Pitch.CompareTo(b.Pitch) : a.Duration.CompareTo(b.Duration));
+        merged.Sort(ScoreNote.Order);
         HashSet<long> barStarts = [.. vocal.Bars.Select(b => b.Start)];
         if (vocal.Keys.Any(k => !barStarts.Contains(k.Time)))
         {
             throw new InvalidOperationException("An inline key change occurs inside a bar; normalize its spelling without changing pitches first.");
         }
+        Dictionary<long, string> sections = [];
+        foreach (ScoreSection candidate in source.Sections) sections[candidate.Start] = candidate.Label;
         List<ScoreBarSpec> bars = [];
+        int keyIndex = 0;
         foreach (ScoreBar bar in vocal.Bars)
         {
-            string key = vocal.Keys.Last(k => k.Time <= bar.Start).Key;
-            string? section = null;
-            foreach (ScoreSection candidate in source.Sections)
-            {
-                if (candidate.Start == bar.Start) section = candidate.Label;
-            }
-            bars.Add(new ScoreBarSpec(bar.Numerator, bar.Denominator, key, section));
+            while (keyIndex + 1 < vocal.Keys.Count && vocal.Keys[keyIndex + 1].Time <= bar.Start) keyIndex++;
+            bars.Add(new ScoreBarSpec(bar.Numerator, bar.Denominator, vocal.Keys[keyIndex].Key, sections.GetValueOrDefault(bar.Start)));
         }
         List<ScoreChord> chords = [];
         if (keepChords)
@@ -76,28 +79,18 @@ public static class AbcInstrumentalizer
             AbcTime.Seconds(ins.DurationTicks, source.Bpm));
     }
 
-    /// <summary>The parts of one note outside every occupied span, in time order.</summary>
-    private static List<(long Start, long End)> Subtract(long start, long duration, IReadOnlyList<ScoreNote> occupied)
+    /// <summary>The parts of [<paramref name="start"/>, <paramref name="end"/>) outside every occupied span, in time order.</summary>
+    /// <param name="first">The first occupied span that can reach <paramref name="start"/>.</param>
+    private static void Subtract(long start, long end, IReadOnlyList<ScoreNote> occupied, int first, List<(long Start, long End)> pieces)
     {
-        List<(long Start, long End)> pieces = [(start, start + duration)];
-        foreach (ScoreNote span in occupied)
+        pieces.Clear();
+        long cursor = start;
+        for (int i = first; i < occupied.Count && occupied[i].Start < end; i++)
         {
-            long left = span.Start;
-            long right = span.Start + span.Duration;
-            List<(long Start, long End)> remaining = [];
-            foreach ((long a, long b) in pieces)
-            {
-                if (right <= a || left >= b)
-                {
-                    remaining.Add((a, b));
-                    continue;
-                }
-                if (a < left) remaining.Add((a, left));
-                if (right < b) remaining.Add((right, b));
-            }
-            pieces = remaining;
+            if (occupied[i].Start > cursor) pieces.Add((cursor, occupied[i].Start));
+            cursor = Math.Max(cursor, occupied[i].Start + occupied[i].Duration);
         }
-        return pieces;
+        if (cursor < end) pieces.Add((cursor, end));
     }
 
     private static void Verify(AbcScore source, AbcScore target, List<ScoreNote> merged, bool keepChords)
@@ -118,23 +111,14 @@ public static class AbcInstrumentalizer
         {
             if (!target.Ins.Bars[i].SameGrid(source.Ins.Bars[i])) throw new InvalidOperationException("Internal fault: voice transfer changed meter, timing or tempo.");
         }
+        HashSet<(long, int, long)> written = [.. target.Ins.Notes.Select(n => (n.Start, n.Pitch, n.Duration))];
         foreach (ScoreNote note in source.Vocal.Notes)
         {
-            if (!target.Ins.Notes.Any(n => n.Sounds(note))) throw new InvalidOperationException("Internal fault: a vocal note was not preserved exactly.");
+            if (!written.Contains((note.Start, note.Pitch, note.Duration))) throw new InvalidOperationException("Internal fault: a vocal note was not preserved exactly.");
         }
-        if (keepChords && !Runs(target.Vocal.Chords).SequenceEqual(Runs(source.Vocal.Chords)))
+        if (keepChords && !AbcChordRuns.Of(target.Vocal.Chords).SequenceEqual(AbcChordRuns.Of(source.Vocal.Chords)))
         {
             throw new InvalidOperationException("Internal fault: voice transfer changed harmony.");
         }
-    }
-
-    private static List<(long, string)> Runs(IReadOnlyList<ScoreChord> chords)
-    {
-        List<(long, string)> result = [];
-        foreach (ScoreChord chord in chords)
-        {
-            if (result.Count == 0 || result[^1].Item2 != chord.Symbol) result.Add((chord.Time, chord.Symbol));
-        }
-        return result;
     }
 }

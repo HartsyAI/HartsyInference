@@ -48,7 +48,7 @@ public sealed class ScoreInstrumentalCommand : Command<ScoreInstrumentalCommand.
     public override int Execute(CommandContext context, Settings settings)
     {
         if (!CommandRunner.RequireNonEmpty(settings.Out, "Pass the output file with -o.", out int exitCode)) return exitCode;
-        if (!Enum.TryParse(settings.Overlap, ignoreCase: true, out OverlapPolicy overlap) || !Enum.IsDefined(overlap))
+        if (!ScoreNames.TryOverlap(settings.Overlap, out OverlapPolicy overlap))
         {
             AnsiConsole.MarkupLine("[red]--overlap takes vocal or error.[/]");
             return 1;
