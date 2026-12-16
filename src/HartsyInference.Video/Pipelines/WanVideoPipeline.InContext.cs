@@ -191,16 +191,26 @@ public sealed unsafe partial class WanVideoPipeline
             if (loaded is not null && !ReferenceEquals(loaded, expert)) Backend.FreeWeights(loaded.EnumerateWeights());
             _loadedExpert = expert;
         }
-        return BlockStreamingScope.Open(new BlockStreamingOptions
+        try
         {
-            Backend = Backend,
-            Denoiser = expert,
-            ModelName = pair ? $"Wan {(ReferenceEquals(expert, _transformer) ? "high" : "low")}-noise expert" : "Wan",
-            HeadroomBytes = headroom,
-            StreamingWindowBytes = StreamingWindow.Bytes(expert, BlockStreamingOptions.DefaultPrefetchAhead),
-            Policy = pair ? BlockStreamingPolicy.ResidentPrefix : BlockStreamingPolicy.AllOrNothing,
-            Pin = pair ? null : _ditPin,
-            Mode = InContextStreamingMode,
-        });
+            return BlockStreamingScope.Open(new BlockStreamingOptions
+            {
+                Backend = Backend,
+                Denoiser = expert,
+                ModelName = pair ? $"Wan {(ReferenceEquals(expert, _transformer) ? "high" : "low")}-noise expert" : "Wan",
+                HeadroomBytes = headroom,
+                StreamingWindowBytes = StreamingWindow.Bytes(expert, BlockStreamingOptions.DefaultPrefetchAhead),
+                Policy = pair ? BlockStreamingPolicy.ResidentPrefix : BlockStreamingPolicy.AllOrNothing,
+                Pin = pair ? null : _ditPin,
+                Mode = InContextStreamingMode,
+            });
+        }
+        catch
+        {
+            // A load that fails part way returns no scope, and the caller only knows the expert it had before.
+            Backend.FreeWeights(expert.EnumerateWeights());
+            _loadedExpert = null;
+            throw;
+        }
     }
 }

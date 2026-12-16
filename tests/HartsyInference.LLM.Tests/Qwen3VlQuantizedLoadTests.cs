@@ -70,6 +70,48 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Measure("fixture int8_tensorwise decode logits", wantDecode, decode, 5e-2);
     }
 
+    /// <summary>The magic prompt's real setup, a LoRA over ComfyUI's INT8 encoder: against the widened INT8 weights with each delta merged by hand,
+    /// on the CPU.</summary>
+    [Fact]
+    public void AdapterOnAnInt8Base_MatchesAHandMergeIntoTheWidenedBase()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
+        using ShardSet source = LoadAll(dir);
+        Dictionary<string, Tensor> int8 = source.Names.ToDictionary(name => name, source.GetTensor, StringComparer.Ordinal);
+        PackInt8(int8, groupSize: 256);
+        Qwen3VlTextAdapter adapter = ProjectionAdapter(config, 47), factors = ProjectionAdapter(config, 47);
+        Dictionary<string, Tensor> merged = new(StringComparer.Ordinal);
+        foreach ((string name, Tensor tensor) in int8)
+        {
+            float[] w = Track(ProjectionOps.EnsureF32(tensor)).AsReadOnlySpan<float>().ToArray();
+            if (factors.Deltas.FirstOrDefault(d => FullKey(d.Key) == name).Value is LowRankAdjunctTerm { Down: Tensor down, Up: Tensor up } delta)
+            {
+                ReadOnlySpan<float> a = down.AsReadOnlySpan<float>(), b = up.AsReadOnlySpan<float>();
+                (int outF, int inF, int rank) = ((int)tensor.Shape[0], (int)tensor.Shape[1], (int)down.Shape[0]);
+                for (int o = 0; o < outF; o++)
+                    for (int i = 0; i < inF; i++)
+                        for (int k = 0; k < rank; k++) w[o * inF + i] += delta.Scale * b[o * rank + k] * a[k * inF + i];
+            }
+            merged[name] = tensor.Shape.Rank == 2 ? Owned(w, (int)tensor.Shape[0], (int)tensor.Shape[1]) : Track(tensor.CastTo(DType.F32));
+        }
+        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41];
+        using Qwen3VlTextDecoder withAdapter = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: adapter);
+        using Qwen3VlTextDecoder reference = Qwen3VlTextDecoder.FromWeights(merged, config, _backend);
+        using Qwen3VlTextDecoder plain = Qwen3VlTextDecoder.FromWeights(int8, config, _backend);
+        (float[] wantLogits, _, float[] wantDecode) = Run(reference, prompt, []);
+        (float[] logits, _, float[] decode) = Run(withAdapter, prompt, []);
+        Measure("INT8 + adapter vs hand merge, prefill logits", wantLogits, logits, 1e-5);
+        Measure("INT8 + adapter vs hand merge, decode logits", wantDecode, decode, 1e-5);
+        double effect = RelRms(Run(plain, prompt, []).Logits, logits);
+        output.WriteLine($"the adapter moves the logits by {effect:E2}");
+        Assert.True(effect > 1e-2, "the adapter changed nothing");
+        foreach (LowRankAdjunctTerm term in factors.Deltas.Values)
+        {
+            term.Down.Dispose();
+            term.Up?.Dispose();
+        }
+    }
+
     public static TheoryData<string, double> Quants => new()
     {
         { "Q8_0", 2e-2 }, { "Q6_K", 4e-2 }, { "Q5_K", 8e-2 }, { "Q4_K", 1.6e-1 },
@@ -468,6 +510,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
     }
 
+
     /// <summary>Packs the embedding, the projections and the head as ComfyUI's INT8 layout does, with ConvRot where the width divides by
     /// <paramref name="groupSize"/>; returns how many.</summary>
     private int PackInt8(Dictionary<string, Tensor> weights, int groupSize)
@@ -491,6 +534,33 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     {
         Deltas = RandomAdapter(config, seed).Deltas.Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey).ToDictionary(StringComparer.Ordinal),
     };
+
+    /// <summary>A LoRA adjunct on a dense F32 projection on CUDA, one row (the decode step) and twelve rows (prefill), at rank 3 (the magic prompt's)
+    /// and rank 4, against the CPU, at one row and at twelve. The bound is the TF32 GEMM's own rounding (the device runs TF32 by default); the
+    /// measured values are about 1e-7.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_AdjunctOnADenseProjection_MatchesTheCpuForDecodeAndPrefill()
+    {
+        const int In = 256, Out = 64;
+        using IBackend cuda = GpuDevices.OpenCuda();
+        foreach (int rank in new[] { 3, 4 })
+        {
+            foreach (int rows in new[] { 1, 12 })
+            {
+                Random random = new(rank * 100 + rows);
+                Tensor weight = RandomTensor(random, Out, In, 0.0625f);
+                Tensor down = RandomTensor(random, rank, In, 0.1f), up = RandomTensor(random, Out, rank, 0.1f);
+                Tensor input = RandomTensor(random, rows, In, 1f);
+                using Tensor withAdjunct = weight.WithLowRankAdjunct(new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 2f }] });
+                float[] want = RunLinear(_backend, withAdjunct, input, rows, Out);
+                float[] got = RunLinear(cuda, withAdjunct, input, rows, Out);
+                double error = RelRms(want, got);
+                output.WriteLine($"CUDA F32 adjunct rank {rank}, {rows} row(s): relRMS {error:E3} against the CPU");
+                Assert.True(error < 1e-2, $"rank {rank}, {rows} row(s): relRMS {error:E3} against the CPU");
+            }
+        }
+    }
 
     /// <summary>The projection with its adjunct on <paramref name="backend"/>, copied back to the host.</summary>
     private float[] RunLinear(IBackend backend, Tensor weight, Tensor input, int rows, int outFeatures)
@@ -734,6 +804,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         session.ForwardLogits(ids, []);
         return session.ForwardLogits([token], []);
     }
+
 
     /// <summary>Prefill logits and layer-(layers-2) rows over <paramref name="ids"/>, then one greedy decode step's logits.</summary>
     private (float[] Logits, float[] Rows, float[] Decode) Run(Qwen3VlTextDecoder decoder, int[] ids, Qwen3VlVisualFeatures[] visuals,
