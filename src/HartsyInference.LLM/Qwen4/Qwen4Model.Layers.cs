@@ -98,8 +98,18 @@ public sealed partial class Qwen4Model
         if (!allVisible && !HostSelection)
             return SelectedAttention(be, cache, xT, qRot, gateRows, cosT, sinT, P, T, layer, scale, positions, sa);
 
+        // The rotated queries; a declined paged call hands them back in a new tensor of the same shape.
+        Tensor queries = qRot;
+        if (allVisible && !HostSelection && T >= DensePagedMinRows && !be.Device.IsCpu)
+        {
+            Tensor? pagedContext = DenseAsPagedAttention(be, cache, qRot, P, T, scale, out Tensor? handedBack);
+            if (pagedContext is not null) return GateAndProject(be, pagedContext, gateRows, T, Hq * hd, sa);
+            queries = handedBack!;
+        }
+        using Tensor? queriesBack = ReferenceEquals(queries, qRot) ? null : queries;
+
         using Tensor qT = new(new TensorShape(1, Hq, T, hd), DType.F32);
-        be.Permute0213(qT, qRot, T, Hq, hd);
+        be.Permute0213(qT, queries, T, Hq, hd);
         if (allVisible && (T <= DecodeAttentionRows || !HostSelection))
         {
             // Every key at or before each query is visible: the causal decode over the cache, which writes the token-major context. A
@@ -159,6 +169,57 @@ public sealed partial class Qwen4Model
         be.Mul(gated, ctx, gateSig);
         return Project(be, gated, T, _d, sa + "o_proj.weight");
     }
+
+    /// <summary>Rows from which a pass whose keys are all visible attends through the selection's paged prefill kernel.</summary>
+    private const int DensePagedMinRows = 64;
+
+    /// <summary>The causal attention of <paramref name="T"/> rows that see every earlier key, as the selection's paged prefill kernel runs it
+    /// (F.11: 16 rows at a time on F16 tensor cores) with each row's page line the identity over the groups it reaches, so it reads the same
+    /// keys as the dense decode over the cache. The token-major context <c>[T, heads x head dim]</c>, or null when the backend would not take
+    /// the call on that kernel (the dense decode then runs). Takes <paramref name="qRot"/> (<c>[1, T, heads, head dim]</c>); when it returns
+    /// null, <paramref name="handedBack"/> holds the same queries in that shape.</summary>
+    private Tensor? DenseAsPagedAttention(IBackend be, Qwen4AttentionCache cache, Tensor qRot, int P, int T, float scale, out Tensor? handedBack)
+    {
+        handedBack = null;
+        int G = _cfg.IndexerCompressRatio, Hq = _cfg.NumHeads, hd = _cfg.HeadDim;
+        int line = (P + T) / G + 1;
+        using Tensor table = new(new TensorShape(T, line), DType.I32);
+        Span<int> pages = table.AsSpan<int>();
+        int[] lengths = new int[T];
+        for (int t = 0; t < T; t++)
+        {
+            int seen = P + t + 1, own = seen / G;
+            lengths[t] = seen;
+            Span<int> row = pages.Slice(t * line, line);
+            for (int j = 0; j < line; j++) row[j] = j <= own ? j : -1;
+        }
+        AttentionKvPages paged = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1) { DistinctPages = true };
+        TensorShape rotatedShape = qRot.Shape;
+        Tensor context = new(new TensorShape(T, Hq * hd), DType.F32);
+        Tensor q = qRot.IntoShape(new TensorShape(T, Hq, 1, hd));
+        try
+        {
+            AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, paged, lengths, causal: true, scale);
+            if (be.PlanAttention(in call).RowId != PagedPrefillRowId || (P + T) / G + 1 > cache.Keys.Shape[2] / G)
+            {
+                context.Dispose();
+                handedBack = q.IntoShape(rotatedShape);
+                return null;
+            }
+            using (StageProfiler.Begin(be, StageName, "attn.dense_paged")) be.Attention(in call);
+            q.Dispose();
+            return context;
+        }
+        catch
+        {
+            context.Dispose();
+            q.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The CUDA row that attends many one-row sequences against the union of their pages (F.11).</summary>
+    private const string PagedPrefillRowId = "flash.prefill.lengths.paged";
 
     /// <summary>The <c>[1, T, head dim]</c> cos and sin tables of the rows <paramref name="P"/>..<paramref name="P"/>+<paramref name="T"/>-1 on
     /// <paramref name="be"/>: built on the host once per step and backend, then shared by that step's attention layers there. Freed by
