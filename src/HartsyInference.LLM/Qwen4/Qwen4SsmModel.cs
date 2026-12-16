@@ -197,18 +197,22 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             // conversation gets, so the reused rows stay and the following turns fit too; without the room, the exact need; else drop it.
             if (!HoldsAPrefixOf(promptIds))
             {
-                dropped = "the prompt does not start with the held conversation or one of its marks";
+                dropped = NoPrefix;
             }
             else
             {
                 int from = _stateContext;
                 int roomy = _model.ContextFor(promptIds.Count, (int)Math.Min(int.MaxValue,
                     (long)Math.Max(replyTokens, Qwen4Model.ReplyAllowance) + GrowthHeadroom(promptIds.Count)));
-                string? refusal = _model.TryGrowState(_state, from, roomy, out long extra);
+                // Every captured step segment over an attention layer holds the old buffers' pointers and recaptures after the growth
+                // anyway: release them first, so their graph-owned memory is free for the check and the copies, as ReplaceState does.
+                _model.ReleaseStepGraphs(_state);
+                string? refusal = _model.TryGrowState(_state, roomy, out long extra);
                 int to = roomy;
-                if (refusal is not null && need < roomy && _model.TryGrowState(_state, from, need, out extra) is null)
+                if (refusal is not null && need < roomy)
                 {
-                    refusal = null;
+                    // The exact need; the check counts any cache the first attempt already grew as grown, and its reason replaces the first's.
+                    refusal = _model.TryGrowState(_state, need, out extra);
                     to = need;
                 }
                 if (refusal is null)
@@ -247,11 +251,21 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
                     _marks[i].Dispose();
                     _marks.RemoveAt(i);
                 }
-                if (kept == 0) dropped ??= "the prompt does not start with the held conversation or one of its marks";
+                if (kept == 0) dropped ??= length >= promptIds.Count && Enumerable.Range(0, promptIds.Count).All(i => promptIds[i] == _state.Ids[i])
+                    ? "the prompt adds nothing to the held conversation and no mark before its end could be gone back to" : NoPrefix;
             }
         }
-        LastReuseNote = grew is not null ? $"{grew}, kept {kept:N0} cached tokens" : dropped is null ? null : $"dropped the held conversation: {dropped}";
-        if (LastReuseNote is not null) Logs.Info($"[Qwen4] Conversation reuse: {LastReuseNote}.");
+        // A growth followed by a rollback the state refused keeps nothing: that is a drop, and the note says what happened before it.
+        if (kept == 0 && grew is not null) dropped = $"{dropped ?? "no mark could be gone back to"} (after it {grew})";
+        LastReuseNote = kept > 0 && grew is not null ? $"{grew}, kept {kept:N0} cached tokens"
+            : dropped is null ? null : $"dropped the held conversation: {dropped}";
+        if (LastReuseNote is not null)
+        {
+            // A new chat (a prompt that does not start with the held one) is the common case: it goes to the debug log.
+            string line = $"[Qwen4] Conversation reuse: {LastReuseNote}.";
+            if (grew is null && dropped == NoPrefix) Logs.Debug(line);
+            else Logs.Info(line);
+        }
         if (kept == 0)
         {
             ResetState();
@@ -291,6 +305,9 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         }
     }
 
+    /// <summary>The drop reason of a prompt that is not a continuation of the held conversation (a new chat).</summary>
+    private const string NoPrefix = "the prompt does not start with the held conversation or one of its marks";
+
     /// <summary>The note of the last <see cref="ReusePrefix"/>: the caches it grew, or why it dropped the held conversation; null when it
     /// kept the state as it was or held none.</summary>
     public string? LastReuseNote { get; private set; }
@@ -302,7 +319,11 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         int length = _state.Length;
         if (length < promptIds.Count && StartsWith(promptIds, _state.Ids, length)) return true;
         foreach (Qwen4Model.StateMark mark in _marks)
-            if (mark.Length < promptIds.Count && mark.Length <= length && StartsWith(promptIds, _state.Ids, mark.Length)) return true;
+        {
+            if (mark.Length < promptIds.Count && mark.Length <= length && StartsWith(promptIds, _state.Ids, mark.Length)
+                && _model.CanRollBack(_state, mark))
+                return true;
+        }
         return false;
     }
 

@@ -38,29 +38,44 @@ public sealed partial class Qwen4Model
         return (long)MarksKept * linear * _cfg.DeltaNetStateBytes();
     }
 
-    /// <summary>Test hook: the device room every stage reports to <see cref="TryGrowState"/>, in bytes, the CPU included; null reads the device.</summary>
+    /// <summary>Test hook: the device room every stage reports to <see cref="TryGrowState"/>, in bytes, the CPU included; null reads the
+    /// device.</summary>
     internal long? GrowRoomForTest { get; set; }
 
-    /// <summary>Grows the attention caches of <paramref name="st"/>, sized for <paramref name="fromTokens"/>, to <paramref name="toTokens"/> in
-    /// place, keeping every row (keys, values, the device indexer's keys and pooled groups, the waiting rows): a held conversation that
-    /// outgrows its context keeps being reused. Checked first against each device stage's room as <see cref="PlanSequenceContext"/> checks a
-    /// new context, counting the larger caches and, while one layer's buffers move, its old ones. Returns null when it grew, else the reason
-    /// it did not (nothing changed then), with <paramref name="extraBytes"/> the larger caches' extra bytes over every stage.</summary>
-    internal string? TryGrowState(Qwen4DecodeState st, int fromTokens, int toTokens, out long extraBytes)
+    /// <summary>Grows the attention caches of <paramref name="st"/> to <paramref name="toTokens"/> in place, keeping every row held (keys,
+    /// values, the device indexer's keys and pooled groups; the waiting hidden rows are bounded and stay where they are): a held
+    /// conversation that outgrows its context keeps being reused. Each stage is checked first against its room as
+    /// <see cref="PlanSequenceContext"/> checks a new context: what each cache will hold at the larger context less what it holds now (a
+    /// cache an earlier attempt already grew counts as grown), and, while one cache's buffers move, the largest cache's old keys and values.
+    /// Returns null when every cache grew, else the reason, with <paramref name="extraBytes"/> the bytes the caches gained or would gain.
+    /// A cache that fails to grow keeps its buffers and frees the new ones; caches grown before it keep their larger size.</summary>
+    internal string? TryGrowState(Qwen4DecodeState st, int toTokens, out long extraBytes)
     {
         st.ThrowIfDisposed();
         extraBytes = 0;
+        long perLayer = Qwen4Config.AttentionLayerReserveBytes(toTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize, _cfg.IndexerBudget,
+            _cfg.IndexerCompressRatio, _cfg.IndexerHeadDim);
         int start = 0;
         while (start < _layerBackends.Length)
         {
             IBackend be = _layerBackends[start];
             int end = start;
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
-            long extra = AttentionReserveBytes(start, end, toTokens) - AttentionReserveBytes(start, end, fromTokens);
-            bool attention = false;
-            for (int i = start; i < end; i++) attention |= !_cfg.IsLinear(i);
-            // While a layer's buffers move, its old keys and values are still held.
-            long moving = attention ? (long)fromTokens * Qwen4Config.AttentionCacheBytesPerToken(_cfg.NumKvHeads, _cfg.HeadDim) : 0;
+            long extra = 0, moving = 0;
+            int from = int.MaxValue;
+            for (int i = start; i < end; i++)
+            {
+                if (st.Layers[i].Attention is not { } cache) continue;
+                extra += Math.Max(0, perLayer - cache.AllocatedBytes);
+                moving = Math.Max(moving, cache.KeyValueBytes);
+                from = Math.Min(from, cache.Capacity);
+            }
+            extraBytes += extra;
+            if (from == int.MaxValue)
+            {
+                start = end;
+                continue;
+            }
             long room;
             bool check;
             if (GrowRoomForTest is long forced)
@@ -74,12 +89,12 @@ public sealed partial class Qwen4Model
                 room = usage.FreeBytes + usage.PoolIdleBytes - ContextHeadroomBytes;
                 check = !be.Device.IsCpu && usage.FreeBytes > 0;
             }
-            if (check && attention && extra + moving > room)
+            if (check && extra > 0 && extra + moving > room)
             {
-                return $"growing the attention caches from {fromTokens:N0} to {toTokens:N0} tokens needs {(extra + moving) >> 20:N0} MB on {be.Device} "
-                    + $"(layers [{start},{end})), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB headroom";
+                return $"growing the attention caches from {from:N0} to {toTokens:N0} tokens needs {(extra + moving) >> 20:N0} MB "
+                    + $"on {be.Device} (layers [{start},{end})), and {Math.Max(0, room) >> 20:N0} MB is free there "
+                    + $"beyond a {ContextHeadroomBytes >> 20} MB headroom";
             }
-            extraBytes += extra;
             start = end;
         }
         try
@@ -88,10 +103,24 @@ public sealed partial class Qwen4Model
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Each cache either grew or kept its buffers; the state stays whole, only the context it was sized for is unchanged.
             return $"growing the attention caches to {toTokens:N0} tokens failed: {ex.Message}";
         }
         return null;
+    }
+
+    /// <summary>Whether <see cref="TryRollBack"/> would take <paramref name="st"/> back to <paramref name="mark"/>: the state is whole and not
+    /// shorter than the mark, at the mark's rotary position, and every attention layer's indexer is live as it was at the mark (and, on the
+    /// host route, not past it).</summary>
+    internal bool CanRollBack(Qwen4DecodeState st, StateMark mark)
+    {
+        if (st.Faulted || st.Length < mark.Length || st.PositionDelta != mark.PositionDelta) return false;
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            if (st.Layers[i].Attention is not { } cache) continue;
+            if (cache.IndexerLive != mark.IndexerLive[i] || (cache.IndexerLive && !cache.DeviceIndexerLive && cache.Count != mark.Length))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>Copies what <paramref name="st"/> cannot recompute from its rows (see <see cref="StateMark"/>) at its current length.</summary>
@@ -135,13 +164,7 @@ public sealed partial class Qwen4Model
     internal bool TryRollBack(Qwen4DecodeState st, StateMark mark)
     {
         st.ThrowIfDisposed();
-        if (st.Faulted || st.Length < mark.Length || st.PositionDelta != mark.PositionDelta) return false;
-        for (int i = 0; i < _cfg.NumLayers; i++)
-        {
-            if (st.Layers[i].Attention is not { } cache) continue;
-            if (cache.IndexerLive != mark.IndexerLive[i] || (cache.IndexerLive && !cache.DeviceIndexerLive &&
-                cache.Count != mark.Length)) return false;
-        }
+        if (!CanRollBack(st, mark)) return false;
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             Qwen4LayerState layer = st.Layers[i];

@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Tests.Parity;
@@ -22,11 +23,11 @@ public sealed class Qwen4StateGrowthTests
         return [.. Enumerable.Range(0, length).Select(i => fixture[(i * 7 + i / fixture.Length) % fixture.Length])];
     }
 
-    private static Qwen4Model Load(IBackend backend, int reserve)
+    private static Qwen4Model Load(IBackend backend, int reserve, int budget = 8)
     {
         int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(ModelDir, "config.json"))).NumLayers;
         Qwen4Model model = Qwen4Model.Load(ModelDir, LlmPlacement.Single(backend, layers), new Qwen4LoadOptions { ReservedContextTokens = reserve },
-            cfg => cfg with { IndexerBudget = 8 });
+            cfg => cfg with { IndexerBudget = budget });
         model.HostSelection = false;
         return model;
     }
@@ -35,7 +36,7 @@ public sealed class Qwen4StateGrowthTests
     /// passes; a state sized for 256 from the start runs the same passes. Every row is the same to the bit.</summary>
     [Theory]
     [InlineData(new[] { 30, 25, 15 })]       // the indexer live before the growth
-    [InlineData(new[] { 6, 1, 1, 50 })]      // not yet live: the waiting rows move with the caches
+    [InlineData(new[] { 6, 1, 1, 50 })]      // not yet live: the waiting rows stay where they are (bounded), the caches grow
     public void Cpu_AGrownState_EqualsOneSizedForTheContext(int[] passes)
     {
         using IBackend cpu = new CpuBackend();
@@ -47,13 +48,108 @@ public sealed class Qwen4StateGrowthTests
         for (int p = 0; p < passes.Length; p++)
         {
             int[] chunk = ids[at..(at + passes[p])];
-            if (p == passes.Length - 1) Assert.Null(model.TryGrowState(grown, 32, 256, out _));
+            if (p == passes.Length - 1) Assert.Null(model.TryGrowState(grown, 256, out _));
             got.AddRange(model.Advance(grown, chunk, null));
             want.AddRange(model.Advance(sized, chunk, null));
             at += passes[p];
         }
         Assert.Equal(want, got);
         Assert.All(grown.Layers, l => Assert.True(l.Attention is null || l.Attention.Capacity >= 256, "a cache did not grow"));
+    }
+
+    /// <summary>The device indexer's keys grow to the planned context, as the keys and values do, not by doubling: what the room check
+    /// counts is what is allocated (32 -> 48 rows would double to 64).</summary>
+    [Fact]
+    public void Cpu_TheIndexerGrowsToTheTarget()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4Model model = Load(cpu, reserve: 32);
+        using Qwen4DecodeState st = model.NewState(32);
+        model.Advance(st, Ids(30), null);
+        Assert.All(st.Layers, l => Assert.True(l.Attention is null || l.Attention.IndexerCapacity == 32, "the indexer is not live at 32 rows"));
+        Assert.Null(model.TryGrowState(st, 48, out _));
+        Assert.All(st.Layers, l => Assert.True(l.Attention is null || (l.Attention.Capacity == 48 && l.Attention.IndexerCapacity == 48),
+            $"capacity {l.Attention?.Capacity}, indexer {l.Attention?.IndexerCapacity}"));
+    }
+
+    /// <summary>A growth whose allocation fails partway (the second buffer of a cache) frees the buffers it made, leaves that cache as it was,
+    /// and names the failure; the next attempt at the target grows every cache and the rows still match a state sized for it.</summary>
+    [Fact]
+    public void Cpu_AFailedGrowth_FreesItsBuffers_AndTheRetryGrows()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4Model model = Load(cpu, reserve: 32);
+        int[] ids = Ids(55);
+        using Qwen4DecodeState grown = model.NewState(32), sized = model.NewState(256);
+        List<float> got = [.. model.Advance(grown, ids[..30], null)], want = [.. model.Advance(sized, ids[..30], null)];
+        Qwen4AttentionCache cache = grown.Layers.Select(l => l.Attention).First(c => c is not null)!;
+        List<Tensor> made = [];
+        cache.GrowAllocationsForTest = made;
+        cache.FailGrowAllocationAtForTest = 2;
+        long before = cache.AllocatedBytes;
+        string? refusal = model.TryGrowState(grown, 256, out _);
+        Assert.NotNull(refusal);
+        Assert.Contains("failed", refusal);
+        Assert.Equal(before, cache.AllocatedBytes);
+        Assert.Equal(2, made.Count);
+        Assert.All(made, t => Assert.Throws<ObjectDisposedException>(() => t.AsSpan<float>()));
+        cache.FailGrowAllocationAtForTest = 0;
+        Assert.Null(model.TryGrowState(grown, 256, out _));
+        Assert.All(grown.Layers, l => Assert.True(l.Attention is null || l.Attention.Capacity == 256));
+        got.AddRange(model.Advance(grown, ids[30..], null));
+        want.AddRange(model.Advance(sized, ids[30..], null));
+        Assert.Equal(want, got);
+    }
+
+    /// <summary>The check <see cref="Qwen4Model.CanRollBack"/> is the one <see cref="Qwen4Model.TryRollBack"/> makes: a mark taken before the
+    /// indexer went live cannot be gone back to, so a follow-up never grows the caches for it.</summary>
+    [Fact]
+    public void Cpu_CanRollBack_AgreesWithTryRollBack()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4Model model = Load(cpu, reserve: 32);
+        using Qwen4DecodeState st = model.NewState(32);
+        model.Advance(st, Ids(6), null);
+        using Qwen4Model.StateMark early = model.Mark(st);
+        model.Advance(st, Ids(14)[6..], null);
+        using Qwen4Model.StateMark late = model.Mark(st);
+        model.Advance(st, Ids(20)[14..], null);
+        Assert.False(model.CanRollBack(st, early));
+        Assert.False(model.TryRollBack(st, early));
+        Assert.True(model.CanRollBack(st, late));
+        Assert.True(model.TryRollBack(st, late));
+    }
+
+    /// <summary>Captured decode steps, a growth, then more captured steps on CUDA: the segments over the moved caches are released and
+    /// recaptured (no replay of a freed buffer), and every row equals a state sized for the context from the start (graphs on both).
+    /// A budget past the sequence keeps every step on the graph.</summary>
+    [CudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_StepGraphs_AfterAGrowth_RecaptureAndMatch()
+    {
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model model = Load(cuda, reserve: 32, budget: 4096);
+        model.UseStepGraph = true;
+        int[] ids = Ids(40);
+        using Qwen4DecodeState grown = model.NewState(32), sized = model.NewState(256);
+        List<float> got = [.. model.Advance(grown, ids[..24], null)], want = [.. model.Advance(sized, ids[..24], null)];
+        for (int t = 24; t < 30; t++)
+        {
+            got.AddRange(model.Advance(grown, ids[t..(t + 1)], null));
+            want.AddRange(model.Advance(sized, ids[t..(t + 1)], null));
+        }
+        long recaptures = model.StepGraphStats.Recaptures, captures = model.StepGraphStats.Captures;
+        Assert.True(captures > 0, "no step was captured before the growth");
+        model.ReleaseStepGraphs(grown);
+        Assert.Null(model.TryGrowState(grown, 256, out _));
+        for (int t = 30; t < 40; t++)
+        {
+            got.AddRange(model.Advance(grown, ids[t..(t + 1)], null));
+            want.AddRange(model.Advance(sized, ids[t..(t + 1)], null));
+        }
+        Assert.True(model.StepGraphStats.Captures + model.StepGraphStats.Recaptures > captures + recaptures, "nothing was captured after the growth");
+        Assert.Equal(0, model.StepGraphStats.OutOfMemoryBackoffs);
+        Assert.Equal(want, got);
     }
 
     /// <summary>Growth that does not fit a stage's room is refused by name with the numbers, and the caches keep their size.</summary>
@@ -66,7 +162,7 @@ public sealed class Qwen4StateGrowthTests
         model.Advance(st, Ids(20), null);
         int[] before = [.. st.Layers.Select(l => l.Attention?.Capacity ?? -1)];
         model.GrowRoomForTest = 1024;
-        string? refusal = model.TryGrowState(st, 32, 65_536, out _);
+        string? refusal = model.TryGrowState(st, 65_536, out _);
         Assert.NotNull(refusal);
         Assert.Contains("MB on", refusal);
         Assert.Contains("from 32 to 65,536 tokens", refusal);
@@ -86,7 +182,7 @@ public sealed class Qwen4StateGrowthTests
         List<float> got = [], want = [];
         foreach ((int start, int length, bool growFirst) in new[] { (0, 30, false), (30, 25, true), (55, 15, false) })
         {
-            if (growFirst) Assert.Null(model.TryGrowState(grown, 32, 256, out _));
+            if (growFirst) Assert.Null(model.TryGrowState(grown, 256, out _));
             got.AddRange(model.Advance(grown, ids[start..(start + length)], null));
             want.AddRange(model.Advance(sized, ids[start..(start + length)], null));
         }
