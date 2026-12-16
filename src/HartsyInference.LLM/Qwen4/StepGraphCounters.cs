@@ -46,8 +46,9 @@ public sealed class StepGraphCounters
     /// <inheritdoc cref="StepTicks"/>
     public long FinalReadTicks { get; internal set; }
 
-    private string PerStep(long ticks) =>
-        GraphSteps == 0 ? "-" : (ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency / GraphSteps).ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
+    private string PerStep(long ticks) => GraphSteps == 0
+        ? "-"
+        : (ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency / GraphSteps).ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <inheritdoc />
     public override string ToString() =>

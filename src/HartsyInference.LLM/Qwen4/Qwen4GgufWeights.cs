@@ -104,10 +104,12 @@ internal static class Qwen4GgufWeights
                 float[] betaAlpha = F(t, b + "ssm_beta_alpha.weight");
                 m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[..(Hv * d)], K, R, 1), Hv, d, owned);
                 m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[(Hv * d)..], K, R, 1), Hv, d, owned);
-                // ssm_out is [d, Hv*dv] with tiled columns. A head's columns are whole Q8_0 blocks, so the permutation can move blocks and
-                // keep the file's type (numerics.qwen4SsmOutQ8; a type whose blocks span heads, or the setting off, is widened to F16).
-                m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(Raw(t, b + "ssm_out.weight"), K, R, dv, grouped,
-                    keepWholeBlocks: EngineKnobs.Qwen4SsmOutQ8.Value);
+                // ssm_out is [d, Hv*dv] with tiled columns. A Q8_0 one may keep its blocks (numerics.qwen4SsmOutQ8: a head's columns are
+                // whole blocks, and Q8_0 is the one type the output projection reads with its F32 input, OutProjection); any other type, or
+                // the setting off, is widened to F16 by the permutation.
+                Tensor ssmOut = Raw(t, b + "ssm_out.weight");
+                m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(ssmOut, K, R, dv, grouped,
+                    keepWholeBlocks: EngineKnobs.Qwen4SsmOutQ8.Value && ssmOut.DType == DType.Q8_0);
 
                 float[] conv = F(t, b + "ssm_conv1d.weight");
                 int convQk = 2 * K * dk * cfg.LinearConvKernel;
