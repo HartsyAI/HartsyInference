@@ -57,6 +57,7 @@ public static class MusicRecipeRegistry
         new Music.MusicGenMusicRecipe("musicgen"),
         new Music.MusicGenMusicRecipe("audiogen"),
         new Music.AceStepMusicRecipe(),
+        new Music.AceFlashMusicRecipe(),
         new Music.YueMusicRecipe(),
         new Music.Yue2MusicRecipe(),
         new Music.HeartMulaMusicRecipe(),

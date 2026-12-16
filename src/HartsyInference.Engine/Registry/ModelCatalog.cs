@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Pipelines;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Worlds;
 
@@ -2863,6 +2864,15 @@ public static class ModelCatalog
                 // 7.8 GB Comfy-Org file, so there is no Assets list and no download-confirm step — the loader takes
                 // a placed checkpoint under Models/audio/music/yue2/ before it reaches for the hub.
                 CliDrivable = true,
+            },
+
+            new CatalogEntry
+            {
+                // `hartsy music -m acemusicflash "<lyrics or [Instrumental]>" -g "<description>"` — 48 kHz stereo, up to 600 s. Not ACE-Step: another
+                // architecture and another licence. One ComfyUI file holds everything, so there is no Assets list; the loader takes a placed copy
+                // under Models/audio/music/acemusicflash/ before it downloads the pinned one.
+                Id = "acemusicflash", Modality = mus, DisplayName = "ACE Music V1 Flash", Architecture = "looped Qwen3.5 LM + Qwen3.5 flow stage + spectral decoder", Status = ok,
+                CliDrivable = true, Licence = AceFlashPipeline.Licence,
             },
 
             // Voice conversion — VcCatalog (src/HartsyInference.Engine/Audio/Vc/**). Via `hartsy convert`.

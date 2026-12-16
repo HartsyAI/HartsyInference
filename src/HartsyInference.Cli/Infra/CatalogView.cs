@@ -45,6 +45,8 @@ public static class CatalogView
         }
 
         AnsiConsole.Write(table);
+        foreach (CatalogEntry e in entries.Where(e => e.Licence is not null))
+            AnsiConsole.MarkupLine($"[{CliTheme.Accent}]{Markup.Escape(e.Id)}[/] [#9aa4af]{Markup.Escape(e.Licence!)}[/]");
         AnsiConsole.MarkupLine("[#9aa4af]cli[/] [green]✓[/] [#9aa4af]= runnable from this CLI today ·[/] [#9aa4af]–[/] [#9aa4af]= engine-supported, use the SwarmUI extension or library API.[/]");
         return entries.Count;
     }

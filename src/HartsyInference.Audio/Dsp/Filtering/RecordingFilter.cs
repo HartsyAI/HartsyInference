@@ -7,6 +7,9 @@ namespace HartsyInference.Audio.Dsp.Filtering;
 public static class RecordingFilter
 {
     private const double MaxHarmonicHz = 301.0;
+
+    /// <summary>The lowest mains frequency accepted as a notch base; a smaller one would list hundreds of harmonics (and 0 never ends).</summary>
+    private const double MinNotchBaseHz = 1.0;
     private const double NoOpRelativeTolerance = 1e-6;
 
     /// <summary>Most channels filtered at once; each holds a few copies of its signal, so the bound is memory more than it is cores.</summary>
@@ -170,10 +173,15 @@ public static class RecordingFilter
     /// <summary>The mains harmonics to notch: multiples of each base below 301 Hz and below Nyquist, kept when the stop band still ends below Nyquist.</summary>
     public static List<double> NotchFrequencies(IReadOnlyList<double> bases, double nyquist)
     {
+        ArgumentNullException.ThrowIfNull(bases);
         List<double> result = [];
         double stop = Math.Min(nyquist, MaxHarmonicHz);
         foreach (double b in bases)
         {
+            if (!double.IsFinite(b) || b < MinNotchBaseHz)
+            {
+                throw new ArgumentException($"A mains frequency to notch must be finite and at least {MinNotchBaseHz} Hz, not {b}.", nameof(bases));
+            }
             for (int k = 1; b * k < stop; k++)
             {
                 double f = b * k;
