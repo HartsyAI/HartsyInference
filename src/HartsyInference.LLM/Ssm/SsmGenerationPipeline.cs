@@ -199,6 +199,7 @@ public sealed class SsmGenerationPipeline
             Text = _tokenizer.Decode(generated),
             PromptTokens = promptIds.Length,
             ReusedPromptTokens = reused,
+            PrefixReuseNote = reuse?.LastReuseNote,
             StoppedOnStopToken = stopped,
             PrefillMilliseconds = prefillMs,
             DecodeMilliseconds = decodeMs,

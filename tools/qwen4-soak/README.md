@@ -24,12 +24,30 @@ Stdlib Python 3.8+ only. No GPU, no model and no installs are needed to test the
    an estimate of what was appended since, at 3 characters per token. When that passes the trigger, it does what real clients do:
    it asks the model for a concise state summary, starts a fresh conversation with only the system prompt, that summary and the
    next task (or "continue the task in progress"), and goes on. The trigger leaves room for the end of a conversation:
-   `min(0.9 x context, context - max_tokens - reserve)`. The reserve is three probes plus the summary request, each a 200-token
-   question plus its whole reply (`--probe-max-tokens` 256, `--summary-max-tokens` 2,048). With 32,768 tokens and
-   `--max-tokens 4096` the trigger is 25,056 tokens (76%). Even then, the turn that crosses it (prompt + its 4,096-token reply),
-   three probes and the summary end at exactly 32,768.
-   - The probes and the summary are asked with thinking off (`chat_template_kwargs.enable_thinking=false`) so their replies stay
-     short. `--probe-thinking` keeps thinking on.
+   `min(0.9 x context, context - min_task_reply - reserve)`. The reserve is the needle and the summary request with their whole
+   replies, plus the ticket and decision probes with at least min(1,024, probe budget) each (each with a 200-token question).
+   The budgets follow the thinking mode of those requests:
+   - Thinking on (the default `--probe-thinking same`): `--probe-max-tokens` 3,072 and `--summary-max-tokens` 3,072, so a
+     reasoning reply has room to finish.
+   - `--probe-thinking off`: 256 and 2,048, trigger 32,768 - 8,192 - 3,616 = 20,960 (64%).
+   - With thinking on (the default): 32,768 - 8,192 - 8,992 = 15,584 (48%). `--compact-at` (0.9) only binds at larger contexts.
+   - A configuration whose trigger leaves no room for the system prompt, the tools and one task (or with `--min-task-reply`
+     outside 1..`--max-tokens`, or `--spiral-turns` under 1) is refused with exit 2 before anything runs.
+
+   A probe, needle or summary whose budget runs out inside its reasoning (`finish_reason` `length`, no answer) is flagged
+   `probe_truncated`. That flag is a harness budget, not a defect: it is reported, it does not fail `output_integrity`, and
+   the probe is left out of `recall` instead of being scored wrong.
+
+   The trigger also keeps `--min-task-reply` free for the task turn that crosses it. In every case that turn (prompt + its reply), three probes and the summary end within
+   32,768.
+   - **Keep the thinking mode fixed within a conversation.** The probes, the needle and the summary use the same thinking mode as
+     the task turns (`--probe-thinking same`, the default). The Qwen4 prompt's first line names the reasoning mode
+     (`Reasoning effort is set to ...`, `Qwen4ChatEncoder`). So a request that switches thinking on or off inside a conversation
+     shares no prefix with the conversation the engine retained, and pays one full re-prefill.
+
+     The first box dry run, which asked the probes with thinking off, measured exactly that: 3 of 28 follow-ups had zero reuse.
+     `--probe-thinking off` remains for comparison. Those turns are reported as thinking-mode switches with their time to first
+     token, and are left out of `cache_reuse`.
    - Every request is sized so prompt + `max_tokens` stays inside the reservation: past it the engine grows its caches if a stage
      has room, else refuses. Only the tool output of the crossing turn can still overshoot. For that case, a side request gets a
      smaller `max_tokens`, and if that is not enough the newest unsent tool output is replaced by a stub. The report counts both.
@@ -83,6 +101,23 @@ than `max_tokens`, which real coding harnesses avoid the same way.
 
 Sampling is left to the engine defaults (no sampling fields are sent), and thinking is the engine default (on for Qwen4).
 
+**Task-turn budget and cut tool calls.** A task turn gets up to `--max-tokens` (12,288), but never more than the room the end of
+the conversation needs. The compaction trigger keeps `--min-task-reply` (8,192) free, so with 32,768 tokens the trigger is 15,584
+tokens (48%). The cost: conversations are shorter than with the old 4,096 budget.
+
+The reason is the S3 run on the box. 20 of its 1,511 replies were task turns that stopped at `max_tokens` = 4,096 with no tool
+call, 17 of them in one conversation: the model had closed its reasoning and started a long `write_file` call that ran past the
+limit. The engine drops such an unclosed call, and a fix is coming that returns the partial call text as content.
+
+The harness now classifies these replies as `tool_call_truncated`, instead of `empty_reply` or `thinking_unclosed`, when a task
+turn has finish `length` and no tool call, and either:
+
+- completion tokens equal `max_tokens` and the content is empty or reasoning-only (today's engine), or
+- the content holds an unclosed `<tool_call>` / `<function=` header (after the engine fix).
+
+When that happens, the model is told the call was lost and to resend it in smaller pieces. After `--spiral-turns` (3) such
+turns in a row, the task stops as failed (`truncation_spiral`) and the session moves on.
+
 ## The tasks
 
 | # | Task | Ticket | Graded by |
@@ -118,7 +153,7 @@ the server's `VmRSS` and `RssAnon` from `/proc/<--server-pid>/status`, and `free
 Integrity flags per reply: `repetition_loop` (the text ends in a block repeated 4+ times, or one 8-word sequence covers 30% of a
 long text), `token_run` (one character 200+ times or one word 40+ times in a row), `garbled` (invalid UTF-8 or U+FFFD),
 `control_chars`, `empty_reply` (no content and no tool call), `thinking_unclosed` (reasoning cut by the token limit with no
-answer), `think_tag_in_content`.
+answer, on a task turn), `think_tag_in_content`. On a probe, needle or summary the same cut is `probe_truncated`, reported only.
 
 ## Verdicts
 
@@ -128,23 +163,26 @@ Fixed before any result; each is a `--t-*` option. A verdict without data is NO 
 |---|---|---|
 | `quality_vs_control` | Main-arm attempts at the four control tasks after the first compaction, scaled to 4, pass at least control - 1 | One task of slack: sampling noise on four tasks; two lost tasks is a real drop. The absolute main-arm pass rate is reported beside it |
 | `decode_speed_stability` | Median decode tok/s of the last quarter of main-arm requests >= 0.85 x the first quarter | Requests of 16+ completion tokens only. Attention over a longer context costs a little; 15% is the most the box's expected 55-110 tok/s range should lose to context |
-| `cache_reuse` | At most 5% of follow-up turns reuse less than 0.9 of the previous prompt | The first request of each conversation (start, after a compaction, control) is excluded. Gated on `cached_tokens / previous prompt_tokens`, because that prompt is a prefix of the next one and the engine's retained conversation should supply all of it; `cached_tokens / prompt_tokens` is reported too but cannot gate, since a turn that appends a 3k-token file to a 6k-token conversation is at most 67% cached with perfect reuse |
+| `cache_reuse` | At most 5% of follow-up turns reuse less than 0.9 of the previous prompt | The first request of each conversation (start, after a compaction, control) is excluded. Gated on `cached_tokens / previous prompt_tokens`, because that prompt is a prefix of the next one and the engine's retained conversation should supply all of it; `cached_tokens / prompt_tokens` is reported too but cannot gate, since a turn that appends a 3k-token file to a 6k-token conversation is at most 67% cached with perfect reuse. A follow-up whose previous request used another thinking mode is a mode switch (a full re-prefill by design), counted and timed apart in the report, not gated |
 | `ttft_cache_hits` | 95th percentile of `timings.prompt_ms` on turns that reused 0.9+ is under 3,000 ms | The expected follow-up range is 0.1-5 s; a cache hit prefills only the new tokens, so 3 s holds for a few thousand new tokens. p95 so one stray turn does not decide it. A `prompt_ms` of 0 (untimed) is left out, not counted as fast; the new-token and prefill-rate percentiles are printed beside it so a FAIL can be read |
 | `tool_call_json` | Malformed arguments plus suspected dropped calls <= max(1, 1% of calls) | A harness retries a bad call at the cost of a turn; a parser or grammar regression gives many. Dropped calls are counted because on Qwen4 they are the only visible form |
-| `output_integrity` | No reply flagged | Any loop, garbage or unclosed thinking is a defect |
+| `output_integrity` | No reply flagged | Any loop, garbage or unclosed thinking is a defect. A task turn classified as `tool_call_truncated` is counted under `budget_truncation` instead |
+| `budget_truncation` | At most 1% of task turns are `tool_call_truncated` | A real agent client would see the same empty replies. The report lists them by conversation, plus the tasks a spiral stopped |
 | `http_errors` | No HTTP error, pre-stream refusal or mid-stream error frame | |
 | `timeouts` | None (no byte for `--stall-timeout` 900 s, or a request over `--request-timeout` 1,800 s) | |
 | `server_alive` | The run never stopped on `--max-consecutive-errors` (10) unanswered requests in a row | A dead server ends the run cleanly instead of failing every task until `--max-hours` |
-| `vram_flat` | Every GPU within +-3% of its reading after the warm-up | The context is reserved at load, but the device expert cache fills as experts are first routed, so memory rises early by design. The baseline is the first reading after `--t-warmup-tasks` (3) main-arm tasks, the control arm included before them, or after `--t-warmup-requests` N requests. The reading after the first turn is reported beside it |
-| `rss_growth` | Server `RssAnon` grows less than 1,024 MiB after the warm-up | Needs `--server-pid`. `RssAnon` because `VmRSS` also counts the mapped GGUF pages each expert touches on first use; `VmRSS` and the first-turn reading are reported |
+| `vram_flat` | Per card, the high-water mark (maximum) of the last third of the session is less than 80 MiB and less than 3% above that of the middle third | The first third is warm-up: the device expert cache fills as experts are first routed. Allocator memory is a high-water mark that steps up and then stays: the S3 3060 went from 7,625 to 8,041 MiB, including +64 MiB steps at about 90 and 135 min, while the 4090 stayed flat. Such a step adds 64 MiB between thirds and passes; a steady 100 MiB/h leak adds about 100 MiB an hour apart and fails. Limitations: a 50 MiB/h leak (150 MiB over 3 h) cannot be told apart from allocator steps in a 3-hour run, and two +64 MiB steps inside the last third would fail. Medians per third, the band, a Theil-Sen slope over the last half and the previous verdict's numbers are reported and do not gate |
+| `rss_growth` | Server `RssAnon`: the high-water mark of the last third is less than 100 MiB above that of the middle third | Needs `--server-pid`. The S3 run's RssAnon climbed from 4.9 to 6.7 GB in about 45 min, then oscillated between 5.9 and 7.5 GB: a plateau. An oscillation reaches the same peak in both thirds when its period is under a third of the run. On a leak, the last third's peak is higher by the rate times the gap between the two thirds' last peaks, which is at least 30 min for periods up to 60 min. So a 300 MiB/h leak adds at least 150 MiB; the self-test measured +183 MiB at the least over 120 random oscillations, against +11 MiB at most without the leak. Slower oscillations (period over a third of the run) cannot be judged; run at least three periods. `RssAnon` because `VmRSS` also counts the mapped GGUF pages each expert touches. `VmRSS`, the medians and the Theil-Sen slope are reported |
 | `recall` | Every probe and the needle answered correctly | |
 | `compactions` | 2 or more | The soak must cross compactions to test them |
 
+A run shorter than `--t-memory-min-hours` (1.5 h of readings), or with fewer than 30 readings in a third, cannot judge memory: both memory verdicts read NO DATA. The overall result is then INCOMPLETE (not FAIL, unless something else failed), and the report says the run was too short to judge memory. The short dry run ends this way by design. A run that stopped early (STOP file, signal, dead server) and was not resumed to its end is labelled partial.
+
 The run writes `summary.json` (machine-readable: verdicts, totals, quarters, per task, per conversation, probes, compactions) and
-`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or had no data, 2 the reservation or wire check refused the run, 4 the server died,
+`report.md`, and prints the verdict table. Exit code: 0 all pass, 1 a verdict failed or the run is INCOMPLETE, 2 the reservation or wire check refused the run, 4 the server died,
 3 stopped (resume it). A flagged reply's record keeps both ends of its content and the tail of its reasoning, so a false positive
 can be judged.
-`--report-only` recomputes both from the records.
+`--report-only` recomputes both from the records. `--rescore <events.jsonl>` recomputes every verdict offline from any events file (with the `samples.jsonl` beside it), including one written by an earlier version of the harness, and writes `summary-rescored.json` and `report-rescored.md` to `--out` or beside the file, leaving the run's own summary alone. When the run's own `summary.json` is beside the file, it prints the old and the new verdicts side by side. `--t-*` options override the thresholds as in a live run, and the thresholds used are printed. The new logic applies to old files: cut tool calls are reclassified from `finish_reason`, `completion_tokens` and `max_tokens`, and the memory verdicts are recomputed from the samples.
 
 ## Self-test (no model)
 
@@ -225,7 +263,7 @@ compaction forced every 8 requests. It proves several things before three hours 
 - the wire format (exit 2 if `usage`, `timings` or `cached_tokens` is missing);
 - the sampler;
 - the placement;
-- the compaction path: the probes and needle with thinking off, then the summary.
+- the compaction path: the probes and needle, then the summary, in the task turns' thinking mode (the report should list no thinking-mode switches).
 
 ```bash
 cd $WT && timeout 3600 python3 tools/qwen4-soak/long_session.py --base-url http://127.0.0.1:$PORT --model $GGUF \

@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Streaming;
+using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Diffusion.Models.Vae;
 
@@ -546,10 +547,10 @@ internal sealed class HunyuanVideo15VaeResnet
     /// <summary>The block on <paramref name="x"/>; with a <paramref name="cache"/> the convs run as one chunk of a stream (their left context is the cache's).</summary>
     public Tensor Forward(IBackend backend, Tensor x, CausalStreamCache? cache = null)
     {
-        Tensor h = Silu(backend, _norm1.Forward(backend, x));
+        Tensor h = ConsumingOps.Silu(backend, _norm1.Forward(backend, x));
         Tensor c1 = _conv1.ForwardStreaming(backend, h, cache);
         h.Dispose();
-        Tensor h2 = Silu(backend, _norm2.Forward(backend, c1));
+        Tensor h2 = ConsumingOps.Silu(backend, _norm2.Forward(backend, c1));
         c1.Dispose();
         Tensor c2 = _conv2.ForwardStreaming(backend, h2, cache);
         h2.Dispose();
@@ -559,14 +560,6 @@ internal sealed class HunyuanVideo15VaeResnet
         c2.Dispose();
         if (_shortcut is not null) residual.Dispose();
         return output;
-    }
-
-    internal static Tensor Silu(IBackend backend, Tensor x)
-    {
-        Tensor y = new(x.Shape, DType.F32);
-        backend.Silu(y, x);
-        x.Dispose();
-        return y;
     }
 }
 

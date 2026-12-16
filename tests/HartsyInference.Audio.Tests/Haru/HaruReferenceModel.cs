@@ -57,7 +57,11 @@ internal sealed unsafe class HaruReferenceModel : IDisposable
 
     /// <summary>The prompt in one call, then single positions: relative errors of the hidden states, the text logits of the last steps and
     /// the F32 PAD/EOP logits.</summary>
-    internal (float Hidden, float Logits, float Stream) CompareLanguageModel(string expectedPath)
+    internal (float Hidden, float Logits, float Stream) CompareLanguageModel(string expectedPath) =>
+        CompareLanguageModel(Lm, Config, Backend, expectedPath);
+
+    /// <summary>The same comparison over any language model, so a trunk loaded another way (the GGUF release) answers to the same file.</summary>
+    internal static (float Hidden, float Logits, float Stream) CompareLanguageModel(HaruLm lm, HaruConfig config, CpuBackend backend, string expectedPath)
     {
         using SafeTensorsLoader expected = new();
         expected.Load(expectedPath);
@@ -68,13 +72,13 @@ internal sealed unsafe class HaruReferenceModel : IDisposable
         bool[] userMask = [.. ReadInts(expected.GetTensor("in.user_mask")).Select(static m => m != 0)];
         int prefill = ReadInts(expected.GetTensor("in.prefill"))[0];
         int total = text.Length;
-        int d = Config.LatentDim;
-        int h = Config.Lm.HiddenSize;
+        int d = config.LatentDim;
+        int h = config.Lm.HiddenSize;
         float[] hidden = new float[total * h];
-        float[] logits = new float[(total - prefill) * Config.Lm.VocabSize];
+        float[] logits = new float[(total - prefill) * config.Lm.VocabSize];
         float[] stream = new float[(total - prefill) * 2];
-        int[] streamTokens = [Config.PadTokenId, Config.EopTokenId];
-        Lm.Reset();
+        int[] streamTokens = [config.PadTokenId, config.EopTokenId];
+        lm.Reset();
         List<(int Start, int End)> spans = [(0, prefill)];
         for (int i = prefill; i < total; i++)
         {
@@ -83,19 +87,19 @@ internal sealed unsafe class HaruReferenceModel : IDisposable
         foreach ((int start, int end) in spans)
         {
             int rows = end - start;
-            using Tensor embeds = Lm.Embed(Backend, text.AsSpan(start, rows), modelLatents.AsSpan(start * d, rows * d), modelMask.AsSpan(start, rows),
+            using Tensor embeds = lm.Embed(backend, text.AsSpan(start, rows), modelLatents.AsSpan(start * d, rows * d), modelMask.AsSpan(start, rows),
                 userLatents.AsSpan(start * d, rows * d), userMask.AsSpan(start, rows));
-            using Tensor states = Lm.Forward(Backend, embeds, rows);
+            using Tensor states = lm.Forward(backend, embeds, rows);
             Read(states).CopyTo(hidden, start * h);
             if (start >= prefill)
             {
                 int step = start - prefill;
-                using Tensor row = Lm.Logits(Backend, states, rows);
-                Read(row).CopyTo(logits, step * Config.Lm.VocabSize);
-                Lm.StreamLogits(states, rows - 1, streamTokens, stream.AsSpan(step * 2, 2));
+                using Tensor row = lm.Logits(backend, states, rows);
+                Read(row).CopyTo(logits, step * config.Lm.VocabSize);
+                lm.StreamLogits(states, rows - 1, streamTokens, stream.AsSpan(step * 2, 2));
             }
         }
-        Assert.Equal(total, Lm.Position);
+        Assert.Equal(total, lm.Position);
         return (RelativeError(hidden, Read(expected.GetTensor("ref.hidden"))), RelativeError(logits, Read(expected.GetTensor("ref.logits"))),
             RelativeError(stream, Read(expected.GetTensor("ref.stream_logits"))));
     }

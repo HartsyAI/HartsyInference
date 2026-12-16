@@ -189,6 +189,15 @@ public sealed unsafe partial class Qwen35Model
                 }
             }
         }
+        // A trained router selection bias: stored beside the router, or on the MLP under the name some releases use.
+        bool selectionBias = false;
+        foreach (string biasKey in new[] { $"{mlp}.gate.expert_bias", $"{mlp}.expert_bias" })
+        {
+            if (!hf.TryGetValue(biasKey, out Tensor? bias)) continue;
+            lw[$"{mlp}.gate.e_score_correction_bias"] = bias;
+            selectionBias = true;
+            break;
+        }
         if (cfg.SharedExpertIntermediateSize > 0)
         {
             foreach (string proj in ExpertProjections)
@@ -205,7 +214,7 @@ public sealed unsafe partial class Qwen35Model
             NumExpertsPerTok = cfg.NumExpertsPerTok,
             MoeIntermediateSize = inter,
             SharedExpertIntermediateSize = cfg.SharedExpertIntermediateSize,
-            Scoring = MoeScoring.Softmax,
+            Scoring = selectionBias ? MoeScoring.SoftmaxLogitAdd : MoeScoring.Softmax,
             NormTopKProb = cfg.NormTopKProb,
             Activation = ActivationKind.Silu,
         };

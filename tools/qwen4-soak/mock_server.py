@@ -25,11 +25,23 @@ Faults (each can be combined; N is --fault-after):
   server_dies      from request N on, every request is dropped without an answer
   no_usage         no usage frame (the wire check must abort the run)
   warmup_growth    GPU 0 memory and RSS grow during the first 30 requests, then stay flat (must not fail)
+  memory_plateau   the S3 shape: RssAnon climbs for the first 24 requests then oscillates +-150 MiB; GPU 1 steps up three
+                   times (allocator high-water) then stays flat. Must PASS rss_growth and vram_flat
+  rss_leak         RssAnon grows 20 MiB per request (1.2 GB per simulated hour) all session: must FAIL
+  rss_slow_leak    RssAnon grows 3 MiB per request (180 MiB/h): too slow to move the quarter medians past 512 MiB, but the
+                   slope must FAIL
+  vram_leak        GPU 1 grows 8 MiB per request (480 MiB/h): must FAIL
+  truncated_call   at request N and N+15, a task turn runs out of max_tokens mid-call: the first with empty content (the
+                   engine drops the call), the second with the unclosed call text as content (the engine's coming fix)
+  spiral           from request N on, every task turn of the task in progress runs out of max_tokens mid-call
+  truncate_probes  probe and needle replies run out of max_tokens inside their reasoning (finish length, no answer):
+                   they must be flagged probe_truncated, not scored as wrong
 
     python3 mock_server.py --port 8099 [--fault NAME ...] [--fault-after N]
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -53,8 +65,11 @@ def render_message(m):
     return "".join(parts) + "<|end|>"
 
 
-def render(messages, tools):
-    return json.dumps(tools, sort_keys=True) + "".join(render_message(m) for m in messages)
+def render(messages, tools, thinking=True):
+    """The prompt text. Like the Qwen4 template (Qwen4ChatEncoder), it starts with the reasoning mode, so a request that
+    switches thinking on or off shares no prefix with the conversation the server retained."""
+    mode = "high" if thinking else "off"
+    return f"Reasoning effort is set to {mode}." + json.dumps(tools, sort_keys=True) + "".join(render_message(m) for m in messages)
 
 
 class MockModel:
@@ -62,6 +77,8 @@ class MockModel:
         self.context_limit = context_limit
         self.reserve = context_limit if reserve is None else reserve   # what /settings/engine/vram.textContextTokens reports
         self.dropped_left = 2
+        self.spiral_folder = None
+        self.cuts_done = []
         global CONTROL_IDS
         self.coding, _ = ls.load_suite()
         self.by_id = {t["id"]: t for t in self.coding}
@@ -134,7 +151,9 @@ class MockModel:
         sabotage = ("wrong_late" in self.faults and task["id"] in CONTROL_IDS
                     and any(m["role"] == "user" and m["content"].startswith("Summary of the work so far") for m in messages))
         steps = self.plan(task, folder, sabotage)
-        done = sum(1 for m in messages[at + 1:] if m["role"] == "assistant")
+        later = messages[at + 1:]
+        done = sum(1 for i, m in enumerate(later) if m["role"] == "assistant" and not (
+            i + 1 < len(later) and later[i + 1]["role"] == "user" and later[i + 1]["content"].startswith("Your last reply ran out of tokens")))
         if done < len(steps):
             name, args = steps[done]
             return f"Step {done + 1}: {name} in {folder}.", "", [(name, json.dumps(args))]
@@ -170,11 +189,32 @@ class MockModel:
                     if not ok:
                         return "error", (400, {"error": {"message": f"Qwen4 tool call '{call['function']['name']}' has arguments that are not valid JSON",
                                                          "type": "invalid_request_error"}})
-            prompt_tokens = len(render(messages, tools) + "<|assistant|>") // 4 + 1
+            thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking") is not False
+            prompt_tokens = len(render(messages, tools, thinking) + "<|assistant|>") // 4 + 1
             if self.context_limit and prompt_tokens + (body.get("max_tokens") or 0) > self.context_limit:
                 return "error", (400, {"error": {"message": f"prompt {prompt_tokens} + max_tokens {body.get('max_tokens')} exceeds the reserved context {self.context_limit}",
                                                  "type": "invalid_request_error"}})
             reasoning, content, calls = self.decide(messages)
+            last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+            truncated = "truncate_probes" in self.faults and last_user.startswith("Quick check")
+            folder = (re.findall(r"Project folder: `([^`]+)/`", "".join(m["content"] for m in messages if m["role"] == "user")) or [None])[-1]
+            cut_call = False
+            if not truncated and calls and not last_user.startswith("Quick check"):
+                due = [mark for mark in (self.fault_after, self.fault_after + 15) if n >= mark and mark not in self.cuts_done]
+                if "truncated_call" in self.faults and due:
+                    self.cuts_done.append(due[0])
+                    cut_call = True
+                if "spiral" in self.faults and n >= self.fault_after and self.spiral_folder in (None, folder):
+                    self.spiral_folder = folder
+                    cut_call = True
+            if cut_call:
+                name, args = calls[0]
+                varied = "Planning the change: " + " ".join(t["prompt"][:120] for t in self.coding[:6])
+                content = ("" if len(self.cuts_done) < 2 or "spiral" in self.faults else
+                           f"<tool_call>\n<function={name}>\n<parameter=path>\n{json.loads(args).get('path', '')}\n<parameter=content>\nimport os\n")
+                reasoning, calls = varied, []
+            if truncated:
+                reasoning, content, calls = "Going back over the earlier tasks: " + " ".join(t["prompt"][:160] for t in self.coding), "", []
             if (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
                 reasoning = ""
             if "dropped_call" in self.faults and n >= self.fault_after and calls and self.dropped_left > 0:
@@ -189,7 +229,7 @@ class MockModel:
                     self.bad_json_left -= 1
                     args = args[: max(1, len(args) // 2)]
                 tool_calls.append({"id": f"call_{n}_{i}", "type": "function", "function": {"name": name, "arguments": args}})
-            prompt_text = render(messages, tools) + "<|assistant|>"
+            prompt_text = render(messages, tools, thinking) + "<|assistant|>"
             prompt_tokens = len(prompt_text) // 4 + 1
             if "cache_miss" in self.faults:
                 cached = 0
@@ -199,8 +239,10 @@ class MockModel:
             reply = {"role": "assistant", "content": content if (content or not tool_calls) else None, "reasoning_content": reasoning}
             if tool_calls:
                 reply["tool_calls"] = tool_calls
-            self.retained = render(messages, tools) + render_message(reply)
+            self.retained = render(messages, tools, thinking) + render_message(reply)
             completion = (len(reasoning) + len(content) + sum(len(c["function"]["arguments"]) for c in tool_calls)) // 4 + 1
+            if cut_call:
+                completion = body.get("max_tokens") or completion
             evaluated = prompt_tokens - cached
             prompt_ms = 4500.0 + evaluated * 0.4 if "slow_ttft" in self.faults else 20.0 + evaluated * 0.4
             decode = 95.0 - (n % 5) * 0.3
@@ -210,7 +252,7 @@ class MockModel:
                        "predicted_n": completion, "predicted_ms": completion / decode * 1000.0, "predicted_per_second": decode}
             usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion, "total_tokens": prompt_tokens + completion,
                      "prompt_tokens_details": {"cached_tokens": cached}}
-            finish = "tool_calls" if tool_calls else "stop"
+            finish = "tool_calls" if tool_calls else ("length" if (truncated or cut_call) else "stop")
             if "no_usage" in self.faults:
                 body = dict(body, stream_options={})
             frames = self.frames(n, body.get("model", "mock"), reasoning, content, tool_calls, finish, usage, timings,
@@ -263,9 +305,22 @@ class MockModel:
         if "vram_growth" in self.faults and n >= self.fault_after:
             gpu0 *= 1 + 0.01 * ((n - self.fault_after) // 4 + 1)
         rss = 9000.0 + 3000.0 * warm + (100.0 * (n - self.fault_after + 1) if "rss_growth" in self.faults and n >= self.fault_after else 0.0)
+        gpu1 = 10240.0 * (1 - jitter * 0.2)
+        if "memory_plateau" in self.faults:
+            rss += 1800.0 * min(n, 24) / 24.0 + (150.0 * math.sin(n * 2 * math.pi / 10) if n > 24 else 0.0)
+            gpu1 += 140.0 * sum(1 for step in (8, 16, 22) if n >= step)
+        if "rss_leak" in self.faults:
+            rss += 20.0 * n
+        if "rss_slow_leak" in self.faults:
+            rss += 3.0 * n
+        if "vram_leak" in self.faults:
+            gpu1 += 8.0 * n
         return {"gpus": [{"index": 0, "mem_used_mib": round(gpu0, 1), "util_pct": 90.0, "mem_total_mib": 24564.0},
-                         {"index": 1, "mem_used_mib": round(10240.0 * (1 - jitter * 0.2), 1), "util_pct": 60.0, "mem_total_mib": 12288.0}],
-                "rss_mib": rss, "rss_anon_mib": rss - 1200.0, "host_used_mib": 40000.0, "host_avail_mib": 20000.0}
+                         {"index": 1, "mem_used_mib": round(gpu1, 1), "util_pct": 60.0, "mem_total_mib": 12288.0}],
+                "rss_mib": rss, "rss_anon_mib": rss - 1200.0, "host_used_mib": 40000.0, "host_avail_mib": 20000.0,
+                # A simulated session clock: each request is a minute, so a 110-request self-test run spans about two hours
+                # and per-hour slopes mean what they mean on the box.
+                "sim_t": n * 60.0}
 
 
 def make_handler(model):

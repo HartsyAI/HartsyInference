@@ -6,6 +6,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.Video.Encoding;
 
 namespace HartsyInference.Engine.Audio;
@@ -32,6 +33,7 @@ internal static class ControlFoleyMusicModel
     {
         ManagesOwnWeights = true,
         CacheKey = _ => Repo,
+        Stages = _ => [(MusicStageNames.Denoise, 1)],
         ResolveFiles = (_, _) => Task.FromResult<IReadOnlyList<AudioModelFile>>(
         [
             new AudioModelFile("ext_weights/v1-44.pth"),
@@ -104,7 +106,7 @@ internal static class ControlFoleyMusicModel
                 }
             }
 
-            MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
+            MusicAudio Synth(IBackend device, MusicRequest request, StagedProgress? progress, CancellationToken ct)
             {
                 ControlFoleyRawVideo? raw = request.Video is null ? null : DecodeVideo(request.Video, request.Duration.Filled(), ct);
                 ControlFoleyPipeline.ReferenceAudio? clipReference = ReadReference(request);
@@ -124,6 +126,7 @@ internal static class ControlFoleyMusicModel
                     Video = raw,
                     MaskAwayClip = request.MaskAwayClip,
                     Reference = clipReference,
+                    OnStep = progress is null ? null : (done, total) => progress.Report(MusicStageNames.Denoise, done, total),
                 };
                 return MusicAudio.Mono(PipelineFor(raw is not null, clipReference is not null, ct).Generate(device, run, ct));
             }
