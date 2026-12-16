@@ -3,15 +3,20 @@ using System.Text.Json;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Core.Backends;
+using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.LLM.Decision.Nemotron;
 using HartsyInference.LLM.Ssm;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>Cloudflare Clef typed decisions. A checkpoint is a Hugging Face directory (sharded backbone, <c>joint_head.safetensors</c>,
-/// <c>tokenizer.json</c>); one pipeline is cached per directory.</summary>
+/// <summary>Typed decisions behind <c>/v1/systemone</c>. A checkpoint is a Hugging Face directory; one pipeline is cached per directory. Cloudflare Clef
+/// is a sharded backbone with <c>joint_head.safetensors</c> and <c>tokenizer.json</c>; NVIDIA Nemotron Decision is one <c>model.safetensors</c> whose
+/// <c>config.json</c> names <c>NemotronForDecision</c>, with <c>decision.json</c>.</summary>
 public sealed class DecisionService : IDecisionService, IDisposable
 {
     private readonly InferenceEngine _engine;
@@ -29,7 +34,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
             throw new HartsyInferenceException($"No checkpoint found for model '{spec.Requested}'. Pass the release directory via the model spec.");
         }
         string dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path)!;
-        Loaded model = _models.GetOrAdd(dir, Load);
+        Loaded model = _models.GetOrAdd(dir, d => Load(d, _engine.Backend));
         cancel.ThrowIfCancellationRequested();
         return Task.FromResult(model.Pipeline.Decide(_engine.Backend, requestJson));
     }
@@ -44,8 +49,15 @@ public sealed class DecisionService : IDecisionService, IDisposable
         _models.Clear();
     }
 
-    private static Loaded Load(string dir)
+    private static Loaded Load(string dir, IBackend backend)
     {
+        string configPath = Path.Combine(dir, "config.json");
+        if (File.Exists(configPath) && File.Exists(Path.Combine(dir, "decision.json")) && NemotronDecisionPipeline.IsNemotronDecision(File.ReadAllText(configPath)))
+        {
+            // NVFP4 groups stay packed where the backend multiplies them natively and are held as fp8 on any other device; the host keeps F16 (exact).
+            CheckpointOpenOptions options = backend.Device == DeviceKind.Cpu ? new CheckpointOpenOptions() : CheckpointOpenOptions.ForNvfp4Consumer(backend);
+            return new Loaded(NemotronDecisionPipeline.Open(dir, options), []);
+        }
         string head = Path.Combine(dir, "joint_head.safetensors");
         string tokenizerPath = Path.Combine(dir, "tokenizer.json");
         if (!File.Exists(head) || !File.Exists(tokenizerPath) || !File.Exists(Path.Combine(dir, "config.json")))
@@ -84,7 +96,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
             using FileStream tokenizerStream = File.OpenRead(tokenizerPath);
             GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(tokenizerStream);
             Qwen35HfConfig config = Qwen35HfConfig.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
-            ClefDecisionPipeline pipeline = ClefDecisionPipeline.Create(backbone, headWeights, config, headConfig, tokenizer);
+            IDecisionPipeline pipeline = ClefDecisionPipeline.Create(backbone, headWeights, config, headConfig, tokenizer);
             return new Loaded(pipeline, loaders);
         }
         catch
@@ -97,9 +109,9 @@ public sealed class DecisionService : IDecisionService, IDisposable
         }
     }
 
-    private sealed class Loaded(ClefDecisionPipeline pipeline, List<SafeTensorsLoader> loaders) : IDisposable
+    private sealed class Loaded(IDecisionPipeline pipeline, List<SafeTensorsLoader> loaders) : IDisposable
     {
-        public ClefDecisionPipeline Pipeline { get; } = pipeline;
+        public IDecisionPipeline Pipeline { get; } = pipeline;
 
         public void Dispose()
         {

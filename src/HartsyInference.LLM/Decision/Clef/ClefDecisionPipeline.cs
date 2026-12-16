@@ -8,7 +8,7 @@ namespace HartsyInference.LLM.Decision.Clef;
 
 /// <summary>Cloudflare Clef end to end: tokenize the record, run the Qwen3.5 trunk, score every option with the joint schema
 /// head, and answer in the Jev / SystemOne response shape (<c>systemone</c> in <c>joint_schema_model.py</c>).</summary>
-public sealed unsafe class ClefDecisionPipeline : IDisposable
+public sealed unsafe class ClefDecisionPipeline : IDecisionPipeline
 {
     private readonly Qwen35Model _backbone;
     private readonly ClefJointHead _head;
