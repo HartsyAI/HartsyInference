@@ -24,13 +24,13 @@ public sealed class AbcScoreScaleTests
     [Fact]
     public void Instrumental_OfAScoreNearTheLimit_FinishesInSeconds_AndStartsWithTheSmallResult()
     {
-        string big = Big(1450);
+        string big = Big(2150);
         Assert.InRange(big.Length, 190_000, 200_000);
         Stopwatch watch = Stopwatch.StartNew();
         InstrumentalResult result = AbcInstrumentalizer.Convert(big);
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"took {watch.Elapsed}");
-        Assert.Equal(1450 * 8, result.VocalNotes);
-        Assert.Equal(1450 * 16, result.InsNotes);
+        Assert.Equal(2150 * 8, result.VocalNotes);
+        Assert.Equal(2150 * 4, result.InsNotes);
         string small = AbcInstrumentalizer.Convert(Big(3)).Text;
         Assert.StartsWith(small, result.Text, StringComparison.Ordinal);
     }
@@ -38,7 +38,7 @@ public sealed class AbcScoreScaleTests
     [Fact]
     public void Parse_StripAndCompare_OfAScoreNearTheLimit_FinishInSeconds()
     {
-        string big = Big(1450);
+        string big = Big(2150);
         Stopwatch watch = Stopwatch.StartNew();
         AbcScore score = AbcScoreParser.Parse(big);
         string stripped = AbcChordStripper.Strip(big, null);
@@ -59,7 +59,7 @@ public sealed class AbcScoreScaleTests
     [Fact]
     public void Instrumental_RefusesAChordCarriedIntoAHugeBar()
     {
-        string text = Score("\"C\"C32|", "C32|", extra: "V: Vocal\nM:999999999/1\nZ|\nV: Ins\nZ|\n");
+        string text = Score("\"C\"C32|", "C32|", extra: "V: Vocal\nM:999999999/1\nZ|\nV: Ins\nM:999999999/1\nZ|\n");
         Assert.True(AbcScoreParser.Validate(text).IsValid);
         InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => AbcInstrumentalizer.Convert(text));
         Assert.Contains("length tokens", error.Message, StringComparison.Ordinal);

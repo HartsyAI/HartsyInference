@@ -69,7 +69,7 @@ public sealed class AbcScoreSemanticsTests
     }
 
     [Fact]
-    public void LeadingZerosInALength_AreTheSameLength() => Assert.Equal(8L * Q, AbcScoreParser.Parse(Score("C064|")).Vocal.Notes[0].Duration);
+    public void LeadingZerosInALength_AreTheSameLength() => Assert.Equal(4L * Q, AbcScoreParser.Parse(Score("C032|")).Vocal.Notes[0].Duration);
 
     [Fact]
     public void Time_IsCountedInExactTicks_ForTheFinestGrid()
