@@ -65,6 +65,7 @@ public sealed unsafe class TfliteModel : IDisposable
             Metadata = ReadMetadata(view, root, Buffers.Count);
             Subgraphs = ReadSubgraphs(root);
             Signatures = ReadSignatures(view, root, Subgraphs);
+            view.SealBudget();
         }
         catch (OverflowException e)
         {
@@ -145,14 +146,13 @@ public sealed unsafe class TfliteModel : IDisposable
     }
 
     /// <summary>Returns a borrowed view of one buffer's bytes; empty for a buffer without data.</summary>
-    /// <exception cref="InvalidDataException">The buffer is larger than one span can address (2 GB); use
+    /// <exception cref="NotSupportedException">The buffer is larger than one span can address (2 GB); use
     /// <see cref="GetConstantTensor"/>, which does not go through a span.</exception>
     public ReadOnlySpan<byte> GetBufferBytes(int bufferIndex)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(bufferIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(bufferIndex, Buffers.Count);
-        TfliteBuffer buffer = Buffers[bufferIndex];
-        return buffer.Length == 0 ? [] : View.Slice(buffer.Offset, buffer.Length);
+        return SpanOf(Buffers[bufferIndex]);
     }
 
     /// <summary>Whether the tensor is a constant: its buffer holds data, or, for a tensor with no elements, its buffer
@@ -166,12 +166,9 @@ public sealed unsafe class TfliteModel : IDisposable
 
     /// <summary>Returns a borrowed view of a constant tensor's bytes, checked against its type and shape.</summary>
     /// <exception cref="InvalidDataException">The tensor has no data, a negative dimension, or a data length that
-    /// does not match its shape; or the data is over 2 GB (use <see cref="GetConstantTensor"/>).</exception>
-    public ReadOnlySpan<byte> GetConstantBytes(TfliteTensor tensor)
-    {
-        TfliteBuffer buffer = CheckConstant(tensor);
-        return buffer.Length == 0 ? [] : View.Slice(buffer.Offset, buffer.Length);
-    }
+    /// does not match its shape.</exception>
+    /// <exception cref="NotSupportedException">The data is over 2 GB; use <see cref="GetConstantTensor"/>.</exception>
+    public ReadOnlySpan<byte> GetConstantBytes(TfliteTensor tensor) => SpanOf(CheckConstant(tensor));
 
     /// <summary>Returns a borrowed, typed view of a constant tensor; <typeparamref name="T"/> must have the tensor's
     /// element size.</summary>
@@ -308,6 +305,16 @@ public sealed unsafe class TfliteModel : IDisposable
         }
     }
 
+    private ReadOnlySpan<byte> SpanOf(TfliteBuffer buffer)
+    {
+        if (buffer.Length > int.MaxValue)
+        {
+            throw new NotSupportedException($"A {buffer.Length}-byte buffer is larger than one span can address; read "
+                + "it with GetConstantTensor.");
+        }
+        return buffer.Length == 0 ? [] : View.Slice(buffer.Offset, buffer.Length);
+    }
+
     private static string Invariant(int value) => value.ToString(CultureInfo.InvariantCulture);
 
     private static string Join(IReadOnlyList<int> values) =>
@@ -334,7 +341,7 @@ public sealed unsafe class TfliteModel : IDisposable
         {
             // Compare against what the buffer could hold before multiplying, so elements * bits cannot overflow.
             long maxElements = buffer.Length * 8L / bits;
-            long expected = elements <= maxElements ? ((elements * bits) + 7) / 8 : -1;
+            long expected = elements <= maxElements ? checked(((elements * bits) + 7) / 8) : -1;
             if (expected != buffer.Length)
             {
                 throw new InvalidDataException($"Tensor {tensor} holds {buffer.Length} bytes, which does not match "
@@ -391,12 +398,11 @@ public sealed unsafe class TfliteModel : IDisposable
         {
             int deprecated = (sbyte)view.ReadByteField(tables[i], CodeDeprecatedBuiltin, 0);
             int builtin = view.ReadInt32Field(tables[i], CodeBuiltin, 0);
-            // 127 in the byte field means "the real code is in the int32 field"; without that field it names nothing.
-            if (deprecated == (int)TfliteBuiltinOperator.PlaceholderForGreaterOpCodes
-                && view.FieldPosition(tables[i], CodeBuiltin) < 0)
+            // 127 in the byte field means "the real code is in the int32 field"; it is never an operator itself.
+            if (Math.Max(deprecated, builtin) == (int)TfliteBuiltinOperator.PlaceholderForGreaterOpCodes)
             {
-                throw new InvalidDataException($"Operator code {i} defers to the extended builtin field, which is "
-                    + "missing.");
+                throw new InvalidDataException($"Operator code {i} defers to the extended builtin field, which does "
+                    + "not name an operator.");
             }
             codes[i] = new TfliteOperatorCode((TfliteBuiltinOperator)Math.Max(deprecated, builtin),
                 view.ReadStringField(tables[i], CodeCustom), view.ReadInt32Field(tables[i], CodeVersion, 1));

@@ -163,6 +163,35 @@ public sealed class TfliteHostileFileTests
     }
 
     [Fact]
+    public void SharedOffsetsThatInflateTheParse_AreRefused()
+    {
+        // 20 000 tensor slots share one table with a 64 KB name: a ~150 KB file that would materialize 2.6 GB.
+        FbTable named = new((0, FbVector.Ints(1)), (1, FbScalar.U8(0)), (2, FbScalar.U32(0)),
+            (3, new FbString(new string('n', 1 << 16))));
+        byte[] file = Minimal(tensors: new FbSharedTables(named, 20_000));
+
+        Assert.True(file.Length < 200_000);
+        Assert.Throws<InvalidDataException>(() => TfliteModel.Parse(file));
+    }
+
+    [Fact]
+    public void ManyEmptyTablesSharingOneOffset_AreRefused()
+    {
+        byte[] file = Minimal(tensors: new FbSharedTables(new FbTable(), 1_000_000));
+
+        Assert.Throws<InvalidDataException>(() => TfliteModel.Parse(file));
+    }
+
+    [Fact]
+    public void StringOverTheLengthCap_IsRefused()
+    {
+        string name = new('n', FlatBufferView.MaxStringBytes + 1);
+
+        Assert.Throws<InvalidDataException>(() => TfliteModel.Parse(Minimal(constantTensor: new FbTable(
+            (0, FbVector.Ints(1, 4)), (1, FbScalar.U8(0)), (2, FbScalar.U32(1)), (3, new FbString(name))))));
+    }
+
+    [Fact]
     public void RankAboveTheLimit_IsRefused()
     {
         int[] shape = [.. Enumerable.Repeat(1, TfliteModel.MaxRank + 1)];
@@ -175,10 +204,12 @@ public sealed class TfliteHostileFileTests
     {
         FbTable conv = new((0, FbScalar.U8(3)));
         FbTable placeholderOnly = new((0, FbScalar.U8(127)));
+        FbTable placeholderBoth = new((0, FbScalar.U8(127)), (3, FbScalar.I32(127)));
 
         using TfliteModel model = TfliteModel.Parse(Minimal(codes: [conv]));
         Assert.Equal(TfliteBuiltinOperator.Conv2d, model.OperatorCodes[0].BuiltinCode);
         Assert.Throws<InvalidDataException>(() => TfliteModel.Parse(Minimal(codes: [placeholderOnly])));
+        Assert.Throws<InvalidDataException>(() => TfliteModel.Parse(Minimal(codes: [placeholderBoth])));
     }
 
     [Fact]
@@ -192,6 +223,33 @@ public sealed class TfliteHostileFileTests
         Assert.True(model.HasConstantData(w));
         Assert.True(model.GetConstantBytes(w).IsEmpty);
         Assert.False(model.HasConstantData(model.Subgraphs[0].Tensors[0]));
+    }
+
+    [Fact]
+    public void AccessorsAfterParse_DoNotDrawOnTheParseBudget()
+    {
+        using TfliteModel model = TfliteModel.Parse(Minimal());
+        string first = model.ComputeStructureFingerprint();
+
+        for (int i = 0; i < 200_000; i++)
+        {
+            _ = model.ComputeStructureFingerprint();
+        }
+
+        Assert.Equal(first, model.ComputeStructureFingerprint());
+    }
+
+    [Fact]
+    public void Fingerprint_HashesOptionFieldsToTheirWidthOnly()
+    {
+        // A one-byte option at the table tail must not pull the padding after the table into the digest.
+        FbTable small = new((0, FbScalar.U8(1)));
+        FbTable op = new((0, FbScalar.U32(0)), (1, FbVector.Ints(0, 1)), (2, FbVector.Ints(0)),
+            (3, FbScalar.U8(1)), (4, small));
+        using TfliteModel a = TfliteModel.Parse(Minimal(op: op));
+        using TfliteModel b = TfliteModel.Parse(Minimal(op: op, padding: 0xAA));
+
+        Assert.Equal(a.ComputeStructureFingerprint(), b.ComputeStructureFingerprint());
     }
 
     [Fact]
@@ -250,7 +308,7 @@ public sealed class TfliteHostileFileTests
     private static byte[] Minimal(FbTable[]? codes = null, FbTable? constantBuffer = null,
         FbTable? constantTensor = null, FbTable? op = null, int[]? subgraphInputs = null,
         int[]? subgraphOutputs = null, FbTable? signature = null, uint metadataBuffer = 0,
-        bool externalBuffers = false)
+        bool externalBuffers = false, FbValue? tensors = null, byte padding = 0)
     {
         FbTable[] buffers =
         [
@@ -258,7 +316,7 @@ public sealed class TfliteHostileFileTests
             constantBuffer ?? new FbTable((0, FbVector.Data(MemoryMarshal.AsBytes(Values.AsSpan()).ToArray()))),
         ];
         FbTable main = new(
-            (0, new FbTables(Tensor("x", [1, 4], 0), constantTensor ?? Tensor("w", [1, 4], 1))),
+            (0, tensors ?? new FbTables(Tensor("x", [1, 4], 0), constantTensor ?? Tensor("w", [1, 4], 1))),
             (1, FbVector.Ints(subgraphInputs ?? [0])),
             (2, FbVector.Ints(subgraphOutputs ?? [0])),
             (3, new FbTables(op ?? Op())),
@@ -280,6 +338,6 @@ public sealed class TfliteHostileFileTests
         {
             root.Add((9, new FbTables(new FbTable((0, FbScalar.U32(1))))));
         }
-        return TinyFlatBufferWriter.Write(new FbTable([.. root]), "TFL3");
+        return TinyFlatBufferWriter.Write(new FbTable([.. root]), "TFL3", padding);
     }
 }

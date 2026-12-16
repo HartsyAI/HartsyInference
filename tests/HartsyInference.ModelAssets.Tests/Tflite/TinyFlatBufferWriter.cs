@@ -46,6 +46,9 @@ internal sealed record FbVector(byte[] Bytes, int ElementSize, int Alignment) : 
 /// <summary>A vector of tables.</summary>
 internal sealed record FbTables(params FbTable[] Tables) : FbValue;
 
+/// <summary>A vector of <paramref name="Count"/> offsets that all point at one table, as a hostile file may.</summary>
+internal sealed record FbSharedTables(FbTable Table, int Count) : FbValue;
+
 /// <summary>A table: field id to value.</summary>
 internal sealed record FbTable(params (int Field, FbValue Value)[] Fields) : FbValue;
 
@@ -54,11 +57,13 @@ internal sealed record FbTable(params (int Field, FbValue Value)[] Fields) : FbV
 internal sealed class TinyFlatBufferWriter
 {
     private readonly List<byte> _bytes = [];
+    private byte _padding;
 
-    /// <summary>Serializes <paramref name="root"/> with a four-character file identifier.</summary>
-    public static byte[] Write(FbTable root, string identifier)
+    /// <summary>Serializes <paramref name="root"/> with a four-character file identifier; alignment padding is
+    /// filled with <paramref name="padding"/>, which a reader must never interpret.</summary>
+    public static byte[] Write(FbTable root, string identifier, byte padding = 0)
     {
-        TinyFlatBufferWriter writer = new();
+        TinyFlatBufferWriter writer = new() { _padding = padding };
         writer._bytes.AddRange(new byte[4]);
         writer._bytes.AddRange(Encoding.ASCII.GetBytes(identifier));
         int rootPosition = writer.WriteTable(root);
@@ -151,6 +156,18 @@ internal sealed class TinyFlatBufferWriter
                 }
                 return position;
             }
+            case FbSharedTables shared:
+            {
+                int position = WriteVectorHeader(shared.Count, 4);
+                int slots = _bytes.Count;
+                _bytes.AddRange(new byte[4 * shared.Count]);
+                int target = WriteTable(shared.Table);
+                for (int i = 0; i < shared.Count; i++)
+                {
+                    PatchUOffset(slots + (4 * i), target);
+                }
+                return position;
+            }
             default:
                 throw new ArgumentException($"Unsupported value {value}.", nameof(value));
         }
@@ -160,7 +177,7 @@ internal sealed class TinyFlatBufferWriter
     {
         while ((_bytes.Count + 4) % Math.Max(elementAlignment, 4) != 0)
         {
-            _bytes.Add(0);
+            _bytes.Add(_padding);
         }
         int position = _bytes.Count;
         _bytes.AddRange(new byte[4]);
@@ -190,7 +207,7 @@ internal sealed class TinyFlatBufferWriter
     {
         while (_bytes.Count % alignment != 0)
         {
-            _bytes.Add(0);
+            _bytes.Add(_padding);
         }
     }
 

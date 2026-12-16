@@ -209,25 +209,40 @@ internal readonly unsafe struct FlatBufferView
         return values;
     }
 
-    /// <summary>Each field present in the table's vtable as one id byte and up to four stored bytes.</summary>
+    /// <summary>Each field present in the table as one id byte and its stored bytes. A field's width is not in the
+    /// vtable, so it runs to the next field's start or the table's inline end, at most eight bytes; padding between
+    /// fields is included, which the writer zeroes.</summary>
     public byte[] ReadRawFields(long table)
     {
         long vtable = table - ReadInt32(table);
         CheckRange(vtable, 4);
         int vtableSize = ReadUInt16(vtable);
+        int inlineSize = ReadUInt16(vtable + 2);
         CheckRange(vtable, vtableSize);
-        List<byte> bytes = [];
+        CheckRange(table, inlineSize);
+        List<(int Field, int Offset)> present = [];
         for (int field = 0; 4 + (2 * field) + 2 <= vtableSize; field++)
         {
             int offset = ReadUInt16(vtable + 4 + (2 * field));
-            if (offset == 0)
+            if (offset != 0)
             {
-                continue;
+                present.Add((field, offset));
             }
-            long position = table + offset;
-            long count = Math.Clamp(Length - position, 0, 4);
+        }
+        List<byte> bytes = [];
+        foreach ((int field, int offset) in present)
+        {
+            int end = inlineSize;
+            foreach ((int _, int other) in present)
+            {
+                if (other > offset && other < end)
+                {
+                    end = other;
+                }
+            }
+            int width = Math.Clamp(end - offset, 0, 8);
             bytes.Add((byte)field);
-            bytes.AddRange(Slice(position, count));
+            bytes.AddRange(Slice(table + offset, width));
         }
         Charge(bytes.Count);
         return [.. bytes];
@@ -237,7 +252,8 @@ internal readonly unsafe struct FlatBufferView
     public long[] ReadTableVectorField(long table, int field)
     {
         (long start, int count) = ReadVectorField(table, field, 4);
-        Charge(count * 8L);
+        // Each entry becomes a parsed object, so charge an object's worth, not the offset's eight bytes.
+        Charge(count * 64L);
         long[] tables = new long[count];
         for (int i = 0; i < count; i++)
         {
@@ -245,6 +261,9 @@ internal readonly unsafe struct FlatBufferView
         }
         return tables;
     }
+
+    /// <summary>Ends budgeting once the file is parsed.</summary>
+    public void SealBudget() => _budget.Seal();
 
     private void Charge(long bytes)
     {
