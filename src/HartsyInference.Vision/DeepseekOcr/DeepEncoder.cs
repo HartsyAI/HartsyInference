@@ -1,3 +1,5 @@
+// The tower follows baidu/Unlimited-SVG deepencoder.py and modeling_unlimitedsvg.py @ cc45db73 (MIT), the DeepSeek-OCR vision path: SAM ViT-B
+// (Meta segment-anything, Apache-2.0) and CLIP-L (OpenAI CLIP, MIT) joined by a linear projector.
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Tensors;
@@ -16,6 +18,16 @@ namespace HartsyInference.Vision.DeepseekOcr;
 public sealed class DeepEncoder : IDisposable
 {
     private const string Family = "DeepEncoder";
+
+    /// <summary>SAM ViT-B as this tower uses it: 12 blocks of width 768, window 14, global blocks 2/5/8/11, a 256-wide neck, then stride-2 convs to 512 and 1024.</summary>
+    public static SamVitConfig SamViTB { get; } = new(16, 768, 12, 12, 4, 14, [2, 5, 8, 11], 256, [512, 1024]);
+
+    /// <summary>The stride-2 convs after SAM's neck are <c>net_2</c> and <c>net_3</c> in the checkpoint.</summary>
+    private static SamVitKeys SamKeys { get; } = new("net_{0}", 2);
+
+    /// <summary>CLIP ViT-L as this tower embeds it: 24 blocks, width 1024, 16 heads, MLP 4096, quick GELU, epsilon 1e-5.</summary>
+    public static VitPatchInputConfig ClipL { get; } = new(1024, 24, 16, 4096, 1e-5f, VitActivation.QuickGelu);
+
     private readonly SamVitImageEncoder _sam;
     private readonly VitPatchInputTrunk _clip;
     private readonly List<Tensor> _owned = [];
@@ -31,8 +43,8 @@ public sealed class DeepEncoder : IDisposable
     public DeepEncoder(IReadOnlyDictionary<string, Tensor> weights, SamVitConfig? sam = null, VitPatchInputConfig? clip = null)
     {
         ArgumentNullException.ThrowIfNull(weights);
-        _clipConfig = clip ?? VitPatchInputConfig.ClipL;
-        _sam = new SamVitImageEncoder(sam ?? SamVitConfig.VitB, weights, "model.sam_model.", Family);
+        _clipConfig = clip ?? ClipL;
+        _sam = new SamVitImageEncoder(sam ?? SamViTB, weights, "model.sam_model.", Family, SamKeys);
         try
         {
             _clip = new VitPatchInputTrunk(_clipConfig, weights, "model.vision_model.", Family);
@@ -53,6 +65,11 @@ public sealed class DeepEncoder : IDisposable
             throw;
         }
     }
+
+    /// <summary>Every weight a forward reads, for a caller that preloads them or frees the tower's device copies once the image is encoded (the
+    /// blocks' relative-position tables exist after the first encode).</summary>
+    public IEnumerable<Tensor> EnumerateWeights() =>
+        [.. _sam.EnumerateWeights(), .. _clip.EnumerateWeights(), _projectorWeight, _projectorBias, _rowEnd, _separator];
 
     /// <summary>Width of the output rows, the decoder's hidden size.</summary>
     public int OutputDim => _outputDim;
@@ -105,9 +122,6 @@ public sealed class DeepEncoder : IDisposable
         Buffer.MemoryCopy((void*)_separator.DataPointer, dst + (long)g * (g + 1) * _outputDim, rowBytes, rowBytes);
         return result;
     }
-
-    /// <summary>Every weight a forward reads, for a caller that frees the tower's device copies once the image is encoded.</summary>
-    public IEnumerable<Tensor> EnumerateWeights() => [.. _sam.EnumerateWeights(), .. _clip.EnumerateWeights(), .. _owned];
 
     /// <inheritdoc/>
     public void Dispose()

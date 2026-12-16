@@ -1,3 +1,5 @@
+// Block layout, window partition and decomposed relative positions follow baidu/Unlimited-SVG deepencoder.py @ cc45db73 (MIT), itself from Meta's
+// segment-anything (Apache-2.0) and ViTDet; the CLIP-L configuration follows the same file's VitModel.
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
@@ -36,23 +38,41 @@ public sealed class VitBlock : IDisposable
         int d = config.Dim, m = config.MlpHidden;
         Tensor F(string name, params long[] shape) =>
             CheckpointTensors.RequireF32(weights, family, prefix + name, _owned, shape);
-        _norm1Weight = F(keys.Norm1 + ".weight", d);
-        _norm1Bias = F(keys.Norm1 + ".bias", d);
-        _qkvWeight = F(keys.Qkv + ".weight", 3 * d, d);
-        _qkvBias = F(keys.Qkv + ".bias", 3 * d);
-        _projWeight = F(keys.Proj + ".weight", d, d);
-        _projBias = F(keys.Proj + ".bias", d);
-        _norm2Weight = F(keys.Norm2 + ".weight", d);
-        _norm2Bias = F(keys.Norm2 + ".bias", d);
-        _fc1Weight = F(keys.Fc1 + ".weight", m, d);
-        _fc1Bias = F(keys.Fc1 + ".bias", m);
-        _fc2Weight = F(keys.Fc2 + ".weight", d, m);
-        _fc2Bias = F(keys.Fc2 + ".bias", d);
-        if (config.UsesRelPos)
+        try
         {
-            _relPosH = F(keys.RelPosH!);
-            _relPosW = F(keys.RelPosW!);
+            _norm1Weight = F(keys.Norm1 + ".weight", d);
+            _norm1Bias = F(keys.Norm1 + ".bias", d);
+            _qkvWeight = F(keys.Qkv + ".weight", 3 * d, d);
+            _qkvBias = F(keys.Qkv + ".bias", 3 * d);
+            _projWeight = F(keys.Proj + ".weight", d, d);
+            _projBias = F(keys.Proj + ".bias", d);
+            _norm2Weight = F(keys.Norm2 + ".weight", d);
+            _norm2Bias = F(keys.Norm2 + ".bias", d);
+            _fc1Weight = F(keys.Fc1 + ".weight", m, d);
+            _fc1Bias = F(keys.Fc1 + ".bias", m);
+            _fc2Weight = F(keys.Fc2 + ".weight", d, m);
+            _fc2Bias = F(keys.Fc2 + ".bias", d);
+            if (config.UsesRelPos)
+            {
+                // A table of another length would be resampled without a word: refuse it, so a wrong window or grid in the config shows here.
+                long rows = 2L * config.RelPosGrid - 1;
+                _relPosH = F(keys.RelPosH!, rows, config.HeadDim);
+                _relPosW = F(keys.RelPosW!, rows, config.HeadDim);
+            }
         }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Every tensor a forward reads, for a caller that preloads them or frees their device copies. The relative-position tables of a grid
+    /// exist after the first forward at that grid; the raw checkpoint tables are read on the host only and are not listed.</summary>
+    public IEnumerable<Tensor> EnumerateWeights()
+    {
+        Tensor[] own = [_norm1Weight, _norm1Bias, _qkvWeight, _qkvBias, _projWeight, _projBias, _norm2Weight, _norm2Bias, _fc1Weight, _fc1Bias, _fc2Weight, _fc2Bias];
+        return [.. own, .. _relPosByGrid.Values.SelectMany(static a => a.EnumerateWeights())];
     }
 
     /// <summary>Runs the block on token-major tokens.</summary>
@@ -83,8 +103,16 @@ public sealed class VitBlock : IDisposable
         using Tensor mlp = new(tokens.Shape, DType.F32);
         backend.Linear(mlp, hidden, _fc2Weight, _fc2Bias);
         Tensor output = new(tokens.Shape, DType.F32);
-        backend.Add(output, afterAttention, mlp);
-        return output;
+        try
+        {
+            backend.Add(output, afterAttention, mlp);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     private void Activate(IBackend backend, Tensor hidden)
@@ -95,10 +123,7 @@ public sealed class VitBlock : IDisposable
             return;
         }
 
-        using Tensor gate = new(hidden.Shape, DType.F32);
-        backend.Scale(gate, hidden, 1.702f);
-        backend.Sigmoid(gate, gate);
-        backend.Mul(hidden, hidden, gate);
+        VitActivations.QuickGelu(backend, hidden);
     }
 
     private Tensor Attention(IBackend backend, Tensor normed, int gridH, int gridW)
@@ -107,23 +132,29 @@ public sealed class VitBlock : IDisposable
         int window = _config.Window;
         bool windowed = window > 0;
         int h = gridH, w = gridW, windows = 1;
-        Tensor rows = normed.Reshape(new TensorShape(gridH * gridW, d));
+        Tensor rows;
         Tensor? padded = null, gathered = null;
         int[]? restore = null;
         if (windowed)
         {
             int padH = (window - gridH % window) % window, padW = (window - gridW % window) % window;
             int paddedH = gridH + padH, paddedW = gridW + padW;
-            Tensor source = rows;
+            Tensor source;
             if (padH > 0 || padW > 0)
             {
                 padded = new Tensor(new TensorShape(1, paddedH, paddedW, d), DType.F32);
-                backend.Pad(padded, normed.Reshape(new TensorShape(1, gridH, gridW, d)),
-                    new PadSpec(PadMode.Zero, [0, 0, 0, 0], [0, padH, padW, 0]));
-                source = padded.Reshape(new TensorShape(paddedH * paddedW, d));
+                using Tensor grid = normed.IntoShape(new TensorShape(1, gridH, gridW, d));
+                backend.Pad(padded, grid, new PadSpec(PadMode.Zero, [0, 0, 0, 0], [0, padH, padW, 0]));
+                padded = padded.IntoShape(new TensorShape(paddedH * paddedW, d));
+                source = padded;
+            }
+            else
+            {
+                source = normed.IntoShape(new TensorShape(gridH * gridW, d));
+                padded = source;
             }
 
-            (int[] gather, int[] back) = WindowIndices(gridH, gridW, paddedW, window);
+            (int[] gather, int[] back) = VitWindowOrder.Indices(gridH, gridW, paddedW, window);
             restore = back;
             windows = (paddedH / window) * (paddedW / window);
             gathered = new Tensor(new TensorShape(windows * window * window, d), DType.F32);
@@ -131,13 +162,18 @@ public sealed class VitBlock : IDisposable
             rows = gathered;
             h = w = window;
         }
+        else
+        {
+            rows = normed.IntoShape(new TensorShape(gridH * gridW, d));
+        }
 
         try
         {
             int tokens = windows * h * w;
-            using Tensor qkv = new(new TensorShape(1, tokens, 3 * d), DType.F32);
-            backend.Linear(qkv, rows.Reshape(new TensorShape(1, tokens, d)), _qkvWeight, _qkvBias);
-            using Tensor packed = qkv.Reshape(new TensorShape(1, tokens, 3, d));
+            Tensor qkv = new(new TensorShape(1, tokens, 3 * d), DType.F32);
+            using Tensor rowsIn = rows.IntoShape(new TensorShape(1, tokens, d));
+            backend.Linear(qkv, rowsIn, _qkvWeight, _qkvBias);
+            using Tensor packed = qkv.IntoShape(new TensorShape(1, tokens, 3, d));
             using Tensor q = new(new TensorShape(1, tokens, 1, d), DType.F32);
             using Tensor k = new(new TensorShape(1, tokens, 1, d), DType.F32);
             using Tensor v = new(new TensorShape(1, tokens, 1, d), DType.F32);
@@ -147,8 +183,10 @@ public sealed class VitBlock : IDisposable
             if (_config.UsesRelPos)
             {
                 VitRelPosAttention attention = RelPosFor(h, w);
-                attention.Run(backend, q.Reshape(new TensorShape(tokens, d)), k.Reshape(new TensorShape(tokens, d)),
-                    v.Reshape(new TensorShape(tokens, d)), windows, attended);
+                using Tensor q2 = q.IntoShape(new TensorShape(tokens, d));
+                using Tensor k2 = k.IntoShape(new TensorShape(tokens, d));
+                using Tensor v2 = v.IntoShape(new TensorShape(tokens, d));
+                attention.Run(backend, q2, k2, v2, windows, attended);
             }
             else
             {
@@ -156,18 +194,28 @@ public sealed class VitBlock : IDisposable
             }
 
             Tensor projected = new(new TensorShape(1, gridH * gridW, d), DType.F32);
-            if (windowed)
+            try
             {
-                using Tensor restored = new(new TensorShape(gridH * gridW, d), DType.F32);
-                backend.GatherRows(restored, attended, restore!);
-                backend.Linear(projected, restored.Reshape(new TensorShape(1, gridH * gridW, d)), _projWeight, _projBias);
-            }
-            else
-            {
-                backend.Linear(projected, attended.Reshape(new TensorShape(1, gridH * gridW, d)), _projWeight, _projBias);
-            }
+                if (windowed)
+                {
+                    Tensor restored = new(new TensorShape(gridH * gridW, d), DType.F32);
+                    backend.GatherRows(restored, attended, restore!);
+                    using Tensor restoredIn = restored.IntoShape(new TensorShape(1, gridH * gridW, d));
+                    backend.Linear(projected, restoredIn, _projWeight, _projBias);
+                }
+                else
+                {
+                    using Tensor attendedIn = attended.IntoShape(new TensorShape(1, gridH * gridW, d));
+                    backend.Linear(projected, attendedIn, _projWeight, _projBias);
+                }
 
-            return projected;
+    return projected;
+            }
+            catch
+            {
+                projected.Dispose();
+                throw;
+            }
         }
         finally
         {
@@ -182,12 +230,13 @@ public sealed class VitBlock : IDisposable
         using Tensor qh = new(new TensorShape(batch, heads, seq, headDim), DType.F32);
         using Tensor kh = new(new TensorShape(batch, heads, seq, headDim), DType.F32);
         using Tensor vh = new(new TensorShape(batch, heads, seq, headDim), DType.F32);
-        backend.Permute0213(qh, q.Reshape(new TensorShape(batch, seq, heads, headDim)), seq, heads, headDim);
-        backend.Permute0213(kh, k.Reshape(new TensorShape(batch, seq, heads, headDim)), seq, heads, headDim);
-        backend.Permute0213(vh, v.Reshape(new TensorShape(batch, seq, heads, headDim)), seq, heads, headDim);
+        // The permute ops count elements only, so no view is made of a device result (a view would read it back to the host).
+        backend.Permute0213(qh, q, seq, heads, headDim);
+        backend.Permute0213(kh, k, seq, heads, headDim);
+        backend.Permute0213(vh, v, seq, heads, headDim);
         using Tensor outHeads = new(new TensorShape(batch, heads, seq, headDim), DType.F32);
         backend.ScaledDotProductAttention(outHeads, qh, kh, vh, null, 1f / MathF.Sqrt(headDim));
-        backend.Permute0213(attended.Reshape(new TensorShape(batch, seq, heads, headDim)), outHeads, heads, seq, headDim);
+        backend.Permute0213(attended, outHeads, heads, seq, headDim);
     }
 
     private VitRelPosAttention RelPosFor(int h, int w)
@@ -200,38 +249,6 @@ public sealed class VitBlock : IDisposable
 
         return attention;
     }
-
-    /// <summary>Window-major row order of a grid padded to whole windows: <c>gather[i]</c> is the padded-grid row of window token
-    /// <c>i</c>, and <c>back[r]</c> the window-major row of real token <c>r</c> (pad tokens have none).</summary>
-    internal static (int[] Gather, int[] Back) WindowIndices(int gridH, int gridW, int paddedW, int window)
-    {
-        int paddedH = (gridH + window - 1) / window * window;
-        int windowsAcross = paddedW / window;
-        int windowsDown = paddedH / window;
-        int[] gather = new int[paddedH * paddedW];
-        int[] back = new int[gridH * gridW];
-        int i = 0;
-        for (int wy = 0; wy < windowsDown; wy++)
-        {
-            for (int wx = 0; wx < windowsAcross; wx++)
-            {
-                for (int iy = 0; iy < window; iy++)
-                {
-                    for (int ix = 0; ix < window; ix++, i++)
-                    {
-                        int y = wy * window + iy, x = wx * window + ix;
-                        gather[i] = y * paddedW + x;
-                        if (y < gridH && x < gridW) back[y * gridW + x] = i;
-                    }
-                }
-            }
-        }
-
-        return (gather, back);
-    }
-
-    /// <summary>Every tensor a forward reads (the block's own weights and its relative-position tables), for a caller that frees a phase's device copies.</summary>
-    public IEnumerable<Tensor> EnumerateWeights() => [.. _owned, .. _relPosByGrid.Values.SelectMany(static a => a.EnumerateWeights())];
 
     /// <inheritdoc/>
     public void Dispose()

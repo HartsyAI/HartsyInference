@@ -55,4 +55,21 @@ public sealed class PlainAddedTokenTests
         Assert.Equal([End], tokenizer.Encode("<|end|>", addSpecial: true));
         Assert.DoesNotContain(End, tokenizer.Encode("<|end|>", addSpecial: false));
     }
+
+    [Theory]
+    [InlineData("lstrip")]
+    [InlineData("rstrip")]
+    [InlineData("single_word")]
+    public void WithTheFlagATokenThatStripsOrMatchesWholeWordsIsRefused(string property)
+    {
+        Dictionary<string, int> vocab = [];
+        for (int b = 0; b < 256; b++) vocab[ByteLevelCodec.EncodeBytes([(byte)b])] = b;
+        vocab["<svg"] = Svg;
+        Dictionary<string, object> token = new() { ["id"] = Svg, ["content"] = "<svg", ["special"] = false, [property] = true };
+        var json = new { added_tokens = new object[] { token }, model = new { type = "BPE", vocab, merges = Array.Empty<string>() } };
+        using MemoryStream stream = new(JsonSerializer.SerializeToUtf8Bytes(json));
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => HfTokenizerJson.LoadByteLevelBpe(stream, plainAddedTokensAreText: true));
+        Assert.Contains(property, error.Message);
+    }
 }

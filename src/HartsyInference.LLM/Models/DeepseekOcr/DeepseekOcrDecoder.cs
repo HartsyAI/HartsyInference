@@ -60,6 +60,8 @@ public sealed class DeepseekOcrDecoder : IDisposable
             }
             if (!w.ContainsKey($"{Prefix}.embed_tokens.weight") || !w.ContainsKey(LmHeadKey))
                 throw new InvalidDataException($"'{checkpointDirectory}' holds no DeepSeek-OCR text embedding or lm_head.");
+            if (FirstMissingKey(w, text) is { } missing)
+                throw new InvalidDataException($"'{checkpointDirectory}' lacks the DeepSeek-OCR decoder tensor '{missing}'.");
             if (device) converted.Add(QuantizedWeightPolicy.PrepareForBackend(w, backend!, DType.F16));
             model = new GenericTransformer(text);
             model.LoadWeights(w, Prefix, LmHeadKey);
@@ -71,6 +73,41 @@ public sealed class DeepseekOcrDecoder : IDisposable
             foreach (IDisposable t in converted) t.Dispose();
             source.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>The first tensor of the decoder the checkpoint does not hold, in layer order (after the final norm), or null when every one is there.</summary>
+    internal static string? FirstMissingKey(IReadOnlyDictionary<string, Tensor> weights, TransformerConfig config)
+    {
+        foreach (string key in ExpectedKeys(config))
+        {
+            if (!weights.ContainsKey(key)) return key;
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<string> ExpectedKeys(TransformerConfig config)
+    {
+        yield return $"{Prefix}.norm.weight";
+        MoeConfig moe = config.Moe!;
+        for (int l = 0; l < config.NumLayers; l++)
+        {
+            string p = $"{Prefix}.layers.{l}";
+            yield return $"{p}.input_layernorm.weight";
+            yield return $"{p}.post_attention_layernorm.weight";
+            foreach (string name in new[] { "q_proj", "k_proj", "v_proj", "o_proj" }) yield return $"{p}.self_attn.{name}.weight";
+            if (l < moe.FirstDenseLayers)
+            {
+                foreach (string name in new[] { "gate_proj", "up_proj", "down_proj" }) yield return $"{p}.mlp.{name}.weight";
+                continue;
+            }
+
+            yield return $"{p}.mlp.gate.weight";
+            for (int e = 0; e < moe.NumExperts; e++)
+                foreach (string name in new[] { "gate_proj", "up_proj", "down_proj" }) yield return $"{p}.mlp.experts.{e}.{name}.weight";
+            if (moe.SharedExpertIntermediateSize > 0)
+                foreach (string name in new[] { "gate_proj", "up_proj", "down_proj" }) yield return $"{p}.mlp.shared_expert.{name}.weight";
         }
     }
 

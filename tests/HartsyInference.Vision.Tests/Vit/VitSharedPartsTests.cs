@@ -18,6 +18,8 @@ public sealed class VitSharedPartsTests
         return loader;
     }
 
+    private static SamVitKeys TinySamKeys { get; } = new("net_{0}", 2);
+
     private static SamVitConfig TinySam { get; } = new(16, 32, 4, 2, 4, 3, [1, 3], 16, [24, 32]);
 
     private static Dictionary<string, Tensor> Group(SafeTensorsLoader f, string prefix) =>
@@ -42,13 +44,13 @@ public sealed class VitSharedPartsTests
     {
         using SafeTensorsLoader f = Fixture();
         using IBackend backend = new CpuBackend();
-        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test");
+        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test", TinySamKeys);
 
         using Tensor output = encoder.Encode(backend, f.GetTensor("sam_input"));
 
         Assert.Equal(f.GetTensor("sam_output").Shape, output.Shape);
         Assert.Equal(2, encoder.OutputGrid(128));
-        Assert.True(MaxDiff(f.GetTensor("sam_output"), output) < 2e-4f);
+        Assert.True(MaxDiff(f.GetTensor("sam_output"), output) < Bound);
     }
 
     [Fact]
@@ -73,7 +75,7 @@ public sealed class VitSharedPartsTests
             Tensor input = i == 0 ? embedded : f.GetTensor($"sam_block{i - 1}");
             using Tensor next = blocks[i].Forward(backend, input.Reshape(new TensorShape(1, 64, 32)), 8, 8);
             float diff = MaxDiff(f.GetTensor($"sam_block{i}"), next);
-            Assert.True(diff < 2e-4f, $"block {i} differs from upstream by {diff}");
+            Assert.True(diff < Bound, $"block {i} differs from upstream by {diff}");
         }
 
         foreach (VitBlock b in blocks) b.Dispose();
@@ -103,7 +105,7 @@ public sealed class VitSharedPartsTests
         using Tensor output = trunk.Encode(backend, f.GetTensor("clip_input"));
 
         Assert.Equal(f.GetTensor("clip_output").Shape, output.Shape);
-        Assert.True(MaxDiff(f.GetTensor("clip_output"), output) < 2e-4f);
+        Assert.True(MaxDiff(f.GetTensor("clip_output"), output) < Bound);
     }
 
     [Fact]
@@ -145,7 +147,7 @@ public sealed class VitSharedPartsTests
     [Fact]
     public void WindowIndices_PadToWholeWindowsAndDropPaddedTokens()
     {
-        (int[] gather, int[] back) = VitBlock.WindowIndices(gridH: 4, gridW: 4, paddedW: 6, window: 3);
+        (int[] gather, int[] back) = VitWindowOrder.Indices(gridH: 4, gridW: 4, paddedW: 6, window: 3);
 
         Assert.Equal(6 * 6, gather.Length);
         Assert.Equal(16, back.Length);
@@ -166,5 +168,144 @@ public sealed class VitSharedPartsTests
         using Tensor bigger = VitPositionEmbedding.Resize(grid, 2, 4, 2, out bool ownedBigger);
         Assert.True(ownedBigger);
         Assert.Equal(16, bigger.Shape[0]);
+    }
+
+    private static SamVitConfig TinySamNeckOnly { get; } = new(16, 32, 4, 2, 4, 3, [1, 3], 16, []);
+
+    /// <summary>The bound the tiny cases use: the largest difference measured on the fixture is about 1e-6, so this is two orders above rounding and
+    /// below what a wrong LayerNorm epsilon or a wrong rotary-free score scale produces (see <see cref="WrongLayerNormEpsilon_IsCaught"/>).</summary>
+    private const float Bound = 2e-5f;
+
+    private VitBlock Block(Dictionary<string, Tensor> weights, string prefix, int window, int relPosGrid, float eps = 1e-6f) =>
+        new(new VitBlockConfig(32, 2, 128, eps, VitActivation.GeluErf, window, relPosGrid), weights, prefix, VitBlockKeys.Sam, "test");
+
+    [Theory]
+    [InlineData("nsq_window", 3, 3)]
+    [InlineData("nsq_global", 0, 4)]
+    public void Block_OnAGridThatIsNotSquare_MatchesUpstream(string name, int window, int relPosGrid)
+    {
+        using SafeTensorsLoader f = Fixture();
+        using IBackend backend = new CpuBackend();
+        using VitBlock block = Block(Group(f, name + "."), string.Empty, window, relPosGrid);
+
+        using Tensor next = block.Forward(backend, f.GetTensor(name + "_input").Reshape(new TensorShape(1, 40, 32)), 5, 8);
+
+        float diff = MaxDiff(f.GetTensor(name + "_output"), next);
+        Assert.True(diff < Bound, $"{name} differs from upstream by {diff}");
+    }
+
+    [Fact]
+    public void WrongLayerNormEpsilon_IsCaught()
+    {
+        using SafeTensorsLoader f = Fixture();
+        using IBackend backend = new CpuBackend();
+        using VitBlock block = Block(Group(f, "nsq_global."), string.Empty, 0, 4, eps: 1e-5f);
+
+        using Tensor next = block.Forward(backend, f.GetTensor("nsq_global_input").Reshape(new TensorShape(1, 40, 32)), 5, 8);
+
+        Assert.True(MaxDiff(f.GetTensor("nsq_global_output"), next) > 10 * Bound);
+    }
+
+    [Fact]
+    public void SamEncoder_OnAnInputSmallerThanItsPretrainingGrid_MatchesUpstream()
+    {
+        // 32 px is a 2x2 grid against the 4x4 the position grid and the global tables were trained for: both shrink.
+        using SafeTensorsLoader f = Fixture();
+        using IBackend backend = new CpuBackend();
+        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test", TinySamKeys);
+
+        using Tensor output = encoder.Encode(backend, f.GetTensor("sam_small_input"));
+
+        Assert.Equal(f.GetTensor("sam_small_output").Shape, output.Shape);
+        Assert.True(MaxDiff(f.GetTensor("sam_small_output"), output) < Bound);
+    }
+
+    [Fact]
+    public void SamNeck_MatchesUpstreamBeforeTheStridedConvs()
+    {
+        using SafeTensorsLoader f = Fixture();
+        using IBackend backend = new CpuBackend();
+        using SamVitImageEncoder encoder = new(TinySamNeckOnly, Group(f, "sam."), string.Empty, "test");
+
+        using Tensor output = encoder.Encode(backend, f.GetTensor("sam_input"));
+
+        Assert.Equal(f.GetTensor("sam_neck").Shape, output.Shape);
+        Assert.True(MaxDiff(f.GetTensor("sam_neck"), output) < Bound);
+    }
+
+    [Fact]
+    public void PatchInputTrunk_OnAOneByOneGrid_MatchesUpstream()
+    {
+        using SafeTensorsLoader f = Fixture();
+        using IBackend backend = new CpuBackend();
+        using VitPatchInputTrunk trunk = new(new VitPatchInputConfig(32, 2, 2, 64, 1e-5f, VitActivation.QuickGelu), Group(f, "clip."), string.Empty, "test");
+
+        using Tensor output = trunk.Encode(backend, f.GetTensor("clip_small_input"));
+
+        Assert.Equal(f.GetTensor("clip_small_output").Shape, output.Shape);
+        Assert.True(MaxDiff(f.GetTensor("clip_small_output"), output) < Bound);
+    }
+
+    [Fact]
+    public void RelPosTable_OfAnotherLengthThanTheConfig_IsRefusedNamingTheKey()
+    {
+        using SafeTensorsLoader f = Fixture();
+        Dictionary<string, Tensor> weights = Group(f, "nsq_global.");
+
+        // The table has 7 rows (a 4x4 grid); a config for a window of 3 expects 5.
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => Block(weights, string.Empty, 3, 3));
+
+        Assert.Contains("attn.rel_pos_h", ex.Message);
+        Assert.Contains("[5, 16]", ex.Message);
+    }
+
+    [Fact]
+    public void EnumerateWeights_ListsEveryTensorAForwardReads()
+    {
+        using SafeTensorsLoader f = Fixture();
+        using IBackend backend = new CpuBackend();
+        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test", TinySamKeys);
+        using VitPatchInputTrunk trunk = new(new VitPatchInputConfig(32, 2, 2, 64, 1e-5f, VitActivation.QuickGelu), Group(f, "clip."), string.Empty, "test");
+
+        int samBefore = encoder.EnumerateWeights().Count(), clipBefore = trunk.EnumerateWeights().Count();
+        using Tensor a = encoder.Encode(backend, f.GetTensor("sam_input"));
+        using Tensor b = trunk.Encode(backend, f.GetTensor("clip_input"));
+
+        // Patch conv (2), position grid, neck (1 conv + 2 norms of 2 + 1 conv + ... 6), two strided convs, 12 tensors per block; after one forward a
+        // block adds its grid's tables: per row of the grid a height table, plus the width tables and the gather index.
+        Assert.Equal(2 + 1 + 6 + 2 + 4 * 12, samBefore);
+        Assert.True(encoder.EnumerateWeights().Count() > samBefore);
+        Assert.Equal(5 + 2 * 12, clipBefore);
+        Assert.All(encoder.EnumerateWeights().Concat(trunk.EnumerateWeights()), t => Assert.NotNull(t));
+        Assert.Equal(encoder.EnumerateWeights().Count(), encoder.EnumerateWeights().Distinct().Count());
+    }
+
+    [Fact]
+    public void Sam3WindowOrder_IsTheSharedOrderOfAGridOfWholeWindows()
+    {
+        int[] viaSam3 = HartsyInference.Vision.Segmentation.Sam3.Sam3WindowOrder.CreateGather(12, 4);
+        int[] reference = new int[144];
+        int row = 0;
+        for (int wy = 0; wy < 3; wy++)
+            for (int wx = 0; wx < 3; wx++)
+                for (int r = 0; r < 4; r++)
+                    for (int c = 0; c < 4; c++)
+                        reference[row++] = (wy * 4 + r) * 12 + wx * 4 + c;
+
+        Assert.Equal(reference, viaSam3);
+    }
+
+    [Fact]
+    public void QuickGelu_IsXTimesSigmoidOf1702X()
+    {
+        using IBackend backend = new CpuBackend();
+        using Tensor x = new(new TensorShape(5), DType.F32);
+        float[] values = [-3f, -0.5f, 0f, 0.25f, 4f];
+        values.CopyTo(x.AsSpan<float>());
+
+        VitActivations.QuickGelu(backend, x);
+
+        for (int i = 0; i < values.Length; i++)
+            Assert.Equal(values[i] / (1f + MathF.Exp(-1.702f * values[i])), x.AsReadOnlySpan<float>()[i], 1e-6f);
     }
 }

@@ -56,6 +56,10 @@ public sealed unsafe class DeepseekOcrDecoderTests
         Assert.Throws<HartsyInferenceException>(() => DeepseekOcrConfig.FromHuggingFace(Parse(RealConfig.Replace("\"greedy\"", "\"group_limited_greedy\""))));
         Assert.Throws<HartsyInferenceException>(() => DeepseekOcrConfig.FromHuggingFace(Parse(RealConfig.Replace("\"n_group\": 1", "\"n_group\": 8"))));
         Assert.Throws<HartsyInferenceException>(() => DeepseekOcrConfig.FromHuggingFace(Parse(RealConfig.Replace("\"use_mla\"", "\"rope_scaling\": {\"type\": \"linear\", \"factor\": 2.0}, \"use_mla\""))));
+        // An absent use_mla means true upstream.
+        Assert.Throws<HartsyInferenceException>(() => DeepseekOcrConfig.FromHuggingFace(Parse(RealConfig.Replace("\"use_mla\": false,", string.Empty))));
+        Assert.Throws<HartsyInferenceException>(() => DeepseekOcrConfig.FromHuggingFace(Parse(RealConfig.Replace("\"use_mla\"", "\"hidden_act\": \"gelu\", \"use_mla\""))));
+        Assert.Throws<HartsyInferenceException>(() => DeepseekOcrConfig.FromHuggingFace(Parse(RealConfig.Replace("\"use_mla\"", "\"attention_bias\": true, \"use_mla\""))));
     }
 
     [Fact]
@@ -79,18 +83,20 @@ public sealed unsafe class DeepseekOcrDecoderTests
             Assert.False(DeepseekOcrDecoder.IsDecoderKey(key), key);
     }
 
-    private sealed class Tok : ILlmTokenizer
+    private sealed class Tok(params int[] stops) : ILlmTokenizer
     {
         public int[] Encode(string text, bool addSpecial) => [.. text.Select(c => 100 + c)];
         public int[] EncodeOrdinary(string text) => Encode(text, false);
-        public string Decode(IReadOnlyList<int> ids) => string.Join(",", ids);
+        public string Decode(IReadOnlyList<int> ids) => Letters(ids);
         public int? SpecialId(string token) => token == DeepseekOcrPrompt.BosLiteral ? 0 : null;
         public int? BosId => 0;
         public int? EosId => 1;
-        public IReadOnlyList<int> StopIds => [99];
+        public IReadOnlyList<int> StopIds => stops.Length == 0 ? [99] : stops;
         public string? BosToken => DeepseekOcrPrompt.BosLiteral;
         public string? EosToken => DeepseekOcrPrompt.EosLiteral;
     }
+
+    private static string Letters(IEnumerable<int> ids) => string.Concat(ids.Select(i => (char)('a' + i)));
 
     [Fact]
     public void Prompt_PutsBosThenTheImageRowsThenTheTextAfterTheMarker()
@@ -177,49 +183,219 @@ public sealed unsafe class DeepseekOcrDecoderTests
         return [.. reply];
     }
 
+    private static readonly int[] Prompt = [0, 3, ImageId, ImageId, ImageId, ImageId, 5, 9];
+
+    private static VisionGeneration Run(GenericTransformer model, CpuBackend backend, Tok tok, Tensor features, int maxNew, Action<string>? onDelta = null,
+        CancellationToken cancel = default, int[]? prompt = null) =>
+        new SplicedPromptGenerator(model, tok, backend).Generate(prompt ?? Prompt, ImageId, [features], SamplerChain.FromOptions(SamplingOptions.GreedyPreset),
+            new SplicedPromptOptions(maxNew), onDelta, null, cancel);
+
     [Fact]
-    public void SplicedPrompt_GrowsItsCacheWithoutChangingTheReply_AndMatchesAFullRecompute()
+    public void SplicedPrompt_MatchesAFullRecomputeOverALongReply()
     {
         using CpuBackend backend = new();
         GenericTransformer model = Tiny(11);
-        Random rng = new(5);
-        using Tensor features = T(Random(rng, 4 * Hidden), 4, Hidden);
-        int[] prompt = [0, 3, ImageId, ImageId, ImageId, ImageId, 5, 9];
-        Tok tok = new();
+        using Tensor features = T(Random(new Random(5), 4 * Hidden), 4, Hidden);
 
-        string Run(int initialCache, int maxNew, out int tokens)
-        {
-            SplicedPromptGenerator generator = new(model, tok, backend);
-            VisionGeneration g = generator.Generate(prompt, ImageId, [features], SamplerChain.FromOptions(SamplingOptions.GreedyPreset),
-                new SplicedPromptOptions(maxNew, initialCache));
-            tokens = g.Tokens;
-            return g.Text;
-        }
+        VisionGeneration g = Run(model, backend, new Tok(), features, 40);
 
-        // A cache of one extra position grows on almost every step; the reply must not depend on it.
-        string small = Run(1, 40, out int smallTokens);
-        string large = Run(1000, 40, out int largeTokens);
-        Assert.Equal(large, small);
-        Assert.Equal(largeTokens, smallTokens);
-        Assert.True(largeTokens == 40, $"the test needs a reply long enough to cross several cache growths, got {largeTokens}");
-
-        int[] expected = Recompute(model, backend, prompt, features, 40, stop: 99);
-        Assert.Equal(string.Join(",", expected), large);
+        Assert.Equal(40, g.Tokens);
+        Assert.False(g.StoppedOnToken);
+        Assert.Equal(Prompt.Length, g.PromptTokens);
+        Assert.Equal(Letters(Recompute(model, backend, Prompt, features, 40, stop: 99)), g.Text);
     }
 
     [Fact]
-    public void SplicedPrompt_StopsAtTheLimitAndReportsIt_AndRefusesMismatchedPlaceholders()
+    public void SplicedPrompt_StopsAtAStopIdItReaches_AndDoesNotReturnIt()
+    {
+        using CpuBackend backend = new();
+        GenericTransformer model = Tiny(11);
+        using Tensor features = T(Random(new Random(5), 4 * Hidden), 4, Hidden);
+        int[] free = Recompute(model, backend, Prompt, features, 12, stop: 99);
+        int stopId = free[6];
+        int firstAt = Array.IndexOf(free, stopId);
+
+        VisionGeneration g = Run(model, backend, new Tok(stopId), features, 40);
+
+        Assert.True(g.StoppedOnToken);
+        Assert.Equal(firstAt, g.Tokens);
+        Assert.Equal(Letters(free.Take(firstAt)), g.Text);
+    }
+
+    [Fact]
+    public void SplicedPrompt_StreamsTheSameTextItReturns()
+    {
+        using CpuBackend backend = new();
+        GenericTransformer model = Tiny(11);
+        using Tensor features = T(Random(new Random(5), 4 * Hidden), 4, Hidden);
+        List<string> deltas = [];
+
+        VisionGeneration g = Run(model, backend, new Tok(), features, 15, deltas.Add);
+
+        Assert.True(deltas.Count > 1);
+        Assert.Equal(g.Text, string.Concat(deltas));
+    }
+
+    [Fact]
+    public void SplicedPrompt_StopsWhenCancelled_AfterDeliveringWhatItHad()
+    {
+        using CpuBackend backend = new();
+        GenericTransformer model = Tiny(11);
+        using Tensor features = T(Random(new Random(5), 4 * Hidden), 4, Hidden);
+        using CancellationTokenSource source = new();
+        List<string> deltas = [];
+
+        Assert.Throws<OperationCanceledException>(() => Run(model, backend, new Tok(), features, 40, d =>
+        {
+            deltas.Add(d);
+            if (deltas.Count == 3) source.Cancel();
+        }, source.Token));
+
+        Assert.Equal(3, deltas.Count);
+    }
+
+    [Fact]
+    public void SplicedPrompt_ClampsTheReplyToTheModelsContext_AndRefusesAPromptThatFillsIt()
+    {
+        using CpuBackend backend = new();
+        GenericTransformer model = Tiny(12);   // 256 positions
+        using Tensor features = T(Random(new Random(6), 4 * Hidden), 4, Hidden);
+        int[] longPrompt = [0, ImageId, ImageId, ImageId, ImageId, .. Enumerable.Repeat(3, 246)];   // 251 rows
+
+        VisionGeneration g = Run(model, backend, new Tok(), features, 100, prompt: longPrompt);
+
+        Assert.Equal(251, g.PromptTokens);
+        Assert.Equal(5, g.Tokens);
+        Assert.False(g.StoppedOnToken);
+        Assert.Throws<ArgumentException>(() => Run(model, backend, new Tok(), features, 10, prompt: [.. longPrompt, .. Enumerable.Repeat(3, 5)]));
+    }
+
+    [Fact]
+    public void SplicedPrompt_RefusesMismatchedPlaceholders_AndATokenizerWithoutStopIds()
     {
         using CpuBackend backend = new();
         GenericTransformer model = Tiny(12);
         using Tensor features = T(Random(new Random(6), 4 * Hidden), 4, Hidden);
-        SplicedPromptGenerator generator = new(model, new Tok(), backend);
-        int[] prompt = [0, ImageId, ImageId, ImageId, ImageId, 4];
-        SamplerChain greedy = SamplerChain.FromOptions(SamplingOptions.GreedyPreset);
 
-        VisionGeneration capped = generator.Generate(prompt, ImageId, [features], greedy, new SplicedPromptOptions(3));
-        Assert.True(capped.Tokens <= 3);
-        Assert.Equal(prompt.Length, capped.PromptTokens);
-        Assert.Throws<ArgumentException>(() => generator.Generate([0, ImageId, 4], ImageId, [features], greedy, new SplicedPromptOptions(3)));
+        Assert.Throws<ArgumentException>(() => Run(model, backend, new Tok(), features, 3, prompt: [0, ImageId, 4]));
+        Assert.Throws<InvalidOperationException>(() => new SplicedPromptGenerator(model, new NoStopTok(), backend)
+            .Generate(Prompt, ImageId, [features], SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new SplicedPromptOptions(3)));
+    }
+
+    private sealed class NoStopTok : ILlmTokenizer
+    {
+        public int[] Encode(string text, bool addSpecial) => [];
+        public int[] EncodeOrdinary(string text) => [];
+        public string Decode(IReadOnlyList<int> ids) => string.Empty;
+        public int? SpecialId(string token) => null;
+        public int? BosId => 0;
+        public int? EosId => null;
+        public IReadOnlyList<int> StopIds => [];
+        public string? BosToken => null;
+        public string? EosToken => null;
+    }
+
+    // ---- the decoder through Open: a tiny DeepSeek-V2-shaped checkpoint with a dense first layer and an MoE second one ----
+
+    private const int Experts = 4, ExpertWidth = 8, DenseWidth = 32;
+
+    private static DeepseekOcrConfig TinyMoeConfig() => new()
+    {
+        ProjectorInputDim = 8,
+        Text = new TransformerConfig
+        {
+            HiddenSize = Hidden, NumLayers = 2, NumHeads = 4, NumKvHeads = 4, HeadDim = 4, IntermediateSize = DenseWidth, VocabSize = Vocab,
+            MaxPositionEmbeddings = 256, TieWordEmbeddings = false, Architecture = "deepseek-ocr",
+            Moe = new MoeConfig
+            {
+                NumExperts = Experts, NumExpertsPerTok = 2, MoeIntermediateSize = ExpertWidth, NormTopKProb = false,
+                Scoring = MoeScoring.Softmax, SharedExpertIntermediateSize = ExpertWidth, FirstDenseLayers = 1,
+            },
+        },
+    };
+
+    /// <summary>A checkpoint in the released key spelling (<c>shared_experts</c>), with a vision-tower key that the decoder must skip.</summary>
+    private static Dictionary<string, Tensor> TinyMoeCheckpoint(int seed)
+    {
+        Random rng = new(seed);
+        Dictionary<string, Tensor> w = new(StringComparer.Ordinal)
+        {
+            ["model.embed_tokens.weight"] = T(Random(rng, Vocab * Hidden), Vocab, Hidden),
+            ["model.norm.weight"] = T([.. Enumerable.Repeat(1f, Hidden)], Hidden),
+            ["lm_head.weight"] = T(Random(rng, Vocab * Hidden), Vocab, Hidden),
+            ["model.image_newline"] = T(Random(rng, Hidden), Hidden),
+        };
+        for (int l = 0; l < 2; l++)
+        {
+            string p = $"model.layers.{l}";
+            w[$"{p}.input_layernorm.weight"] = T([.. Enumerable.Repeat(1f, Hidden)], Hidden);
+            w[$"{p}.post_attention_layernorm.weight"] = T([.. Enumerable.Repeat(1f, Hidden)], Hidden);
+            foreach (string name in new[] { "q_proj", "k_proj", "v_proj", "o_proj" })
+                w[$"{p}.self_attn.{name}.weight"] = T(Random(rng, Hidden * Hidden), Hidden, Hidden);
+            void Mlp(string prefix, int width)
+            {
+                w[$"{prefix}.gate_proj.weight"] = T(Random(rng, width * Hidden), width, Hidden);
+                w[$"{prefix}.up_proj.weight"] = T(Random(rng, width * Hidden), width, Hidden);
+                w[$"{prefix}.down_proj.weight"] = T(Random(rng, Hidden * width), Hidden, width);
+            }
+            if (l == 0)
+            {
+                Mlp($"{p}.mlp", DenseWidth);
+                continue;
+            }
+            w[$"{p}.mlp.gate.weight"] = T(Random(rng, Experts * Hidden), Experts, Hidden);
+            for (int e = 0; e < Experts; e++) Mlp($"{p}.mlp.experts.{e}", ExpertWidth);
+            Mlp($"{p}.mlp.shared_experts", ExpertWidth);
+        }
+        return w;
+    }
+
+    private static string WriteCheckpoint(Dictionary<string, Tensor> weights)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "deepseek-ocr-tiny-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        HartsyInference.ModelAssets.SafeTensors.SafeTensorsWriter.Save(Path.Combine(dir, "model.safetensors"), weights);
+        return dir;
+    }
+
+    [Fact]
+    public void Open_LoadsAMixtureOfExpertsCheckpoint_AndItsCachedDecodeMatchesAFullRecompute()
+    {
+        string dir = WriteCheckpoint(TinyMoeCheckpoint(21));
+        try
+        {
+            using CpuBackend backend = new();
+            using DeepseekOcrDecoder decoder = DeepseekOcrDecoder.Open(dir, TinyMoeConfig(), backend: null);
+            using Tensor features = T(Random(new Random(7), 4 * Hidden), 4, Hidden);
+
+            VisionGeneration g = Run(decoder.Model, backend, new Tok(), features, 12);
+
+            Assert.Equal(12, g.Tokens);
+            Assert.Equal(Letters(Recompute(decoder.Model, backend, Prompt, features, 12, stop: 99)), g.Text);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Open_NamesTheFirstMissingTensor_AndSkipsTheTowerKeys()
+    {
+        Dictionary<string, Tensor> weights = TinyMoeCheckpoint(22);
+        weights.Remove("model.layers.1.mlp.experts.2.up_proj.weight");
+        string dir = WriteCheckpoint(weights);
+        try
+        {
+            InvalidDataException ex = Assert.Throws<InvalidDataException>(() => DeepseekOcrDecoder.Open(dir, TinyMoeConfig(), backend: null));
+            Assert.Contains("model.layers.1.mlp.experts.2.up_proj.weight", ex.Message);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+
+        // Without the removal the same keys load, and the tower key beside them is not read.
+        Assert.Null(DeepseekOcrDecoder.FirstMissingKey(TinyMoeCheckpoint(22).ToDictionary(kv => DeepseekOcrDecoder.Rename(kv.Key), kv => kv.Value), TinyMoeConfig().Text));
     }
 }
