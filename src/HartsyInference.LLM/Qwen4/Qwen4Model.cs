@@ -70,6 +70,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// time; the text service runs one sequence per loaded model under its slot lock.</summary>
     private readonly List<(IBackend Backend, Tensor Cos, Tensor Sin)> _stepRope = [];
 
+    /// <summary>A pipelined pass's n-gram table rows read ahead (<see cref="AdvancePipelined"/>): layer <c>Layer</c>'s embeddings of the rows
+    /// from <c>Start</c>, which <see cref="RunLayers"/> takes instead of reading them.</summary>
+    private sealed record PleGiven(int Layer, int Start, float[] Rows);
+
+    private volatile PleGiven? _pleGiven;
+
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
         _cfg = loaded.Config;
@@ -881,6 +887,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         Task? second = null;
         // Wall time each stage works and the first stage waits for the second, for the log line after the passes.
         long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = System.Diagnostics.Stopwatch.GetTimestamp();
+        // The first stage's first n-gram layer, whose table rows are read a pass ahead; -1 when the stage has none.
+        int pleLayer = -1;
+        foreach (int layer in _ple.Keys)
+            if (layer < boundary && (pleLayer < 0 || layer < pleLayer)) pleLayer = layer;
+        Task<float[]>? ahead = null;
         try
         {
             for (int at = 0; at < ids.Length; at += size)
@@ -891,6 +902,21 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 int[] all = st.Ids.ToArray();
                 float[] handoff;
                 long firstBegan = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (pleLayer >= 0)
+                {
+                    // The first stage's n-gram rows depend on the ids alone: this pass takes the rows read while the last pass ran, and the
+                    // next pass's are read while this one runs on the device. The reads stay one at a time.
+                    float[] rows = ahead is null ? _ple[pleLayer].Embeddings(all, start, count) : ahead.GetAwaiter().GetResult();
+                    ahead = null;
+                    _pleGiven = new PleGiven(pleLayer, start, rows);
+                    if (at + count < ids.Length)
+                    {
+                        int nextCount = Math.Min(size, ids.Length - at - count), nextStart = start + count;
+                        int[] nextAll = [.. all, .. ids.AsSpan(at + count, nextCount)];
+                        Qwen4PleLayer layerAhead = _ple[pleLayer];
+                        ahead = Task.Run(() => layerAhead.Embeddings(nextAll, nextStart, nextCount));
+                    }
+                }
                 try
                 {
                     Tensor x;
@@ -900,6 +926,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 }
                 finally
                 {
+                    _pleGiven = null;
                     ReleaseRopeTables(head);
                 }
                 // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
@@ -936,8 +963,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         catch
         {
-            // Let a running second stage finish before the state is given up; the sequence cannot be continued either way.
+            // Let a running second stage (and a read ahead) finish before the state is given up; the sequence cannot be continued either way.
             try { second?.Wait(); } catch (AggregateException) { }
+            try { ahead?.Wait(); } catch (AggregateException) { }
             st.Faulted = true;
             throw;
         }
@@ -1065,7 +1093,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     CatchUpNgramHost(st, i);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     if (boundary) x = MoveStream(x, T);
-                    float[] emb = ple.Embeddings(all, start, T, be);
+                    float[] emb = _pleGiven is { } given && given.Layer == i && given.Start == start && given.Rows.Length == T * ple.EmbedDim
+                        ? given.Rows : ple.Embeddings(all, start, T, be);
                     x = ple.ForwardRows(be, x, emb, T, start, st.Layers[i].PleGated!, _pleRows[i]);
                 }
                 else if (ple is not null)
