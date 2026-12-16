@@ -56,7 +56,7 @@ tokens (channels x patches), a result at most 2^28 values; larger requests are r
 
 See `PARITY_VERIFICATION.md` (Universal Brain rows): the filters against MNE 1.13.2 (160, 256 and 1000 Hz recordings), every encoder stage against the upstream
 modules (the release checkpoint, and a small random one that CI runs), and one real 61 s recording, **all eight of its windows**, through the whole pipeline against
-upstream's own preprocessing plus the upstream modules. All of it is **CPU, float32**: no GPU result for this model yet.
+upstream's own preprocessing plus the upstream modules. All of it is **CPU, float32**, except the CUDA check: On an RTX 3060 (CUDA, default TF32) the 8 windows of the same recording take 55-103 ms each after the first and peak at 1.3 GB of device memory; their tokens differ from the CPU's by 7.2e-4 relative RMS (TF32 and cuDNN convolution: on the tiny checkpoint with exact GEMM and cuDNN off the stages match upstream to 1.6e-6).
 
 The preprocessing reference is not a transcription: `tools/parity/universal_brain_neuralset_prep.py` runs neuralset 0.5.0's `EegExtractor._preprocess_raw` (from PyPI,
 configured from the release's `config.json`, on MNE 1.13.2) in the `hartsy-ref:universal-brain` image. Its version is not the monorepo commit the encoder

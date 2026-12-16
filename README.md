@@ -42,7 +42,7 @@ Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
 Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
 on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
 It is a research encoder, not a medical device, and EEG only (MEG, iEEG, fMRI and fNIRS are refused). The weights are about 520 MB and CC-BY-NC-4.0:
-non-commercial, so hosting them on a service is not covered. It has been checked against the upstream code on the CPU only (float32); no GPU result yet. See
+non-commercial, so hosting them on a service is not covered. It has been checked against the upstream code on the CPU (float32) and on CUDA (3060: 7e-4 relative RMS to the CPU's tokens with TF32, 1.3 GB of device memory, 55-103 ms per 8 s window). See
 [the architecture note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNIVERSAL_BRAIN_ARCHITECTURE.md).
 
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
