@@ -114,7 +114,7 @@ public sealed class SsmGenerationPipeline
         if (reuse is null) _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? maxTokens : 0, _backend);
         // Prefill ends when the first token is sampled.
         Stopwatch clock = Stopwatch.StartNew();
-        int next = sampler.Next(_model.ForwardLastLogits(_backend, reused == 0 ? promptIds : promptIds[reused..]), generated);
+        int next = sampler.Next(_model.ForwardLastLogits(_backend, reused == 0 ? promptIds : promptIds[reused..], ct), generated);
         double prefillMs = clock.Elapsed.TotalMilliseconds;
         bool stopped = false;
 

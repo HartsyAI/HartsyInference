@@ -31,7 +31,8 @@ public sealed partial class Qwen4Model
     /// image run left (<see cref="Qwen4DecodeState.PositionDelta"/>), so the text rows a later <see cref="Advance"/> appends resume after it.</summary>
     /// <exception cref="ArgumentException">The rows or positions do not fit the ids.</exception>
     /// <exception cref="NotSupportedException">The checkpoint has no <c>mrope_section</c>, so an image's height and width axes are not defined.</exception>
-    internal float[] AdvanceWithImages(Qwen4DecodeState st, int[] ids, int imageTokenId, float[] imageRows, int[] positions)
+    internal float[] AdvanceWithImages(Qwen4DecodeState st, int[] ids, int imageTokenId, float[] imageRows, int[] positions,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(ids);
         ArgumentNullException.ThrowIfNull(imageRows);
@@ -45,6 +46,6 @@ public sealed partial class Qwen4Model
             throw new ArgumentException($"The prompt holds {placeholders} image placeholders; {imageRows.Length} feature values is not {placeholders} rows of {_d}.", nameof(imageRows));
         if (placeholders > 0 && _cfg.MropeSection.Length != 3)
             throw new NotSupportedException("This checkpoint has no mrope_section, so an image's height and width positions are not defined.");
-        return Advance(st, ids, null, imageTokenId, imageRows, positions);
+        return Advance(st, ids, null, imageTokenId, imageRows, positions, cancel);
     }
 }

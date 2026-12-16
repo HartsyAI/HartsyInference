@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
@@ -76,6 +77,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _cfg = loaded.Config;
         _layerBackends = placement.BackendPerLayer();
         _outBackend = placement.LastBackend;
+        RetryOutOfMemoryPasses = _layerBackends.Any(static be => !be.Device.IsCpu);
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _ple = loaded.Ple;
@@ -168,7 +170,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
             long extra = AttentionReserveBytes(start, end, tokens) - AttentionReserveBytes(start, end, ReservedContextTokens);
             DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
-            long room = usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - Math.Max(0, usage.PoolUsedBytes)) - ContextHeadroomBytes;
+            long room = usage.FreeBytes + usage.PoolIdleBytes - ContextHeadroomBytes;
             if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
             {
                 throw new HartsyInferenceException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "
@@ -374,6 +376,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             MoeFeedForward ff = new(moe, _d, lowVram: false);
             ff.LoadWeights(_m, Prefix + $"layers.{i}");
+            ff.CountPoolIdleAsRoom = true;
             _moe[i] = ff;
         }
     }
@@ -775,13 +778,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <param name="imageTokenId">The image placeholder id whose rows <paramref name="imageRows"/> replaces, or -1 for a text-only call.</param>
     /// <param name="imageRows">The image feature rows, <c>[placeholders, hidden]</c> host F32, in placeholder order.</param>
     /// <param name="positions">Axis-major M-RoPE positions of the new rows, <c>[3 · ids.Length]</c>; null for text positions.</param>
+    /// <param name="cancel">Checked before the call and between its passes (on both stages of a pipelined prefill). A cancel before the first
+    /// pass leaves the state as it was; one after a pass faults the state (its rows are part of the call), so the caller starts the next
+    /// request on a fresh one.</param>
     internal float[] Advance(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null,
-        int[]? positions = null)
+        int[]? positions = null, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(st);
         ArgumentNullException.ThrowIfNull(ids);
         st.ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         if (st.Faulted)
             throw new InvalidOperationException("The decode state is faulted: a previous call failed partway through. Start a new state.");
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
@@ -809,14 +816,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
         int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
-        if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
+        if (ids.Length <= rows) return AdvancePassRetrying(st, ids, streams, imageTokenId, imageRows, positions);
 
-        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
+        // Even passes of at most `rows` rows: each carries the state of the rows before it (on the CPU the one-pass result to the bit). An image
         // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
         // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
         if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
-            return AdvancePipelined(st, ids, size, boundary);
+            return AdvancePipelined(st, ids, size, boundary, cancel);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -827,12 +834,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int imageRowsTaken = 0;
         for (int at = 0; at < ids.Length; at += size)
         {
+            if (at > 0) ThrowIfCancelledBetweenPasses(st, cancel);
+            PassHookForTest?.Invoke(at / size, 0);
             int count = Math.Min(size, ids.Length - at);
             int[] chunk = ids[at..(at + count)];
             List<float[]>? part = streams is null ? null : [];
             float[]? chunkRows = imageRows is null ? null : ImageRowsOf(chunk, imageTokenId, imageRows, ref imageRowsTaken);
             int[]? chunkPositions = positions is null ? null : PositionsOf(positions, ids.Length, at, count);
-            AdvancePass(st, chunk, part, imageTokenId, chunkRows, chunkPositions).CopyTo(hidden, at * _d);
+            AdvancePassRetrying(st, chunk, part, imageTokenId, chunkRows, chunkPositions).CopyTo(hidden, at * _d);
             for (int i = 0; part is not null && i < part.Count; i++) part[i].CopyTo(layerStreams![i], at * _D);
         }
         if (layerStreams is not null) streams!.AddRange(layerStreams);
@@ -865,19 +874,59 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Calls of <see cref="AdvancePass"/> since the model was built, one-token steps included; tests read it.</summary>
     internal long AdvancePasses { get; private set; }
 
+    /// <summary>Test hook: called with the pass index and the stage (0 for a serial pass or the first stage, 1 for the second stage's thread)
+    /// as each pass of a many-pass <see cref="Advance"/> starts.</summary>
+    internal Action<int, int>? PassHookForTest { get; set; }
+
+    /// <summary>Test hook: called with the layer index and the pass's rows as each layer of an eager pass starts (a failure injected here
+    /// leaves the earlier layers advanced).</summary>
+    internal Action<int, int>? LayerHookForTest { get; set; }
+
+    /// <summary>Stops a many-pass call at a pass boundary when <paramref name="cancel"/> is set. The rows of the passes already run are in
+    /// the state but the call's are not all there, so the state is faulted and the caller starts over on a fresh one.</summary>
+    private static void ThrowIfCancelledBetweenPasses(Qwen4DecodeState st, CancellationToken cancel)
+    {
+        if (!cancel.IsCancellationRequested) return;
+        st.Faulted = true;
+        cancel.ThrowIfCancellationRequested();
+    }
+
     /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
     /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
-    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit. The hand-off is the
-    /// stream read back from the first stage, as at any stage boundary.</summary>
-    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary)
+    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit when both take the same
+    /// routes (a grouped expert call declined for room can differ). The hand-off is the stream read back from the first stage, as at any
+    /// stage boundary. The first stage runs a pass ahead, so a pass cannot be retried alone: on a device placement a mark is taken at the
+    /// start of the call, and again at the end of the pass that makes the attention layers' selection live (the second stage is drained
+    /// there, once a call; a mark from before that point cannot be gone back to). An out-of-memory failure takes the state back to the
+    /// latest mark and runs the rest of the call as even serial passes of at most half the rows, with a warning; a failure in the pass
+    /// that makes the selection live cannot go back, and stands with the state faulted, as on the serial path.</summary>
+    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary, CancellationToken cancel)
     {
         float[] hidden = new float[checked(ids.Length * _d)];
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
+        // Text rows at their row index, as AdvancePass sets it for a text pass.
+        _ropeDelta = 0;
         Task? second = null;
+        StateMark? mark = RetryMark(st, ids.Length, null);
+        int markAt = 0;
         try
         {
             for (int at = 0; at < ids.Length; at += size)
             {
+                // The catch below joins a running second stage and faults the state.
+                if (at > 0) cancel.ThrowIfCancellationRequested();
+                // The pass before made the selection live: drain the second stage at this boundary and mark here.
+                if (at > 0 && mark is not null && SelectionWentLive(mark, st.Length))
+                {
+                    second?.GetAwaiter().GetResult();
+                    second = null;
+                    mark.Dispose();
+                    mark = RetryMark(st, ids.Length - at, null);
+                    markAt = at;
+                    PipelineRemarks++;
+                }
+                int pass = at / size;
+                PassHookForTest?.Invoke(pass, 0);
                 int count = Math.Min(size, ids.Length - at), offset = at, start = st.Length;
                 int[] part = ids[at..(at + count)];
                 st.Ids.AddRange(part);
@@ -898,6 +947,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 second?.GetAwaiter().GetResult();
                 second = Task.Run(() =>
                 {
+                    // A cancelled call stops here too; the state is faulted either way, so the stage need not finish the pass.
+                    cancel.ThrowIfCancellationRequested();
+                    PassHookForTest?.Invoke(pass, 1);
                     try
                     {
                         Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
@@ -918,6 +970,26 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             second?.GetAwaiter().GetResult();
             return hidden;
         }
+        catch (OutOfVramException ex) when (mark is not null)
+        {
+            try { second?.Wait(); } catch (AggregateException) { }
+            st.Faulted = true;
+            if (!RollBackAfterOutOfMemory(st, mark)) throw;
+            RetriedPasses++;
+            // Even passes of at most half the rows over the rest, as a call of those rows capped at that many would run them.
+            int rest = ids.Length - markAt, rows = Math.Max(1, size / 2), passes = (rest + rows - 1) / rows;
+            int retrySize = (rest + passes - 1) / passes;
+            LastPipelineRetryFrom = markAt;
+            Logs.Warning($"[Qwen4] A pipelined {ids.Length}-row prefill ran out of device memory ({ex.Message}); the rows from {markAt:N0} run "
+                + $"again from the state before them as {passes} serial passes of up to {retrySize} rows.");
+            for (int at = markAt; at < ids.Length; at += retrySize)
+            {
+                if (at > markAt) ThrowIfCancelledBetweenPasses(st, cancel);
+                int count = Math.Min(retrySize, ids.Length - at);
+                AdvancePassRetrying(st, ids[at..(at + count)], null, -1, null, null).CopyTo(hidden, at * _d);
+            }
+            return hidden;
+        }
         catch
         {
             // Let a running second stage finish before the state is given up; the sequence cannot be continued either way.
@@ -925,6 +997,27 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             st.Faulted = true;
             throw;
         }
+        finally
+        {
+            mark?.Dispose();
+        }
+    }
+
+    /// <summary>Marks a pipelined call took at the pass where its selection went live (<see cref="AdvancePipelined"/>); tests read it.</summary>
+    internal long PipelineRemarks { get; private set; }
+
+    /// <summary>The row the last pipelined out-of-memory retry ran again from; tests read it.</summary>
+    internal int LastPipelineRetryFrom { get; private set; } = -1;
+
+    /// <summary>Whether a state of <paramref name="length"/> rows has its attention layers' selection live where <paramref name="mark"/> had
+    /// not: the rows past the selection budget (whole groups, as <see cref="Qwen4AttentionCache.AllVisible"/> counts them).</summary>
+    private bool SelectionWentLive(StateMark mark, int length)
+    {
+        int G = Math.Max(1, _cfg.IndexerCompressRatio);
+        if (length / G <= _cfg.IndexerBudget / G) return false;
+        for (int i = 0; i < mark.IndexerLive.Length; i++)
+            if (!_cfg.IsLinear(i) && !mark.IndexerLive[i]) return true;
+        return false;
     }
 
     /// <summary>A cap on the rows of one pass, on top of the mask budget. Unlimited by default, so a prompt of up to 4,096 tokens is one
@@ -941,6 +1034,107 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Rows one pass runs on the device selection route: the stream (32 KiB a row on the 35B), the MoE's grouped rows and the
     /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
     public const int DevicePassRows = 2048;
+
+    /// <summary>Passes that ran out of device memory and ran again as two halves (<see cref="AdvancePassRetrying"/>), and calls of pipelined
+    /// passes that ran again serially (<see cref="Advance"/>).</summary>
+    internal long RetriedPasses { get; private set; }
+
+    /// <summary>Rows a pass must have for <see cref="AdvancePassRetrying"/> to take a mark before it and retry it as two halves.</summary>
+    internal const int MinRetryRows = 32;
+
+    /// <summary><see cref="AdvancePass"/>, and on the device selection route, when a pass of at least <see cref="MinRetryRows"/> rows runs
+    /// out of device memory (<see cref="OutOfVramException"/> only; another failure stands), the state goes back to the mark taken before
+    /// it (<see cref="TryRollBack"/>) and the pass runs again once as two halves, with a warning. On the CPU the halves give the same rows;
+    /// on CUDA they can change rounding and, through it, a discrete choice (a top-k selection, an argmax), so a request that would
+    /// otherwise have failed gets an answer that can differ from the full pass's. The failure stands, with the state faulted, when no mark
+    /// could be taken (it needs memory too) or the state cannot go back to it (an indexer went live during the pass). The failed attempt's
+    /// expert-offload stats and admissions stay counted.</summary>
+    private float[] AdvancePassRetrying(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId, float[]? imageRows,
+        int[]? positions)
+    {
+        StateMark? mark = RetryMark(st, ids.Length, streams);
+        try
+        {
+            return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
+        }
+        catch (OutOfVramException ex) when (mark is not null)
+        {
+            if (!RollBackAfterOutOfMemory(st, mark)) throw;
+            RetriedPasses++;
+            Logs.Warning($"[Qwen4] A {ids.Length}-row pass ran out of device memory ({ex.Message}); it runs again as "
+                + "two halves from the state before it.");
+            int half = ids.Length / 2, taken = 0;
+            int[] first = ids[..half], second = ids[half..];
+            float[]? firstRows = imageRows is null ? null : ImageRowsOf(first, imageTokenId, imageRows, ref taken);
+            float[]? secondRows = imageRows is null ? null : ImageRowsOf(second, imageTokenId, imageRows, ref taken);
+            float[] hidden = new float[checked(ids.Length * _d)];
+            AdvancePass(st, first, null, imageTokenId, firstRows, positions is null ? null : PositionsOf(positions, ids.Length, 0, half))
+                .CopyTo(hidden, 0);
+            AdvancePass(st, second, null, imageTokenId, secondRows,
+                positions is null ? null : PositionsOf(positions, ids.Length, half, ids.Length - half)).CopyTo(hidden, half * _d);
+            // As the one pass would: text after the call resumes past the highest position of the whole call, not of its second half.
+            if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
+            return hidden;
+        }
+        finally
+        {
+            mark?.Dispose();
+        }
+    }
+
+    /// <summary>Takes a state that a failed pass left half advanced (and faulted) back to <paramref name="mark"/> for a retry. False, with the
+    /// state faulted, when it cannot go back; a rollback that throws (a copy that fails on the device that just ran out of memory) leaves the
+    /// state faulted too, so the caller replaces it rather than continue on it.</summary>
+    private bool RollBackAfterOutOfMemory(Qwen4DecodeState st, StateMark mark)
+    {
+        st.Faulted = false;
+        bool back;
+        try
+        {
+            if (FailNextRollBackForTest)
+            {
+                FailNextRollBackForTest = false;
+                throw new OutOfVramException("A rollback copy failed for the test.");
+            }
+            back = TryRollBack(st, mark);
+        }
+        catch
+        {
+            st.Faulted = true;
+            throw;
+        }
+        if (!back)
+        {
+            st.Faulted = true;
+            Logs.Warning("[Qwen4] A pass that ran out of device memory is not run again: the state cannot go back to the mark before it (an "
+                + "attention layer's selection went live after it). The request fails and the next one starts on a fresh state.");
+        }
+        return back;
+    }
+
+    /// <summary>Test hook: the next rollback after an out-of-memory pass throws, as a device copy that fails would.</summary>
+    internal bool FailNextRollBackForTest { get; set; }
+
+    /// <summary>Whether a pass that runs out of device memory is retried (<see cref="AdvancePassRetrying"/>): when a layer runs on a device.
+    /// A placement of CPU stages only never takes the pre-pass mark; tests turn it on there.</summary>
+    internal bool RetryOutOfMemoryPasses { get; set; }
+
+    /// <summary>The mark <see cref="AdvancePassRetrying"/> retries a pass from, or null when the pass is not retried: retries off, the host
+    /// selection route, a pass under <see cref="MinRetryRows"/> rows (a decode step), a call that collects the per-layer streams, or a mark
+    /// the memory cannot hold. The mark copies every Gated DeltaNet layer's state (<see cref="Qwen4Config.DeltaNetStateBytes"/> each, on its
+    /// stage) and is released when the pass ends.</summary>
+    private StateMark? RetryMark(Qwen4DecodeState st, int rows, List<float[]>? streams)
+    {
+        if (!RetryOutOfMemoryPasses || HostSelection || rows < MinRetryRows || streams is not null) return null;
+        try
+        {
+            return Mark(st);
+        }
+        catch (Exception e) when (e is OutOfVramException or OutOfHostMemoryException or OutOfMemoryException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
     public const long PassMaskElements = 16L << 20;
@@ -1026,6 +1220,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             for (int i = from; i < to; i++)
             {
+                LayerHookForTest?.Invoke(i, T);
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
@@ -1036,7 +1231,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     NgramStepOnDevice(st, i, x);
                 }
                 // A device stage takes this path for a decode row too, so the first decode step does not pay the host path's first use.
-                else if (ple is not null && (T > 1 || !be.Device.IsCpu))
+                else if (ple is not null && (T > 1 || !be.Device.IsCpu) && EngineKnobs.Qwen4DeviceNgramRows.Value)
                 {
                     // The table reads on the host, everything after them on the stage's backend; the stream stays there.
                     CatchUpNgramHost(st, i);
@@ -1134,7 +1329,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Runs <paramref name="ids"/> on top of <paramref name="st"/> as <see cref="Advance"/> does and returns the next-token logits of
     /// the last row, <c>[vocab]</c>. A one-token step multiplies lm_head on the device rows it ends with, so only the logits are read
     /// back; the values are those of <see cref="Project"/> over the hidden row.</summary>
-    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids)
+    internal float[] AdvanceLastLogits(Qwen4DecodeState st, int[] ids, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 1)
@@ -1142,14 +1337,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             _logitsOut = true;
             try
             {
-                return Advance(st, ids, null);
+                return Advance(st, ids, null, cancel: cancel);
             }
             finally
             {
                 _logitsOut = false;
             }
         }
-        float[] hidden = Advance(st, ids, null);
+        float[] hidden = Advance(st, ids, null, cancel: cancel);
         return Project(hidden.AsSpan((ids.Length - 1) * _d, _d).ToArray(), 1);
     }
 

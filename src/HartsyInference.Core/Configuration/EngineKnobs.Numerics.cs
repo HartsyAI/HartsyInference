@@ -370,9 +370,11 @@ public static partial class EngineKnobs
     /// pass N + 1.</summary>
     public static readonly Knob<bool> Qwen4StagePipeline =
         Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics,
-            "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (2,048 rows each) as a pipeline: the second " +
-            "stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order, so the " +
-            "rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
+            "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (up to 2,048 rows each) as a pipeline: the " +
+            "second stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order on " +
+            "the inputs the serial passes give it, so the rows are the serial result to the bit when both take the same routes (a grouped " +
+            "expert call declined for room is the one thing that can differ). =0 runs the passes one after another. Off while " +
+            "diagnostics.stageProfile is on.");
 
     /// <summary>Kill-switch for the register-resident RMSNorm + Q8_1 sidecar kernels (bit-identical to the shared-memory ones) used by LLM graph decode.</summary>
     public static readonly Knob<bool> NormFast =
@@ -429,6 +431,20 @@ public static partial class EngineKnobs
             "Runs the gate and dilated conv of the Qwen4 n-gram layer of a one-token text step on the device (the host still hashes the " +
             "ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode " +
             "(numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
+
+    /// <summary>Runs the Qwen4 n-gram layer of a many-row pass on its device stage (<c>Qwen4PleLayer.ForwardRows</c>).</summary>
+    public static readonly Knob<bool> Qwen4DeviceNgramRows =
+        Bool("numerics.qwen4DeviceNgramRows", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the gate, norm and dilated conv of the Qwen4 n-gram layer of a prefill pass (and of a step numerics.qwen4DeviceNgram " +
+            "leaves eager) on the device stage, its F32 RMSNorm included; the host still reads the table rows. =0 runs the layer on the " +
+            "host as before (its norm accumulates in double), which the old-routes profile pins.");
+
+    /// <summary>Runs a many-row gated residual read with hc_gated_rows.ptx instead of composing it from separate ops.</summary>
+    public static readonly Knob<bool> HcGatedRows =
+        Bool("numerics.hcGatedRows", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs the gated residual read of more rows than the fused decode kernels hold (a Qwen4 prefill pass) as two elementwise " +
+            "launches of hc_gated_rows.ptx around the projections; =0 composes it from the separate ops as before (a different " +
+            "rounding), which the old-routes profile pins.");
 
     /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
     public static readonly Knob<bool> MoeFusedStreamMisses =

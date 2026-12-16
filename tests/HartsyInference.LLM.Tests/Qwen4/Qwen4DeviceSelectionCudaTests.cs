@@ -90,7 +90,7 @@ public sealed class Qwen4DeviceSelectionCudaTests
     /// the same pages. With a second attention layer after the first, the first's F16 rounding reaches the second's indexer and can swap
     /// two groups at the top-k cut, a different selection rather than a different kernel: the 8-layer model's 60, 5, 2, 130 plan put
     /// groups 14 and 21 of one row 9e-5 apart at the cut (1.1478 against 1.1477), and the swap moved that row's logits by 4%.</summary>
-    [CudaTheory]
+    [CudaKernelTheory(PagedPrefillGpuTests.PtxFile)]
     [InlineData("crossing", new[] { 200 })]
     [InlineData("uneven", new[] { 70, 37, 9, 1, 1, 51 })]
     [InlineData("near-budget", new[] { 60, 5, 1, 1, 130 })]
@@ -99,7 +99,7 @@ public sealed class Qwen4DeviceSelectionCudaTests
     {
         _ = plan;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        if (!backend.PagedPrefillServedForTest(256, 8)) return;
+        Assert.True(backend.PagedPrefillServedForTest(256, 8), "The block row's module is built for this card but did not load.");
         using Qwen4Model model = Qwen4RealShapeModel.Build(backend, OneAttentionLayer, budget: 64);
         model.HostSelection = false;
         int[] ids = Ids(model, chunks.Sum());
@@ -133,7 +133,12 @@ public sealed class Qwen4DeviceSelectionCudaTests
         long need = attention.Length * Qwen4Config.AttentionLayerReserveBytes(longest, cfg.NumKvHeads, cfg.HeadDim, cfg.HiddenSize, cfg.IndexerBudget,
             cfg.IndexerCompressRatio, cfg.IndexerHeadDim);
         DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
-        if (usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - usage.PoolUsedBytes) >= need) return;   // a card this large holds it
+        if (usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - usage.PoolUsedBytes) >= need)
+        {
+            // A card this large holds it, so the plan is granted rather than refused.
+            Assert.Equal(model.ContextFor(longest, 0), model.PlanSequenceContext(longest, 0));
+            return;
+        }
         HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => model.PlanSequenceContext(longest, 0));
         Assert.Contains("MB more on", ex.Message);
         Assert.Contains("The model was placed for 1,024 tokens", ex.Message);
