@@ -29,6 +29,9 @@ public sealed class CohereAsrTranscriptTests(ITestOutputHelper output)
         string samplesPath = Path.Combine(Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_DIR")!, "tests", "samples.json");
         using JsonDocument samples = JsonDocument.Parse(File.ReadAllBytes(samplesPath));
         using CohereAsrModel model = CohereAsrModel.Load(folder);
+        // HARTSY_COHERE_ASR_TF32=1 measures the engine-wide TF32 GEMMs instead of the exact float32 ones the model runs by default.
+        model.ExactGemms = Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_TF32") != "1";
+        output.WriteLine($"exact float32 GEMMs: {model.ExactGemms}");
         using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
         Stopwatch load = Stopwatch.StartNew();
         model.PreloadWeights(backend);
