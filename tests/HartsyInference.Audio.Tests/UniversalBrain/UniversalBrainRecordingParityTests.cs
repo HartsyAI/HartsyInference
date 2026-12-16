@@ -16,7 +16,7 @@ namespace HartsyInference.Audio.Tests.UniversalBrain;
 [Trait("Category", "Integration")]
 public sealed unsafe class UniversalBrainRecordingParityTests(ITestOutputHelper output)
 {
-    /// <summary>Measured on CPU (net10.0, float32, 2026-12-16): see the output lines; every window is compared. Tokens (magnitude up to about 10) within 1e-4, registers within 2e-5; the tail window, which ends with the recording, is the loosest (7.3e-5).</summary>
+    /// <summary>Measured on CPU (net10.0, float32, 2026-12-16): see the output lines; every window is compared. Tokens (magnitude up to about 10) within 1e-4, registers within 2e-5; window 7, the tail window, is the loosest (7.3e-5), all in its last patch: the upstream encoder itself moves by 1.2e-5 there when its input is perturbed by 1e-7 relative, against about 4.5e-6 in the other patches, so it is float32 sensitivity of that patch, not a preprocessing difference (the C# preprocessed signal matches MNE to 4.8e-7 over all 12200 samples).</summary>
     [RealWeightsFact("UNIVERSAL_BRAIN_BASE", "UNIVERSAL_BRAIN_RECORDING_REFERENCE")]
     public void ARealRecording_GivesTheTokensOfMnePlusTheUpstreamModules()
     {
