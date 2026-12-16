@@ -17,6 +17,15 @@ internal static unsafe class VlmDecodeOps
         return sampler.Next(span, history);
     }
 
+    /// <summary>Projects an already-sliced last row (<c>[1, 1, hidden]</c>, as <see cref="Generation.GenericTransformerModel.Prefill(in Generation.PrefillChunk, Generation.ISequenceState, CancellationToken)"/> returns it with
+    /// <c>LastRowOnly</c>) to logits and selects the next token as <see cref="SampleLast"/> does.</summary>
+    public static int SampleProjected(Generation.GenericTransformerModel model, Tensor lastRow, int vocabSize, SamplerChain sampler, List<int> history)
+    {
+        using Tensor logits = model.ProjectLogits(lastRow, 1);
+        Span<float> span = new((float*)logits.DataPointer, vocabSize);
+        return sampler.Next(span, history);
+    }
+
     /// <summary>The vocabulary logits of the last position of <paramref name="hidden"/> (<c>[1, t, hidden]</c>), copied to a host array.
     /// Only callers that keep the logits past the step need this copy; <see cref="SampleLast"/> reads the device buffer in place.</summary>
     public static float[] LastLogits(IBackend backend, GenericTransformer model, Tensor hidden, int t)

@@ -92,15 +92,45 @@ internal sealed class Trellis2FlowCore : IDisposable
             throw new ArgumentException($"Projected features must be [1, {tokens}, {_config.ProjInChannels}]; got {proj?.Shape.ToString() ?? "null"}.", nameof(proj));
     }
 
-    /// <summary>Runs every block over <paramref name="h"/> and consumes it; <paramref name="proj"/> is the projection mode's per-token features.</summary>
-    internal Tensor RunBlocks(IBackend backend, Tensor h, Tensor sharedMod, Tensor cond, Tensor? proj, Trellis2RopeTable rope)
+    /// <summary>Runs every block over <paramref name="h"/> and consumes it; <paramref name="proj"/> is the projection mode's per-token features.
+    /// <paramref name="residuals"/> are token rows <c>[1, N, C]</c> added to the tokens before the block of their index (a point-conditioned flow's adapters; the count must match the flow's); the caller keeps them.</summary>
+    internal Tensor RunBlocks(IBackend backend, Tensor h, Tensor sharedMod, Tensor cond, Tensor? proj, Trellis2RopeTable rope, IReadOnlyList<Tensor>? residuals = null)
     {
-        Tensor x = h;
-        foreach (Trellis2FlowBlock block in _blocks)
+        // h is consumed from the call on, a refused call included.
+        try
         {
+            // The flow's point branch has exactly this many adapters, and each must fit the tokens: a short or misshapen list would otherwise run without a residual.
+            int expected = _config.PointConditioning?.ResidualBlocks ?? 0;
+            int given = residuals?.Count ?? 0;
+            if (given != expected)
+                throw new ArgumentException($"The flow takes {expected} residual(s) (one per point adapter); got {given}.", nameof(residuals));
+            for (int r = 0; r < given; r++)
+            {
+                if (!residuals![r].Shape.Equals(h.Shape))
+                    throw new ArgumentException($"Residual {r} is {residuals[r].Shape}; the tokens are {h.Shape}.", nameof(residuals));
+            }
+        }
+        catch
+        {
+            h.Dispose();
+            throw;
+        }
+
+        Tensor x = h;
+        for (int i = 0; i < _blocks.Length; i++)
+        {
+            Trellis2FlowBlock block = _blocks[i];
             Tensor next;
             try
             {
+                if (residuals is not null && i < residuals.Count)
+                {
+                    Tensor sum = new(x.Shape, DType.F32);
+                    backend.Add(sum, x, residuals[i]);
+                    x.Dispose();
+                    x = sum;
+                }
+
                 next = block.Forward(backend, x, sharedMod, cond, proj, rope);
             }
             catch

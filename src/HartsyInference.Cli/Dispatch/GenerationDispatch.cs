@@ -181,10 +181,24 @@ public static class GenerationDispatch
         File.WriteAllText(path, sb.ToString());
     }
 
+    /// <summary>The token limit the CLI sets on a text request, or null to leave it to the engine: the length of a forced reply, else the one the caller
+    /// chose with <c>--max-tokens</c>, else 256, except for a model that writes long replies by nature, which fills in its own. The seeded 256 of the
+    /// parameter table is not a choice.</summary>
+    internal static int? RequestedLimit(ParamState parameters, int forcedCount, bool returnsSvg)
+    {
+        if (forcedCount > 0)
+            return forcedCount;
+        if (parameters.WasChosen("max-tokens") && parameters.GetIntOrNull("max-tokens") is int chosen)
+            return chosen;
+        return returnsSvg ? null : 256;
+    }
+
     /// <summary>Turns a stream's failed end into the exception the one-shot path would have thrown, so the CLI reports it and exits non-zero:
     /// an error (a refusal included) as <see cref="InvalidOperationException"/> with the engine's message, a cancellation as <see cref="OperationCanceledException"/>.</summary>
-    internal static void ThrowIfFailed(StopReason stop, string? message)
+    internal static void ThrowIfFailed(StopReason stop, string? message, Exception? fault = null)
     {
+        // A reply the model wrote but the engine could not use keeps its type, so the caller can save the reply.
+        if (stop == StopReason.Error && fault is UnusableReplyException unusable) throw unusable;
         if (stop == StopReason.Error) throw new InvalidOperationException(string.IsNullOrEmpty(message) ? "Text generation failed." : message);
         if (stop == StopReason.Cancelled) throw new OperationCanceledException();
     }
@@ -201,7 +215,7 @@ public static class GenerationDispatch
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
         {
             foreach (string path in imagePaths.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                images.Add(LoadImage(path));
+                images.Add(LoadUprightImage(path));
         }
         IReadOnlyList<TextMessage>? conversation = null;
         IReadOnlyList<ToolDefinition>? conversationTools = null;
@@ -235,7 +249,6 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetInt("max-tokens", 256),
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
@@ -260,7 +273,14 @@ public static class GenerationDispatch
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
         };
+        // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.
+        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
+        int? requestedLimit = RequestedLimit(parameters, forced?.Count ?? 0, returnsSvg);
+        if (requestedLimit is int limit)
+            request = request with { MaxTokens = limit };
 
+        IReadOnlyList<string>? removed = null;
+        string? rawText = null;
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
         TextUsage? usage = null;
@@ -272,6 +292,8 @@ public static class GenerationDispatch
             // Scores ride the one-shot result, so a scored run takes this path even without --quiet.
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
+            removed = result.Removed;
+            rawText = result.RawText;
             stop = result.Stop;
             usage = result.Usage;
             if (scoresOut is not null)
@@ -308,9 +330,11 @@ public static class GenerationDispatch
                     case TextChunkKind.Result when chunk.Text is not null:
                         text.Clear();
                         text.Append(chunk.Text);
+                        removed = chunk.Removed;
+                        rawText = chunk.RawText;
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
-                        ThrowIfFailed(reason, chunk.Text);
+                        ThrowIfFailed(reason, chunk.Text, chunk.Fault);
                         stop = reason;
                         break;
                     case TextChunkKind.Usage when chunk.Usage is { } counted:
@@ -328,11 +352,16 @@ public static class GenerationDispatch
         {
             Kind = ArtifactKind.Text,
             Text = text.ToString(),
-            Extension = "txt",
+            // Only an image-to-SVG model's reply is saved as a .svg file, and only when it is one well-formed document.
+            Extension = returnsSvg && LLM.OutputParsing.SvgOutput.IsDocument(text.ToString()) ? "svg" : "txt",
             Streamed = !quiet,
+            // The reply as the model wrote it goes beside a cleaned one, as <name>.raw.txt.
+            Companions = rawText is null ? [] : [("raw.txt", new System.Text.UTF8Encoding(false).GetBytes(rawText))],
             SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
+        if (removed is { Count: > 0 })
+            artifact.Meta["svg_removed"] = string.Join("; ", removed);
         if (usage is { } u)
         {
             artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
@@ -519,7 +548,7 @@ public static class GenerationDispatch
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
     /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
-    private static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
+    internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
         return new MusicRequest
         {
@@ -534,6 +563,11 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             TopP = parameters.GetDoubleOrNull("top-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            Bpm = parameters.GetIntOrNull("bpm"),
+            KeyScale = parameters.GetStringOrNull("key"),
+            TimeSignature = parameters.GetStringOrNull("time-signature"),
+            VocalLanguage = parameters.GetStringOrNull("language"),
+            WholeSong = parameters.GetBool("whole-song", false),
             Yue2Cot = parameters.Get("cot"),
             Yue2Abc = parameters.Get("abc"),
             Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),
@@ -2089,6 +2123,19 @@ public static class GenerationDispatch
         if (mask.Width != image.Width || mask.Height != image.Height)
             throw new ArgumentException($"The mask is {mask.Width} x {mask.Height} but the image is {image.Width} x {image.Height}; they must match.");
         return image with { Alpha = Sam3dObjectsRequestMapper.AlphaFromMask(mask.Rgb, mask.Width, mask.Height) };
+    }
+
+    /// <summary>An image for a text request: a PNG is read with its alpha and EXIF orientation applied (the vision models' own loaders flatten and rotate
+    /// their input), anything else as <see cref="LoadImage"/> reads it.</summary>
+    private static ImageData LoadUprightImage(string promptPath)
+    {
+        string path = promptPath.Trim().Trim('"');
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Input image not found: {path}");
+        byte[] bytes = File.ReadAllBytes(path);
+        if (path.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) || JpegDecoder.IsJpeg(bytes))
+            return LoadImage(promptPath);
+        return ImageDataCodec.DecodeUprightWithAlpha(bytes);
     }
 
     /// <summary>Reads an image file (PNG or BMP) into the engine's RGB24 <see cref="ImageData"/> contract.</summary>

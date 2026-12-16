@@ -309,6 +309,15 @@ public sealed record TransformerConfig
     /// chunked or continued call by name.</summary>
     public bool Bidirectional { get; init; }
 
+    /// <summary>Times the whole layer stack runs per token with the same weights (Nanbeige4.3-3B's <c>num_loops</c>); 1 (default) is an ordinary decoder. Each visit has its own
+    /// key/value slot for every layer, so a cache holds <see cref="NumLayers"/> × <see cref="LoopCount"/> layers, and the stack's final norm runs after every visit unless
+    /// <see cref="SkipLoopFinalNorm"/>. A loop count above 1 is run only by <see cref="GenericTransformer.ForwardLooped"/>: every other entry point refuses it by name rather than
+    /// run the stack once.</summary>
+    public int LoopCount { get; init; } = 1;
+
+    /// <summary>With <see cref="LoopCount"/> above 1, apply the final norm only after the last visit (the checkpoint's <c>skip_loop_final_norm</c>); otherwise the normed output of each visit is the next visit's input.</summary>
+    public bool SkipLoopFinalNorm { get; init; }
+
     /// <summary>Whether the output (o_proj) and FFN (up/down/gate) projections carry a bias; <c>true</c> for the GPT-2/Falcon/BLOOM/MPT/StarCoder lineage, <c>false</c> for Llama/Qwen/Gemma. Loaded only when the bias tensors are present, so a stray <c>true</c> on a biasless model is harmless.</summary>
     public bool FfnBias { get; init; }
 

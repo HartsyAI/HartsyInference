@@ -67,12 +67,65 @@ public sealed class PngAlphaAndOrientationTests
     }
 
     [Fact]
-    public void Decode_RefusesAPaletteFileByName()
+    public void Decode_ReadsAnEightBitPaletteFile()
     {
-        byte[] png = Png(width: 1, height: 1, colorType: 3, pixels: [0]);
+        byte[] plte = [255, 0, 0, 0, 255, 0, 0, 0, 255];
+        byte[] png = PalettePng(width: 3, height: 1, bitDepth: 8, rows: [[2, 0, 1]], Chunk("PLTE", plte));
 
-        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => PngDecoder.Decode(png));
-        Assert.Contains("color type 3", ex.Message);
+        (byte[] rgb, int width, int height) = PngDecoder.Decode(png);
+
+        Assert.Equal([0, 0, 255, 255, 0, 0, 0, 255, 0], rgb);
+        Assert.Equal((3, 1), (width, height));
+        Assert.Null(PngDecoder.DecodeWithAlpha(png).Alpha);
+    }
+
+    [Theory]
+    [InlineData(1, new byte[] { 0b1010_0000 }, new int[] { 1, 0, 1 })]
+    [InlineData(2, new byte[] { 0b11_00_10_00 }, new int[] { 3, 0, 2 })]
+    [InlineData(4, new byte[] { 0x5A, 0xF0 }, new int[] { 5, 10, 15 })]
+    public void Decode_UnpacksTheSubByteIndicesOfAPaletteFile(int bitDepth, byte[] packed, int[] indices)
+    {
+        // A palette whose entry i is the grey level 10 * i, so the decoded red channel names the index it came from.
+        byte[] plte = new byte[16 * 3];
+        for (int i = 0; i < 16; i++)
+        {
+            plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = (byte)(10 * i);
+        }
+
+        byte[] png = PalettePng(width: 3, height: 1, bitDepth, rows: [packed], Chunk("PLTE", plte));
+
+        (byte[] rgb, _, _) = PngDecoder.Decode(png);
+
+        Assert.Equal(indices.Select(i => 10 * i).ToArray(), Reds(rgb));
+    }
+
+    [Fact]
+    public void DecodeWithAlpha_TakesAPaletteFilesAlphaFromItsTransparencyChunk()
+    {
+        byte[] plte = [1, 1, 1, 2, 2, 2, 3, 3, 3];
+        // Entries 0 and 1 have an alpha; entry 2 is past the chunk, so it is opaque.
+        byte[] png = PalettePng(width: 3, height: 1, bitDepth: 8, rows: [[0, 1, 2]], Chunk("PLTE", plte), Chunk("tRNS", [0, 128]));
+
+        DecodedPng decoded = PngDecoder.DecodeWithAlpha(png);
+
+        Assert.Equal([0, 128, 255], decoded.Alpha);
+    }
+
+    [Fact]
+    public void Decode_RefusesAPaletteFileWithNoPaletteOrAnIndexPastIt()
+    {
+        InvalidDataException none = Assert.Throws<InvalidDataException>(() => PngDecoder.Decode(PalettePng(1, 1, 8, [[0]])));
+        Assert.Contains("PLTE", none.Message);
+        byte[] plte = [1, 1, 1];
+        InvalidDataException past = Assert.Throws<InvalidDataException>(() => PngDecoder.Decode(PalettePng(1, 1, 8, [[1]], Chunk("PLTE", plte))));
+        Assert.Contains("palette index", past.Message);
+    }
+
+    [Fact]
+    public void Decode_RefusesASixteenBitPaletteFileByName()
+    {
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => PngDecoder.Decode(PalettePng(1, 1, 16, [[0, 0]])));
+        Assert.Contains("bit depth 16", ex.Message);
     }
 
     [Fact]
@@ -183,6 +236,40 @@ public sealed class PngAlphaAndOrientationTests
         using (ZLibStream zlib = new(compressed, CompressionLevel.Optimal, leaveOpen: true))
         {
             zlib.Write(filtered);
+        }
+
+        List<byte> png = [137, 80, 78, 71, 13, 10, 26, 10];
+        png.AddRange(Chunk("IHDR", ihdr));
+        foreach (byte[] chunk in extraChunks)
+        {
+            png.AddRange(chunk);
+        }
+
+        png.AddRange(Chunk("IDAT", compressed.ToArray()));
+        png.AddRange(Chunk("IEND", []));
+        return [.. png];
+    }
+
+    /// <summary>A palette PNG (color type 3) whose rows are already packed at <paramref name="bitDepth"/>, with filter 0.</summary>
+    private static byte[] PalettePng(int width, int height, int bitDepth, byte[][] rows, params byte[][] extraChunks)
+    {
+        List<byte> filtered = [];
+        foreach (byte[] row in rows)
+        {
+            filtered.Add(0);
+            filtered.AddRange(row);
+        }
+
+        byte[] ihdr = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0), width);
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4), height);
+        ihdr[8] = (byte)bitDepth;
+        ihdr[9] = 3;
+
+        using MemoryStream compressed = new();
+        using (ZLibStream zlib = new(compressed, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(filtered.ToArray());
         }
 
         List<byte> png = [137, 80, 78, 71, 13, 10, 26, 10];

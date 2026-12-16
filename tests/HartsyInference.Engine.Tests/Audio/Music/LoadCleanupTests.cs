@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Audio;
@@ -5,6 +6,8 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Audio.Music;
@@ -46,6 +49,44 @@ public sealed class LoadCleanupTests : IDisposable
         Assert.Contains(freed, part => part is CheckpointSource);
         File.Delete(path);
         Assert.False(File.Exists(path));
+    }
+
+    /// <summary>The file has a whole tiny language model but not the second tokenizer, so the load fails after that model was built.</summary>
+    [Fact]
+    public void AnAceMusicFlashFileWithoutItsSecondTokenizerFreesTheLanguageModelItBuilt()
+    {
+        const string prefix = "text_encoders.lm";
+        const int width = 8, positions = 64;
+        string[] specials = ["<|endoftext|>", "<|im_end|>", "</think>", .. Enumerable.Range(0, 32_768).Select(code => $"<|{code:D5}|>")];
+        Random random = new(1);
+        Dictionary<string, Tensor> weights = [];
+        TinyQwen35Weights.AddTrunk(weights, $"{prefix}.layers", $"{prefix}.norm.weight", width, 24, seed: 2);
+        weights[$"{prefix}.embed_tokens.weight"] = TinyQwen35Weights.Random(random, TinyTokenizerJson.Bytes + specials.Length, width);
+        weights[$"{prefix}.projection.weight"] = TinyQwen35Weights.Random(random, width, width);
+        weights[$"{prefix}.scale"] = TinyQwen35Weights.Random(random, width);
+        weights[$"{prefix}.decay"] = TinyQwen35Weights.Random(random, width);
+        weights[$"{prefix}.initial_state.weight"] = TinyQwen35Weights.Random(random, positions, width);
+        weights["model.diffusion_model.target_proj.weight"] = TinyQwen35Weights.Random(random, 1);
+        byte[] json = TinyTokenizerJson.Build(specials);
+        Tensor tokenizer = weights["text_encoders.ace_lm_tokenizer_json"] = new Tensor(new TensorShape(json.Length), DType.U8);
+        json.CopyTo(tokenizer.AsSpan<byte>());
+        string path = Path.Combine(_folder, "ace.safetensors");
+        SafeTensorsWriter.Save(path, weights);
+        foreach (Tensor tensor in weights.Values) tensor.Dispose();
+        using CpuBackend cpu = new();
+        List<IDisposable> freed = [];
+        LoadScope.Freed.Value = freed.Add;
+
+        InvalidDataException error = Assert.Throws<InvalidDataException>(() =>
+        {
+            using LoadScope scope = new();
+            AceFlashMusicModel.LoadComfy(path, cpu, scope);
+        });
+
+        Assert.Contains("ace_dit_tokenizer_json", error.Message);
+        Assert.Contains(freed, part => part is AceFlashLanguageModel);
+        Assert.IsType<CheckpointSource>(freed[^1]);
+        File.Delete(path);
     }
 
     [Fact]

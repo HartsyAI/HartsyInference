@@ -1,6 +1,7 @@
 using System.Globalization;
 using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Engine.Requests;
 using Spectre.Console;
 
 namespace HartsyInference.Cli.Commands;
@@ -68,6 +69,14 @@ public static class CommandRunner
         }
         catch (Exception ex)
         {
+            // A long reply the engine could not use is the one thing worth keeping from a failed run: it goes to disk before the reason is printed.
+            if (ex is UnusableReplyException unusable)
+            {
+                GeneratedArtifact reply = new() { Kind = ArtifactKind.Text, Text = unusable.RawText, Extension = "raw.txt", SlugHint = "unusable-reply" };
+                if (ArtifactWriter.Write(reply, outputDir, "unusable-reply", force: true) is { } kept)
+                    AnsiConsole.MarkupLine($"[#9aa4af]the model's reply, as written, is in[/] [{CliTheme.Accent}]{Markup.Escape(kept)}[/]");
+            }
+
             return CliErrors.Report(ex, modality);
         }
     }

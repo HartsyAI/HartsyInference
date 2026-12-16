@@ -119,22 +119,14 @@ public sealed class StageResidency
         {
             return stage();
         }
-        List<Tensor> held = [.. weights];
-        backend.PreloadWeights(held);
-        try
+        if (placement == StagePlacement.Resident)
         {
+            backend.PreloadWeights(weights);
             return stage();
         }
-        finally
-        {
-            if (placement == StagePlacement.Sequential)
-            {
-                // Weights are driver allocations, the caches and buffers a stage used sit in the pool: handing the pool back keeps this stage's peak
-                // from adding to the next stage's weights.
-                backend.FreeWeights(held);
-                backend.TrimMemoryPool();
-            }
-        }
+        // Weights are driver allocations, the caches and buffers a stage used sit in the pool: handing the pool back keeps this stage's peak
+        // from adding to the next stage's weights.
+        return WeightPlacement.Run(weights, backend.PreloadWeights, backend.FreeWeights, stage, backend.TrimMemoryPool);
     }
 
     /// <inheritdoc cref="Run{T}"/>
