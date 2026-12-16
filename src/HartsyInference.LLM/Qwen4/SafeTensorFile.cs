@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -7,15 +8,17 @@ namespace HartsyInference.LLM.Qwen4;
 /// BF16 and F32 to F32. Used by the phase 1 reference; the engine's loaders stay the production route.</summary>
 public sealed class SafeTensorFile : IDisposable, IRowTable
 {
-    private readonly FileStream _stream;
+    // A bare handle, not a FileStream: FileStream.SafeFileHandle flushes the stream's read buffer (a seek) on each access, which raced when
+    // threads read at once.
+    private readonly SafeFileHandle _handle;
     private readonly long _dataStart;
     private readonly Dictionary<string, Entry> _entries;
 
     private readonly record struct Entry(string Dtype, int[] Shape, long Begin, long End);
 
-    private SafeTensorFile(FileStream stream, long dataStart, Dictionary<string, Entry> entries)
+    private SafeTensorFile(SafeFileHandle handle, long dataStart, Dictionary<string, Entry> entries)
     {
-        _stream = stream;
+        _handle = handle;
         _dataStart = dataStart;
         _entries = entries;
     }
@@ -24,15 +27,15 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
 
     public static SafeTensorFile Open(string path)
     {
-        FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
+        SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess);
         try
         {
-            Span<byte> lenBytes = stackalloc byte[8];
-            fs.ReadExactly(lenBytes);
+            byte[] lenBytes = new byte[8];
+            ReadAt(handle, 0, lenBytes);
             long headerLen = BinaryPrimitives.ReadInt64LittleEndian(lenBytes);
             if (headerLen <= 0 || headerLen > 100_000_000) throw new InvalidDataException($"'{path}' has a bad header length.");
             byte[] header = new byte[headerLen];
-            fs.ReadExactly(header);
+            ReadAt(handle, 8, header);
             Dictionary<string, Entry> entries = new(StringComparer.Ordinal);
             using JsonDocument doc = JsonDocument.Parse(header);
             foreach (JsonProperty p in doc.RootElement.EnumerateObject())
@@ -43,11 +46,11 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
                 JsonElement off = p.Value.GetProperty("data_offsets");
                 entries[p.Name] = new Entry(dtype, shape, off[0].GetInt64(), off[1].GetInt64());
             }
-            return new SafeTensorFile(fs, 8 + headerLen, entries);
+            return new SafeTensorFile(handle, 8 + headerLen, entries);
         }
         catch
         {
-            fs.Dispose();
+            handle.Dispose();
             throw;
         }
     }
@@ -154,18 +157,20 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
     /// <summary>Every read is positioned on the file handle (no shared seek), so the two stages of a pipelined prefill may read at once.</summary>
     public bool ConcurrentReads => true;
 
-    /// <summary>Fills <paramref name="buffer"/> from <paramref name="offset"/> with positioned reads on the handle, leaving the stream's
-    /// position alone.</summary>
-    private void ReadAt(long offset, byte[] buffer)
+    private void ReadAt(long offset, byte[] buffer) => ReadAt(_handle, offset, buffer);
+
+    /// <summary>Fills <paramref name="buffer"/> from <paramref name="offset"/> with positioned reads on <paramref name="handle"/>, looping over
+    /// short reads; the handle has no shared position, so any number of threads may read at once.</summary>
+    private static void ReadAt(SafeFileHandle handle, long offset, byte[] buffer)
     {
         int done = 0;
         while (done < buffer.Length)
         {
-            int read = RandomAccess.Read(_stream.SafeFileHandle, buffer.AsSpan(done), offset + done);
+            int read = RandomAccess.Read(handle, buffer.AsSpan(done), offset + done);
             if (read == 0) throw new EndOfStreamException($"The file ends before byte {offset + buffer.Length}.");
             done += read;
         }
     }
 
-    public void Dispose() => _stream.Dispose();
+    public void Dispose() => _handle.Dispose();
 }
