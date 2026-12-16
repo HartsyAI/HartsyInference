@@ -162,7 +162,7 @@ public static class VoxelPointSelector
         }
 
         int[][] picked = new int[groups.Count][];
-        Parallel.For(0, groups.Count, new ParallelOptions { CancellationToken = cancellationToken }, g => picked[g] = SurfaceSampler.FarthestPointIndices(clouds[g], options.FpsPoints));
+        Parallel.For(0, groups.Count, new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = options.MaxDegreeOfParallelism }, g => picked[g] = SurfaceSampler.FarthestPointIndices(clouds[g], options.FpsPoints));
         List<int> chosen = [];
         for (int g = 0; g < groups.Count; g++)
         {

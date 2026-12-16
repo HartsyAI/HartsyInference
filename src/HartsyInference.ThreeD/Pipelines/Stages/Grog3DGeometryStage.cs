@@ -1,7 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Sparse;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ThreeD.Models.Grog3D;
 using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Sampling;
@@ -14,7 +13,7 @@ namespace HartsyInference.ThreeD.Pipelines.Stages;
 /// loop is <see cref="Trellis2ShapeFlowStage"/>'s: the flow is read from disk for the request and released afterwards, and the scene's conditioning is built from the opened file
 /// before the flow goes to the device.
 /// </summary>
-/// <remarks>The initial noise is the next draw of the scene's <see cref="TorchCompatibleNoise.Stream"/> (<c>torch.randn(N, C)</c> after the structure stage's draw).</remarks>
+/// <remarks>The initial noise is the scene's <see cref="Grog3DSceneNoise.Geometry"/> draw (<c>torch.randn(N, C)</c> after the structure draw), the same whether or not the structure stage ran.</remarks>
 public sealed class Grog3DGeometryStage
 {
     private readonly Func<CancellationToken, Trellis2FlowWeights> _open;
@@ -54,9 +53,9 @@ public sealed class Grog3DGeometryStage
     }
 
     /// <summary>The shape latent over <paramref name="coords"/> (<c>[N * 4]</c> batch, x, y, z on the 32³ lattice), in the shape decoder's units.</summary>
-    /// <param name="noise">The scene's noise stream, as the structure stage left it.</param>
+    /// <param name="noise">The scene's noise.</param>
     public SparseTensor Sample(
-        IBackend backend, Grog3DSceneInput scene, int[] coords, TorchCompatibleNoise.Stream noise, FlowSamplerParams parameters, Action<int>? onStep = null,
+        IBackend backend, Grog3DSceneInput scene, int[] coords, Grog3DSceneNoise noise, FlowSamplerParams parameters, Action<int>? onStep = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -76,7 +75,7 @@ public sealed class Grog3DGeometryStage
                 _label,
                 coords,
                 _resolution,
-                noise.Randn,
+                noise.Geometry,
                 parameters,
                 step =>
                 {

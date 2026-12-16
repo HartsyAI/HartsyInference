@@ -96,8 +96,16 @@ internal sealed class Grog3DFlowConditioning : IDisposable
         }
 
         Tensor state = new(new TensorShape(n, cells.Shape[1]), DType.F32);
-        backend.GatherRows(state, cells, rows);
-        return state;
+        try
+        {
+            backend.GatherRows(state, cells, rows);
+            return state;
+        }
+        catch
+        {
+            state.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()

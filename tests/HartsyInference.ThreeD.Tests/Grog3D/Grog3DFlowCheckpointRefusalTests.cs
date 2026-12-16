@@ -50,10 +50,10 @@ public sealed class Grog3DFlowCheckpointRefusalTests : IDisposable
 
     private static TorchTensorData Rope(long[] complexShape, float[] interleaved) => new(complexShape, interleaved, Complex: true);
 
-    private string Save(string name, IReadOnlyList<KeyValuePair<string, object>> root)
+    private string Save(string name, IReadOnlyList<KeyValuePair<string, object>> root, bool omitStorage = false)
     {
         string path = Path.Combine(_folder, name + ".pt");
-        TorchZipCheckpointWriter.Write(path, root);
+        TorchZipCheckpointWriter.Write(path, root, omitStorage);
         return path;
     }
 
@@ -136,6 +136,24 @@ public sealed class Grog3DFlowCheckpointRefusalTests : IDisposable
         string missing = MessageOf(() => Trellis2FlowWeights.LoadPickle(Save("missing", [.. entries.Where(e => e.Key != weight.Key)]), Dense, DType.F32));
         string wrong = MessageOf(() => Trellis2FlowWeights.LoadPickle(Save("misshapen", With(entries, weight.Key, data with { Shape = [data.Shape[1], data.Shape[0]] })), Dense, DType.F32));
         string extra = MessageOf(() => Trellis2FlowWeights.LoadPickle(Save("extra", [.. entries, new("blocks.9.mystery", data)]), Dense, DType.F32));
+
+        Assert.Contains(weight.Key, missing);
+        Assert.Contains(weight.Key, wrong);
+        Assert.Contains("blocks.9.mystery", extra);
+    }
+
+    [Fact]
+    public void AFileWithoutItsStorage_IsRefusedFromTheTable_ForTheNameAndShapeItNames()
+    {
+        // every data entry is missing: a reader that only found out while reading would name the storage, not the weight, so this holds only while the table is checked before any read
+        List<KeyValuePair<string, object>> entries = DenseEntries();
+        KeyValuePair<string, object> weight = entries.First(e => e.Key.EndsWith(".weight", StringComparison.Ordinal) && e.Value is TorchTensorData { Shape.Length: 2 });
+        TorchTensorData data = (TorchTensorData)weight.Value;
+
+        string missing = MessageOf(() => Trellis2FlowWeights.LoadPickle(Save("nostore-missing", [.. entries.Where(e => e.Key != weight.Key)], omitStorage: true), Dense, DType.F32));
+        string wrong = MessageOf(() => Trellis2FlowWeights.LoadPickle(
+            Save("nostore-misshapen", With(entries, weight.Key, data with { Shape = [data.Shape[1], data.Shape[0]] }), omitStorage: true), Dense, DType.F32));
+        string extra = MessageOf(() => Trellis2FlowWeights.LoadPickle(Save("nostore-extra", [.. entries, new("blocks.9.mystery", data)], omitStorage: true), Dense, DType.F32));
 
         Assert.Contains(weight.Key, missing);
         Assert.Contains(weight.Key, wrong);

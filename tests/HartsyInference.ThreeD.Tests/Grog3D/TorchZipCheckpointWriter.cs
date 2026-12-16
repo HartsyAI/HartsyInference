@@ -11,7 +11,8 @@ internal sealed record TorchTensorData(long[] Shape, float[] Values, bool Comple
 /// nested list of entries.</summary>
 internal static class TorchZipCheckpointWriter
 {
-    internal static void Write(string path, IReadOnlyList<KeyValuePair<string, object>> root)
+    /// <param name="omitStorage">Leave out every <c>archive/data/N</c> entry: the file has the tensor table and no data, so only a reader that checks the table first can refuse it for what it names.</param>
+    internal static void Write(string path, IReadOnlyList<KeyValuePair<string, object>> root, bool omitStorage = false)
     {
         List<TorchTensorData> storages = [];
         using MemoryStream pickle = new();
@@ -26,7 +27,7 @@ internal static class TorchZipCheckpointWriter
         using ZipArchive zip = new(file, ZipArchiveMode.Create);
         AddEntry(zip, "archive/data.pkl", pickle.ToArray());
         AddEntry(zip, "archive/version", "3\n"u8.ToArray());
-        for (int i = 0; i < storages.Count; i++)
+        for (int i = 0; i < storages.Count && !omitStorage; i++)
         {
             byte[] bytes = new byte[storages[i].Values.Length * sizeof(float)];
             Buffer.BlockCopy(storages[i].Values, 0, bytes, 0, bytes.Length);

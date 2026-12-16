@@ -27,9 +27,9 @@ public sealed class Grog3DFlowParityTests
 
     public Grog3DFlowParityTests(ITestOutputHelper output) => _output = output;
 
-    internal static Trellis2FlowConfig Config(bool dense, int inChannels, int outChannels) => new()
+    internal static Trellis2FlowConfig Config(bool dense, int inChannels, int outChannels, int resolution = Resolution) => new()
     {
-        Dense = dense, Resolution = Resolution, InChannels = inChannels, OutChannels = outChannels, ModelChannels = 64, CondChannels = 32, NumBlocks = 2, NumHeads = 2,
+        Dense = dense, Resolution = resolution, InChannels = inChannels, OutChannels = outChannels, ModelChannels = 64, CondChannels = 32, NumBlocks = 2, NumHeads = 2,
         MlpRatio = 2.0, PointConditioning = Conditioning,
     };
 

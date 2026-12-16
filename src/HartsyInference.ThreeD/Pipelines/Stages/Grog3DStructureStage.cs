@@ -1,6 +1,5 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ThreeD.Models.Grog3D;
 using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Sampling;
@@ -13,16 +12,18 @@ namespace HartsyInference.ThreeD.Pipelines.Stages;
 /// disk for the request and released afterwards; the scene's conditioning is computed before it goes to the device and does not depend on the step. The loop is
 /// <see cref="Trellis2StructureFlowRunner"/>'s, as for TRELLIS.2 and Pixal3D.
 /// </summary>
-/// <remarks>The initial noise is drawn from the scene's <see cref="TorchCompatibleNoise.Stream"/>, the engine's port of <c>torch.randn</c> after <c>torch.manual_seed</c>: the same seed gives
-/// upstream's noise, and the geometry stage continues the same stream.</remarks>
+/// <remarks>The initial noise is the scene's <see cref="Grog3DSceneNoise.Structure"/> draw, the engine's port of <c>torch.randn</c> after <c>torch.manual_seed</c>: the same seed gives
+/// upstream's noise, and asking again gives the same noise.</remarks>
 public sealed class Grog3DStructureStage : IDisposable
 {
     private readonly string _flowPath;
+    private readonly Trellis2FlowConfig _config;
     private readonly Trellis2StructureDecoder _decoder;
 
-    private Grog3DStructureStage(string flowPath, Trellis2StructureDecoder decoder)
+    private Grog3DStructureStage(string flowPath, Trellis2FlowConfig config, Trellis2StructureDecoder decoder)
     {
         _flowPath = flowPath;
+        _config = config;
         _decoder = decoder;
     }
 
@@ -33,17 +34,21 @@ public sealed class Grog3DStructureStage : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(decoderPath);
         if (!File.Exists(flowPath))
             throw new FileNotFoundException($"Grog3D structure flow not found: '{flowPath}'.", flowPath);
-        return new Grog3DStructureStage(flowPath, Trellis2StructureDecoder.Load(decoderPath));
+        return new Grog3DStructureStage(flowPath, Grog3DRelease.StructureFlow, Trellis2StructureDecoder.Load(decoderPath));
     }
 
+    /// <summary>A stage over a flow file of another architecture, which the tests run through the real decoder.</summary>
+    internal static Grog3DStructureStage Load(string flowPath, Trellis2FlowConfig config, string decoderPath) =>
+        new(flowPath, config, Trellis2StructureDecoder.Load(decoderPath));
+
     /// <summary>The occupied cells of the geometry lattice, <c>[N * 4]</c> as batch, x, y, z.</summary>
-    /// <param name="noise">The scene's noise stream, positioned at the start; the draw of this stage moves it on for the geometry stage.</param>
+    /// <param name="noise">The scene's noise.</param>
     /// <exception cref="HartsyInference.Core.Exceptions.HartsyInferenceException">The sampled structure is empty.</exception>
     public int[] Sample(
-        IBackend backend, Grog3DSceneInput scene, TorchCompatibleNoise.Stream noise, FlowSamplerParams parameters, Action<int>? onStep = null,
+        IBackend backend, Grog3DSceneInput scene, Grog3DSceneNoise noise, FlowSamplerParams parameters, Action<int>? onStep = null,
         CancellationToken cancellationToken = default)
     {
-        using Tensor latent = SampleLatent(backend, () => Trellis2FlowWeights.LoadPickle(_flowPath, Grog3DRelease.StructureFlow, cancellationToken: cancellationToken),
+        using Tensor latent = SampleLatent(backend, () => Trellis2FlowWeights.LoadPickle(_flowPath, _config, cancellationToken: cancellationToken),
             scene, noise, parameters, onStep, cancellationToken);
         return _decoder.Decode(backend, latent, Grog3DRelease.GeometryResolution);
     }
@@ -51,7 +56,7 @@ public sealed class Grog3DStructureStage : IDisposable
     /// <summary>The sampled latent of the structure flow opened by <paramref name="open"/>; the caller owns it. Separate from <see cref="Sample"/> so the loop can run on a flow of
     /// another size, which the tests do.</summary>
     internal static Tensor SampleLatent(
-        IBackend backend, Func<Trellis2FlowWeights> open, Grog3DSceneInput scene, TorchCompatibleNoise.Stream noise, FlowSamplerParams parameters, Action<int>? onStep,
+        IBackend backend, Func<Trellis2FlowWeights> open, Grog3DSceneInput scene, Grog3DSceneNoise noise, FlowSamplerParams parameters, Action<int>? onStep,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -68,7 +73,7 @@ public sealed class Grog3DStructureStage : IDisposable
                 return ((flow, x, tModel, conditional) =>
                     flow.Forward(backend, x, tModel, conditional ? conditioning.Context : conditioning.NullContext, null, conditioning.Residuals), conditioning);
             },
-            config => noise.Randn(Trellis2StructureFlowRunner.NoiseShape(config)),
+            config => noise.Structure(Trellis2StructureFlowRunner.NoiseShape(config)),
             parameters,
             step =>
             {

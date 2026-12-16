@@ -106,10 +106,9 @@ public sealed class Grog3DPointsParityTests
         Assert.All(packed.Lengths, length => Assert.True(length <= 3));
     }
 
-    [Fact]
-    public void ManyCrowdedVoxels_GiveTheSameSelectionOnEveryRun_AndTheTimeIsReported()
+    /// <summary>27 voxels of a 3^3 lattice, each holding 20000 points (above the 16384 cut), so the farthest-point sampling of every voxel runs.</summary>
+    private static (double[] Points, float[] Confidence) CrowdedScene()
     {
-        // 27 voxels of a 3^3 lattice, each holding 20000 points (above the 16384 cut): the farthest-point sampling of every voxel runs, in parallel
         Random random = new(5);
         int n = 27 * 20000;
         double[] points = new double[n * 3];
@@ -123,15 +122,38 @@ public sealed class Grog3DPointsParityTests
             confidence[i] = (float)(1 + random.NextDouble() * 9);
         }
 
-        PaddedCube cube = new(0, 0, 0, 1);
-        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
-        int[] first = VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection, seed: 3);
-        double seconds = clock.Elapsed.TotalSeconds;
-        int[] second = VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection, seed: 3);
+        return (points, confidence);
+    }
 
-        _output.WriteLine($"{n} points in 27 crowded voxels (release limits): {first.Length} kept in {seconds:F2} s on {Environment.ProcessorCount} threads");
-        Assert.Equal(first, second);
-        Assert.Equal(27 * Grog3DRelease.PointSelection.MaxPointsPerVoxel, first.Length);
+    [Fact]
+    public void ManyCrowdedVoxels_GiveTheSelectionOfOneThread_OnAllThreads_AndTheTimesAreReported()
+    {
+        (double[] points, float[] confidence) = CrowdedScene();
+        PaddedCube cube = new(0, 0, 0, 1);
+
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        int[] parallel = VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection, seed: 3);
+        double parallelSeconds = clock.Elapsed.TotalSeconds;
+        clock.Restart();
+        int[] single = VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection with { MaxDegreeOfParallelism = 1 }, seed: 3);
+        double singleSeconds = clock.Elapsed.TotalSeconds;
+
+        _output.WriteLine($"{confidence.Length} points in 27 crowded voxels (release limits): {parallel.Length} kept; {parallelSeconds:F2} s on {Environment.ProcessorCount} threads, {singleSeconds:F2} s on one");
+        Assert.Equal(single, parallel);
+        Assert.Equal(27 * Grog3DRelease.PointSelection.MaxPointsPerVoxel, parallel.Length);
+    }
+
+    [Fact]
+    public void ACancelledToken_StopsTheSelection_AndThePacker()
+    {
+        (double[] points, float[] confidence) = CrowdedScene();
+        PaddedCube cube = new(0, 0, 0, 1);
+        float[] rgb = new float[confidence.Length * 3];
+        using CancellationTokenSource cancelled = new();
+        cancelled.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() => VoxelPointSelector.Select(points, confidence, cube, 3, Grog3DRelease.PointSelection, seed: 3, cancellationToken: cancelled.Token));
+        Assert.Throws<OperationCanceledException>(() => Grog3DPointPacker.Pack(points, confidence, rgb, cube, 3, Grog3DRelease.PointSelection, seed: 3, cancellationToken: cancelled.Token));
     }
 
     [Fact]

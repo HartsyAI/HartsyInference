@@ -141,7 +141,7 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
         backend.FreeWeights(flow.EnumerateWeights());
     }
 
-    private static string PtxDir()
+    internal static string PtxDir()
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {

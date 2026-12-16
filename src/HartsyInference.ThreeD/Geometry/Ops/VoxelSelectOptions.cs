@@ -13,6 +13,9 @@ public sealed record VoxelSelectOptions
     /// <summary>A crowded voxel with more points than this is first thinned at random to this many, before the sampling.</summary>
     public required int FpsMaxGroup { get; init; }
 
+    /// <summary>Threads the farthest-point sampling of crowded voxels may use; -1 for as many as the machine has, 1 to run them one after the other. The result does not depend on it.</summary>
+    public int MaxDegreeOfParallelism { get; init; } = -1;
+
     /// <summary>Throws when the sampling could not produce <see cref="FpsPoints"/> candidates from a crowded voxel.</summary>
     public void Validate()
     {
