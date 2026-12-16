@@ -5,6 +5,7 @@ namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The prompt text of the ACE Music V1 Flash language model, byte for byte as upstream's <c>lm/contract.py</c> writes it: the model continues this text, so a
 /// changed space changes the song.</summary>
+/// <remarks>Ported from github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 public static partial class AceFlashPrompt
 {
     /// <summary>The description and the lyrics with their headings are cut at this many characters, as in training.</summary>

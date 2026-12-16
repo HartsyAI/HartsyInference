@@ -140,6 +140,8 @@ for name, options, replies in (
     ("duration given", {"duration": 12.5}, [good, "keyscale: C major\nlanguage: en\n</think>", music]),
     ("all given", {"duration": 60.0, "bpm": 100, "keyscale": "D minor", "timesignature": "3", "language": "no"},
      ["caption: A song\nduration: 61\n</think>", "keyscale: C major\n</think>", "language: en\n</think>", "</think>", "</think>", music]),
+    ("a sharp key", {"keyscale": "F# minor"}, [good, "language: en\n</think>", music]),
+    ("a plan without an end", {}, ["x" * 1500, good, music]),
     ("broken plans", {}, ["no plan<|im_end|>", "<think>\ncaption: a: b\n</think>", good, music]),
     ("budget", {"duration": 0.2}, [good, "</think>", [FIRST + i for i in range(40)]]),
     ("stuck once", {}, [good, stuck, music]),

@@ -1,10 +1,12 @@
+using System.Text.RegularExpressions;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>Drives the stages of the ACE Music V1 Flash language model as upstream's <c>lm/stages.py</c> does: the plan, held to the fields the request gives, and then the music
 /// tokens, started again when the model gets stuck on one of them.</summary>
-public sealed class AceFlashSongWriter
+/// <remarks>Ported from <c>acemusic/lm/stages.py</c> and the request rules of <c>acemusic/options.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
+public sealed partial class AceFlashSongWriter
 {
     /// <summary>The longest song the model writes, in seconds.</summary>
     public const double MaxSeconds = 600;
@@ -17,6 +19,8 @@ public sealed class AceFlashSongWriter
 
     /// <summary>Tokens the model can read and write in one go.</summary>
     public const int MaxContext = 24_576;
+
+    private const int MaxBpm = 300;
 
     private const int PlanTokens = 1024, PlanAttempts = 5, RepeatLimit = 16, RepeatLimitUnpenalized = 10 * TokensPerSecond, RepeatRecoveries = 3;
     private const long PlanSeedStride = 1_000_003;
@@ -38,11 +42,12 @@ public sealed class AceFlashSongWriter
         ArgumentNullException.ThrowIfNull(request);
         Dictionary<string, string> given = Given(request);
         int budget = (int)Math.Floor((request.Duration ?? MaxSeconds) * TokensPerSecond);
-        string chat = AceFlashPrompt.Chat(request.Caption, request.Lyrics);
-        if (AceFlashPrompt.IsCut(request.Caption, request.Lyrics))
+        string? lyrics = request.Lyrics?.Trim();
+        if (AceFlashPrompt.IsCut(request.Caption, lyrics))
         {
-            Logs.Warning($"ACE Music V1 Flash reads {AceFlashPrompt.MaxUserCharacters} characters of description and lyrics; the rest of the lyrics is left out.");
+            throw new ArgumentException($"The description and the lyrics must fit {AceFlashPrompt.MaxUserCharacters} characters together, headings included.", nameof(request));
         }
+        string chat = AceFlashPrompt.Chat(request.Caption, lyrics);
         (AceFlashPlan plan, double duration) = WritePlan(request, chat, given, progress, cancel);
         int[] codes = WriteMusic(request, _model.Encode($"{chat}{plan.Text}\n\n"), budget, progress, cancel);
         return new AceFlashSong(plan, duration, codes);
@@ -131,12 +136,17 @@ public sealed class AceFlashSongWriter
         Dictionary<string, string> given = [];
         if (request.Bpm is { } bpm)
         {
-            if (bpm is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(request), bpm, "The tempo must be in [1, 1000] beats per minute.");
+            if (bpm is < 1 or > MaxBpm) throw new ArgumentOutOfRangeException(nameof(request), bpm, $"The tempo must be in [1, {MaxBpm}] beats per minute.");
             given["bpm"] = bpm.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         AddText("keyscale", request.KeyScale);
         AddText("timesignature", request.TimeSignature);
-        if (!string.IsNullOrWhiteSpace(request.Language)) given["language"] = AceFlashPlan.FormatLanguage(OneLine("language", request.Language));
+        if (!string.IsNullOrWhiteSpace(request.Language))
+        {
+            string code = request.Language.Trim().ToLowerInvariant();
+            if (!LanguageCode().IsMatch(code)) throw new ArgumentException($"The language '{request.Language}' is not a code of two or three letters, such as en.", nameof(request));
+            given["language"] = AceFlashPlan.FormatLanguage(code);
+        }
         if (request.Duration is { } duration)
         {
             if (!double.IsFinite(duration) || duration * TokensPerSecond < 2 || duration > MaxSeconds)
@@ -149,13 +159,17 @@ public sealed class AceFlashSongWriter
 
         void AddText(string key, string? value)
         {
-            if (!string.IsNullOrWhiteSpace(value)) given[key] = OneLine(key, value);
-        }
-
-        static string OneLine(string key, string value)
-        {
+            if (string.IsNullOrWhiteSpace(value)) return;
             string text = value.Trim();
-            return text.AsSpan().ContainsAny("\r\n:#<>") ? throw new ArgumentException($"The {key} '{text}' is not a value the plan can hold.", nameof(request)) : text;
+            if (ModelMarker().IsMatch(text) || !AceFlashPlan.Holds(key, text)) throw new ArgumentException($"The {key} '{text}' is not a value the plan can hold.", nameof(request));
+            given[key] = text;
         }
     }
+
+    /// <summary>What would end the line or the plan, or stand for one of the model's own tokens.</summary>
+    [GeneratedRegex(@"[\r\n]|</?think>|<\|[^|]*\|>", RegexOptions.CultureInvariant)]
+    private static partial Regex ModelMarker();
+
+    [GeneratedRegex(@"\A[a-z]{2,3}\z", RegexOptions.CultureInvariant)]
+    private static partial Regex LanguageCode();
 }
