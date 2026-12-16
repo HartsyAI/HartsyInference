@@ -2,14 +2,20 @@
 
 Usage: python -I dump_ace_flash_stages.py <ACE-Music-V1-Flash checkout> <folder holding loguru.py, or - when loguru is installed> <output file>
 Reference: github.com/ACE-Music/ACE-Music-V1-Flash @ 009c3c6b22ec88ce1309a5f461a0ed292bb120a1. CPU only, no weights: the stage runs use a tokenizer of one id
-per character and a model that replays a script. Output goes to tests/HartsyInference.Audio.Tests/Fixtures/AceFlash/stages.json (committed).
+per character and a model that replays a script. The sampling cuts are the MLX backend's ``truncate``, run on NumPy: it is the rule of vLLM, which the official
+app uses on CUDA. The PyTorch fallback's function of the same name measures top-p on the whole distribution instead. Output goes to
+tests/HartsyInference.Audio.Tests/Fixtures/AceFlash/stages.json (committed).
 """
+import ast
 import json
 import sys
+import types
+from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
 if sys.argv[2] != "-":
     sys.path.insert(0, sys.argv[2])
+import numpy as np
 import torch
 import yaml
 
@@ -73,14 +79,37 @@ for text in (base, "<think>\ncaption: A song\n</think>", "<think>\nbpm: 90\nlang
     for given in ({}, {"bpm": "90"}, {"bpm": "91"}, {"duration": "60"}, {"keyscale": "C major", "language": "'no'"}, {"timesignature": "4"}, {"duration": "120", "timesignature": "'4'"}):
         given_cases.append(dict(text=text, given=given, forced=stages.given_plan_prefix(text, given)))
 
+
+def mlx_truncate():
+    """``truncate`` of acemusic/backend/mlx/sampled_round.py with NumPy in the place of mlx.core."""
+    tree = ast.parse((Path(sys.argv[1]) / "acemusic/backend/mlx/sampled_round.py").read_text(encoding="utf-8"))
+    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "truncate"]
+    library = types.ModuleType("mlx_dspark.sampling")
+    library._topk_values = lambda probs, k: None  # asks for the full sort
+    sys.modules.update({"mlx_dspark": types.ModuleType("mlx_dspark"), "mlx_dspark.sampling": library})
+    scope = {"mx": np}
+    exec(compile(ast.Module(body, []), "sampled_round.py", "exec"), scope)
+    return lambda probs, **cut: torch.from_numpy(np.asarray(scope["truncate"](probs.double().numpy(), **cut)))
+
+
+truncate = mlx_truncate()
 cuts = []
+
+
+def cut(logits, history, top_k, top_p, penalty, window, temperature):
+    shaped = rules.penalize(logits, history, penalty, window) / temperature
+    probs = truncate(torch.softmax(shaped, dim=-1), top_p=top_p, top_k=top_k)
+    cuts.append(dict(top_k=top_k, top_p=top_p, penalty=penalty, window=window, temperature=temperature, logits=logits.tolist(), history=history, probs=probs.tolist()))
+
+
 generator = torch.Generator().manual_seed(3)
 for top_k, top_p, penalty, window, temperature in ((30, 0.9, 1.0, 0, 1.0), (100, 0.95, 1.2, 50, 1.0), (5, 0.5, 1.2, 3, 0.7), (4, 0.05, 1.0, 0, 1.0)):
-    logits = torch.randn(160, generator=generator) * 2.5
-    history = torch.randint(0, 160, (70,), generator=generator).tolist()
-    shaped = rules.penalize(logits, history, penalty, window) / temperature
-    probs = rules.truncate(torch.softmax(shaped, dim=-1), top_p=top_p, top_k=top_k)
-    cuts.append(dict(top_k=top_k, top_p=top_p, penalty=penalty, window=window, temperature=temperature, logits=logits.tolist(), history=history, probs=probs.tolist()))
+    cut(torch.randn(160, generator=generator) * 2.5, torch.randint(0, 160, (70,), generator=generator).tolist(), top_k, top_p, penalty, window, temperature)
+# Flat: the kept top-k holds far less than top_p of the whole distribution. Then ties at the edge of the nucleus and of the top-k.
+cut(torch.randn(160, generator=generator) * 0.3, [], 20, 0.8, 1.0, 0, 1.0)
+tied = torch.tensor([2.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, -5.0])
+cut(tied, [], 6, 0.8, 1.0, 0, 1.0)
+cut(tied, [], 6, 0.999, 1.0, 0, 1.0)
 
 
 class Characters:

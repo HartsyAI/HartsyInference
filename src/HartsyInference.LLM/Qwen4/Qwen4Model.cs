@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
@@ -71,6 +72,18 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The rotary tables of the running step, one pair per backend (<see cref="RopeTables"/>). Per model, so one forward runs at a
     /// time; the text service runs one sequence per loaded model under its slot lock.</summary>
     private readonly List<(IBackend Backend, Tensor Cos, Tensor Sin)> _stepRope = [];
+
+    /// <summary>A pipelined pass's n-gram table rows read ahead (<see cref="AdvancePipelined"/>): layer <c>Layer</c>'s embeddings of the rows
+    /// from <c>Start</c>, which <see cref="RunLayers"/> takes instead of reading them.</summary>
+    private sealed record PleGiven(int Layer, int Start, float[] Rows);
+
+    private volatile PleGiven? _pleGiven;
+    private long _pleReadAheadsStarted, _pleReadAheadsSettled;
+
+    /// <summary>Pipelined n-gram table reads started a pass ahead and finished, and whether rows read ahead are still held; tests check that a
+    /// call, however it ends, leaves none running or held.</summary>
+    internal (long Started, long Settled, bool Held) PleReadAheads =>
+        (Interlocked.Read(ref _pleReadAheadsStarted), Interlocked.Read(ref _pleReadAheadsSettled), _pleGiven is not null);
 
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
@@ -816,14 +829,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
         int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
+        // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
+        int? pipeline = imageRows is null && positions is null && streams is null && st.PositionDelta == 0 ? PipelineBoundary() : null;
+        // On a split the partition is a function of the call's length and the placement alone: whether the pipeline runs (or the profiler
+        // serializes the passes) never changes the rows a pass holds. An out-of-memory retry halves from there.
+        if (!HostSelection && MaxPassRows == int.MaxValue && SplitPasses) rows = Math.Min(rows, PipelinePassRows(ids.Length));
         if (ids.Length <= rows) return AdvancePassRetrying(st, ids, streams, imageTokenId, imageRows, positions);
 
         // Even passes of at most `rows` rows: each carries the state of the rows before it (on the CPU the one-pass result to the bit). An image
         // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
-        // The pipelined passes are text passes: they embed without feature rows and rotate at the row index.
-        if (imageRows is null && positions is null && streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary)
-            return AdvancePipelined(st, ids, size, boundary, cancel);
+        if (pipeline is int boundary) return AdvancePipelined(st, ids, size, boundary, cancel);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -868,6 +884,25 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             ? boundary : null;
     }
 
+    /// <summary>True when the device route cuts a call into <see cref="PipelinePassRows"/> passes: <c>numerics.qwen4SplitPasses</c> is on and
+    /// the layers sit on exactly two stages, one run each (the placement the pipeline serves), whether or not the pipeline itself runs.</summary>
+    private bool SplitPasses
+    {
+        get
+        {
+            if (!HartsyInference.Core.Configuration.EngineKnobs.Qwen4SplitPasses.Value) return false;
+            int changes = 0;
+            for (int i = 1; i < _layerBackends.Length; i++)
+                if (!ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) changes++;
+            return changes == 1 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]);
+        }
+    }
+
+    /// <summary>Rows of one pass of a <paramref name="rows"/>-row call on a split (<see cref="SplitPasses"/>): smaller passes than
+    /// <see cref="DevicePassRows"/>, so the second stage starts sooner and the stages overlap longer. Below 1,024 rows the call stays one
+    /// pass.</summary>
+    internal static int PipelinePassRows(int rows) => rows < 1024 ? DevicePassRows : rows <= 4096 ? 512 : 1024;
+
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
     internal long PipelinedPasses { get; private set; }
 
@@ -904,9 +939,21 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         float[] hidden = new float[checked(ids.Length * _d)];
         IBackend head = _layerBackends[0], tail = _layerBackends[^1];
-        // Text rows at their row index, as AdvancePass sets it for a text pass.
+        // Text rows at their row index, as AdvancePass sets it for a text pass; no pass of it is a prepared decode step.
         _ropeDelta = 0;
+        _selectionStepWritten.Clear();
         Task? second = null;
+        // Wall time each stage works and the first stage waits for the second, for the log line after the passes.
+        long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = Stopwatch.GetTimestamp();
+        // The first stage's first n-gram layer, whose table rows are read a pass ahead; -1 when the stage has none.
+        // Only the device rows route takes the rows read ahead; with it off the layer reads its own, so none are read ahead.
+        int pleLayer = -1;
+        if (HartsyInference.Core.Configuration.EngineKnobs.Qwen4DeviceNgramRows.Value)
+        {
+            foreach (int layer in _ple.Keys)
+                if (layer < boundary && (pleLayer < 0 || layer < pleLayer)) pleLayer = layer;
+        }
+        Task<float[]>? ahead = null;
         StateMark? mark = RetryMark(st, ids.Length, null);
         int markAt = 0;
         try
@@ -932,6 +979,33 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 st.Ids.AddRange(part);
                 int[] all = st.Ids.ToArray();
                 float[] handoff;
+                long firstBegan = Stopwatch.GetTimestamp();
+                if (pleLayer >= 0)
+                {
+                    // The first stage's n-gram rows depend on the ids alone: this pass takes the rows read while the last pass ran, and the
+                    // next pass's are read while this one runs on the device. The reads stay one at a time.
+                    float[] rows = ahead is null ? _ple[pleLayer].Embeddings(all, start, count) : ahead.GetAwaiter().GetResult();
+                    ahead = null;
+                    _pleGiven = new PleGiven(pleLayer, start, rows);
+                    if (at + count < ids.Length)
+                    {
+                        int nextCount = Math.Min(size, ids.Length - at - count), nextStart = start + count;
+                        int[] nextAll = [.. all, .. ids.AsSpan(at + count, nextCount)];
+                        Qwen4PleLayer layerAhead = _ple[pleLayer];
+                        Interlocked.Increment(ref _pleReadAheadsStarted);
+                        ahead = Task.Run(() =>
+                        {
+                            try
+                            {
+                                return layerAhead.Embeddings(nextAll, nextStart, nextCount);
+                            }
+                            finally
+                            {
+                                Interlocked.Increment(ref _pleReadAheadsSettled);
+                            }
+                        });
+                    }
+                }
                 try
                 {
                     Tensor x;
@@ -941,12 +1015,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 }
                 finally
                 {
+                    _pleGiven = null;
                     ReleaseRopeTables(head);
                 }
                 // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
+                long waitBegan = Stopwatch.GetTimestamp();
+                firstTicks += waitBegan - firstBegan;
                 second?.GetAwaiter().GetResult();
+                waitTicks += Stopwatch.GetTimestamp() - waitBegan;
                 second = Task.Run(() =>
                 {
+                    long secondBegan = Stopwatch.GetTimestamp();
                     // A cancelled call stops here too; the state is faulted either way, so the stage need not finish the pass.
                     cancel.ThrowIfCancellationRequested();
                     PassHookForTest?.Invoke(pass, 1);
@@ -963,16 +1042,23 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     finally
                     {
                         ReleaseRopeTables(tail);
+                        Interlocked.Add(ref secondTicks, Stopwatch.GetTimestamp() - secondBegan);
                     }
                 });
                 PipelinedPasses++;
             }
             second?.GetAwaiter().GetResult();
+            double ms = 1000.0 / Stopwatch.Frequency;
+            Logs.Debug($"Qwen4 pipelined prefill: {ids.Length} rows in passes of {size}, {(Stopwatch.GetTimestamp() - began) * ms:F0} ms; "
+                + $"stage 1 worked {firstTicks * ms:F0} ms and waited {waitTicks * ms:F0} ms for stage 2, "
+                + $"stage 2 worked {Interlocked.Read(ref secondTicks) * ms:F0} ms.");
             return hidden;
         }
         catch (OutOfVramException ex) when (mark is not null)
         {
             try { second?.Wait(); } catch (AggregateException) { }
+            try { ahead?.Wait(); } catch (AggregateException) { }
+            _pleGiven = null;
             st.Faulted = true;
             if (!RollBackAfterOutOfMemory(st, mark)) throw;
             RetriedPasses++;
@@ -992,8 +1078,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         catch
         {
-            // Let a running second stage finish before the state is given up; the sequence cannot be continued either way.
+            // Let a running second stage (and a read ahead) finish before the state is given up; the sequence cannot be continued either way.
             try { second?.Wait(); } catch (AggregateException) { }
+            try { ahead?.Wait(); } catch (AggregateException) { }
             st.Faulted = true;
             throw;
         }
@@ -1158,6 +1245,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int T = ids.Length, start = st.Length;
         AdvancePasses++;
         _ropeDelta = 0;
+        _selectionStepWritten.Clear();
         // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
         bool textAfterImage = positions is null && st.PositionDelta != 0;
         // After an image the text positions run behind the row index, so they are spelled out on all three axes.
@@ -1168,8 +1256,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             // The step graph and the device position place the row at st.Length and rotate it at st.Length plus the image's offset.
             if (deviceStep)
             {
+                long started = Stopwatch.GetTimestamp();
                 PrepareDecodeStep(st);
-                if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+                long prepared = Stopwatch.GetTimestamp();
+                if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0], started, prepared - started);
             }
             if (textAfterImage) StepGraphStats.PositionOffsetSteps++;
             StepGraphStats.EagerSteps++;
@@ -1216,6 +1306,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int to = -1, bool pleDone = false)
     {
         if (to < 0) to = _cfg.NumLayers;
+        // Under the profiler, each stage's run of layers is one more scope (qwen4.stage0, qwen4.stage1, ...), so a split reads per stage.
+        StageProfiler.Scope stageScope = default;
         try
         {
             for (int i = from; i < to; i++)
@@ -1223,6 +1315,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 LayerHookForTest?.Invoke(i, T);
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
+                if (StageProfiler.Enabled && (i == from || boundary))
+                {
+                    stageScope.Dispose();
+                    stageScope = StageProfiler.Begin(be, StageName, "stage" + StageIndexOf(i));
+                }
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
                 if (ple is not null && _ngramDeviceStep)
                 {
@@ -1237,7 +1334,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     CatchUpNgramHost(st, i);
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     if (boundary) x = MoveStream(x, T);
-                    float[] emb = ple.Embeddings(all, start, T, be);
+                    float[] emb = _pleGiven is { } given && given.Layer == i && given.Start == start && given.Rows.Length == T * ple.EmbedDim
+                        ? given.Rows : ple.Embeddings(all, start, T, be);
                     x = ple.ForwardRows(be, x, emb, T, start, st.Layers[i].PleGated!, _pleRows[i]);
                 }
                 else if (ple is not null)
@@ -1282,6 +1380,19 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             x.Dispose();
             throw;
         }
+        finally
+        {
+            stageScope.Dispose();
+        }
+    }
+
+    /// <summary>The placement stage layer <paramref name="layer"/> runs on: how many times the backend changes before it.</summary>
+    private int StageIndexOf(int layer)
+    {
+        int stage = 0;
+        for (int i = 1; i <= layer; i++)
+            if (!ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) stage++;
+        return stage;
     }
 
     /// <summary>Axis-major positions of <paramref name="count"/> text rows from <paramref name="first"/>: the same index on all three axes.</summary>
