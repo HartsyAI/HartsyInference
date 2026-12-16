@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.480
 
-- FLUX.3 Klein (distilled and Base; FLUX Kommunity License: non-commercial, with limited commercial use of outputs) runs text-to-image and edits with up to ten reference images through `hartsy image -m flux3` / `-m flux3-klein-base`, in int8 and BF16, on an RTX 3060 and an RTX 4090; `--prompt-upsampler default` first rewrites a short prompt with BFL's caption model (`hartsy pull flux3-klein-upsampler`). An edit with one reference on a GPU keeps its reference, and a held pipeline keeps its activations when an idle one is released.
+- FLUX.3 Klein (distilled and Base; FLUX Kommunity License: non-commercial, with limited commercial use of outputs) runs text-to-image and edits with reference images (one and two were run; the upsampler reads up to ten) through `hartsy image -m flux3` / `-m flux3-klein-base`, in int8 and BF16, on an RTX 3060 and an RTX 4090; `--prompt-upsampler default` first rewrites a short prompt with BFL's caption model (`hartsy pull flux3-klein-upsampler`). An edit with one reference on a GPU keeps its reference, and a held pipeline keeps its activations when an idle one is released.
 
 ## alpha.479
 

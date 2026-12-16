@@ -92,7 +92,7 @@ picture 119 s. The card peaked at 9.1 GB in use while the caption was written, f
 image model loaded, and peaked at 9.4 GB in the image model. Not run: `native`, `q8_0`, `q5_k`, and a comparison with BFL's Python on the same
 weights.
 
-After the merge of main (its new DeltaNet kernels), the caption for the same request and seed changed from the first sentence on, which is 1,615 characters against 1,695. With `numerics.ssmDeltaV2`, `numerics.ssmDeltaWarprow` and `numerics.ssmScanStaged` set to false, the caption and the picture are bit-identical to the run before the merge, so the change comes from those kernels and not from the upsampler.
+After main commit 75217349b (#1787, 2026-12-11, the staged Gated DeltaNet scan, `numerics.ssmScanStaged`), the caption for the same request and seed changed from the first sentence on: 1,615 characters against 1,695. With `numerics.ssmDeltaV2`, `numerics.ssmDeltaWarprow` and `numerics.ssmScanStaged` all set to false, the caption and the picture are bit-identical to the run before that commit. Only `ssmScanStaged` is new in that commit; the other two switches predate it, and setting `ssmScanStaged` false on its own was not tested.
 
 ### Other FLUX 3 open weights
 

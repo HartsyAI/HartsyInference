@@ -475,6 +475,9 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>Test seam: runs before a held pipeline's activations are copied to the host; an exception here stands for a failed copy.</summary>
+    internal Action? ActivationCopyFailureForTests { get; set; }
+
     /// <summary>As <see cref="GenerateWithVramCleanup"/>, for work that needs the card to itself: the cached image and video pipelines no request
     /// holds are disposed first, and a later request builds them again. A pipeline a request still holds keeps its weights on the device, and its
     /// activations are copied to the host, so a sweep inside <paramref name="generate"/> cannot lose them.</summary>
@@ -485,15 +488,20 @@ public sealed class InferenceEngine : IInferenceEngine
         return GenerateWithVramCleanup(() =>
         {
             EvictedPipelines idle;
+            // One lock section for the check, the copy and the removal, so no lease can be taken in between. A held pipeline's device-only activations
+            // reach the host before any idle pipeline is released (disposing one can sweep the device; a Z-Image pipeline's does). If the copy throws,
+            // nothing has been removed and every pipeline stays cached.
             lock (_pipelineCacheLock)
             {
+                bool anyHeld = _recipePipelines.Keys.Any(IsLeasedUnderLock) || _videoRecipePipelines.Keys.Any(IsLeasedUnderLock);
+                if (anyHeld)
+                {
+                    ActivationCopyFailureForTests?.Invoke();
+                    _backend?.OffloadActivations(long.MaxValue);
+                }
                 idle = RemoveVictims([.. _recipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))],
                     [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
             }
-            // Before any idle pipeline is released: disposing one can sweep the device's activations (a Z-Image pipeline's does), and a held
-            // pipeline's device-only activations must be on the host by then. Only when a pipeline is still held.
-            if (HasCachedPipelines())
-                _backend?.OffloadActivations(long.MaxValue);
             ReleaseEvicted(idle);
             turn.Dispose();
             return generate();
