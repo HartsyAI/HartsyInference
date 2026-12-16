@@ -215,6 +215,18 @@ public sealed unsafe class RecordingFilterTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-50.0)]
+    [InlineData(0.5)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void NotchFrequencies_RefuseABaseThatIsNotFiniteOrBelowOneHertz(double bad)
+    {
+        Assert.Throws<ArgumentException>(() => RecordingFilter.NotchFrequencies([50.0, bad], 100.0));
+        Assert.Equal([50.0, 100.0], RecordingFilter.NotchFrequencies([50.0], 128.0));
+    }
+
     [Fact]
     public void Process_RefusesWhatIsTooBigBeforeAnyWork_AndStopsWhenCancelled()
     {
