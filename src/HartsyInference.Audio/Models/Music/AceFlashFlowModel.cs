@@ -45,6 +45,7 @@ public sealed class AceFlashFlowModel : IDisposable
         _maskEmbedding = Get("embeddings.mask_embed.weight");
         _nullVocal = Get("vocal_ref_encoder.null_token");
         foreach (string name in (string[])[.. StepWeights, .. SongWeights]) Get(name);
+        Tensor projectIn = Plain(Get("proj_in.weight")), projectOut = Plain(Get("proj_out.weight"));
         Dictionary<string, Tensor> trunk = Under(weights, "layers.", "flow.layers.");
         trunk["flow.norm.weight"] = Get("final_norm.weight");
         Qwen35HfConfig config = Qwen35HfConfig.FromWeights(trunk, "flow");
@@ -56,10 +57,9 @@ public sealed class AceFlashFlowModel : IDisposable
         }
         _trunk = Qwen35Model.FromHuggingFace(trunk, config, 1, "flow", lmHeadKey: null);
         // The input projection reads [latent, silence, mask, mark]; only the latent changes from step to step, so it is two projections here.
-        _targetIn = Columns(Get("proj_in.weight"), 0, Hidden);
-        _fixedIn = Columns(Get("proj_in.weight"), Hidden, 3 * Hidden);
+        _targetIn = Columns(projectIn, 0, Hidden);
+        _fixedIn = Columns(projectIn, Hidden, 3 * Hidden);
         // The release keeps the output projection as the transposed convolution it was trained as, the ComfyUI file as a matrix that is already turned.
-        Tensor projectOut = Get("proj_out.weight");
         _projectOut = projectOut.Shape.Rank == 3 ? Transposed(projectOut) : Columns(projectOut, 0, Hidden);
     }
 
@@ -123,24 +123,34 @@ public sealed class AceFlashFlowModel : IDisposable
         int promptRows = (int)prompt.Shape[1], lyricRows = (int)lyrics.Shape[1], audioStart = promptRows + lyricRows + 2;
 
         using Tensor silence = Rows(_silence, rows, i => i % (int)_silence.Shape[1]);
-        Tensor fixedPart = new(new TensorShape(1, rows, hidden), DType.F32);
-        using (Tensor source = Project(backend, silence, "src_proj"), mask = Rows(_maskEmbedding, rows, i => i < frames ? 1 : 0),
-            marks = Rows(_timeMarks, rows, i => i % MarkEvery == 0 ? Math.Min(i / MarkEvery + 1, (int)_timeMarks.Shape[0] - 1) : 0),
-            joined = new(new TensorShape(1, rows, 3 * hidden), DType.F32), projected = new(new TensorShape(1, rows, hidden), DType.F32),
-            tokens = Rows(_musicEmbedding, rows, i => codes[Math.Min(i, frames - 1)]), music = new(new TensorShape(1, rows, hidden), DType.F32))
+        Tensor fixedPart = new(new TensorShape(1, rows, hidden), DType.F32), prefix = new(new TensorShape(1, audioStart - 1, hidden), DType.F32);
+        Tensor? pad = null;
+        try
         {
-            backend.Concat(joined, [source, mask, marks], 2);
-            backend.Linear(projected, joined, _fixedIn, Get("proj_in.bias"));
-            backend.Linear(music, tokens, Get("embeddings.music_token_proj.weight"), null);
-            backend.Add(fixedPart, projected, music);
+            using (Tensor source = Project(backend, silence, "src_proj"), mask = Rows(_maskEmbedding, rows, i => i < frames ? 1 : 0),
+                marks = Rows(_timeMarks, rows, i => i % MarkEvery == 0 ? Math.Min(i / MarkEvery + 1, (int)_timeMarks.Shape[0] - 1) : 0),
+                joined = new(new TensorShape(1, rows, 3 * hidden), DType.F32), projected = new(new TensorShape(1, rows, hidden), DType.F32),
+                tokens = Rows(_musicEmbedding, rows, i => codes[Math.Min(i, frames - 1)]), music = new(new TensorShape(1, rows, hidden), DType.F32))
+            {
+                backend.Concat(joined, [source, mask, marks], 2);
+                backend.Linear(projected, joined, _fixedIn, Get("proj_in.bias"));
+                backend.Linear(music, tokens, Get("embeddings.music_token_proj.weight"), null);
+                backend.Add(fixedPart, projected, music);
+            }
+            using (Tensor promptIn = Project(backend, prompt, "prompt_proj"), lyricIn = Project(backend, lyrics, "lyric_proj"), vocal = _nullVocal.CastTo(DType.F32))
+            {
+                backend.Concat(prefix, [promptIn, lyricIn, vocal], 1);
+            }
+            pad = frames == rows ? null : Rows(_silence, 1, _ => frames % (int)_silence.Shape[1]);
+            return new Song(this, backend, frames, rows, audioStart, prefix, fixedPart, pad, _trunk.PrepareWholeSequence(audioStart + rows, _memories, audioStart));
         }
-        Tensor prefix = new(new TensorShape(1, audioStart - 1, hidden), DType.F32);
-        using (Tensor promptIn = Project(backend, prompt, "prompt_proj"), lyricIn = Project(backend, lyrics, "lyric_proj"), vocal = _nullVocal.CastTo(DType.F32))
+        catch
         {
-            backend.Concat(prefix, [promptIn, lyricIn, vocal], 1);
+            fixedPart.Dispose();
+            prefix.Dispose();
+            pad?.Dispose();
+            throw;
         }
-        Tensor? pad = frames == rows ? null : Rows(_silence, 1, _ => frames % (int)_silence.Shape[1]);
-        return new Song(this, backend, frames, rows, audioStart, prefix, fixedPart, pad, _trunk.PrepareWholeSequence(audioStart + rows, _memories, audioStart));
     }
 
     public void Dispose()
@@ -179,13 +189,19 @@ public sealed class AceFlashFlowModel : IDisposable
         return output;
     }
 
-    /// <summary>A block of a matrix's columns, in the matrix's own type.</summary>
-    private static Tensor Columns(Tensor matrix, int first, int count)
+    /// <summary>The same projection, refused when it is stored in a form that cannot be cut or turned.</summary>
+    private static Tensor Plain(Tensor matrix)
     {
         if (matrix.QuantInfo is not null || !(matrix.DType == DType.F32 || matrix.DType == DType.BF16 || matrix.DType == DType.F16))
         {
             throw new NotSupportedException($"The flow stage of ACE Music V1 Flash takes its input and output projections in F32, BF16 or F16; this checkpoint has one in {matrix.DType}.");
         }
+        return matrix;
+    }
+
+    /// <summary>A block of a matrix's columns, in the matrix's own type.</summary>
+    private static Tensor Columns(Tensor matrix, int first, int count)
+    {
         int rows = (int)matrix.Shape[0], width = (int)matrix.Shape[1], size = matrix.DType.SizeInBytes;
         Tensor output = new(new TensorShape(rows, count), matrix.DType);
         ReadOnlySpan<byte> source = matrix.AsReadOnlySpan<byte>();

@@ -5,6 +5,7 @@ namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The starting noise of the ACE Music V1 Flash flow stage for a seed, the same on every backend: Threefry2x32 with 20 rounds over a split counter, then the inverse
 /// error function, as MLX and upstream's PyTorch runtime draw it.</summary>
+/// <remarks>Follows <c>acemusic/backend/pytorch/dit_noise.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 public static class AceFlashNoise
 {
     private const uint KeyParity = 0x1BD11BDA;

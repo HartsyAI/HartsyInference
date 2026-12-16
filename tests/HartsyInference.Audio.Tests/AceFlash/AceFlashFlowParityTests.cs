@@ -84,6 +84,52 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         Check(vulkan, 9, 5e-2);
     }
 
+    /// <summary>A sweep drops device copies without reading them back, so what a song and the solver keep between operations has to be pinned. A CPU run cannot show that.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void ActivationSweeps_LeaveTheSongAlone_OnCuda()
+    {
+        using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        CheckSweeps(cuda);
+    }
+
+    [VulkanDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void ActivationSweeps_LeaveTheSongAlone_OnVulkan()
+    {
+        using VulkanBackend vulkan = new();
+        CheckSweeps(vulkan);
+    }
+
+    private void CheckSweeps(IBackend backend)
+    {
+        const int frames = 9;
+        using CheckpointSource weights = Open("ace_flash_flow_tiny.safetensors"), expected = Open("ace_flash_flow_tiny_expected.safetensors");
+        using AceFlashFlowModel model = AceFlashFlowModel.Load(weights.Weights);
+        backend.PreloadWeights(model.EnumerateWeights());
+        using AceFlashFlowModel.Song song = model.Prepare(backend, expected.Weights[$"codes_{frames}"].AsReadOnlySpan<int>().ToArray(), expected.Weights["prompt"], expected.Weights["lyric"]);
+        using Tensor noise = new(new TensorShape(1, frames, AceFlashFlowModel.Channels), DType.F32);
+        expected.Weights[$"noise_{frames}"].AsReadOnlySpan<float>().CopyTo(noise.AsSpan<float>());
+        using Tensor before = song.Velocity(noise, 0.7);
+        backend.Sync();
+        _ = before.AsReadOnlySpan<float>();
+        backend.FreeActivations();
+        using Tensor after = song.Velocity(noise, 0.7);
+        double call = Distance(backend, after, before);
+
+        using Tensor plain = AceFlashSolver.Solve(backend, noise, song.Velocity, 3);
+        backend.Sync();
+        _ = plain.AsReadOnlySpan<float>();
+        using Tensor swept = AceFlashSolver.Solve(backend, noise, (state, time) =>
+        {
+            backend.FreeActivations();
+            return song.Velocity(state, time);
+        }, 3, progress: _ => backend.FreeActivations());
+        double solved = Distance(backend, swept, plain);
+        output.WriteLine($"after a sweep: one call {call:E2}, latents {solved:E2}");
+        Assert.True(call < 1e-6 && solved < 1e-6, $"after a sweep: one call {call:E2}, latents {solved:E2}");
+    }
+
     [Fact]
     public void SeededNoise_IsUpstreams()
     {
@@ -125,11 +171,14 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         foreach (string name in weights.Weights.Keys.Where(n => n.EndsWith("_proj.bias", StringComparison.Ordinal) || n.EndsWith("proj_in.bias", StringComparison.Ordinal)))
             Assert.Throws<KeyNotFoundException>(() => AceFlashFlowModel.Load(weights.Weights.Where(w => w.Key != name).ToDictionary()));
         Assert.Throws<InvalidDataException>(() => AceFlashFlowModel.Load(weights.Weights.Where(w => !w.Key.Contains("layers.23.", StringComparison.Ordinal)).ToDictionary()));
-        string input = weights.Weights.Keys.Single(n => n.EndsWith("proj_in.weight", StringComparison.Ordinal));
-        using Tensor packed = new(weights.Weights[input].Shape, DType.I8);
-        Dictionary<string, Tensor> quantized = weights.Weights.ToDictionary();
-        quantized[input] = packed;
-        Assert.Throws<NotSupportedException>(() => AceFlashFlowModel.Load(quantized));
+        foreach (string projection in (string[])["proj_in.weight", "proj_out.weight"])
+        {
+            string name = weights.Weights.Keys.Single(n => n.EndsWith(projection, StringComparison.Ordinal));
+            using Tensor packed = new(weights.Weights[name].Shape, DType.I8);
+            Dictionary<string, Tensor> quantized = weights.Weights.ToDictionary();
+            quantized[name] = packed;
+            Assert.Throws<NotSupportedException>(() => AceFlashFlowModel.Load(quantized));
+        }
     }
 
     private static CheckpointSource Open(string name) => CheckpointSource.Open(Fixture(name), new CheckpointOpenOptions());
