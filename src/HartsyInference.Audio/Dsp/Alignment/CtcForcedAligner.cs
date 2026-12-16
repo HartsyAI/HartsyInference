@@ -6,8 +6,8 @@ namespace HartsyInference.Audio.Dsp.Alignment;
 ///
 /// <para><b>Ties</b> resolve as in that kernel: a state keeps its own previous score (the "stay" move) unless the "skip" move (two states back, allowed
 /// only into a label that differs from the one before it) is strictly better than both others, or the "advance" move (one state back) is strictly
-/// better than both others; when skip and advance tie above stay, stay is taken. At the end the last label's state wins only if it is strictly
-/// better than the closing blank's, so the path ends in the closing blank on a tie. Frames where several paths score the same (a lattice with free
+/// better than both others; when skip and advance tie above stay, stay is taken. At the end the closing blank's state wins only if it is strictly
+/// better than the last label's, so on a tie the path ends in the last label. Frames where several paths score the same (a lattice with free
 /// frames, as chunked audio makes) therefore align the same way torchaudio does.</para></summary>
 public static class CtcForcedAligner
 {
