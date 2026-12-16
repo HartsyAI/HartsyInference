@@ -98,8 +98,8 @@ public sealed record MusicRequest
     public string? LmNegativePrompt { get; init; }
 
     /// <summary>YuE2's symbolic-planning mode: <c>full</c> (melody and chords), <c>melody</c> (melody only,
-    /// recommended for covers), or <c>off</c> (straight to audio). Null takes <c>full</c>. ACE Music V1 Flash takes <c>full</c> and
-    /// <c>off</c> for its own score, and the score's sampling fields below.</summary>
+    /// recommended for covers), or <c>off</c> (straight to audio). Null takes <c>full</c>. ACE Music V1 Flash takes <c>off</c> (its
+    /// default) and <c>full</c> for its own score, and the score's sampling fields below.</summary>
     public string? Yue2Cot { get; init; }
 
     /// <summary>YuE2: an externally supplied or edited ABC score. When set, the planning pass is skipped and this

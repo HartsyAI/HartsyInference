@@ -22,7 +22,7 @@ public sealed class AceFlashMusicModelTests
         Assert.Equal(AceFlashSampling.Plan, song.PlanSampling);
         Assert.Equal(AceFlashSampling.Music, song.MusicSampling);
         Assert.Equal(AceFlashSampling.Score, song.ScoreSampling);
-        Assert.True(song.WriteScore);
+        Assert.False(song.WriteScore);
         Assert.False(resolved.WholeSong);
     }
 

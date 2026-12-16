@@ -99,7 +99,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>The symbolic planning stage.</summary>
         [CommandOption("--cot")]
-        [Description("The score written before the music (YuE2, ACE Music V1 Flash): full (default) or off (straight to audio); YuE2 also takes melody (melody only, best for covers).")]
+        [Description("The score written before the music: full, or off (straight to audio). YuE2 starts from full and also takes melody (melody only, best for covers); ACE Music V1 Flash starts from off.")]
         public string Cot { get; init; } = "";
 
         [CommandOption("--abc")]

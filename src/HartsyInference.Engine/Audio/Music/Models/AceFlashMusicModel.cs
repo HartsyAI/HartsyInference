@@ -119,7 +119,7 @@ internal static class AceFlashMusicModel
 
     /// <summary>Maps the engine's music request: <see cref="MusicRequest.Genre"/> is the description and <see cref="MusicRequest.Prompt"/> the lyrics, as for the other song models.
     /// The shared sampling fields are the music tokens', the <c>Lm*</c> fields the plan's and the
-    /// <c>Yue2Abc*</c> fields the score's, which <see cref="MusicRequest.Yue2Cot"/> <c>off</c> leaves out. What the model cannot do is refused by name.</summary>
+    /// <c>Yue2Abc*</c> fields the score's, which <see cref="MusicRequest.Yue2Cot"/> <c>full</c> asks for. What the model cannot do is refused by name.</summary>
     internal static AceFlashSongRequest BuildRequest(MusicRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Genre))
@@ -128,8 +128,9 @@ internal static class AceFlashMusicModel
         Refuse(request.InferMethod is { Length: > 0 } method && !method.Equals("midpoint", StringComparison.OrdinalIgnoreCase), "another solver than midpoint", "leave the method unset");
         Refuse(request.ReferenceAudio is not null || request.ReferenceVocal is not null || request.ReferenceInstrumental is not null, "reference audio", "remove it");
         Refuse(!string.IsNullOrWhiteSpace(request.Yue2Abc), "a given ABC score", "remove it; the model writes its own");
-        bool score = !string.Equals(request.Yue2Cot, "off", StringComparison.OrdinalIgnoreCase);
-        Refuse(score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("full", StringComparison.OrdinalIgnoreCase), "that score mode", "use full or off");
+        bool score = string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
+        Refuse(!score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("off", StringComparison.OrdinalIgnoreCase), "that score mode",
+            "use full or off");
         Refuse(!string.IsNullOrWhiteSpace(request.NegativePrompt) || !string.IsNullOrWhiteSpace(request.LmNegativePrompt), "negative prompts", "remove it");
         AceFlashSampling plan = AceFlashSampling.Plan, music = AceFlashSampling.Music;
         return new AceFlashSongRequest
