@@ -4,8 +4,9 @@ using Xunit;
 
 namespace HartsyInference.ModelAssets.Tests.Tokenizers;
 
-/// <summary>The byte-piece lookup on hand-built SentencePiece model protos; the end-to-end ids are checked against
-/// upstream sentencepiece in the MusicCoCa parity tests.</summary>
+/// <summary>The byte-piece lookup and model-type check on hand-built SentencePiece model protos; the end-to-end ids
+/// are checked against upstream sentencepiece in <see cref="T5TokenizerByteFallbackTests"/> and the audio parity
+/// tests.</summary>
 public sealed class SentencePieceByteFallbackTokenizerTests
 {
     private const int Normal = 1;
@@ -34,12 +35,31 @@ public sealed class SentencePieceByteFallbackTokenizerTests
         Assert.Null(SentencePieceByteFallbackTokenizer.FindFirstBytePiece(Model([("<unk>", Unknown)])));
     }
 
+    [Fact]
+    public void IsUnigram_ReadsTheTrainerSpecModelTypeAndDefaultsToUnigram()
+    {
+        List<(string, int)> pieces = [("<unk>", Unknown), .. BytePieces()];
+
+        Assert.True(SentencePieceByteFallbackTokenizer.IsUnigram(Model(pieces, modelType: 1)));
+        Assert.False(SentencePieceByteFallbackTokenizer.IsUnigram(Model(pieces, modelType: 2)));
+        Assert.True(SentencePieceByteFallbackTokenizer.IsUnigram(Model(pieces, modelType: null)));
+    }
+
+    [Fact]
+    public void TryCreate_LeavesABpeModelToTheLibrary()
+    {
+        List<(string, int)> pieces = [("<unk>", Unknown), .. BytePieces()];
+
+        Assert.Null(SentencePieceByteFallbackTokenizer.TryCreate(Model(pieces, modelType: 2)));
+    }
+
     private static IEnumerable<(string, int)> BytePieces() =>
         Enumerable.Range(0, 256).Select(b => ($"<0x{b:X2}>", Byte));
 
-    /// <summary>A ModelProto with only its repeated <c>pieces</c> field (1): each piece is text (1), score (2) and
-    /// type (3); a trailing trainer_spec (2) checks that other fields are skipped.</summary>
-    private static byte[] Model(IEnumerable<(string Text, int Type)> pieces)
+    /// <summary>A ModelProto with its repeated <c>pieces</c> field (1): each piece is text (1), score (2) and type
+    /// (3); a trailing trainer_spec (2) holding <c>model_type</c> (3) also checks that other fields are skipped. A null
+    /// <paramref name="modelType"/> leaves the spec empty.</summary>
+    private static byte[] Model(IEnumerable<(string Text, int Type)> pieces, int? modelType = 1)
     {
         List<byte> model = [];
         foreach ((string text, int type) in pieces)
@@ -57,7 +77,7 @@ public sealed class SentencePieceByteFallbackTokenizerTests
             Varint(model, piece.Count);
             model.AddRange(piece);
         }
-        model.AddRange([0x12, 0x02, 0x18, 0x01]);
+        model.AddRange(modelType is int kind ? [0x12, 0x02, 0x18, (byte)kind] : [0x12, 0x00]);
         return [.. model];
     }
 
