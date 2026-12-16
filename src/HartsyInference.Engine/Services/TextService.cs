@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -1353,7 +1354,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool ergoCheckpoint = HfTextDirectoryLoader.IsErgo(checkpoint);
         bool slotOccupied = slot.LoadedPath is not null;
         ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
-        UnloadSlot(slot);
+        UnloadSlot(slot, reclaim: true);
         if (ergoCheckpoint && ergoPlan is null) ergoPlan = PlanErgo(deviceKey, checkpoint);
         if (ergoPlan is not null)
         {
@@ -1945,7 +1946,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     LogMossVlLowVramMismatch(slot, deviceKey, request);
                     return;
                 }
-                UnloadSlot(slot);
+                UnloadSlot(slot, reclaim: true);
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
@@ -1962,7 +1963,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         string[] shardDevices = ResolveShardDevices(deviceKey);
         ValidateShardDevices(shardDevices);
-        UnloadSlot(slot);
+        UnloadSlot(slot, reclaim: true);
         string architecture0 = PeekArchitecture(path);
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
@@ -2649,7 +2650,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 + $"'{slot.LoadedPath}' stays resident.");
             return false;
         }
-        freed = UnloadSlot(slot);
+        freed = UnloadSlot(slot, reclaim: true);
         if (slot.ExtraStageBackends is not null)
         {
             foreach (IBackend stage in slot.ExtraStageBackends)
@@ -2667,8 +2668,6 @@ public sealed partial class TextService : ITextService, IDisposable
             slot.Backend = null;
             freed = true;
         }
-        // The backends' own host allocations (the driver's context state among them) go back to glibc's arenas only now.
-        if (freed) HostMemory.TrimAndLog("text backend release");
         return true;
     }
 
@@ -2779,22 +2778,39 @@ public sealed partial class TextService : ITextService, IDisposable
         }
     }
 
-    /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds <c>slot.Lock</c>. Returns whether a model was actually resident.</summary>
-    private bool UnloadSlot(TextDeviceSlot slot)
+    /// <summary>Host buffers a released model must have held for an unload to hand the freed memory back to the OS; below it the plain
+    /// collection is enough.</summary>
+    private const long ReclaimMinBytes = 1L << 30;
+
+    /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds
+    /// <c>slot.Lock</c>. Returns whether a model was actually resident. A model that held at least <see cref="ReclaimMinBytes"/> of host buffers
+    /// has glibc's arenas trimmed after it; with <paramref name="reclaim"/> (an explicit unload, or a model switch whose next load is checked
+    /// against free RAM) the last collection is also aggressive. A failed load and the per-request free skip that process-wide pause.</summary>
+    private bool UnloadSlot(TextDeviceSlot slot, bool reclaim = false)
     {
+        long heldBefore = NativeBuffer.LiveBytes;
         bool hadModel = ReleaseSlotModel(slot);
+        long released = heldBefore - NativeBuffer.LiveBytes;
         // Collected here, after the frame that released the model has returned: a temporary there can still hold it, and a collection
-        // inside that frame keeps every managed weight array alive. The last collection is aggressive, so a server GC (an ASP.NET Core
-        // host) decommits the freed regions; the trim returns the arena pages glibc keeps after the native buffers are freed. Without
-        // them the process keeps GBs after an unload and the next load's RAM check refuses it.
-        if (hadModel)
+        // inside that frame keeps every managed weight array alive.
+        if (!hadModel) return false;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        if (released < ReclaimMinBytes)
         {
             GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            HostMemory.TrimAndLog("text model unload");
+            return true;
         }
-        return hadModel;
+        // Aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions; the trim returns the arena pages glibc keeps after
+        // the native buffers are freed. Without them the process keeps GBs after an unload and the next load's RAM check refuses it.
+        long started = Stopwatch.GetTimestamp();
+        if (reclaim) GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        else GC.Collect();
+        double collectMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        HostMemory.TrimAndLog("text model unload");
+        Logs.Info($"[TextService] Unload released {released >> 20:N0} MB of host buffers: {(reclaim ? "aggressive" : "plain")} collection "
+            + $"{collectMs:F0} ms, with the arena trim {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms.");
+        return true;
     }
 
     /// <summary>The release half of <see cref="UnloadSlot"/>: disposes what the slot holds and records the deployments it served.</summary>
