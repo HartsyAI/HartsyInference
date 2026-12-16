@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
@@ -450,6 +452,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private async Task<GenOutcome> RunAsync(ModelSpec spec, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
         RequireValidRawTokenIds(request);
+        ReplyBudget.RequirePositive(request.MaxTokens);
         ValidateForcedTool(request);
         ValidatePenalties(request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
@@ -534,6 +537,9 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
         GenOutcome outcome = default;
+        // The per-request free releases the model under the device gate, inside the lambda; its collection runs after the lambda has returned,
+        // since a frame that touched the model can still hold it (see UnloadSlot).
+        bool freed = false;
         Action generate = () =>
         {
             // The round gate (when the server sets one) is taken before the device gate, the order scheduled rounds take them in, so the two cannot deadlock.
@@ -561,18 +567,27 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             finally
             {
-                // UnloadSlot throws while scheduled requests hold leases. None can here: this method drained them above, and none start while the caller holds the slot lock.
+                // ReleaseSlotModel throws while scheduled requests hold leases. None can here: this method drained them above, and none start while
+                // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
-                    UnloadSlot(slot);
+                    freed = ReleaseSlotModel(slot);
             }
         };
         // With continuous batching on, the API does not queue text requests itself, so a pipeline request takes the engine's pipeline gate here: the same
         // server-wide queue that image work and the scheduled rounds use.
         // Blocking is safe: RunAsync runs this method on a thread-pool worker (Task.Run) with no synchronization context for the gate's continuation to need.
-        if (EngineKnobs.ContinuousBatching.Value && _engine.PipelineGate is { } pipelineGate)
-            pipelineGate(generate).GetAwaiter().GetResult();
-        else
-            generate();
+        try
+        {
+            if (EngineKnobs.ContinuousBatching.Value && _engine.PipelineGate is { } pipelineGate)
+                pipelineGate(generate).GetAwaiter().GetResult();
+            else
+                generate();
+        }
+        finally
+        {
+            // Aggressive, as an explicit unload: the next request reloads the whole model anyway.
+            if (freed) CollectReleased(reclaim: true);
+        }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
     }
@@ -1222,7 +1237,7 @@ public sealed partial class TextService : ITextService, IDisposable
             RequireNoStopStrings(request, "this model's image route");
         string question = VisionQuestion(request);
         SamplingOptions sampling = BuildVisionSampling(request);
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         VisionGeneration gen;
         bool reasoningOpen = false;   // only the SSM template path can open a reasoning block the answer is split on
         if (slot.MllamaVision is not null)
@@ -1351,7 +1366,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool ergoCheckpoint = HfTextDirectoryLoader.IsErgo(checkpoint);
         bool slotOccupied = slot.LoadedPath is not null;
         ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
-        UnloadSlot(slot);
+        UnloadSlot(slot, reclaim: true);
         if (ergoCheckpoint && ergoPlan is null) ergoPlan = PlanErgo(deviceKey, checkpoint);
         if (ergoPlan is not null)
         {
@@ -1943,7 +1958,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     LogMossVlLowVramMismatch(slot, deviceKey, request);
                     return;
                 }
-                UnloadSlot(slot);
+                UnloadSlot(slot, reclaim: true);
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
@@ -1960,7 +1975,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         string[] shardDevices = ResolveShardDevices(deviceKey);
         ValidateShardDevices(shardDevices);
-        UnloadSlot(slot);
+        UnloadSlot(slot, reclaim: true);
         string architecture0 = PeekArchitecture(path);
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
@@ -2201,15 +2216,20 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Whether the load's context is the user's <c>vram.textContextTokens</c> rather than planned from the loading request.</summary>
     private static bool ContextSetByUser => EngineKnobs.TextContextTokens.Value > 0;
 
+    /// <summary>The most of a loading request's <c>max_tokens</c> that sizes the load's reserve. Every common client default (4,096 to 32,768)
+    /// plans exactly as the request asks; past it, one request's reply limit would size what the whole load keeps for every later request.
+    /// A longer reply still runs: its sequence gets caches of its own size when the devices have the room, or is refused by name.</summary>
+    internal const int PlannedReplyAllowance = 32_768;
+
     /// <summary>Tokens the plan sizes the KV cache for: <c>vram.textContextTokens</c> when set; otherwise this request's prompt (about three
-    /// characters a token) and output, and never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves
-    /// later, longer requests too.</summary>
+    /// characters a token) and its reply limit up to <see cref="PlannedReplyAllowance"/>, never less than
+    /// <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer requests too.</summary>
     internal static int PlannedContextTokens(TextRequest request)
     {
         int set = EngineKnobs.TextContextTokens.Value;
         if (set > 0) return set;
         long chars = (request.SystemPrompt?.Length ?? 0) + request.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
-        long tokens = chars / 3 + 64 + Math.Max(0, request.MaxTokens);
+        long tokens = chars / 3 + 64 + Math.Clamp(request.MaxTokens, 0, PlannedReplyAllowance);
         return (int)Math.Clamp(tokens, TextPlacementPlanner.MinContextTokens, 1 << 20);
     }
 
@@ -2642,7 +2662,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 + $"'{slot.LoadedPath}' stays resident.");
             return false;
         }
-        freed = UnloadSlot(slot);
+        freed = UnloadSlot(slot, reclaim: true);
         if (slot.ExtraStageBackends is not null)
         {
             foreach (IBackend stage in slot.ExtraStageBackends)
@@ -2771,8 +2791,44 @@ public sealed partial class TextService : ITextService, IDisposable
         }
     }
 
-    /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds <c>slot.Lock</c>. Returns whether a model was actually resident.</summary>
-    private bool UnloadSlot(TextDeviceSlot slot)
+    /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds
+    /// <c>slot.Lock</c>. Returns whether a model was actually resident. With <paramref name="reclaim"/> (an explicit unload, or a model switch
+    /// whose next load is checked against free RAM) the freed memory also goes back to the OS (<see cref="CollectReleased"/>); a failed load
+    /// collects only.</summary>
+    private bool UnloadSlot(TextDeviceSlot slot, bool reclaim = false)
+    {
+        if (!ReleaseSlotModel(slot)) return false;
+        // Collected here, after the frame that released the model has returned: a temporary there can still hold it, and a collection
+        // inside that frame keeps every managed weight array alive.
+        CollectReleased(reclaim);
+        return true;
+    }
+
+    /// <summary>Collects after a model's release, from a frame that no longer references it. With <paramref name="reclaim"/> the last
+    /// collection is aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions, and glibc's arenas are trimmed of the
+    /// pages they keep after the native buffers are freed; without both, the process keeps GBs after an unload and the next load's RAM check
+    /// refuses it. Every model gets it, whatever its size: its host memory is spread over managed arrays, native buffers, mappings and
+    /// page-locked copies, and the pause is small beside the load that follows (UnloadCollectionPauseBenchmark).</summary>
+    private static void CollectReleased(bool reclaim)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        if (!reclaim)
+        {
+            GC.Collect();
+            return;
+        }
+        long started = Stopwatch.GetTimestamp();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        double collectMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        HostMemory.TrimAndLog("text model unload");
+        Logs.Info($"[TextService] Unload returned the freed host memory: aggressive collection {collectMs:F0} ms, with the arena trim "
+            + $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms.");
+    }
+
+    /// <summary>The release half of <see cref="UnloadSlot"/>: disposes what the slot holds and records the deployments it served.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool ReleaseSlotModel(TextDeviceSlot slot)
     {
         // A scheduled request runs on the scheduler without the slot lock. Every caller that frees a model drains those first
         // (see PrepareSlot, UnloadDeviceSlot and RunPipeline), so one still running here is a bug, not a wait.
@@ -2854,15 +2910,6 @@ public sealed partial class TextService : ITextService, IDisposable
         // Every path that frees a model comes here (an unload, a reload, AlwaysFreeMemory), so the deployments it served are recorded once, here.
         if (hadModel)
             RetireDeploymentsOn(slot);
-        // A GGUF load leaves multi-GB dequantized host buffers (and the closed mmap's pages) reachable only via
-        // finalizers; without forcing a collection here, free host RAM shrinks monotonically across sequential
-        // model loads until the process restarts. Ported verbatim from the provider — measured, not defensive.
-        if (hadModel)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-        }
         return hadModel;
     }
 
@@ -3189,7 +3236,7 @@ public sealed partial class TextService : ITextService, IDisposable
         SamplingOptions sampling = BuildSampling(request, architecture);
         GenerationRequest genRequest = new GenerationRequest
         {
-            MaxTokens = request.MaxTokens > 0 ? request.MaxTokens : 4096,
+            MaxTokens = request.MaxTokens,
             ForcedTokenIds = request.ForcedTokenIds,
             RecordTokenScores = request.ReturnTokenScores,
             Sampling = sampling,
