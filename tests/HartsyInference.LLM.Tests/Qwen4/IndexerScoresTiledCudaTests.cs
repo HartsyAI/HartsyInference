@@ -50,7 +50,8 @@ public sealed class IndexerScoresTiledCudaTests
         Assert.Equal(tiledBefore + (takesTiles ? 1 : 0), cuda.IndexerScoresTiledCalls);
         Assert.Contains(warp, v => float.IsNegativeInfinity(v));
         Assert.Contains(warp, v => v > 0);
-        Assert.Equal(warp, tiled);
+        // Bit for bit: raw bits, so a -0 against +0 or two NaN payloads cannot pass as equal.
+        Assert.Equal(warp.Select(BitConverter.SingleToInt32Bits), tiled.Select(BitConverter.SingleToInt32Bits));
     }
 
     private static float[] Run(CudaBackend cuda, bool tiled, Tensor query, Tensor keyRows, Tensor weights, Tensor limits, Tensor? flags,

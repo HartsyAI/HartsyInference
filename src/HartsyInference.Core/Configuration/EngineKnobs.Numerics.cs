@@ -379,16 +379,28 @@ public static partial class EngineKnobs
 
     /// <summary>Whether a Qwen4 prompt on a two-stage split is cut into 512- or 1,024-row passes (the pipeline's sizes) instead of 2,048.</summary>
     public static readonly Knob<bool> Qwen4SplitPasses =
-        Bool("numerics.qwen4SplitPasses", false, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 placement whose layers sit on exactly two stages, cuts a prompt of 1,024 rows or more into passes of 512 rows (up to 4,096 rows) or 1,024 rows (longer) instead of 2,048, whether or not the passes are pipelined, so the second stage starts sooner. On a device the partition moves rounding (the passes' GEMMs and the selection see different row counts). =0 keeps the 2,048-row passes of a single stage. Either size is halved only when a pass runs out of device memory. The exact knobs keep their own pass sizes. Off by default: against the exact reference it failed the parity gate fixed for it (2,048-row prompts on a split: max KL 0.049 against main default's 0.035).");
+        Bool("numerics.qwen4SplitPasses", false, KnobScope.Runtime, KnobDomain.Numerics,
+            "On a Qwen4 placement whose layers sit on exactly two stages, cuts a prompt of 1,024 rows or more into passes of 512 rows " +
+            "(up to 4,096 rows) or 1,024 rows (longer) instead of 2,048, whether or not the passes are pipelined, so the second stage " +
+            "starts sooner. On a device the partition moves rounding (the passes' GEMMs and the selection see different row counts). " +
+            "Off by default (it did not pass the parity gate set for it; the measurements are in the PR that added it): 2,048-row passes " +
+            "of a single stage. Either size is halved only when a pass runs out of device memory. The exact knobs keep their own sizes.");
 
     /// <summary>Whether a Qwen4 pass whose keys are all visible attends through the paged union prefill kernel (F16 tensor cores) instead of
     /// the F32 per-row decode.</summary>
     public static readonly Knob<bool> Qwen4DensePaged =
-        Bool("numerics.qwen4DensePaged", false, KnobScope.Runtime, KnobDomain.Numerics, "On the device selection route, a Qwen4 pass of 64 or more rows whose keys are all visible (below the indexer budget) attends through the paged union prefill kernel with each row's page line the identity: the same keys, read 16 rows at a time on F16 tensor cores (F16 query, key and probability operands, F32 accumulation). =0 keeps the F32 per-row decode over the cache. The exact knobs take the host route and never reach it. Changes numerics. Off by default: against the exact reference it failed the parity gate fixed for it (512-row prompts: top-1 79/85 against main default's 81/85, though its mean and max KL were lower).");
+        Bool("numerics.qwen4DensePaged", false, KnobScope.Runtime, KnobDomain.Numerics,
+            "On the device selection route, a Qwen4 pass of 64 or more rows whose keys are all visible (below the indexer budget) " +
+            "attends through the paged union prefill kernel with each row's page line the identity: the same keys, read 16 rows at a " +
+            "time on F16 tensor cores (F16 query, key and probability operands, F32 accumulation). Changes numerics. Off by default (it " +
+            "did not pass the parity gate set for it; the measurements are in the PR that added it): the F32 per-row decode over the " +
+            "cache. The exact knobs take the host route and never reach it.");
 
     /// <summary>Kill-switch for the tiled CUDA indexer-score kernel (many query tokens over F32 keys; bit-identical to the warp kernel).</summary>
     public static readonly Knob<bool> IndexerScoresTiled =
-        Bool("numerics.indexerScoresTiled", true, KnobScope.Runtime, KnobDomain.Numerics, "Scores 8 or more query tokens against F32 indexer keys (the Qwen4 selection prefill) with a kernel that stages 32 keys and 8 tokens per block in shared memory; the values are the warp-per-score kernel's to the bit. =0 keeps the warp kernel.");
+        Bool("numerics.indexerScoresTiled", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Scores 8 or more query tokens against F32 indexer keys (the Qwen4 selection prefill) with a kernel that stages 32 keys " +
+            "and 8 tokens per block in shared memory; the values are the warp-per-score kernel's to the bit. =0 keeps the warp kernel.");
 
     /// <summary>Kill-switch for the register-resident RMSNorm + Q8_1 sidecar kernels (bit-identical to the shared-memory ones) used by LLM graph decode.</summary>
     public static readonly Knob<bool> NormFast =

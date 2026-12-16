@@ -884,9 +884,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             ? boundary : null;
     }
 
-    /// <summary>Rows of one pipelined pass for a call of <paramref name="rows"/> rows: smaller passes than <see cref="DevicePassRows"/>, so the
-    /// second stage starts sooner and the stages overlap longer (the sizes were chosen by a sweep on two equal cards; see the PR that added
-    /// them). Below 1,024 rows the call stays one pass.</summary>
     /// <summary>True when the device route cuts a call into <see cref="PipelinePassRows"/> passes: <c>numerics.qwen4SplitPasses</c> is on and
     /// the layers sit on exactly two stages, one run each (the placement the pipeline serves), whether or not the pipeline itself runs.</summary>
     private bool SplitPasses
@@ -901,6 +898,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
     }
 
+    /// <summary>Rows of one pass of a <paramref name="rows"/>-row call on a split (<see cref="SplitPasses"/>): smaller passes than
+    /// <see cref="DevicePassRows"/>, so the second stage starts sooner and the stages overlap longer. Below 1,024 rows the call stays one
+    /// pass.</summary>
     internal static int PipelinePassRows(int rows) => rows < 1024 ? DevicePassRows : rows <= 4096 ? 512 : 1024;
 
     /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
@@ -945,9 +945,13 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         // Wall time each stage works and the first stage waits for the second, for the log line after the passes.
         long firstTicks = 0, secondTicks = 0, waitTicks = 0, began = Stopwatch.GetTimestamp();
         // The first stage's first n-gram layer, whose table rows are read a pass ahead; -1 when the stage has none.
+        // Only the device rows route takes the rows read ahead; with it off the layer reads its own, so none are read ahead.
         int pleLayer = -1;
-        foreach (int layer in _ple.Keys)
-            if (layer < boundary && (pleLayer < 0 || layer < pleLayer)) pleLayer = layer;
+        if (HartsyInference.Core.Configuration.EngineKnobs.Qwen4DeviceNgramRows.Value)
+        {
+            foreach (int layer in _ple.Keys)
+                if (layer < boundary && (pleLayer < 0 || layer < pleLayer)) pleLayer = layer;
+        }
         Task<float[]>? ahead = null;
         StateMark? mark = RetryMark(st, ids.Length, null);
         int markAt = 0;
