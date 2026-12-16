@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Recipes;
@@ -51,6 +52,8 @@ internal static class MusicRequestValidator
         new(MusicInputs.ReferenceVocal, nameof(MusicRequest.ReferenceVocal), r => Present(r.ReferenceVocal), Refuse: true),
         new(MusicInputs.ReferenceInstrumental, nameof(MusicRequest.ReferenceInstrumental), r => Present(r.ReferenceInstrumental), Refuse: true),
         new(MusicInputs.Video, nameof(MusicRequest.Video), r => r.Video is { Data.Length: > 0 }, Refuse: true),
+        new(MusicInputs.WholeSong, nameof(MusicRequest.WholeSong), r => r.WholeSong),
+        new(MusicInputs.Cleanup, nameof(MusicRequest.Cleanup), r => AudioCleanupSettings.Parse(r.Cleanup) != AudioCleanupLevel.Off, Refuse: true),
         new(MusicInputs.Loras, nameof(MusicRequest.Loras), r => r.Loras is { Entries.Count: > 0 }, Refuse: true),
     ];
 
@@ -81,6 +84,10 @@ internal static class MusicRequestValidator
         }
         return ignored;
     }
+
+    /// <summary>Refuses a word that names no cleanup level, for every family, whether it reads the input or not.</summary>
+    /// <exception cref="ArgumentException">The word is none of <see cref="AudioCleanupSettings.Words"/>.</exception>
+    internal static void CheckWords(MusicRequest request) => _ = AudioCleanupSettings.Parse(request.Cleanup);
 
     /// <summary>Refuses a score or budget request on a family that plans no score.</summary>
     /// <exception cref="NotSupportedException">The family declares inputs and has no score planning.</exception>

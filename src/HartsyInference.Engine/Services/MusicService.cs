@@ -104,6 +104,7 @@ public sealed class MusicService : IMusicService
             MusicRequestValidator.RequireScorePlanning(selector.Id, constraints, scoreWhat);
         }
         ValidateEditingModes(request);
+        MusicRequestValidator.CheckWords(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
         request = WithRecipeDefaults(selector, recipe, constraints, request);
         return new CheckedRequest(selector, request, ignored);

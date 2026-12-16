@@ -87,6 +87,29 @@ public sealed class MusicServiceChecksTests : IDisposable
         await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.PlanScoreAsync(Spec("musicgen"), Request()));
     }
 
+    [Theory]
+    [InlineData("acemusicflash")]
+    [InlineData("musicgen")]
+    public void AnUnknownCleanupWordIsAnArgumentErrorOnEveryFamily(string family)
+    {
+        ArgumentException error = Assert.Throws<ArgumentException>(
+            () => _engine.Music.Validate(Spec(family), Request() with { Genre = "pop", Cleanup = "medium" }));
+        Assert.Contains("Cleanup", error.Message);
+        Assert.Contains("off, buzz, light or strong", error.Message);
+    }
+
+    [Fact]
+    public void WhatAceMusicFlashCannotDoIsRefusedBeforeTheLoad()
+    {
+        MusicRequest request = Request() with { Genre = "pop" };
+        _engine.Music.Validate(Spec("acemusicflash"), request with { Cleanup = "buzz", WholeSong = true, Yue2Cot = "full" });
+        Assert.Throws<ArgumentException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Genre = " " }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2Abc = "X:1" }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2Cot = "melody" }));
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { NegativePrompt = "noise" }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Duration = 601 }));
+    }
+
     [Fact]
     public async Task TwoEditModesAtOnceStayAnArgumentError()
     {

@@ -85,4 +85,10 @@ public enum MusicInputs
 
     /// <summary>Loras applied at load.</summary>
     Loras = 1 << 25,
+
+    /// <summary>WholeSong.</summary>
+    WholeSong = 1 << 26,
+
+    /// <summary>Cleanup of the finished audio.</summary>
+    Cleanup = 1 << 27,
 }

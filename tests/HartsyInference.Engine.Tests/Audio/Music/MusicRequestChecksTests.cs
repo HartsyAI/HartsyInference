@@ -95,6 +95,31 @@ public sealed class MusicRequestChecksTests
         Assert.Contains($"'{family}'", error.Message);
     }
 
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void CleanupIsTakenOrRefusedByNameAndOffIsNeither(string family)
+    {
+        MusicConstraints constraints = Recipe(family).Constraints;
+        MusicRequest request = MusicConsumerRequests.AudioLab() with { Genre = "pop" };
+        IReadOnlyList<string> untouched = MusicRequestValidator.CheckInputs(family, constraints, request);
+        foreach (string? off in (string?[])[null, "", " ", "off", "OFF"])
+        {
+            Assert.Equal(untouched, MusicRequestValidator.CheckInputs(family, constraints, request with { Cleanup = off }));
+        }
+        foreach (string level in (string[])["buzz", "light", "strong"])
+        {
+            if (constraints.Inputs!.Value.HasFlag(MusicInputs.Cleanup))
+            {
+                Assert.Equal(untouched, MusicRequestValidator.CheckInputs(family, constraints, request with { Cleanup = level }));
+                continue;
+            }
+            string message = Assert.Throws<NotSupportedException>(
+                () => MusicRequestValidator.CheckInputs(family, constraints, request with { Cleanup = level })).Message;
+            Assert.Contains(nameof(MusicRequest.Cleanup), message);
+            Assert.Contains("acemusicflash", message);
+        }
+    }
+
     [Fact]
     public void AnEmptyClipAndAnEmptyLoraStackCountAsUnset()
     {
