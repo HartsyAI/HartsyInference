@@ -61,6 +61,10 @@ internal static class MusicArtifact
         {
             artifact.Meta["seed"] = seed;
         }
+        if (notes.GetValueOrDefault("attribution") is { Length: > 0 } credit)
+        {
+            artifact.Meta["music by"] = credit;
+        }
         if (notes.GetValueOrDefault("truncated") == "true")
         {
             artifact.Meta["truncated"] = "the song reached its token budget before it ended";

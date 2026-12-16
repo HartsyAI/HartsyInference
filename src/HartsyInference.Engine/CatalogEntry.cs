@@ -28,6 +28,10 @@ public sealed record CatalogEntry
     /// <summary>HuggingFace repo id used by <c>hartsy pull</c> when no local copy is given, when known.</summary>
     public string? HuggingFaceRepo { get; init; }
 
+    /// <summary>Terms of the weights a user has to know before building on them, shown by <c>hartsy list</c> and <c>/admin/catalog</c>. Null when
+    /// none is recorded here, which does not mean that there are none.</summary>
+    public string? Licence { get; init; }
+
     /// <summary>The complete set of files this model needs to run (transformer + text encoder + VAE + …). When the
     /// model is selected but not present, the CLI offers to download exactly these into their target folders. Empty
     /// when no preset download is defined.</summary>

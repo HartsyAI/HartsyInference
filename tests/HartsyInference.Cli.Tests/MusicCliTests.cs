@@ -122,6 +122,13 @@ public sealed class MusicCliTests
     }
 
     [Fact]
+    public void TheCreditAModelsLicenceAsksForShowsInTheFooter()
+    {
+        Assert.Equal("ACE Music", MusicArtifact.Build(Result(new() { ["attribution"] = "ACE Music" }), TimeSpan.Zero).Meta["music by"]);
+        Assert.DoesNotContain("music by", MusicArtifact.Build(Result([]), TimeSpan.Zero).Meta.Keys);
+    }
+
+    [Fact]
     public void ANonDefaultWavFormatShowsInTheFooter() =>
         Assert.Equal("wav float32", MusicArtifact.Build(Result(new() { ["wavFormat"] = "float32" }), TimeSpan.Zero).Meta["format"]);
 }
