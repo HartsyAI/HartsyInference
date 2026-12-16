@@ -207,7 +207,7 @@ public sealed partial class CudaBackend
         using OpScope _op = EnterOp(nameof(FlashAttention));
         EnsureKernels();
         using Tensor lengths = new(new TensorShape(batch), DType.I32);
-        c.SequenceLengths.CopyTo(lengths.AsSpan<int>());
+        c.SequenceLengths!.CopyTo(lengths.AsSpan<int>());
         ulong pQ = 0, pK = 0, pV = 0, pLengths = 0, pOut = 0, pLse = 0, pTable = 0;
         bool cachedOutput = false, cachedLse = false;
         DecodePartials partials = default;
@@ -219,8 +219,16 @@ public sealed partial class CudaBackend
             // The lengths are the host's and change every step: they are uploaded for the call. A caller that issues this
             // for every layer of a step uploads the same array each time; before one does, the lengths should arrive as a
             // tensor its owner replaces, as the page table does.
-            pLengths = GpuTransferHelper.CopyToDevice(lengths);
-            AttentionEvidence.Observed(AttentionEvidenceKind.StagingCopy, "cuda.flash.decode.lengths", batch * sizeof(int));
+            // A caller that keeps the lengths on the device (a captured step) hands them over as a tensor its owner rewrites.
+            if (c.DeviceSequenceLengths is { } deviceLengths)
+            {
+                pLengths = GpuTransferHelper.CopyToDevice(deviceLengths);
+            }
+            else
+            {
+                pLengths = GpuTransferHelper.CopyToDevice(lengths);
+                AttentionEvidence.Observed(AttentionEvidenceKind.StagingCopy, "cuda.flash.decode.lengths", batch * sizeof(int));
+            }
             int tableStride = 0, pageShift = 0;
             if (c.KvPages is { } pages)
             {
@@ -264,7 +272,8 @@ public sealed partial class CudaBackend
     /// most 8 query heads, head dim 128 or 256, and <c>numerics.pagedPrefillF16</c> on.</summary>
     private bool PagedPrefillAdmits(in AttentionCall c)
     {
-        if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null) return false;
+        if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null || c.DeviceSequenceLengths is not null)
+            return false;
         int group = c.KvGroup <= 0 ? 1 : c.KvGroup, size = pages.PageSize;
         return EngineKnobs.PagedPrefillF16.Value && _kernels is { } k && k.PagedPrefillSupports(c.QkHeadDim, group)
             && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0 && k.PagedUnionFits(c.KeyTokens / size)
