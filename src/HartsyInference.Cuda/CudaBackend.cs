@@ -8795,7 +8795,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// exact mode (<c>numerics.sdpaNoTf32</c>).</summary>
     private bool GroupedDeviceDecodeServes(bool fastExp, int b, int tq, int group, int d, bool causal, int kvLen, int qOffset, float softcap,
         int slidingWindow, DType keyType, DType valueType) =>
-        fastExp && !EngineKnobs.SdpaNoTf32.Value && b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0
+        fastExp && !EngineKnobs.SdpaNoTf32.Value && b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1
+        && softcap == 0f && slidingWindow == 0
         && keyType == DType.F32
         && valueType == DType.F32 && _kernels is { HasDecodeLengths: true } kernels && kernels.DecodeLengthsSupports(d, group, keyType);
 
@@ -8865,7 +8866,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             int grp = kvGroup <= 0 ? 1 : kvGroup;
             bool gqaDecode = DecodeGqaEligible(b, tq, causal, hq, hkv, grp, d);
-            if (!gqaDecode && GroupedDeviceDecodeServes(fastExp, b, tq, grp, d, causal, kvLen, qOffset, softcap, slidingWindow, key.DType, value.DType))
+            if (!gqaDecode
+                && GroupedDeviceDecodeServes(fastExp, b, tq, grp, d, causal, kvLen, qOffset, softcap, slidingWindow, key.DType, value.DType))
             {
                 // One query row over a grouped cache the GQA decode kernel is not built for (head dim 256): the decode-lengths kernel reads
                 // each key once per group, where the split kernel below reads it once per query head. Its length is the position buffer's

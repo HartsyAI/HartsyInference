@@ -42,8 +42,9 @@ public sealed class Qwen4LinearMultiCudaTests
             long launchesBefore = backend.KernelLaunches;
             backend.LinearMulti(x, [.. weights.Select((w, i) => new LinearOp(grouped[i], w, null))]);
             // The grouped route is one activation quantize and one launch; one Linear per weight would launch at least once per weight.
-            if (launchesBefore >= 0)
-                Assert.True(backend.KernelLaunches - launchesBefore <= 2, $"{backend.KernelLaunches - launchesBefore} launches: the grouped route did not run");
+            Assert.True(launchesBefore >= 0, "the backend counts no launches; the route cannot be checked");
+            long launches = backend.KernelLaunches - launchesBefore;
+            Assert.True(launches <= 2, $"{launches} launches: the grouped route did not run");
             for (int i = 0; i < weights.Length; i++)
                 Assert.True(single[i].AsReadOnlySpan<float>().SequenceEqual(grouped[i].AsReadOnlySpan<float>()), $"weight {i} differs");
         }
