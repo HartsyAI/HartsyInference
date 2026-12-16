@@ -39,4 +39,7 @@
     <Compile Include="..\HartsyInference.ModelAssets.Tests\Tflite\TinyFlatBufferWriter.cs" Link="Shared\Tflite\TinyFlatBufferWriter.cs" />
     <Compile Include="..\HartsyInference.ModelAssets.Tests\Tflite\TinyTfliteModel.cs" Link="Shared\Tflite\TinyTfliteModel.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\TinyUniversalBrainCheckpoint.cs" Link="Shared\TinyUniversalBrainCheckpoint.cs" />
+  </ItemGroup>
 </Project>

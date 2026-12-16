@@ -82,6 +82,19 @@ public sealed record UniversalBrainConfig
     public static UniversalBrainConfig FromJson(string json)
     {
         ArgumentNullException.ThrowIfNull(json);
+        try
+        {
+            return Parse(json);
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            // GetProperty and the typed getters throw bare exceptions where a key or type is not what the release has; the usual cause is another model's config.json beside the file.
+            throw new InvalidDataException($"Universal Brain: this config.json is not the release's (a field is missing or has another type: {e.Message}). Is it another model's file?", e);
+        }
+    }
+
+    private static UniversalBrainConfig Parse(string json)
+    {
         using JsonDocument document = JsonDocument.Parse(json);
         JsonElement model = document.RootElement.GetProperty("brain_model_config");
         JsonElement encoder = model.GetProperty("encoder");
