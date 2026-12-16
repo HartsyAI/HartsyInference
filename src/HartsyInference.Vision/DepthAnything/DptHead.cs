@@ -41,24 +41,24 @@ public sealed class DptHead
     /// <summary>Loads the official checkpoint's <c>depth_head.*</c> tensors. <paramref name="coarsestHasSkipUnit"/> false is for a checkpoint whose coarsest
     /// fusion block has no <c>resConfUnit1</c> (Depth Anything 3 builds it without one); every other block always needs it. <paramref name="skyHead"/> also loads the
     /// <c>scratch.sky_output_conv2</c> decoder of Depth Anything 3's mono and metric models (<see cref="ForwardWithSky"/>). <paramref name="outputConvs"/> false is for a head
-    /// with its own output layers (VGGT-Omega's <c>proj</c> and <c>proj_conf</c>), which loads only the reassemble, unify and fusion parts.</summary>
+    /// with its own output layers (a <c>proj</c> and a <c>proj_conf</c> convolution), which loads only the reassemble, unify and fusion parts.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head", bool coarsestHasSkipUnit = true, bool skyHead = false,
         bool outputConvs = true)
     {
         string p = prefix.Length == 0 ? "" : prefix + ".";
         for (int i = 0; i < 4; i++)
         {
-            _projW[i] = Dinov2VisionEncoder.F32(w[$"{p}projects.{i}.weight"]);
-            _projB[i] = Dinov2VisionEncoder.F32(w[$"{p}projects.{i}.bias"]);
-            _layerRnW[i] = Dinov2VisionEncoder.F32(w[$"{p}scratch.layer{i + 1}_rn.weight"]);
+            _projW[i] = Dinov2VisionEncoder.F32(Need(w, $"{p}projects.{i}.weight", (long)_outChannels[i] * _inChannels));
+            _projB[i] = Dinov2VisionEncoder.F32(Need(w, $"{p}projects.{i}.bias", _outChannels[i]));
+            _layerRnW[i] = Dinov2VisionEncoder.F32(Need(w, $"{p}scratch.layer{i + 1}_rn.weight", 9L * _features * _outChannels[i]));
             _refinenets[i].LoadWeights(w, $"{p}scratch.refinenet{i + 1}", hasSkipUnit: i < 3 || coarsestHasSkipUnit);
         }
-        _resize0W = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.0.weight"]);
-        _resize0B = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.0.bias"]);
-        _resize1W = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.1.weight"]);
-        _resize1B = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.1.bias"]);
-        _resize3W = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.3.weight"]);
-        _resize3B = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.3.bias"]);
+        _resize0W = Dinov2VisionEncoder.F32(Need(w, $"{p}resize_layers.0.weight", 16L * _outChannels[0] * _outChannels[0]));
+        _resize0B = Dinov2VisionEncoder.F32(Need(w, $"{p}resize_layers.0.bias", _outChannels[0]));
+        _resize1W = Dinov2VisionEncoder.F32(Need(w, $"{p}resize_layers.1.weight", 4L * _outChannels[1] * _outChannels[1]));
+        _resize1B = Dinov2VisionEncoder.F32(Need(w, $"{p}resize_layers.1.bias", _outChannels[1]));
+        _resize3W = Dinov2VisionEncoder.F32(Need(w, $"{p}resize_layers.3.weight", 9L * _outChannels[3] * _outChannels[3]));
+        _resize3B = Dinov2VisionEncoder.F32(Need(w, $"{p}resize_layers.3.bias", _outChannels[3]));
         if (!outputConvs) return;
         _outConv1W = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv1.weight"]);
         _outConv1B = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv1.bias"]);
@@ -71,6 +71,16 @@ public sealed class DptHead
         _skyAB = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.0.bias"]);
         _skyBW = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.2.weight"]);
         _skyBB = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.2.bias"]);
+    }
+
+    // A named refusal in place of a bare KeyNotFoundException, and a check of the element count the architecture gives the tensor.
+    private static Tensor Need(IReadOnlyDictionary<string, Tensor> w, string key, long elements)
+    {
+        if (!w.TryGetValue(key, out Tensor? t))
+            throw new InvalidOperationException($"DPT head weight '{key}' is missing.");
+        if (t.ElementCount != elements)
+            throw new InvalidOperationException($"DPT head weight '{key}' is {t.Shape} ({t.ElementCount} values), expected {elements} values.");
+        return t;
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -167,7 +177,7 @@ public sealed class DptHead
 
     /// <summary>Coarse→fine fusion through <paramref name="refinenets"/>. refinenet4 has no skip input; refinenet1 upsamples by exactly 2×. Disposes
     /// <paramref name="rn"/> unless <paramref name="ownsRn"/> is false (a second chain reads the same features); the caller owns the result (the output of refinenet1).
-    /// <paramref name="finestScale"/> is how much refinenet1 upsamples (2 for Depth Anything; VGGT-Omega's keeps the finest feature's size, 1).</summary>
+    /// <paramref name="finestScale"/> is how much refinenet1 upsamples (2 for Depth Anything; 1 for a head that keeps the finest feature's size).</summary>
     internal static Tensor Fuse(IBackend backend, Tensor[] rn, FusionBlock[] refinenets, int features, Action<string, Tensor>? tap, string tapSuffix = "",
         bool ownsRn = true, int finestScale = 2)
     {

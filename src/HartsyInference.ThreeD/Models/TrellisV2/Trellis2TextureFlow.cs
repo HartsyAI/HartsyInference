@@ -51,7 +51,7 @@ public sealed class Trellis2TextureFlow : IDisposable
         => Forward(backend, x, shape, coords, tModel, cond, proj, null);
 
     /// <summary>As above, with <paramref name="residuals"/> (<c>[1, N, ModelChannels]</c> each, in the order of <paramref name="coords"/>) added to the tokens before the blocks of
-    /// their index: Grog3D's point adapters.</summary>
+    /// their index: a point-conditioned flow's adapters.</summary>
     public Tensor Forward(IBackend backend, Tensor x, Tensor shape, int[] coords, float tModel, Tensor cond, Tensor? proj, IReadOnlyList<Tensor>? residuals)
     {
         ArgumentNullException.ThrowIfNull(backend);

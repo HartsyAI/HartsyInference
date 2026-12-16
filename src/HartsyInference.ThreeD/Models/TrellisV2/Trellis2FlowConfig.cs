@@ -71,7 +71,7 @@ public sealed record Trellis2FlowConfig
     /// <summary>Whether every block adds <c>proj_linear(proj)</c> to its cross-attention output.</summary>
     public bool HasProjection => ImageAttentionMode == ProjectionAttentionMode;
 
-    /// <summary>The additions of a multi-view, point-conditioned flow such as Grog3D's (a per-view camera embedding and the per-voxel point branch), or null for a plain TRELLIS.2 or Pixal3D flow.</summary>
+    /// <summary>The additions of a multi-view, point-conditioned flow (a per-view camera embedding and the per-voxel point branch), or null for a plain TRELLIS.2 or Pixal3D flow.</summary>
     public Trellis2PointConditioningConfig? PointConditioning { get; init; }
 
     /// <summary>Key scope (below <c>blocks.N</c>) of the cross-attention tensors: the projection flows nest them in <c>cross_attn_block</c>.</summary>

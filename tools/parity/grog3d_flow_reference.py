@@ -1,5 +1,7 @@
 """Reference forward of Grog3D's conditioning and flow DiTs (facebookresearch/grog3d at 0522624e) on the CPU in float32.
 
+Licence: Grog3D (code and weights) is released for non-commercial research only (FAIR Noncommercial Research License). This script is a research tool for checking the engine against it; nothing it produces is for a hosted service.
+
 Runs the upstream modules (`grog3d.models.flow`, `camera`, `point_conditioning` and the vendored `trellis2_lite` blocks) with exactly three stand-ins, because the
 released code needs a GPU and half precision (the Docker image `hartsy-ref:grog3d` would carry the real packages; it could not be built when this was run):
 

@@ -1,6 +1,7 @@
 namespace HartsyInference.Vision.VggtOmega;
 
-/// <summary>The shape of a VGGT-Omega network: the released 1.14 B model, or a small one with the same structure for tests.</summary>
+/// <summary>The shape of a VGGT-Omega network: the released 1.14 B model, or a small one with the same structure for tests.
+/// <para>Non-commercial: VGGT-Omega is released under a research-only licence (see docs/Research/GROG3D_ARCHITECTURE.md); this code is for research use, not for a hosted service.</para></summary>
 public sealed record VggtOmegaConfig
 {
     /// <summary>The patch size of every view (16).</summary>

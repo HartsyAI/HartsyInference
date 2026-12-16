@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -14,7 +15,7 @@ namespace HartsyInference.ThreeD.Tests.Grog3D;
 public sealed class Grog3DFlowParityTests
 {
     private const double ContextBound = 1e-6, StateBound = 1e-5, ResidualBound = 1e-5, VelocityBound = 1e-5;
-    private const int Resolution = 4;
+    internal const int Resolution = 4;
 
     private static readonly Trellis2PointConditioningConfig Conditioning = new()
     {
@@ -26,7 +27,7 @@ public sealed class Grog3DFlowParityTests
 
     public Grog3DFlowParityTests(ITestOutputHelper output) => _output = output;
 
-    private static Trellis2FlowConfig Config(bool dense, int inChannels, int outChannels) => new()
+    internal static Trellis2FlowConfig Config(bool dense, int inChannels, int outChannels) => new()
     {
         Dense = dense, Resolution = Resolution, InChannels = inChannels, OutChannels = outChannels, ModelChannels = 64, CondChannels = 32, NumBlocks = 2, NumHeads = 2,
         MlpRatio = 2.0, PointConditioning = Conditioning,
@@ -222,7 +223,7 @@ public sealed class Grog3DFlowParityTests
     }
 
     /// <summary>One flow's tensors of the fixture: its weights (the <c>p.w.</c> entries under their checkpoint names) and everything else under its full name.</summary>
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly string _prefix;
         private readonly Dictionary<string, Tensor> _all;
@@ -273,10 +274,12 @@ public sealed class Grog3DFlowParityTests
 
         /// <summary>The packed context, the voxel features of the flow's tokens and the first adapter's residual. For a dense flow the tokens are every cell; for a sparse one, the cells of
         /// <paramref name="coords"/>. The caller owns the three tensors.</summary>
-        internal (Tensor Context, Tensor State, Tensor Residual) Stages(CpuBackend backend, Trellis2FlowWeights weights, int resolution, int[]? coords = null)
+        internal (Tensor Context, Tensor State, Tensor Residual) Stages(IBackend backend, Trellis2FlowWeights weights, int resolution, int[]? coords = null)
         {
             Trellis2ViewContext view = new(weights);
             Trellis2PointPerceiver perceiver = new(weights, resolution);
+            backend.PreloadWeights(view.EnumerateWeights());
+            backend.PreloadWeights(perceiver.EnumerateWeights());
             Tensor cond = _all[_prefix + ".in.cond"];
             Tensor packed = view.Pack(backend, cond, _all[_prefix + ".in.camera_tokens"]);
             Tensor context = packed;

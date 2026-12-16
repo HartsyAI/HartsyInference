@@ -9,7 +9,8 @@ namespace HartsyInference.Vision.VggtOmega;
 /// <summary>The VGGT-Omega aggregator: a DINOv3-style ViT embeds every view, each view gets a camera token and register tokens, and the views then alternate between a
 /// frame block (each view on its own, RoPE on the patches) and an inter-frame block (all views as one sequence, no RoPE; in the register blocks only the camera and
 /// register tokens attend to each other). Frame and inter-frame blocks are separate weights with a per-head LayerNorm on Q and K.
-/// <para>The blocks are <c>Dinov3Layer</c>s and the ViT is <c>Dinov3VisionEncoder</c>, read from VGGT-Omega's own key names.</para></summary>
+/// <para>The blocks are <c>Dinov3Layer</c>s and the ViT is <c>Dinov3VisionEncoder</c>, read from VGGT-Omega's own key names.</para>
+/// <para>Non-commercial: VGGT-Omega is released under a research-only licence (see docs/Research/GROG3D_ARCHITECTURE.md); this code is for research use, not for a hosted service.</para></summary>
 public sealed class VggtOmegaAggregator : IDisposable
 {
     private static readonly float[] ImageMean = [0.485f, 0.456f, 0.406f];
@@ -60,9 +61,9 @@ public sealed class VggtOmegaAggregator : IDisposable
         LayerNormEps = c.Eps,
     };
 
-    /// <summary>Loads the <c>aggregator.*</c> tensors of a VGGT-Omega checkpoint under <paramref name="prefix"/>; shapes are checked.</summary>
-    /// <exception cref="InvalidOperationException">A tensor is missing or has another shape.</exception>
-    /// <exception cref="NotSupportedException">A weight is quantized, or a key-bias mask is not the 1/0/1 mask.</exception>
+    /// <summary>Loads the <c>aggregator.*</c> tensors of a VGGT-Omega checkpoint under <paramref name="prefix"/>; shapes are checked, and a key the loader does not know is refused.</summary>
+    /// <exception cref="InvalidOperationException">A tensor is missing, has another shape or type, or the file holds a key this loader does not know.</exception>
+    /// <exception cref="NotSupportedException">A weight is quantized, or a key-bias mask leaves a key bias.</exception>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "aggregator.")
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -146,7 +147,10 @@ public sealed class VggtOmegaAggregator : IDisposable
         }
     }
 
-    /// <summary>Runs the scene: <paramref name="pixels"/> is <c>[views, 3, H, W]</c> in [0, 1] (H and W multiples of the patch size). The caller owns the result.</summary>
+    /// <summary>Runs the scene: <paramref name="pixels"/> is <c>[views, 3, H, W]</c> in [0, 1] (H and W multiples of the patch size). The caller owns the result.
+    /// <para>No view limit is enforced. The inter-frame blocks attend over all views' tokens as one sequence, so memory and time grow with the number of views times the
+    /// tokens per view, and the attention part with its square. Checked with four views on the released weights and with ten on the tiny fixture; the dense head runs the
+    /// views in chunks of <see cref="VggtOmegaDenseHead.ViewsPerChunk"/>.</para></summary>
     /// <param name="tap">Receives named intermediates for the parity harness: <c>patch_embed</c> (the ViT's patch tokens), <c>frame{i}</c> and <c>inter{i}</c> (the block outputs; a
     /// register block's is the camera and register rows of every view only). Borrowed for the call.</param>
     public VggtOmegaTokens Encode(IBackend backend, Tensor pixels, Action<string, Tensor>? tap = null)
@@ -261,7 +265,10 @@ public sealed class VggtOmegaAggregator : IDisposable
     private Tensor GlobalBlock(IBackend backend, int block, Tensor frame, int views, int tokens, Action<string, Tensor>? tap)
     {
         int d = _config.Dim;
-        using Tensor joint = frame.Reshape(new TensorShape(1, (long)views * tokens, d));
+        // A copy made on the device under the joint shape: Reshape of a resident tensor reads it back and uploads it again, and the frame is still needed.
+        using Tensor copy = new(frame.Shape, DType.F32);
+        backend.CopyInto(copy, frame);
+        using Tensor joint = copy.IntoShape(new TensorShape(1, (long)views * tokens, d));
         Tensor output = _interBlocks[block].Forward(backend, joint, null, null);
         tap?.Invoke($"inter{block}", output);
         return output.IntoShape(new TensorShape(views, tokens, d));

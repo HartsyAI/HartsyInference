@@ -4,13 +4,14 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
 /// <summary>
-/// The per-voxel point branch of a point-conditioned flow (Grog3D's; <c>PerceiverVoxelPointAggregator</c> and the adapters of <c>VoxelPointResidual</c>): the packed VGGT-Omega points of each voxel
+/// The per-voxel point branch of a point-conditioned flow (upstream's <c>PerceiverVoxelPointAggregator</c> and the adapters of <c>VoxelPointResidual</c>): the packed points of each voxel
 /// <c>[P, 31]</c> are projected to the Perceiver width, and the voxel's query (a linear of the sinusoidal features of its cell centre) cross-attends to them through
 /// pre-norm blocks (<c>nn.MultiheadAttention</c> plus a GELU MLP). A voxel without points gets zeros. A small adapter (LayerNorm, Linear, SiLU, Linear, SiLU, Linear, none with a
 /// bias) then turns the voxel features into the residual added to a flow's tokens before a block.
 /// <para>Voxels are independent, so they are processed in chunks that bound the working set (a scene holds up to a million points, which at 1024 channels would not fit as
 /// one context); the per-voxel attention is a host loop over the chunk's keys, a tiny share of the work next to the linears. The weights are borrowed from
 /// <see cref="Trellis2FlowWeights"/>, which must outlive this object.</para>
+/// <para>Non-commercial: Grog3D, whose point-conditioned flow this is, is released under the FAIR Noncommercial Research License; a flow built on this type is for research use, not for a hosted service.</para>
 /// </summary>
 public sealed class Trellis2PointPerceiver
 {
@@ -192,12 +193,14 @@ public sealed class Trellis2PointPerceiver
         return residual;
     }
 
-    // The queries of every cell: Linear(cat(c, sin(c * 2^k), cos(c * 2^k))) of the cell centre c in [-1, 1]; features of axis a and octave k at a * K + k.
+    // The queries of every cell: Linear(cat(c, sin(c * 2^k), cos(c * 2^k))) of the cell centre c in [-1, 1], the backend's Fourier embedding with the coordinates kept
+    // (features of axis a and octave k at a * K + k after the three coordinates, sines then cosines).
     private Tensor QueryEmbedding(IBackend backend)
     {
-        int r = _resolution, cells = r * r * r, octaves = _config.QueryFrequencies, inputs = 3 * (2 * octaves + 1);
-        using Tensor features = new(new TensorShape(cells, inputs), DType.F32);
-        Span<float> f = features.AsSpan<float>();
+        int r = _resolution, cells = r * r * r;
+        FourierEmbedSpec spec = new(3, _config.QueryFrequencies, true);
+        using Tensor centres = new(new TensorShape(cells, 3), DType.F32);
+        Span<float> c = centres.AsSpan<float>();
         Span<float> axis = r <= 1024 ? stackalloc float[r] : new float[r];
         for (int i = 0; i < r; i++)
         {
@@ -211,22 +214,15 @@ public sealed class Trellis2PointPerceiver
             {
                 for (int z = 0; z < r; z++, cell++)
                 {
-                    Span<float> row = f.Slice(cell * inputs, inputs);
-                    Span<float> centre = [axis[x], axis[y], axis[z]];
-                    for (int a = 0; a < 3; a++)
-                    {
-                        row[a] = centre[a];
-                        for (int k = 0; k < octaves; k++)
-                        {
-                            float scaled = centre[a] * MathF.Pow(2f, k);
-                            row[3 + a * octaves + k] = MathF.Sin(scaled);
-                            row[3 + 3 * octaves + a * octaves + k] = MathF.Cos(scaled);
-                        }
-                    }
+                    c[cell * 3] = axis[x];
+                    c[cell * 3 + 1] = axis[y];
+                    c[cell * 3 + 2] = axis[z];
                 }
             }
         }
 
+        using Tensor features = new(new TensorShape(cells, spec.Width), DType.F32);
+        backend.FourierEmbed(features, centres, spec);
         Tensor queries = new(new TensorShape(cells, _config.PointChannels), DType.F32);
         backend.Linear(queries, features, _weights["point_conditioning.aggregator.query_embedding.linear.weight"],
             _weights["point_conditioning.aggregator.query_embedding.linear.bias"]);

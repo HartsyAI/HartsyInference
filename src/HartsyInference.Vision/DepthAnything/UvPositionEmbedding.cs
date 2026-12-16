@@ -3,7 +3,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Vision.DepthAnything;
 
-/// <summary>The UV sine-cosine position embedding Depth Anything 3 and VGGT-Omega add to their DPT feature maps (upstream <c>create_uv_grid</c> and <c>position_grid_to_embed</c>,
+/// <summary>The UV sine-cosine position embedding the DPT heads of Depth Anything 3 and of other multi-view networks add to their feature maps (upstream <c>create_uv_grid</c> and <c>position_grid_to_embed</c>,
 /// omega₀ = 100, scaled by 0.1). One instance caches the tables of the last few shapes it was asked for; it is not thread-safe.</summary>
 internal sealed class UvPositionEmbedding
 {

@@ -38,7 +38,7 @@ public sealed class Trellis2SparseStructureFlow : IDisposable
     public Tensor Forward(IBackend backend, Tensor latent, float tModel, Tensor cond, Tensor? proj) => Forward(backend, latent, tModel, cond, proj, null);
 
     /// <summary>As above, with <paramref name="residuals"/> (<c>[1, R³, ModelChannels]</c> each, in the latent's x-major order) added to the tokens before the blocks of their
-    /// index: Grog3D's point adapters.</summary>
+    /// index: a point-conditioned flow's adapters.</summary>
     public Tensor Forward(IBackend backend, Tensor latent, float tModel, Tensor cond, Tensor? proj, IReadOnlyList<Tensor>? residuals)
     {
         ArgumentNullException.ThrowIfNull(backend);
