@@ -2,7 +2,7 @@
 
 This is the plan for the first end-to-end run of Qwen4-35B-A3B (`qwen4exp`, the ggml-org Q4_K_M GGUF) on a rented CUDA pod, and
 the runbook for it. `scripts/qwen4_pod_run.sh` runs every stage below; each stage writes its logs and records to one run folder,
-and `collect` summarizes them. **The campaign has not run as one gated run.** Pods have since run the GPU test lanes, real-weight chat, image chat, the speed runs and one llama.cpp comparison (2026-12-09, one prompt, a pre-series engine). Where the model stands today is in the Qwen4 section of
+and `collect` summarizes them. **The campaign has not run as one gated run.** Pods have since run the GPU test lanes, real-weight chat, image chat, the speed runs and llama.cpp comparisons (2026-12-09 on a pre-series engine, one prompt; 2026-12-16 on the series head, two prompts). Where the model stands today is in the Qwen4 section of
 [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md); the open device question it should help settle is the Qwen4 step-8 divergence in
 [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md).
 
