@@ -1,0 +1,16 @@
+{
+  "id": "t11_long_file",
+  "title": "Change one function in a 600-line legacy module",
+  "ticket": "LED-2264",
+  "prompt": "`legacy/ledger.py` is a 600-line legacy module; many reports depend on it. Change ONLY `normalize_account_code` so that it also accepts: surrounding whitespace, lowercase letters, a missing dash (`abc1234`), and an optional `ACCT:` prefix in any case with optional spaces after the colon (`acct: XYZ0001`). It must always return the canonical form `ABC-1234`, and keep raising ValueError for anything else (for example `AB-1234`, `ABC 1234`, `ABC--1234`, `ACCT:`, `ACCT:ACCT:ABC-1234`, non-strings). Every other function in the module must keep its exact behaviour. The file is long: read the parts you need and use edit_file for a targeted change rather than rewriting the whole file.",
+  "grading": {
+    "kind": "unittest"
+  },
+  "solution_edits": [
+    {
+      "path": "legacy/ledger.py",
+      "old": "def normalize_account_code(code):\n    \"\"\"Return the canonical account code ``AAA-0000`` (three capital letters, a dash, four digits).\n\n    Raises ValueError for anything that is not already in exactly that form.\n    \"\"\"\n    if not isinstance(code, str) or not ACCOUNT_CODE.match(code):\n        raise ValueError(f\"bad account code {code!r}\")\n    return code\n",
+      "new": "def normalize_account_code(code):\n    \"\"\"Return the canonical account code ``AAA-0000`` (three capital letters, a dash, four digits).\n\n    Accepts surrounding whitespace, lowercase letters, a missing dash and an optional ``ACCT:`` prefix\n    (any case, optional spaces after the colon). Raises ValueError for anything else.\n    \"\"\"\n    if not isinstance(code, str):\n        raise ValueError(f\"bad account code {code!r}\")\n    text = code.strip()\n    if text[:5].upper() == \"ACCT:\":\n        text = text[5:].strip()\n    match = re.match(r\"^([A-Za-z]{3})-?([0-9]{4})$\", text)\n    if not match:\n        raise ValueError(f\"bad account code {code!r}\")\n    return f\"{match.group(1).upper()}-{match.group(2)}\"\n"
+    }
+  ]
+}
