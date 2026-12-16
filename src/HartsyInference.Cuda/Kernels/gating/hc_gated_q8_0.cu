@@ -74,6 +74,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_gated_down_q8_0(
     float acc[HC_GATED_MAX_ROWS];
 #pragma unroll
     for (int t = 0; t < HC_GATED_MAX_ROWS; t++) acc[t] = 0.0f;
+#pragma unroll 4
     for (int c = lane * 4; c < d; c += 128)
     {
         const float4 wv = q8_0_load4(wr, g * d + c);
@@ -176,6 +177,92 @@ extern "C" __global__ void __launch_bounds__(256) hc_gated_up_q8_0(
                 mixed[(size_t)t * d + c] = sum[t] * invN;
             }
         }
+    }
+}
+
+// hc_gated_up_q8_0 with each (column, group) row of up given its own warp: a block holds HC_GATED_UP_COLS columns, its warps take the
+// columns' n group rows, and one thread per column and row adds the n gated terms in group order. The values and the order of every sum
+// are hc_gated_up_q8_0's, so the bits are too; n times the warps keep more of the up weights in flight on a one-token step.
+// Dynamic shared memory: (T * r + T * n + 2 * T * HC_GATED_UP_COLS * n) floats.
+#define HC_GATED_UP_COLS 2
+extern "C" __global__ void __launch_bounds__(256) hc_gated_up_rows_q8_0(
+    const float* __restrict__ x, const float* __restrict__ w, const unsigned char* __restrict__ up,
+    const float* __restrict__ partial, const float* __restrict__ ss, float* __restrict__ mixed, float* __restrict__ inject,
+    int T, int n, int d, int r, int rows, float eps)
+{
+    extern __shared__ float smem[];
+    float* low = smem;                                  // [T, r]
+    float* inv = smem + T * r;                          // [T, n]
+    float* gates = inv + T * n;                         // [cols * n, T]
+    float* xns = gates + T * HC_GATED_UP_COLS * n;      // [cols * n, T]
+    const int D = n * d;
+    const size_t rowBytes = (size_t)(r / Q8_0_BLOCK) * Q8_0_BYTES;
+    const float invN = 1.0f / (float)n;
+    for (int i = threadIdx.x; i < T * n; i += blockDim.x) inv[i] = 1.0f / sqrtf(ss[i] / (float)d + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < T * r; i += blockDim.x)
+    {
+        const int t = i / r, j = i - t * r;
+        const float* p = partial + ((size_t)t * rows + j) * n;
+        float z = 0.0f;
+        for (int g = 0; g < n; g++) z += inv[t * n + g] * p[g];
+        z *= invN;
+        low[i] = z / (1.0f + expf(-z));
+    }
+    if (blockIdx.x == 0 && inject != nullptr)
+    {
+        for (int i = threadIdx.x; i < T * n; i += blockDim.x)
+        {
+            const int t = i / n, k = i - t * n;
+            const float* p = partial + ((size_t)t * rows + r + k) * n;
+            float z = 0.0f;
+            for (int g = 0; g < n; g++) z += inv[t * n + g] * p[g];
+            inject[i] = 2.0f * sigmoid_f(z * invN);
+        }
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warps = blockDim.x >> 5, c0 = blockIdx.x * HC_GATED_UP_COLS;
+    for (int task = threadIdx.x >> 5; task < HC_GATED_UP_COLS * n; task += warps)
+    {
+        const int cc = task / n, g = task - cc * n, c = c0 + cc;
+        if (c >= d) continue;
+        const int row = g * d + c;
+        const unsigned char* ur = up + (size_t)row * rowBytes;
+        float dot[HC_GATED_MAX_ROWS];
+#pragma unroll
+        for (int t = 0; t < HC_GATED_MAX_ROWS; t++) dot[t] = 0.0f;
+        for (int k = lane * 4; k < r; k += 128)
+        {
+            const float4 uv = q8_0_load4(ur, k);
+#pragma unroll
+            for (int t = 0; t < HC_GATED_MAX_ROWS; t++)
+            {
+                if (t >= T) break;
+                const float* l = low + t * r + k;
+                dot[t] += uv.x * l[0] + uv.y * l[1] + uv.z * l[2] + uv.w * l[3];
+            }
+        }
+        const float wn = w[row];
+#pragma unroll
+        for (int t = 0; t < HC_GATED_MAX_ROWS; t++)
+        {
+            if (t >= T) break;
+            const float gate = sigmoid_f(warp_sum(dot[t]));
+            if (lane == 0)
+            {
+                gates[task * T + t] = gate;
+                xns[task * T + t] = x[(size_t)t * D + row] * inv[t * n + g] * wn;
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < HC_GATED_UP_COLS * T; i += blockDim.x)
+    {
+        const int cc = i / T, t = i - cc * T, c = c0 + cc;
+        if (c >= d) continue;
+        float sum = 0.0f;
+        for (int g = 0; g < n; g++) sum += gates[(cc * n + g) * T + t] * xns[(cc * n + g) * T + t];
+        mixed[(size_t)t * d + c] = sum * invN;
     }
 }
 

@@ -207,7 +207,7 @@ public sealed partial class CudaBackend
         using OpScope _op = EnterOp(nameof(FlashAttention));
         EnsureKernels();
         using Tensor lengths = new(new TensorShape(batch), DType.I32);
-        c.SequenceLengths.CopyTo(lengths.AsSpan<int>());
+        c.SequenceLengths!.CopyTo(lengths.AsSpan<int>());
         ulong pQ = 0, pK = 0, pV = 0, pLengths = 0, pOut = 0, pLse = 0, pTable = 0;
         bool cachedOutput = false, cachedLse = false;
         DecodePartials partials = default;
@@ -219,8 +219,16 @@ public sealed partial class CudaBackend
             // The lengths are the host's and change every step: they are uploaded for the call. A caller that issues this
             // for every layer of a step uploads the same array each time; before one does, the lengths should arrive as a
             // tensor its owner replaces, as the page table does.
-            pLengths = GpuTransferHelper.CopyToDevice(lengths);
-            AttentionEvidence.Observed(AttentionEvidenceKind.StagingCopy, "cuda.flash.decode.lengths", batch * sizeof(int));
+            // A caller that keeps the lengths on the device (a captured step) hands them over as a tensor its owner rewrites.
+            if (c.DeviceSequenceLengths is { } deviceLengths)
+            {
+                pLengths = GpuTransferHelper.CopyToDevice(deviceLengths);
+            }
+            else
+            {
+                pLengths = GpuTransferHelper.CopyToDevice(lengths);
+                AttentionEvidence.Observed(AttentionEvidenceKind.StagingCopy, "cuda.flash.decode.lengths", batch * sizeof(int));
+            }
             int tableStride = 0, pageShift = 0;
             if (c.KvPages is { } pages)
             {
