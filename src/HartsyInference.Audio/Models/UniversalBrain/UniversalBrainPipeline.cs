@@ -8,6 +8,9 @@ namespace HartsyInference.Audio.Models.UniversalBrain;
 /// A research tool, not a medical device.</summary>
 public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, UniversalBrainConfig config)
 {
+    /// <summary>What every result of this model says about its use and its licence.</summary>
+    public const string Notice = "Research encoder, not a medical device and not for diagnosis. The weights are CC-BY-NC-4.0 (non-commercial).";
+
     /// <summary>Encodes <paramref name="channels"/> (one array per channel at <paramref name="sampleRateHz"/>, equal lengths).</summary>
     /// <param name="positions"><c>[channels, 3]</c> in MNI305 metres, or null when no position is known (every channel then takes the learned unknown-position embedding).</param>
     /// <exception cref="ArgumentException">The inputs do not fit: no channels, unequal lengths, bad positions, a rate other than the encoder's with
@@ -54,25 +57,16 @@ public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, Univer
         {
             throw new ArgumentOutOfRangeException(nameof(options), "The window holds no samples.");
         }
-        List<int> starts = [];
-        for (int s = 0; s + window <= total; s += hop)
-        {
-            starts.Add(s);
-        }
-        // A tail shorter than a window is covered by one last window that ends with the recording, overlapping the one before.
-        if (starts[^1] + window < total)
-        {
-            starts.Add(total - window);
-        }
+        int[] starts = RecordingFilter.WindowStarts(total, window, hop);
 
         int patches = (window + config.PatchSamples - 1) / config.PatchSamples;
         int width = config.Dim;
         int channelCount = channels.Length;
-        float[] tokens = new float[(long)starts.Count * channelCount * patches * width];
-        float[] registers = new float[starts.Count * config.Registers * width];
-        double[] startSeconds = new double[starts.Count];
+        float[] tokens = new float[(long)starts.Length * channelCount * patches * width];
+        float[] registers = new float[starts.Length * config.Registers * width];
+        double[] startSeconds = new double[starts.Length];
         float[] flat = new float[channelCount * window];
-        for (int w = 0; w < starts.Count; w++)
+        for (int w = 0; w < starts.Length; w++)
         {
             float[][] cut = RecordingFilter.Window(prepared, starts[w], window, options.Preprocess ? options.Clamp : null);
             for (int c = 0; c < channelCount; c++)
@@ -84,6 +78,6 @@ public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, Univer
             output.Registers.CopyTo(registers, w * config.Registers * width);
             startSeconds[w] = starts[w] / rate;
         }
-        return new UniversalBrainEmbedding(starts.Count, channelCount, patches, width, config.Registers, tokens, registers, startSeconds, rate);
+        return new UniversalBrainEmbedding(starts.Length, channelCount, patches, width, config.Registers, tokens, registers, startSeconds, rate);
     }
 }

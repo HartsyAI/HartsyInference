@@ -3,8 +3,8 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>The tokens of a recording: one token per channel and 0.5 s patch of each window, and the register tokens of each window.</summary>
 public sealed record SignalEmbedResult
 {
-    /// <summary>What every result carries: the encoder is for research, and its weights are licensed for non-commercial use.</summary>
-    public const string Notice = "Research encoder, not a medical device and not for diagnosis. The weights are CC-BY-NC-4.0 (non-commercial).";
+    /// <summary>What the model's makers' terms and its intended use require every result to say, for example that it is for research and what its licence allows.</summary>
+    public required string Notice { get; init; }
 
     /// <summary>The device that was encoded.</summary>
     public required string Device { get; init; }

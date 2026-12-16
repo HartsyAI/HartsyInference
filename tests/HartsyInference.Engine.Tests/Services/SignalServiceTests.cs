@@ -47,7 +47,7 @@ public sealed class SignalServiceTests : IDisposable
         Assert.Equal([0.0, 2.0], first.WindowStartSeconds);
         Assert.Equal(first.Tokens, second.Tokens);
         Assert.Contains(first.Tokens, v => v != 0f);
-        Assert.Contains("not a medical device", SignalEmbedResult.Notice);
+        Assert.Contains("not a medical device", first.Notice);
     }
 
     [Fact]

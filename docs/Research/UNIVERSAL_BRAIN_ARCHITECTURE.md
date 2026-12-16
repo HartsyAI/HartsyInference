@@ -41,7 +41,7 @@ to ±20.
 
 ## Scope: what is not built
 
-- Only **EEG**. MEG, iEEG, fMRI and fNIRS are refused by name (`NotSupportedException`, API 400) with the reason: their tokenizers have other input
+- Only **EEG**. MEG, iEEG, fMRI and fNIRS are refused by name (`NotSupportedException`; the API answers 501) with the reason: their tokenizers have other input
   layers, extractors and position conventions that were not ported.
 - No file readers (EDF, FIF, MNE objects, CIFTI): the input is an array. `tools/parity/universal_brain_edf_to_npy.py` shows one way to get it.
 - No electrode-name to position table: the caller supplies positions (or none, and every channel takes the unknown-position embedding).

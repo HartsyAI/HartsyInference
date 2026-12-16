@@ -81,6 +81,27 @@ public static class RecordingFilter
         return current;
     }
 
+    /// <summary>Where windows of <paramref name="window"/> samples start in a recording of <paramref name="total"/> samples: every <paramref name="hop"/>
+    /// samples while a whole window fits, then one last window that ends with the recording when a tail is left over. A recording shorter than a window gets one window of
+    /// its whole length.</summary>
+    public static int[] WindowStarts(int total, int window, int hop)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(total, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(window, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(hop, 1);
+        int size = Math.Min(window, total);
+        List<int> starts = [];
+        for (int s = 0; s + size <= total; s += hop)
+        {
+            starts.Add(s);
+        }
+        if (starts[^1] + size < total)
+        {
+            starts.Add(total - size);
+        }
+        return [.. starts];
+    }
+
     /// <summary>Cuts <paramref name="count"/> samples starting at <paramref name="startSample"/> from every channel, shifting the start back at the end of the recording, and clamps to ±<paramref name="clamp"/> when given.</summary>
     public static float[][] Window(double[][] channels, int startSample, int count, double? clamp)
     {

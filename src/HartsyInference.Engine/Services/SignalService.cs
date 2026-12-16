@@ -42,6 +42,7 @@ public sealed class SignalService : ISignalService, IDisposable
         return Task.FromResult(new SignalEmbedResult
         {
             Device = UniversalBrainDevices.Eeg,
+            Notice = UniversalBrainPipeline.Notice,
             Windows = embedding.Windows,
             Channels = embedding.Channels,
             Patches = embedding.Patches,
