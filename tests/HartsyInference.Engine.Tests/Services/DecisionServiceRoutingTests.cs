@@ -13,8 +13,12 @@ public sealed class DecisionServiceRoutingTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
-    private Task<string> Decide() => new InferenceEngine("cpu").Decisions.DecideAsync(
-        new ModelSpec { Requested = "x", Modality = Modality.Decision, LocalPath = _directory }, """{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}""");
+    private async Task<string> Decide()
+    {
+        using InferenceEngine engine = new("cpu");
+        return await engine.Decisions.DecideAsync(
+            new ModelSpec { Requested = "x", Modality = Modality.Decision, LocalPath = _directory }, """{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}""");
+    }
 
     [Fact]
     public async Task ADirectoryNamingNemotronForDecision_IsReadAsANemotronRelease()
