@@ -166,6 +166,18 @@ public static class GenerationDispatch
         File.WriteAllText(path, sb.ToString());
     }
 
+    /// <summary>The token limit the CLI sets on a text request, or null to leave it to the engine: the length of a forced reply, else the one the caller
+    /// chose with <c>--max-tokens</c>, else 256, except for a model that writes long replies by nature, which fills in its own. The seeded 256 of the
+    /// parameter table is not a choice.</summary>
+    internal static int? RequestedLimit(ParamState parameters, int forcedCount, bool returnsSvg)
+    {
+        if (forcedCount > 0)
+            return forcedCount;
+        if (parameters.WasChosen("max-tokens") && parameters.GetIntOrNull("max-tokens") is int chosen)
+            return chosen;
+        return returnsSvg ? null : 256;
+    }
+
     /// <summary>Turns a stream's failed end into the exception the one-shot path would have thrown, so the CLI reports it and exits non-zero:
     /// an error (a refusal included) as <see cref="InvalidOperationException"/> with the engine's message, a cancellation as <see cref="OperationCanceledException"/>.</summary>
     internal static void ThrowIfFailed(StopReason stop, string? message, Exception? fault = null)
@@ -248,7 +260,7 @@ public static class GenerationDispatch
         };
         // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.
         bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
-        int? requestedLimit = forced is { Count: > 0 } ? forced.Count : parameters.GetIntOrNull("max-tokens") ?? (returnsSvg ? null : 256);
+        int? requestedLimit = RequestedLimit(parameters, forced?.Count ?? 0, returnsSvg);
         if (requestedLimit is int limit)
             request = request with { MaxTokens = limit };
 

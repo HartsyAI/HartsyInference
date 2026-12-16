@@ -1,5 +1,6 @@
 using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Requests;
 using Xunit;
 
@@ -56,4 +57,31 @@ public sealed class TextStreamFailureTests
     [InlineData(StopReason.Length)]
     [InlineData(StopReason.ToolCall)]
     public void ACompletedStop_DoesNotThrow(StopReason stop) => GenerationDispatch.ThrowIfFailed(stop, null);
+
+    [Fact]
+    public void ALimitTheCallerNeverSetIsLeftToAModelWithItsOwnAndIs256ForOthers()
+    {
+        ParamState untouched = new(Modality.Text);
+
+        Assert.False(untouched.WasChosen("max-tokens"));
+        Assert.Null(GenerationDispatch.RequestedLimit(untouched, 0, returnsSvg: true));
+        Assert.Equal(256, GenerationDispatch.RequestedLimit(untouched, 0, returnsSvg: false));
+    }
+
+    [Fact]
+    public void ALimitTheCallerSetWinsForEveryModelAndAForcedReplyFixesItsOwnLength()
+    {
+        ParamState chosen = new(Modality.Text);
+        chosen.Put("max-tokens", "900");
+
+        Assert.Equal(900, GenerationDispatch.RequestedLimit(chosen, 0, returnsSvg: true));
+        Assert.Equal(900, GenerationDispatch.RequestedLimit(chosen, 0, returnsSvg: false));
+        Assert.Equal(7, GenerationDispatch.RequestedLimit(chosen, 7, returnsSvg: true));
+
+        ParamState reset = chosen;
+        reset.Reset();
+        Assert.False(reset.WasChosen("max-tokens"));
+        Assert.True(chosen.TrySet("max-tokens", "64"));
+        Assert.Equal(64, GenerationDispatch.RequestedLimit(chosen, 0, returnsSvg: true));
+    }
 }
