@@ -1,3 +1,6 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Heads;
 using HartsyInference.Diffusion.Streaming;
@@ -34,6 +37,15 @@ public sealed class ConvPixelHeadChunkSizeTests
         }
         Assert.Equal(0, head.ChunkFramesFor(GridHeight, GridWidth, Frames, head.WorkspaceBytes(GridHeight, GridWidth, Frames)));
         Assert.Equal(1, head.ChunkFramesFor(GridHeight, GridWidth, Frames, 0));
+    }
+
+    [Fact]
+    public void ABudgetLeavesTheWindowsHeadroomFree()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, FreeMemory>();
+        long headroom = OperatingSystem.IsWindows() ? EngineKnobs.PreloadHeadroomMb.Value << 20 : 0;
+
+        Assert.Equal(FreeMemory.Bytes - headroom, ChunkPlanner.SpendableBytes(backend));
     }
 
     [Fact]
@@ -77,5 +89,14 @@ public sealed class ConvPixelHeadChunkSizeTests
             made.Add(tensor);
             return tensor;
         }
+    }
+
+    /// <summary>A backend that only knows how much memory is free.</summary>
+    public class FreeMemory : DispatchProxy
+    {
+        internal const long Bytes = 9L << 30;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            targetMethod!.Name == nameof(IBackend.FreeMemoryBytes) ? Bytes : throw new NotSupportedException(targetMethod.Name);
     }
 }

@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Layers;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
@@ -135,7 +136,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
         foreach (UpBlock block in _blocks)
         {
             pixels *= 4;
-            long padded = block.Weight.Shape[1] * (2L * frames + 2), output = (long)block.Conv.OutChannels * frames;
+            long padded = block.Up.Channels * (2L * frames + 2), output = (long)block.Conv.OutChannels * frames;
             largest = Math.Max(largest, (padded + output) * pixels * sizeof(float));
         }
         return WorkspaceFactor * largest + WorkspaceFixedBytes;
@@ -196,8 +197,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
         foreach (Tensor tensor in _bottleneck.EnumerateWeights()) yield return tensor;
         foreach (UpBlock block in _blocks)
         {
-            yield return block.Weight;
-            if (block.Bias is not null) yield return block.Bias;
+            foreach (Tensor tensor in block.Up.EnumerateWeights()) yield return tensor;
             foreach (Tensor tensor in block.Conv.EnumerateWeights()) yield return tensor;
         }
         foreach (Tensor tensor in _output.EnumerateWeights()) yield return tensor;
@@ -227,7 +227,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
         current = ConsumingOps.Silu(backend, current);
         for (int i = 0; i < _blocks.Count; i++)
         {
-            current = TransposeFrames(backend, current, _blocks[i].Weight, _blocks[i].Bias, frames, height, width);
+            current = TransposeFrames(backend, current, _blocks[i].Up, frames, height, width);
             WanVideoDebugDump.Dump($"head.up.{i}", current);
             height *= 2;
             width *= 2;
@@ -303,24 +303,12 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 
     // [1, C, T, h, w] -> a 2x2 stride-2 transposed convolution on every frame -> [1, Cmid, T, 2h, 2w]. The frames ride the
     // batch dimension of the 2-D op, so the layout is permuted to [T, C, h, w] and back.
-    private static Tensor TransposeFrames(IBackend backend, Tensor input, Tensor weight, Tensor? bias, int frames, int height, int width)
+    private static Tensor TransposeFrames(IBackend backend, Tensor input, SubpixelConvTranspose2d up, int frames, int height, int width)
     {
-        int inChannels = (int)weight.Shape[0], midChannels = (int)weight.Shape[1];
+        int inChannels = (int)input.Shape[1], midChannels = up.Channels;
         Tensor perFrame = SwapLeadingAxes(backend, input, new TensorShape([(long)frames, inChannels, height, width]), inChannels, frames, height * width);
         Tensor convolved;
-        using (perFrame)
-        {
-            convolved = new Tensor(new TensorShape([(long)frames, midChannels, 2 * height, 2 * width]), DType.F32);
-            try
-            {
-                backend.ConvTranspose2d(convolved, perFrame, weight, bias, 2, 2, 0, 0);
-            }
-            catch
-            {
-                convolved.Dispose();
-                throw;
-            }
-        }
+        using (perFrame) convolved = up.Forward(backend, perFrame);
         return SwapLeadingAxes(backend, convolved, new TensorShape([1L, midChannels, frames, 2 * height, 2 * width]), frames, midChannels, 4 * height * width);
     }
 
@@ -360,29 +348,27 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     }
 
     // One up block's own copies of its weights.
-    private sealed record UpBlock(Tensor Weight, Tensor? Bias, CausalConv3d Conv) : IDisposable
+    private sealed record UpBlock(SubpixelConvTranspose2d Up, CausalConv3d Conv) : IDisposable
     {
         public static UpBlock CopyOf(ConvPixelUpBlockWeights weights)
         {
-            Tensor? weight = null, bias = null;
+            using Tensor weight = SpatialWeight(weights.TransposeWeight);
+            using Tensor? bias = weights.TransposeBias?.CastTo(DType.F32);
+            SubpixelConvTranspose2d up = new(weight, bias, 2, 2, 0, 0);
             try
             {
-                weight = SpatialWeight(weights.TransposeWeight);
-                bias = weights.TransposeBias?.CastTo(DType.F32);
-                return new UpBlock(weight, bias, new CausalConv3d(weights.ConvWeight, weights.ConvBias, padT: 1, padH: 1, padW: 1));
+                return new UpBlock(up, new CausalConv3d(weights.ConvWeight, weights.ConvBias, padT: 1, padH: 1, padW: 1));
             }
             catch
             {
-                weight?.Dispose();
-                bias?.Dispose();
+                up.Dispose();
                 throw;
             }
         }
 
         public void Dispose()
         {
-            Weight.Dispose();
-            Bias?.Dispose();
+            Up.Dispose();
             Conv.Dispose();
         }
     }

@@ -36,8 +36,16 @@ public sealed class SubpixelConvTranspose2d : IDisposable
         Channels = outer;
         (_strideH, _strideW) = (strideH, strideW);
         (_radiusH, _radiusW) = (Radius(height, strideH, padH), Radius(width, strideW, padW));
-        _bias = bias is null ? null : Repeated(bias, strideH * strideW);
         _kernel = Phases(weight, padH, padW);
+        try
+        {
+            _bias = bias is null ? null : Repeated(bias, strideH * strideW);
+        }
+        catch
+        {
+            _kernel.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Output channels.</summary>
@@ -46,38 +54,68 @@ public sealed class SubpixelConvTranspose2d : IDisposable
     /// <summary>The tensors the backend multiplies with.</summary>
     public IEnumerable<Tensor> EnumerateWeights() => _bias is null ? [_kernel] : [_kernel, _bias];
 
-    /// <summary>Upsamples <c>[1, C_in, rows, columns]</c> F32 to <c>[1, C_out, rows · strideH, columns · strideW]</c>. The caller owns the
+    /// <summary>Upsamples <c>[N, C_in, rows, columns]</c> F32 to <c>[N, C_out, rows · strideH, columns · strideW]</c>. The caller owns the
     /// result and keeps <paramref name="input"/>.</summary>
     public Tensor Forward(IBackend backend, Tensor input)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(input);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (input.Shape.Rank != 4 || input.Shape[0] != 1 || input.Shape[1] != _kernel.Shape[1])
-            throw new ArgumentException($"The input is [1, {_kernel.Shape[1]}, rows, columns], not {input.Shape}.", nameof(input));
+        if (input.Shape.Rank != 4 || input.Shape[1] != _kernel.Shape[1])
+            throw new ArgumentException($"The input is [N, {_kernel.Shape[1]}, rows, columns], not {input.Shape}.", nameof(input));
         if (input.DType != DType.F32) throw new NotSupportedException($"The input is F32, not {input.DType.Name}.");
         int rows = (int)input.Shape[2], columns = (int)input.Shape[3], wide = columns * _strideW;
-        Tensor result = new(new TensorShape(1, _kernel.Shape[0], rows, columns), DType.F32);
+        long batch = input.Shape[0], planes = batch * Channels;
+        Tensor current = new(new TensorShape(batch, _kernel.Shape[0], rows, columns), DType.F32);
         try
         {
-            backend.Conv2D(result, input, _kernel, _bias, 1, 1, _radiusH, _radiusW);
-            if (_strideW > 1)
-            {
-                using Tensor phases = result.IntoShape(new TensorShape((long)Channels * _strideH, _strideW, (long)rows * columns));
-                result = new Tensor(new TensorShape((long)Channels * _strideH, (long)rows * columns, _strideW), DType.F32);
-                backend.Transpose2D(result, phases, _strideW, rows * columns);
-            }
-            if (_strideH > 1)
-            {
-                using Tensor phases = result.IntoShape(new TensorShape(Channels, _strideH, rows, wide));
-                result = new Tensor(new TensorShape(Channels, rows, _strideH, wide), DType.F32);
-                backend.Permute0213(result, phases, _strideH, rows, wide);
-            }
-            return result.IntoShape(new TensorShape(1, Channels, (long)rows * _strideH, wide));
+            backend.Conv2D(current, input, _kernel, _bias, 1, 1, _radiusH, _radiusW);
         }
         catch
         {
-            result.Dispose();
+            current.Dispose();
+            throw;
+        }
+        if (_strideW > 1)
+        {
+            current = Rearranged(current, new TensorShape(planes * _strideH, _strideW, (long)rows * columns),
+                new TensorShape(planes * _strideH, (long)rows * columns, _strideW), (to, from) => backend.Transpose2D(to, from, _strideW, rows * columns));
+        }
+        if (_strideH > 1)
+        {
+            current = Rearranged(current, new TensorShape(planes, _strideH, rows, wide),
+                new TensorShape(planes, rows, _strideH, wide), (to, from) => backend.Permute0213(to, from, _strideH, rows, wide));
+        }
+        return Reshaped(current, new TensorShape(batch, Channels, (long)rows * _strideH, wide));
+    }
+
+    /// <summary><see cref="Tensor.IntoShape"/>, which keeps the input when it fails; here nobody else would release it.</summary>
+    private static Tensor Reshaped(Tensor input, TensorShape shape)
+    {
+        try
+        {
+            return input.IntoShape(shape);
+        }
+        catch
+        {
+            input.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Reads <paramref name="input"/> under another shape and writes its values in another order. Takes over the input.</summary>
+    private static Tensor Rearranged(Tensor input, TensorShape from, TensorShape to, Action<Tensor, Tensor> run)
+    {
+        using Tensor source = Reshaped(input, from);
+        Tensor output = new(to, DType.F32);
+        try
+        {
+            run(output, source);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
             throw;
         }
     }
@@ -96,9 +134,8 @@ public sealed class SubpixelConvTranspose2d : IDisposable
     {
         int inner = (int)weight.Shape[0], height = (int)weight.Shape[2], width = (int)weight.Shape[3];
         int tapsH = 2 * _radiusH + 1, tapsW = 2 * _radiusW + 1, taps = tapsH * tapsW, phases = _strideH * _strideW;
-        Tensor result = new(new TensorShape((long)Channels * phases, inner, tapsH, tapsW), DType.F32);
         ReadOnlySpan<float> from = weight.AsReadOnlySpan<float>();
-        Span<float> to = result.AsSpan<float>();
+        Tensor result = HostF32(new TensorShape((long)Channels * phases, inner, tapsH, tapsW), out Span<float> to);
         to.Clear();
         long step = (long)Channels * height * width;
         for (int channel = 0; channel < Channels; channel++)
@@ -120,10 +157,25 @@ public sealed class SubpixelConvTranspose2d : IDisposable
 
     private static Tensor Repeated(Tensor values, int times)
     {
-        Tensor result = new(new TensorShape(values.ElementCount * times), DType.F32);
         ReadOnlySpan<float> from = values.AsReadOnlySpan<float>();
-        Span<float> to = result.AsSpan<float>();
+        Tensor result = HostF32(new TensorShape(values.ElementCount * times), out Span<float> to);
         for (int i = 0; i < from.Length; i++) to.Slice(i * times, times).Fill(from[i]);
         return result;
+    }
+
+    /// <summary>A new F32 tensor and its host memory, which is allocated here and can fail; the tensor does not outlive that.</summary>
+    private static Tensor HostF32(TensorShape shape, out Span<float> values)
+    {
+        Tensor tensor = new(shape, DType.F32);
+        try
+        {
+            values = tensor.AsSpan<float>();
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
     }
 }
