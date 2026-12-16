@@ -303,12 +303,28 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>Rows rounded up to whole indexer groups, so the key and value buffers are whole pages of the selection's page size.</summary>
     private int WholePages(int rows) => (rows + _compress - 1) / _compress * _compress;
 
+    /// <summary>Grows the key and value buffers to hold <paramref name="rows"/> rows exactly (to whole pages), and the device indexer's keys
+    /// with them, keeping every row held: a held conversation that outgrows the context its caches were sized for. Each buffer moves on its
+    /// own (the new one allocated and filled before the old one is freed), so a failed allocation leaves the cache as it was. The waiting
+    /// hidden rows are bounded by <see cref="Qwen4Config.PendingRowsBound"/> whatever the context, so they do not move.</summary>
+    internal void GrowTo(IBackend be, int rows)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int target = WholePages(rows);
+        if (_k is null || _k.Shape[2] >= target) return;
+        Grow(be, target, exact: true);
+        if (DeviceIndexerLive) EnsureIndexerRoom(be, target);
+    }
+
+    /// <summary>Rows the key and value buffers hold now (0 before the first append).</summary>
+    internal int Capacity => _k is null ? 0 : (int)_k.Shape[2];
+
     /// <summary>Grows the key and value buffers to hold <paramref name="needed"/> rows: the reserve (64 rows without one) first,
-    /// doubling after.</summary>
-    private void Grow(IBackend be, int needed)
+    /// doubling after; <paramref name="exact"/> takes <paramref name="needed"/> itself.</summary>
+    private void Grow(IBackend be, int needed, bool exact = false)
     {
         int first = _reserveRows > 0 ? _reserveRows : InitialRows;
-        int capacity = WholePages(Math.Max(needed, _k is null ? first : 2 * (int)_k.Shape[2]));
+        int capacity = WholePages(exact ? needed : Math.Max(needed, _k is null ? first : 2 * (int)_k.Shape[2]));
         Tensor k = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
         Tensor v = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
         be.ResidentAllocateKv(k);

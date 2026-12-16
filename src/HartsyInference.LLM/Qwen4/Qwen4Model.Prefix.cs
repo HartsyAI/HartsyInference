@@ -38,6 +38,62 @@ public sealed partial class Qwen4Model
         return (long)MarksKept * linear * _cfg.DeltaNetStateBytes();
     }
 
+    /// <summary>Test hook: the device room every stage reports to <see cref="TryGrowState"/>, in bytes, the CPU included; null reads the device.</summary>
+    internal long? GrowRoomForTest { get; set; }
+
+    /// <summary>Grows the attention caches of <paramref name="st"/>, sized for <paramref name="fromTokens"/>, to <paramref name="toTokens"/> in
+    /// place, keeping every row (keys, values, the device indexer's keys and pooled groups, the waiting rows): a held conversation that
+    /// outgrows its context keeps being reused. Checked first against each device stage's room as <see cref="PlanSequenceContext"/> checks a
+    /// new context, counting the larger caches and, while one layer's buffers move, its old ones. Returns null when it grew, else the reason
+    /// it did not (nothing changed then), with <paramref name="extraBytes"/> the larger caches' extra bytes over every stage.</summary>
+    internal string? TryGrowState(Qwen4DecodeState st, int fromTokens, int toTokens, out long extraBytes)
+    {
+        st.ThrowIfDisposed();
+        extraBytes = 0;
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            long extra = AttentionReserveBytes(start, end, toTokens) - AttentionReserveBytes(start, end, fromTokens);
+            bool attention = false;
+            for (int i = start; i < end; i++) attention |= !_cfg.IsLinear(i);
+            // While a layer's buffers move, its old keys and values are still held.
+            long moving = attention ? (long)fromTokens * Qwen4Config.AttentionCacheBytesPerToken(_cfg.NumKvHeads, _cfg.HeadDim) : 0;
+            long room;
+            bool check;
+            if (GrowRoomForTest is long forced)
+            {
+                room = forced;
+                check = true;
+            }
+            else
+            {
+                DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
+                room = usage.FreeBytes + usage.PoolIdleBytes - ContextHeadroomBytes;
+                check = !be.Device.IsCpu && usage.FreeBytes > 0;
+            }
+            if (check && attention && extra + moving > room)
+            {
+                return $"growing the attention caches from {fromTokens:N0} to {toTokens:N0} tokens needs {(extra + moving) >> 20:N0} MB on {be.Device} "
+                    + $"(layers [{start},{end})), and {Math.Max(0, room) >> 20:N0} MB is free there beyond a {ContextHeadroomBytes >> 20} MB headroom";
+            }
+            extraBytes += extra;
+            start = end;
+        }
+        try
+        {
+            for (int i = 0; i < _cfg.NumLayers; i++) st.Layers[i].Attention?.GrowTo(_layerBackends[i], toTokens);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Each cache either grew or kept its buffers; the state stays whole, only the context it was sized for is unchanged.
+            return $"growing the attention caches to {toTokens:N0} tokens failed: {ex.Message}";
+        }
+        return null;
+    }
+
     /// <summary>Copies what <paramref name="st"/> cannot recompute from its rows (see <see cref="StateMark"/>) at its current length.</summary>
     internal StateMark Mark(Qwen4DecodeState st)
     {
