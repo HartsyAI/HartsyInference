@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Transformer;
 using Xunit;
@@ -59,5 +60,37 @@ public sealed partial class GenericTransformerModelTests
 
         // Three refused captures exhaust the budget; the requests after them never attempt capture.
         Assert.Equal(StepGraphFailureBudget.MaxFailures, attempts);
+    }
+
+    // The capture runs out of device memory, as a capture whose arena, instantiation or launch does not fit does on a real GPU. The request
+    // is not failed: it decodes to the eager tokens, graph admission stays on, no refusal is counted, and the requests during the back-off do
+    // not try to capture.
+    [Fact]
+    public async Task TheScheduler_DecodesEagerly_WhenItsCaptureRunsOutOfDeviceMemory_AndBacksOff()
+    {
+        using Fixture f = new(0x0E0Eu);
+        int[] prompt = Prompt(3, 0x0E0Eu, f.Cfg.VocabSize);
+        StubTokenizer tokenizer = new();
+        GenerationResult eager = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(Req(prompt, 16));
+        using PagedKvPool pool = new(f.Cfg.NumLayers, f.Cfg.NumKvHeads, f.Cfg.HeadDim, pageSize: 4, maxPages: 64);
+        int attempts = 0;
+        using DynamicBatchScheduler scheduler = new(f.Adapter, tokenizer, pool)
+        {
+            TestForceSupportsGraphDecode = true,
+            TestGraphCaptureFailureInjector = () =>
+            {
+                attempts++;
+                return new OutOfVramException(32L << 20, 0);
+            },
+        };
+
+        for (int request = 0; request < 5; request++)
+        {
+            GenerationResult result = await scheduler.SubmitAsync(Req(prompt, 16) with { GraphDecode = true }, null, CancellationToken.None);
+            Assert.Equal(eager.TokenIds, result.TokenIds);
+        }
+
+        // The first request ran out; the next four fall inside its back-off and never attempt capture.
+        Assert.Equal(1, attempts);
     }
 }
