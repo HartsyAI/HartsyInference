@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Transformer;
 
@@ -30,33 +32,48 @@ public static class PrefillMemory
         return activations + cache;
     }
 
-    /// <summary>Bytes a new allocation can take: the driver's free bytes plus what the backend's pool holds idle (a warm service keeps its last read's buffers there, and they are reused).</summary>
-    public static long Available(DeviceMemoryUsage usage) => usage.FreeBytes + usage.PoolIdleBytes;
-
-    /// <summary>The longest read that fits in <paramref name="freeBytes"/>, or <see cref="int.MaxValue"/> when the size of the device is unknown (<paramref name="freeBytes"/> is 0 or less).</summary>
-    public static int MaxTokens(TransformerConfig config, bool retainsKv, long freeBytes)
+    /// <summary>The longest read that fits in <paramref name="availableBytes"/> (0 when nothing fits). A device whose size is unknown never gets here: <see cref="Require(DeviceMemoryUsage, TransformerConfig, int, bool, string, long)"/> skips it.</summary>
+    public static int MaxTokens(TransformerConfig config, bool retainsKv, long availableBytes)
     {
-        if (freeBytes <= 0) return int.MaxValue;
+        if (availableBytes <= 0) return 0;
         long perToken = BytesPerToken(config, retainsKv);
-        return (int)Math.Min(int.MaxValue, (long)(freeBytes / (Headroom * perToken)));
+        return (int)Math.Min(int.MaxValue, (long)(availableBytes / (Headroom * perToken)));
     }
 
-    /// <summary>Throws <see cref="NotSupportedException"/> naming the longest read that fits the device's free memory when <paramref name="tokens"/> does not. A backend that does not
-    /// report its memory (the CPU) is never refused.</summary>
-    public static void Require(IBackend backend, TransformerConfig config, int tokens, bool retainsKv, string what)
+    /// <summary>Bytes of <paramref name="weights"/> the device does not hold yet: the first forward of a cold model uploads them, so they come out of the room a read has. A backend that keeps no
+    /// weights on a device (the CPU) reports every weight as resident.</summary>
+    public static long NotResidentBytes(IBackend backend, IEnumerable<Tensor> weights)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        Require(backend.GetDeviceMemoryUsage(), config, tokens, retainsKv, what);
+        ArgumentNullException.ThrowIfNull(weights);
+        DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+        if (usage.TotalBytes <= 0 || usage.WeightBytes < 0) return 0;
+        long bytes = 0;
+        foreach (Tensor weight in weights)
+            if (!backend.IsWeightResident(weight)) bytes += Tensor.ComputeByteSize(weight.Shape, weight.DType);
+        return bytes;
     }
 
-    /// <summary><see cref="Require(IBackend, TransformerConfig, int, bool, string)"/> for a memory reading already taken.</summary>
-    public static void Require(DeviceMemoryUsage usage, TransformerConfig config, int tokens, bool retainsKv, string what)
+    /// <summary>Throws <see cref="OutOfVramException"/> naming the longest read that fits when <paramref name="tokens"/> does not fit what the device has free once the weights that are still to
+    /// be uploaded (<paramref name="pendingWeightBytes"/>) have taken their share. A backend that does not report its memory (total of 0 or less) is never refused; a device that reports
+    /// no free memory is refused for every read.</summary>
+    public static void Require(IBackend backend, TransformerConfig config, int tokens, bool retainsKv, string what, long pendingWeightBytes = 0)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        Require(backend.GetDeviceMemoryUsage(), config, tokens, retainsKv, what, pendingWeightBytes);
+    }
+
+    /// <summary><see cref="Require(IBackend, TransformerConfig, int, bool, string, long)"/> for a memory reading already taken.</summary>
+    public static void Require(DeviceMemoryUsage usage, TransformerConfig config, int tokens, bool retainsKv, string what, long pendingWeightBytes = 0)
     {
         if (usage.TotalBytes <= 0) return;
-        long free = Available(usage);
-        int fits = MaxTokens(config, retainsKv, free);
-        if (tokens > fits)
-            throw new NotSupportedException($"{what}: a read of {tokens} tokens needs about {tokens * BytesPerToken(config, retainsKv) / (1024 * 1024)} MiB of device memory for its activations, and {free / (1024 * 1024)} MiB are free; "
-                + $"about {fits} tokens fit. Shorten the input or free device memory.");
+        long free = usage.AvailableBytes;
+        // AvailableBytes is the driver's free bytes plus the pool's idle bytes: the pool's reserved bytes are already out of the driver's free figure, so nothing is counted twice.
+        long room = free - Math.Max(0, pendingWeightBytes);
+        int fits = MaxTokens(config, retainsKv, room);
+        if (tokens <= fits) return;
+        string weights = pendingWeightBytes > 0 ? $" ({pendingWeightBytes / (1024 * 1024)} MiB of it still goes to weights not on the device yet)" : "";
+        throw new OutOfVramException($"{what}: a read of {tokens} tokens needs about {tokens * BytesPerToken(config, retainsKv) / (1024 * 1024)} MiB of device memory for its activations, and "
+            + $"{free / (1024 * 1024)} MiB are free{weights}; about {fits} tokens fit. Shorten the input or free device memory.");
     }
 }

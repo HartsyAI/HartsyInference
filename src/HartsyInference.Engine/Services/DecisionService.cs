@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Decision.Nemotron;
@@ -19,6 +20,9 @@ public sealed class DecisionService : IDecisionService, IDisposable
 
     internal DecisionService(InferenceEngine engine) => _engine = engine;
 
+    /// <summary>Opens the pipeline of a release directory; a test replaces it.</summary>
+    internal Func<string, IBackend, IDecisionPipeline> Opener { get; set; } = Load;
+
     /// <inheritdoc/>
     public Task<string> DecideAsync(ModelSpec spec, string requestJson, CancellationToken cancel = default)
     {
@@ -30,19 +34,36 @@ public sealed class DecisionService : IDecisionService, IDisposable
         }
         string dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path)!;
         cancel.ThrowIfCancellationRequested();
-        // One load per directory, even when two requests arrive together; a load that fails is not kept, so the next request tries again.
-        Lazy<IDecisionPipeline> entry = _models.GetOrAdd(dir, d => new Lazy<IDecisionPipeline>(() => Load(d, _engine.Backend), LazyThreadSafetyMode.ExecutionAndPublication));
-        IDecisionPipeline model;
+        IDecisionPipeline model = Open(dir);
         try
         {
-            model = entry.Value;
+            return Task.FromResult(_engine.GenerateWithVramCleanup(() => model.Decide(_engine.Backend, requestJson, cancel)));
+        }
+        catch (OutOfVramException first)
+        {
+            // A full card is a passing state, and the engine's cleanup has just swept the device buffers of every model it holds (their weights come back from the host
+            // on their next use, which is how an image generation that ran out of memory recovers). The sweep runs under the device gate, so no other job is inside an op
+            // while it happens; nothing is disposed, so a stream that is running keeps its model. Try once more; still full, and the caller gets the error (a 503).
+            Logs.Warning($"[Decision] {first.Message} The engine released its device buffers; trying once more.");
+            cancel.ThrowIfCancellationRequested();
+            return Task.FromResult(_engine.GenerateWithVramCleanup(() => model.Decide(_engine.Backend, requestJson, cancel)));
+        }
+    }
+
+    /// <summary>The cached pipeline of <paramref name="dir"/>.</summary>
+    private IDecisionPipeline Open(string dir)
+    {
+        // One load per directory, even when two requests arrive together; a load that fails is not kept, so the next request tries again.
+        Lazy<IDecisionPipeline> entry = _models.GetOrAdd(dir, d => new Lazy<IDecisionPipeline>(() => Opener(d, _engine.Backend), LazyThreadSafetyMode.ExecutionAndPublication));
+        try
+        {
+            return entry.Value;
         }
         catch
         {
             _models.TryRemove(new KeyValuePair<string, Lazy<IDecisionPipeline>>(dir, entry));
             throw;
         }
-        return Task.FromResult(model.Decide(_engine.Backend, requestJson, cancel));
     }
 
     /// <summary>Releases every cached pipeline and the checkpoint mappings behind it.</summary>

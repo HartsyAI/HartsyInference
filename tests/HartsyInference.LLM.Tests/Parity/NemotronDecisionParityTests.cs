@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HartsyInference.Core.Exceptions;
 using System.Text.Json;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Cpu;
@@ -163,7 +164,8 @@ public sealed class NemotronDecisionParityTests
         string? folder = Environment.GetEnvironmentVariable("NEMOTRON_LONG_REQUESTS");
         if (folder is null || !Directory.Exists(folder)) return;
         string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable(EnvVar)!)!;
-        string[] files = Directory.GetFiles(folder, "*.json").Order(StringComparer.Ordinal).ToArray();
+        // Longest first: the read that most needs the card runs while the pool still holds nothing from shorter ones.
+        string[] files = Directory.GetFiles(folder, "*.json").OrderByDescending(static f => new FileInfo(f).Length).ToArray();
         Dictionary<string, string> f32Answers = new();
         foreach (bool f16 in new[] { false, true })
         {
@@ -180,7 +182,7 @@ public sealed class NemotronDecisionParityTests
                 {
                     response = pipeline.Decide(backend, File.ReadAllText(file));
                 }
-                catch (NotSupportedException refusal)
+                catch (OutOfVramException refusal)
                 {
                     // The memory check names the longest read the card's free memory holds; another process may be using the card.
                     _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}: refused before the read: {refusal.Message}");

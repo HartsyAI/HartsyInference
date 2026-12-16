@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Ssm;
@@ -115,8 +116,20 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
                 throw new NotSupportedException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the position where Ministral 3 starts scaling its queries (llama_4_scaling_beta), which this runtime does not apply yet.");
             reads[i] = ids;
         }
-        // A read is scored in one pass and keeps no K/V (NoKvCache); say now, from the device's free memory, how long a read can be, and not after minutes of work.
-        if (reads.Length > 0) PrefillMemory.Require(backend, _config.Trunk, reads.Max(static r => r.Length), retainsKv: false, "Nemotron Decision");
+        // A read is scored in one pass and keeps no K/V (NoKvCache). Say now, from the device's free memory, how long a read can be, and not after minutes of work.
+        if (reads.Length > 0)
+        {
+            // Upload the weights first (idempotent: what is on the device is skipped): the first forward would do it anyway, and the free memory read after it is the room the read really has.
+            // A card too small for the weights refuses here, naming the allocation, instead of deep inside the read. Weights a backend still leaves off the device (a lazy preload)
+            // come out of the room the read has.
+            backend.PreloadWeights(_trunk.EnumerateWeights());
+            long pending = PrefillMemory.NotResidentBytes(backend, _trunk.EnumerateWeights());
+            if (pending > 0)
+            {
+                Logs.Info($"[Nemotron Decision] {pending >> 20} MiB of weights are not on the device yet ({backend.GetDeviceMemoryUsage().Describe()}); the first read uploads them.");
+            }
+            PrefillMemory.Require(backend, _config.Trunk, reads.Max(static r => r.Length), retainsKv: false, "Nemotron Decision", pending);
+        }
         string? model = request.TryGetProperty("model", out JsonElement m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
         return DecisionResponse.Write(model, writer =>
         {

@@ -30,6 +30,8 @@ internal static class GenerationErrors
         // No checkpoint resolved for the requested model — a client input problem, not a server fault. The image
         // path throws FileNotFoundException for this; the text path throws HartsyInferenceException for the same
         // condition (see TextService.LoadInto) — both are "you asked for a model with no resolvable checkpoint".
+        // The card is full right now (another process, or a model the engine could not free): a passing state, retryable, not a fault in the request.
+        OutOfVramException => (StatusCodes.Status503ServiceUnavailable, "server_error"),
         FileNotFoundException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
         HartsyInferenceException => (StatusCodes.Status400BadRequest, "invalid_request_error"),
         // Checkpoint resolved but no recipe is lifted into the Engine for that family yet.
