@@ -18,6 +18,8 @@ public sealed class VitSharedPartsTests
         return loader;
     }
 
+    private static SamVitKeys TinySamKeys { get; } = new("net_{0}", 2);
+
     private static SamVitConfig TinySam { get; } = new(16, 32, 4, 2, 4, 3, [1, 3], 16, [24, 32]);
 
     private static Dictionary<string, Tensor> Group(SafeTensorsLoader f, string prefix) =>
@@ -42,13 +44,13 @@ public sealed class VitSharedPartsTests
     {
         using SafeTensorsLoader f = Fixture();
         using IBackend backend = new CpuBackend();
-        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test");
+        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test", TinySamKeys);
 
         using Tensor output = encoder.Encode(backend, f.GetTensor("sam_input"));
 
         Assert.Equal(f.GetTensor("sam_output").Shape, output.Shape);
         Assert.Equal(2, encoder.OutputGrid(128));
-        Assert.True(MaxDiff(f.GetTensor("sam_output"), output) < 2e-4f);
+        Assert.True(MaxDiff(f.GetTensor("sam_output"), output) < Bound);
     }
 
     [Fact]
@@ -73,7 +75,7 @@ public sealed class VitSharedPartsTests
             Tensor input = i == 0 ? embedded : f.GetTensor($"sam_block{i - 1}");
             using Tensor next = blocks[i].Forward(backend, input.Reshape(new TensorShape(1, 64, 32)), 8, 8);
             float diff = MaxDiff(f.GetTensor($"sam_block{i}"), next);
-            Assert.True(diff < 2e-4f, $"block {i} differs from upstream by {diff}");
+            Assert.True(diff < Bound, $"block {i} differs from upstream by {diff}");
         }
 
         foreach (VitBlock b in blocks) b.Dispose();
@@ -103,7 +105,7 @@ public sealed class VitSharedPartsTests
         using Tensor output = trunk.Encode(backend, f.GetTensor("clip_input"));
 
         Assert.Equal(f.GetTensor("clip_output").Shape, output.Shape);
-        Assert.True(MaxDiff(f.GetTensor("clip_output"), output) < 2e-4f);
+        Assert.True(MaxDiff(f.GetTensor("clip_output"), output) < Bound);
     }
 
     [Fact]
@@ -210,7 +212,7 @@ public sealed class VitSharedPartsTests
         // 32 px is a 2x2 grid against the 4x4 the position grid and the global tables were trained for: both shrink.
         using SafeTensorsLoader f = Fixture();
         using IBackend backend = new CpuBackend();
-        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test");
+        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test", TinySamKeys);
 
         using Tensor output = encoder.Encode(backend, f.GetTensor("sam_small_input"));
 
@@ -262,7 +264,7 @@ public sealed class VitSharedPartsTests
     {
         using SafeTensorsLoader f = Fixture();
         using IBackend backend = new CpuBackend();
-        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test");
+        using SamVitImageEncoder encoder = new(TinySam, Group(f, "sam."), string.Empty, "test", TinySamKeys);
         using VitPatchInputTrunk trunk = new(new VitPatchInputConfig(32, 2, 2, 64, 1e-5f, VitActivation.QuickGelu), Group(f, "clip."), string.Empty, "test");
 
         int samBefore = encoder.EnumerateWeights().Count(), clipBefore = trunk.EnumerateWeights().Count();
