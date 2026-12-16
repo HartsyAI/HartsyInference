@@ -161,7 +161,21 @@ public sealed class Yue2ArLm : IDisposable
         return prefix;
     }
 
-    public IEnumerable<Tensor> EnumerateWeights() => _transformer.EnumerateWeights();
+    /// <summary>Every weight the stack runs on: the transformer's and the owned semantic head slice.</summary>
+    /// <param name="includeFullHead">False leaves out the full 184,704-row head when the semantic slice is there to replace it, which is every pass except planning the score:
+    /// the slice answers the semantic phase on its own.</param>
+    /// <param name="includeRedundantSplits">False leaves out the separate q, k, v and gate, up tensors the transformer keeps beside its fused copies, which the forward never
+    /// reads: a device upload of the canonical set holds each weight once.</param>
+    public IEnumerable<Tensor> EnumerateWeights(bool includeFullHead = true, bool includeRedundantSplits = true)
+    {
+        // The head to leave out is the one the transformer holds and lists, not the checkpoint's tensor, so a head it converts on load is still the one skipped.
+        Tensor? fullHead = !includeFullHead && _semanticHead is not null ? _transformer.OutputHead : null;
+        foreach (Tensor weight in _transformer.EnumerateWeights(includeRedundantSplits))
+        {
+            if (fullHead is null || !ReferenceEquals(weight, fullHead)) yield return weight;
+        }
+        if (_semanticHead is not null) yield return _semanticHead;
+    }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed != 0, this);
 

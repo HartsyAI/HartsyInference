@@ -257,6 +257,9 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i);
     }
 
+    /// <summary>The separate output projection, exactly as <see cref="EnumerateWeights"/> lists it; null when the head is tied to the embedding table.</summary>
+    public Tensor? OutputHead => _lmHead;
+
     /// <summary>All weight tensors (stable references) for <see cref="IBackend.PreloadWeights"/>/<see cref="IBackend.FreeWeights"/>.</summary>
     public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits = true)
     {

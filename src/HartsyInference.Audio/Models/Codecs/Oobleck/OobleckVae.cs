@@ -82,6 +82,17 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
     /// <summary><inheritdoc cref="DefaultCoreFrames" path="/summary"/></summary>
     public const int DefaultHaloFrames = 16;
 
+    /// <summary>Frames per tile for a decode that wants to keep the device working set small. A tile of different length sums its convolutions in a different order on the host, so the samples agree with the larger tile within float rounding, not bit for bit.</summary>
+    public const int LowMemoryCoreFrames = 512;
+
+    /// <summary>The tile core to decode with: <see cref="LowMemoryCoreFrames"/> when <paramref name="lowMemory"/>, else <see cref="DefaultCoreFrames"/>.</summary>
+    public static int CoreFramesFor(bool lowMemory) => lowMemory ? LowMemoryCoreFrames : DefaultCoreFrames;
+
+    /// <summary>Upper bound on the device activation bytes decoding <paramref name="frames"/> latent frames at <paramref name="coreFrames"/> and
+    /// <paramref name="haloFrames"/> holds at once: one full tile, or the whole song when it is no longer than a core. The weights are not included.</summary>
+    public long TileActivationBytes(long frames, int coreFrames, int haloFrames)
+        => _config.DecodeActivationBytes(frames <= coreFrames ? frames : Math.Min(frames, coreFrames + 2L * haloFrames));
+
     /// <summary>Decodes in bounded tiles — same result as <see cref="Decode"/>, but peak activation memory is set by
     /// the tile rather than by the song. The overload with a cancel token checks it before each tile;
     /// the one with <c>onTile</c> also gets (tiles done, tiles total) after each one.</summary>
@@ -218,6 +229,13 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
         foreach (Tensor t in _decoder.EnumerateWeights()) yield return t;
         if (_encoder is not null)
             foreach (Tensor t in _encoder.EnumerateWeights()) yield return t;
+    }
+
+    /// <summary>The weights a <see cref="Decode"/> reads, without the encoder's: a decode stage uploads only these.</summary>
+    public IEnumerable<Tensor> EnumerateDecoderWeights()
+    {
+        ThrowIfDisposed();
+        return _decoder.EnumerateWeights();
     }
 
     /// <summary>The tensors this VAE built, for lifetime tests; they are disposed once <see cref="Dispose"/> ran.</summary>
