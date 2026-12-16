@@ -334,6 +334,7 @@ public sealed class GgufWriter : IDisposable
         if (dtype == DType.TQ1_0) return 34;
         if (dtype == DType.TQ2_0) return 35;
         if (dtype == DType.MXFP4) return 39;
+        if (dtype == DType.NVFP4) return 40;
         if (dtype == DType.Q1_0) return 41;
         if (dtype == DType.Q2_0) return 42;
         throw new ArgumentException($"DType {dtype} has no canonical ggml type ID.", nameof(dtype));

@@ -216,6 +216,28 @@ public sealed unsafe class RecordingFilterTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Process_RefusesWhatIsTooBigBeforeAnyWork_AndStopsWhenCancelled()
+    {
+        RecordingFilterConfig config = new() { TargetRate = Target, HighPassHz = 0.1, LowPassHz = 75 };
+        // a rate of 1e7 Hz would design a kernel of tens of millions of taps; the signal is never touched (a null array would throw first if it were)
+        ArgumentException fast = Assert.Throws<ArgumentException>(() => RecordingFilter.PlanOutputSamples(2, 4000, 1e7, config));
+        Assert.Contains("at most", fast.Message);
+        Assert.Throws<ArgumentException>(() => RecordingFilter.PlanOutputSamples(2, 4000, Rate, config with { TargetRate = 1e7 }));
+        // 4096 channels of 2^20 samples are 2^32 values
+        ArgumentException many = Assert.Throws<ArgumentException>(() => RecordingFilter.PlanOutputSamples(4096, 1 << 20, 1000, config));
+        Assert.Contains("limit", many.Message);
+        // the output counts too: 1 channel of 2^26 samples at 1 kHz resampled to 100 kHz
+        Assert.Throws<ArgumentException>(() => RecordingFilter.PlanOutputSamples(16, 1 << 26, 1000, config with { TargetRate = 100_000 }));
+        Assert.Equal(FourierResampler.OutputLength(36 * 256, Rate, Target), RecordingFilter.PlanOutputSamples(3, 36 * 256, Rate, config));
+        Assert.Equal(1000, RecordingFilter.PlanOutputSamples(3, 1000, Target, config));
+
+        using CancellationTokenSource cancelled = new();
+        cancelled.Cancel();
+        double[][] channels = [new double[40000], new double[40000]];
+        Assert.ThrowsAny<OperationCanceledException>(() => RecordingFilter.Process(channels, Rate, config, cancelled.Token));
+    }
+
+    [Fact]
     public void Process_GivesTheSameChannelsWhetherTheyRunTogetherOrAlone()
     {
         Random rng = new(5);
