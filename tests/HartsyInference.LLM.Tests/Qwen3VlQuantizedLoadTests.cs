@@ -460,7 +460,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>A packed INT8 Qwen3-VL with a LoRA adjunct on all four projections of all four layers decodes like the CPU when both sides decode
-    /// the same token. Dropping the k or the v adjunct moves the decode output by more than the bound, so a lost adjunct cannot pass as agreement.</summary>
+    /// the same token. Dropping the k or the v adjunct from the whole run (prefill and decode) moves the decode output by more than the bound, so an adjunct lost everywhere is noticed. A loss at the decode step alone is not measured here.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void Cuda_DecodeWithAdapterOnAllProjections_AgreesWithTheCpuForOneForcedToken()
@@ -491,7 +491,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             output.WriteLine($"adapter on {only}: prefill relRMS {RelRms(wantLogits, logits):E3}, argmax cpu {token} cuda {deviceToken}, "
                 + $"forced decode relRMS {RelRms(wantDecode, decode):E3}");
             Assert.True(RelRms(wantDecode, decode) < 3e-2, $"{only}: decode relRMS {RelRms(wantDecode, decode):E3} against the CPU");
-            // A lost adjunct must show: the decode without the k adjunct, and without the v adjunct, each differ from the full adapter by more than the bound.
+            // The dropped decoder lacks the k (or v) adjunct in prefill and decode alike: this shows a loss everywhere is noticed, not a loss at the decode step alone.
             foreach (string kind in new[] { ".k_proj.", ".v_proj." })
             {
                 Qwen3VlTextAdapter Without() => new Qwen3VlTextAdapter

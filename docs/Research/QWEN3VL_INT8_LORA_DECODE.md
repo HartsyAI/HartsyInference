@@ -16,7 +16,7 @@ The sweep (one projection kind, subsets, one to three layers) and the per-call t
 
 - Both sides decode the CPU's argmax, so the decode steps are for the same token.
 - The decode agrees: relRMS 1.15e-2 on the RTX 3060, preloaded and not (bound 3e-2).
-- Dropping the k adjunct moves the decode by 6.9e-2, and dropping the v adjunct by 2.0e-1, both above the bound, so a lost k or v adjunct cannot pass as agreement.
+- Dropping the k adjunct from the whole run (prefill and decode) moves the decode by 6.9e-2, and dropping the v adjunct by 2.0e-1, both above the bound (measured on the RTX 3060 at a61cb471c, the commit that added the check; the test is unchanged since). So an adjunct lost everywhere is noticed. A loss at the decode step alone is not measured.
 
 ## Real-world check
 
