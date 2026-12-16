@@ -72,8 +72,8 @@ public readonly record struct AttentionCall
 
     /// <summary>With <see cref="SequenceLengths"/>, the same lengths as an I32 <c>[B]</c> tensor on the device, which the kernels read
     /// instead of an upload of the host values: a captured decode step reads whatever its owner wrote there before the replay. The host
-    /// values then only bound the work (the split geometry), so each must be at least its device value. Only the CUDA one-row-per-sequence
-    /// decode reads it (its paged block row refuses such a call); set it only for a call that runs there.</summary>
+    /// values then only bound the work (the split geometry), so each must be at least its device value. Only a row that declares
+    /// <see cref="AttentionKernelCapability.DeviceSequenceLengths"/> reads such a call (CUDA's one-row-per-sequence decode).</summary>
     public Tensor? DeviceSequenceLengths { get; init; }
 
     /// <summary>When set, receives every row's natural-log LSE (§3) as F32 <c>[B, Hq, Sq]</c>. Only a row that declares

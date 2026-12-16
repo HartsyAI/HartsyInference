@@ -273,8 +273,7 @@ public sealed partial class CudaBackend
     /// anywhere) off.</summary>
     private bool PagedPrefillAdmits(in AttentionCall c)
     {
-        if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null || c.DeviceSequenceLengths is not null)
-            return false;
+        if (c.KvPages is not { } pages || c.SequenceLengths is null || !pages.DistinctPages || c.Lse is not null) return false;
         int group = c.KvGroup <= 0 ? 1 : c.KvGroup, size = pages.PageSize;
         return EngineKnobs.PagedPrefillF16.Value && !EngineKnobs.SdpaNoF16.Value && _kernels is { } k && k.PagedPrefillSupports(c.QkHeadDim, group)
             && c.QueryTokens == 1 && c.Batch >= PagedPrefillMinRows && size > 0 && size <= 32 && (size & (size - 1)) == 0 &&
