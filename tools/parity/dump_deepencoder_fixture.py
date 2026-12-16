@@ -83,5 +83,30 @@ for k, v in clip.state_dict().items():
 tensors["clip_input"] = patch_embeds.flatten(2).permute(0, 2, 1).contiguous()
 tensors["clip_output"] = clip_out.contiguous()
 
+
+# --- Assembly as modeling_unlimitedsvg.py lays it out for the global view: CLIP reads SAM's output as its patch embeddings, the two are
+# concatenated per token, a linear projector follows, every grid row gets the row-end token, and the view separator closes the sequence.
+sam_grid = sam_tokens.shape[1]
+projector = nn.Linear(32 + 32, 24)
+randomise(projector, 0.2)
+image_newline = 0.2 * torch.randn(24)
+view_seperator = 0.2 * torch.randn(24)
+with torch.no_grad():
+    sam_out = sam(image)                                   # [1, 32, 2, 2]
+    clip_asm = clip(torch.zeros(1, 3, 56, 56), sam_out)    # [1, 1 + 4, 32]
+    features = torch.cat((clip_asm[:, 1:], sam_out.flatten(2).permute(0, 2, 1)), dim=-1)
+    projected = projector(features)
+    _, hw, n_dim = projected.shape
+    side = int(hw ** 0.5)
+    grid_rows = projected.view(side, side, n_dim)
+    grid_rows = torch.cat([grid_rows, image_newline[None, None, :].expand(side, 1, n_dim)], dim=1).view(-1, n_dim)
+    assembled = torch.cat([grid_rows, view_seperator[None, :]], dim=0)
+tensors["asm.projector.layers.weight"] = projector.weight.detach().contiguous()
+tensors["asm.projector.layers.bias"] = projector.bias.detach().contiguous()
+tensors["asm.image_newline"] = image_newline.contiguous()
+tensors["asm.view_seperator"] = view_seperator.contiguous()
+tensors["asm_clip_output"] = clip_asm.contiguous()
+tensors["asm_output"] = assembled.contiguous()
+
 save_file(tensors, sys.argv[2], metadata={"format": "pt", "source": "baidu/Unlimited-SVG@cc45db73 deepencoder.py"})
 print("wrote", len(tensors), "tensors")

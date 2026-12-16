@@ -39,6 +39,8 @@ public sealed class GgufTokenizer : ILlmTokenizer
     private readonly bool _normalizeNfc;                     // the tokenizer.json normalizer is NFC (Qwen3.5): composed text before the split
     private readonly bool _ignoreMerges;                     // emit a whole pre-token directly if it's in vocab
     private readonly byte[]?[] _tokenBytes;                  // lazily filled id → decoded bytes
+    private readonly Regex? _literalRegex;                   // plain added tokens, longest first: matched in the raw text before the split
+    private readonly Dictionary<string, int>? _literalToId;
 
     public int? BosId { get; }
     public int? EosId { get; }
@@ -49,7 +51,7 @@ public sealed class GgufTokenizer : ILlmTokenizer
     /// <summary>Builds from GGUF metadata arrays. <paramref name="tokens"/> is the full vocab (index = id); <paramref name="merges"/> are "left right" byte-level pairs in rank order; <paramref name="tokenType"/> (optional) marks control/user-defined tokens; <paramref name="extraStopIds"/> adds end-of-turn ids. <paramref name="preTokenizerRegex"/> overrides the default GPT-2 split regex (Llama-3 differs in digit grouping and contraction casing); <paramref name="ignoreMerges"/> mirrors HF's <c>ignore_merges</c> — a pre-token that is itself a vocab entry is emitted directly instead of being re-derived by BPE. <paramref name="preTokenizer"/> (HF multi-stage pipeline) takes precedence over <paramref name="preTokenizerRegex"/>; <paramref name="normalizeNfc"/> composes the text to Unicode NFC first, as the Qwen3.5 <c>tokenizer.json</c> normalizer does.</summary>
     public GgufTokenizer(string[] tokens, string[]? merges, int[]? tokenType, int? bosId, int? eosId,
         IReadOnlyList<int>? extraStopIds = null, string? preTokenizerRegex = null, bool ignoreMerges = false,
-        PreTokenizerPipeline? preTokenizer = null, bool normalizeNfc = false)
+        PreTokenizerPipeline? preTokenizer = null, bool normalizeNfc = false, IReadOnlyDictionary<int, string>? literals = null)
     {
         _pipeline = preTokenizer;
         _normalizeNfc = normalizeNfc;
@@ -87,6 +89,21 @@ public sealed class GgufTokenizer : ILlmTokenizer
             }
         }
         _specialLiterals = _specialByLiteral.Keys.OrderByDescending(s => s.Length).ToArray();
+        if (literals is { Count: > 0 })
+        {
+            // Hugging Face "added tokens" that are not special: the encoder finds them in the raw text, ahead of the split, whether or not
+            // special tokens are being added; the decoder treats them as ordinary text, so they are not in the special set.
+            _literalToId = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach ((int id, string text) in literals)
+            {
+                if (id >= 0 && id < tokens.Length && text.Length > 0 && !_specialIds.Contains(id))
+                    _literalToId.TryAdd(text, id);
+            }
+            if (_literalToId.Count > 0)
+                _literalRegex = new Regex(string.Join('|', _literalToId.Keys.OrderByDescending(k => k.Length).ThenBy(k => k, StringComparer.Ordinal).Select(Regex.Escape)),
+                    RegexOptions.CultureInvariant);
+            else _literalToId = null;
+        }
 
         BosId = bosId;
         EosId = eosId;
@@ -110,6 +127,22 @@ public sealed class GgufTokenizer : ILlmTokenizer
     {
         if (text.Length == 0) return [];
         if (_normalizeNfc) text = NfcText.Compose(text);
+        if (_literalRegex is null) return EncodeSegment(text);
+        List<int> found = [];
+        int at = 0;
+        foreach (Match m in _literalRegex.Matches(text))
+        {
+            if (m.Index > at) found.AddRange(EncodeSegment(text[at..m.Index]));
+            found.Add(_literalToId![m.Value]);
+            at = m.Index + m.Length;
+        }
+        if (at < text.Length) found.AddRange(EncodeSegment(text[at..]));
+        return [.. found];
+    }
+
+    /// <summary>The pre-token split and BPE of text that holds no plain added token.</summary>
+    private int[] EncodeSegment(string text)
+    {
         List<int> ids = [];
         if (_pipeline is not null)
         {
