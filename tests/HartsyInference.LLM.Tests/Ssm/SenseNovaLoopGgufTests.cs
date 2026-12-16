@@ -74,6 +74,27 @@ public sealed unsafe class SenseNovaLoopGgufTests
         foreach (Tensor t in owned) t.Dispose();
     }
 
+    [Fact]
+    public void Untile_ColumnsOfWholeBlocksMoveAsBlocksAndKeepTheType()
+    {
+        // Heads of 64 columns are two Q8_0 blocks each: the permutation moves blocks, so the values are the file's exactly.
+        const int keyHeads = 2, repeat = 2, headCols = 64, rows = 6, cols = keyHeads * repeat * headCols;
+        float[] grouped = SenseNovaLoopTests.Gaussian(new Random(5), rows * cols, 1f);
+        float[] tiled = TileColumns(grouped, rows, headCols, keyHeads, repeat);
+        using Tensor tiledQ = GgufQuantizer.Quantize(Matrix(tiled, rows, cols), DType.Q8_0);
+        using Tensor widened = GgufDequantizer.Dequantize(tiledQ, DType.F32);
+        float[] expected = TileColumns(widened.AsReadOnlySpan<float>().ToArray(), rows, headCols, keyHeads, repeat, inverse: true);
+        List<Tensor> owned = [];
+        Tensor back = Qwen35Model.UntileColumns(tiledQ, keyHeads, repeat, headCols, owned, keepWholeBlocks: true);
+        Assert.Equal(DType.Q8_0, back.DType);
+        using Tensor backF32 = GgufDequantizer.Dequantize(back, DType.F32);
+        Assert.Equal(expected, backF32.AsReadOnlySpan<float>().ToArray());
+        // A head narrower than a block still widens to F16.
+        Tensor narrow = Qwen35Model.UntileColumns(tiledQ, keyHeads, repeat * 8, headCols / 8, owned, keepWholeBlocks: true);
+        Assert.Equal(DType.F16, narrow.DType);
+        foreach (Tensor t in owned) t.Dispose();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -270,7 +291,7 @@ public sealed unsafe class SenseNovaLoopGgufTests
     /// <summary>Moves value heads from transformers' grouped order to llama.cpp's tiled order (<c>_reorder_v_heads</c>): tiled head
     /// <c>t = repeatIndex * keyHeads + keyIndex</c> holds grouped head <c>keyIndex * repeat + repeatIndex</c>. With <paramref name="inverse"/>
     /// it goes the other way. Rows before <paramref name="firstRow"/> stay.</summary>
-    private static float[] TileRows(float[] data, int rowLen, int firstRow, int rowsPerHead, int keyHeads, int repeat, bool inverse = false)
+    internal static float[] TileRows(float[] data, int rowLen, int firstRow, int rowsPerHead, int keyHeads, int repeat, bool inverse = false)
     {
         float[] result = (float[])data.Clone();
         for (int t = 0; t < keyHeads * repeat; t++)
@@ -282,7 +303,7 @@ public sealed unsafe class SenseNovaLoopGgufTests
         return result;
     }
 
-    private static float[] TileColumns(float[] data, int rows, int headCols, int keyHeads, int repeat, bool inverse = false)
+    internal static float[] TileColumns(float[] data, int rows, int headCols, int keyHeads, int repeat, bool inverse = false)
     {
         float[] result = (float[])data.Clone();
         int cols = keyHeads * repeat * headCols;
@@ -296,14 +317,14 @@ public sealed unsafe class SenseNovaLoopGgufTests
         return result;
     }
 
-    private static Tensor Matrix(float[] data, int rows, int cols)
+    internal static Tensor Matrix(float[] data, int rows, int cols)
     {
         Tensor t = new(new TensorShape(rows, cols), DType.F32);
         data.CopyTo(t.AsSpan<float>());
         return t;
     }
 
-    private static Tensor Vector(float[] data)
+    internal static Tensor Vector(float[] data)
     {
         Tensor t = new(new TensorShape(data.Length), DType.F32);
         data.CopyTo(t.AsSpan<float>());

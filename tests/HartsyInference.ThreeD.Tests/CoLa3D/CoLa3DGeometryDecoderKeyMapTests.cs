@@ -12,7 +12,7 @@ namespace HartsyInference.ThreeD.Tests.CoLa3D;
 [Trait("Category", "Integration")]
 public sealed class CoLa3DGeometryDecoderKeyMapTests
 {
-    [Fact]
+    [CoLa3DCheckpointFact("geometry_decoder.pt")]
     public void GeometryDecoder_EveryDecoderTensorIsPresentWithTheShapeVaeShape()
     {
         string path = Path.Combine(FindRepoRoot(), "Models", "CoLa3D", "geometry_decoder.pt");

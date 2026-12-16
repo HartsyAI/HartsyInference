@@ -47,7 +47,7 @@ public static class ControlFoleySampler
     /// <param name="onState">Optional tap receiving each step's input state and index.</param>
     public static unsafe Tensor Sample(IBackend backend, ControlFoleyNetwork net, ControlFoleyConditions cond,
         ControlFoleyConditions empty, Tensor noise, int numSteps, float cfgStrength, bool unnormalize = true,
-        Action<int, Tensor>? onState = null, float minSigma = 0f)
+        Action<int, Tensor>? onState = null, float minSigma = 0f, Action<int, int>? onStep = null)
     {
         float[] grid = TimeGrid(numSteps, minSigma);
         Tensor x = ControlFoleyOps.Clone(noise);
@@ -63,6 +63,7 @@ public static class ControlFoleySampler
                 {
                     xp[k] += dt * fp[k];
                 }
+                onStep?.Invoke(i + 1, numSteps);
             }
 
             if (unnormalize)

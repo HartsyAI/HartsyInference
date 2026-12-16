@@ -1,10 +1,11 @@
 // The Gated DeltaNet step of one token (IBackend.SsmGatedDeltaStep), F32, in two launches instead of the prefill's six.
 //
-//   ssm_gdn_step_f32        one block per value head h: the causal conv + SiLU of the channels the head reads (its key head's q and
-//                           k, its own v), the per-head L2 norms of q and k, the decay and beta gates, the delta-rule update of the
-//                           head's [sv, sk] state and the gated RMS norm of its output. The conv input row is read in place from
-//                           the qk and v projections (no concatenation).
-//   ssm_gdn_history_f32     advances the conv carry by the token, after every block has read the old carry.
+//   ssm_gdn_rows_f32        blocks (h, y) for value head h: the causal conv + SiLU of the channels the head reads (its key head's q
+//                           and k, its own v), the per-head L2 norms of q and k, the decay and beta gates, and the delta-rule update
+//                           of the state rows block y holds (16 rows: a half-warp each), writing each row's readout to the output.
+//                           The conv input row is read in place from the qk and v projections (no concatenation).
+//   ssm_gdn_norm_history_f32  blocks 0..hv-1: the gated RMS norm of head h's readout, in place; the blocks after them advance the
+//                           conv carry by the token, after every block of the first launch has read the old carry.
 //
 // Every value is computed with the operations, and in the order, of ssm_prefill_f32.cu for one token (conv_split, l2norm_rows,
 // delta_prefill, gated_norm_prefill, conv_history_update): the same per-thread conv sum, the same lane-strided sums reduced by
@@ -62,24 +63,22 @@ __device__ __forceinline__ void gdn_l2norm_row(float* r, unsigned int dim, float
 
 extern "C" {
 
-__global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
-    float* __restrict__ output,          // [hv * sv]
+__global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_rows_f32(
+    float* __restrict__ output,          // [hv * sv]: each row's readout, normed by ssm_gdn_norm_history_f32
     float* __restrict__ state,           // [hv, sv, sk]
     const float* __restrict__ qk,        // [2 * kHeads * sk]: q then k, before the conv
     const float* __restrict__ v,         // [hv * sv], before the conv
-    const float* __restrict__ z,         // [hv * sv]
     const float* __restrict__ alphaRaw,  // [hv]
     const float* __restrict__ betaRaw,   // [hv]
     const float* __restrict__ history,   // [kernel-1, convDim], read only here
     const float* __restrict__ convW,     // [convDim, kernel]
     const float* __restrict__ dtBias,    // [hv]
     const float* __restrict__ ssmA,      // [hv], -exp(A_log)
-    const float* __restrict__ normW,     // [sv]
     unsigned int kHeads, unsigned int sk, unsigned int hv, unsigned int sv, unsigned int kernel,
-    float l2Eps, float qScale, float normEps, unsigned int sigmoidGate)
+    float l2Eps, float qScale)
 {
-    __shared__ float qs[GDN_MAX_HEAD], ks[GDN_MAX_HEAD], vs[GDN_MAX_HEAD], os[GDN_MAX_HEAD];
-    __shared__ float invShared, kqShared;
+    __shared__ float qs[GDN_MAX_HEAD], ks[GDN_MAX_HEAD], vs[GDN_MAX_HEAD];
+    __shared__ float kqShared;
     const unsigned int h = blockIdx.x, repeat = hv / kHeads, kh = h / repeat;
     const unsigned int keyDim = kHeads * sk, qkDim = 2u * keyDim, convDim = qkDim + hv * sv;
     const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, warps = blockDim.x >> 5;
@@ -113,7 +112,7 @@ __global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
     const float beta = 1.0f / (1.0f + expf(-betaRaw[h]));
     const float kq = kqShared;
     const unsigned int sub = lane & 15u, cols = (sk + 15u) >> 4;
-    for (unsigned int rowBase = 0; rowBase < sv; rowBase += 2u * warps)
+    for (unsigned int rowBase = blockIdx.y * 2u * warps; rowBase < sv; rowBase += gridDim.y * 2u * warps)
     {
         const unsigned int row = rowBase + warp * 2u + (lane >> 4);
         const bool live = row < sv;
@@ -142,7 +141,7 @@ __global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
             if (i >= (int)cols) break;
             s[i] += kc[i] * delta;
         }
-        if (live && sub == 0) os[row] = pq + delta * kq;
+        if (live && sub == 0) output[(size_t)h * sv + row] = pq + delta * kq;
         if (live)
         {
 #pragma unroll
@@ -153,9 +152,28 @@ __global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
             }
         }
     }
-    __syncthreads();
+}
 
-    // ssm_gated_norm_prefill_f32 for the head's row.
+// Blocks 0..hv-1: ssm_gated_norm_prefill_f32 for head h's readout row, in place (each thread reads its elements before it writes them).
+// The blocks after them: ssm_conv_history_update_f32 for one token, a thread per conv channel: shift the carry by one row and append
+// the token's conv input row.
+__global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_norm_history_f32(
+    float* __restrict__ output, const float* __restrict__ z, const float* __restrict__ normW, float* __restrict__ history,
+    const float* __restrict__ qk, const float* __restrict__ v, unsigned int hv, unsigned int sv, float normEps, unsigned int sigmoidGate,
+    unsigned int convDim, unsigned int qkDim, unsigned int kernel)
+{
+    const unsigned int tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    if (blockIdx.x >= hv)
+    {
+        unsigned int c = (blockIdx.x - hv) * blockDim.x + tid;
+        if (c >= convDim || kernel <= 1) return;
+        for (unsigned int r = 0; r + 1 < kernel - 1; r++) history[(size_t)r * convDim + c] = history[(size_t)(r + 1) * convDim + c];
+        history[(size_t)(kernel - 2) * convDim + c] = gdn_mixed(qk, v, c, qkDim);
+        return;
+    }
+    __shared__ float invShared;
+    const unsigned int h = blockIdx.x;
+    float* os = output + (size_t)h * sv;
     if (warp == 0)
     {
         float var = 0.0f;
@@ -170,18 +188,8 @@ __global__ void __launch_bounds__(GDN_THREADS) ssm_gdn_step_f32(
     {
         float zv = zr[c];
         float gate = sigmoidGate ? (1.0f / (1.0f + expf(-zv))) : (zv / (1.0f + expf(-zv)));
-        output[(size_t)h * sv + c] = os[c] * inv * normW[c] * gate;
+        os[c] = os[c] * inv * normW[c] * gate;
     }
-}
-
-// ssm_conv_history_update_f32 for one token: shift the carry by one row and append the token's conv input row.
-__global__ void ssm_gdn_history_f32(float* __restrict__ history, const float* __restrict__ qk, const float* __restrict__ v,
-    unsigned int convDim, unsigned int qkDim, unsigned int kernel)
-{
-    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= convDim || kernel <= 1) return;
-    for (unsigned int r = 0; r + 1 < kernel - 1; r++) history[(size_t)r * convDim + c] = history[(size_t)(r + 1) * convDim + c];
-    history[(size_t)(kernel - 2) * convDim + c] = gdn_mixed(qk, v, c, qkDim);
 }
 
 }

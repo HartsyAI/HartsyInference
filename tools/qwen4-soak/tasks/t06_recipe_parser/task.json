@@ -1,0 +1,7 @@
+{
+  "id": "t06_recipe_parser",
+  "title": "Parse the recipe file format",
+  "ticket": "RCP-1186",
+  "prompt": "Implement `parse_recipes(text)` in `recipes/parser.py`. The format, the data classes and the error rules are described in the module docstring; `examples/pancakes.recipe` is a sample file. Use only the standard library.",
+  "grading": {"kind": "unittest"}
+}

@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Prompting;
@@ -12,6 +13,17 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Text-to-music service: picks a descriptor from the model spec and runs the generation on the shared audio device under the generation lock. Covers MusicGen, AudioGen, ACE-Step, YuE, and HeartMuLa.</summary>
 public sealed class MusicService : IMusicService
 {
+    /// <summary>The result note naming the settings the family did not read.</summary>
+    internal const string IgnoredInputsKey = "ignoredInputs";
+
+    /// <summary>The result note naming a non-default WAV sample format.</summary>
+    internal const string WavFormatKey = "wavFormat";
+
+    /// <summary>Share of a cold run's progress given to loading; an estimate.</summary>
+    private const double LoadingShare = 0.10;
+
+    private const string LogTag = "[Audio][Music]";
+
     private readonly InferenceEngine _engine;
 
     /// <summary>Creates the service bound to its owning engine.</summary>
@@ -33,41 +45,30 @@ public sealed class MusicService : IMusicService
     /// <inheritdoc/>
     public Task<AudioResult> GenerateAsync(ModelSpec spec, MusicRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
-        if (!HasPromptOrConditioning(spec, request))
-        {
-            throw new ArgumentException("No prompt, genre, video or reference audio supplied to generate music.", nameof(request));
-        }
-        // SwarmUI's 2026-09-01 prompt-parser update now resolves <weight[N]:text>/<alternate:...>/<fromto[N]:...>
-        // as literal tags in the final prompt text handed to every backend, in place of the Comfy-native
-        // (word:1.5)/[a|b]/[a:b:N] syntax it used to emit. Flatten them here — MusicService has no existing
-        // defaults/resolution layer to hook this into, so this is the request's one normalization point before
-        // any model reads it. All three prose fields need it: for ACE-Step/YuE/HeartMuLa/MiniMax Music 3, Genre
-        // is itself a free-text style/caption prompt (not an enum), Prompt carries lyrics, and LmNegativePrompt
-        // is ACE-Step's LM planner negative prompt. No music model reaches a per-token CLIP conditioning
-        // sequence, so this is purely a tag-leak cleanup, not real weighting (same as video).
-        request = request with
-        {
-            Prompt = PromptTagFlattening.Flatten(request.Prompt, weightsAsParens: false),
-            Genre = PromptTagFlattening.Flatten(request.Genre, weightsAsParens: false),
-            LmNegativePrompt = PromptTagFlattening.Flatten(request.LmNegativePrompt, weightsAsParens: false),
-        };
-        AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        ValidateEditingModes(request, selector.Id);
-        request = WithRecipeDefaults(selector, request);
+        CheckedRequest checkedRequest = Check(spec, request, scoreWhat: null);
+        AudioModelSelector selector = checkedRequest.Selector;
+        IReadOnlyList<string> ignored = checkedRequest.Ignored;
+        request = checkedRequest.Request;
+        LogIgnored(selector.Id, ignored);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
+        ThrottledProgress throttle = new ThrottledProgress(progress ?? new LoggedProgress(LogTag));
+        WavSampleFormat wavFormat = request.WavFormat ?? WavSampleFormat.Pcm16;
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
         {
+            bool resident = _engine.AudioRuntime.Music.IsResident(key);
+            StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
+            if (!resident)
+                staged.Report(MusicStageNames.Loading, 0, 1);
             IMusicRunner runner = await _engine.AudioRuntime.Music
                 .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             long started = Environment.TickCount64;
-            MusicAudio audio = runner.Synthesize(backend, request, ct);
+            MusicAudio audio = runner.Synthesize(backend, request, staged, ct);
             if (audio.Left is null || audio.Left.Length == 0)
             {
                 throw new InvalidOperationException("The music model produced no audio.");
@@ -75,69 +76,177 @@ public sealed class MusicService : IMusicService
             double seconds = AudioClipCodec.Seconds(audio.Left.Length, runner.SampleRate);
             Logs.Verbose($"[Audio][Music] Generated {seconds:0.0}s @ {runner.SampleRate} Hz "
                 + $"({(audio.Right is null ? "mono" : "stereo")}) in {Environment.TickCount64 - started}ms.");
-            Dictionary<string, string> meta = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["model"] = key,
-                ["seed"] = request.Seed.ToString(CultureInfo.InvariantCulture),
-                ["channels"] = audio.Right is null ? "1" : "2",
-            };
-            // The model's own notes go in last but never shadow the three facts above.
-            if (audio.Meta is { Count: > 0 } extra)
-            {
-                foreach ((string name, string value) in extra) meta.TryAdd(name, value);
-            }
+            byte[] wav = AudioClipCodec.EncodeWav(audio.Left, audio.Right, runner.SampleRate, wavFormat);
+            staged.Complete();
             return new AudioResult
             {
-                Data = AudioClipCodec.EncodeWav(audio.Left, audio.Right, runner.SampleRate),
+                Data = wav,
                 Format = "wav",
                 DurationSeconds = seconds,
                 SampleRate = runner.SampleRate,
-                Meta = meta,
+                Meta = BuildMeta(key, request.Seed, audio, ignored, wavFormat),
             };
-        }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
     /// <inheritdoc/>
-    public Task<ScorePlanResult> PlanScoreAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default)
-        => RunSymbolicAsync(spec, request, "plan a score",
-            (runner, backend, req, ct) => runner.PlanScore(backend, req, ct), cancel);
+    public void Validate(ModelSpec spec, MusicRequest request, bool scoreOnly = false)
+        => Check(spec, request, scoreOnly ? "plan a score" : null);
 
-    /// <inheritdoc/>
-    public Task<ScorePlanResult> BudgetAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default)
-        => RunSymbolicAsync(spec, request, "report a context budget",
-            (runner, _, req, _) => runner.Budget(req), cancel);
+    /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>
+    private readonly record struct CheckedRequest(AudioModelSelector Selector, MusicRequest Request, IReadOnlyList<string> Ignored);
 
-    /// <summary>Shared path for the symbolic passes. It deliberately does not go through
-    /// <see cref="GenerateAsync"/>: neither produces audio, and that method rejects a silent result.</summary>
-    private Task<ScorePlanResult> RunSymbolicAsync(ModelSpec spec, MusicRequest request, string what,
-        Func<IMusicRunner, IBackend, MusicRequest, CancellationToken, ScorePlanResult?> run, CancellationToken cancel)
+    /// <summary>The one request check behind <see cref="Validate"/>, <see cref="GenerateAsync"/>, <see cref="PlanScoreAsync"/> and <see cref="BudgetAsync"/>: it resolves the
+    /// family, its limits and inputs, and the defaults, and opens no backend, loads nothing and logs nothing. <paramref name="scoreWhat"/> is set for a score pass, which a family with no score planning refuses.</summary>
+    private static CheckedRequest Check(ModelSpec spec, MusicRequest request, string? scoreWhat)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (scoreWhat is null && !HasPromptOrConditioning(spec, request))
+        {
+            throw new ArgumentException("No prompt, genre, video or reference audio supplied to generate music.", nameof(request));
+        }
+        RequireKnownWavFormat(request);
+        // SwarmUI's prompt-parser resolves <weight[N]:text>/<alternate:...>/<fromto[N]:...> as literal tags in the final prompt text;
+        // no music model reads a per-token weight, so this is a tag-leak cleanup, the request's one normalization point.
         request = request with
         {
             Prompt = PromptTagFlattening.Flatten(request.Prompt, weightsAsParens: false),
             Genre = PromptTagFlattening.Flatten(request.Genre, weightsAsParens: false),
+            LmNegativePrompt = PromptTagFlattening.Flatten(request.LmNegativePrompt, weightsAsParens: false),
         };
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        request = WithRecipeDefaults(selector, request);
+        IMusicRecipe recipe = ResolveRecipe(selector);
+        string variant = VariantOf(selector, recipe);
+        MusicConstraints constraints = recipe.ConstraintsFor(variant);
+        if (scoreWhat is not null)
+        {
+            MusicRequestValidator.RequireScorePlanning(selector.Id, constraints, scoreWhat);
+        }
+        ValidateEditingModes(request);
+        IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
+        request = WithRecipeDefaults(selector, recipe, variant, constraints, request);
+        return new CheckedRequest(selector, request, ignored);
+    }
+
+    /// <summary>The variant the request runs under, resolved once for the limits, the inputs and the family's own checks. A catalog variant is trusted by name; a placed file is asked what it is, from its header alone, because its name says nothing (empty when it cannot tell).</summary>
+    private static string VariantOf(AudioModelSelector selector, IMusicRecipe recipe) =>
+        selector.LocalPath is null ? selector.Variant : recipe.VariantOf(selector.LocalPath) ?? string.Empty;
+
+    /// <summary>The result notes: the three facts every run has, the settings the family did not read, then the model's own notes, which never shadow either.</summary>
+    internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored,
+        WavSampleFormat wavFormat = WavSampleFormat.Pcm16)
+    {
+        Dictionary<string, string> meta = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["model"] = key,
+            ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
+            ["channels"] = audio.Right is null ? "1" : "2",
+        };
+        if (ignored.Count > 0)
+        {
+            meta[IgnoredInputsKey] = string.Join(",", ignored);
+        }
+        if (wavFormat != WavSampleFormat.Pcm16)
+        {
+            meta[WavFormatKey] = wavFormat.ToString().ToLowerInvariant();
+        }
+        if (audio.Meta is { Count: > 0 } extra)
+        {
+            foreach ((string name, string value) in extra) meta.TryAdd(name, value);
+        }
+        return meta;
+    }
+
+    /// <summary>Refuses a sample format no one defined (a number from JSON or a cast) before any model loads.</summary>
+    internal static void RequireKnownWavFormat(MusicRequest request)
+    {
+        if (request.WavFormat is { } format && !Enum.IsDefined(format))
+        {
+            throw new ArgumentException(
+                $"WavFormat {(int)format} is not a sample format. Choose one of: {string.Join(", ", Enum.GetNames<WavSampleFormat>())}.",
+                nameof(request));
+        }
+    }
+
+    /// <summary>Releases the tick the throttle holds when a run ends by an exception or a cancel, so the caller sees the last position.</summary>
+    private static async Task<T> FlushOnFailure<T>(ThrottledProgress? throttle, Func<Task<T>> work)
+    {
+        try
+        {
+            return await work().ConfigureAwait(false);
+        }
+        catch
+        {
+            throttle?.Flush();
+            throw;
+        }
+    }
+
+    /// <summary>The stages of a score-only run: the score, after a loading stage when the model is not resident.</summary>
+    internal static IReadOnlyList<(string Name, double Weight)> SymbolicStages(bool resident)
+        => WithLoading([(MusicStageNames.Score, 1)], resident);
+
+    /// <summary>The family's stages for this run; a run that has to load the model first starts with a loading stage.</summary>
+    internal static IReadOnlyList<(string Name, double Weight)> RunStages(MusicModelDescriptor descriptor, MusicRequest request, bool resident)
+    {
+        return WithLoading(descriptor.Stages(request), resident);
+    }
+
+    /// <summary>Puts a loading stage first when the model is not resident. Its weight is set from the other weights so it holds <see cref="LoadingShare"/> of the total whatever they sum to.</summary>
+    private static IReadOnlyList<(string Name, double Weight)> WithLoading(IReadOnlyList<(string Name, double Weight)> stages, bool resident)
+    {
+        if (resident)
+            return stages;
+        double loading = stages.Sum(s => s.Weight) * LoadingShare / (1 - LoadingShare);
+        return [(MusicStageNames.Loading, loading), .. stages];
+    }
+
+    /// <inheritdoc/>
+    public Task<ScorePlanResult> PlanScoreAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default,
+        IProgress<StepPreview>? progress = null)
+        => RunSymbolicAsync(spec, request, "plan a score",
+            (runner, backend, req, staged, ct) => runner.PlanScore(backend, req, staged, ct), cancel, reportsProgress: true, progress);
+
+    /// <inheritdoc/>
+    public Task<ScorePlanResult> BudgetAsync(ModelSpec spec, MusicRequest request, CancellationToken cancel = default)
+        => RunSymbolicAsync(spec, request, "report a context budget",
+            (runner, _, req, _, _) => runner.Budget(req), cancel, reportsProgress: false, progress: null);
+
+    /// <summary>Shared path for the symbolic passes. It deliberately does not go through
+    /// <see cref="GenerateAsync"/>: neither produces audio, and that method rejects a silent result.</summary>
+    private Task<ScorePlanResult> RunSymbolicAsync(ModelSpec spec, MusicRequest request, string what,
+        Func<IMusicRunner, IBackend, MusicRequest, StagedProgress?, CancellationToken, ScorePlanResult?> run, CancellationToken cancel,
+        bool reportsProgress, IProgress<StepPreview>? progress)
+    {
+        CheckedRequest checkedRequest = Check(spec, request, what);
+        AudioModelSelector selector = checkedRequest.Selector;
+        IReadOnlyList<string> ignored = checkedRequest.Ignored;
+        request = checkedRequest.Request;
+        LogIgnored(selector.Id, ignored);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
+        ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
         {
+            bool resident = _engine.AudioRuntime.Music.IsResident(key);
+            StagedProgress? staged = throttle is null ? null : new StagedProgress(SymbolicStages(resident), throttle);
+            if (!resident)
+                staged?.Report(MusicStageNames.Loading, 0, 1);
             IMusicRunner runner = await _engine.AudioRuntime.Music
                 .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             long started = Environment.TickCount64;
-            ScorePlanResult result = run(runner, backend, request, ct)
+            ScorePlanResult result = run(runner, backend, request, staged, ct)
                 ?? throw new NotSupportedException($"The music model '{selector.Id}' cannot {what}.");
             Logs.Verbose($"[Audio][Music] {what} for {key} in {Environment.TickCount64 - started}ms "
                 + $"({result.ScoreTokens} score tokens, {result.BudgetSeconds:0.0}s of audio budget).");
-            return result;
-        }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+            staged?.Complete();
+            return ignored.Count == 0 ? result : result with { IgnoredInputs = ignored };
+        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
     /// <summary>The runtime job for <paramref name="key"/>'s runner, its weights sized from what the descriptor's
@@ -180,13 +289,13 @@ public sealed class MusicService : IMusicService
 
     /// <summary>Fills the request's unset fields from the family's recipe. A placed checkpoint's variant is not trusted for
     /// its defaults: the loader reads the checkpoint, because ACE-Step's v1 and 1.5 pipelines take different values.</summary>
-    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, MusicRequest request)
+    private static MusicRequest WithRecipeDefaults(AudioModelSelector selector, IMusicRecipe recipe, string variant, MusicConstraints constraints, MusicRequest request)
     {
-        IMusicRecipe recipe = MusicRecipeRegistry.Resolve(selector.Id)
-            ?? throw new NotSupportedException($"No music recipe is registered for '{selector.Id}'.");
         MusicDefaults defaults = selector.LocalPath is null ? recipe.DefaultsFor(selector.Variant) : recipe.Defaults;
         MusicRequest resolved = defaults.Apply(request);
         RejectInvalidTunables(resolved);
+        MusicRequestValidator.CheckDuration(selector.Id, constraints, resolved);
+        recipe.ValidateRequest(resolved, variant);
         return resolved;
     }
 
@@ -212,8 +321,8 @@ public sealed class MusicService : IMusicService
         }
     }
 
-    /// <summary>Gates the audio-conditioned editing modes: they are mutually exclusive, and only ACE-Step 1.5 has an edit path (its DiT reads <c>context_latents = [src_latent ‖ chunk_mask]</c>) — every other music family is text-conditioned only and is refused by name. ACE-Step requests fall through to <c>AceStepMusicModel</c>, which decodes the clip and builds the src/mask/start-sigma plan. <b>Parity-pending:</b> the edit modes have not been validated against real weights, and cover approximates upstream's FSQ-detokenized 5 Hz hints with raw 25 Hz Oobleck latents.</summary>
-    private static void ValidateEditingModes(MusicRequest request, string modelId)
+    /// <summary>Refuses two editing modes at once. Which families have an edit path is each recipe's <see cref="MusicInputs"/> declaration, checked by <see cref="MusicRequestValidator"/>. <b>Parity-pending:</b> the ACE-Step edit modes have not been validated against real weights, and cover approximates upstream's FSQ-detokenized 5 Hz hints with raw 25 Hz Oobleck latents.</summary>
+    private static void ValidateEditingModes(MusicRequest request)
     {
         int selected = (request.Continuation is not null ? 1 : 0) + (request.Repaint is not null ? 1 : 0)
             + (request.Cover is not null ? 1 : 0);
@@ -221,9 +330,6 @@ public sealed class MusicService : IMusicService
         {
             return;
         }
-        string mode = request.Continuation is not null ? "Continuation"
-            : request.Repaint is not null ? "Repaint"
-            : "Cover";
         if (selected > 1)
         {
             string set = string.Join(", ",
@@ -236,12 +342,18 @@ public sealed class MusicService : IMusicService
             throw new ArgumentException(
                 $"Music editing modes are mutually exclusive, but {set} were all supplied — set exactly one.", nameof(request));
         }
-        if (!string.Equals(modelId, AudioWeightsCatalog.AceStepId, StringComparison.OrdinalIgnoreCase))
+    }
+
+    private static IMusicRecipe ResolveRecipe(AudioModelSelector selector) =>
+        MusicRecipeRegistry.Resolve(selector.Id)
+            ?? throw new NotSupportedException($"No music recipe is registered for '{selector.Id}'.");
+
+    /// <summary>One warning for the whole request, so a long list of unread settings is one line in the log.</summary>
+    internal static void LogIgnored(string modelId, IReadOnlyList<string> ignored)
+    {
+        if (ignored.Count > 0)
         {
-            throw new NotSupportedException(
-                $"Music '{mode.ToLowerInvariant()}' is an ACE-Step-only editing mode; the '{modelId}' family "
-                + "(MusicGen / AudioGen / YuE / HeartMuLa / MiniMax Music 3) has no audio-conditioned edit path in this engine. "
-                + "Drop the Continuation/Repaint/Cover input or select 'acestep'.");
+            Logs.Warning($"[Audio][Music] The '{modelId}' family does not read {string.Join(", ", ignored)}; they were ignored.");
         }
     }
 }

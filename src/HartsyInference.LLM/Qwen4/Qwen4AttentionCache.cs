@@ -144,6 +144,48 @@ internal sealed class Qwen4AttentionCache : IDisposable
     {
         if (_k is null || Count + 1 > _k.Shape[2]) Grow(be, Count + 1);
         if (!_indexerLive && (_pendingHidden is null || Count + 1 > _pendingHidden.Shape[2])) GrowPending(be, Count + 1);
+        // The device indexer's buffers follow the key cache's capacity, so a captured step's pooled-key range stays where it was.
+        if (DeviceIndexerLive && _rawKeys!.Shape[0] < _k!.Shape[2])
+        {
+            EnsureIndexerRoom(be, (int)_k.Shape[2]);
+            Generation++;
+        }
+    }
+
+    /// <summary>True when the device indexer recorded M-RoPE positions for some row (an image went through it): its groups then rotate at
+    /// those, which <see cref="AppendIndexerKeyAtDevicePosition"/> does not read.</summary>
+    internal bool HasRowPositions => _rowPositions.Count > 0;
+
+    /// <summary><see cref="AppendIndexerKeys"/> for the one decode row <see cref="AppendAtDevicePosition"/> just appended, its row index read
+    /// from the device position buffer <paramref name="devicePos"/>: the row's indexer key, then its group pooled (the mean, the key
+    /// layernorm, the rotary at the group's first token: the table row <paramref name="groupRope"/> names) into pooled row
+    /// <c>groupPos[0]</c>. A group pooled before its last row is overwritten when that row comes; only complete groups are ever selected.
+    /// The same device work at every step, for a captured step. The buffers must hold the row (<see cref="EnsureRoomForOne"/>).</summary>
+    internal void AppendIndexerKeyAtDevicePosition(IBackend be, Tensor hidden, Qwen4SelectionWeights weights, ulong devicePos, ulong groupPos,
+        ulong groupRope, Tensor cosTable, Tensor sinTable)
+    {
+        if (!DeviceIndexerLive) throw new InvalidOperationException("The device indexer is not live.");
+        if (Count - 1 != _keyedRows) throw new InvalidOperationException("Append the row's key and value, then its indexer key, one row at a time.");
+        if (_rowPositions.Count > 0) throw new InvalidOperationException("The indexer holds M-RoPE positions; the device-position step does not read them.");
+        if (_rawKeys!.Shape[0] < Count) throw new InvalidOperationException("The indexer has no room for the row; call EnsureRoomForOne first.");
+        using Tensor key = new(new TensorShape(1, _indexerDim), DType.F32);
+        be.Linear(key, hidden, weights.KeyProjection, null);
+        using Tensor mean = new(new TensorShape(1, _indexerDim), DType.F32);
+        be.IndexerAppendGroupMean(_rawKeys, key, mean, devicePos, _compress);
+        using Tensor normed = new(new TensorShape(1, _indexerDim), DType.F32);
+        be.RmsNorm(normed, mean, weights.KeyNorm, _eps);
+        // The rotation writes the view in place, so the view is what holds the rotated row.
+        using Tensor row = normed.IntoShape(new TensorShape(1, 1, 1, _indexerDim));
+        be.Rotary(RotaryCall.DecodeStep(row, cosTable, sinTable, 2 * _rotaryHalf, interleaved: false, groupRope));
+        be.ScatterRowAtDeviceIndex(_pooledKeys!, row, groupPos, 0);
+        CommitReplayedIndexerRow();
+    }
+
+    /// <summary>The indexer bookkeeping of a row whose key a replayed step appended and pooled on the device.</summary>
+    internal void CommitReplayedIndexerRow()
+    {
+        _keyedRows = Count;
+        _pooledGroups = Count / _compress;
     }
 
     /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run), with its M-RoPE
@@ -261,31 +303,181 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>Rows rounded up to whole indexer groups, so the key and value buffers are whole pages of the selection's page size.</summary>
     private int WholePages(int rows) => (rows + _compress - 1) / _compress * _compress;
 
+    /// <summary>Grows the key and value buffers to hold <paramref name="rows"/> rows exactly (to whole pages), and the device indexer's keys
+    /// to the key buffers' capacity, keeping every row held: a held conversation that outgrows the context its caches were sized for. An
+    /// indexer smaller than the key buffers (an earlier growth that failed on it) grows even when the key buffers already fit. All or
+    /// nothing: every new buffer is allocated before any row moves, so a failed allocation frees them all and leaves the cache as it was.
+    /// The waiting hidden rows are bounded by <see cref="Qwen4Config.PendingRowsBound"/> whatever the context, so they do not move.</summary>
+    internal void GrowTo(IBackend be, int rows)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        (int kvRows, bool growKv, bool growIndexer) = GrowthPlan(rows);
+        if (!growKv && !growIndexer) return;
+        Tensor? k = null, v = null, raw = null, pooled = null;
+        try
+        {
+            if (growKv)
+            {
+                k = AllocateForGrowth(be, new TensorShape(1, _kvHeads, kvRows, _headDim));
+                v = AllocateForGrowth(be, new TensorShape(1, _kvHeads, kvRows, _headDim));
+            }
+            if (growIndexer)
+            {
+                raw = AllocateForGrowth(be, new TensorShape(kvRows, _indexerDim));
+                pooled = AllocateForGrowth(be, new TensorShape(kvRows / _compress, _indexerDim));
+            }
+            if (k is not null && v is not null) CopyKeyValues(be, k, v);
+            if (raw is not null && pooled is not null) CopyIndexerKeys(be, raw, pooled);
+            be.Sync();
+        }
+        catch
+        {
+            k?.Dispose();
+            v?.Dispose();
+            raw?.Dispose();
+            pooled?.Dispose();
+            throw;
+        }
+        if (k is not null && v is not null)
+        {
+            _k!.Dispose();
+            _v!.Dispose();
+            _k = k;
+            _v = v;
+        }
+        if (raw is not null && pooled is not null)
+        {
+            _rawKeys!.Dispose();
+            _pooledKeys!.Dispose();
+            _rawKeys = raw;
+            _pooledKeys = pooled;
+        }
+        Generation++;
+    }
+
+    /// <summary>What <see cref="GrowTo"/> does for <paramref name="rows"/>: the key buffers' rows after it, and which buffers it replaces.</summary>
+    private (int KvRows, bool GrowKv, bool GrowIndexer) GrowthPlan(int rows)
+    {
+        if (_k is null) return (0, false, false);
+        int target = WholePages(rows), kvRows = Math.Max(target, Capacity);
+        return (kvRows, Capacity < target, DeviceIndexerLive && IndexerCapacity < kvRows);
+    }
+
+    /// <summary>The bytes <see cref="GrowTo"/> allocates for <paramref name="rows"/> and the bytes of the buffers it then frees (the
+    /// difference is what the cache gains, and while its rows move both are held), and, for an indexer not yet live on the device, the
+    /// bytes it takes at the grown key capacity when it goes live.</summary>
+    internal (long Allocated, long Replaced, long Later) GrowthBytes(int rows)
+    {
+        (int kvRows, bool growKv, bool growIndexer) = GrowthPlan(rows);
+        long allocated = 0, replaced = 0, later = 0;
+        long indexer = Tensor.ComputeByteSize(new TensorShape(kvRows, _indexerDim), DType.F32)
+            + Tensor.ComputeByteSize(new TensorShape(kvRows / _compress, _indexerDim), DType.F32);
+        if (growKv)
+        {
+            allocated += 2 * Tensor.ComputeByteSize(new TensorShape(1, _kvHeads, kvRows, _headDim), DType.F32);
+            replaced += KeyValueBytes;
+            if (!DeviceIndexerLive) later = indexer;
+        }
+        if (growIndexer)
+        {
+            allocated += indexer;
+            replaced += Bytes(_rawKeys) + Bytes(_pooledKeys);
+        }
+        return (allocated, replaced, later);
+    }
+
+    /// <summary>Rows the device indexer's raw keys hold now (0 when it is not live on the device).</summary>
+    internal int IndexerCapacity => _rawKeys is null ? 0 : (int)_rawKeys.Shape[0];
+
+    /// <summary>Bytes the key and value buffers hold now.</summary>
+    internal long KeyValueBytes => Bytes(_k) + Bytes(_v);
+
+    /// <summary>Rows the key and value buffers hold now (0 before the first append).</summary>
+    internal int Capacity => _k is null ? 0 : (int)_k.Shape[2];
+
     /// <summary>Grows the key and value buffers to hold <paramref name="needed"/> rows: the reserve (64 rows without one) first,
-    /// doubling after.</summary>
-    private void Grow(IBackend be, int needed)
+    /// doubling after; <paramref name="exact"/> takes <paramref name="needed"/> itself.</summary>
+    private void Grow(IBackend be, int needed, bool exact = false)
     {
         int first = _reserveRows > 0 ? _reserveRows : InitialRows;
-        int capacity = WholePages(Math.Max(needed, _k is null ? first : 2 * (int)_k.Shape[2]));
-        Tensor k = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
-        Tensor v = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
-        be.ResidentAllocateKv(k);
-        be.ResidentAllocateKv(v);
-        if (_k is not null && _v is not null)
+        int capacity = WholePages(exact ? needed : Math.Max(needed, _k is null ? first : 2 * (int)_k.Shape[2]));
+        Tensor? k = null, v = null;
+        try
         {
-            // The whole old buffer moves (rows past Count are never read); the copy must finish before the old buffers are freed.
-            be.KvCacheAppend(k, _k, 0);
-            be.KvCacheAppend(v, _v, 0);
-            be.Sync();
-            _k.Dispose();
-            _v.Dispose();
+            k = AllocateForGrowth(be, new TensorShape(1, _kvHeads, capacity, _headDim));
+            v = AllocateForGrowth(be, new TensorShape(1, _kvHeads, capacity, _headDim));
+            CopyKeyValues(be, k, v);
+            if (_k is not null) be.Sync();
         }
+        catch
+        {
+            // The cache keeps its buffers; the new ones are freed, not left registered on the device.
+            k?.Dispose();
+            v?.Dispose();
+            throw;
+        }
+        _k?.Dispose();
+        _v?.Dispose();
         _k = k;
         _v = v;
         Generation++;
     }
 
+    /// <summary>Test hook: the 1-based allocation, counted across this cache's growths, that fails as a device allocation would; 0 never.</summary>
+    internal int FailGrowAllocationAtForTest { get; set; }
+
+    /// <summary>Test hook: every buffer a growth allocates is added here, so a test can see it freed after a failure.</summary>
+    internal List<Tensor>? GrowAllocationsForTest { get; set; }
+
+    private int _growAllocations;
+
+    /// <summary>A new device-resident F32 buffer for a growth (<see cref="Grow"/>, <see cref="EnsureIndexerRoom"/>), freed if registering it
+    /// fails.</summary>
+    private Tensor AllocateForGrowth(IBackend be, TensorShape shape)
+    {
+        Tensor t = new(shape, DType.F32);
+        try
+        {
+            GrowAllocationsForTest?.Add(t);
+            if (FailGrowAllocationAtForTest > 0 && ++_growAllocations == FailGrowAllocationAtForTest)
+                throw new InvalidOperationException("The device has no memory for the larger attention cache (test).");
+            be.ResidentAllocateKv(t);
+        }
+        catch
+        {
+            t.Dispose();
+            throw;
+        }
+        return t;
+    }
+
     private static long Bytes(Tensor? t) => t is null ? 0 : Tensor.ComputeByteSize(t.Shape, t.DType);
+
+    /// <summary>Queues the copy of the held key and value buffers into larger <paramref name="k"/> and <paramref name="v"/>: the whole old
+    /// buffer moves (rows past Count are never read). The caller syncs before the old buffers are freed.</summary>
+    private void CopyKeyValues(IBackend be, Tensor k, Tensor v)
+    {
+        if (_k is null || _v is null) return;
+        be.KvCacheAppend(k, _k, 0);
+        be.KvCacheAppend(v, _v, 0);
+    }
+
+    /// <summary>Queues the copy of the device indexer's keyed raw rows and pooled groups into larger <paramref name="raw"/> and
+    /// <paramref name="pooled"/>. The caller syncs before the old buffers are freed.</summary>
+    private void CopyIndexerKeys(IBackend be, Tensor raw, Tensor pooled)
+    {
+        if (_rawKeys is null || _pooledKeys is null) return;
+        if (_keyedRows > 0)
+        {
+            be.CopyStrided(raw, _rawKeys, new StridedCopySpec(StridedView.Of(raw.Shape).Slice(0, 0, _keyedRows),
+                StridedView.Of(_rawKeys.Shape).Slice(0, 0, _keyedRows)));
+        }
+        if (_pooledGroups > 0)
+        {
+            be.CopyStrided(pooled, _pooledKeys, new StridedCopySpec(StridedView.Of(pooled.Shape).Slice(0, 0, _pooledGroups),
+                StridedView.Of(_pooledKeys.Shape).Slice(0, 0, _pooledGroups)));
+        }
+    }
 
     /// <summary>Grows the waiting hidden rows to hold <paramref name="needed"/>: the reserve (64 rows without one) first, doubling after.
     /// They never pass <see cref="Qwen4Config.PendingRowsBound"/>: a call that would is the one that makes the indexer live.</summary>
@@ -308,29 +500,30 @@ internal sealed class Qwen4AttentionCache : IDisposable
     }
 
     /// <summary>Grows the device indexer's raw keys (<c>[rows, head dim]</c>) and pooled keys (one row per group) to hold
-    /// <paramref name="needed"/> rows, at least the key cache's capacity; the rows already held move with them.</summary>
-    private void EnsureIndexerRoom(IBackend be, int needed)
+    /// <paramref name="needed"/> rows, at least the key cache's capacity, doubling; <paramref name="exact"/> takes the key cache's capacity
+    /// (at least <paramref name="needed"/>) itself, as a growth to a planned context does. The rows already held move with them.</summary>
+    private void EnsureIndexerRoom(IBackend be, int needed, bool exact = false)
     {
         if (_rawKeys is not null && needed <= _rawKeys.Shape[0]) return;
-        int capacity = WholePages(Math.Max(needed, Math.Max(_k is null ? 0 : (int)_k.Shape[2], _rawKeys is null ? 0 : 2 * (int)_rawKeys.Shape[0])));
-        Tensor raw = new(new TensorShape(capacity, _indexerDim), DType.F32);
-        Tensor pooled = new(new TensorShape(capacity / _compress, _indexerDim), DType.F32);
-        be.ResidentAllocateKv(raw);
-        be.ResidentAllocateKv(pooled);
-        if (_rawKeys is not null && _pooledKeys is not null)
+        int kCapacity = _k is null ? 0 : (int)_k.Shape[2];
+        int capacity = WholePages(exact ? Math.Max(needed, kCapacity)
+            : Math.Max(needed, Math.Max(kCapacity, _rawKeys is null ? 0 : 2 * (int)_rawKeys.Shape[0])));
+        Tensor? raw = null, pooled = null;
+        try
         {
-            int keyed = _keyedRows;
-            if (keyed > 0)
-                be.CopyStrided(raw, _rawKeys, new StridedCopySpec(StridedView.Of(raw.Shape).Slice(0, 0, keyed), StridedView.Of(_rawKeys.Shape).Slice(0, 0, keyed)));
-            if (_pooledGroups > 0)
-            {
-                be.CopyStrided(pooled, _pooledKeys, new StridedCopySpec(StridedView.Of(pooled.Shape).Slice(0, 0, _pooledGroups),
-                    StridedView.Of(_pooledKeys.Shape).Slice(0, 0, _pooledGroups)));
-            }
-            be.Sync();
-            _rawKeys.Dispose();
-            _pooledKeys.Dispose();
+            raw = AllocateForGrowth(be, new TensorShape(capacity, _indexerDim));
+            pooled = AllocateForGrowth(be, new TensorShape(capacity / _compress, _indexerDim));
+            CopyIndexerKeys(be, raw, pooled);
+            if (_rawKeys is not null) be.Sync();
         }
+        catch
+        {
+            raw?.Dispose();
+            pooled?.Dispose();
+            throw;
+        }
+        _rawKeys?.Dispose();
+        _pooledKeys?.Dispose();
         _rawKeys = raw;
         _pooledKeys = pooled;
     }

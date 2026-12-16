@@ -3,7 +3,9 @@ using HartsyInference.Audio.Sampling;
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>How one stage of the ACE Music V1 Flash language model draws its tokens. The order is upstream's: the stage's vocabulary, the windowed repetition penalty over the
-/// stage's own tokens, the temperature, then top-k and top-p, both against the distribution over the whole stage vocabulary.</summary>
+/// stage's own tokens, the temperature, top-k, then top-p against what top-k left.</summary>
+/// <remarks>That is vLLM's rule, which upstream's app uses on CUDA, and its MLX backend's (<c>acemusic/backend/mlx/sampled_round.py</c>, <c>truncate</c>). Its PyTorch
+/// fallback (<c>acemusic/backend/pytorch/lm_transformers.py</c>) describes the same rule but measures top-p against the whole distribution, which cuts less.</remarks>
 public sealed record AceFlashSampling
 {
     public float Temperature { get; init; } = 1f;
@@ -20,6 +22,10 @@ public sealed record AceFlashSampling
 
     /// <summary>The release's settings for the plan.</summary>
     public static AceFlashSampling Plan { get; } = new() { TopK = 30, TopP = 0.9f };
+
+    /// <summary>The release's settings for the score.</summary>
+    public static AceFlashSampling Score { get; } =
+        new() { Temperature = 0.7f, TopK = 30, TopP = 0.9f, RepetitionPenalty = 1.005f, PenaltyWindow = 100 };
 
     /// <summary>The release's settings for the music tokens.</summary>
     public static AceFlashSampling Music { get; } = new() { TopK = 100, TopP = 0.95f, RepetitionPenalty = 1.2f, PenaltyWindow = 50 };
@@ -40,7 +46,7 @@ public sealed record AceFlashSampling
     internal int Draw(Span<float> logits, int firstId, IReadOnlyList<int> history, ref uint rng)
     {
         if (Penalizes) Audio.Sampling.RepetitionPenalty.ApplyWindow(logits, Recent(history), PenaltyWindow, RepetitionPenalty, firstId);
-        return firstId + NucleusSampler.Draw(logits, logits.Length, Temperature, TopK, TopP, ref rng);
+        return firstId + NucleusSampler.Draw(logits, logits.Length, Temperature, TopK, TopP, ref rng, topPOverTopK: true);
     }
 
     private int[] Recent(IReadOnlyList<int> history)

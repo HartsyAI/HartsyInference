@@ -10,4 +10,8 @@ public interface ISsmPrefixReuse
     /// sequence sized for the prompt and the reply. Returns the prompt tokens already in the state; the caller feeds the rest, at least
     /// one.</summary>
     int ReusePrefix(IReadOnlyList<int> promptIds, int replyTokens, string key);
+
+    /// <summary>The last <see cref="ReusePrefix"/>'s note when it did more than keep the state: the caches it grew, or why it dropped a held
+    /// conversation; null when it kept the state as it was or had none to keep.</summary>
+    string? LastReuseNote => null;
 }

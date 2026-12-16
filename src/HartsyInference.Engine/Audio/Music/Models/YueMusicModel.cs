@@ -9,6 +9,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.PyTorch;
@@ -32,6 +33,7 @@ internal static class YueMusicModel
         ManagesOwnWeights = false,
         CacheKey = selector => MusicCatalog.ResolveLocalCheckpoint(AudioWeightsCatalog.YueId, selector),
         LoadAsync = (context, selector, cancel) => LoadAsync(context, MusicCatalog.ResolveLocalCheckpoint(AudioWeightsCatalog.YueId, selector), cancel),
+        Stages = _ => [(MusicStageNames.Tokens, 85), (MusicStageNames.Decode, 15)],
     };
 
     private static Task<IMusicRunner> LoadAsync(MusicLoadContext context, string folder, CancellationToken cancel)
@@ -179,7 +181,7 @@ internal static class YueMusicModel
             return tokenizer.EncodeReferenceBlock(promptCodec);
         }
 
-        MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             string genre = string.IsNullOrWhiteSpace(request.Genre) ? "pop" : request.Genre;
@@ -204,7 +206,7 @@ internal static class YueMusicModel
             {
                 segmentPrompts.Add(tokenizer.EncodeSegmentPrompt(request.Prompt ?? string.Empty, isFirst: true));
             }
-            int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 5d, 300d) * config.FrameRateHz);
+            int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 5d, MusicRecipeRegistry.MaxDurationSeconds(AudioWeightsCatalog.YueId)) * config.FrameRateHz);
             int perSegment = Math.Max(config.FrameRateHz, maxFrames / segmentPrompts.Count);
             return MusicAudio.Mono(pipeline.Synthesize(backend, headIds, segmentPrompts, maxFramesPerSegment: perSegment,
                 seed: request.Seed,
@@ -213,7 +215,8 @@ internal static class YueMusicModel
                 topP: (float?)request.TopP,
                 // < 1 rewards repetition and collapses Stage-1 into a loop; the config default is the reference 1.1.
                 repetitionPenalty: request.RepetitionPenalty is { } penalty ? (float)Math.Max(1d, penalty) : null,
-                guidanceScale: (float?)request.CfgScale));
+                guidanceScale: (float?)request.CfgScale,
+                onProgress: progress is null ? null : (stage, done, total) => progress.Report(stage, done, total)));
         }
 
         List<IDisposable?> disposables = [pipeline, stage1Loader, codecLoader, tokenizer, encodeLoader];

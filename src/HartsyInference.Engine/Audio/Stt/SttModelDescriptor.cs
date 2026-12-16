@@ -21,4 +21,7 @@ internal sealed class SttModelDescriptor
     /// <para>Async because a sharded family cannot know its own file list without first reading the shard
     /// index, which is itself a (small) download.</para></summary>
     internal Func<string, CancellationToken, Task<IReadOnlyList<AudioModelFile>>>? ResolveFiles { get; init; }
+
+    /// <summary>The git revision a variant is pinned to, for the prefetch to fetch what the load path fetches; null (or a null result) means the default branch.</summary>
+    internal Func<string, string?>? ResolveRevision { get; init; }
 }
