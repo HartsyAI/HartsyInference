@@ -265,7 +265,8 @@ public sealed class Qwen4StepGraphCudaTests
 
     // Two segments (the n-gram layer on the host splits the step at layer 1). The second runs out of memory whenever the first holds a graph,
     // and the first always captures: the second's back-off must still grow (16, 32, 64: its out-of-memory captures at steps 2, 19 and 52,
-    // then 117, four in 125 steps), not restart at 16 each time the first captures again (seven in 125 steps). Every step gives the eager bits.
+    // then 117, four in 125 steps), not restart at 16 each time the first captures again (seven in 125 steps). Every step gives the bits of
+    // the same graph path with no fault (the reference): a segment run eagerly gives its graph's bits.
     [CudaFact]
     public void TwoSegments_TheOneThatRunsOutOfMemory_BacksOffLongerEachTime_WhileTheOtherCaptures()
     {
@@ -275,7 +276,7 @@ public sealed class Qwen4StepGraphCudaTests
         (IBackend wrapped, OutOfMemoryCaptureStandIn capture) = OutOfMemoryCaptureStandIn.Over(backend);
         using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true, pleLayer: 1);
         using Qwen4Model graphed = Qwen4RealShapeModel.Build(wrapped, layers, fileTypes: true, pleLayer: 1);
-        eager.UseStepGraph = false;
+        eager.UseStepGraph = true;
         graphed.UseStepGraph = true;
         eager.DeviceNgram = false;
         graphed.DeviceNgram = false;
@@ -305,14 +306,14 @@ public sealed class Qwen4StepGraphCudaTests
     {
         bool[] layers = [true, true, true, false];
         const int prompt = 12, squeezed = 6, after = 2 + 16 + 32 + 8;
-        const long slackBytes = 20L << 20;
+        const long slackBytes = 6L << 20;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
         using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
         eager.UseStepGraph = false;
         graphed.UseStepGraph = true;
         Random rng = new(27);
-        int[] ids = new int[prompt + 4 + squeezed + after];
+        int[] ids = new int[prompt + 5 + squeezed + after];
         for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
         using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
         Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
@@ -326,6 +327,8 @@ public sealed class Qwen4StepGraphCudaTests
         for (int i = 0; i < 4; i++) Step();
         Assert.True(graphed.StepGraphReplays > 0, "no step replayed before the squeeze; the case is not exercised");
         graphed.ReleaseStepGraphs(sg);
+        // The warm-up step after the release, before the squeeze: the next step captures.
+        Step();
         List<ulong> ballast = [];
         try
         {
