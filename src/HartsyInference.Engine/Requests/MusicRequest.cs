@@ -30,7 +30,7 @@ public sealed record MusicRequest
     /// <summary>Sampling temperature (HeartMuLa); null uses the pipeline default.</summary>
     public double? Temperature { get; init; }
 
-    /// <summary>Top-K sampling cutoff (HeartMuLa); null uses the pipeline default.</summary>
+    /// <summary>Top-K sampling cutoff (HeartMuLa); null uses the pipeline default. YuE2: 0 keeps the model default; a negative value is refused.</summary>
     public int? TopK { get; init; }
 
     /// <summary>Nucleus sampling threshold (YuE); null uses the pipeline default.</summary>
@@ -108,14 +108,14 @@ public sealed record MusicRequest
     /// <summary>YuE2: nucleus threshold for the score planner (release default 0.9).</summary>
     public double? Yue2AbcTopP { get; init; }
 
-    /// <summary>YuE2: top-k for the score planner (release default 30).</summary>
+    /// <summary>YuE2: top-k for the score planner (release default 30); 0 keeps the default, a negative value is refused.</summary>
     public int? Yue2AbcTopK { get; init; }
 
     /// <summary>YuE2: repetition penalty for the score planner (release default 1.005 — far gentler than the
     /// semantic pass's 1.2, because a score repeats by design).</summary>
     public double? Yue2AbcRepetitionPenalty { get; init; }
 
-    /// <summary>YuE2: token budget for the score planner (release default 4096).</summary>
+    /// <summary>YuE2: token budget for the score planner (release default 4096); 0 keeps the default, a negative value is refused.</summary>
     public int? Yue2AbcMaxTokens { get; init; }
 
     /// <summary>YuE2: how many recently emitted ids the score planner's repetition penalty counts over (release

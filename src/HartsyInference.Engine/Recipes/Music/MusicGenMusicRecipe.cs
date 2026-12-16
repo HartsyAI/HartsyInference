@@ -22,5 +22,9 @@ public sealed class MusicGenMusicRecipe : IMusicRecipe
     public MusicDefaults Defaults { get; } = new MusicDefaults { Duration = 10 };
 
     /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints { MaxDurationSeconds = 30 };
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        MaxDurationSeconds = 30,
+        Inputs = MusicInputs.Guidance | MusicInputs.Temperature | MusicInputs.TopK | MusicInputs.TopP,
+    };
 }

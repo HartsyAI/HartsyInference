@@ -22,6 +22,11 @@ public static class MusicRecipeRegistry
         return null;
     }
 
+    /// <summary>The longest clip <paramref name="familyId"/> renders, for a loader that clamps to the same number the request check enforces.</summary>
+    internal static double MaxDurationSeconds(string familyId) =>
+        Resolve(familyId)?.Constraints.MaxDurationSeconds
+        ?? throw new InvalidOperationException($"The music family '{familyId}' declares no duration limit.");
+
     /// <summary>Registers an additional recipe (last-registered wins on ties).</summary>
     public static void Register(IMusicRecipe recipe)
     {

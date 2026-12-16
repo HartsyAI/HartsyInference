@@ -289,14 +289,7 @@ public sealed unsafe class ClipSegPipeline : IVisionPipeline, ITextSegmenter
     }
 
     /// <summary>quick_gelu in place: x * sigmoid(1.702 * x).</summary>
-    private static void QuickGelu(IBackend backend, Tensor x)
-    {
-        Tensor scaled = new Tensor(x.Shape, DType.F32);
-        backend.Scale(scaled, x, 1.702f);
-        backend.Sigmoid(scaled, scaled);
-        backend.Mul(x, x, scaled);
-        scaled.Dispose();
-    }
+    private static void QuickGelu(IBackend backend, Tensor x) => Vit.VitActivations.QuickGelu(backend, x);
 
     private static void CopyDropFirst(Tensor src, Tensor dst, int dim)
     {

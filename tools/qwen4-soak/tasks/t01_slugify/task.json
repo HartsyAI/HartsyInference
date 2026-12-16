@@ -1,0 +1,7 @@
+{
+  "id": "t01_slugify",
+  "title": "Implement slugify from its docstring",
+  "ticket": "SLUG-4417",
+  "prompt": "The blog exporter needs `slugify` in `textutils/slug.py`. It currently raises NotImplementedError. Implement it exactly as its docstring describes, using only the standard library. Do not change the signature.",
+  "grading": {"kind": "unittest"}
+}
