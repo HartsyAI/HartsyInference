@@ -26,7 +26,8 @@ public sealed partial class CudaBackend
     }
 
     /// <inheritdoc />
-    /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows, a group or rank
+    /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows take the many-row read
+    /// (hc_gated_rows.ptx), and a group or rank
     /// width that is not a multiple of 4, a low-rank row block past the shared-memory budget, or a missing module take the composed ops.</remarks>
     /// <remarks>Q8_0 down, up and inject projections (as a GGUF stores them) are read packed: the fused kernels decode each weight as they
     /// read it (hc_gated_q8_0.ptx), and a read too wide for them decodes the projections to F32 first. Either way the result is the read of the
