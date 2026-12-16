@@ -1,3 +1,5 @@
+// SAM's image encoder (ImageEncoderViT) as in Meta's segment-anything (Apache-2.0), with the DeepEncoder additions of baidu/Unlimited-SVG
+// deepencoder.py @ cc45db73 (MIT): input sizes other than the pretraining one and the stride-2 convs after the neck.
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
@@ -17,8 +19,16 @@ namespace HartsyInference.Vision.Vit;
 public sealed record SamVitConfig(int PatchSize, int EmbedDim, int Depth, int Heads, int MlpRatio, int Window,
     IReadOnlyList<int> GlobalBlocks, int NeckChannels, IReadOnlyList<int> DownsampleChannels)
 {
-    /// <summary>SAM ViT-B as DeepEncoder uses it: 12 blocks of width 768, window 14, global blocks 2/5/8/11, 256-wide neck, then 512 and 1024.</summary>
-    public static SamVitConfig VitB { get; } = new(16, 768, 12, 12, 4, 14, [2, 5, 8, 11], 256, [512, 1024]);
+}
+
+/// <summary>Checkpoint key names of a <see cref="SamVitImageEncoder"/>, relative to the encoder prefix.</summary>
+/// <param name="DownsampleTemplate">Key of the stride-2 convs without <c>.weight</c>; <c>{0}</c> is replaced by <c>DownsampleFirst + i</c>.</param>
+/// <param name="DownsampleFirst">Number in the key of the first stride-2 conv.</param>
+public sealed record SamVitKeys(string DownsampleTemplate = "net_{0}", int DownsampleFirst = 2)
+{
+    /// <summary>Segment-anything names for the trunk and neck (<c>patch_embed.proj</c>, <c>pos_embed</c>, <c>blocks.N</c>, <c>neck.N</c>) and
+    /// <c>net_2</c>, <c>net_3</c> for the convs after the neck.</summary>
+    public static SamVitKeys Default { get; } = new();
 }
 
 /// <summary>SAM's ViT image encoder (<c>ImageEncoderViT</c>) with any input size that is a whole number of patches: the position grid is
@@ -42,40 +52,59 @@ public sealed class SamVitImageEncoder : IDisposable
     /// <param name="weights">Checkpoint tensors.</param>
     /// <param name="prefix">Key prefix of the encoder, for example <c>model.sam_model.</c>.</param>
     /// <param name="family">Name used in error messages.</param>
-    public SamVitImageEncoder(SamVitConfig config, IReadOnlyDictionary<string, Tensor> weights, string prefix, string family)
+    /// <param name="keys">Names of the stride-2 convs; default <see cref="SamVitKeys.Default"/>.</param>
+    public SamVitImageEncoder(SamVitConfig config, IReadOnlyDictionary<string, Tensor> weights, string prefix, string family, SamVitKeys? keys = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(weights);
         _config = config;
+        keys ??= SamVitKeys.Default;
         int d = config.EmbedDim, p = config.PatchSize, neck = config.NeckChannels;
         Tensor F(string name, params long[] shape) => CheckpointTensors.RequireF32(weights, family, prefix + name, _owned, shape);
-        _patchWeight = F("patch_embed.proj.weight", d, 3, p, p);
-        _patchBias = F("patch_embed.proj.bias", d);
-        Tensor pos = F("pos_embed");
-        if (pos.Shape.Rank != 4 || pos.Shape[0] != 1 || pos.Shape[1] != pos.Shape[2] || pos.Shape[3] != d)
-            throw new InvalidDataException($"{family} tensor '{prefix}pos_embed' has shape {pos.Shape}, expected [1, g, g, {d}].");
-        _posGrid = (int)pos.Shape[1];
-        _posEmbed = pos.Reshape(new TensorShape((long)_posGrid * _posGrid, d));
-
-        VitBlockConfig block(bool global) => new(d, config.Heads, d * config.MlpRatio, 1e-6f, VitActivation.GeluErf,
-            global ? 0 : config.Window, global ? _posGrid : config.Window);
-        _blocks = new VitBlock[config.Depth];
-        for (int i = 0; i < _blocks.Length; i++)
-            _blocks[i] = new VitBlock(block(config.GlobalBlocks.Contains(i)), weights, $"{prefix}blocks.{i}.", VitBlockKeys.Sam, family);
-
-        _neckConv1 = F("neck.0.weight", neck, d, 1, 1).Reshape(new TensorShape(neck, d));
-        _neckNorm1Weight = F("neck.1.weight", neck);
-        _neckNorm1Bias = F("neck.1.bias", neck);
-        _neckConv2 = F("neck.2.weight", neck, neck, 3, 3);
-        _neckNorm2Weight = F("neck.3.weight", neck);
-        _neckNorm2Bias = F("neck.3.bias", neck);
-        _downsample = new Tensor[config.DownsampleChannels.Count];
-        int previous = neck;
-        for (int i = 0; i < _downsample.Length; i++)
+        try
         {
-            _downsample[i] = F($"net_{i + 2}.weight", config.DownsampleChannels[i], previous, 3, 3);
-            previous = config.DownsampleChannels[i];
+            _patchWeight = F("patch_embed.proj.weight", d, 3, p, p);
+            _patchBias = F("patch_embed.proj.bias", d);
+            Tensor pos = F("pos_embed");
+            if (pos.Shape.Rank != 4 || pos.Shape[0] != 1 || pos.Shape[1] != pos.Shape[2] || pos.Shape[3] != d)
+                throw new InvalidDataException($"{family} tensor '{prefix}pos_embed' has shape {pos.Shape}, expected [1, g, g, {d}].");
+            _posGrid = (int)pos.Shape[1];
+            _posEmbed = pos.Reshape(new TensorShape((long)_posGrid * _posGrid, d));
+
+            VitBlockConfig block(bool global) => new(d, config.Heads, d * config.MlpRatio, 1e-6f, VitActivation.GeluErf,
+                global ? 0 : config.Window, global ? _posGrid : config.Window);
+            _blocks = new VitBlock[config.Depth];
+            for (int i = 0; i < _blocks.Length; i++)
+                _blocks[i] = new VitBlock(block(config.GlobalBlocks.Contains(i)), weights, $"{prefix}blocks.{i}.", VitBlockKeys.Sam, family);
+
+            _neckConv1 = F("neck.0.weight", neck, d, 1, 1).Reshape(new TensorShape(neck, d));
+            _neckNorm1Weight = F("neck.1.weight", neck);
+            _neckNorm1Bias = F("neck.1.bias", neck);
+            _neckConv2 = F("neck.2.weight", neck, neck, 3, 3);
+            _neckNorm2Weight = F("neck.3.weight", neck);
+            _neckNorm2Bias = F("neck.3.bias", neck);
+            _downsample = new Tensor[config.DownsampleChannels.Count];
+            int previous = neck;
+            for (int i = 0; i < _downsample.Length; i++)
+            {
+                _downsample[i] = F(string.Format(keys.DownsampleTemplate, keys.DownsampleFirst + i) + ".weight", config.DownsampleChannels[i], previous, 3, 3);
+                previous = config.DownsampleChannels[i];
+            }
+    
         }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Every weight a forward reads, for a caller that preloads them or frees their device copies (the blocks' per-grid tables exist after
+    /// the first encode at that grid).</summary>
+    public IEnumerable<Tensor> EnumerateWeights()
+    {
+        Tensor[] own = [_patchWeight, _patchBias, _posEmbed, _neckConv1, _neckNorm1Weight, _neckNorm1Bias, _neckConv2, _neckNorm2Weight, _neckNorm2Bias, .. _downsample];
+        return [.. own, .. _blocks.SelectMany(static b => b.EnumerateWeights())];
     }
 
     /// <summary>Width of the output rows.</summary>
@@ -122,15 +151,15 @@ public sealed class SamVitImageEncoder : IDisposable
             if (ownsPosition) position.Dispose();
         }
 
-        foreach (VitBlock block in _blocks)
-        {
-            Tensor next = block.Forward(backend, tokens, grid, grid);
-            tokens.Dispose();
-            tokens = next;
-        }
-
         try
         {
+            foreach (VitBlock block in _blocks)
+            {
+                Tensor next = block.Forward(backend, tokens, grid, grid);
+                tokens.Dispose();
+                tokens = next;
+            }
+
             return Neck(backend, tokens, grid);
         }
         finally
@@ -188,7 +217,7 @@ public sealed class SamVitImageEncoder : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        foreach (VitBlock b in _blocks) b.Dispose();
+        foreach (VitBlock? b in _blocks ?? []) b?.Dispose();
         foreach (Tensor t in _owned) t.Dispose();
         _owned.Clear();
     }
