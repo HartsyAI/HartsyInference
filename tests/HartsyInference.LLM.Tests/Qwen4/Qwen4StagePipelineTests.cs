@@ -43,6 +43,50 @@ public sealed class Qwen4StagePipelineTests
         foreach (string fixture in new[] { "tiny", "tiny_ple", "tiny_sparse" }) AssertPipelineIsExact(fixture, first, second);
     }
 
+    /// <summary>Two stages on one CUDA device at the real widths with budget 16: after decode steps past the budget (each prepared the device
+    /// selection on both stages), a follow-up call cut into pipelined passes of 2, 2 and 1 rows. The one-row pass must take the multi-row
+    /// selection at its own row, not the last step's prepared one: every hidden row equals the serial passes', the steps after it included.</summary>
+    [Trait("Category", "GpuIntegration")]
+    [CudaFact]
+    public void TwoCudaStages_AOneRowPipelinedPass_AfterSelectedSteps_EqualsTheSerialPass()
+    {
+        string ptx = CudaPtxDirectory.Resolve();
+        using CudaBackend first = new(0, ptx);
+        using CudaBackend second = new(0, ptx);
+        bool[] layers = [true, true, true, false];
+        using Qwen4Model model = Qwen4RealShapeModel.Build(n => new LlmPlacement([new LlmStage(first, 0, n / 2), new LlmStage(second, n / 2, n)]),
+            layers, budget: 16, fileTypes: true);
+        model.MaxPassRows = 2;
+        const int prompt = 20, steps = 3, followUp = 5, after = 2;
+        Random rng = new(17);
+        int[] ids = new int[prompt + steps + followUp + after];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(model.Config.VocabSize);
+        float[] Run(bool pipeline)
+        {
+            try
+            {
+                KnobStore.Set(EngineKnobs.Qwen4StagePipeline, pipeline);
+                using Qwen4DecodeState st = model.NewState();
+                List<float> rows = [.. model.Advance(st, ids[..prompt], null)];
+                int t = prompt;
+                for (; t < prompt + steps; t++) rows.AddRange(model.Advance(st, [ids[t]], null));
+                rows.AddRange(model.Advance(st, ids[t..(t + followUp)], null));
+                for (t += followUp; t < ids.Length; t++) rows.AddRange(model.Advance(st, [ids[t]], null));
+                return [.. rows];
+            }
+            finally
+            {
+                KnobStore.Clear(EngineKnobs.Qwen4StagePipeline);
+            }
+        }
+        float[] serial = Run(false);
+        long before = model.PipelinedPasses, selected = model.DeviceSelectionSteps;
+        float[] piped = Run(true);
+        Assert.True(model.PipelinedPasses > before, "no pass ran pipelined");
+        Assert.True(model.DeviceSelectionSteps > selected, "no step selected on the device");
+        Assert.Equal(serial, piped);
+    }
+
     /// <summary>A failure on the second stage's thread in pass 1: the call throws that failure (not an aggregate), the first stage's thread
     /// is done with it, the state is faulted, and a new state on the same model gives the serial rows bit for bit.</summary>
     [Fact]

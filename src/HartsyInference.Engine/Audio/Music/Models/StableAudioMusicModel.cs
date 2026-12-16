@@ -34,19 +34,24 @@ internal static class StableAudioMusicModel
         Task<string> t5Path = AudioModelCache.GetAsync(T5Repo, "model.safetensors", category: "music", ct: cancel);
         await Task.WhenAll(ditPath, vaePath, condPath, t5Path).ConfigureAwait(false);
 
-        SafeTensorsLoader ditLoader = new(), vaeLoader = new(), condLoader = new();
+        using LoadScope scope = new();
+        SafeTensorsLoader ditLoader = scope.Add(new SafeTensorsLoader()), vaeLoader = scope.Add(new SafeTensorsLoader());
+        SafeTensorsLoader condLoader = scope.Add(new SafeTensorsLoader());
         ditLoader.Load(ditPath.Result);
         vaeLoader.Load(vaePath.Result);
         condLoader.Load(condPath.Result);
-        (StableAudioPipeline pipeline, StableAudioDit dit, _) = BuildSmall(
+        (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) = BuildSmall(
             context.Backend, ditLoader.GetAllTensors(), vaeLoader.GetAllTensors(), condLoader.GetAllTensors());
+        scope.Add(pipeline);
+        scope.Add(dit);
+        scope.Add(vae);
         StableAudioDitConfig config = dit.Config;
 
-        SafeTensorsLoader t5Loader = new();
+        SafeTensorsLoader t5Loader = scope.Add(new SafeTensorsLoader());
         t5Loader.Load(t5Path.Result);
-        T5TextEncoder textEncoder = new(T5TextEncoderConfig.T5Base);
+        T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(T5TextEncoderConfig.T5Base));
         textEncoder.LoadWeights(t5Loader.GetAllTensors());
-        T5Tokenizer tokenizer = new(maxLength: config.PromptTokens);
+        T5Tokenizer tokenizer = scope.Add(new T5Tokenizer(maxLength: config.PromptTokens));
 
         Logs.Info($"[Audio][Stable Audio] Loaded Open Small (44.1 kHz stereo, up to {config.MaxLatentTokens * (double)config.VaeDownsample / config.SampleRate:0.0}s).");
 
@@ -66,21 +71,26 @@ internal static class StableAudioMusicModel
             }
         }
 
-        return new MusicRunner(config.SampleRate, Synth, pipeline, dit, textEncoder, tokenizer, ditLoader, vaeLoader, condLoader, t5Loader);
+        IMusicRunner runner = new MusicRunner(config.SampleRate, Synth, pipeline, vae, dit, textEncoder, tokenizer, ditLoader, vaeLoader, condLoader, t5Loader);
+        scope.Commit();
+        return runner;
     }
 
     /// <summary>Builds the Open Small pipeline from the diffusers-layout repack's three component files.</summary>
     internal static (StableAudioPipeline Pipeline, StableAudioDit Dit, OobleckVae Vae) BuildSmall(IBackend backend,
         IReadOnlyDictionary<string, Tensor> ditWeights, Dictionary<string, Tensor> vaeWeights, IReadOnlyDictionary<string, Tensor> condWeights)
     {
+        using LoadScope scope = new();
         StableAudioDitConfig config = StableAudioDitConfig.OpenSmall;
-        StableAudioDit dit = new(config);
+        StableAudioDit dit = scope.Add(new StableAudioDit(config));
         dit.LoadWeights(ditWeights);
-        OobleckVae vae = new(OobleckConfig.StableAudioOpen);
+        OobleckVae vae = scope.Add(new OobleckVae(OobleckConfig.StableAudioOpen));
         vae.LoadWeights(OobleckKeyRemap.ToFlatSequentialLayout(vaeWeights, OobleckConfig.StableAudioOpen));
         StableAudioNumberEmbedder timing = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
         timing.LoadWeights(condWeights, "conditioners.seconds_total");
-        return (new StableAudioPipeline(backend, dit, vae, timing, config), dit, vae);
+        StableAudioPipeline pipeline = new(backend, dit, vae, timing, config);
+        scope.Commit();
+        return (pipeline, dit, vae);
     }
 
     /// <summary>Comfy-Org's ungated copy of <c>stabilityai/stable-audio-open-1.0</c>'s <c>model.safetensors</c>, byte for byte
@@ -108,18 +118,22 @@ internal static class StableAudioMusicModel
         string path = !string.IsNullOrEmpty(selector.LocalPath) ? selector.LocalPath
             : await AudioModelCache.GetAsync(Open1Repo, Open1File, category: "music", ct: cancel).ConfigureAwait(false);
         string t5Path = await AudioModelCache.GetAsync(T5Repo, "model.safetensors", category: "music", ct: cancel).ConfigureAwait(false);
-        SafeTensorsLoader loader = new();
+        using LoadScope scope = new();
+        SafeTensorsLoader loader = scope.Add(new SafeTensorsLoader());
         loader.Load(path);
         Dictionary<string, Tensor> all = loader.GetAllTensors();
 
-        (StableAudioPipeline pipeline, StableAudioDit dit, _) = BuildOpen1(context.Backend, all, path);
+        (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) = BuildOpen1(context.Backend, all, path);
+        scope.Add(pipeline);
+        scope.Add(dit);
+        scope.Add(vae);
         StableAudioDitConfig config = dit.Config;
 
-        SafeTensorsLoader t5Loader = new();
+        SafeTensorsLoader t5Loader = scope.Add(new SafeTensorsLoader());
         t5Loader.Load(t5Path);
-        T5TextEncoder textEncoder = new(T5TextEncoderConfig.T5Base);
+        T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(T5TextEncoderConfig.T5Base));
         textEncoder.LoadWeights(t5Loader.GetAllTensors());
-        T5Tokenizer tokenizer = new(maxLength: config.PromptTokens);
+        T5Tokenizer tokenizer = scope.Add(new T5Tokenizer(maxLength: config.PromptTokens));
 
         Logs.Info($"[Audio][Stable Audio] Loaded Open 1.0 (44.1 kHz stereo, up to {config.MaxLatentTokens * (double)config.VaeDownsample / config.SampleRate:0.0}s).");
 
@@ -140,7 +154,9 @@ internal static class StableAudioMusicModel
             }
         }
 
-        return new MusicRunner(config.SampleRate, Synth, pipeline, dit, textEncoder, tokenizer, loader, t5Loader);
+        IMusicRunner runner = new MusicRunner(config.SampleRate, Synth, pipeline, vae, dit, textEncoder, tokenizer, loader, t5Loader);
+        scope.Commit();
+        return runner;
     }
 
     /// <summary>Builds the Open 1.0 pipeline from the all-in-one checkpoint's tensors; <paramref name="source"/> names the file in errors.</summary>
@@ -151,18 +167,21 @@ internal static class StableAudioMusicModel
         StableAudioDitConfig config = StableAudioDitConfig.FromWeights(ditWeights);
         if (!config.HasSecondsStart)
             throw new NotSupportedException($"'{source}' is a Stable Audio Open Small DiT; use the stableaudio model for it.");
-        StableAudioDit dit = new(config);
+        using LoadScope scope = new();
+        StableAudioDit dit = scope.Add(new StableAudioDit(config));
         dit.LoadWeights(ditWeights);
 
         OobleckConfig vaeConfig = OobleckConfig.StableAudioOpen;
-        OobleckVae vae = new(vaeConfig);
+        OobleckVae vae = scope.Add(new OobleckVae(vaeConfig));
         vae.LoadWeights(OobleckKeyRemap.ToFlatSequentialLayout(Strip(all, "pretransform.model."), vaeConfig));
 
         StableAudioNumberEmbedder total = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
         total.LoadWeights(all, "conditioner.conditioners.seconds_total");
         StableAudioNumberEmbedder start = new(minVal: 0f, maxVal: (float)config.TimingMaxSeconds);
         start.LoadWeights(all, "conditioner.conditioners.seconds_start");
-        return (new StableAudioPipeline(backend, dit, vae, total, config, start), dit, vae);
+        StableAudioPipeline pipeline = new(backend, dit, vae, total, config, start);
+        scope.Commit();
+        return (pipeline, dit, vae);
     }
 
     /// <summary>The prompt's T5 states. The encoder's weights leave the device afterwards, also when the encode fails.</summary>

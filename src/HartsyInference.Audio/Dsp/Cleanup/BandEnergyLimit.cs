@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Dsp.Filtering;
 using HartsyInference.Audio.Preprocessing;
 using HartsyInference.Core.Numerics;
 
@@ -109,7 +110,7 @@ internal static class BandEnergyLimit
     /// <summary>The frequency responses of the bands, real because the filters are symmetric around place 0.</summary>
     private static float[][] Responses(int sampleRate, int halfTaps)
     {
-        float[][] low = [.. EdgesHz.Where(edge => edge < sampleRate / 2.0).Select(edge => LowPass(edge / sampleRate, halfTaps))];
+        float[][] low = [.. EdgesHz.Where(edge => edge < sampleRate / 2.0).Select(edge => LowPass(2 * edge / sampleRate, halfTaps))];
         float[][] bands = new float[low.Length][];
         for (int band = 0; band < bands.Length; band++)
         {
@@ -119,18 +120,12 @@ internal static class BandEnergyLimit
         return bands;
     }
 
-    private static float[] LowPass(double cutoff, int halfTaps)
+    /// <summary>The response of a low-pass filter whose middle tap sits at place 0, with the taps before it at the end of the transform.</summary>
+    private static float[] LowPass(double cutoffOverNyquist, int halfTaps)
     {
-        double[] taps = new double[halfTaps + 1];
-        double sum = 0;
-        for (int n = 0; n <= halfTaps; n++)
-        {
-            double sinc = n == 0 ? 2 * cutoff : Math.Sin(2 * Math.PI * cutoff * n) / (Math.PI * n);
-            taps[n] = sinc * (0.5 + 0.5 * Math.Cos(Math.PI * n / (halfTaps + 1)));
-            sum += n == 0 ? taps[n] : 2 * taps[n];
-        }
+        double[] taps = FirDesign.WindowedSincLowPass(2 * halfTaps + 1, cutoffOverNyquist);
         float[] re = new float[TransformSize], im = new float[TransformSize];
-        for (int n = 0; n <= halfTaps; n++) re[n] = re[(TransformSize - n) % TransformSize] = (float)(taps[n] / sum);
+        for (int n = 0; n < taps.Length; n++) re[(n - halfTaps + TransformSize) % TransformSize] = (float)taps[n];
         Fft.Transform(re, im, TransformSize);
         return re;
     }

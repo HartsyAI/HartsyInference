@@ -28,6 +28,19 @@ namespace HartsyInference.Cli.Dispatch;
 public static class GenerationDispatch
 {
 
+    /// <summary>Checks the request the run will build, before the model is fetched: a modality whose service can refuse a request without a
+    /// model throws here, so a refusal costs no download. The other modalities have no pre-check and return.</summary>
+    public static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(spec);
+        ArgumentNullException.ThrowIfNull(parameters);
+        if (spec.Modality == Modality.Music)
+        {
+            engine.Music.Validate(spec, BuildMusicRequest(prompt, parameters), parameters.GetBool("score-only", false));
+        }
+    }
+
     /// <summary>Runs one generation for <paramref name="spec"/>.</summary>
     /// <remarks><paramref name="prompt"/> is the text prompt for the generative modalities and an input file path for
     /// transcribe / vision / 3d / world. Frame sequences (video, world) are written under <paramref name="outputDir"/>
@@ -453,39 +466,9 @@ public static class GenerationDispatch
     private static async Task<GeneratedArtifact> MusicAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
     {
-        // Everything past the first four is optional: a null means "the model applies its own default", so an
-        // unset flag must NOT be materialised into a value here.
-        MusicRequest request = new MusicRequest
-        {
-            Vram = ParseVramOverrides(parameters),
-            Prompt = prompt,
-            Genre = parameters.Get("genre"),
-            Duration = parameters.GetIntOrNull("duration"),
-            Seed = Math.Max(0, parameters.GetInt("seed", 0)),
-            InferSteps = parameters.GetIntOrNull("steps"),
-            CfgScale = parameters.GetDoubleOrNull("cfg-scale"),
-            Temperature = parameters.GetDoubleOrNull("temperature"),
-            TopK = parameters.GetIntOrNull("top-k"),
-            TopP = parameters.GetDoubleOrNull("top-p"),
-            RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
-            Bpm = parameters.GetIntOrNull("bpm"),
-            KeyScale = parameters.GetStringOrNull("key"),
-            TimeSignature = parameters.GetStringOrNull("time-signature"),
-            VocalLanguage = parameters.GetStringOrNull("language"),
-            WholeSong = parameters.GetBool("whole-song", false),
-            Cleanup = parameters.GetStringOrNull("cleanup"),
-            Yue2Cot = parameters.Get("cot"),
-            Yue2Abc = parameters.Get("abc"),
-            Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),
-            Yue2AbcTopP = parameters.GetDoubleOrNull("abc-top-p"),
-            Yue2AbcTopK = parameters.GetIntOrNull("abc-top-k"),
-            Yue2AbcRepetitionPenalty = parameters.GetDoubleOrNull("abc-repetition-penalty"),
-            Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
-            Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
-            Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
-        };
-        // The score is the editable half of the song and costs seconds against minutes for the render, so it is
-        // worth asking for alone: write it out, edit it, feed it back with --abc.
+        MusicRequest request = BuildMusicRequest(prompt, parameters);
+        // The score is the editable half of the song and costs seconds against minutes for the render, so it is worth
+        // asking for alone: write it out, edit it, feed it back with --abc.
         if (parameters.GetBool("score-only", false))
         {
             ScorePlanResult plan = await engine.Music.PlanScoreAsync(spec, request, cancel).ConfigureAwait(false);
@@ -515,6 +498,41 @@ public static class GenerationDispatch
             progress?.Finish();
         }
         return AudioArtifact(result, "music");
+    }
+
+    /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
+    /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
+    private static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
+    {
+        return new MusicRequest
+        {
+            Vram = ParseVramOverrides(parameters),
+            Prompt = prompt,
+            Genre = parameters.Get("genre"),
+            Duration = parameters.GetIntOrNull("duration"),
+            Seed = Math.Max(0, parameters.GetInt("seed", 0)),
+            InferSteps = parameters.GetIntOrNull("steps"),
+            CfgScale = parameters.GetDoubleOrNull("cfg-scale"),
+            Temperature = parameters.GetDoubleOrNull("temperature"),
+            TopK = parameters.GetIntOrNull("top-k"),
+            TopP = parameters.GetDoubleOrNull("top-p"),
+            RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            Bpm = parameters.GetIntOrNull("bpm"),
+            KeyScale = parameters.GetStringOrNull("key"),
+            TimeSignature = parameters.GetStringOrNull("time-signature"),
+            VocalLanguage = parameters.GetStringOrNull("language"),
+            WholeSong = parameters.GetBool("whole-song", false),
+            Cleanup = parameters.GetStringOrNull("cleanup"),
+            Yue2Cot = parameters.Get("cot"),
+            Yue2Abc = parameters.Get("abc"),
+            Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),
+            Yue2AbcTopP = parameters.GetDoubleOrNull("abc-top-p"),
+            Yue2AbcTopK = parameters.GetIntOrNull("abc-top-k"),
+            Yue2AbcRepetitionPenalty = parameters.GetDoubleOrNull("abc-repetition-penalty"),
+            Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
+            Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
+            Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
+        };
     }
 
     /// <summary>Speech-to-text through <see cref="ITranscribeService"/>; "prompt" is the audio path, loaded into <see cref="AudioClip"/>.</summary>

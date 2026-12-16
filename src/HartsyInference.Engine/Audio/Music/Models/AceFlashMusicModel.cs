@@ -147,6 +147,7 @@ internal static class AceFlashMusicModel
         Refuse(request.ReferenceAudio is not null || request.ReferenceVocal is not null || request.ReferenceInstrumental is not null,
             "reference audio", "remove it");
         Refuse(!string.IsNullOrWhiteSpace(request.Yue2Abc), "a given ABC score", "remove it; the model writes its own");
+        Refuse(request.Yue2AbcMaxTokens is not null, "a token limit for the score", "leave it unset");
         bool score = string.Equals(request.Yue2Cot, "full", StringComparison.OrdinalIgnoreCase);
         Refuse(!score && request.Yue2Cot is { Length: > 0 } mode && !mode.Equals("off", StringComparison.OrdinalIgnoreCase), "that score mode",
             "use full or off");

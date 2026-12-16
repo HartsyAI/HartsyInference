@@ -13,5 +13,9 @@ public sealed class HeartMulaMusicRecipe : IMusicRecipe
     public MusicDefaults Defaults { get; } = new MusicDefaults { Duration = 10 };
 
     /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints { MaxDurationSeconds = 300 };
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        MaxDurationSeconds = 300,
+        Inputs = MusicInputs.Genre | MusicInputs.Guidance | MusicInputs.Temperature | MusicInputs.TopK,
+    };
 }
