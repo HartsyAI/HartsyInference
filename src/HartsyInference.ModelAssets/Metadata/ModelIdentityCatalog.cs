@@ -186,6 +186,7 @@ public static class ModelIdentityCatalog
             Audio("fishaudio", "fishaudio_tts", "Fish Audio S2 Pro", "Fish Audio", "other", "tts", "fishaudio/s2-pro"),
             Audio("fishaudio-drama3", "fishaudio_drama3_tts", "Fish Audio Drama 3", "Fish Audio", "other", "tts", "fishaudio/drama-3"),
             Audio("haru", "haru_s2s", "Haru-4B", "higurashi.ai", "apache-2.0", "tts", "higurashi-ai/Haru-4B"),
+            Audio("haru-122b", "haru_122b_s2s", "Haru-122B A10B Preview", "OS-Software", "apache-2.0", "tts", "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF"),
             Audio("neutts", "neutts_tts", "NeuTTS Air", "Neuphonic", "apache-2.0", "tts", "neuphonic/neutts-air"),
             // Breeze TTS 2 and IndexTTS 2 ship under their own model licenses, which have no HuggingFace license id, so
             // both are "other". IndexTTS 2 names no upstream repo: 2.0 and 2.5 are separate releases, so each repack

@@ -3,6 +3,7 @@ using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -27,6 +28,7 @@ public sealed class HaruPipeline : IDisposable
     private int _active;
     private int _disposed;
     private int _streamWarned;
+    private IDisposable? _expertOffload;
 
     private HaruPipeline(HaruConfig config, HaruLm lm, HaruMeanFlowHead head, HaruCodecSession codec, VibeVoiceAcousticTokenizerModel codecModel,
         HaruTextCodec text, IBackend backend, IDisposable weightsOwner)
@@ -88,10 +90,13 @@ public sealed class HaruPipeline : IDisposable
 
     /// <summary>Loads Haru-122B from its GGUF release: the trunk from <paramref name="ggufPath"/> (the first part of the split file), the head,
     /// projectors and codec from <paramref name="speechFiles"/> (the audio file and <c>codec.safetensors</c>). The trunk keeps the GGUF's
-    /// quantization; <paramref name="dequantizeToF32"/> expands it for a backend that cannot multiply by quantized weights, which is the
-    /// only way the per-expert output scales of the NVFP4 experts are applied so far.</summary>
-    internal static HaruPipeline LoadGguf(IBackend backend, string configPath, string tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
-        int capacity = DefaultCapacity, bool dequantizeToF32 = false)
+    /// quantization, the experts packed and mapped from the file. <paramref name="dequantizeToF32"/> expands it for a backend that cannot
+    /// multiply by quantized weights, which only a small checkpoint can afford.</summary>
+    /// <param name="attachExpertOffload">Gives the routed experts to something that owns where they live (a device cache): called once the dense
+    /// weights are resident, with the trunk, and the pipeline disposes what it returns before the trunk. When null the experts are made
+    /// resident with everything else, where they fit.</param>
+    public static HaruPipeline LoadGguf(IBackend backend, string configPath, string tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
+        int capacity = DefaultCapacity, bool dequantizeToF32 = false, Func<IExpertOffloadTarget, IDisposable>? attachExpertOffload = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         HaruConfig config = HaruConfig.FromJson(File.ReadAllText(configPath));
@@ -103,7 +108,8 @@ public sealed class HaruPipeline : IDisposable
         HaruGgufCheckpoint checkpoint = HaruGgufCheckpoint.Open(ggufPath, speechFiles, Math.Min(capacity, config.Lm.MaxPositionEmbeddings), dequantizeToF32);
         try
         {
-            return Build(backend, config, text, checkpoint.Speech, checkpoint, new HaruLm(config, checkpoint.Speech, checkpoint.TakeTrunk(), capacity));
+            return Build(backend, config, text, checkpoint.Speech, checkpoint, new HaruLm(config, checkpoint.Speech, checkpoint.TakeTrunk(), capacity),
+                attachExpertOffload);
         }
         catch
         {
@@ -115,11 +121,11 @@ public sealed class HaruPipeline : IDisposable
     /// <summary>Builds the pipeline over already-mapped weights, which <paramref name="owner"/> keeps alive; the text codec stands in for a
     /// tokenizer file.</summary>
     internal static HaruPipeline Build(IBackend backend, HaruConfig config, HaruTextCodec text, IReadOnlyDictionary<string, Tensor> weights,
-        IDisposable owner, int capacity) => Build(backend, config, text, weights, owner, new HaruLm(config, weights, capacity));
+        IDisposable owner, int capacity) => Build(backend, config, text, weights, owner, new HaruLm(config, weights, capacity), null);
 
     /// <summary>Builds the pipeline around <paramref name="lm"/>, which it disposes with itself or when the build fails.</summary>
     private static HaruPipeline Build(IBackend backend, HaruConfig config, HaruTextCodec text, IReadOnlyDictionary<string, Tensor> weights,
-        IDisposable owner, HaruLm lm)
+        IDisposable owner, HaruLm lm, Func<IExpertOffloadTarget, IDisposable>? attachExpertOffload)
     {
         HaruMeanFlowHead? head = null;
         HaruCodecSession? codec = null;
@@ -130,7 +136,11 @@ public sealed class HaruPipeline : IDisposable
             VibeVoiceAcousticTokenizerModel codecModel = HaruCodec.Create(config.Codec, weights, keepStoredWeight: backend.Device.IsCuda);
             codec = new HaruCodecSession(codecModel, backend, config.LatentDim, config.Codec.FixStd);
             HaruPipeline pipeline = new(config, lm, head, codec, codecModel, text, backend, owner);
-            pipeline.Preload();
+            pipeline.Preload(expertsOffloaded: attachExpertOffload is not null);
+            if (attachExpertOffload is not null)
+            {
+                pipeline._expertOffload = attachExpertOffload(lm.Trunk);
+            }
             Logs.Info($"[Audio][Haru] Loaded: {config.Lm.NumLayers}-layer Qwen3.5 trunk, {config.FrameRate:0.#} Hz frames, capacity {lm.Capacity} positions.");
             return pipeline;
         }
@@ -177,14 +187,17 @@ public sealed class HaruPipeline : IDisposable
         }
         _codec.Dispose();
         _head.Dispose();
+        _expertOffload?.Dispose();
         _lm.Dispose();
         _weightsOwner.Dispose();
     }
 
-    /// <summary>Keeps every weight resident where it fits; a card that cannot hold them all streams the rest per use.</summary>
-    private void Preload()
+    /// <summary>Keeps every weight resident where it fits; a card that cannot hold them all streams the rest per use. When an expert offload owns
+    /// the routed experts they are left out: it holds the ones it can and uploads the rest as they are routed.</summary>
+    private void Preload(bool expertsOffloaded)
     {
-        List<Tensor> weights = [.. _lm.Trunk.EnumerateWeights(), .. _lm.EnumerateWeights(), .. _head.EnumerateWeights(), .. _codecModel.EnumerateWeights()];
+        IEnumerable<Tensor> trunk = expertsOffloaded ? _lm.Trunk.EnumerateWeightGroups(includeExperts: false).SelectMany(static g => g) : _lm.Trunk.EnumerateWeights();
+        List<Tensor> weights = [.. trunk, .. _lm.EnumerateWeights(), .. _head.EnumerateWeights(), .. _codecModel.EnumerateWeights()];
         WhisperOps.PreloadOrStream(_backend, [.. weights], "Haru", ref _streamWarned);
     }
 }

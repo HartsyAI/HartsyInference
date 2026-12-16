@@ -217,6 +217,20 @@ To rerun the real-weight codec check: fetch the `codec.*` range into a standalon
 on a clip (`tools/haru/codec_reference.py`) to write `codec_real_expected.safetensors`, then `HARU_CODEC_REAL_DIR=<dir> HARTSY_REQUIRE_REAL_WEIGHTS=1 dotnet test
 tests/HartsyInference.Audio.Tests -m:1 --filter FullyQualifiedName~HaruCodecRealWeights`.
 
+## Haru-122B
+
+`haru-122b` (`haru-122b:192e` for the 192-expert release) runs the same frame loop, head and codec on a `qwen35moe` trunk read from the GGUF release
+`OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF` @ `36b30b108f1a864a13826b95a72dbe7d61132763`: 48 layers, hidden 3072, 32 query / 2 key-value heads of 256, 160 experts
+(192 in the other release) of width 1024, top 8, one shared expert, 16 key / 64 value linear-attention heads, an untied BF16 head. The speech parts are the release's
+`*-audio.safetensors` and `codec.safetensors`. Files and sha256 are in `Haru122bModel.Files`; the catalog entry carries the same hashes, and a test compares the two.
+
+- **Router.** Experts are chosen on `logits + exp_probs_b.bias` and weighted by a softmax over the chosen experts' own logits (llama.cpp's `SOFTMAX_WEIGHT`); the bias moves the choice, never a weight. The expert count is read from the file's tensor shapes.
+- **NVFP4 (GGUF type 40).** 64 values in 36 bytes: four UE4M3 block scales, then 32 nibble bytes. The host decoder (`Codec_NVFP4`) and the CUDA kernel (`dequant_nvfp4_gguf_to_f16.cu`, source and PTX hashes pinned by a test) agree bit for bit on all 256 scale bytes and every nibble.
+  Each projection also has an F32 `.scale` (per expert for a stack) that multiplies its output; it rides on the tensor as `Fp8ScaleFactor`, so the GEMM applies it after the multiply and the packed bytes are never touched. A `.scale` the loader cannot place is refused, not dropped.
+- **Where the experts live.** Packed and mapped from the file (nothing widened or copied at load); `ExpertOffloadSetup.AttachDeviceOnly` gives a CUDA cache whatever the dense weights leave free, less 2.5 GiB. A miss uploads the packed expert and dequantizes it on the device; `SupportsMoeExpertsGrouped` is false for NVFP4 because grouped GEMMs do not read a per-view scale.
+- **What a backend needs.** CUDA only. CPU, Vulkan and any device without the kernel refuse at load with the dense size, the working memory, the expert bytes (38 GiB for 160e) and the F32 size the experts would take (about 290 GB): there is no widened fallback.
+- **Evidence.** Tiny checkpoint of the same structure against the upstream PyTorch modules, CPU, F32; the GGUF route is within 5e-5 of the safetensors route and the packed experts times their scale equal the folded F32 route exactly. The CUDA kernel, the cache's uploads, hits and evictions are measured on the tiny model by `HaruGgufCudaTests`. No run on real weights has been made.
+
 ## Costs and traps
 
 - The tied head is BF16 `[248,320, 2,560]`. On the CPU backend `LinearTransB` widens a non-F32 weight to F32 on every call, about
