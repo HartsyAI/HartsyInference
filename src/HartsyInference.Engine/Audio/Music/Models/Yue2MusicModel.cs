@@ -6,7 +6,6 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -55,14 +54,6 @@ internal static class Yue2MusicModel
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, string file, string? localPath, CancellationToken cancel)
     {
-        // A LoRA reaches the runner cache key (MusicLoadContext.CacheSuffix) but nothing here applies it, so a request
-        // carrying one would otherwise get a fresh runner that generates exactly the base model's song.
-        if (context.Loras is { Entries.Count: > 0 } loras)
-        {
-            Logs.Warning($"[YuE2] {loras.Entries.Count} LoRA(s) were requested, but YuE2 has no LoRA merge wired — "
-                + "the song will be the base model's.");
-        }
-
         // An explicitly placed checkpoint wins; otherwise take the conventional local directory if it is already
         // populated, and only then reach for the hub — the file is 7.8 GB and a second copy helps nobody.
         string path = localPath is { Length: > 0 } && File.Exists(localPath)
@@ -72,64 +63,45 @@ internal static class Yue2MusicModel
         Logs.Info($"[YuE2] loading {path}");
         // One container for either format, and the fold that attaches a quantized weight's scale has to run before
         // the converter renames anything — a converter renames `.weight` and has no rule for `.weight_scale`.
-        CheckpointSource source = CheckpointSource.Open(path);
-        IDisposable held = source;
-        Yue2Pipeline pipeline;
-        Yue2Weights weights;
-        try
+        // A failed load frees what it built, newest first: the VAE, the acoustic stack, the AR stack, then the weights and the container.
+        using LoadScope scope = new();
+        CheckpointSource source = scope.Add(CheckpointSource.Open(path));
+        if (!Yue2CheckpointConverter.IsComfyCheckpoint(source.Header.Descriptors))
         {
-            if (!Yue2CheckpointConverter.IsComfyCheckpoint(source.Header.Descriptors))
-            {
-                throw new NotSupportedException(
-                    $"'{path}' is not a YuE2 checkpoint. Expected the Comfy-Org single-file repack "
-                    + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
-            }
-            weights = Yue2CheckpointConverter.Convert(source.Weights);
-            held = new CompositeDisposable(weights, source);
-
-            // Both stacks run on the primary backend — YuE2 reads no ShardStages — so any quant it has no packed-weight
-            // kernel for widens here rather than failing inside the first GEMM, minutes into a song.
-            QuantizedWeightPolicy.PreparedWeights preparedAr =
-                QuantizedWeightPolicy.PrepareForBackend(weights.Ar, context.Backend);
-            held = new CompositeDisposable(preparedAr, weights, source);
-            QuantizedWeightPolicy.PreparedWeights preparedNar =
-                QuantizedWeightPolicy.PrepareForBackend(weights.Nar, context.Backend);
-            held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
-
-            Yue2Config config = Yue2Config.V1;
-            Yue2Tokenizer tokenizer = new Yue2Tokenizer(weights.TokenizerJson);
-            Yue2ArLm ar = new Yue2ArLm(config);
-            ar.LoadWeights(weights.Ar);
-            Yue2AcousticTransformer acoustic = new Yue2AcousticTransformer(config);
-            acoustic.LoadWeights(weights.Nar);
-            OobleckVae vae = new OobleckVae(OobleckConfig.Yue2);
-            vae.LoadWeights(weights.Vae);
-            pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
+            throw new NotSupportedException(
+                $"'{path}' is not a YuE2 checkpoint. Expected the Comfy-Org single-file repack "
+                + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
         }
-        catch
-        {
-            held.Dispose();
-            throw;
-        }
+        Yue2Weights weights = scope.Add(Yue2CheckpointConverter.Convert(source.Weights));
+
+        // Both stacks run on the primary backend — YuE2 reads no ShardStages — so any quant it has no packed-weight
+        // kernel for widens here rather than failing inside the first GEMM, minutes into a song.
+        QuantizedWeightPolicy.PreparedWeights preparedAr =
+            scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights.Ar, context.Backend));
+        QuantizedWeightPolicy.PreparedWeights preparedNar =
+            scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights.Nar, context.Backend));
+
+        Yue2Config config = Yue2Config.V1;
+        Yue2Tokenizer tokenizer = new Yue2Tokenizer(weights.TokenizerJson);
+        Yue2ArLm ar = scope.Add(new Yue2ArLm(config));
+        ar.LoadWeights(weights.Ar);
+        Yue2AcousticTransformer acoustic = scope.Add(new Yue2AcousticTransformer(config));
+        acoustic.LoadWeights(weights.Nar);
+        OobleckVae vae = scope.Add(new OobleckVae(OobleckConfig.Yue2));
+        vae.LoadWeights(weights.Vae);
+        Yue2Pipeline pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
+        IDisposable held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
+        scope.Commit();
 
         MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
         {
-            Yue2Request yue2 = BuildRequest(request);
+            Yue2Request yue2 = Yue2RequestMapping.Build(request);
             Yue2Result result = pipeline.Generate(backend, yue2,
                 (stage, done, total) => Logs.Debug($"[YuE2] {stage} {done}/{total}"), ct);
-            // A short budget has two causes that read identically from the number alone, and only one of them is
-            // the caller's to fix: asking past YuE2's own ceiling, or a prompt and score that ate the context.
-            // Telling someone to shorten their lyrics when the ceiling was binding sends them after the wrong thing.
-            double ceiling = Math.Min(yue2.MaxDurationSeconds, Yue2Protocol.MaxDurationSeconds);
-            if (yue2.MaxDurationSeconds > Yue2Protocol.MaxDurationSeconds + 0.001)
-            {
-                Logs.Warning($"[YuE2] {yue2.MaxDurationSeconds:F1}s is past YuE2's {Yue2Protocol.MaxDurationSeconds:F1}s "
-                    + $"ceiling; the song was budgeted for {result.BudgetSeconds:F1}s.");
-            }
-            else if (result.BudgetSeconds < ceiling - 0.001)
+            if (result.BudgetSeconds < yue2.MaxDurationSeconds - 0.001)
             {
                 Logs.Warning($"[YuE2] the prompt and score left room for only {result.BudgetSeconds:F1}s of the "
-                    + $"{ceiling:F1}s requested; shorten the lyrics or the score for a longer song.");
+                    + $"{yue2.MaxDurationSeconds:F1}s requested; shorten the lyrics or the score for a longer song.");
             }
             if (result.SemanticTruncated)
             {
@@ -153,7 +125,7 @@ internal static class Yue2MusicModel
         // asking for alone: the score comes back editable and goes in again through MusicRequest.Yue2Abc.
         ScorePlanResult Plan(IBackend backend, MusicRequest request, CancellationToken ct)
         {
-            Yue2Request yue2 = BuildRequest(request);
+            Yue2Request yue2 = Yue2RequestMapping.Build(request);
             (string abc, int[] ids, bool truncated) = pipeline.PlanScore(backend, yue2,
                 (done, total) => Logs.Debug($"[YuE2] plan {done}/{total}"), ct);
             // Budget the score we just wrote, not the empty one the request came in with.
@@ -175,7 +147,7 @@ internal static class Yue2MusicModel
 
         ScorePlanResult Budget(MusicRequest request)
         {
-            Yue2Request yue2 = BuildRequest(request);
+            Yue2Request yue2 = Yue2RequestMapping.Build(request);
             Yue2Budget budget = pipeline.BudgetFor(yue2);
             return new ScorePlanResult
             {
@@ -226,51 +198,4 @@ internal static class Yue2MusicModel
                 && Path.GetFileName(f).Contains(quantTag, StringComparison.OrdinalIgnoreCase));
         return gguf ?? exact ?? candidates.FirstOrDefault(f => f.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase));
     }
-
-    /// <summary>Maps the engine's generic music request onto YuE2's own knobs.</summary>
-    /// <remarks>Following the house convention, <see cref="MusicRequest.Genre"/> carries style tags and
-    /// <see cref="MusicRequest.Prompt"/> carries lyrics. The two autoregressive passes sample very differently, so
-    /// the shared <c>Temperature</c>/<c>TopK</c>/<c>TopP</c>/<c>RepetitionPenalty</c> knobs are applied to the
-    /// semantic pass only — the near-greedy score planner keeps its release preset unless the YuE2-specific
-    /// <c>Yue2Abc*</c> fields override it.</remarks>
-    private static Yue2Request BuildRequest(MusicRequest request)
-    {
-        Yue2Sampling semantic = Yue2Sampling.Semantic;
-        if (request.Temperature is { } temperature) semantic = semantic with { Temperature = (float)temperature };
-        if (request.TopK is { } topK and > 0) semantic = semantic with { TopK = topK };
-        if (request.TopP is { } topP) semantic = semantic with { TopP = (float)topP };
-        if (request.RepetitionPenalty is { } penalty) semantic = semantic with { RepetitionPenalty = (float)penalty };
-        if (request.Yue2PenaltyWindow is { } window) semantic = semantic with { PenaltyWindow = window };
-        if (request.Yue2MinTokens is { } minTokens) semantic = semantic with { MinTokens = minTokens };
-
-        Yue2Sampling abc = Yue2Sampling.Abc;
-        if (request.Yue2AbcTemperature is { } abcTemperature) abc = abc with { Temperature = (float)abcTemperature };
-        if (request.Yue2AbcTopP is { } abcTopP) abc = abc with { TopP = (float)abcTopP };
-        if (request.Yue2AbcTopK is { } abcTopK and > 0) abc = abc with { TopK = abcTopK };
-        if (request.Yue2AbcRepetitionPenalty is { } abcPenalty) abc = abc with { RepetitionPenalty = (float)abcPenalty };
-        if (request.Yue2AbcMaxTokens is { } abcMaxTokens and > 0) abc = abc with { MaxTokens = abcMaxTokens };
-        if (request.Yue2AbcPenaltyWindow is { } abcWindow) abc = abc with { PenaltyWindow = abcWindow };
-
-        return new Yue2Request
-        {
-            Style = request.Genre ?? string.Empty,
-            Lyrics = request.Prompt,
-            Cot = ParseCot(request.Yue2Cot ?? string.Empty),
-            Abc = request.Yue2Abc ?? string.Empty,
-            Seed = request.Seed,
-            MaxDurationSeconds = request.Duration.Filled(),
-            AbcSampling = abc,
-            SemanticSampling = semantic,
-            CfgScale = request.CfgScale is { } cfg ? (float)cfg : null,
-            OdeSteps = request.InferSteps.Filled(),
-        };
-    }
-
-    private static Yue2Cot ParseCot(string value) => value.Trim().ToLowerInvariant() switch
-    {
-        "" or "full" => Yue2Cot.Full,
-        "melody" => Yue2Cot.Melody,
-        "off" or "none" => Yue2Cot.Off,
-        _ => throw new NotSupportedException($"YuE2's planning mode must be 'full', 'melody' or 'off'; got '{value}'."),
-    };
 }

@@ -10,8 +10,16 @@ public sealed partial class CudaKernels
     private const int HcGatedWarps = 8;
     private const int HcGatedColumnsPerWarp = 2;
 
+    private long _hcGatedUpRowsLaunches;
+
+    /// <summary>Launches of hc_gated_up_rows_q8_0 since the kernels loaded; tests read it to tell that route from a fallback.</summary>
+    internal long HcGatedUpRowsLaunches => Interlocked.Read(ref _hcGatedUpRowsLaunches);
+
+    // Columns a block of hc_gated_up_rows_q8_0 holds (HC_GATED_UP_COLS).
+    private const int HcGatedUpRowsColumns = 2;
+
     private CudaModule? _hcGatedModule, _hcGatedQ8Module;
-    private nint _hcGatedDown, _hcGatedUp, _hcGatedWrite, _hcGatedDownQ8, _hcGatedUpQ8, _hcGatedDequantQ8;
+    private nint _hcGatedDown, _hcGatedUp, _hcGatedWrite, _hcGatedDownQ8, _hcGatedUpQ8, _hcGatedUpRowsQ8, _hcGatedDequantQ8;
 
     /// <summary>True when hc_gated.ptx loaded.</summary>
     public bool HasHcGatedKernels => _hcGatedWrite != 0;
@@ -34,6 +42,7 @@ public sealed partial class CudaKernels
         _hcGatedQ8Module = LoadOwnedModule(q8, required: false);
         _hcGatedDownQ8 = _hcGatedQ8Module.GetFunction("hc_gated_down_q8_0");
         _hcGatedUpQ8 = _hcGatedQ8Module.GetFunction("hc_gated_up_q8_0");
+        _hcGatedUpRowsQ8 = _hcGatedQ8Module.TryGetFunction("hc_gated_up_rows_q8_0");
         _hcGatedDequantQ8 = _hcGatedQ8Module.GetFunction("hc_gated_dequant_q8_0_f32");
     }
 
@@ -84,8 +93,17 @@ public sealed partial class CudaKernels
         void** b = stackalloc void*[13];
         b[0] = &xA; b[1] = &wA; b[2] = &uA; b[3] = &pA; b[4] = &sA; b[5] = &mA; b[6] = &ijA; b[7] = &tA; b[8] = &nA; b[9] = &dimA;
         b[10] = &rA; b[11] = &prA; b[12] = &eA;
-        uint upBlocks = (uint)Math.Max(1, (d + HcGatedWarps * HcGatedColumnsPerWarp - 1) / (HcGatedWarps * HcGatedColumnsPerWarp));
         uint shared = (uint)((rows * r + rows * n) * sizeof(float));
+        if (q8 && _hcGatedUpRowsQ8 != 0)
+        {
+            // A warp per (column, group) row of up, HcGatedUpRowsColumns columns a block (hc_gated_up_rows_q8_0): the same sums.
+            uint rowBlocks = (uint)((d + HcGatedUpRowsColumns - 1) / HcGatedUpRowsColumns);
+            uint rowShared = shared + (uint)(2 * rows * HcGatedUpRowsColumns * n * sizeof(float));
+            CudaDriverApi.cuLaunchKernel(_hcGatedUpRowsQ8, rowBlocks, 1, 1, 32 * HcGatedWarps, 1, 1, rowShared, stream, (nint)b, 0).ThrowOnError();
+            Interlocked.Increment(ref _hcGatedUpRowsLaunches);
+            return;
+        }
+        uint upBlocks = (uint)Math.Max(1, (d + HcGatedWarps * HcGatedColumnsPerWarp - 1) / (HcGatedWarps * HcGatedColumnsPerWarp));
         CudaDriverApi.cuLaunchKernel(q8 ? _hcGatedUpQ8 : _hcGatedUp, upBlocks, 1, 1, 32 * HcGatedWarps, 1, 1, shared, stream, (nint)b, 0)
             .ThrowOnError();
     }

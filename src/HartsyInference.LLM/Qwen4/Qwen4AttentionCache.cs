@@ -144,6 +144,48 @@ internal sealed class Qwen4AttentionCache : IDisposable
     {
         if (_k is null || Count + 1 > _k.Shape[2]) Grow(be, Count + 1);
         if (!_indexerLive && (_pendingHidden is null || Count + 1 > _pendingHidden.Shape[2])) GrowPending(be, Count + 1);
+        // The device indexer's buffers follow the key cache's capacity, so a captured step's pooled-key range stays where it was.
+        if (DeviceIndexerLive && _rawKeys!.Shape[0] < _k!.Shape[2])
+        {
+            EnsureIndexerRoom(be, (int)_k.Shape[2]);
+            Generation++;
+        }
+    }
+
+    /// <summary>True when the device indexer recorded M-RoPE positions for some row (an image went through it): its groups then rotate at
+    /// those, which <see cref="AppendIndexerKeyAtDevicePosition"/> does not read.</summary>
+    internal bool HasRowPositions => _rowPositions.Count > 0;
+
+    /// <summary><see cref="AppendIndexerKeys"/> for the one decode row <see cref="AppendAtDevicePosition"/> just appended, its row index read
+    /// from the device position buffer <paramref name="devicePos"/>: the row's indexer key, then its group pooled (the mean, the key
+    /// layernorm, the rotary at the group's first token: the table row <paramref name="groupRope"/> names) into pooled row
+    /// <c>groupPos[0]</c>. A group pooled before its last row is overwritten when that row comes; only complete groups are ever selected.
+    /// The same device work at every step, for a captured step. The buffers must hold the row (<see cref="EnsureRoomForOne"/>).</summary>
+    internal void AppendIndexerKeyAtDevicePosition(IBackend be, Tensor hidden, Qwen4SelectionWeights weights, ulong devicePos, ulong groupPos,
+        ulong groupRope, Tensor cosTable, Tensor sinTable)
+    {
+        if (!DeviceIndexerLive) throw new InvalidOperationException("The device indexer is not live.");
+        if (Count - 1 != _keyedRows) throw new InvalidOperationException("Append the row's key and value, then its indexer key, one row at a time.");
+        if (_rowPositions.Count > 0) throw new InvalidOperationException("The indexer holds M-RoPE positions; the device-position step does not read them.");
+        if (_rawKeys!.Shape[0] < Count) throw new InvalidOperationException("The indexer has no room for the row; call EnsureRoomForOne first.");
+        using Tensor key = new(new TensorShape(1, _indexerDim), DType.F32);
+        be.Linear(key, hidden, weights.KeyProjection, null);
+        using Tensor mean = new(new TensorShape(1, _indexerDim), DType.F32);
+        be.IndexerAppendGroupMean(_rawKeys, key, mean, devicePos, _compress);
+        using Tensor normed = new(new TensorShape(1, _indexerDim), DType.F32);
+        be.RmsNorm(normed, mean, weights.KeyNorm, _eps);
+        // The rotation writes the view in place, so the view is what holds the rotated row.
+        using Tensor row = normed.IntoShape(new TensorShape(1, 1, 1, _indexerDim));
+        be.Rotary(RotaryCall.DecodeStep(row, cosTable, sinTable, 2 * _rotaryHalf, interleaved: false, groupRope));
+        be.ScatterRowAtDeviceIndex(_pooledKeys!, row, groupPos, 0);
+        CommitReplayedIndexerRow();
+    }
+
+    /// <summary>The indexer bookkeeping of a row whose key a replayed step appended and pooled on the device.</summary>
+    internal void CommitReplayedIndexerRow()
+    {
+        _keyedRows = Count;
+        _pooledGroups = Count / _compress;
     }
 
     /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run), with its M-RoPE

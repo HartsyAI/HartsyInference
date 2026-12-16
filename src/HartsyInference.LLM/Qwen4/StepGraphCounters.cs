@@ -32,9 +32,28 @@ public sealed class StepGraphCounters
     /// <summary>Kernel launches outside the graphs in the last step run wholly from graphs; -1 before one ran or when not counted.</summary>
     public long OutsideLaunchesPerGraphStep { get; internal set; } = -1;
 
+    /// <summary>Host wall time of the steps run wholly from graphs, in <see cref="System.Diagnostics.Stopwatch"/> ticks: the whole step from
+    /// its preparation to its returned rows, the preparation (positions, room, selection inputs), the hand-off reads between stages, and
+    /// the final read (the output head and its readback).</summary>
+    public long StepTicks { get; internal set; }
+
+    /// <inheritdoc cref="StepTicks"/>
+    public long PrepareTicks { get; internal set; }
+
+    /// <inheritdoc cref="StepTicks"/>
+    public long HandOffTicks { get; internal set; }
+
+    /// <inheritdoc cref="StepTicks"/>
+    public long FinalReadTicks { get; internal set; }
+
+    private string PerStep(long ticks) => GraphSteps == 0
+        ? "-"
+        : (ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency / GraphSteps).ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
+
     /// <inheritdoc />
     public override string ToString() =>
         $"graph steps {GraphSteps}, partial {PartialSteps}, eager {EagerSteps} ({PositionOffsetSteps} after an image); eager segments {EagerSegments}, captures {Captures}, "
         + $"re-captures {Recaptures}, out-of-memory back-offs {OutOfMemoryBackoffs}; "
-        + $"launches outside graphs per graph step {OutsideLaunchesPerGraphStep}";
+        + $"launches outside graphs per graph step {OutsideLaunchesPerGraphStep}; host us per graph step: whole {PerStep(StepTicks)}, "
+        + $"prepare {PerStep(PrepareTicks)}, hand-off reads {PerStep(HandOffTicks)}, final read {PerStep(FinalReadTicks)}";
 }

@@ -4,7 +4,7 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Audio.Models.Mert2;
 
 /// <summary>Pieces of MERT-v2 that no <see cref="IBackend"/> op covers directly: the checkpoint's BF16-to-F32
-/// load with explicit ownership, ConvNeXt-V2's GlobalResponseNorm, and the split-half RoPE tables.</summary>
+/// load with explicit ownership and ConvNeXt-V2's GlobalResponseNorm.</summary>
 internal static unsafe class Mert2Ops
 {
     /// <summary>Fetches a weight as F32 and checks its shape. A converted tensor is appended to
@@ -54,33 +54,5 @@ internal static unsafe class Mert2Ops
             scaleValues[c] = weight[c] * (scaleValues[c] / divisor) + 1f;
         }
         backend.AffineBroadcastLastDim(output, x, scale, bias);
-    }
-
-    /// <summary>Fills the split-half RoPE tables <c>[1, tokens, headDim]</c>, each half holding the same
-    /// <c>headDim/2</c> values so the <see cref="Core.Rope.RopeTableLayout.RotateHalf"/> indexing lines up.
-    ///
-    /// <para>The angle is accumulated in single precision on purpose. The released model builds it as a float32
-    /// product of position and inverse frequency, and by token 7499 an exact angle has drifted a few times 1e-4
-    /// radians from that rounded one — enough to show up in the attention scores.</para></summary>
-    public static void BuildRopeTables(Tensor cos, Tensor sin, int tokens, int headDim, float theta)
-    {
-        int half = headDim / 2;
-        float* cosValues = (float*)cos.DataPointer;
-        float* sinValues = (float*)sin.DataPointer;
-        for (int j = 0; j < half; j++)
-        {
-            float inverse = 1f / MathF.Pow(theta, (2f * j) / headDim);
-            for (int t = 0; t < tokens; t++)
-            {
-                float angle = t * inverse;
-                float cosine = MathF.Cos(angle);
-                float sine = MathF.Sin(angle);
-                long row = (long)t * headDim;
-                cosValues[row + j] = cosine;
-                cosValues[row + j + half] = cosine;
-                sinValues[row + j] = sine;
-                sinValues[row + j + half] = sine;
-            }
-        }
     }
 }

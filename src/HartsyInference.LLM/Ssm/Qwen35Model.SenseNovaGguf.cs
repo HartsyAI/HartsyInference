@@ -189,11 +189,28 @@ public sealed unsafe partial class Qwen35Model
     }
 
     /// <summary>A copy of the <c>[out, in]</c> matrix <paramref name="src"/> whose input columns, grouped in heads of <paramref name="headCols"/>,
-    /// are moved from tiled to grouped order. A quantized matrix is widened to F16 first (the permutation cuts through blocks).</summary>
-    internal static Tensor UntileColumns(Tensor src, int keyHeads, int repeat, int headCols, List<Tensor> owned)
+    /// are moved from tiled to grouped order. A quantized matrix is widened to F16 first (the permutation cuts through blocks), unless
+    /// <paramref name="keepWholeBlocks"/> and a head's columns are whole blocks: its blocks then move as they are, keeping the file's type.</summary>
+    internal static Tensor UntileColumns(Tensor src, int keyHeads, int repeat, int headCols, List<Tensor> owned, bool keepWholeBlocks = false)
     {
         if (repeat == 1) return src;   // identity: keep the file's quantization, no widening
         Tensor source = src;
+        if (src.DType.IsQuantized && keepWholeBlocks && headCols % src.DType.BlockElementCount == 0)
+        {
+            long blockRows = src.Shape[0], blockCols = src.Shape[1];
+            int blockHeads = keyHeads * repeat;
+            if (blockCols != (long)blockHeads * headCols)
+                throw new InvalidDataException($"{blockCols} columns do not divide into {blockHeads} heads of {headCols}.");
+            long headBytes = (long)headCols / src.DType.BlockElementCount * src.DType.BlockByteSize, rowBytes = blockHeads * headBytes;
+            Tensor blocks = new(src.Shape, src.DType);
+            byte* blockFrom = (byte*)src.DataPointer, blockTo = (byte*)blocks.DataPointer;
+            for (long r = 0; r < blockRows; r++)
+                for (int g = 0; g < blockHeads; g++)
+                    Buffer.MemoryCopy(blockFrom + r * rowBytes + TiledIndex(g, keyHeads, repeat) * headBytes, blockTo + r * rowBytes + g * headBytes,
+                        headBytes, headBytes);
+            owned.Add(blocks);
+            return blocks;
+        }
         if (src.DType.IsQuantized)
         {
             source = GgufDequantizer.Dequantize(src, DType.F32);

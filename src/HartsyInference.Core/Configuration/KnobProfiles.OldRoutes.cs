@@ -29,6 +29,8 @@ public static partial class KnobProfiles
         // are off by default, so they need no pin.)
         .With(EngineKnobs.IndexerScoresTiled, false)
         .With(EngineKnobs.Qwen4StepGraph, false)
+        // The past-budget step's paged decode splits by the bound, not the length.
+        .With(EngineKnobs.Qwen4DeviceSelectionStep, false)
         // A follow-up turn prefills in other passes than a fresh one.
         .With(EngineKnobs.TextPrefixReuse, false);
 }
