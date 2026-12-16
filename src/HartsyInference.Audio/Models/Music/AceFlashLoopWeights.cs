@@ -4,6 +4,8 @@ namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The tensors of the loop boundary of ACE Music V1 Flash. The release stores the two per-channel vectors as <c>dt_bias</c> and <c>log_a</c> and makes the initial state
 /// from a fixed seed; the ComfyUI file stores all four as the model uses them.</summary>
+/// <remarks>The formulas are those of github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).
+/// </remarks>
 /// <param name="Projection"><c>[hidden, hidden]</c>.</param>
 /// <param name="Scale"><c>[hidden]</c>.</param>
 /// <param name="Decay"><c>[hidden]</c>.</param>

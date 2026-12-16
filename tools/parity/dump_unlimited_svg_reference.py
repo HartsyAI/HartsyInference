@@ -15,13 +15,7 @@ Everything runs in float32 on the CPU: BF16 weights are widened per use. Written
     tokens          [steps]     the greedy tokens (int64), each step_logits row's argmax
 Metadata: the SHA-256 of the padded RGB image, the prompt ids and the image size.
 
-    python -I tools/parity/dump_unlimited_svg_reference.py <deepencoder.py> <checkpoint dir> <image> <size> <out.safetensors> [steps] [query_chunk]
-
-`steps` 0 stops after the tower (no decoder, so about 2 GB of memory instead of 13 GB). `query_chunk` N replaces upstream's `Attention.forward` with the
-same computation done N query rows at a time: upstream builds the bias of every query against every key at once (12 heads x 16384 x 16384 floats, about
-13 GB with its temporaries at 2048 px), which does not fit a 16 GB machine. The chunked version calls upstream's own `add_decomposed_rel_pos` for all queries
-(the small part), then for each slice of queries adds `rel_h + rel_w` and runs `scaled_dot_product_attention` over all keys, so every softmax row is the same
-arithmetic as upstream's. At 1024 px it was checked against the unchanged upstream (see the C# tests' README note / PR text).
+    python -I tools/parity/dump_unlimited_svg_reference.py <deepencoder.py> <checkpoint dir> <image> <size> <out.safetensors> [steps]
 """
 import hashlib
 import importlib.util
@@ -42,7 +36,6 @@ from safetensors.torch import save_file
 deepencoder_path, checkpoint_dir, image_path, size_arg, out_path = sys.argv[1:6]
 size = int(size_arg)
 steps = int(sys.argv[6]) if len(sys.argv) > 6 else 16
-query_chunk = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 torch.set_grad_enabled(False)
 
 
@@ -57,34 +50,6 @@ sys.modules["easydict"] = types.SimpleNamespace(EasyDict=AttrDict)
 spec = importlib.util.spec_from_file_location("deepencoder", deepencoder_path)
 de = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(de)
-
-if query_chunk > 0:
-    def chunked_forward(self, x):
-        B, H, W, _ = x.shape
-        qkv = self.qkv(x).reshape(B, H * W, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.reshape(3, B * self.num_heads, H * W, -1).unbind(0)
-        rel_h, rel_w = None, None
-        if self.use_rel_pos:
-            rel_h, rel_w = de.add_decomposed_rel_pos(q, self.rel_pos_h, self.rel_pos_w, (H, W), (H, W))
-        q = q.view(B, self.num_heads, H * W, -1)
-        k = k.view(B, self.num_heads, H * W, -1)
-        v = v.view(B, self.num_heads, H * W, -1)
-        if self.use_rel_pos:
-            rel_h = rel_h.view(B, self.num_heads, rel_h.size(1), rel_h.size(2), rel_h.size(3))
-            rel_w = rel_w.view(B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3))
-            pieces = []
-            for start in range(0, H * W, query_chunk):
-                stop = min(start + query_chunk, H * W)
-                bias = (rel_h[:, :, start:stop] + rel_w[:, :, start:stop]).view(B, self.num_heads, stop - start, rel_h.size(3) * rel_w.size(4))
-                pieces.append(torch.nn.functional.scaled_dot_product_attention(q[:, :, start:stop], k, v, attn_mask=bias))
-            x = torch.cat(pieces, dim=2)
-        else:
-            x = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        x = x.view(B, self.num_heads, H, W, -1).permute(0, 2, 3, 1, 4).reshape(B, H, W, -1)
-        return self.proj(x)
-
-    de.Attention.forward = chunked_forward
-    print(f"upstream Attention.forward replaced by the query-chunked version ({query_chunk} rows)", flush=True)
 
 index = json.load(open(f"{checkpoint_dir}/model.safetensors.index.json"))
 shard = f"{checkpoint_dir}/" + sorted(set(index["weight_map"].values()))[0]
@@ -128,10 +93,6 @@ rows = torch.cat([rows, ckpt.get_tensor("model.image_newline").float()[None, Non
 tower = torch.cat([rows, ckpt.get_tensor("model.view_seperator").float()[None, :]], dim=0)
 print(f"tower {tuple(tower.shape)} in {time.time() - t0:.1f}s", flush=True)
 del sam, clip
-if steps == 0:
-    save_file({"tower_output": tower.contiguous()}, out_path, metadata={"padded_sha256": padded_sha, "image_size": str(size),
-                                                                     "source": "baidu/Unlimited-SVG@cc45db73", "query_chunk": str(query_chunk)})
-    sys.exit(0)
 
 # ---- decoder
 IMAGE_ID, BOS_ID = 128815, 0

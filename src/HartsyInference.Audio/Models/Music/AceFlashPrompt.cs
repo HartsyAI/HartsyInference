@@ -15,9 +15,11 @@ public static partial class AceFlashPrompt
     private const string Instrumental = "[Instrumental]";
     private const string InvisibleMarks = "\ufeff\u200b\u200c\u200d\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069";
 
-    /// <summary>The whole chat prompt up to the assistant's turn, without a score (<c>use_abc: false</c>).</summary>
-    public static string Chat(string caption, string? lyrics) =>
-        $"<|im_start|>system\n{System}<|im_end|>\n<|im_start|>user\n{User(caption, lyrics)}\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n";
+    /// <summary>The whole chat prompt up to the assistant's turn. <paramref name="score"/> tells the model to write a score before the
+    /// music.</summary>
+    public static string Chat(string caption, string? lyrics, bool score) =>
+        $"<|im_start|>system\n{System}<|im_end|>\n<|im_start|>user\n{User(caption, lyrics)}\n\n# Reference\nnone\n"
+        + $"use_abc: {(score ? "true" : "false")}<|im_end|>\n<|im_start|>assistant\n";
 
     /// <summary>The description and the lyrics under their headings, cut at <see cref="MaxUserCharacters"/>.</summary>
     /// <exception cref="ArgumentException">The description is empty.</exception>

@@ -216,7 +216,7 @@ public static class VideoEndpoints
     }
 
     /// <summary>Labels one JSON payload schema with the SSE event name that carries it.</summary>
-    private static OpenApiSchema EventPayload(string eventName, string description, IOpenApiSchema payload) => new()
+    internal static OpenApiSchema EventPayload(string eventName, string description, IOpenApiSchema payload) => new()
     {
         Title = eventName,
         Description = description,

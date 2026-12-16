@@ -8,6 +8,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -37,6 +38,7 @@ internal static class MusicCatalog
         CacheKey = selector => ResolveMusicGenRepo(selector.Variant),
         ResolveFiles = (selector, cancel) => ResolveMusicGenFilesAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel),
         LoadAsync = (_, selector, cancel) => LoadMusicGenFamilyAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel),
+        Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
     /// <summary>AudioGen (facebook/audiogen-medium) — sound effects at 16 kHz.</summary>
@@ -46,6 +48,7 @@ internal static class MusicCatalog
         CacheKey = _ => "facebook/audiogen-medium",
         ResolveFiles = (_, cancel) => ResolveMusicGenFilesAsync("facebook/audiogen-medium", audioGen: true, cancel),
         LoadAsync = (_, _, cancel) => LoadMusicGenFamilyAsync("facebook/audiogen-medium", audioGen: true, cancel),
+        Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
     /// <summary>Mirrors <see cref="LoadMusicGenFamilyAsync"/>'s branch: the AudioCraft layout (separate decoder,
@@ -190,7 +193,7 @@ internal static class MusicCatalog
         MusicGenPipeline pipeline = new MusicGenPipeline(config, decoder, codec);
         Logs.Info($"[Audio][MusicGen] Loaded {repo} ({config.CodecSampleRate} Hz).");
 
-        MusicAudio Synth(IBackend backend, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             // Real-length ids + </s>, NO padding: the MusicGen decoder cross-attention has no encoder mask, so padded
@@ -214,7 +217,8 @@ internal static class MusicCatalog
                     guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
                     temperature: request.Temperature is > 0 ? (float)request.Temperature.Value : null,
                     topK: request.TopK is > 0 ? request.TopK.Value : null,
-                    topP: request.TopP is > 0 ? (float)request.TopP.Value : null);
+                    topP: request.TopP is > 0 ? (float)request.TopP.Value : null,
+                    onStep: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Tokens, done, total));
                 return MusicAudio.Mono(samples);
             }
             finally

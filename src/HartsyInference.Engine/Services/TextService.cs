@@ -501,8 +501,10 @@ public sealed partial class TextService : ITextService, IDisposable
         Logs.Info(usage.PrefillMilliseconds > 0
             ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens} (cached {usage.CachedPromptTokens}), "
                 + $"ttft_ms {usage.PrefillMilliseconds:F0} (on the model), prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, "
-                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}.")
-            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} (this route does not time its prefill).");
+                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}{(outcome.ReuseNote is { } note ? $", reuse: {note}" : "")}.")
+            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} "
+                + "(this route does not time its prefill)"
+                + $"{(outcome.ReuseNote is { } untimed ? $", reuse: {untimed}" : "")}.");
         return outcome;
     }
 
@@ -1111,11 +1113,11 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 return new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                    { CachedPromptTokens = result.ReusedPromptTokens };
+                    { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
                 result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                { CachedPromptTokens = result.ReusedPromptTokens };
+                { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
         }
 
         /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
@@ -1128,7 +1130,7 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason stop = calls.Count == 0 ? StopReason.Stop : StopReason.ToolCall;
             return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, result?.PromptTokens ?? PromptTokens, result?.TokenIds.Count ?? Count, calls,
                 result?.PrefillMilliseconds ?? 0, result?.DecodeMilliseconds ?? 0, Parser?.Result.Reasoning ?? "", ToLogProbs(result?.TokenScores))
-                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0 };
+                { CachedPromptTokens = result?.ReusedPromptTokens ?? 0, ReuseNote = result?.PrefixReuseNote };
         }
 
         public void Dispose() => StopSource?.Dispose();
@@ -3531,6 +3533,9 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         /// <summary>The last tool call the generation completed, or null.</summary>
         public NativeToolCall? ToolCall => ToolCalls is { Count: > 0 } calls ? calls[^1] : null;
+
+        /// <summary>What happened to a held conversation the request could have reused (<see cref="GenerationResult.PrefixReuseNote"/>).</summary>
+        public string? ReuseNote { get; init; }
 
         /// <summary>Prompt tokens a reused prefix supplied, so the prefill did not run them (<see cref="GenerationResult.ReusedPromptTokens"/>).</summary>
         public int CachedPromptTokens { get; init; }
