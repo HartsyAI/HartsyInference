@@ -5,19 +5,26 @@ namespace HartsyInference.LLM.Ssm;
 
 /// <summary>Applies the output scales an NVFP4 GGUF ships beside its weights. llama.cpp's NVFP4 repack (pin
 /// <c>66a3b01b0a243f119b144abfa7122b1677ea9114</c>) writes a <c>&lt;name&gt;.scale</c> tensor next to every weight it packs, one F32 per tensor or one per
-/// expert of a stacked tensor, and multiplies that weight's matmul product by it. A product scale equals a scale on the weight, so it folds into the
-/// weight's F32 expansion. The <c>.input_scale</c> tensors are not read: that pin loads them and never uses them.</summary>
-internal static class GgufOutputScales
+/// expert of a stacked tensor, and multiplies that weight's matmul product by it. The <c>.input_scale</c> tensors are not read: that pin loads
+/// them and never uses them.</summary>
+/// <remarks>A product scale equals a scale on the weight. A weight expanded to F32 by this load takes it in place. A weight that stays packed
+/// carries it as <see cref="Tensor.Fp8ScaleFactor"/>, which a backend that multiplies by packed weights applies in the GEMM's alpha, after the
+/// accumulate and outside the packed values, so no value is rounded by it. A stacked tensor's per-expert scales go to each expert's view as it is
+/// split (<see cref="TakeStack"/>). A scale nothing applied is refused by <see cref="EnsureAllApplied"/> rather than loaded wrong.</remarks>
+internal sealed class GgufOutputScales
 {
     private const string Suffix = ".scale";
 
-    /// <summary>Folds every <c>&lt;name&gt;.scale</c> in <paramref name="weights"/> into <c>&lt;name&gt;.weight</c> and drops the scale tensor from the
-    /// dictionary. A file whose scales are all 1 changes nothing. A scale other than 1 needs the weight to be an F32 copy this load owns
-    /// (<paramref name="expanded"/>), because the quantized matmuls do not carry a scale; any other case is refused rather than loaded wrong.</summary>
-    internal static void Fold(Dictionary<string, Tensor> weights, IReadOnlyList<Tensor> expanded)
+    private readonly Dictionary<string, float[]> _pending = new(StringComparer.Ordinal);
+
+    /// <summary>Reads every <c>&lt;name&gt;.scale</c> in <paramref name="weights"/>, drops it from the dictionary and applies it where it can
+    /// be applied at once: into an F32 copy this load owns (<paramref name="expanded"/>). A scale of 1 changes nothing. A scale on a packed
+    /// weight is kept for <see cref="ApplyToTensors"/> or <see cref="TakeStack"/>; on any other weight it is refused.</summary>
+    internal static GgufOutputScales Fold(Dictionary<string, Tensor> weights, IReadOnlyList<Tensor> expanded)
     {
         ArgumentNullException.ThrowIfNull(weights);
         ArgumentNullException.ThrowIfNull(expanded);
+        GgufOutputScales scales = new();
         foreach (string scaleKey in weights.Keys.Where(static k => k.EndsWith(Suffix, StringComparison.Ordinal)).ToList())
         {
             Tensor scale = weights[scaleKey];
@@ -36,21 +43,75 @@ internal static class GgufOutputScales
             {
                 throw new InvalidDataException($"'{scaleKey}' scales '{weightKey}', which the file does not have.");
             }
-            bool owned = false;
-            foreach (Tensor copy in expanded)
+            if (IsOwned(expanded, weight) && weight.DType == DType.F32)
             {
-                owned |= ReferenceEquals(copy, weight);
+                if (weight.ElementCount % values.Length != 0)
+                {
+                    throw new InvalidDataException($"{values.Length} scales do not divide the {weight.ElementCount} values of '{weightKey}'.");
+                }
+                StackedExperts.ScaleExperts(weight, values, values.Length);
             }
-            if (!owned || weight.DType != DType.F32)
+            else if (weight.DType.IsQuantized)
+            {
+                scales._pending[weightKey] = values.ToArray();
+            }
+            else
             {
                 throw new NotSupportedException(
-                    $"'{weightKey}' has an output scale other than 1, which only the F32 expansion applies (load with dequantizeToF32).");
+                    $"'{weightKey}' ({weight.DType.Name}) has an output scale other than 1, which only an F32 expansion or a packed weight applies.");
             }
-            if (weight.ElementCount % values.Length != 0)
-            {
-                throw new InvalidDataException($"{values.Length} scales do not divide the {weight.ElementCount} values of '{weightKey}'.");
-            }
-            StackedExperts.ScaleExperts(weight, values, values.Length);
         }
+        return scales;
+    }
+
+    /// <summary>Sets each remaining single scale on its weight as <see cref="Tensor.Fp8ScaleFactor"/>. Call after the weights are in their final
+    /// tensors: a tensor a later step replaces would take its scale with it. A stacked tensor's scales stay for <see cref="TakeStack"/>.</summary>
+    internal void ApplyToTensors(IReadOnlyDictionary<string, Tensor> weights)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        foreach ((string key, float[] values) in _pending.ToList())
+        {
+            if (values.Length != 1 || !weights.TryGetValue(key, out Tensor? weight) || weight.Shape.Rank > 2)
+            {
+                continue;
+            }
+            weight.Fp8ScaleFactor *= values[0];
+            _pending.Remove(key);
+        }
+    }
+
+    /// <summary>The per-expert scales of the stacked tensor <paramref name="weightKey"/>, removed from the pending set; null when it has none.</summary>
+    internal float[]? TakeStack(string weightKey, int experts)
+    {
+        if (!_pending.Remove(weightKey, out float[]? values))
+        {
+            return null;
+        }
+        if (values.Length != experts)
+        {
+            throw new InvalidDataException($"'{weightKey}' has {values.Length} output scales for {experts} experts.");
+        }
+        return values;
+    }
+
+    /// <summary>Refuses a file whose scale no step applied.</summary>
+    internal void EnsureAllApplied()
+    {
+        if (_pending.Count > 0)
+        {
+            throw new NotSupportedException($"No output scale could be applied to: {string.Join(", ", _pending.Keys)}.");
+        }
+    }
+
+    private static bool IsOwned(IReadOnlyList<Tensor> owned, Tensor tensor)
+    {
+        foreach (Tensor copy in owned)
+        {
+            if (ReferenceEquals(copy, tensor))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }
