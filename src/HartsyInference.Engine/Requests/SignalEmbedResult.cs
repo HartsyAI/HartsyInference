@@ -3,7 +3,7 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>The tokens of a recording: one token per channel and time patch of each window, and the register tokens of each window.</summary>
 public sealed record SignalEmbedResult
 {
-    /// <summary>What the model's maker and licence require every result to carry (for Universal Brain: a research encoder, not a medical device, non-commercial weights).</summary>
+    /// <summary>What the model's makers' terms and its intended use require every result to say, for example that it is for research and what its licence allows.</summary>
     public required string Notice { get; init; }
 
     /// <summary>The device that was encoded.</summary>

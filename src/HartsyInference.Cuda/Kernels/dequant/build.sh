@@ -22,6 +22,7 @@ KERNELS_SM75=(
     "dequant_iq1_s_to_f16"
     "dequant_iq1_m_to_f16"
     "dequant_nvfp4_to_f16"
+    "dequant_nvfp4_gguf_to_f16"
     "dequant_mxfp8_to_f16"
     "dequant_int8_to_bf16"
     "w8a8"

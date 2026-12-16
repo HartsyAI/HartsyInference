@@ -96,4 +96,54 @@ public sealed unsafe class HaruCodecRealWeightsTests(ITestOutputHelper output)
         }
         Check("streamed decode", [.. streamedAudio], Read(expected.GetTensor("ref.stream_audio")));
     }
+
+    /// <summary>Speech followed by exact digital silence, one frame at a time as a live session feeds the encoder: the streaming encoder
+    /// must keep following upstream in the long silence that comes after the question (the means there are small and settle slowly).
+    /// <c>codec_silence_expected.safetensors</c> comes from <c>tools/haru/codec_silence_reference.py</c>.</summary>
+    [Fact]
+    public void ReleasedCodec_StreamsSpeechThenDigitalSilence_LikeUpstream()
+    {
+        string? dir = Environment.GetEnvironmentVariable("HARU_CODEC_REAL_DIR");
+        string weightsPath = Path.Combine(dir ?? string.Empty, "haru_codec_only.safetensors");
+        string expectedPath = Path.Combine(dir ?? string.Empty, "codec_silence_expected.safetensors");
+        if (string.IsNullOrEmpty(dir) || !File.Exists(weightsPath) || !File.Exists(expectedPath))
+        {
+            Assert.False(Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1",
+                "HARU_CODEC_REAL_DIR does not hold haru_codec_only.safetensors and codec_silence_expected.safetensors.");
+            return;
+        }
+
+        using SafeTensorsLoader weights = new();
+        weights.Load(weightsPath);
+        using SafeTensorsLoader expected = new();
+        expected.Load(expectedPath);
+        using JsonDocument config = JsonDocument.Parse(HaruCodecWeightsTests.ReleasedCodec);
+        VibeVoiceAcousticTokenizerModel model = HaruCodec.Create(config.RootElement, weights.GetAllTensors());
+        using CpuBackend backend = new();
+
+        float[] clip = Read(expected.GetTensor("in.clip"));
+        float[] want = Read(expected.GetTensor("ref.mean"));
+        int frameSamples = HaruCodec.FrameSamples;
+        int latentDim = model.Config.VaeDim;
+        int frames = clip.Length / frameSamples;
+        Assert.Equal(frames * latentDim, want.Length);
+
+        // The speech part ends where the clip turns to exact zeros.
+        int speechFrames = frames;
+        while (speechFrames > 0 && clip.AsSpan((speechFrames - 1) * frameSamples, frameSamples).ToArray().All(static v => v == 0f)) speechFrames--;
+        Assert.InRange(speechFrames, 1, frames - 4);
+
+        using VibeVoiceTokenizerStreamingCache cache = new();
+        List<float> got = [];
+        for (int f = 0; f < frames; f++)
+        {
+            using Tensor one = Make(clip[(f * frameSamples)..((f + 1) * frameSamples)], 1, 1, frameSamples);
+            using Tensor m = model.Encode(backend, one, 1, frameSamples, cache, [0]);
+            got.AddRange(Read(m));
+        }
+
+        int split = speechFrames * latentDim;
+        Check("speech frames", [.. got.Take(split)], want[..split]);
+        Check("digital-silence frames", [.. got.Skip(split)], want[split..]);
+    }
 }

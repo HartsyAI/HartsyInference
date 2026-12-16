@@ -2509,6 +2509,25 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Haru-122B A10B Preview (OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF @ 36b30b10): Haru's full-duplex speech-to-speech
+                // model on a 48-layer Qwen3.5 mixture-of-experts trunk, a Japanese-pruned bank of 160 experts (or 192: `haru-122b:192e`) with a trained
+                // router bias, the experts stored as GGUF NVFP4. Weights and code Apache-2.0; the codec is the MIT VibeVoice tokenizer, whose card forbids
+                // voice impersonation without recorded consent and real-time voice conversion. The experts stay packed and mapped from the file and a
+                // CUDA expert cache holds the ones routed most (about 53 GB on disk, 38 GiB of it experts); it needs a CUDA device and refuses any other
+                // backend with the memory it would take. Matches the upstream PyTorch modules on a tiny checkpoint of the same structure (CPU, F32).
+                Id = "haru-122b", Modality = tts, DisplayName = "Haru-122B A10B Preview", Architecture = "Qwen3.5-MoE 122B-A10B (NVFP4 experts) + VibeVoice codec + MeanFlow head (full duplex)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "config.json", TargetSubdir = "Audio/Haru122b", Role = "config", Sha256 = "0af8c11820138528b1b596f8dbf90f5b4e696f1343270e8869e6718c5ee1cbe0" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "codec.safetensors", TargetSubdir = "Audio/Haru122b", Role = "codec", Sha256 = "18ba7d8e48034f7ffc5ecd91c95f1d1756d17bca4c0593644143ad556a3222f3" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-audio.safetensors", TargetSubdir = "Audio/Haru122b", Role = "audio", Sha256 = "e1b7ab92cae51169d61e71d05f919a817dacd0eba6db3108a35b9951d2d76c78" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-JA-160e-00002-of-00002.gguf", TargetSubdir = "Audio/Haru122b", Role = "weights", Sha256 = "0b3e955e8a32f82055085e7040cf7d6610b6305c58a6f17144482229319e94c0" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-JA-160e-00001-of-00002.gguf", TargetSubdir = "Audio/Haru122b", Role = "weights", Sha256 = "ece22ef9bbd0bdb9eb664efc2d6c74c1b9bdb5daa295d54c4a76fbe133a752a0" },
+                },
+            },
+            new CatalogEntry
+            {
                 // Breeze TTS 2 (BreezeBlue): T5Gemma2 text encoder + Qwen3 backbone + depth decoder + Qwen3-TTS-Tokenizer-12Hz
                 // vocoder. Voice clone / design / direction. Research and non-commercial weights.
                 Id = "breeze", Modality = tts, DisplayName = "Breeze TTS 2", Architecture = "T5Gemma2 + Qwen3 backbone + depth decoder", Status = st,

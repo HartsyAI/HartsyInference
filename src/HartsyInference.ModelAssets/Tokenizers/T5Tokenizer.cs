@@ -18,8 +18,8 @@ public sealed class T5Tokenizer : IDisposable
     public const int DefaultMaxLength = 77;
 
     // Exactly one of the two is set. The byte-fallback wrapper is used for a unigram model with byte pieces, where
-    // the library's byte-fallback ids are wrong; any other model uses the library's ids as they are.
-    private readonly Tokenizer? _tokenizer;
+    // the library's byte-fallback ids are wrong; any other model uses the library's ids with unknown runs merged.
+    private readonly SentencePieceTokenizer? _tokenizer;
     private readonly SentencePieceByteFallbackTokenizer? _byteFallback;
     private readonly int _maxLength;
 
@@ -130,7 +130,26 @@ public sealed class T5Tokenizer : IDisposable
     }
 
     private IReadOnlyList<int> EncodeIds(string text) =>
-        _byteFallback is null ? _tokenizer!.EncodeToIds(text) : _byteFallback.EncodeToIds(text);
+        _byteFallback is null
+            ? OneUnknownPerRun(_tokenizer!.EncodeToIds(text), _tokenizer.UnknownId)
+            : _byteFallback.EncodeToIds(text);
+
+    /// <summary>sentencepiece covers a run of characters no piece has with one unknown piece; the library gives one
+    /// unknown id per character, so each run of them becomes one.</summary>
+    private static IReadOnlyList<int> OneUnknownPerRun(IReadOnlyList<int> ids, int unknownId)
+    {
+        List<int> result = new(ids.Count);
+        int previous = -1;
+        foreach (int id in ids)
+        {
+            if (id != unknownId || previous != unknownId)
+            {
+                result.Add(id);
+            }
+            previous = id;
+        }
+        return result;
+    }
 
     /// <summary>The model bytes with <see cref="PatchT5ProtobufStream"/> applied.</summary>
     private static byte[] ReadPatched(Func<Stream> open, bool owns)
@@ -161,7 +180,7 @@ public sealed class T5Tokenizer : IDisposable
     }
 
     /// <summary>Patches T5 SentencePiece protobuf to work around bos_id=-1 causing IndexOutOfRangeException in Microsoft.ML.Tokenizers. T5 models set bos_id=-1 in TrainerSpec meaning "no BOS token", but the library interprets -1 as a vocabulary index.</summary>
-    private static MemoryStream PatchT5ProtobufStream(Stream source)
+    internal static MemoryStream PatchT5ProtobufStream(Stream source)
     {
         MemoryStream ms = new MemoryStream();
         source.CopyTo(ms);
