@@ -552,9 +552,11 @@ public sealed partial class Qwen4Model
 
         public void Dispose()
         {
+            // The output lives in the graph's arena: given up first, the arena's release has nothing of it to read back.
+            Output?.Dispose();
+            Output = null;
             if (Graph is not null) backend.DisposeGraph(Graph);
             Graph = null;
-            Output = null;
             Input.Dispose();
         }
     }

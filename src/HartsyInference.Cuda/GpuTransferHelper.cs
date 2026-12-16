@@ -400,8 +400,9 @@ internal static unsafe class GpuTransferHelper
         /// graph's arena leaves <see cref="LiveArenas"/> when the graph is disposed, and after that every buffer it
         /// handed out looks like an ordinary allocation — so the next teardown frees, individually, memory that was
         /// already released wholesale. The original code avoided this by capturing an arena-backed flag when the
-        /// activation was bound; this records the same fact at the same moment, and
-        /// <see cref="GpuTransferHelper.FreeGraphArena"/> drops the range when the arena goes.</remarks>
+        /// activation was bound; this records the same fact at the same moment. <see cref="GpuTransferHelper.FreeGraphArena"/> first
+        /// reads back and unbinds every activation and drops every sidecar inside the arena, so nothing references the range, and then
+        /// drops the range: a pool allocation later placed at one of its addresses is an ordinary buffer and is freed as one.</remarks>
         internal readonly HashSet<ulong> ArenaBuffers = new();
 
         /// <summary>Byte alignment of each member inside a weight-group allocation. 256 matches what the driver hands
@@ -1258,31 +1259,59 @@ internal static unsafe class GpuTransferHelper
         }
     }
 
-    /// <summary>Releases a per-capture arena when its graph is disposed (stream-ordered free).</summary>
+    /// <summary>Releases a per-capture arena when its graph is disposed: nothing keeps an address inside it (<see cref="ForgetGraphArena"/>),
+    /// then a synchronous free on the drained stream.</summary>
     public static void FreeGraphArena(ulong basePtr)
     {
         if (basePtr == 0) return;
         State s = Resolve();
+        if (!ForgetGraphArena(s, basePtr)) return;
+        // Synchronous on a drained stream: an async free races the pool, which can hand the block to another backend while replay work is
+        // still in flight on this stream.
+        if (s.StreamHandle != 0) CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
+        CudaMemory.Free(basePtr);
+    }
+
+    /// <summary>The host side of an arena's release: every activation bound inside it is read back to the host and unbound, every Q8_1 sidecar
+    /// with a pointer inside it is dropped (its other pointers freed), and the arena leaves <see cref="State.LiveArenas"/> and its addresses
+    /// leave <see cref="State.ArenaBuffers"/>. False when <paramref name="basePtr"/> is not a live arena of <paramref name="s"/>.</summary>
+    /// <remarks>Run while the arena is still live, so the read-backs and sidecar frees skip its own pointers. Once nothing references the range,
+    /// forgetting it is safe; keeping it would mark a later pool allocation at one of its addresses as arena-owned, and that buffer would never
+    /// be freed. A caller may still read a tensor after disposing its graph, so the activation keeps its contents on the host.</remarks>
+    internal static bool ForgetGraphArena(State s, ulong basePtr)
+    {
+        int index = -1;
         for (int i = 0; i < s.LiveArenas.Count; i++)
         {
-            if (s.LiveArenas[i].basePtr == basePtr)
-            {
-
-                s.LiveArenas.RemoveAt(i);
-                // The recorded pointers are deliberately NOT forgotten here. Once an arena is released its
-                // addresses are gone, so a buffer that came from it must stay un-freeable for as long as anything
-                // still references it — dropping the record is what lets a later sweep free an address the driver
-                // already reclaimed. The original carried the same fact as a per-activation flag that was never
-                // cleared either.
-                // SYNCHRONOUS free on a drained stream: arena release is a cold path (end of a
-                // generation), and an async free here races the pool — the freed block can be handed to
-                // another backend's allocations while replay work is still in flight on the original
-                // stream (intermittent CudaGraph_RepeatedReplay flake when suites interleave backends).
-                if (s.StreamHandle != 0) CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
-                CudaMemory.Free(basePtr);
-                return;
-            }
+            if (s.LiveArenas[i].basePtr != basePtr) continue;
+            index = i;
+            break;
         }
+        if (index < 0) return false;
+        ulong end = basePtr + (ulong)s.LiveArenas[index].capacity;
+        List<Tensor>? bound = null;
+        foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> entry in s.ActivationCache)
+            if (entry.Value.Buffer >= basePtr && entry.Value.Buffer < end)
+                (bound ??= []).Add(entry.Key);
+        if (bound is not null)
+        {
+            // Reading a bound tensor runs its sync callback: the bytes come back and the entry leaves the cache (the arena buffer is skipped).
+            foreach (Tensor tensor in bound)
+                unsafe { _ = tensor.DataPointer; }
+        }
+        UnbindActivationsInArena(s, basePtr, streamCaptures: false);
+        List<Tensor>? sidecars = null;
+        foreach (KeyValuePair<Tensor, (ulong xq, ulong xd, ulong xs, int k)> entry in s.SidecarCache)
+        {
+            (ulong xq, ulong xd, ulong xs, _) = entry.Value;
+            if ((xq >= basePtr && xq < end) || (xd >= basePtr && xd < end) || (xs >= basePtr && xs < end))
+                (sidecars ??= []).Add(entry.Key);
+        }
+        if (sidecars is not null)
+            foreach (Tensor tensor in sidecars) RemoveSidecar(s, tensor);
+        s.LiveArenas.RemoveAt(index);
+        s.ArenaBuffers.RemoveWhere(p => p >= basePtr && p < end);
+        return true;
     }
 
     /// <summary>Frees a GPU buffer asynchronously on the compute stream. Skips cached pointers (weight + activation) and arena pointers.</summary>
