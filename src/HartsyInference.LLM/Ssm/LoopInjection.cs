@@ -5,7 +5,8 @@ namespace HartsyInference.LLM.Ssm;
 /// <summary>The learned boundary in front of every visit to a looped block (ACE Music V1 Flash, <c>loop_boundary.py</c>). The first visit computes
 /// <c>write = (hidden @ projection^T) * scale</c> and starts from the position's row of <see cref="InitialState"/>; a later visit keeps that write and starts from
 /// the hidden state it is given. The block's input is <c>retained - proj(retained, write) + write</c> with <c>retained = state * decay</c>.</summary>
-/// <remarks>The tensors stay the caller's, like the checkpoint they come from, and must outlive the model.</remarks>
+/// <remarks>Ported from <c>acemusic/backend/pytorch/loop_boundary.py</c> of github.com/ACE-Music/ACE-Music-V1-Flash at 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).
+/// The tensors stay the caller's, like the checkpoint they come from, and must outlive the model.</remarks>
 public sealed class LoopInjection
 {
     /// <param name="plan">The layer order whose visits the boundary precedes.</param>

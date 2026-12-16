@@ -220,7 +220,7 @@ public static class GenerationDispatch
             VideoFps = parameters.GetDoubleOrNull("video-fps"),
             VideoMaxFrames = parameters.GetIntOrNull("video-max-frames"),
             SystemPrompt = parameters.GetStringOrNull("system"),
-            MaxTokens = forced?.Count ?? parameters.GetInt("max-tokens", 256),
+            MaxTokens = forced is { Count: > 0 } ? forced.Count : parameters.GetInt("max-tokens", 256),
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
@@ -1672,6 +1672,14 @@ public static class GenerationDispatch
             {
                 extra[key] = value;
             }
+        }
+        if (parameters.GetStringOrNull("prompt-upsampler") is { Length: > 0 } upsampler)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsampler] = upsampler;
+        }
+        if (parameters.GetStringOrNull("prompt-upsampler-precision") is { Length: > 0 } upsamplerPrecision)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.PromptUpsamplerPrecision] = upsamplerPrecision;
         }
         if (parameters.GetStringOrNull("snapback") is { Length: > 0 } snapback)
         {

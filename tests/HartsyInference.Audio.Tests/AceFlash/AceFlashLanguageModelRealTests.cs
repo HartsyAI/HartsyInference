@@ -35,30 +35,42 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>The released BF16 weights: the bound sits above upstream's own BF16-to-F32 distance, which the reference script prints.</summary>
+    /// <summary>The released BF16 weights. Measured on an RTX 3060: relative RMS 1.44e-3, the same best token at 49 of 49 positions.</summary>
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
-    public void ReleasedWeights_OnCuda_GiveUpstreamsLogits() => Compare(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend), 2e-2, 0.97);
+    public void ReleasedWeights_OnCuda_GiveUpstreamsLogits() => Compare(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend), 4e-3, 47);
 
-    /// <summary>The INT8 ConvRot file: the distance is the quantization's.</summary>
+    /// <summary>The INT8 ConvRot file: the distance is the quantization's. Measured on an RTX 3060: relative RMS 1.85e-2, the same best token at 46 of 49 positions.</summary>
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_COMFY")]
-    public void Int8Weights_OnCuda_StayNearUpstreamsLogits() => Compare(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend), 0.15, 0.85);
+    public void Int8Weights_OnCuda_StayNearUpstreamsLogits() => Compare(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend), 4.5e-2, 43);
 
-    /// <summary>Writes the reference's song from its own plan request and reports the speed.</summary>
+    [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_RELEASE")]
+    public void ReleasedWeights_OnCuda_WriteASong() => WriteASong(backend => Loaded.Release(Env("ACE_FLASH_RELEASE"), backend));
+
     [CudaRealWeightsFact("ACE_FLASH_LM_REFERENCE", "ACE_FLASH_COMFY")]
-    public void Int8Weights_OnCuda_WriteASong()
+    public void Int8Weights_OnCuda_WriteASong() => WriteASong(backend => Loaded.Comfy(Env("ACE_FLASH_COMFY"), backend));
+
+    /// <summary>Writes a song on the reference's description and words in a key with a sharp, and reports the speed with and without the prefill, as upstream's own count has it.</summary>
+    private void WriteASong(Func<IBackend, Loaded> load)
     {
         JsonElement song = JsonDocument.Parse(File.ReadAllText(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "song.json"))).RootElement;
         using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
-        using Loaded loaded = Loaded.Comfy(Env("ACE_FLASH_COMFY"), cuda);
+        using Loaded loaded = load(cuda);
         Stopwatch clock = Stopwatch.StartNew();
-        double music = 0;
+        double stage = 0, first = 0;
         AceFlashSong written = loaded.Model.Write(cuda, new AceFlashSongRequest
         {
-            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11,
-        }, (stage, count, _) => { if (stage == AceFlashStage.Music && count == 1) music = clock.Elapsed.TotalSeconds; });
+            Caption = song.GetProperty("caption").GetString()!, Lyrics = song.GetProperty("lyrics").GetString()!, Duration = 12, Seed = 11, KeyScale = "F# minor",
+        }, (part, count, _) =>
+        {
+            if (part != AceFlashStage.Music) return;
+            if (count == 0) stage = clock.Elapsed.TotalSeconds;
+            if (count == 1) first = clock.Elapsed.TotalSeconds;
+        });
         double seconds = clock.Elapsed.TotalSeconds;
         output.WriteLine(written.Plan.Text);
-        output.WriteLine($"{written.Codes.Length} music tokens, plan {music:F1} s, music {(written.Codes.Length - 1) / (seconds - music):F1} tokens/s, {Memory(cuda)}");
+        output.WriteLine($"{written.Codes.Length} music tokens, plan {stage:F1} s, music {written.Codes.Length / (seconds - stage):F1} tokens/s with the prefill of {first - stage:F2} s, "
+            + $"{(written.Codes.Length - 1) / (seconds - first):F1} without, {Memory(cuda)}");
+        Assert.Equal("F# minor", written.Plan.KeyScale);
         Assert.Equal(12, written.Duration);
         Assert.InRange(written.Codes.Length, 200, 300);
         Assert.True(written.Codes.Distinct().Count() > 50);
@@ -66,7 +78,7 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
 
     private static string Memory(CudaBackend cuda) => $"pool reserved {cuda.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
 
-    private void Compare(Func<IBackend, Loaded> load, double bound, double agreement)
+    private void Compare(Func<IBackend, Loaded> load, double bound, int agreement)
     {
         using CheckpointSource reference = CheckpointSource.Open(Path.Combine(Env("ACE_FLASH_LM_REFERENCE"), "lm_reference.safetensors"), new CheckpointOpenOptions());
         int[] ids = reference.Weights["ids"].AsReadOnlySpan<int>().ToArray();
@@ -93,7 +105,7 @@ public sealed class AceFlashLanguageModelRealTests(ITestOutputHelper output)
         }
         double distance = Math.Sqrt(error / energy);
         output.WriteLine($"relRMS {distance:E2}, same best token {same}/{rows}, {Memory(cuda)}");
-        Assert.True(distance < bound && same >= agreement * rows, $"relRMS {distance:E2} (bound {bound}), same best token {same}/{rows}");
+        Assert.True(distance < bound && same >= agreement, $"relRMS {distance:E2} (bound {bound}), same best token {same}/{rows} (at least {agreement})");
     }
 
     /// <summary>A language model with the files it reads from.</summary>

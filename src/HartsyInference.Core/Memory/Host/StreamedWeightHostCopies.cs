@@ -12,6 +12,8 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
     /// <summary>Largest single file read; a bigger weight is read in pieces of this size.</summary>
     internal const long ReadChunkBytes = 64L << 20;
 
+    private static long _processBytes;
+
     private readonly Dictionary<Tensor, Entry> _copies = new(ReferenceEqualityComparer.Instance);
     private readonly Func<long, nint>? _pinnedAllocate;
     private readonly Action<nint>? _pinnedFree;
@@ -28,6 +30,9 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
         _pinnedAllocate = pinnedAllocate;
         _pinnedFree = pinnedFree;
     }
+
+    /// <summary>Bytes of copies held by every instance, process-wide; a model unload must bring it back to where it was.</summary>
+    public static long ProcessBytesHeld => Interlocked.Read(ref _processBytes);
 
     /// <summary>Finalizer safety net for the native copies.</summary>
     ~StreamedWeightHostCopies() => ReleaseAll();
@@ -77,6 +82,7 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
         }
         _copies[weight] = new Entry(block, isPinned);
         BytesHeld += bytes;
+        Interlocked.Add(ref _processBytes, bytes);
         host = block;
         pinned = isPinned;
         return true;
@@ -124,6 +130,7 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
         foreach (Entry held in _copies.Values)
             Free(held.Pointer, held.Pinned);
         _copies.Clear();
+        Interlocked.Add(ref _processBytes, -BytesHeld);
         BytesHeld = 0;
     }
 

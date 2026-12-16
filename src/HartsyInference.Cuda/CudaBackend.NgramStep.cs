@@ -35,7 +35,8 @@ public sealed partial class CudaBackend
             || kernel < 1 || dilation < 1 || ringRows < (long)(kernel - 1) * dilation + 1)
             throw new ArgumentException("NgramGateConvStep operands do not match the stated groups, kernel and dilation.");
         EnsureKernels();
-        if (!_kernels!.HasNgramStepKernel) throw new NotSupportedException("NgramGateConvStep needs ngram_step_f32.ptx, which is not in the Ptx folder.");
+        if (!_kernels!.HasNgramStepKernel) throw new NotSupportedException("NgramGateConvStep needs ngram_step_f32.ptx, which is not in " +
+            "the Ptx folder.");
         using OpScope _op = EnterOp();
         ulong pS = 0, pK = 0, pV = 0, pNk = 0, pNq = 0, pNc = 0, pT = 0, pR = 0;
         bool cached = false;

@@ -1,0 +1,316 @@
+{
+ "inputs": [
+  {
+   "prompt": " a wide valley \n",
+   "table": "[{\"id\": \"obj_1\", \"bbox\": [80, 100, 450, 420], \"desc\": \"a red hot-air balloon\"}, {\"id\": \"obj_2\", \"bbox\": [300, 600, 950, 900], \"desc\": \"a \\\"tall\\\" lighthouse\"}]",
+   "text": "ORIGINAL PROMPT:\na wide valley\n\nLOCKED BOUNDING-BOX ANNOTATIONS ([y_min, x_min, y_max, x_max] on a 0-1000 canvas, with (0, 0) at the top-left). This is an authoritative JSON list of dictionaries; preserve every supplied identity, provenance value, null, and coordinate exactly:\n[{\"id\": \"obj_1\", \"bbox\": [80, 100, 450, 420], \"desc\": \"a red hot-air balloon\"}, {\"id\": \"obj_2\", \"bbox\": [300, 600, 950, 900], \"desc\": \"a \\\"tall\\\" lighthouse\"}]"
+  },
+  {
+   "prompt": " a wide valley \n",
+   "table": "[{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [100, 200, 500, 600], \"tgt_bbox\": null, \"desc\": \"the dog\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"\"}]",
+   "text": "ORIGINAL PROMPT:\na wide valley\n\nLOCKED BOUNDING-BOX ANNOTATIONS ([y_min, x_min, y_max, x_max] on a 0-1000 canvas, with (0, 0) at the top-left). This is an authoritative JSON list of dictionaries; preserve every supplied identity, provenance value, null, and coordinate exactly:\n[{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [100, 200, 500, 600], \"tgt_bbox\": null, \"desc\": \"the dog\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"\"}]"
+  }
+ ],
+ "reconciled": [
+  {
+   "table": "[{\"id\": \"obj_1\", \"bbox\": [80, 100, 450, 420], \"desc\": \"a red hot-air balloon\"}, {\"id\": \"obj_2\", \"bbox\": [300, 600, 950, 900], \"desc\": \"a \\\"tall\\\" lighthouse\"}]",
+   "answer": "A valley [wide] with <balloon_1> and <obj_2> by <hill>. [{\"id\": \"balloon_1\", \"bbox\": [81, 100, 450, 421], \"desc\": \" a crimson balloon \"}, {\"id\": \"obj_2\", \"bbox\": [0, 0, 100, 100], \"desc\": \"a white lighthouse [old]\"}, {\"id\": \"hill\", \"bbox\": [500, 0, 1000, 1000], \"desc\": \"a green hill\"}, {\"id\": \"uncited\", \"bbox\": [1, 2, 30, 40], \"desc\": \"x\"}, {\"id\": \"hill\", \"bbox\": [1, 2, 30, 40], \"desc\": \"again\"}, {\"id\": \"valley\", \"bbox\": [5, 5, 5, 5], \"desc\": \"flat\"}, 7]",
+   "result": "A valley [wide] with <obj_1> and <obj_2> by <hill>. [{\"id\": \"obj_1\", \"bbox\": [80, 100, 450, 420], \"desc\": \"a crimson balloon\"}, {\"id\": \"obj_2\", \"bbox\": [300, 600, 950, 900], \"desc\": \"a white lighthouse [old]\"}, {\"id\": \"hill\", \"bbox\": [500, 0, 1000, 1000], \"desc\": \"a green hill\"}]"
+  },
+  {
+   "table": "[{\"id\": \"obj_1\", \"bbox\": [80, 100, 450, 420], \"desc\": \"a red hot-air balloon\"}, {\"id\": \"obj_2\", \"bbox\": [300, 600, 950, 900], \"desc\": \"a \\\"tall\\\" lighthouse\"}]",
+   "answer": "No table at all.",
+   "result": "No table at all. [{\"id\": \"obj_1\", \"bbox\": [80, 100, 450, 420], \"desc\": \"a red hot-air balloon\"}, {\"id\": \"obj_2\", \"bbox\": [300, 600, 950, 900], \"desc\": \"a \\\"tall\\\" lighthouse\"}]"
+  },
+  {
+   "table": "[{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [100, 200, 500, 600], \"tgt_bbox\": null, \"desc\": \"the dog\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"\"}]",
+   "answer": "Remove <dog>, add <lamp> and <cat>. [{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [1, 2, 3, 4], \"tgt_bbox\": null, \"desc\": \"\"}, {\"id\": \"cat\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10.5, 20, 30, 40], \"desc\": \"a café cat\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"a brass lamp\"}]",
+   "result": "Remove <dog>, add <lamp> and <cat>. [{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [100, 200, 500, 600], \"tgt_bbox\": null, \"desc\": \"the dog\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"a brass lamp\"}, {\"id\": \"cat\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10.5, 20, 30, 40], \"desc\": \"a café cat\"}]"
+  },
+  {
+   "table": "[{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [100, 200, 500, 600], \"tgt_bbox\": null, \"desc\": \"the dog\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"\"}]",
+   "answer": "<a> <b> [{\"id\": \"a\", \"from\": \"ref_image_x\", \"src_bbox\": [10, 20, 30, 40], \"tgt_bbox\": null, \"desc\": \"bad origin\"}, {\"id\": \"b\", \"from\": \"target\", \"src_bbox\": [10, 20, 30, 40], \"tgt_bbox\": null, \"desc\": \"target with a source\"}]",
+   "result": "<a> <b> [{\"id\": \"dog\", \"from\": \"ref_image_0\", \"src_bbox\": [100, 200, 500, 600], \"tgt_bbox\": null, \"desc\": \"the dog\"}, {\"id\": \"lamp\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [10, 20, 300, 400], \"desc\": \"\"}]"
+  }
+ ],
+ "finished": [
+  {
+   "prompt": "A dog <dog_1>. [{\"id\": \"dog_1\", \"bbox\": [10, 20, 500, 600], \"desc\": \"a dog\"}]",
+   "finished": true
+  },
+  {
+   "prompt": "A dog. [{\"id\": \"dog_1\", \"bbox\": [10, 20, 500, 600], \"desc\": \"a dog\"}]",
+   "finished": false
+  },
+  {
+   "prompt": "A dog.",
+   "finished": false
+  }
+ ],
+ "sizes": [
+  {
+   "size": [
+    1024,
+    1024
+   ],
+   "references": 1,
+   "read": [
+    1024,
+    1024
+   ]
+  },
+  {
+   "size": [
+    1024,
+    1024
+   ],
+   "references": 2,
+   "read": [
+    704,
+    704
+   ]
+  },
+  {
+   "size": [
+    1024,
+    1024
+   ],
+   "references": 3,
+   "read": [
+    512,
+    512
+   ]
+  },
+  {
+   "size": [
+    1000,
+    700
+   ],
+   "references": 1,
+   "read": [
+    992,
+    704
+   ]
+  },
+  {
+   "size": [
+    1000,
+    700
+   ],
+   "references": 2,
+   "read": [
+    864,
+    576
+   ]
+  },
+  {
+   "size": [
+    1000,
+    700
+   ],
+   "references": 3,
+   "read": [
+    608,
+    416
+   ]
+  },
+  {
+   "size": [
+    4000,
+    3000
+   ],
+   "references": 1,
+   "read": [
+    1152,
+    864
+   ]
+  },
+  {
+   "size": [
+    4000,
+    3000
+   ],
+   "references": 2,
+   "read": [
+    832,
+    608
+   ]
+  },
+  {
+   "size": [
+    4000,
+    3000
+   ],
+   "references": 3,
+   "read": [
+    576,
+    416
+   ]
+  },
+  {
+   "size": [
+    50,
+    40
+   ],
+   "references": 1,
+   "read": [
+    64,
+    32
+   ]
+  },
+  {
+   "size": [
+    50,
+    40
+   ],
+   "references": 2,
+   "read": [
+    64,
+    32
+   ]
+  },
+  {
+   "size": [
+    50,
+    40
+   ],
+   "references": 3,
+   "read": [
+    64,
+    32
+   ]
+  },
+  {
+   "size": [
+    16,
+    900
+   ],
+   "references": 1,
+   "read": [
+    32,
+    896
+   ]
+  },
+  {
+   "size": [
+    16,
+    900
+   ],
+   "references": 2,
+   "read": [
+    32,
+    896
+   ]
+  },
+  {
+   "size": [
+    16,
+    900
+   ],
+   "references": 3,
+   "read": [
+    32,
+    896
+   ]
+  },
+  {
+   "size": [
+    3000,
+    20
+   ],
+   "references": 1,
+   "read": [
+    3008,
+    32
+   ]
+  },
+  {
+   "size": [
+    3000,
+    20
+   ],
+   "references": 2,
+   "read": [
+    3008,
+    32
+   ]
+  },
+  {
+   "size": [
+    3000,
+    20
+   ],
+   "references": 3,
+   "read": [
+    3008,
+    32
+   ]
+  },
+  {
+   "size": [
+    1448,
+    724
+   ],
+   "references": 1,
+   "read": [
+    1440,
+    704
+   ]
+  },
+  {
+   "size": [
+    1448,
+    724
+   ],
+   "references": 2,
+   "read": [
+    992,
+    480
+   ]
+  },
+  {
+   "size": [
+    1448,
+    724
+   ],
+   "references": 3,
+   "read": [
+    704,
+    352
+   ]
+  },
+  {
+   "size": [
+    33,
+    5000
+   ],
+   "references": 1,
+   "read": [
+    32,
+    4992
+   ]
+  },
+  {
+   "size": [
+    33,
+    5000
+   ],
+   "references": 2,
+   "read": [
+    32,
+    4992
+   ]
+  },
+  {
+   "size": [
+    33,
+    5000
+   ],
+   "references": 3,
+   "read": [
+    32,
+    4992
+   ]
+  }
+ ]
+}

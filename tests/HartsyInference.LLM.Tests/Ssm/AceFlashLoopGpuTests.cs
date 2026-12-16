@@ -10,6 +10,8 @@ using Xunit.Abstractions;
 namespace HartsyInference.LLM.Tests.Ssm;
 
 /// <summary>The tiny ACE Music V1 Flash language model on the GPU backends against upstream's logits: the loop boundary, the prefill and the single-token device steps.</summary>
+/// <remarks>Measured on an RTX 3060, the worse of one pass and prefill with steps: CUDA exact 5.5e-7, CUDA default 3.3e-3, Vulkan 6.0e-4. CUDA's default is that far off because
+/// a BF16 weight makes the matrix product run in BF16.</remarks>
 [Trait("Category", "GpuIntegration")]
 public sealed class AceFlashLoopGpuTests(ITestOutputHelper output)
 {
