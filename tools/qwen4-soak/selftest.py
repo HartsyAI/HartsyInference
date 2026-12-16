@@ -116,11 +116,14 @@ def check_detectors():
         # and the summary request, each question plus its whole reply, still fit the reservation.
         session.cfg.update({"context_limit": 32768, "max_tokens": 4096, "compact_at": 0.9, "probe_max_tokens": 256, "summary_max_tokens": 2048})
         soft = session.soft_limit()
-        end = soft + 4096 + 3 * (256 + ls.PROBE_QUESTION_TOKENS) + ls.PROBE_QUESTION_TOKENS + 2048
+        end = soft + 4096 + session.compaction_reserve()
+        check(session.compaction_reserve() == 3 * (256 + ls.PROBE_QUESTION_TOKENS) + ls.PROBE_QUESTION_TOKENS + 2048,
+              "with --probe-thinking off every probe keeps its whole 256-token budget in the reserve")
         check(end <= 32768, f"compaction budget at 32,768 / 4,096, probes thinking off: trigger {soft:.0f} ({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
-        session.cfg.update({"probe_max_tokens": 1024, "summary_max_tokens": 3072})
+        session.cfg.update({"probe_max_tokens": 3072, "summary_max_tokens": 3072})
         soft = session.soft_limit()
-        end = soft + 4096 + 3 * (1024 + ls.PROBE_QUESTION_TOKENS) + ls.PROBE_QUESTION_TOKENS + 3072
+        # The needle and the summary keep 3,072 tokens each; the ticket and decision probes at least 1,024 each.
+        end = soft + 4096 + (3072 + ls.PROBE_QUESTION_TOKENS) + 2 * (1024 + ls.PROBE_QUESTION_TOKENS) + 3072 + ls.PROBE_QUESTION_TOKENS
         check(end <= 32768, f"compaction budget with the default --probe-thinking same: trigger {soft:.0f} ({soft / 32768:.0%}), worst end {end:.0f} <= 32,768")
     # Dropped calls (the engine's parser discards a malformed Qwen4 call; markup is what shows).
     for text, finish, want in [("<tool_call>\n<function=write_file>\n<parameter=path>", "stop", True),
@@ -200,6 +203,8 @@ def check_clean_run(scratch):
     probes = summary["probes"]
     check(sum(p["probe"] == "needle" for p in probes) >= 2 and any(p["probe"] == "ticket" for p in probes)
           and any(p["probe"] == "decision" for p in probes), f"ticket, decision and needle (before compactions and at the end) probes ran ({len(probes)})")
+    check(summary["mode_switches"]["count"] == 0, f"the default --probe-thinking same never switches the thinking mode "
+          f"({summary['mode_switches']['count']} switches)")
     check(summary["totals"]["over_reservation"] == 0, f"no request had prompt + max_tokens past the reserved context "
           f"({summary['totals']['over_reservation']}; {summary['totals']['stubbed_results']} tool results stubbed to fit)")
     requests = summary["totals"]["requests"]
@@ -326,6 +331,23 @@ def check_guards(scratch):
     ok = os.path.exists(os.path.join(legacy, "summary-rescored.json")) and proc.returncode in (0, 1)
     check(ok, f"--rescore reads a file without thinking_off (exit {proc.returncode})")
     rows.append({"guard": "--rescore of records without thinking_off", "expected": "rescored, no crash", "got": f"exit {proc.returncode}", "ok": ok})
+    # Probe and needle replies cut by max_tokens inside their reasoning: flagged probe_truncated and left unscored, so
+    # neither recall nor output_integrity fails on a harness budget.
+    out = os.path.join(scratch, "guard-truncated-probes")
+    server, _, url = mock_server.start(faults=["truncate_probes"], context_limit=CONTEXT)
+    try:
+        code, _ = run_harness(url, out)
+    finally:
+        server.shutdown()
+    st = load_summary(out)
+    v = statuses(st)
+    n_trunc = sum(1 for p in st["probes"] if p["truncated"])
+    ok = (n_trunc > 0 and v["recall"]["status"] != "FAIL" and v["output_integrity"]["status"] == "PASS"
+          and "probe_truncated" in v["output_integrity"]["detail"])
+    check(ok, f"truncated probes are flagged, not failed: {n_trunc} truncated, recall {v['recall']['status']}, "
+              f"output_integrity {v['output_integrity']['status']}")
+    rows.append({"guard": "probe replies cut inside their reasoning (truncate_probes)", "expected": "probe_truncated, recall not FAIL, integrity PASS",
+                 "got": f"{n_trunc} truncated, recall {v['recall']['status']}, integrity {v['output_integrity']['status']}", "ok": ok})
     # A server that sends no usage frame: the wire check aborts with exit 2.
     out = os.path.join(scratch, "guard-no-usage")
     server, _, url = mock_server.start(faults=["no_usage"], context_limit=CONTEXT)
