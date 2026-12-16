@@ -34,6 +34,75 @@ def dequantize_block(d, qs):
     return y
 
 
+def f32(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def fp32_to_ue4m3(x: float) -> int:
+    """ggml_fp32_to_ue4m3 (ggml-impl.h): round-half-up on the fourth mantissa bit, clamped to 448, 0x7E for the top codes."""
+    if not (x > 0.0):
+        return 0
+    x = f32(min(x, 448.0))
+    bits = struct.unpack("<I", struct.pack("<f", x))[0]
+    exp = ((bits >> 23) & 0xFF) - 127
+    man = (bits >> 20) & 0x7
+    ue_exp = exp + 7
+    if ue_exp <= 0:
+        sub = int(f32(x * 512.0) + 0.5)
+        if sub > 7:
+            sub = 7
+        return sub if sub >= 1 else 0
+    if ue_exp >= 15:
+        return 0x7E
+    ue_man = man + ((bits >> 19) & 1)
+    if ue_man > 7:
+        ue_man = 0
+        ue_exp += 1
+        if ue_exp >= 15:
+            return 0x7E
+    return (ue_exp << 3) | ue_man
+
+
+def quantize_blocks(values):
+    """quantize_row_nvfp4_ref: float32 values (a multiple of 64 long, one row) to block_nvfp4 bytes (36 per 64 values).
+
+    best_index_mxfp4 keeps the first of equal errors (strict `<`), which numpy's argmin does too."""
+    import numpy as np
+
+    x = np.asarray(values, dtype=np.float32).reshape(-1)
+    if x.size % 64 != 0:
+        raise ValueError("a row must be a multiple of 64 values")
+    kvalues = np.array(KVALUES, dtype=np.float32)
+    out = bytearray()
+    for block in x.reshape(-1, 64):
+        scales = bytearray()
+        qs = bytearray()
+        for sub in block.reshape(4, 16):
+            amax = np.float32(0.0)
+            for v in sub:
+                if amax < abs(v):
+                    amax = abs(v)
+            ue = fp32_to_ue4m3(float(np.float32(amax) / np.float32(6.0)))
+            scales.append(ue)
+            d = np.float32(ue4m3_to_fp32(ue))
+            for j in range(8):
+                x0 = int(np.argmin(np.abs(kvalues * d - sub[j])))
+                x1 = int(np.argmin(np.abs(kvalues * d - sub[8 + j])))
+                qs.append(x0 | (x1 << 4))
+        out += scales + qs
+    return bytes(out)
+
+
+def dequantize_blocks(data):
+    """dequantize_row_nvfp4 over a byte string of whole blocks, as float32 (the arithmetic of `dequantize_block`)."""
+    import numpy as np
+
+    out = np.empty(len(data) // 36 * 64, dtype=np.float32)
+    for i in range(len(data) // 36):
+        out[i * 64 : (i + 1) * 64] = dequantize_block(data[i * 36 : i * 36 + 4], data[i * 36 + 4 : (i + 1) * 36])
+    return out
+
+
 def blocks():
     for scale in range(256):
         for variant in (0, 8):

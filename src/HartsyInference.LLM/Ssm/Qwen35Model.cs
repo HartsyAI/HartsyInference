@@ -361,6 +361,9 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     {
         string b = $"blk.{li}";
         Dictionary<string, Tensor> lw = new(StringComparer.Ordinal) { [$"{b}.mlp.gate.weight"] = w[$"{b}.ffn_gate_inp.weight"] };
+        // A trained per-expert bias (Haru's llama.cpp patch writes it as exp_probs_b) steers which experts are picked, never their weights.
+        if (w.TryGetValue($"{b}.exp_probs_b.bias", out Tensor? selectionBias))
+            lw[$"{b}.mlp.gate.e_score_correction_bias"] = selectionBias;
         SplitExpertsInto(lw, w, $"{b}.ffn_gate_exps.weight", $"{b}.mlp.experts.{{0}}.gate_proj.weight", e, inter, hidden);
         SplitExpertsInto(lw, w, $"{b}.ffn_up_exps.weight", $"{b}.mlp.experts.{{0}}.up_proj.weight", e, inter, hidden);
         SplitExpertsInto(lw, w, $"{b}.ffn_down_exps.weight", $"{b}.mlp.experts.{{0}}.down_proj.weight", e, hidden, inter);
@@ -376,6 +379,35 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         }
         return lw;
     }
+
+    /// <summary>Applies the per-expert output scales an NVFP4 GGUF ships beside its stacked experts (<c>ffn_{gate,up,down}_exps.scale</c>, one F32 per
+    /// expert, multiplying that projection's product as llama.cpp does) by folding them into the F32 expansion of the stack. The expansion is a
+    /// copy this load owns. A file whose scales are all 1 needs nothing; one with other scales needs the expansion, because the quantized expert
+    /// matmuls do not carry a scale yet. The <c>.input_scale</c> tensors are not read: llama.cpp loads them and never uses them.</summary>
+    private static void FoldExpertOutputScales(Dictionary<string, Tensor> w, int layers, int experts, List<Tensor> expanded)
+    {
+        string[] projections = ["gate", "up", "down"];
+        for (int layer = 0; layer < layers; layer++)
+        {
+            foreach (string proj in projections)
+            {
+                string stackKey = $"blk.{layer}.ffn_{proj}_exps.weight", scaleKey = $"blk.{layer}.ffn_{proj}_exps.scale";
+                if (!w.TryGetValue(scaleKey, out Tensor? scale) || !w.TryGetValue(stackKey, out Tensor? stack)) continue;
+                if (scale.DType != DType.F32 || scale.ElementCount != experts)
+                    throw new InvalidDataException($"'{scaleKey}' must hold {experts} F32 values, it is {scale.DType.Name} {scale.Shape}.");
+                ReadOnlySpan<float> values = scale.AsReadOnlySpan<float>();
+                if (values.IndexOfAnyExcept(1f) < 0) continue;
+                bool owned = false;
+                foreach (Tensor t in expanded) owned |= ReferenceEquals(t, stack);
+                if (!owned || stack.DType != DType.F32)
+                    throw new NotSupportedException($"'{stackKey}' has per-expert output scales other than 1, which only the F32 expansion applies (load with dequantizeToF32).");
+                StackedExperts.ScaleExperts(stack, values, experts);
+            }
+        }
+    }
+
+    /// <summary>The output head matrix <c>[vocab, DModel]</c>: <c>output.weight</c> when the file has an untied head, else the token embedding.</summary>
+    public Tensor HeadTable => HeadWeight;
 
     /// <summary>Splits one stacked GGUF expert tensor into per-expert views (<see cref="StackedExperts.Split"/>); the stacked source stays in <paramref name="w"/>.</summary>
     private static void SplitExpertsInto(Dictionary<string, Tensor> dst, IReadOnlyDictionary<string, Tensor> w,
@@ -488,13 +520,16 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 int expertFfn = (int)m.GetUInt32($"{arch}.expert_feed_forward_length", 0u);
                 if (expertFfn == 0 && w.TryGetValue("blk.0.ffn_up_exps.weight", out Tensor? ux0) && ux0.Shape.Rank == 3)
                     expertFfn = (int)ux0.Shape[1];
+                // The router bias is per file, not per arch: a plain Qwen3.5-MoE has none and routes on the softmax probabilities.
+                bool selectionBias = w.ContainsKey("blk.0.exp_probs_b.bias");
+                FoldExpertOutputScales(w, layers, expertCount, expanded);
                 MoeConfig moeCfg = new MoeConfig
                 {
                     NumExperts = expertCount,
                     NumExpertsPerTok = (int)m.GetUInt32($"{arch}.expert_used_count", 8u),
                     MoeIntermediateSize = expertFfn,
                     SharedExpertIntermediateSize = (int)m.GetUInt32($"{arch}.expert_shared_feed_forward_length", 0u),
-                    Scoring = MoeScoring.Softmax,
+                    Scoring = selectionBias ? MoeScoring.SoftmaxLogitAdd : MoeScoring.Softmax,
                     NormTopKProb = true,
                     FirstDenseLayers = 0,
                     ExpertGroupCount = 0,
@@ -531,6 +566,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 slotRecr = linear;
                 routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
                 ropeScaling = ReadGgufRopeScaling(m, arch);
+            }
+            else
+            {
+                UntilePlainValueHeads(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
             }
 
             Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,

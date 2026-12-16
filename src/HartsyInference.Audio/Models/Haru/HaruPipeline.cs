@@ -86,12 +86,41 @@ public sealed class HaruPipeline : IDisposable
         }
     }
 
+    /// <summary>Loads Haru-122B from its GGUF release: the trunk from <paramref name="ggufPath"/> (the first part of the split file), the head,
+    /// projectors and codec from <paramref name="speechFiles"/> (the audio file and <c>codec.safetensors</c>). The trunk keeps the GGUF's
+    /// quantization; <paramref name="dequantizeToF32"/> expands it for a backend that cannot multiply by quantized weights, which is the
+    /// only way the per-expert output scales of the NVFP4 experts are applied so far.</summary>
+    public static HaruPipeline LoadGguf(IBackend backend, string configPath, string tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
+        int capacity = DefaultCapacity, bool dequantizeToF32 = false)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        HaruConfig config = HaruConfig.FromJson(File.ReadAllText(configPath));
+        HaruTextCodec text;
+        using (FileStream json = File.OpenRead(tokenizerPath))
+        {
+            text = HaruTextCodec.From(HaruTokenizer.Load(json, config));
+        }
+        HaruGgufCheckpoint checkpoint = HaruGgufCheckpoint.Open(ggufPath, speechFiles, Math.Min(capacity, config.Lm.MaxPositionEmbeddings), dequantizeToF32);
+        try
+        {
+            return Build(backend, config, text, checkpoint.Speech, checkpoint, new HaruLm(config, checkpoint.Speech, checkpoint.TakeTrunk(), capacity));
+        }
+        catch
+        {
+            checkpoint.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Builds the pipeline over already-mapped weights, which <paramref name="owner"/> keeps alive; the text codec stands in for a
     /// tokenizer file.</summary>
     internal static HaruPipeline Build(IBackend backend, HaruConfig config, HaruTextCodec text, IReadOnlyDictionary<string, Tensor> weights,
-        IDisposable owner, int capacity)
+        IDisposable owner, int capacity) => Build(backend, config, text, weights, owner, new HaruLm(config, weights, capacity));
+
+    /// <summary>Builds the pipeline around <paramref name="lm"/>, which it disposes with itself or when the build fails.</summary>
+    private static HaruPipeline Build(IBackend backend, HaruConfig config, HaruTextCodec text, IReadOnlyDictionary<string, Tensor> weights,
+        IDisposable owner, HaruLm lm)
     {
-        HaruLm lm = new(config, weights, capacity);
         HaruMeanFlowHead? head = null;
         HaruCodecSession? codec = null;
         try

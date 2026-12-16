@@ -84,11 +84,7 @@ public sealed unsafe partial class Qwen35Model
                 Tensor ba = Take(w, $"{p}.ssm_beta_alpha.weight");
                 Put(w, $"{p}.ssm_beta.weight", UntileRows(ba.SliceRows(0, numVHeads), 0, numKHeads, repeat, 1, owned), source);
                 Put(w, $"{p}.ssm_alpha.weight", UntileRows(ba.SliceRows(numVHeads, numVHeads), 0, numKHeads, repeat, 1, owned), source);
-                Put(w, $"{p}.ssm_a", UntileRows(w[$"{p}.ssm_a"], 0, numKHeads, repeat, 1, owned), source);
-                Put(w, $"{p}.ssm_dt.bias", UntileRows(w[$"{p}.ssm_dt.bias"], 0, numKHeads, repeat, 1, owned), source);
-                // The conv kernel is one row of ConvKernel taps per channel; the channels after q and k are the V heads.
-                Put(w, $"{p}.ssm_conv1d.weight", UntileRows(w[$"{p}.ssm_conv1d.weight"], 2 * keyWidth, numKHeads, repeat, headVDim, owned, rowElements: convKernel), source);
-                Put(w, $"{p}.ssm_out.weight", UntileColumns(w[$"{p}.ssm_out.weight"], numKHeads, repeat, headVDim, owned), source);
+                UntileLinearTail(w, source, p, numKHeads, repeat, headVDim, keyWidth, convKernel, owned);
             }
             if (physical >= loop.MhcStart && physical < loop.MhcEnd)
             {
@@ -113,6 +109,41 @@ public sealed unsafe partial class Qwen35Model
             Drop(w, key, source);
         }
         return routers;
+    }
+
+    /// <summary>Moves the value heads of every linear-attention layer of a plain <c>qwen35</c> / <c>qwen35moe</c> file from llama.cpp's tiled order to
+    /// the grouped order this engine reads. llama.cpp's converter writes them tiled whenever the layer has more value than key heads
+    /// (<c>_LinearAttentionVReorderBase</c>, which Qwen3.5 dense and MoE both use); a file with equal head counts is unchanged. The qkv, gate,
+    /// beta and alpha projections are separate tensors in these files, so only the permutation of the SenseNova-Loop route applies.</summary>
+    private static void UntilePlainValueHeads(Dictionary<string, Tensor> w, IReadOnlyDictionary<string, Tensor> source, int layers,
+        int numKHeads, int numVHeads, int headKDim, int headVDim, int convKernel, List<Tensor> owned)
+    {
+        if (numKHeads == numVHeads) return;
+        if (numVHeads % numKHeads != 0) throw new InvalidDataException("Value heads must be a multiple of key heads.");
+        int repeat = numVHeads / numKHeads;
+        int keyWidth = numKHeads * headKDim;
+        for (int layer = 0; layer < layers; layer++)
+        {
+            string p = $"blk.{layer}";
+            if (!w.ContainsKey($"{p}.ssm_a")) continue;   // a full-attention layer
+            Put(w, $"{p}.attn_qkv.weight", UntileRows(w[$"{p}.attn_qkv.weight"], 2 * keyWidth, numKHeads, repeat, headVDim, owned), source);
+            Put(w, $"{p}.attn_gate.weight", UntileRows(w[$"{p}.attn_gate.weight"], 0, numKHeads, repeat, headVDim, owned), source);
+            Put(w, $"{p}.ssm_beta.weight", UntileRows(w[$"{p}.ssm_beta.weight"], 0, numKHeads, repeat, 1, owned), source);
+            Put(w, $"{p}.ssm_alpha.weight", UntileRows(w[$"{p}.ssm_alpha.weight"], 0, numKHeads, repeat, 1, owned), source);
+            UntileLinearTail(w, source, p, numKHeads, repeat, headVDim, keyWidth, convKernel, owned);
+        }
+    }
+
+    /// <summary>The tensors of one linear-attention layer that are not fused with another in any file: the decay and time-step vectors,
+    /// the conv kernel's value channels and the output projection's columns.</summary>
+    private static void UntileLinearTail(Dictionary<string, Tensor> w, IReadOnlyDictionary<string, Tensor> source, string p, int numKHeads,
+        int repeat, int headVDim, int keyWidth, int convKernel, List<Tensor> owned)
+    {
+        Put(w, $"{p}.ssm_a", UntileRows(w[$"{p}.ssm_a"], 0, numKHeads, repeat, 1, owned), source);
+        Put(w, $"{p}.ssm_dt.bias", UntileRows(w[$"{p}.ssm_dt.bias"], 0, numKHeads, repeat, 1, owned), source);
+        // The conv kernel is one row of ConvKernel taps per channel; the channels after q and k are the V heads.
+        Put(w, $"{p}.ssm_conv1d.weight", UntileRows(w[$"{p}.ssm_conv1d.weight"], 2 * keyWidth, numKHeads, repeat, headVDim, owned, rowElements: convKernel), source);
+        Put(w, $"{p}.ssm_out.weight", UntileColumns(w[$"{p}.ssm_out.weight"], numKHeads, repeat, headVDim, owned), source);
     }
 
     /// <summary>True for <c>blk.N.*</c> keys with N at or past <paramref name="slots"/>.</summary>
