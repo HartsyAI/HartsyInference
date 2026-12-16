@@ -133,6 +133,7 @@ public static class ModelIdentityCatalog
             },
             Audio("minimaxmusic3", "minimax-music-3", "MiniMax Music 3", "MiniMax", "other", "music") with { ProviderId = "minimax_music3" },
             Audio("yue2", "yue-2", "YuE2", "m-a-p", "cc-by-nc-4.0", "music", "m-a-p/YuE2-3B") with { ProviderId = "yue2_music" },
+            Audio("acemusicflash", "ace-music-v1-flash", "ACE Music V1 Flash", "ACE Music", "other", "music", "ACE-Music/ACE-Music-V1-Flash") with { ProviderId = "acemusicflash_music" },
             Audio("yue", "yue_music", "YuE", "m-a-p", "apache-2.0", "music"),
             Audio("heartmula", "heartlib_music", "HeartMuLa oss-3B", "HeartMuLa", "apache-2.0", "music"),
             Audio("musicgen", "musicgen_music", "MusicGen", "Meta", "cc-by-nc-4.0", "music"),
@@ -145,6 +146,8 @@ public static class ModelIdentityCatalog
             Audio("whisperstreaming", "whisperstreaming_stt", "Whisper Streaming", "OpenAI", "apache-2.0", "stt"),
             Audio("distilwhisper", "distilwhisper_stt", "Distil-Whisper", "Hugging Face", "mit", "stt"),
             Audio("moonshine", "moonshine_stt", "Moonshine", "Useful Sensors", "mit", "stt"),
+            Audio("coheretranscribe", "coheretranscribe_stt", "Cohere Transcribe 2", "Cohere Labs", "apache-2.0", "stt"),
+            Audio("coheretranscribenano", "coheretranscribenano_stt", "Cohere Transcribe 2 nano", "Cohere Labs", "apache-2.0", "stt"),
             Audio("moonshinestreaming", "moonshinestreaming_stt", "Moonshine Streaming", "Useful Sensors", "mit", "stt"),
             Audio("kyutaistt", "kyutaistt_stt", "Kyutai STT", "Kyutai", "cc-by-4.0", "stt"),
             // Ships inside the YuE2 release, under its license.

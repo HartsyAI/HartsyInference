@@ -37,6 +37,9 @@ public sealed class MelSpectrogramExtractor
     /// torch.stft and numpy's rfft do; a size that is not a power of two runs through an <see cref="FftPlan"/>, so its
     /// prime factors must be 2, 3 and 5. Off, NFft is rounded up to a power of two and the frame zero-padded to it,
     /// the layout every preset but Whisper's was validated with.</param>
+    /// <param name="SymmetricWindow">Uses the symmetric Hann window (<c>torch.hann_window(N, periodic=False)</c>, divisor N − 1) rather than the periodic one
+    /// every other preset wants. NeMo-lineage extractors (Cohere Transcribe) are built on it.</param>
+    /// <param name="ZeroPadEdges">A centered STFT pads the signal's edges with zeros (<c>pad_mode="constant"</c>) instead of reflecting it.</param>
     /// <param name="MagnitudeEpsilon">Added to the power before the square root of a magnitude spectrum, as matcha's
     /// <c>torch.sqrt(spec.pow(2).sum(-1) + 1e-9)</c> does; it lifts near-silent bins above the log floor. A frame that
     /// reads only padding is then transformed rather than filled with the silent constant.</param>
@@ -44,7 +47,7 @@ public sealed class MelSpectrogramExtractor
         double Fmax, Normalization Norm, bool DropLastStftFrame, LogBase LogBase, float? LogFloor, float DynamicRangeDb,
         float NormOffset, float NormScale, bool PowerSpectrum, MelScale Scale = MelScale.Slaney, bool SlaneyNorm = true,
         bool Center = false, bool CenterWindowInFft = false, bool AdditiveLogFloor = false, bool ExactFftSize = false,
-        float MagnitudeEpsilon = 0f);
+        float MagnitudeEpsilon = 0f, bool SymmetricWindow = false, bool ZeroPadEdges = false);
 
     /// <summary>Whisper preset, the log-mel of OpenAI's <c>log_mel_spectrogram</c> and HF's
     /// <c>WhisperFeatureExtractor</c>: 16 kHz, a 400-point STFT (201 bins) of a periodic Hann window at hop 160,
@@ -256,7 +259,7 @@ public sealed class MelSpectrogramExtractor
             _plan = new FftPlan(_fftSize);
         }
         _cfg = cfg;
-        _window = HannWindow.Get(cfg.WinLength);
+        _window = cfg.SymmetricWindow ? HannWindow.GetSymmetric(cfg.WinLength) : HannWindow.Get(cfg.WinLength);
         _numBins = _fftSize / 2 + 1;
         _windowOffset = cfg.CenterWindowInFft ? (_fftSize - cfg.WinLength) / 2 : 0;
         _centerPad = cfg.Center ? cfg.NFft / 2 : 0;
@@ -426,7 +429,7 @@ public sealed class MelSpectrogramExtractor
         frame[.._windowOffset].Clear();
         frame[(_windowOffset + _cfg.WinLength)..].Clear();
         Span<float> windowed = frame.Slice(_windowOffset, _cfg.WinLength);
-        if (first >= 0 && (!_cfg.Center || last < signalLength))
+        if (first >= 0 && (!_cfg.Center || _cfg.ZeroPadEdges || last < signalLength))
         {
             // No reflection: samples past the end of src are the zero padding (a +0 product with the window).
             int real = Math.Clamp(src.Length - first, 0, _cfg.WinLength);
@@ -435,12 +438,13 @@ public sealed class MelSpectrogramExtractor
         }
         else
         {
-            // torch.stft(center=True) reflects at both signal edges; past the reflect padding a read is zero.
+            // torch.stft(center=True) reflects at both signal edges (or pads zeros); past the padding a read is zero.
             int limit = signalLength + _centerPad;
             for (int i = 0; i < _cfg.WinLength; i++)
             {
                 int j = first + i;
-                int index = j < limit ? SignalPadding.ReflectIndex(j, signalLength) : int.MaxValue;
+                int index = _cfg.ZeroPadEdges ? (j >= 0 ? j : int.MaxValue)
+                    : j < limit ? SignalPadding.ReflectIndex(j, signalLength) : int.MaxValue;
                 float sample = index < src.Length ? src[index] : 0f;
                 windowed[i] = sample * _window[i];
             }
@@ -457,7 +461,7 @@ public sealed class MelSpectrogramExtractor
     private bool ReadsOnlyPadding(int first, int last, int realLength, int signalLength)
     {
         if (first < realLength) return false;
-        if (!_cfg.Center || last < signalLength) return true;
+        if (!_cfg.Center || _cfg.ZeroPadEdges || last < signalLength) return true;
         int limit = signalLength + _centerPad;
         if (first >= limit) return true;
         return 2L * (signalLength - 1) - Math.Min(last, limit - 1) >= realLength;

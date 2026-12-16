@@ -6,8 +6,8 @@ namespace HartsyInference.Engine.Recipes;
 /// caller left <c>null</c>. A <c>null</c> member means the family's loader or pipeline owns that choice.</summary>
 public sealed record MusicDefaults
 {
-    /// <summary>Target clip length in seconds; every music family starts from the same 10 s clip.</summary>
-    public required double Duration { get; init; }
+    /// <summary>Target clip length in seconds; null where the model chooses the length itself.</summary>
+    public required double? Duration { get; init; }
 
     /// <summary>Diffusion or flow steps; null where the family has no step count or its pipeline picks one.</summary>
     public int? Steps { get; init; }

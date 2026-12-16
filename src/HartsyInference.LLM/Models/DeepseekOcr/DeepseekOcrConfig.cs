@@ -15,6 +15,9 @@ public sealed record DeepseekOcrConfig
     /// <summary>The architecture name that marks the DeepSeek-OCR layout.</summary>
     public const string ArchitectureName = "DeepseekOCRForCausalLM";
 
+    /// <summary>The architecture name Unlimited-SVG lists beside <see cref="ArchitectureName"/>.</summary>
+    public const string UnlimitedSvgArchitectureName = "UnlimitedSVGForCausalLM";
+
     /// <summary>The decoder: DeepSeek-V2 attention without MLA (plain multi-head attention) and a mixture-of-experts feed-forward after the
     /// first dense layers.</summary>
     public required TransformerConfig Text { get; init; }
@@ -33,6 +36,20 @@ public sealed record DeepseekOcrConfig
         foreach (JsonElement a in architectures.EnumerateArray())
         {
             if (a.ValueKind == JsonValueKind.String && string.Equals(a.GetString(), ArchitectureName, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>True when <paramref name="config"/> declares the Unlimited-SVG head (<c>UnlimitedSVGForCausalLM</c>) beside the DeepSeek-OCR layout: the
+    /// image-to-SVG prompt is only right for that model, a plain DeepSeek-OCR folder is another one.</summary>
+    public static bool IsUnlimitedSvg(JsonElement config)
+    {
+        if (!Matches(config) || !config.TryGetProperty("architectures", out JsonElement architectures))
+            return false;
+        foreach (JsonElement a in architectures.EnumerateArray())
+        {
+            if (a.ValueKind == JsonValueKind.String && string.Equals(a.GetString(), UnlimitedSvgArchitectureName, StringComparison.Ordinal))
                 return true;
         }
         return false;

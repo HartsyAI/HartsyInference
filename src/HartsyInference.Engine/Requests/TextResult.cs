@@ -12,6 +12,13 @@ public sealed record TextResult
     /// <see cref="Text"/> and the normal stop.</summary>
     public string Reasoning { get; init; } = "";
 
+    /// <summary>The model's reply as written, when <see cref="Text"/> is that reply cleaned (an image-to-SVG model's reply is rebuilt from an
+    /// allow-list); null when <see cref="Text"/> is the reply itself.</summary>
+    public string? RawText { get; init; }
+
+    /// <summary>What the cleaning left out of <see cref="Text"/> or did to it, one line per kind; null or empty when it changed nothing.</summary>
+    public IReadOnlyList<string>? Removed { get; init; }
+
     /// <summary>Why generation stopped.</summary>
     public StopReason Stop { get; init; } = StopReason.Stop;
 

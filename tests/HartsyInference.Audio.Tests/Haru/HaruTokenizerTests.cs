@@ -70,12 +70,24 @@ public sealed class HaruTokenizerTests
         Assert.True(config.Lm.TieWordEmbeddings);
     }
 
+    [Fact]
+    public void Haru122BConfig_ParsesWithAnUntiedHeadAndTheRouterBias()
+    {
+        // The release's config.json at 36b30b108f1a (OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF).
+        HaruConfig config = HaruConfig.FromJson(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Haru", "haru_122b_config.json")));
+        Assert.Equal(48, config.Lm.NumLayers);
+        Assert.True(config.Lm.IsMoe);
+        Assert.False(config.Lm.TieWordEmbeddings);
+        Assert.Equal(3072, config.Head.HiddenSize);
+        Assert.Equal(64, config.Lm.LinearNumValueHeads);
+        Assert.Equal(16, config.Lm.LinearNumKeyHeads);
+    }
+
     [Theory]
     [InlineData("\"attn_output_gate\":true", "\"attn_output_gate\":false")]
     [InlineData("\"pad_token_id\":248076", "\"pad_token_id\":248071")]
     [InlineData("\"pad_token_id\":248076", "\"pad_token_id\":999999")]
     [InlineData("\"frame_samples\":3200", "\"frame_samples\":3000")]
-    [InlineData("\"tie_word_embeddings\":true", "\"tie_word_embeddings\":false")]
     [InlineData("\"model_type\":\"haru\"", "\"model_type\":\"other\"")]
     public void FromJson_RefusesAConfigThatDoesNotFit(string from, string to) =>
         Assert.Throws<InvalidDataException>(() => HaruConfig.FromJson(ReleasedConfig.Replace(from, to)));

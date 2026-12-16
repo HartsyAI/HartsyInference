@@ -115,7 +115,7 @@ public sealed class JinjaChatTemplate : IChatTemplate
         IReadOnlyList<string> markers = reasoningMarkers ?? SpecialLiteralEscaper.ReasoningMarkers;
         string open = markers[0];
         string close = markers[1];
-        if (tokenizer.SpecialId(open) is null || tokenizer.SpecialId(close) is null) return new ParserInitialState(false);
+        if (tokenizer.AddedTokenId(open) is null || tokenizer.AddedTokenId(close) is null) return new ParserInitialState(false);
         string withPrompt, withoutPrompt;
         try
         {
