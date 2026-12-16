@@ -1,10 +1,12 @@
 """Reference forward of Grog3D's conditioning and flow DiTs (facebookresearch/grog3d at 0522624e) on the CPU in float32.
 
-Runs the upstream modules (`grog3d.models.flow`, `camera`, `point_conditioning` and the vendored `trellis2_lite` blocks) with exactly two stand-ins, because the
-released code needs a GPU and half precision:
+Runs the upstream modules (`grog3d.models.flow`, `camera`, `point_conditioning` and the vendored `trellis2_lite` blocks) with exactly three stand-ins, because the
+released code needs a GPU and half precision (the Docker image `hartsy-ref:grog3d` would carry the real packages; it could not be built when this was run):
 
   * `flash_attn`: a per-sequence softmax-attention stand-in for the varlen entry points (the same contract as FlashAttention, in float32); `flex_gemm` is imported
     from tests/python-reference/trellis2_stage_parity/shims and never run;
+  * `xformers.ops`: `BlockDiagonalMask.from_seqlens` and `memory_efficient_attention`, as the same per-sequence softmax attention in float32 (the sparse attention
+    of `trellis2_lite` calls them);
   * one check in `trellis2_lite/modules/attention.py`, `if q.dtype not in (torch.float16, torch.bfloat16): raise`, which refuses float32. The script copies
     `trellis2_lite` to a temporary folder and deletes that check there; nothing else is changed.
 
@@ -49,6 +51,35 @@ def install_flash_attn():
     module.flash_attn_varlen_kvpacked_func = lambda q, kv, cu_q, cu_kv, mq, mk, **kw: run(q, kv[:, 0], kv[:, 1], cu_q.tolist(), cu_kv.tolist())
     module.flash_attn_varlen_func = lambda q, k, v, cu_q, cu_kv, mq, mk, **kw: run(q, k, v, cu_q.tolist(), cu_kv.tolist())
     sys.modules["flash_attn"] = module
+
+
+def install_xformers():
+    """A float32 stand-in for the two xformers entry points `trellis2_lite.modules.sparse.attention` calls: a block-diagonal mask from sequence lengths, and attention under it."""
+    class BlockDiagonalMask:
+        def __init__(self, q_lens, kv_lens):
+            self.q_lens, self.kv_lens = [int(x) for x in q_lens], [int(x) for x in kv_lens]
+
+        @staticmethod
+        def from_seqlens(q_lens, kv_lens=None):
+            return BlockDiagonalMask(q_lens, q_lens if kv_lens is None else kv_lens)
+
+    def memory_efficient_attention(q, k, v, attn_bias):
+        outs, qi, ki = [], 0, 0
+        for lq, lk in zip(attn_bias.q_lens, attn_bias.kv_lens):
+            qh, kh, vh = (t[0, a:a + n].permute(1, 0, 2).float() for t, a, n in ((q, qi, lq), (k, ki, lk), (v, ki, lk)))
+            scores = (qh @ kh.transpose(1, 2)) * (q.shape[-1] ** -0.5)
+            outs.append((torch.softmax(scores, dim=-1) @ vh).permute(1, 0, 2))
+            qi, ki = qi + lq, ki + lk
+        return torch.cat(outs, 0)[None].to(q.dtype)
+
+    fmha = types.ModuleType("xformers.ops.fmha")
+    fmha.BlockDiagonalMask = BlockDiagonalMask
+    ops = types.ModuleType("xformers.ops")
+    ops.fmha = fmha
+    ops.memory_efficient_attention = memory_efficient_attention
+    package = types.ModuleType("xformers")
+    package.ops = ops
+    sys.modules.update({"xformers": package, "xformers.ops": ops, "xformers.ops.fmha": fmha})
 
 
 def prepare_upstream(clone):
@@ -132,6 +163,7 @@ def main():
     mode, clone, out_path, *rest = sys.argv[1:]
     seed = int(rest[0]) if rest else 7
     install_flash_attn()
+    install_xformers()
     prepare_upstream(clone)
     from grog3d.models.flow import SLatFlowModel, SSFlowModel
     from trellis2_lite.modules.sparse.tensor import SparseTensor
