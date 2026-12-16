@@ -105,6 +105,11 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         double effect = RelRms(Run(plain, prompt, []).Logits, logits);
         output.WriteLine($"the adapter moves the logits by {effect:E2}");
         Assert.True(effect > 1e-2, "the adapter changed nothing");
+        foreach (LowRankAdjunctTerm term in factors.Deltas.Values)
+        {
+            term.Down.Dispose();
+            term.Up?.Dispose();
+        }
     }
 
     public static TheoryData<string, double> Quants => new()
@@ -495,7 +500,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
                 Tensor weight = RandomTensor(random, Out, In, 0.0625f);
                 Tensor down = RandomTensor(random, rank, In, 0.1f), up = RandomTensor(random, Out, rank, 0.1f);
                 Tensor input = RandomTensor(random, rows, In, 1f);
-                Tensor withAdjunct = weight.WithLowRankAdjunct(new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 2f }] });
+                using Tensor withAdjunct = weight.WithLowRankAdjunct(new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 2f }] });
                 float[] want = RunLinear(_backend, withAdjunct, input, rows, Out);
                 float[] got = RunLinear(cuda, withAdjunct, input, rows, Out);
                 double error = RelRms(want, got);
