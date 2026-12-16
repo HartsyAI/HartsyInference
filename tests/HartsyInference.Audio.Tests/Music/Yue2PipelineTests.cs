@@ -24,6 +24,9 @@ public sealed class Yue2PipelineTests
         SemanticSampling = Yue2Sampling.Semantic with { MinTokens = 0 },
     };
 
+    /// <summary>q, k, v, o, gate, up and down.</summary>
+    private const int LinearsPerLayer = 7;
+
     /// <summary>The CPU backend, with <paramref name="onLinear"/> called ahead of every Linear.</summary>
     private static IBackend Watching(CpuBackend cpu, Action onLinear) => ForwardingBackend.Create(cpu, hook: (_, _, _, _) =>
     {
@@ -45,7 +48,8 @@ public sealed class Yue2PipelineTests
         });
 
         Assert.Throws<OperationCanceledException>(() => reused.Generate(cancelling, Request(), cancel: cancel.Token));
-        Assert.True(linears > 0, "the prefill never reached a Linear, so the cancel was not mid-prefill");
+        // The seven projections of the first layer and nothing after them: the second layer and the head never ran.
+        Assert.InRange(linears, 1, LinearsPerLayer);
 
         Yue2Result again = reused.Generate(cpu, Request());
         using Yue2Pipeline fresh = TinyYue2.Pipeline();
