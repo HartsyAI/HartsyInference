@@ -142,6 +142,9 @@ public static class ModelCatalog
         },
     };
 
+    /// <summary>Commit of nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 the <c>nemotron-decision-8b</c> files are fetched at.</summary>
+    private const string NemotronDecisionRevision = "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535";
+
     /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> and <c>nanbeige43-3b-q4km</c> files are fetched at.</summary>
     private const string Nanbeige3bGgufRevision = "fe50591c889c2beeb957f0bc39a9bec23783846f";
 
@@ -2559,6 +2562,29 @@ public static class ModelCatalog
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "joint_head_config.json", TargetSubdir = "Decision/clef-flash", Role = "config" },
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "config.json", TargetSubdir = "Decision/clef-flash", Role = "config" },
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "tokenizer.json", TargetSubdir = "Decision/clef-flash", Role = "tokenizer" },
+                },
+            },
+            new CatalogEntry
+            {
+                // NVIDIA Nemotron 3.5 Decision 8B NVFP4 (OpenMDW-1.1; LICENSE and NOTICE travel with the weights, derived from Nemotron-Labs-Diffusion-8B under the NVIDIA Nemotron
+                // Open Model License, on Ministral-3-8B, Apache-2.0): a bidirectional Ministral-3 trunk (YaRN, is_causal false) that answers choice, score and boolean questions
+                // with label probabilities, not text. API: POST /v1/systemone. The release directory is the model path; reads over 16,384 tokens are refused.
+                Id = "nemotron-decision-8b", Modality = Modality.Decision, DisplayName = "Nemotron 3.5 Decision 8B NVFP4 (typed decisions; on the CPU it needs about 30 GB of free RAM)",
+                Architecture = "bidirectional Ministral-3 trunk, FP8 + NVFP4, label readout", Status = st, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "model.safetensors", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "transformer",
+                        Sha256 = "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "config.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "config",
+                        Sha256 = "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "decision.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "config",
+                        Sha256 = "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "tokenizer.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "tokenizer",
+                        Sha256 = "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "LICENSE", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "licence",
+                        Sha256 = "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "NOTICE", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "licence",
+                        Sha256 = "26947ba8f9a8b3c1195d8e29b90f5d62e19634c6b7441e9d0fe094257469842d" },
                 },
             },
             new CatalogEntry

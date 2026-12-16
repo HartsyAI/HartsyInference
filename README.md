@@ -79,6 +79,9 @@ so do not rely on a logo, small text or a colour being exact. On an RTX 3060 (12
 `image_url` part to `POST /v1/chat/completions` with `"model": "unlimited-svg"`; the SVG is text and is never run. Read
 [LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
 
+Typed decisions (Clef-Flash and NVIDIA Nemotron 3.5 Decision 8B NVFP4) answer choice, score and yes/no questions with label probabilities through
+`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight runs (CPU, and an RTX 3060) matched a transcription of its upstream code; its token ids equal upstream's own class, and its probabilities sit within 4e-4 of upstream's own run on the BF16 release (a measured difference, not parity). On the CPU it needs a machine with about 30 GB of free RAM.
+
 ## CLI and HTTP
 
 ```bash

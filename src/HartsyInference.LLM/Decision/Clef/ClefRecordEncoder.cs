@@ -57,7 +57,7 @@ public sealed class ClefRecordEncoder
             int questionStart = schema.Count;
             string instructions = question.Value.TryGetProperty("instructions", out JsonElement ins)
                 && ins.ValueKind != JsonValueKind.Null && !(ins.ValueKind == JsonValueKind.String && ins.GetString() == string.Empty)
-                ? ClefJson.Render(ins) : question.Name;
+                ? PythonJson.Render(ins) : question.Name;
             schema.AddRange(Tokens(instructions));
             int questionEnd = schema.Count;
             schema.AddRange(Tokens("\nALLOWED OPTIONS:\n"));
@@ -86,7 +86,7 @@ public sealed class ClefRecordEncoder
 
         List<int> prefix = Tokens($"<|im_start|>system\n{SystemPrompt}<|im_end|>\n<|im_start|>user\nSTATE:\n");
         List<int> suffix = Tokens("\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:");
-        List<int> stateIds = Tokens(ClefJson.Render(state));
+        List<int> stateIds = Tokens(PythonJson.Render(state));
         if (maxStateTokens is int cap && stateIds.Count > cap)
         {
             stateIds = stateIds.GetRange(0, cap);
@@ -160,7 +160,7 @@ public sealed class ClefRecordEncoder
             sb.Append(',');
         }
         sb.Append("\"option_id\":");
-        ClefJson.WriteString(sb, optionId);
+        PythonJson.WriteString(sb, optionId);
         sb.Append('}');
         return sb.ToString();
     }
@@ -170,10 +170,10 @@ public sealed class ClefRecordEncoder
         StringBuilder sb = new();
         if (value.ValueKind == JsonValueKind.String)
         {
-            ClefJson.WriteString(sb, value.GetString()!);
+            PythonJson.WriteString(sb, value.GetString()!);
             return sb.ToString();
         }
-        sb.Append(ClefJson.Render(value));
+        sb.Append(PythonJson.Render(value));
         return sb.ToString();
     }
 
