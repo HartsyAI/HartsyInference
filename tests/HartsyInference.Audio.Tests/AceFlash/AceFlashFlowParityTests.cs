@@ -60,8 +60,8 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
     [Trait("Category", "GpuIntegration")]
     public void Flow_OnCuda_MatchesUpstream()
     {
-        OnCuda(true, 5e-4);
-        OnCuda(false, 1e-1);
+        OnCuda(true, 5e-5);   // measured 1.0e-5 to 1.3e-5 on an RTX 3060
+        OnCuda(false, 1.5e-1);   // measured up to 6.4e-2
     }
 
     private void OnCuda(bool exactGemm, double bound)
@@ -111,6 +111,27 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         Assert.Equal("en", AceFlashCondition.Language("unknown", "la"));
     }
 
+    [Fact]
+    public void OtherTokens_AndOtherCheckpoints_AreRefused()
+    {
+        using CheckpointSource weights = Open("ace_flash_flow_tiny.safetensors"), expected = Open("ace_flash_flow_tiny_expected.safetensors");
+        Tensor prompt = expected.Weights["prompt"], lyric = expected.Weights["lyric"];
+        using CpuBackend cpu = new();
+        using AceFlashFlowModel model = AceFlashFlowModel.Load(weights.Weights);
+        int tokens = (int)weights.Weights["model.embeddings.ace_music_token_embed.weight"].Shape[0];
+        foreach (int[] codes in (int[][])[[], [0, -1], [tokens, 0], new int[AceFlashFlowModel.MaxFrames + 1]])
+            Assert.Throws<ArgumentOutOfRangeException>(() => model.Prepare(cpu, codes, prompt, lyric));
+
+        foreach (string name in weights.Weights.Keys.Where(n => n.EndsWith("_proj.bias", StringComparison.Ordinal) || n.EndsWith("proj_in.bias", StringComparison.Ordinal)))
+            Assert.Throws<KeyNotFoundException>(() => AceFlashFlowModel.Load(weights.Weights.Where(w => w.Key != name).ToDictionary()));
+        Assert.Throws<InvalidDataException>(() => AceFlashFlowModel.Load(weights.Weights.Where(w => !w.Key.Contains("layers.23.", StringComparison.Ordinal)).ToDictionary()));
+        string input = weights.Weights.Keys.Single(n => n.EndsWith("proj_in.weight", StringComparison.Ordinal));
+        using Tensor packed = new(weights.Weights[input].Shape, DType.I8);
+        Dictionary<string, Tensor> quantized = weights.Weights.ToDictionary();
+        quantized[input] = packed;
+        Assert.Throws<NotSupportedException>(() => AceFlashFlowModel.Load(quantized));
+    }
+
     private static CheckpointSource Open(string name) => CheckpointSource.Open(Fixture(name), new CheckpointOpenOptions());
 
     private void Check(IBackend backend, int frames, double bound, IReadOnlyDictionary<string, Tensor>? layout = null)
@@ -121,14 +142,14 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         using AceFlashFlowModel.Song song = model.Prepare(backend, expected.Weights[$"codes_{frames}"].AsReadOnlySpan<int>().ToArray(), expected.Weights["prompt"], expected.Weights["lyric"]);
         using Tensor noise = new(new TensorShape(1, frames, AceFlashFlowModel.Channels), DType.F32);
         expected.Weights[$"noise_{frames}"].AsReadOnlySpan<float>().CopyTo(noise.AsSpan<float>());
-        using Tensor velocity = song.Velocity(backend, noise, 0.7);
+        using Tensor velocity = song.Velocity(noise, 0.7);
         double once = Distance(backend, velocity, expected.Weights[$"velocity_{frames}"]);
         double second = 0;
         int calls = 0;
         using Tensor latents = AceFlashSolver.Solve(backend, noise, (state, time) =>
         {
             if (++calls == 2) second = Distance(backend, state, expected.Weights[$"second_input_{frames}"]);
-            return song.Velocity(backend, state, time);
+            return song.Velocity(state, time);
         }, 3);
         double solved = Distance(backend, latents, expected.Weights[$"latents_{frames}"]);
         output.WriteLine($"{frames} frames: one call {once:E2}, second model input {second:E2}, latents {solved:E2}");
