@@ -225,9 +225,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             _correctionBias = HostVector(cbF32, _moe.NumExperts, key);
             _correctionBiasT = cbF32;
         }
-        else if (_moe.Scoring == MoeScoring.SigmoidLogitAdd)
+        else if (_moe.Scoring is MoeScoring.SigmoidLogitAdd or MoeScoring.SoftmaxLogitAdd)
         {
-            throw new InvalidDataException("SigmoidLogitAdd routing requires an e_score_correction_bias tensor.");
+            throw new InvalidDataException($"{_moe.Scoring} routing requires an e_score_correction_bias tensor.");
         }
         LoadNamedRouters(w, block);
         Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param") : null;
@@ -1193,7 +1193,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         // Group-limited, logit-biased, split-feature and learned-scale routing keep the host router: MoeRouteArgs carries none of them.
         // The device expert kernels take only the SiLU or tanh-GELU gate, so every other activation runs the generic path.
-        if (_moe.ExpertGroupCount > 0 || _moe.Scoring == MoeScoring.SigmoidLogitAdd) return false;
+        if (_moe.ExpertGroupCount > 0 || _moe.Scoring is MoeScoring.SigmoidLogitAdd or MoeScoring.SoftmaxLogitAdd) return false;
         if (_moe.SplitFeatureRouting || _moe.LearnedRoutedScale) return false;
         // The expert kernels are gated and the combine kernels fold the shared expert in as it is: ungated experts, a shared-expert norm and a per-expert
         // norm keep the generic path. This returns false rather than throwing because graph-decode readiness asks.
@@ -1466,8 +1466,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         }
     }
 
-    private MoeRouteArgs RouteArgs => _moe.SplitFeatureRouting || _moe.LearnedRoutedScale
-        ? throw new NotSupportedException("The device MoE router takes neither split-feature routing nor a learned per-expert routed scale.")
+    private MoeRouteArgs RouteArgs => _moe.SplitFeatureRouting || _moe.LearnedRoutedScale || _moe.Scoring == MoeScoring.SoftmaxLogitAdd
+        ? throw new NotSupportedException("The device MoE router takes neither split-feature routing, a learned per-expert routed scale nor a logit-space selection bias.")
         : new(_moe.NumExperts, _moe.NumExpertsPerTok, _moe.Scoring == MoeScoring.Softmax ? MoeRouteScoring.Softmax : MoeRouteScoring.Sigmoid,
             Renormalize: _moe.NormTopKProb, RenormEpsilon: _moe.RenormConvention == RenormConvention.AddEpsilon ? _moe.RenormEpsilon : 0f,
             Scale: _moe.RoutedScalingFactor);
@@ -1971,13 +1971,18 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     private void RouteRow(float[] logits, int t, int e, int topK, float[] selection, float[] weight, int[] pick, float[] picked)
     {
         long baseOff = (long)t * e;
-        if (_moe.Scoring == MoeScoring.Softmax)
+        if (_moe.Scoring is MoeScoring.Softmax or MoeScoring.SoftmaxLogitAdd)
         {
             float max = float.NegativeInfinity;
             for (int i = 0; i < e; i++) max = MathF.Max(max, logits[baseOff + i]);
             float sum = 0f;
             for (int i = 0; i < e; i++) { float v = MathF.Exp(logits[baseOff + i] - max); weight[i] = v; sum += v; }
-            for (int i = 0; i < e; i++) selection[i] = (weight[i] /= sum) + (_correctionBias?[i] ?? 0f);
+            bool logitSpace = _moe.Scoring == MoeScoring.SoftmaxLogitAdd;
+            for (int i = 0; i < e; i++)
+            {
+                weight[i] /= sum;
+                selection[i] = (logitSpace ? logits[baseOff + i] : weight[i]) + (_correctionBias?[i] ?? 0f);
+            }
         }
         else if (_moe.SplitFeatureRouting)
         {
