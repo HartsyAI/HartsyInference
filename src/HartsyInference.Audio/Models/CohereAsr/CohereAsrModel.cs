@@ -21,12 +21,17 @@ public sealed class CohereAsrModel : IDisposable
     private readonly CohereAsrFeatureExtractor _features;
     private readonly CohereAsrEncoder _encoder;
     private readonly CohereAsrDecoder _decoder;
+    private readonly CohereAsrAlignmentHead? _alignmentHead;
+    private readonly string _folder;
+    private CohereAsrAlignmentTokenizer? _alignmentTokenizer;
     private int _weightsWarned;
     private int _disposed;
 
     private CohereAsrModel(CohereAsrConfig config, SafeTensorsLoader loader, CohereAsrEncoder encoder, CohereAsrDecoder decoder,
-        CohereAsrTokenizer tokenizer)
+        CohereAsrTokenizer tokenizer, CohereAsrAlignmentHead? alignmentHead, string folder)
     {
+        _alignmentHead = alignmentHead;
+        _folder = folder;
         Config = config;
         Tokenizer = tokenizer;
         _loader = loader;
@@ -49,6 +54,9 @@ public sealed class CohereAsrModel : IDisposable
 
     /// <summary>The decoder, for tests.</summary>
     internal CohereAsrDecoder Decoder => _decoder;
+
+    /// <summary>The word timestamp and word boundary heads, for tests; null for a checkpoint without them.</summary>
+    internal CohereAsrAlignmentHead? AlignmentHead => _alignmentHead;
 
     /// <summary>The front end, for tests.</summary>
     internal CohereAsrFeatureExtractor Features => _features;
@@ -78,7 +86,10 @@ public sealed class CohereAsrModel : IDisposable
             encoder = new CohereAsrEncoder(config, weights);
             decoder = new CohereAsrDecoder(config, weights);
             CohereAsrTokenizer tokenizer = CohereAsrTokenizer.FromFile(tokenizerPath, config.DecoderStartTokenId);
-            return new CohereAsrModel(config, loader, encoder, decoder, tokenizer);
+            // The alignment heads are in the released checkpoints; a checkpoint without them (a trimmed test one) still transcribes.
+            CohereAsrAlignmentHead? head = weights.ContainsKey($"aux_ctc.heads.{config.WordTimestampLayer}.net.1.weight")
+                ? new CohereAsrAlignmentHead(config, weights) : null;
+            return new CohereAsrModel(config, loader, encoder, decoder, tokenizer, head, folder);
         }
         catch
         {
@@ -123,6 +134,85 @@ public sealed class CohereAsrModel : IDisposable
             }
         }
         return TranscriptJoiner.Join(texts);
+    }
+
+    /// <summary>The text of one window, or of a longer clip, together with its words timed.</summary>
+    /// <param name="text">Text to time instead of a transcript (lyrics, a script): the clip must fit one window, and nothing is decoded.</param>
+    /// <param name="refineWithBoundaryHead">Move each word's start and end to where the word boundary head scores them highest (the default); false keeps the
+    /// word timestamp head's frame-level times, which skips the boundary head's convolutions.</param>
+    /// <exception cref="NotSupportedException">The checkpoint has no alignment heads, or <paramref name="text"/> is given for a clip longer than one window.</exception>
+    public CohereAsrTranscript TranscribeWithWords(IBackend backend, ReadOnlySpan<float> audio, string? language = null, bool verbatim = true, string? text = null, bool refineWithBoundaryHead = true)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(backend);
+        CohereAsrAlignmentHead head = _alignmentHead
+            ?? throw new NotSupportedException("This Cohere Transcribe checkpoint has no word timestamp heads (aux_ctc.*).");
+        CohereAsrAlignmentTokenizer words = _alignmentTokenizer ??= CohereAsrAlignmentTokenizer.FromFolder(_folder);
+        PreloadWeights(backend);
+        int[] prompt = Tokenizer.Prompt(language, verbatim);
+        bool single = audio.Length / (double)CohereAsrConfig.SampleRate <= LongAudioThresholdSeconds;
+        if (text is not null && !single)
+        {
+            throw new NotSupportedException($"Known text is aligned within one {LongAudioThresholdSeconds:0}-second window; the clip is longer.");
+        }
+
+        IReadOnlyList<(int Start, int End)> chunks = single
+            ? [(0, audio.Length)]
+            : EnergyChunkPlanner.Plan(audio, (int)Math.Round(Config.MaxAudioClipSeconds * CohereAsrConfig.SampleRate),
+                (int)Math.Round(Config.OverlapChunkSeconds * CohereAsrConfig.SampleRate), EnergyWindowSamples);
+        HashSet<int> taps = refineWithBoundaryHead ? [Config.WordTimestampLayer, Config.WordBoundaryLayer] : [Config.WordTimestampLayer];
+        List<string> texts = [];
+        List<CohereAsrWord> allWords = [];
+        List<CohereAsrUnalignedWord> unaligned = [];
+        List<string> errors = [];
+        double offset = 0;
+        foreach ((int start, int end) in chunks)
+        {
+            ReadOnlySpan<float> chunk = audio[start..end];
+            if (chunk.Length < 2 * CohereAsrConfig.HopLength)
+            {
+                continue;
+            }
+            using Tensor features = _features.Compute(chunk);
+            Dictionary<int, Tensor> states = [];
+            try
+            {
+                using Tensor encoded = _encoder.Forward(backend, features, (layer, tensor) =>
+                {
+                    Tensor copy = new(tensor.Shape, DType.F32);
+                    tensor.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
+                    states[layer] = copy;
+                }, taps);
+                string chunkText = text ?? Tokenizer.Decode(Decode(backend, encoded, prompt));
+                int frames = (int)features.Shape[0];
+                if (chunkText.Length > 0)
+                {
+                    texts.Add(chunkText);
+                    bool noSpace = language is not null ? CohereAsrAlignmentTokenizer.IsNoSpaceLanguage(language) : CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(chunkText);
+                    float[] ctc = head.CtcLogProbabilities(backend, states[Config.WordTimestampLayer]);
+                    float[]? boundary = refineWithBoundaryHead ? head.BoundaryScores(states[Config.WordBoundaryLayer], features) : null;
+                    CohereAsrAlignment aligned = CohereAsrWordAligner.Align(words.Words(chunkText, noSpace), ctc, (int)states[Config.WordTimestampLayer].Shape[0],
+                        Config.AlignmentVocabSize, words.BlankId, frames, boundary, Config);
+                    int before = allWords.Count + unaligned.Count;
+                    // Times are whole 10 ms frames: rounding only removes float noise.
+                    allWords.AddRange(aligned.Words.Select(w => new CohereAsrWord(w.Text, Math.Round(offset + w.Start, 2), Math.Round(offset + w.End, 2))));
+                    unaligned.AddRange(aligned.Unaligned.Select(w => new CohereAsrUnalignedWord(w.Text, before + w.Index)));
+                    if (aligned.Error is not null)
+                    {
+                        errors.Add(aligned.Error);
+                    }
+                }
+                offset += frames * 0.01;
+            }
+            finally
+            {
+                foreach (Tensor state in states.Values)
+                {
+                    state.Dispose();
+                }
+            }
+        }
+        return new CohereAsrTranscript(TranscriptJoiner.Join(texts), allWords, unaligned, errors.Count == 0 ? null : string.Join(" ", errors));
     }
 
     /// <summary>One window of audio: features, encoder, then greedy decoding until the end token or the generation cap. Returns the text.</summary>
@@ -184,10 +274,15 @@ public sealed class CohereAsrModel : IDisposable
     {
         Tensor[] encoder = [.. _encoder.EnumerateWeights()];
         Tensor[] decoder = [.. _decoder.EnumerateWeights()];
+        Tensor[] heads = [.. _alignmentHead?.EnumerateWeights() ?? []];
         try
         {
             backend.PreloadWeights(encoder);
             backend.PreloadWeights(decoder);
+            if (heads.Length > 0)
+            {
+                backend.PreloadWeights(heads);
+            }
         }
         catch (OutOfVramException ex)
         {
@@ -224,6 +319,10 @@ public sealed class CohereAsrModel : IDisposable
         }
         _encoder.Dispose();
         _decoder.Dispose();
+        _alignmentHead?.Dispose();
         _loader.Dispose();
     }
 }
+
+/// <summary>A transcript with its words timed (seconds from the start of the audio), the words that could not be timed, and what went wrong, if anything.</summary>
+public sealed record CohereAsrTranscript(string Text, IReadOnlyList<CohereAsrWord> Words, IReadOnlyList<CohereAsrUnalignedWord> Unaligned, string? AlignmentError);

@@ -24,4 +24,8 @@ internal sealed class SttModelDescriptor
 
     /// <summary>The git revision a variant is pinned to, for the prefetch to fetch what the load path fetches; null (or a null result) means the default branch.</summary>
     internal Func<string, string?>? ResolveRevision { get; init; }
+
+    /// <summary>Whether the family times every word of what it hears (through <see cref="ISttRunner.TranscribeTimed"/> with word timestamps asked for), which is
+    /// what lets it hear a Duo conversation.</summary>
+    internal bool TimesWords { get; init; }
 }

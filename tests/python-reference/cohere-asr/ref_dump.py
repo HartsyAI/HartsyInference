@@ -7,6 +7,7 @@ checkpoint needs are written out; the result is checked against the transcripts 
 usage: python ref_dump.py <model_dir> <out_dir> <dither> "<wav>|<language|auto>|<verbatim|clean>|<name>" ...  (writes <out_dir>/<name>.safetensors)
 """
 import json
+import os
 import math
 import sys
 
@@ -70,7 +71,7 @@ def features(wave, dither):
 
 
 class Model:
-    tap_layers = (0, 8, 24, 47)
+    tap_layers = tuple(int(v) for v in os.environ.get("COHERE_TAPS", "0,8,24,47").split(","))
 
     def __init__(self, folder):
         self.cfg = json.load(open(f"{folder}/config.json"))
