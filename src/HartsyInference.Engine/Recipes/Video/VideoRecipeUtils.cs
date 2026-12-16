@@ -430,11 +430,11 @@ internal static class VideoRecipeUtils
         return (promptEmbeds, negEmbeds, drivingEmbeds);
     }
 
-    /// <summary>Upstream's <c>prompt_clean</c> (ftfy, HTML unescape, whitespace collapse), then the emphasis grammar.
-    /// Cleaning first keeps the grammar intact: it never adds or removes a parenthesis, and spaces inside a span
-    /// collapse the same way they would in the whole prompt.</summary>
+    /// <summary>Upstream's <c>prompt_clean</c> (ftfy, HTML unescape, whitespace collapse) on the whole prompt, then the
+    /// emphasis grammar taken only from the characters the user typed: a bracket the cleaning makes (full-width
+    /// <c>（</c>, <c>&amp;#40;</c>) stays text, as it does upstream.</summary>
     internal static IReadOnlyList<WeightedSpan> CleanAndParse(string prompt) =>
-        PromptWeighting.Parse(PythonTextClean.PromptClean(prompt));
+        PromptWeightingAfterCleaning.Parse(prompt, PythonTextClean.PromptClean);
 
     /// <summary>The family's token/weight pairing, shared with every other T5-conditioned recipe.</summary>
     internal static (int[] Tokens, float[]? Weights) TokenizeWeightedWan(

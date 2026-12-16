@@ -10,7 +10,7 @@ namespace HartsyInference.ModelAssets.Tests.Tokenizers;
 /// <c>prompt_clean</c> chain, made by <c>tools/tokenizers/dump_hf_prompt_ids.py</c>.</summary>
 public sealed class Umt5HuggingFaceIdsTests
 {
-    private const int CaseCount = 62;
+    private const int CaseCount = 66;
 
     [Fact]
     public void HuggingFaceFast_MatchesEachModelsTokenizerJsonOnRawAndCleanedPrompts()
@@ -97,7 +97,7 @@ public sealed class Umt5HuggingFaceIdsTests
         List<Case> cases = Cases();
         Assert.Equal(26, cases.Count(c => c.Kind == "sentencepiece"));
         foreach (string kind in new[] { "multi_line", "emoji", "double_spaces", "html", "long_chinese", "curly_quotes",
-                     "full_width", "wan_negative", "terminal_escape", "primes" })
+                     "full_width", "wan_negative", "terminal_escape", "primes", "brackets" })
         {
             Assert.Contains(cases, c => c.Kind == kind);
         }

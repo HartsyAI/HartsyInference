@@ -74,6 +74,10 @@ CASES = [
     ('full_width', 'half-width \uff76\uff80\uff76\uff85 and \uffe0'),
     ('terminal_escape', '\x1b[31mred\x1b[0m text'),
     ('primes', '6\u2032 2\u2033 tall, \u0149 \u01c4'),
+    ('brackets', '\u4e00\u53ea\uff08\u7ea2\u8272\uff09\u7684\u732b'),
+    ('brackets', '\u4e00\u53ea\uff08\u7ea2\u8272\uff1a1.5\uff09\u7684\u732b'),
+    ('brackets', '&#40;red&#41; cat &#92;(x&#58;2)'),
+    ('brackets', 'a \uff3c\uff08quiet\uff09 room'),
     ('not_covered', 'mojibake caf\u00c3\u00a9'),
     ('not_covered', 'say &quothi&quot'),
 ]
