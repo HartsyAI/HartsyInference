@@ -109,8 +109,9 @@ public sealed class SignalServiceTests : IDisposable
             await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), Recording() with { HopSeconds = hop }));
         }
         await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), Recording() with { WindowSeconds = double.NaN }));
-        // 64 channels for an hour at 200 Hz in 2 s windows every 5 ms would be hundreds of gigabytes; refused before anything is allocated.
-        SignalEmbedRequest huge = Recording(channels: 64, samples: 20_000) with { HopSeconds = 0.005 };
+        // A hop of 5 ms (one sample) over 120,000 samples is some 120,000 windows of 64 channels; even at this checkpoint's small width that is
+        // more than the output limit, so it is refused before anything is allocated.
+        SignalEmbedRequest huge = Recording(channels: 64, samples: 120_000) with { HopSeconds = 0.005 };
         ArgumentException tooBig = await Assert.ThrowsAsync<ArgumentException>(() => engine.Signals.EmbedAsync(Spec(), huge));
         Assert.Contains("limit", tooBig.Message);
     }
