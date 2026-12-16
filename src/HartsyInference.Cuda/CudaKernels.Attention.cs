@@ -43,6 +43,8 @@ public sealed partial class CudaKernels
             _latentAttentionModule = LoadOwnedModule(attentionPath);
             _sparseLatentAttentionF32 = _latentAttentionModule.GetFunction("sparse_latent_attention_f32");
             _indexerScoresF32 = _latentAttentionModule.GetFunction("indexer_scores_f32");
+            // Optional: a PTX file without it keeps the warp kernel and every other entry of the module.
+            _indexerScoresTiledF32 = _latentAttentionModule.TryGetFunction("indexer_scores_tiled_f32");
         }
         string quantPath = Ptx("latent_quant");
         if (CanLoad(quantPath))
@@ -98,6 +100,37 @@ public sealed partial class CudaKernels
         a[8] = &dA; a[9] = &nA; a[10] = &eA; a[11] = &scaleA;
         CudaDriverApi.cuLaunchKernel(_indexerScoresF32, (uint)((keys + 7) / 8), (uint)tokens, 1, 256, 1, 1, 0, stream, (nint)a, 0)
             .ThrowOnError();
+    }
+
+    private nint _indexerScoresTiledF32;
+
+    /// <summary>Keys and query tokens of one <c>indexer_scores_tiled_f32</c> block.</summary>
+    private const int IndexerTileKeys = 32, IndexerTileTokens = 8;
+
+    /// <summary>Shared memory <c>indexer_scores_tiled_f32</c> takes for <paramref name="heads"/> x <paramref name="dim"/> queries.</summary>
+    public static long IndexerScoresTiledSharedBytes(int heads, int dim) =>
+        4L * (IndexerTileKeys * (dim + 1) + (long)IndexerTileTokens * heads * (dim + 1));
+
+    /// <summary>True when <c>indexer_scores_tiled_f32</c> loaded and its tiles of <paramref name="heads"/> x <paramref name="dim"/> fit the
+    /// 48 KB a launch takes without an opt-in.</summary>
+    public bool CanRunIndexerScoresTiled(int heads, int dim) =>
+        _indexerScoresTiledF32 != 0 && dim <= IndexerMaxDim && IndexerScoresTiledSharedBytes(heads, dim) <= 48 * 1024;
+
+    /// <summary><see cref="LaunchIndexerScores"/> over F32 keys with <c>indexer_scores_tiled_f32</c>: 32 keys by 8 query tokens per
+    /// 256-thread block, the same values to the bit.</summary>
+    public unsafe void LaunchIndexerScoresTiled(ulong scores, ulong query, ulong keys, ulong headWeights, ulong compressLens, ulong candidates,
+        int tokens, int heads, int dim, int keyRows, float scale, nint stream)
+    {
+        if (!CanRunIndexerScoresTiled(heads, dim))
+            throw new InvalidOperationException($"indexer_scores_tiled_f32 does not run {heads} x {dim} queries.");
+        ulong sA = scores, qA = query, kA = keys, hwA = headWeights, clA = compressLens, cA = candidates;
+        int tA = tokens, hA = heads, dA = dim, nA = keyRows;
+        float scaleA = scale;
+        void** a = stackalloc void*[11];
+        a[0] = &sA; a[1] = &qA; a[2] = &kA; a[3] = &hwA; a[4] = &clA; a[5] = &cA; a[6] = &tA; a[7] = &hA; a[8] = &dA; a[9] = &nA; a[10] = &scaleA;
+        CudaDriverApi.cuLaunchKernel(_indexerScoresTiledF32, (uint)((keyRows + IndexerTileKeys - 1) / IndexerTileKeys),
+            (uint)((tokens + IndexerTileTokens - 1) / IndexerTileTokens), 1, IndexerTileKeys * IndexerTileTokens, 1, 1,
+            (uint)IndexerScoresTiledSharedBytes(heads, dim), stream, (nint)a, 0).ThrowOnError();
     }
 
     /// <summary>Quantize-dequantize <paramref name="groups"/> consecutive groups in place; one thread per group.</summary>
