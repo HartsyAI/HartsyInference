@@ -96,10 +96,10 @@ internal static class HfTextDirectoryLoader
     /// <summary>Whether <paramref name="info"/> is a Qwen4 checkpoint (<c>qwen4_moe</c>). It runs on the host reference on the CPU.</summary>
     internal static bool IsQwen4(HfCheckpointInfo info) => string.Equals(info.ModelType, Qwen4TextModel.ModelType, StringComparison.Ordinal);
 
-    /// <summary>Whether <paramref name="info"/> is an Ergo checkpoint (Amazon's native layout, MXFP4 or BF16).</summary>
     /// <summary>Whether <paramref name="info"/> is a Nanbeige checkpoint (a Llama-shaped stack that runs more than once per token).</summary>
     internal static bool IsNanbeige(HfCheckpointInfo info) => string.Equals(info.ModelType, NanbeigeHfConfigReader.ModelType, StringComparison.Ordinal);
 
+    /// <summary>Whether <paramref name="info"/> is an Ergo checkpoint (Amazon's native layout, MXFP4 or BF16).</summary>
     internal static bool IsErgo(HfCheckpointInfo info) => string.Equals(info.ModelType, ErgoModelType, StringComparison.Ordinal);
 
     /// <summary>Whether <paramref name="info"/> is a Kimi K3.1 checkpoint. Its backend follows the requested device rather than the CPU.</summary>
@@ -225,16 +225,20 @@ internal static class HfTextDirectoryLoader
         if (!Directory.EnumerateFiles(info.Root, "*.safetensors").Any())
             throw new HartsyInferenceException($"'{info.Root}' has no *.safetensors file, which the nanbeige Text path needs.");
         if (NanbeigeChatTemplate(info.Root) is null)
-            throw new HartsyInferenceException($"'{info.Root}' has no chat_template in tokenizer_config.json, which the nanbeige Text path needs.");
+            throw new HartsyInferenceException($"'{info.Root}' has no chat template (a chat_template in tokenizer_config.json or a chat_template.jinja), which the nanbeige Text path needs.");
     }
 
-    /// <summary>The <c>chat_template</c> string of the directory's <c>tokenizer_config.json</c>, or null when there is none.</summary>
+    /// <summary>The <c>chat_template</c> string of the directory's <c>tokenizer_config.json</c>, else the text of its <c>chat_template.jinja</c>, or null when there is neither.</summary>
     private static string? NanbeigeChatTemplate(string root)
     {
         string path = Path.Combine(root, "tokenizer_config.json");
-        if (!File.Exists(path)) return null;
-        using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
-        return doc.RootElement.TryGetProperty("chat_template", out System.Text.Json.JsonElement t) && t.ValueKind == System.Text.Json.JsonValueKind.String ? t.GetString() : null;
+        if (File.Exists(path))
+        {
+            using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.TryGetProperty("chat_template", out System.Text.Json.JsonElement t) && t.ValueKind == System.Text.Json.JsonValueKind.String) return t.GetString();
+        }
+        string jinja = Path.Combine(root, "chat_template.jinja");
+        return File.Exists(jinja) ? File.ReadAllText(jinja) : null;
     }
 
     /// <summary>Loads a Nanbeige directory's looped decoder, tokenizer and chat template as the model object the transformer slot serves. BF16 matrices stay BF16 on a backend that reads them and are widened for the CPU.</summary>

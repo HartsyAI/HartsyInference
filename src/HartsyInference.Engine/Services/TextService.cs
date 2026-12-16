@@ -892,7 +892,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// (<see cref="SsmLanguageModel.SupportsLayerSplit"/>), so it is not single-device-only.</summary>
     private static bool SingleDeviceOnly(string architecture) =>
         (SsmLanguageModel.IsSsmArchitecture(architecture) && !SsmLanguageModel.SupportsLayerSplit(architecture))
-        || LoopedLanguageModel.IsLoopedArchitecture(architecture);
+        || LoopedLanguageModel.IsLoopedArchitecture(architecture)
+        || GgufConfigFactory.RunsLayersInLoops(architecture);
 
     /// <summary>Loads a looped (latent-recurrent) GGUF decoder onto <paramref name="backend"/>: every weight resident, the pipeline over the model's own
     /// generation adapter, and a scheduler whose pool is sized for the model's largest loop count.</summary>
@@ -1210,7 +1211,7 @@ public sealed partial class TextService : ITextService, IDisposable
             default:
                 return null;
         }
-        if (tokenizer.SpecialId(markers[1]) is not int close) return null;
+        if (tokenizer.AddedTokenId(markers[1]) is not int close) return null;
         return state.ReasoningOpen ? close : null;
     }
 
@@ -1227,7 +1228,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         foreach (string marker in SpecialLiteralEscaper.ReasoningMarkers)
         {
-            if (tokenizer.SpecialId(marker) is { } id) ids.Add(id);
+            if (tokenizer.AddedTokenId(marker) is { } id) ids.Add(id);
         }
         return ids.Count == 0 ? null : ids;
     }
@@ -1365,6 +1366,8 @@ public sealed partial class TextService : ITextService, IDisposable
             RequireRunnableGlm5NextPlacement(ResolveShardDevices(deviceKey), _engine.Placement.TensorParallelDegree);
         // Planned from the checkpoint's bytes and each device's free memory, and refused by name when it does not fit. An empty slot is planned before anything changes; a slot that holds a model is
         // unloaded first, because the free figures would otherwise count the memory of the model being replaced and refuse a load that fits once it is gone (so a refusal there leaves the slot empty).
+        // A looped stack has no split placement: refuse before the slot's current model is unloaded.
+        if (HfTextDirectoryLoader.IsNanbeige(checkpoint)) RequireSingleDeviceNanbeige(deviceKey);
         bool ergoCheckpoint = HfTextDirectoryLoader.IsErgo(checkpoint);
         bool slotOccupied = slot.LoadedPath is not null;
         ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
@@ -1913,14 +1916,30 @@ public sealed partial class TextService : ITextService, IDisposable
         Logs.Info($"[TextService] Loaded MiniMax-M3 '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU backend.");
     }
 
+    private void RequireSingleDeviceNanbeige(string deviceKey)
+    {
+        if (ResolveShardDevices(deviceKey).Length >= 2)
+            throw new NotSupportedException("Nanbeige runs its layer stack more than once per token and has no split placement: load it on one device.");
+    }
+
+    /// <summary>Refuses a CPU load whose widened (F32) weights, twice the size of the BF16 shards in <paramref name="directory"/>, do not fit in free host RAM.</summary>
+    private static void EnsureRamHeadroomForWidenedShards(string directory)
+    {
+        long availableKb = ReadAvailableMemoryKb();
+        if (availableKb < 0) return;
+        long shardBytes = Directory.GetFiles(directory, "*.safetensors").Sum(static f => LinkedFileLength.Of(f));
+        RequireHostRam(availableKb * 1024.0, shardBytes * 2.0 + (1L << 29), shardBytes, shardBytes, directory, dequantizesEverything: true, expandQuantizedToF32: false);
+    }
+
     /// <summary>Loads a Nanbeige directory on one device as a looped-stack transformer. It decodes through the sequential pipeline only (a looped stack has no batched or graph decode), so the slot has no scheduler.</summary>
     private void LoadNanbeigeDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
     {
         if (slot.ExtraStageBackends is not null)
             DisposeStageBackends(slot);
-        if (ResolveShardDevices(deviceKey).Length >= 2)
-            throw new NotSupportedException("Nanbeige runs its layer stack more than once per token and has no split placement: load it on one device.");
+        RequireSingleDeviceNanbeige(deviceKey);
         IBackend backend = slot.Backend ??= CreateBackendFor(deviceKey);
+        // The CPU path widens the BF16 weights to F32, which is twice the shards' size in host memory.
+        if (backend.Device.IsCpu) EnsureRamHeadroomForWidenedShards(path);
         GgufLanguageModel model = HfTextDirectoryLoader.LoadNanbeige(checkpoint, widenToF32: backend.Device.IsCpu);
         try
         {

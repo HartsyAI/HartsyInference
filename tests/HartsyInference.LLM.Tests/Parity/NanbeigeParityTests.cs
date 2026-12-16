@@ -18,9 +18,9 @@ public sealed unsafe class NanbeigeParityTests
     private const string GgufVar = "NANBEIGE_GGUF";
 
     // Measured on the CPU runs of 2026-12-16 (docs/Checklists/PARITY_VERIFICATION.md): safetensors logits within 5e-4 and log-probabilities within 1.1e-5 of the F32 reference; Q8_0 log-probabilities within 7.3e-2 (quantization error).
-    private const float HfLogitTolerance = 5e-3f;
-    private const float HfLogProbTolerance = 5e-3f;
-    private const float GgufLogProbTolerance = 0.15f;
+    private const float HfLogitTolerance = 1e-3f;
+    private const float HfLogProbTolerance = 5e-5f;
+    private const float GgufLogProbTolerance = 0.1f;
 
     private readonly ITestOutputHelper _output;
 
@@ -111,6 +111,7 @@ public sealed unsafe class NanbeigeParityTests
 
     private void ForcedContinuationMatches(TextGenerationPipeline pipeline, JsonElement reference, float tolerance)
     {
+        List<string> failures = [];
         foreach (JsonProperty prompt in reference.GetProperty("prompts").EnumerateObject())
         {
             int[] ids = Ids(prompt.Value.GetProperty("ids"));
@@ -132,8 +133,11 @@ public sealed unsafe class NanbeigeParityTests
                 if (score.TopTokenId == continuation[i]) topAgree++;
             }
             _output.WriteLine($"{prompt.Name}: {ids.Length} prompt tokens, {continuation.Length} forced, {clock.Elapsed.TotalSeconds:F1} s, max |dlogprob| {worst:E2}, engine top-1 = reference token on {topAgree}/{continuation.Length}");
-            Assert.True(worst <= tolerance, $"{prompt.Name}: max log-probability difference {worst:E3}");
+            // Every prompt is run and printed before the test fails, so a failing quantization shows its whole spread.
+            if (worst > tolerance) failures.Add($"{prompt.Name}: max log-probability difference {worst:E3}");
+            if (topAgree != continuation.Length) failures.Add($"{prompt.Name}: the engine's top token is the reference token on {topAgree} of {continuation.Length} forced steps");
         }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
     /// <summary>The prompt ids are given, so the pipeline needs a tokenizer only for its stop ids.</summary>

@@ -47,12 +47,20 @@ public sealed class NanbeigeConfigTests
     }
 
     [Fact]
-    public void Gguf_WithoutNumLoops_IsASingleVisit()
+    public void Gguf_OfAnArchitectureWithoutLoops_IsASingleVisit()
     {
         TransformerConfig config = GgufConfigFactory.FromGguf(Gguf("llama", null, null), Weights());
 
         Assert.Equal(1, config.LoopCount);
         Assert.False(config.SkipLoopFinalNorm);
+    }
+
+    [Fact]
+    public void Gguf_Nanbeige_WithoutNumLoops_IsRefusedByName()
+    {
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => GgufConfigFactory.FromGguf(Gguf("nanbeige", null, null), Weights()));
+
+        Assert.Contains("nanbeige.num_loops", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -517,8 +517,9 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         ThrowIfDisposed();
         int loops = _cfg.LoopCount;
         if (loops < 2) throw new InvalidOperationException("ForwardLooped needs TransformerConfig.LoopCount above 1; run a single-visit stack through ForwardEmbeds.");
-        if (_cfg.Mla is not null || _cfg.Indexer is not null || _cfg.Bidirectional || _cfg.PerLayerEmbeddingDim > 0 || _cfg.CrossAttnLayers.Count > 0)
-            throw new NotSupportedException("A looped stack runs standard causal attention only.");
+        if (_cfg.Mla is not null || _cfg.Indexer is not null || _cfg.Bidirectional || _cfg.PerLayerEmbeddingDim > 0 || _cfg.CrossAttnLayers.Count > 0
+            || _cfg.AbsolutePositionEmbeddings || _cfg.EmbeddingLayerNorm)
+            throw new NotSupportedException("A looped stack runs standard causal attention over plain token embeddings only (no absolute position embeddings, no embedding norm).");
         int layers = _layers.Length;
         if (cache.NumLayers < layers * loops)
             throw new ArgumentException($"A {loops}-visit stack of {layers} layers needs a cache of {layers * loops} layers; it has {cache.NumLayers}.", nameof(cache));

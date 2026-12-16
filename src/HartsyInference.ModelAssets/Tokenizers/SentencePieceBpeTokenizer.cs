@@ -270,7 +270,7 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     /// <inheritdoc/>
     public int? SpecialId(string token) => _addedByContent.TryGetValue(token, out AddedToken? added) && added.Special ? added.Id : null;
 
-    /// <summary>The id of any added token (special or not) by its literal, or null.</summary>
+    /// <inheritdoc/>
     public int? AddedTokenId(string literal) => _addedByContent.TryGetValue(literal, out AddedToken? added) ? added.Id : null;
 
     /// <inheritdoc/>

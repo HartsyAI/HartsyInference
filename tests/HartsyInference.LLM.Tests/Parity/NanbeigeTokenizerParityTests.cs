@@ -1,5 +1,7 @@
 using System.Text.Json;
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.Generation;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Tests.Parity;
@@ -39,6 +41,29 @@ public sealed class NanbeigeTokenizerParityTests
             int[] actual = [Bos, .. tokenizer.Encode(PlainPrompts[i], addSpecial: true)];
             Assert.Equal(Expected(prompts, $"plain{i}"), actual);
         }
+    }
+
+    /// <summary>The tokenizer and chat template the GGUF carries (read from its header; the same in every quantization) give the ids transformers' tokenizer gives for the checkpoint.
+    /// NANBEIGE_GGUF is any of the files.</summary>
+    [RealWeightsFact("NANBEIGE_GGUF")]
+    [Trait("Category", "Integration")]
+    public void TheGgufTokenizerAndTemplate_GiveTheIdsOfTheCheckpointsOwnTokenizer()
+    {
+        using GgufLoader header = new();
+        header.Load(Environment.GetEnvironmentVariable("NANBEIGE_GGUF")!);
+        ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(header.Metadata);
+        using JsonDocument reference = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Nanbeige", "nanbeige_reference.json")));
+        JsonElement prompts = reference.RootElement.GetProperty("prompts");
+        for (int i = 0; i < PlainPrompts.Length; i++)
+        {
+            int[] actual = [Bos, .. tokenizer.Encode(PlainPrompts[i], addSpecial: true)];
+            Assert.Equal(Expected(prompts, $"plain{i}"), actual);
+        }
+
+        string template = header.Metadata.GetString("tokenizer.chat_template") ?? throw new InvalidDataException("The GGUF has no chat template.");
+        int[] chat = new JinjaChatTemplate(template, prependBos: true, hfWhitespace: true)
+            .Encode(tokenizer, [new ChatMessage("user", "What is 17 times 23? Answer briefly.")], addGenerationPrompt: true);
+        Assert.Equal(Expected(prompts, "chat0"), chat);
     }
 
     [RealWeightsFact(ModelVar)]
