@@ -25,6 +25,9 @@ internal sealed record HaruConfig
 
     public required Qwen35HfConfig Lm { get; init; }
 
+    /// <summary>True when the config names a trained router selection bias (<c>router_bias</c>), which the trunk's experts must then be picked on.</summary>
+    public bool HasRouterBias { get; init; }
+
     public required VibeVoiceTokenizerConfig Codec { get; init; }
 
     public required HaruHeadConfig Head { get; init; }
@@ -55,6 +58,7 @@ internal sealed record HaruConfig
             EopTokenId = root.GetProperty("eop_token_id").GetInt32(),
             EosTokenId = lm.TryGetProperty("eos_token_id", out JsonElement eos) && eos.ValueKind == JsonValueKind.Number ? eos.GetInt32() : null,
             Lm = Qwen35HfConfig.FromTextConfig(lm),
+            HasRouterBias = root.TryGetProperty("router_bias", out JsonElement routerBias) && routerBias.ValueKind == JsonValueKind.Object,
             Codec = HaruCodec.ConfigFrom(root.GetProperty("codec")),
             Head = HaruHeadConfig.FromJson(root.GetProperty("head")),
         };

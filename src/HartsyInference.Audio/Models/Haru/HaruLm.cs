@@ -43,10 +43,30 @@ internal sealed unsafe class HaruLm : IDisposable
                 throw new InvalidDataException(
                     $"The trunk is {trunk.DModel} wide over {trunk.VocabSize} tokens; the config says {config.Lm.HiddenSize} over {config.Lm.VocabSize}.");
             }
+            if (trunk.NumLayers != config.Lm.NumLayers)
+            {
+                throw new InvalidDataException($"The trunk has {trunk.NumLayers} layers; the config says {config.Lm.NumLayers}.");
+            }
+            if (trunk.RoutesWithSelectionBias != config.HasRouterBias)
+            {
+                throw new InvalidDataException(config.HasRouterBias
+                    ? "The config names a router selection bias, but the trunk's experts are picked without one (a stock GGUF lacks the bias tensors)."
+                    : "The trunk's experts are picked on a selection bias the config does not name.");
+            }
+            if (trunk.HasUntiedHead == config.Lm.TieWordEmbeddings)
+            {
+                throw new InvalidDataException(config.Lm.TieWordEmbeddings
+                    ? "The config ties the output head to the embedding, but the trunk has its own head."
+                    : "The config has an untied output head, but the trunk has none.");
+            }
             _latentBias = Scalar(weights, "latent_bias");
             _latentScale = Scalar(weights, "latent_scale");
             // The PAD/EOP logits come from the output head the text logits use: the embedding table when it is tied, else its own matrix.
             _headTable = trunk.HeadTable;
+            if (_headTable.DType.IsQuantized)
+            {
+                throw new NotSupportedException($"The output head is {_headTable.DType.Name}; the PAD/EOP logits read its rows as F32, F16 or BF16.");
+            }
             _modelAudio = new HaruAudioProjector(weights, "model_audio_proj", config.LatentDim, config.Lm.HiddenSize);
             _userAudio = new HaruAudioProjector(weights, "user_audio_proj", config.LatentDim, config.Lm.HiddenSize);
         }

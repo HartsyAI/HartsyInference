@@ -90,7 +90,7 @@ public sealed class HaruPipeline : IDisposable
     /// projectors and codec from <paramref name="speechFiles"/> (the audio file and <c>codec.safetensors</c>). The trunk keeps the GGUF's
     /// quantization; <paramref name="dequantizeToF32"/> expands it for a backend that cannot multiply by quantized weights, which is the
     /// only way the per-expert output scales of the NVFP4 experts are applied so far.</summary>
-    public static HaruPipeline LoadGguf(IBackend backend, string configPath, string tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
+    internal static HaruPipeline LoadGguf(IBackend backend, string configPath, string tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
         int capacity = DefaultCapacity, bool dequantizeToF32 = false)
     {
         ArgumentNullException.ThrowIfNull(backend);

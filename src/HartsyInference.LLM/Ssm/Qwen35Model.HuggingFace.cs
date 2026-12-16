@@ -189,7 +189,7 @@ public sealed unsafe partial class Qwen35Model
                 }
             }
         }
-        // Haru's trained router bias: stored beside the router (HaruModel's own key) or as the released checkpoints name it, on the MLP.
+        // A trained router selection bias: stored beside the router, or on the MLP under the name some releases use.
         bool selectionBias = false;
         foreach (string biasKey in new[] { $"{mlp}.gate.expert_bias", $"{mlp}.expert_bias" })
         {

@@ -361,7 +361,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     {
         string b = $"blk.{li}";
         Dictionary<string, Tensor> lw = new(StringComparer.Ordinal) { [$"{b}.mlp.gate.weight"] = w[$"{b}.ffn_gate_inp.weight"] };
-        // A trained per-expert bias (Haru's llama.cpp patch writes it as exp_probs_b) steers which experts are picked, never their weights.
+        // A trained per-expert bias (a llama.cpp router patch writes it as exp_probs_b) steers which experts are picked, never their weights.
         if (w.TryGetValue($"{b}.exp_probs_b.bias", out Tensor? selectionBias))
             lw[$"{b}.mlp.gate.e_score_correction_bias"] = selectionBias;
         SplitExpertsInto(lw, w, $"{b}.ffn_gate_exps.weight", $"{b}.mlp.experts.{{0}}.gate_proj.weight", e, inter, hidden);
@@ -380,34 +380,14 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return lw;
     }
 
-    /// <summary>Applies the per-expert output scales an NVFP4 GGUF ships beside its stacked experts (<c>ffn_{gate,up,down}_exps.scale</c>, one F32 per
-    /// expert, multiplying that projection's product as llama.cpp does) by folding them into the F32 expansion of the stack. The expansion is a
-    /// copy this load owns. A file whose scales are all 1 needs nothing; one with other scales needs the expansion, because the quantized expert
-    /// matmuls do not carry a scale yet. The <c>.input_scale</c> tensors are not read: llama.cpp loads them and never uses them.</summary>
-    private static void FoldExpertOutputScales(Dictionary<string, Tensor> w, int layers, int experts, List<Tensor> expanded)
-    {
-        string[] projections = ["gate", "up", "down"];
-        for (int layer = 0; layer < layers; layer++)
-        {
-            foreach (string proj in projections)
-            {
-                string stackKey = $"blk.{layer}.ffn_{proj}_exps.weight", scaleKey = $"blk.{layer}.ffn_{proj}_exps.scale";
-                if (!w.TryGetValue(scaleKey, out Tensor? scale) || !w.TryGetValue(stackKey, out Tensor? stack)) continue;
-                if (scale.DType != DType.F32 || scale.ElementCount != experts)
-                    throw new InvalidDataException($"'{scaleKey}' must hold {experts} F32 values, it is {scale.DType.Name} {scale.Shape}.");
-                ReadOnlySpan<float> values = scale.AsReadOnlySpan<float>();
-                if (values.IndexOfAnyExcept(1f) < 0) continue;
-                bool owned = false;
-                foreach (Tensor t in expanded) owned |= ReferenceEquals(t, stack);
-                if (!owned || stack.DType != DType.F32)
-                    throw new NotSupportedException($"'{stackKey}' has per-expert output scales other than 1, which only the F32 expansion applies (load with dequantizeToF32).");
-                StackedExperts.ScaleExperts(stack, values, experts);
-            }
-        }
-    }
-
     /// <summary>The output head matrix <c>[vocab, DModel]</c>: <c>output.weight</c> when the file has an untied head, else the token embedding.</summary>
     public Tensor HeadTable => HeadWeight;
+
+    /// <summary>True when the output head is its own matrix (<c>output.weight</c>) rather than the token embedding.</summary>
+    public bool HasUntiedHead => !_headless && Has("output.weight");
+
+    /// <summary>True when every routed layer picks its experts on a trained selection bias (and not on the router scores alone).</summary>
+    public bool RoutesWithSelectionBias => _moe.Length > 0 && _moe.All(static ff => ff is not null && ff.HasSelectionBias);
 
     /// <summary>Splits one stacked GGUF expert tensor into per-expert views (<see cref="StackedExperts.Split"/>); the stacked source stays in <paramref name="w"/>.</summary>
     private static void SplitExpertsInto(Dictionary<string, Tensor> dst, IReadOnlyDictionary<string, Tensor> w,
@@ -429,6 +409,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(ggufPath);
         // The F32 copies made by the expansion are owned by the model (disposed with it), and freed here if the load fails.
         List<Tensor> expanded = [];
+        List<Tensor> converted = [];
         try
         {
             Dictionary<string, Tensor> w = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
@@ -442,6 +423,9 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                     w[key] = f32;
                 }
             }
+            // Per-tensor output scales of an NVFP4 file (llama.cpp 66a3b01b writes one beside every weight it repacks, and multiplies that
+            // weight's product by it) fold into the F32 expansion, or are refused when the weight stays packed.
+            GgufOutputScales.Fold(w, expanded);
             // Host-consumed / non-Linear tensors must be F32:
             //  - every rank-1 tensor (norm weights, ssm_a, ssm_dt.bias — RmsNorm and the host SSM
             //    math read them as float*),
@@ -472,7 +456,9 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             Tensor embQ = w["token_embd.weight"];
             bool gatherQuantizedRows = embQ.DType.IsQuantized
                 && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
-            if (!gatherQuantizedRows)
+            // An F16 or BF16 table is read row by row as it is, as on the Hugging Face route: no F32 copy (2.8 GiB for a 248 K-token, 3072-wide table).
+            bool gatherStoredRows = embQ.DType == DType.F16 || embQ.DType == DType.BF16;
+            if (!gatherQuantizedRows && !gatherStoredRows)
             {
                 Tensor embF32 = embQ.DType == DType.F32 ? embQ
                     : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
@@ -521,8 +507,11 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 if (expertFfn == 0 && w.TryGetValue("blk.0.ffn_up_exps.weight", out Tensor? ux0) && ux0.Shape.Rank == 3)
                     expertFfn = (int)ux0.Shape[1];
                 // The router bias is per file, not per arch: a plain Qwen3.5-MoE has none and routes on the softmax probabilities.
-                bool selectionBias = w.ContainsKey("blk.0.exp_probs_b.bias");
-                FoldExpertOutputScales(w, layers, expertCount, expanded);
+                int biasedLayers = 0;
+                for (int li = 0; li < layers; li++) if (w.ContainsKey($"blk.{li}.exp_probs_b.bias")) biasedLayers++;
+                if (biasedLayers != 0 && biasedLayers != layers)
+                    throw new InvalidDataException($"{biasedLayers} of {layers} layers carry a router selection bias (exp_probs_b); it must be all of them or none.");
+                bool selectionBias = biasedLayers == layers;
                 MoeConfig moeCfg = new MoeConfig
                 {
                     NumExperts = expertCount,
@@ -549,7 +538,6 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             // Plain qwen35 files load exactly as before: no RoPE scaling is applied to them.
             SenseNovaLoopConfig? loop = null;
             Dictionary<int, MhcRouterWeights>? routers = null;
-            List<Tensor> converted = [];
             RopeScaling ropeScaling = RopeScaling.None;
             bool[]? slotRecr = recrOverride;
             if (arch == SenseNovaLoopArchitecture)
@@ -585,7 +573,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             model.ContextLimit = (int)Math.Min(int.MaxValue / 2, m.GetUInt32($"{arch}.context_length", uint.MaxValue));
             return model;
         }
-        catch { foreach (Tensor t in expanded) t.Dispose(); handle.Dispose(); throw; }
+        catch { foreach (Tensor t in expanded) t.Dispose(); foreach (Tensor t in converted) t.Dispose(); handle.Dispose(); throw; }
     }
 
     private Tensor W(string key) => _w[key];

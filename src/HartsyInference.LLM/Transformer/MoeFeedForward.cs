@@ -139,6 +139,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Where this block's routed experts run: the offload attached to it, or null when every expert runs on the device.</summary>
     public MoeExpertOffload? Offload => _offload;
 
+    /// <summary>True when the router carries a trained expert selection bias.</summary>
+    public bool HasSelectionBias => _correctionBias is not null;
+
     /// <summary>Routed experts in this block.</summary>
     public int NumExperts => _moe.NumExperts;
 

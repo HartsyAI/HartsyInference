@@ -93,18 +93,3 @@ def write(path: Path, metadata: dict, tensors: list[Tensor]) -> None:
         for t in tensors:
             f.write(t.data)
             f.write(b"\0" * _pad(len(t.data)))
-
-
-def write_split(directory: Path, stem: str, metadata: dict, tensors: list[Tensor], parts: int) -> list[Path]:
-    """`<stem>-00001-of-0000N.gguf` ...: the tensors in order over `parts` shards, `split.*` keys in each, metadata in the first."""
-    per = -(-len(tensors) // parts)
-    paths = []
-    for i in range(parts):
-        share = tensors[i * per : (i + 1) * per]
-        meta = dict(metadata) if i == 0 else {"general.architecture": metadata["general.architecture"]}
-        meta.update({"split.no": i, "split.count": parts, "split.tensors.count": len(tensors)})
-        # split.no / split.count are uint16 in llama.cpp; the reader accepts any unsigned width.
-        path = directory / f"{stem}-{i + 1:05d}-of-{parts:05d}.gguf"
-        write(path, meta, share)
-        paths.append(path)
-    return paths

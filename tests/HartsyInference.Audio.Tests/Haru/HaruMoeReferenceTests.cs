@@ -71,11 +71,43 @@ public sealed class HaruMoeReferenceTests(ITestOutputHelper output)
         {
             tensors.Remove(key);
         }
-        HaruConfig config = Config();
+        HaruConfig config = Config() with { HasRouterBias = false };
         using HaruLm lm = new(config, tensors, capacity: 64);
         using CpuBackend backend = new();
         (float hidden, _, _) = HaruReferenceModel.CompareLanguageModel(lm, config, backend, Fixture("haru_moe_tiny_expected.safetensors"));
         output.WriteLine($"without the bias: hidden states {hidden:E3}");
         Assert.True(hidden > 1e-2f, $"a model that ignores the router bias must differ from the reference; relative error was {hidden:E3}");
+    }
+
+    [Fact]
+    public void TrunkAndConfig_MustAgreeOnTheRouterBias_TheLayerCountAndTheHead()
+    {
+        HaruConfig config = Config(experts: "8");
+        // A trunk that picks its experts on the bias against a config that does not name one (and the reverse is refused by the load itself).
+        using (SafeTensorsLoader weights = new())
+        {
+            weights.Load(Fixture("haru_moe_tiny.safetensors"));
+            Assert.Throws<InvalidDataException>(() => new HaruLm(config with { HasRouterBias = false }, weights.GetAllTensors(), capacity: 64));
+        }
+        // A GGUF trunk of four layers against a config of three.
+        using (HaruGgufCheckpoint checkpoint = Open())
+        {
+            HaruConfig shorter = config with { Lm = config.Lm with { NumLayers = config.Lm.NumLayers - 1 } };
+            Assert.Throws<InvalidDataException>(() => new HaruLm(shorter, checkpoint.Speech, checkpoint.TakeTrunk(), capacity: 64));
+        }
+        // A GGUF trunk with its own head against a config that ties the head to the embedding.
+        using (HaruGgufCheckpoint checkpoint = Open())
+        {
+            HaruConfig tied = config with { Lm = config.Lm with { TieWordEmbeddings = true } };
+            Assert.Throws<InvalidDataException>(() => new HaruLm(tied, checkpoint.Speech, checkpoint.TakeTrunk(), capacity: 64));
+        }
+        // The same trunk against the config that describes it loads.
+        using (HaruGgufCheckpoint checkpoint = Open())
+        {
+            using HaruLm lm = new(config, checkpoint.Speech, checkpoint.TakeTrunk(), capacity: 64);
+        }
+
+        static HaruGgufCheckpoint Open() =>
+            HaruGgufCheckpoint.Open(Fixture("haru_moe_tiny.gguf"), [Fixture("haru_moe_tiny_audio.safetensors")], capacity: 64, dequantizeToF32: true);
     }
 }
