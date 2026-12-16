@@ -54,7 +54,7 @@ public sealed class AceFlashPipelineTests : IDisposable
         {
             if (stages.LastOrDefault() != stage) stages.Add(stage);
         });
-        Assert.Equal(["music tokens", "flow", "decoder"], stages);
+        Assert.Equal(["tokens", "flow", "decode"], stages);
         // The language model, both text encoders, the flow stage and the decoder: each alone, and nothing after the last.
         Assert.Equal((5, 1), (_device.Placements, _device.MostStagesAtOnce));
         Assert.Empty(_device.Placed);
@@ -65,13 +65,13 @@ public sealed class AceFlashPipelineTests : IDisposable
 
     /// <summary>The same request gives the same samples after another song, after a cancel in any stage and after a failure.</summary>
     [Theory]
-    [InlineData("music tokens")]
+    [InlineData("tokens")]
     [InlineData("flow")]
-    [InlineData("decoder")]
+    [InlineData("decode")]
     public void ACancel_FreesTheStageAndLeavesThePipelineUsable(string at)
     {
         // The decoder looks for a cancel before each chunk of 128 frames, so it needs a second one.
-        if (at == "decoder") _writer.Frames = 2 * Frames;
+        if (at == "decode") _writer.Frames = 2 * Frames;
         AceFlashResult first = _pipeline.Generate(_backend, Request);
         using CancellationTokenSource stop = new();
         Assert.ThrowsAny<OperationCanceledException>(() => _pipeline.Generate(_backend, Request, (stage, _, _) =>
