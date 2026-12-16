@@ -413,6 +413,13 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeFused =
         Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops. Under expert offload the fused stage also needs numerics.moeIndexed.");
 
+    /// <summary>Loads a Qwen4 GGUF's Gated DeltaNet output projection as its Q8_0 blocks and runs it on a GEMV that keeps the F32 input.</summary>
+    public static readonly Knob<bool> Qwen4SsmOutQ8 =
+        Bool("numerics.qwen4SsmOutQ8", true, KnobScope.Construction, KnobDomain.Numerics,
+            "Loads a Qwen4 GGUF's Gated DeltaNet output projection (ssm_out) with its Q8_0 blocks moved to grouped order and runs it on a " +
+            "Q8_0 GEMV that reads the F32 input (IBackend.LinearF32Input); =0 widens it to F16 for the permutation as before, which reads " +
+            "twice the bytes per token.");
+
     /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
     public static readonly Knob<bool> Qwen4StepGraph =
         Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics,

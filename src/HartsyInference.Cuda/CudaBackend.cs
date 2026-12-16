@@ -2089,6 +2089,23 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
+    /// <inheritdoc />
+    /// <remarks>The dp4a route is off for the call, so a Q8_0 decode GEMV takes mul_mat_vec_q8_0_f32 (the weight decoded in the kernel,
+    /// the F32 input read as it is).</remarks>
+    public void LinearF32Input(Tensor output, Tensor input, Tensor weight)
+    {
+        bool dp4a = EnableDp4aGemv;
+        EnableDp4aGemv = false;
+        try
+        {
+            Linear(output, input, weight, null);
+        }
+        finally
+        {
+            EnableDp4aGemv = dp4a;
+        }
+    }
+
     /// <summary>Linear layer via cuBLAS GemmEx with transpose: output = input × weight^T + bias.</summary>
     /// <remarks>Supports mixed F32/F16/F8 dtypes. For a quantized weight the dequantized F16 cast is cached per
     /// preloaded weight (fast, but the cast occupies F16-sized VRAM).</remarks>
