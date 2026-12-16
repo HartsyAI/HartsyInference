@@ -12,8 +12,10 @@ namespace HartsyInference.LLM.Tests.Dexter1;
 [Trait("Category", "GpuIntegration")]
 public sealed class DexterHeadsDeviceParityTests(ITestOutputHelper output)
 {
-    private const float ScoreBound = 2e-3f;
-    private const float PointerBound = 5e-3f;
+    // Measured on the 3060, 2026-12-16: CUDA 6.0e-7 (scores), 8.7e-11 (status), 2.4e-7 (gesture), 6.0e-8 (pointer); Vulkan 2.4e-7, 8.7e-11,
+    // 2.4e-7, 6.0e-8. The bound is 17 times the worst of them.
+    private const float ScoreBound = 1e-5f;
+    private const float PointerBound = 1e-5f;
 
     [CudaFact]
     public void Cuda_HeadsMatchUpstream() => Check(() => new CudaBackend(0, CudaPtxDirectory.Resolve()), "CUDA");
