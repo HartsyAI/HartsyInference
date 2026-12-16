@@ -84,7 +84,7 @@ public sealed class CudaGraph : IDisposable
         {
             DumpNodeHistogram(graph);
             DestroyExec();
-            CudaDriverApi.cuGraphInstantiate(out _graphExec, graph, _instantiateFlags).ThrowOnError();
+            CudaMemory.ThrowOnGraphError(CudaDriverApi.cuGraphInstantiate(out _graphExec, graph, _instantiateFlags), "graph instantiate");
         }
         catch (Exception primary)
         {
@@ -143,7 +143,7 @@ public sealed class CudaGraph : IDisposable
                 Logs.Info($"[CudaGraph] DOT dump rc={dotRc} → {dotPath}");
             }
             DestroyExec();
-            CudaDriverApi.cuGraphInstantiate(out _graphExec, graph, _instantiateFlags).ThrowOnError();
+            CudaMemory.ThrowOnGraphError(CudaDriverApi.cuGraphInstantiate(out _graphExec, graph, _instantiateFlags), "graph instantiate");
         }
         catch (Exception primary)
         {
@@ -196,7 +196,7 @@ public sealed class CudaGraph : IDisposable
         ThrowIfDisposed();
         if (_graphExec == 0)
             throw new InvalidOperationException("CudaGraph.Launch called before Capture. Capture a graph first.");
-        CudaDriverApi.cuGraphLaunch(_graphExec, _stream).ThrowOnError();
+        CudaMemory.ThrowOnGraphError(CudaDriverApi.cuGraphLaunch(_graphExec, _stream), "graph launch");
     }
 
     private void DestroyExec(bool throwOnError = true)
