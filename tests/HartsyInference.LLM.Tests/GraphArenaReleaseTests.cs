@@ -70,6 +70,38 @@ public sealed class GraphArenaReleaseTests
         Assert.Equal(other, Assert.Single(state.LiveArenas).basePtr);
     }
 
+    // A weight cast first cached while a capture ran was carved from the arena. Once the arena goes, the cache must not keep it: a later
+    // arena (or any pool buffer) at the same address would otherwise be read through the stale cast, or freed by its release.
+    [Fact]
+    public void AWeightCastCarvedFromTheArena_GoesWithIt_AndALaterBufferAtItsAddressIsNotTakenForIt()
+    {
+        GpuTransferHelper.State state = new();
+        const ulong arena = 0x100000;
+        Tensor weight = new(new TensorShape(16, 16), DType.Q8_0), kept = new(new TensorShape(16, 16), DType.Q8_0);
+        Activate(state, arena);
+        ulong cast = GpuTransferHelper.AllocateDeviceFor(state, 512);
+        state.ArenaActive = false;
+        state.WeightCastCache[weight] = new() { [DType.F16] = (cast, 512) };
+        state.WeightCastCache[kept] = new() { [DType.F16] = (0x900000, 512) };
+        state.CachedPointers.Add(cast);
+        state.CachedPointers.Add(0x900000);
+
+        Assert.True(GpuTransferHelper.ForgetGraphArena(state, arena));
+
+        Assert.False(state.WeightCastCache.ContainsKey(weight));
+        Assert.DoesNotContain(cast, state.CachedPointers);
+        Assert.True(state.WeightCastCache.ContainsKey(kept));
+        Assert.Contains(0x900000UL, state.CachedPointers);
+
+        // The pool hands the block back: a new arena at the same base owns the address now, and only it.
+        Activate(state, arena);
+        Assert.Equal(cast, GpuTransferHelper.AllocateDeviceFor(state, 512));
+        state.ArenaActive = false;
+        Assert.DoesNotContain(state.WeightCastCache.Values, static byType => byType.Values.Any(static c => c.Buffer == 0x100000));
+        Assert.True(GpuTransferHelper.ForgetGraphArena(state, arena));
+        Assert.Empty(state.ArenaBuffers);
+    }
+
     private static void Activate(GpuTransferHelper.State state, ulong arena)
     {
         state.LiveArenas.Add((arena, Capacity));

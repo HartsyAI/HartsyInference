@@ -9221,7 +9221,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             // Nothing can launch a disposed graph, even one whose dispose failed part way, so its leases and arena go.
             ReleaseGraphLeases(graph);
-            GpuTransferHelper.FreeGraphArena(graph.ArenaBase);
+            // Taken first: a block the pool hands back keeps its base, so a second dispose must not reach another graph's arena.
+            ulong arena = graph.ArenaBase;
+            graph.ArenaBase = 0;
+            GpuTransferHelper.FreeGraphArena(arena);
         }
     }
 

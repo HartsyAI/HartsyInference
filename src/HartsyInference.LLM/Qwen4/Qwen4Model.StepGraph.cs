@@ -520,10 +520,12 @@ public sealed partial class Qwen4Model
     /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>
     private void ReleaseStepGraphs()
     {
-        foreach (StepSegment segment in _segments.Values) segment.Dispose();
+        // Taken out of the map first, so a dispose that throws leaves no segment behind to be disposed again.
+        StepSegment[] segments = [.. _segments.Values];
         _segments.Clear();
         _warmSegments.Clear();
         _segmentState = null;
+        foreach (StepSegment segment in segments) segment.Dispose();
     }
 
     /// <summary>Drops the captured segments when they were captured against <paramref name="st"/>, which its owner is giving up: their graphs
@@ -578,11 +580,19 @@ public sealed partial class Qwen4Model
         public void Dispose()
         {
             // The output lives in the graph's arena: given up first, the arena's release has nothing of it to read back.
-            Output?.Dispose();
+            Tensor? output = Output;
+            object? graph = Graph;
             Output = null;
-            if (Graph is not null) backend.DisposeGraph(Graph);
             Graph = null;
-            Input.Dispose();
+            output?.Dispose();
+            try
+            {
+                if (graph is not null) backend.DisposeGraph(graph);
+            }
+            finally
+            {
+                Input.Dispose();
+            }
         }
     }
 }

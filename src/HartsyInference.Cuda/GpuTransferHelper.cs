@@ -1272,9 +1272,9 @@ internal static unsafe class GpuTransferHelper
             CudaMemory.Free(basePtr);
             return;
         }
-        CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
         CudaMemory.FreeAsync(basePtr, s.StreamHandle, s);
-        CudaDriverApi.cuStreamSynchronize(s.StreamHandle);
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
     }
 
     /// <summary>The host side of an arena's release: every activation bound inside it is read back to the host and unbound, every Q8_1 sidecar
@@ -1311,9 +1311,42 @@ internal static unsafe class GpuTransferHelper
         }
         if (sidecars is not null)
             foreach (Tensor tensor in sidecars) RemoveSidecar(s, tensor);
+        ForgetWeightsInRange(s, basePtr, end);
         s.LiveArenas.RemoveAt(index);
         s.ArenaBuffers.RemoveWhere(p => p >= basePtr && p < end);
         return true;
+    }
+
+    /// <summary>Drops every cached weight cast (and, defensively, every resident weight) whose buffer lies in <c>[start, end)</c>, with its
+    /// cached-buffer record, without a free: a cast first cached while a capture ran was carved from the arena, which goes as a whole. The
+    /// next use casts again.</summary>
+    private static void ForgetWeightsInRange(State s, ulong start, ulong end)
+    {
+        List<(Tensor Weight, DType Type)>? casts = null;
+        foreach (KeyValuePair<Tensor, Dictionary<DType, (ulong Buffer, long Bytes)>> entry in s.WeightCastCache)
+            foreach (KeyValuePair<DType, (ulong Buffer, long Bytes)> cast in entry.Value)
+                if (cast.Value.Buffer >= start && cast.Value.Buffer < end)
+                    (casts ??= []).Add((entry.Key, cast.Key));
+        if (casts is not null)
+        {
+            foreach ((Tensor weight, DType type) in casts)
+            {
+                Dictionary<DType, (ulong Buffer, long Bytes)> byType = s.WeightCastCache[weight];
+                s.CachedPointers.Remove(byType[type].Buffer);
+                byType.Remove(type);
+                if (byType.Count == 0) s.WeightCastCache.Remove(weight);
+            }
+        }
+        List<Tensor>? weights = null;
+        foreach (KeyValuePair<Tensor, ulong> entry in s.WeightCache)
+            if (entry.Value >= start && entry.Value < end)
+                (weights ??= []).Add(entry.Key);
+        if (weights is null) return;
+        foreach (Tensor weight in weights)
+        {
+            s.CachedPointers.Remove(s.WeightCache[weight]);
+            s.WeightCache.Remove(weight);
+        }
     }
 
     /// <summary>Frees a GPU buffer asynchronously on the compute stream. Skips cached pointers (weight + activation) and arena pointers.</summary>
