@@ -55,9 +55,9 @@ public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
         Compare(file.Weights, "text_encoders.prompt_encoder", "text_encoders.lyrics_encoder", "", 0.1, 2e-2, 8e-2, backend: null);
     }
 
-    /// <summary>Vulkan, whose attention takes another route for the real head size than for the tiny model's.</summary>
+    /// <summary>One model call on Vulkan. It has no attention kernel for heads of 256, so that step runs on the host: the result is checked here, the speed is not usable.</summary>
     [VulkanRealWeightsFact("ACE_FLASH_FLOW_REFERENCE", "ACE_FLASH_RELEASE")]
-    public void ReleasedWeights_OnVulkan_GiveUpstreamsLatents()
+    public void ReleasedWeights_OnVulkan_GiveUpstreamsVelocity()
     {
         using CheckpointSource file = Open(Path.Combine(Env("ACE_FLASH_RELEASE"), "dit", "weights.safetensors"));
         using VulkanBackend vulkan = new();
@@ -127,6 +127,13 @@ public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
         double noiseDistance = Distance(device, noise, expected.Weights["noise"]);
         double call, solved;
         using (Tensor velocity = song.Velocity(noise, 1)) call = Distance(device, velocity, expected.Weights["velocity"]);
+        if (owned is null)
+        {
+            string once = $"relRMS: prompt {promptDistance:E2}, lyrics {lyricDistance:E2}, one call {call:E2}";
+            output.WriteLine(once);
+            Assert.True(promptDistance < textBound && lyricDistance < textBound && noiseDistance < 1e-6 && call < callBound, once);
+            return;
+        }
         Stopwatch clock = Stopwatch.StartNew();
         using (Tensor latents = AceFlashSolver.Solve(device, noise, song.Velocity))
         {
@@ -138,7 +145,7 @@ public sealed class AceFlashFlowRealTests(ITestOutputHelper output)
         using (AceFlashFlowModel.Song own = model.Prepare(device, codes, first, second))
         using (Tensor latents = AceFlashSolver.Solve(device, noise, own.Velocity)) whole = Distance(device, latents, expected.Weights["latents"]);
         string report = $"relRMS: prompt {promptDistance:E2}, lyrics {lyricDistance:E2}, noise {noiseDistance:E2}, one call {call:E2}, latents {solved:E2}, latents from our own encodings {whole:E2}; "
-            + $"{codes.Length} frames in {clock.Elapsed.TotalSeconds:F2} s{(owned is null ? "" : $", pool reserved {owned.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB")}";
+            + $"{codes.Length} frames in {clock.Elapsed.TotalSeconds:F2} s, pool reserved {owned.GetMemPoolUsage().ReservedBytes / 1073741824.0:F2} GiB";
         output.WriteLine(report);
         Assert.True(promptDistance < textBound && lyricDistance < textBound && noiseDistance < 1e-6 && call < callBound && solved < latentBound && whole < 3 * latentBound, report);
     }

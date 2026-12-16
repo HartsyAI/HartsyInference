@@ -48,7 +48,9 @@ such cap.
 Images cover text-to-image, editing and inpainting across the families in
 [image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`
 runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistilled build; both are under the FLUX Non-Commercial
-License and must not be hosted commercially.
+License and must not be hosted commercially. `-m flux3` runs FLUX.3 Klein (FLUX Kommunity License: non-commercial, with limited
+commercial use of the outputs) and edits with up to ten `--reference-image` files; `--prompt-upsampler default` first turns a short
+prompt into the full caption the model expects (`hartsy pull flux3-klein-upsampler`, 18.8 GB).
 `-m ideogram4.6-dev` runs Ideogram 4.6 for text-to-image, and for editing with `--reference-image photo.png`. Its weights are gated and
 non-commercial, and serving the model to others needs an agreement with Ideogram.
 

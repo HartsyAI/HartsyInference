@@ -1,6 +1,7 @@
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Features;
@@ -29,10 +30,14 @@ public static class PromptUpsamplingStage
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         if (recipe.PromptUpsamplerRepo is not { } repo)
             throw new NotSupportedException($"'{recipe.Name}' has no prompt upsampler.");
-        string folder = string.Equals(name.Trim(), DefaultName, StringComparison.OrdinalIgnoreCase)
+        bool own = string.Equals(name.Trim(), DefaultName, StringComparison.OrdinalIgnoreCase);
+        string folder = own
             ? Path.Combine(RepoPaths.ModelsRoot(), "LLM", repo[(repo.LastIndexOf('/') + 1)..]) : Path.GetFullPath(name.Trim());
-        return Directory.Exists(folder) ? folder : throw new DirectoryNotFoundException(
-            $"The prompt upsampler folder '{folder}' does not exist. Download the Hugging Face repository '{repo}' into it.");
+        if (Directory.Exists(folder))
+            return folder;
+        string pull = own && ModelCatalog.All.FirstOrDefault(entry => entry.HuggingFaceRepo == repo) is { } listed
+            ? $"Run 'hartsy pull {listed.Id}', or download" : "Download";
+        throw new DirectoryNotFoundException($"The prompt upsampler folder '{folder}' does not exist. {pull} the Hugging Face repository '{repo}' into it.");
     }
 
     /// <summary>Throws for a request whose upsampler cannot run: another family's, a missing folder, or a prompt it would damage.</summary>
