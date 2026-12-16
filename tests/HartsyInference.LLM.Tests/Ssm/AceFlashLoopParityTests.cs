@@ -37,6 +37,7 @@ public sealed class AceFlashLoopParityTests
         Assert.False(model.GraphDecodeReady);
         model.ForwardLastLogits(backend, new int[positions]);
         Assert.Throws<InvalidOperationException>(() => model.ForwardLastLogits(backend, [1]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Build(2, positions + 1));
     }
 
     [Fact]

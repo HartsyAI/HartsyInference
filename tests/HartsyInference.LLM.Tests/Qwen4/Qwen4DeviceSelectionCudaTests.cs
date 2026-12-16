@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Tests.Parity;
@@ -133,7 +134,7 @@ public sealed class Qwen4DeviceSelectionCudaTests
             cfg.IndexerCompressRatio, cfg.IndexerHeadDim);
         DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
         if (usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - usage.PoolUsedBytes) >= need) return;   // a card this large holds it
-        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => model.PlanSequenceContext(longest, 0));
+        HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => model.PlanSequenceContext(longest, 0));
         Assert.Contains("MB more on", ex.Message);
         Assert.Contains("The model was placed for 1,024 tokens", ex.Message);
     }

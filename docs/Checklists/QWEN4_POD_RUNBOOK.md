@@ -2,7 +2,7 @@
 
 This is the plan for the first end-to-end run of Qwen4-35B-A3B (`qwen4exp`, the ggml-org Q4_K_M GGUF) on a rented CUDA pod, and
 the runbook for it. `scripts/qwen4_pod_run.sh` runs every stage below; each stage writes its logs and records to one run folder,
-and `collect` summarizes them. **No pod run has been made yet.** Where the model stands today is in the Qwen4 section of
+and `collect` summarizes them. **The campaign has not run as one gated run.** Pods have since run the GPU test lanes, real-weight chat, image chat, the speed runs and llama.cpp comparisons (2026-12-09 on a pre-series engine, one prompt; 2026-12-16 on the series head, two prompts). Where the model stands today is in the Qwen4 section of
 [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md); the open device question it should help settle is the Qwen4 step-8 divergence in
 [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md).
 
@@ -27,21 +27,20 @@ and `collect` summarizes them. **No pod run has been made yet.** Where the model
 | Chat through `TextService`: thinking off and on, multi-turn with a system prompt, streamed | `chat` | Thinking off names Canberra; no empty reply; the stream ends with a result chunk equal to its pieces |
 | Layer split over two GPUs: placement `split` (the planner) and the composite key `cuda:0+cuda:1` (no planner) | `split` | Gated against the baseline logits (one GPU on 80 GB cards; on 24 GB cards the baseline is itself a split, so this checks the explicit placement and the composite key against it); the planner records `Split`; both run on two stages; the chat fact on the planned split |
 | Expert offload (one GPU, and split + offload) under a VRAM ballast | `offload` | Gated against resident logits; with only GPU 0 visible, the default placement must choose `Offload` by itself (with a free second GPU it rightly prefers a split); the split under ballast must attach expert offloads |
-| CLI `text`: catalog id, model path, thinking with low effort, system prompt, seeded sampling twice, a long prompt file, the image refusal, the split | `cli` | Each case passes (table in `cli/results.tsv`) |
-| API `/v1/chat/completions`: non-streamed, streamed, thinking, `reasoning_effort`, two requests at once, image refusal, 8k and 32k needle prompts, a 20-request soak, `/admin/memory/free` | `api` | Each check passes (`scripts/qwen4_api_check.py`); soak growth, every GPU together, at most 512 MiB; memory free gives back at least 20,000 MiB |
+| CLI `text`: catalog id, model path, thinking with low effort, system prompt, seeded sampling twice, a long prompt file, an image question, the split | `cli` | Each case passes (table in `cli/results.tsv`) |
+| API `/v1/chat/completions`: non-streamed, streamed, thinking, `reasoning_effort`, two requests at once, an image question, 8k and 32k needle prompts, a 20-request soak, `/admin/memory/free` | `api` | Each check passes (`scripts/qwen4_api_check.py`); soak growth, every GPU together, at most 512 MiB; memory free gives back at least 20,000 MiB |
 | CUDA kernels on tiny fixtures (parity, cached decode, packed Q8_0, numerics probe, the two-device split) | `gpu-lane` | No failure; no fact skipped for want of CUDA or of a second GPU |
 | TF32 off against on | `probe`, `compare` | Reported only |
 | Speed: engine prefill and decode against `llama-bench` on the same card | `probe`, `llama`, `api` | Reported only |
+| Image input: a solid grey 64x64 image with the mmproj beside the model (the catalog layout) | `cli`, `api` | The answer names the colour (grey or gray); a refusal fails the case |
 | Full-precision reference (optional) | `hf-reference` | Gated: the engine's distance to the release against llama.cpp's |
 | Q8_0 quantization (optional) | `q8` | Gated like Q4_K_M |
 
-**Not covered, because it is not built** (each is refused by name today, so the run checks the refusal where it can):
+**Not covered, because it is not built** (each is refused by name today; so is video input):
 
-- **Image input on the text route.** The vision tower is parity-checked on a tiny CPU checkpoint only; `TextService` refuses image
-  blocks for `qwen4exp`. The `cli` and `api` stages check the refusal (a clear error, not a crash).
 - **The Hugging Face safetensors route on the GPU** (`Qwen4MappedWeights` exists; `TextService` does not route it). FP8 and NVFP4
   checkpoints load only on the host reference, which refuses anything over 1 GiB.
-- **Vulkan, tool calling, MTP and speculative decoding, LoRA.**
+- **Vulkan, MTP and speculative decoding, LoRA.** (Tool calling is built and covered by the chat protocol tests; the stages here do not call tools.)
 - **Consumer cards.** The step-8 divergence was seen between an RTX 3060 and an RTX 4090; this run gives the reference that
   question lacked, but repeating the 3060/4090 comparison needs those cards (a later, separate run).
 

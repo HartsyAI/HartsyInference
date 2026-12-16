@@ -34,6 +34,10 @@ public sealed unsafe partial class Qwen35Model
         {
             throw new ArgumentException($"The loop boundary is {injection.Width} channels wide; the model has {cfg.HiddenSize}.", nameof(injection));
         }
+        if (injection is not null && maxSequenceLength > injection.Positions)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSequenceLength), maxSequenceLength, $"The loop boundary's initial state covers {injection.Positions} positions; the context cannot be longer.");
+        }
         LoopLayerPlan? plan = loop?.Layers ?? injection?.Plan;
         if (plan is not null && (cfg.IsMoe || plan.PhysicalLayers != cfg.NumLayers))
         {

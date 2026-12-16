@@ -1,5 +1,7 @@
+using System.Text.RegularExpressions;
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -8,11 +10,18 @@ namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>The language model of ACE Music V1 Flash: the Qwen3.5-2B text trunk with layers 8 to 15 run twice behind a learned boundary. It writes a song's plan and then its
 /// music tokens.</summary>
-/// <remarks>Both stages start from a fresh state and read their whole prefix, as upstream's portable runtime does. The weights stay the caller's and must outlive the model.</remarks>
-public sealed class AceFlashLanguageModel : IDisposable
+/// <remarks><para>Both stages start from a fresh state and read their whole prefix, as upstream's portable runtime does. The weights stay the caller's and must outlive the
+/// model.</para>
+/// <para>Follows github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0). The weights are licensed separately: ACE Music v1
+/// Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved. A product that uses them must show
+/// "ACE Music" linked to https://acemusic.ai, and a service whose main purpose is making music from its users' prompts needs a separate licence.</para></remarks>
+public sealed partial class AceFlashLanguageModel : IDisposable
 {
     /// <summary>The repeated block of the released checkpoint.</summary>
     private const int LoopStart = 8, LoopEnd = 16, LoopDepth = 2;
+
+    /// <summary>The trunk's layers; the repeated block is a place in a trunk of exactly this length.</summary>
+    internal const int Layers = 24;
 
     private const float OrthoEpsilon = 1e-6f;
 
@@ -45,9 +54,9 @@ public sealed class AceFlashLanguageModel : IDisposable
     {
         ArgumentNullException.ThrowIfNull(weights);
         ArgumentNullException.ThrowIfNull(loop);
+        Qwen35HfConfig config = ReadTrunk(weights, prefix);
         using MemoryStream json = new(tokenizerJson.ToArray(), writable: false);
         GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(json, eosToken: "<|endoftext|>");
-        Qwen35HfConfig config = Qwen35HfConfig.FromWeights(weights, prefix);
         AceFlashVocabulary vocabulary = ReadVocabulary(tokenizer);
         if (vocabulary.Size != config.VocabSize)
         {
@@ -116,6 +125,22 @@ public sealed class AceFlashLanguageModel : IDisposable
         return System.Text.Encoding.UTF8.GetString(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(bytes));
     }
 
+    /// <summary>The trunk's configuration, read from its tensors. A trunk of another length is refused; tensors under the prefix that the model does not use are logged.</summary>
+    internal static Qwen35HfConfig ReadTrunk(IReadOnlyDictionary<string, Tensor> weights, string prefix)
+    {
+        Qwen35HfConfig config = Qwen35HfConfig.FromWeights(weights, prefix);
+        if (config.NumLayers != Layers)
+        {
+            throw new InvalidDataException($"The ACE Music V1 Flash language model has {Layers} layers; this checkpoint has {config.NumLayers} in a row under '{prefix}'.");
+        }
+        string[] unused = UnusedTensors(weights.Keys, prefix);
+        if (unused.Length > 0) Logs.Warning($"ACE Music V1 Flash: the language model does not use {unused.Length} tensors of the checkpoint, such as '{unused[0]}'.");
+        return config;
+    }
+
+    internal static string[] UnusedTensors(IEnumerable<string> names, string prefix) =>
+        [.. names.Where(name => name.StartsWith($"{prefix}.", StringComparison.Ordinal) && !KnownTensor().IsMatch(name[(prefix.Length + 1)..]))];
+
     private static AceFlashVocabulary ReadVocabulary(GgufTokenizer tokenizer)
     {
         int Id(string token) => tokenizer.SpecialId(token) ?? throw new InvalidDataException($"The ACE Music V1 Flash tokenizer has no '{token}' token.");
@@ -126,6 +151,10 @@ public sealed class AceFlashLanguageModel : IDisposable
         }
         return vocabulary;
     }
+
+    /// <summary>The trunk's and the boundary's tensors, with what a quantized layer stores beside its weight.</summary>
+    [GeneratedRegex(@"\A(?:scale|decay|(?:(?:embed_tokens|norm|projection|initial_state|layers\.(?:1?\d|2[0-3])\.(?:(?:input|post_attention)_layernorm|mlp\.(?:down|gate|up)_proj|self_attn\.(?:[kq]_norm|[koqv]_proj)|linear_attn\.(?:conv1d|in_proj_(?:a|b|qkv|z)|norm|out_proj)))\.(?:weight|weight_scale|comfy_quant))|layers\.(?:1?\d|2[0-3])\.linear_attn\.(?:A_log|dt_bias))\z", RegexOptions.CultureInvariant)]
+    private static partial Regex KnownTensor();
 
     /// <summary>The model on one backend, sampled a token at a time.</summary>
     private sealed class TokenStream(AceFlashLanguageModel model, IBackend backend) : IAceFlashTokenStream

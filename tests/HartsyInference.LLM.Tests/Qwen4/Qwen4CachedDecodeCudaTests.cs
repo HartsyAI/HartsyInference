@@ -19,7 +19,8 @@ public sealed class Qwen4CachedDecodeCudaTests
 
     // The one-token steps run the n-gram layer on the device and the multi-row chunks on the host, so its history crosses both ways.
     [CudaFact]
-    public void Cuda_F32_CachedDecode_TinyPle_UnevenChunks_DeviceNgram_MatchesFullRecompute() => Run("tiny_ple", "uneven-chunks", expectDeviceNgram: true);
+    public void Cuda_F32_CachedDecode_TinyPle_UnevenChunks_DeviceNgram_MatchesFullRecompute() => Run("tiny_ple", "uneven-chunks",
+        expectDeviceNgram: true);
 
     [CudaFact]
     public void Cuda_F32_CachedDecode_TinySparse_OneTokenAtATime_MatchesFullRecompute() => Run("tiny_sparse", "one-token-at-a-time");

@@ -7,6 +7,7 @@ namespace HartsyInference.Audio.Models.Music;
 /// <summary>The plan the ACE Music V1 Flash language model writes before the music: <c>&lt;think&gt;</c>, one YAML mapping of text fields, <c>&lt;/think&gt;</c>. Only the YAML the
 /// model was trained to write is read (PyYAML's dump of a flat mapping: plain, single-quoted and double-quoted scalars, folded over indented lines); anything else is a
 /// malformed plan, which the caller samples again, as upstream does when PyYAML refuses one.</summary>
+/// <remarks>The field order, the cut at a given field and the placeholder captions follow <c>acemusic/lm/stages.py</c> and <c>contract.py</c> in github.com/ACE-Music/ACE-Music-V1-Flash at commit 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0).</remarks>
 public sealed partial class AceFlashPlan
 {
     private const string Open = "<think>", Close = "</think>";
@@ -80,6 +81,19 @@ public sealed partial class AceFlashPlan
 
     /// <summary>A language code as the plan writes it: <c>no</c> is quoted, or YAML would read it as false.</summary>
     internal static string FormatLanguage(string code) => IsTextScalar(code) ? code : $"'{code}'";
+
+    /// <summary>True when the plan can be read again with <paramref name="value"/> written as it is on the line of <paramref name="key"/>.</summary>
+    internal static bool Holds(string key, string value)
+    {
+        try
+        {
+            return Parse($"{Open}\n{key}: {value}\n{Close}").Value(key) is not null;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>Where the plan <paramref name="written"/> so far departs from the <paramref name="given"/> field values: the plan cut at the first given field that is missing
     /// or written differently, with that field written as given, for the model to go on from. Null when every given field reads as given.</summary>

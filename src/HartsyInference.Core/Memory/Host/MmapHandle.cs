@@ -12,6 +12,8 @@ public sealed unsafe partial class MmapHandle : IDisposable
     // 4 on the x86_64 and arm64 ABIs this targets (glibc and musl); s390x uses 6.
     private const int PosixFadvDontNeed = 4;
 
+    private static long _liveBytes;
+
     private nint _basePointer;
     private MemoryMappedFile? _mmf;
     private MemoryMappedViewAccessor? _accessor;
@@ -27,7 +29,11 @@ public sealed unsafe partial class MmapHandle : IDisposable
         _basePointer = (nint)basePointer;
         ByteLength = byteLength;
         FilePath = filePath;
+        Interlocked.Add(ref _liveBytes, byteLength);
     }
+
+    /// <summary>Bytes of every mapping not yet released, process-wide; a model unload must bring it back to where it was.</summary>
+    public static long LiveMappedBytes => Interlocked.Read(ref _liveBytes);
 
     /// <summary>Total byte length of the memory-mapped region.</summary>
     public long ByteLength { get; }
@@ -235,6 +241,7 @@ public sealed unsafe partial class MmapHandle : IDisposable
                 _accessor = null;
                 _mmf?.Dispose();
                 _mmf = null;
+                Interlocked.Add(ref _liveBytes, -ByteLength);
             }
         }
         GC.SuppressFinalize(this);
@@ -248,6 +255,7 @@ public sealed unsafe partial class MmapHandle : IDisposable
             _accessor?.SafeMemoryMappedViewHandle.ReleasePointer();
             _accessor?.Dispose();
             _mmf?.Dispose();
+            Interlocked.Add(ref _liveBytes, -ByteLength);
         }
     }
 }
