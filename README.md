@@ -67,7 +67,10 @@ on an RTX 3060 and were compared with llama.cpp on one prompt; image questions, 
 calls and the SwarmUI chat ran on the owner's `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` fine-tune of the same model (also Apache-2.0), not on the
 catalog files. `hartsy text --image logo.png -m unlimited-svg` turns a picture into an SVG file (Baidu's Unlimited-SVG, MIT): shapes and
 large text come out close to exact, but circles in a logo can bend, "&" can become "S" and a shape can take the colour of its neighbour,
-so do not rely on a logo, small text or a colour being exact; the SVG is text and is never run. Read
+so do not rely on a logo, small text or a colour being exact. On an RTX 3060 (12 GB, CUDA) a picture took about 30 s and peaked at
+8.34 GiB of VRAM. Not run: speed against upstream (its 2048 px attention does not fit that card), upstream's repeated-20-gram guard and Vulkan end to end (see
+[the note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNLIMITED_SVG_ARCHITECTURE.md)). Over HTTP send one
+`image_url` part to `POST /v1/chat/completions` with `"model": "unlimited-svg"`; the SVG is text and is never run. Read
 [LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
 
 ## CLI and HTTP

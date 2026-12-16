@@ -3,8 +3,10 @@
 Unlimited-SVG (`baidu/Unlimited-SVG`) reads one picture and writes SVG text. It is a DeepSeek-OCR-family model: the picture goes
 through a two-stage vision tower, a linear projector turns the tower's rows into decoder embeddings, and a 12-layer DeepSeek-V2
 decoder writes the document greedily. Catalog id `unlimited-svg`, text service, CLI `hartsy text -m unlimited-svg --image pic.png`
-(the reply is saved as `.svg` when it is one well-formed document), HTTP `/v1/chat/completions` with one image part (the cleaned
-document is in the reply's `hartsy_reply` field). Build status is in [LLM status](../Checklists/MODEL_STATUS_LLM.md).
+(the reply is saved as `.svg` when it is one well-formed document), HTTP `POST /v1/chat/completions` with `"model": "unlimited-svg"`
+and one `image_url` part (a data URI) in the user message: `choices[0].message.content` is the cleaned SVG and `hartsy_reply` carries
+the text as the model wrote it (`raw_text`) and a line for everything the cleaning removed. Streamed and one-shot requests return the
+same cleaned text. Build status is in [LLM status](../Checklists/MODEL_STATUS_LLM.md).
 
 ## Pins
 
