@@ -16,7 +16,8 @@ internal static class GenerationErrors
         return ex is QueueFullException or SchedulerQueueFullException ? WithRetryAfter(problem) : problem;
     }
 
-    /// <summary>The HTTP status and OpenAI error type for <paramref name="ex"/>; a streamed reply that fails after its headers went out reports the same type in an error event.</summary>
+    /// <summary>The HTTP status and OpenAI error type for <paramref name="ex"/>; a streamed reply that fails after its headers went out
+    /// reports the same type in an error event.</summary>
     internal static (int Status, string Type) Classify(Exception ex) => ex switch
     {
         QueueFullException => (StatusCodes.Status429TooManyRequests, "rate_limit_error"),

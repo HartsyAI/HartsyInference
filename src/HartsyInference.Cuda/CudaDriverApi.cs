@@ -89,7 +89,7 @@ internal static partial class CudaDriverApi
     internal static int cuLaunchKernel(nint function, uint gridDimX, uint gridDimY, uint gridDimZ, uint blockDimX, uint blockDimY,
         uint blockDimZ, uint sharedMemBytes, nint stream, nint kernelParams, nint extra)
     {
-        DriverCounters.Launches++;
+        Interlocked.Increment(ref DriverCounters.Launches);
         int status = cuLaunchKernelNative(function, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, stream,
             kernelParams, extra);
         if (status == 0 && DriverCounters.SyncAfterLaunch) status = cuStreamSynchronizeNative(stream);
@@ -128,7 +128,7 @@ internal static partial class CudaDriverApi
     /// <summary>A synchronous device-to-host copy, counted as a readback.</summary>
     internal static int cuMemcpyDtoH(nint dst, ulong src, nuint bytes)
     {
-        DriverCounters.Readbacks++;
+        Interlocked.Increment(ref DriverCounters.Readbacks);
         return cuMemcpyDtoHNative(dst, src, bytes);
     }
 
@@ -171,7 +171,7 @@ internal static partial class CudaDriverApi
     /// <summary>A stream-ordered host-to-device copy, counted as an upload.</summary>
     internal static int cuMemcpyHtoDAsync(ulong dst, nint src, nuint bytes, nint stream)
     {
-        DriverCounters.Uploads++;
+        Interlocked.Increment(ref DriverCounters.Uploads);
         return cuMemcpyHtoDAsyncNative(dst, src, bytes, stream);
     }
 
@@ -181,7 +181,7 @@ internal static partial class CudaDriverApi
     /// <summary>A stream-ordered device-to-host copy, counted as a readback.</summary>
     internal static int cuMemcpyDtoHAsync(nint dst, ulong src, nuint bytes, nint stream)
     {
-        DriverCounters.Readbacks++;
+        Interlocked.Increment(ref DriverCounters.Readbacks);
         return cuMemcpyDtoHAsyncNative(dst, src, bytes, stream);
     }
 
@@ -239,7 +239,7 @@ internal static partial class CudaDriverApi
     /// <summary>Waits for <paramref name="stream"/>; counted as a host wait.</summary>
     internal static int cuStreamSynchronize(nint stream)
     {
-        DriverCounters.StreamSyncs++;
+        Interlocked.Increment(ref DriverCounters.StreamSyncs);
         return cuStreamSynchronizeNative(stream);
     }
 

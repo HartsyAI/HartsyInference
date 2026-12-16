@@ -459,6 +459,58 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
     }
 
+    /// <summary>A packed INT8 Qwen3-VL with a LoRA adjunct on all four projections of all four layers decodes like the CPU when both sides decode
+    /// the same token. Dropping the k or the v adjunct from the whole run (prefill and decode) moves the decode output by more than the bound, so an adjunct lost everywhere is noticed. A loss at the decode step alone is not measured here.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_DecodeWithAdapterOnAllProjections_AgreesWithTheCpuForOneForcedToken()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
+        using ShardSet source = LoadAll(dir);
+        Dictionary<string, Tensor> int8 = source.Names.ToDictionary(name => name, source.GetTensor, StringComparer.Ordinal);
+        PackInt8(int8, groupSize: 256);
+        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
+        using IBackend cuda = GpuDevices.OpenCuda();
+        foreach ((string only, bool preload) in new[] { ("all four, all layers, preloaded", true), ("all four, all layers, not preloaded", false) })
+        {
+            Qwen3VlTextAdapter Make() => new Qwen3VlTextAdapter
+            {
+                Deltas = RandomAdapter(config, 47).Deltas
+                    .Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey)
+                    .ToDictionary(d => d.Key, d => d.Value, StringComparer.Ordinal),
+            };
+            using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: Make());
+            using Qwen3VlTextDecoder device = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: Make());
+            if (preload) device.PreloadWeights(cuda);
+            // Both sides decode the CPU's argmax. Run() picks each side's own argmax; a flipped argmax gives a decode step for a different
+            // token on the two sides, which reads as uncorrelated logits (the false alarm this test replaces).
+            (float[] wantLogits, _, _) = Run(cpu, prompt, []);
+            (float[] logits, _, _) = Run(device, prompt, [], cuda);
+            int token = ArgMax(wantLogits), deviceToken = ArgMax(logits);
+            float[] wantDecode = ForcedDecode(cpu, prompt, _backend, token), decode = ForcedDecode(device, prompt, cuda, token);
+            output.WriteLine($"adapter on {only}: prefill relRMS {RelRms(wantLogits, logits):E3}, argmax cpu {token} cuda {deviceToken}, "
+                + $"forced decode relRMS {RelRms(wantDecode, decode):E3}");
+            Assert.True(RelRms(wantDecode, decode) < 3e-2, $"{only}: decode relRMS {RelRms(wantDecode, decode):E3} against the CPU");
+            // The dropped decoder lacks the k (or v) adjunct in prefill and decode alike: this shows a loss everywhere is noticed, not a loss at the decode step alone.
+            foreach (string kind in new[] { ".k_proj.", ".v_proj." })
+            {
+                Qwen3VlTextAdapter Without() => new Qwen3VlTextAdapter
+                {
+                    Deltas = RandomAdapter(config, 47).Deltas
+                        .Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey && !d.Key.Contains(kind, StringComparison.Ordinal))
+                        .ToDictionary(d => d.Key, d => d.Value, StringComparer.Ordinal),
+                };
+                using Qwen3VlTextDecoder dropped = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: Without());
+                if (preload) dropped.PreloadWeights(cuda);
+                float[] droppedDecode = ForcedDecode(dropped, prompt, cuda, token);
+                double moved = RelRms(decode, droppedDecode);
+                output.WriteLine($"{only}: dropping {kind.Trim('.')} moves the decode by relRMS {moved:E3}");
+                Assert.True(moved > 3e-2, $"{only}: dropping {kind.Trim('.')} moves the decode by only {moved:E3}, within the bound");
+            }
+        }
+    }
+
+
     /// <summary>Packs the embedding, the projections and the head as ComfyUI's INT8 layout does, with ConvRot where the width divides by
     /// <paramref name="groupSize"/>; returns how many.</summary>
     private int PackInt8(Dictionary<string, Tensor> weights, int groupSize)
@@ -744,6 +796,15 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         int packed = loader.Descriptors.Values.Count(d => d.DType == type);
         Assert.Equal(projections + (head ? 1 : 0), packed);
     }
+
+    /// <summary>One decode step after <paramref name="ids"/>, for the given token, on the given backend.</summary>
+    private static float[] ForcedDecode(Qwen3VlTextDecoder decoder, int[] ids, IBackend backend, int token)
+    {
+        using Qwen3VlDecodeSession session = new(decoder, backend, new Qwen3VlSessionOptions());
+        session.ForwardLogits(ids, []);
+        return session.ForwardLogits([token], []);
+    }
+
 
     /// <summary>Prefill logits and layer-(layers-2) rows over <paramref name="ids"/>, then one greedy decode step's logits.</summary>
     private (float[] Logits, float[] Rows, float[] Decode) Run(Qwen3VlTextDecoder decoder, int[] ids, Qwen3VlVisualFeatures[] visuals,

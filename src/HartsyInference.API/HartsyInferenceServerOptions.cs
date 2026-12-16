@@ -68,8 +68,10 @@ public sealed class HartsyInferenceServerOptions
     /// device slot.</summary>
     public int RealtimeSessionIdleTimeoutMinutes { get; set; } = 10;
 
-    /// <summary>On a streamed <c>/v1/chat/completions</c>, seconds the response waits for the engine's first chunk (a model load, a long prefill) before it
-    /// commits to 200 with its first frame. Until then a refusal answers with the status the non-streamed route gives; after it, a failure is an error frame.
+    /// <summary>On a streamed <c>/v1/chat/completions</c>, seconds the response waits for the engine's first chunk (a model load, a long
+    /// prefill) before it
+    /// commits to 200 with its first frame. Until then a refusal answers with the status the non-streamed route gives; after it, a
+    /// failure is an error frame.
     /// Keep it under the read timeout of any proxy in front of the server. 0 commits at once. The count starts when the request leaves the
     /// inference queue, so time spent queued behind other jobs is not counted.</summary>
     public double ChatStreamCommitSeconds { get; set; } = 30;

@@ -8,7 +8,8 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Ssm;
 
-/// <summary>A reply its caller halts (a stop string, a stream filter) ends on the SSM pipeline as at a stop token: the halting token is kept, the model
+/// <summary>A reply its caller halts (a stop string, a stream filter) ends on the SSM pipeline as at a stop token: the halting token is
+/// kept, the model
 /// is not run on it, and the result comes back with its timings.</summary>
 public sealed class SsmHaltTests
 {

@@ -7,6 +7,7 @@ public interface ISsmPrefixReuse
 {
     /// <summary>Gets the state ready for <paramref name="promptIds"/> with a reply of up to <paramref name="replyTokens"/>. Under the same
     /// <paramref name="key"/> it keeps (or goes back to) the longest prefix it holds that the prompt starts with; otherwise it starts a new
-    /// sequence sized for the prompt and the reply. Returns the prompt tokens already in the state; the caller feeds the rest, at least one.</summary>
+    /// sequence sized for the prompt and the reply. Returns the prompt tokens already in the state; the caller feeds the rest, at least
+    /// one.</summary>
     int ReusePrefix(IReadOnlyList<int> promptIds, int replyTokens, string key);
 }

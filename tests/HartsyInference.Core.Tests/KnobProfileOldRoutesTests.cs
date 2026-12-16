@@ -30,7 +30,7 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.longcatFp8Ffn", "numerics.longcatInt8WeightOnly", "numerics.longcatRefine", "numerics.ltx2Ancestral",
         "numerics.ltx2DiffusionVae", "numerics.ltx2Gatefuse", "numerics.ltx2Ropef16", "numerics.ltx2SageTokenmajor", "numerics.ltx2Shift",
         "numerics.ltx2ShiftMaxTokens", "numerics.ltx2Tokenmajor", "numerics.ltx2TwoStage", "numerics.mm3CfgBatch", "numerics.mm3DepthQuant",
-        "numerics.mm3DeviceAr", "numerics.mm3FlowCfgBatch", "numerics.modulateEmitFp8", "numerics.moeAdmitAfterMisses",
+        "numerics.mm3DeviceAr", "numerics.mm3FlowCfgBatch", "numerics.modulateEmitFp8",
         "numerics.moeExpertPrefetchThreads", "numerics.moeFused", "numerics.moeFusedStreamMisses", "numerics.moeGroupedGemm",
         "numerics.moeIndexed", "numerics.movieRollAttentionF16", "numerics.movieRollExactGemm", "numerics.movieRollF32Weights",
         "numerics.movieRollStreamBlocks", "numerics.musicgenGraphOff", "numerics.neighborhoodAttentionTiled", "numerics.noTf32",

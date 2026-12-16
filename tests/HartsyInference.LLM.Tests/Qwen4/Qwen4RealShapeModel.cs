@@ -32,7 +32,8 @@ internal static class Qwen4RealShapeModel
 
     /// <summary>The trunk across the stages <paramref name="placement"/> gives for its layer count; <paramref name="vocab"/> overrides the
     /// vocabulary when above zero.</summary>
-    /// <param name="pleLayer">The layer that carries the n-gram (PLE) block at its real widths, over a small table of seeded rows; -1 for none.</param>
+    /// <param name="pleLayer">The layer that carries the n-gram (PLE) block at its real widths, over a small table of seeded rows; -1 for
+    /// none.</param>
     internal static Qwen4Model Build(Func<int, LlmPlacement> placement, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false,
         int vocab = 0, int reservedContext = 0, int pleLayer = -1)
     {
@@ -120,7 +121,8 @@ internal static class Qwen4RealShapeModel
             owned.Add(table);
             HartsyInference.ModelAssets.Gguf.GgufMetadata meta = Qwen4PleRealShapeTests.LoadMetadata();
             HartsyInference.ModelAssets.Gguf.GgufMetadata small = new();
-            small.Add("qwen4exp.ple.layer_multipliers", meta.TryGetValue("qwen4exp.ple.layer_multipliers", out object? multipliers) ? multipliers! : throw new InvalidDataException("The fixture has no multipliers."));
+            small.Add("qwen4exp.ple.layer_multipliers", meta.TryGetValue("qwen4exp.ple.layer_multipliers",
+                out object? multipliers) ? multipliers! : throw new InvalidDataException("The fixture has no multipliers."));
             small.Add("qwen4exp.ple.head_offsets", Enumerable.Range(0, heads).Select(h => (long)h * PleHeadRows).ToArray());
             small.Add("qwen4exp.ple.head_vocab_sizes", Enumerable.Repeat((long)PleHeadRows, heads).ToArray());
             rows = Qwen4GgufWeights.PleRows(small, table, cfg);
