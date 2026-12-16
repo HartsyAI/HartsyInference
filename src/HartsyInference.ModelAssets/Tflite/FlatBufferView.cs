@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace HartsyInference.ModelAssets.Tflite;
@@ -209,10 +210,17 @@ internal readonly unsafe struct FlatBufferView
         return values;
     }
 
-    /// <summary>Each field present in the table as one id byte and its stored bytes. A field's width is not in the
-    /// vtable, so it runs to the next field's start or the table's inline end, at most eight bytes; padding between
-    /// fields is included, which the writer zeroes.</summary>
-    public byte[] ReadRawFields(long table)
+    /// <summary>The most fields a table may declare for <see cref="HashRawFields"/>; TFLite option tables have far
+    /// fewer.</summary>
+    public const int MaxRawFields = 64;
+
+    /// <summary>Appends each field present in the table to <paramref name="hash"/> as one id byte and its stored
+    /// bytes. A field's width is not in the vtable, so it runs to the next field's start or the table's inline end, at
+    /// most eight bytes; padding between fields is included, which writers zero. Cost is linear in the field count,
+    /// which is capped at <see cref="MaxRawFields"/>.</summary>
+    /// <exception cref="InvalidDataException">The table declares more than <see cref="MaxRawFields"/> fields.
+    /// </exception>
+    public void HashRawFields(long table, IncrementalHash hash)
     {
         long vtable = table - ReadInt32(table);
         CheckRange(vtable, 4);
@@ -220,32 +228,35 @@ internal readonly unsafe struct FlatBufferView
         int inlineSize = ReadUInt16(vtable + 2);
         CheckRange(vtable, vtableSize);
         CheckRange(table, inlineSize);
-        List<(int Field, int Offset)> present = [];
-        for (int field = 0; 4 + (2 * field) + 2 <= vtableSize; field++)
+        int declared = Math.Max(0, (vtableSize - 4) / 2);
+        if (declared > MaxRawFields)
+        {
+            throw new InvalidDataException($"FlatBuffers table at {table} declares {declared} fields; at most "
+                + $"{MaxRawFields} are hashed.");
+        }
+        Span<int> offsets = stackalloc int[MaxRawFields];
+        Span<int> fields = stackalloc int[MaxRawFields];
+        int present = 0;
+        for (int field = 0; field < declared; field++)
         {
             int offset = ReadUInt16(vtable + 4 + (2 * field));
             if (offset != 0)
             {
-                present.Add((field, offset));
+                offsets[present] = offset;
+                fields[present] = field;
+                present++;
             }
         }
-        List<byte> bytes = [];
-        foreach ((int field, int offset) in present)
+        offsets[..present].Sort(fields[..present]);
+        Span<byte> id = stackalloc byte[1];
+        for (int k = 0; k < present; k++)
         {
-            int end = inlineSize;
-            foreach ((int _, int other) in present)
-            {
-                if (other > offset && other < end)
-                {
-                    end = other;
-                }
-            }
-            int width = Math.Clamp(end - offset, 0, 8);
-            bytes.Add((byte)field);
-            bytes.AddRange(Slice(table + offset, width));
+            int end = k + 1 < present ? Math.Min(offsets[k + 1], inlineSize) : inlineSize;
+            int width = Math.Clamp(end - offsets[k], 0, 8);
+            id[0] = (byte)fields[k];
+            hash.AppendData(id);
+            hash.AppendData(Slice(table + offsets[k], width));
         }
-        Charge(bytes.Count);
-        return [.. bytes];
     }
 
     /// <summary>Positions of the tables in a vector-of-tables field.</summary>

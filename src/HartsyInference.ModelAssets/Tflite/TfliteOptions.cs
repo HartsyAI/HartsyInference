@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace HartsyInference.ModelAssets.Tflite;
 
 /// <summary>A borrowed view of one operator's options table. Fields are addressed by their schema field id (for
@@ -44,9 +46,15 @@ public readonly struct TfliteOptions
     /// <summary>Reads a <c>string</c> field; null when absent.</summary>
     public string? GetString(int field) => IsPresent ? View.ReadStringField(_table, field) : null;
 
-    /// <summary>Every present field as its id and up to four stored bytes, in field order; used to fingerprint
+    /// <summary>Appends every present field's id and stored bytes to <paramref name="hash"/>; used to fingerprint
     /// options without knowing their schema. Offset-typed fields contribute their stored relative offset.</summary>
-    internal byte[] ReadRawFields() => IsPresent ? View.ReadRawFields(_table) : [];
+    internal void HashRawFields(IncrementalHash hash)
+    {
+        if (IsPresent)
+        {
+            View.HashRawFields(_table, hash);
+        }
+    }
 
     private FlatBufferView View => _model!.View;
 }

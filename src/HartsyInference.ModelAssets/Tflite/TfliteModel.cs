@@ -186,10 +186,12 @@ public sealed unsafe class TfliteModel : IDisposable
 
     /// <summary>Returns a constant as an engine tensor that borrows the mapped bytes, with the file's shape (a scalar
     /// as shape <c>[1]</c>); it must not be written. As with the safetensors and GGUF loaders, the tensor roots the
-    /// model so the garbage collector cannot unmap it, but an explicit <see cref="Dispose"/> still does: do not
-    /// dispose the model while its tensors are in use. Constants over 2 GB are served too, since this does not go
-    /// through a span.</summary>
-    /// <exception cref="NotSupportedException">The element type has no engine dtype.</exception>
+    /// memory mapping itself (and registers its file extent), so the garbage collector cannot unmap it and backends
+    /// recognise it as a mapped view; an explicit <see cref="Dispose"/> still unmaps it: do not dispose the model
+    /// while its tensors are in use. A model parsed from memory roots its pinned copy instead. Constants over 2 GB are
+    /// served too, since this does not go through a span.</summary>
+    /// <exception cref="NotSupportedException">The element type has no engine dtype, or the rank is above
+    /// <see cref="HartsyInference.Core.Tensors.TensorShape.MaxRank"/>.</exception>
     /// <exception cref="InvalidDataException">The constant is malformed (see <see cref="GetConstantBytes"/>), has no
     /// elements, or is not aligned to its element size.</exception>
     public Tensor GetConstantTensor(TfliteTensor tensor)
@@ -217,9 +219,23 @@ public sealed unsafe class TfliteModel : IDisposable
             throw new InvalidDataException($"Tensor {tensor} starts at a byte not aligned to its "
                 + $"{dtype.SizeInBytes}-byte elements.");
         }
+        if (tensor.Shape.Count > HartsyInference.Core.Tensors.TensorShape.MaxRank)
+        {
+            throw new NotSupportedException($"Tensor {tensor} has rank {tensor.Shape.Count}; engine tensors support "
+                + $"at most {HartsyInference.Core.Tensors.TensorShape.MaxRank}.");
+        }
         long[] dims = tensor.Shape.Count == 0 ? [1] : [.. tensor.Shape.Select(d => (long)d)];
         Tensor view = new(pointer, new TensorShape(dims), dtype);
-        view.SetKeepAlive(this);
+        MmapHandle? mapping = Volatile.Read(ref _mapping);
+        if (mapping is not null)
+        {
+            view.SetKeepAlive(mapping);
+            TensorFileExtents.Register(view, mapping, buffer.Offset);
+        }
+        else
+        {
+            view.SetKeepAlive(_pinnedBytes!);
+        }
         return view;
     }
 
@@ -247,18 +263,28 @@ public sealed unsafe class TfliteModel : IDisposable
         return (condition, body);
     }
 
+    /// <summary>The largest constant whose bytes the structure fingerprint includes: scalars and short vectors such as
+    /// caps, epsilons and scales, which a loader may hard-code.</summary>
+    public const int FingerprintedValueBytes = 16;
+
     /// <summary>A sha256 digest of the graph structure, for loaders that map weights by graph position: per
     /// subgraph its inputs and outputs, and per operator its builtin code, custom name, version, input and output
-    /// tensor indices, the type and shape of each constant input, and its options (union type and raw field bytes).
-    /// Constant values and tensor names are left out. A file re-exported with another layout or wiring gives another
-    /// digest; so may a re-serialization of the same graph, since option fields are hashed as stored.</summary>
+    /// tensor indices, the type and shape of each constant input (and its bytes when at most
+    /// <see cref="FingerprintedValueBytes"/>), and its options (union type and raw field bytes). Larger constant
+    /// values and tensor names are left out. A file re-exported with another layout, wiring or small constant gives
+    /// another digest; so may a re-serialization of the same graph, since option fields are hashed as stored. The
+    /// cost is linear in the graph size.</summary>
+    /// <exception cref="InvalidDataException">An options table declares more than
+    /// <see cref="FlatBufferView.MaxRawFields"/> fields.</exception>
     public string ComputeStructureFingerprint()
     {
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         StringBuilder text = new();
         foreach (TfliteSubgraph subgraph in Subgraphs)
         {
             text.Append('#').Append(Invariant(subgraph.Index)).Append(" in ").Append(Join(subgraph.Inputs))
                 .Append(" out ").Append(Join(subgraph.Outputs)).Append('\n');
+            Flush(hash, text);
             foreach (TfliteOperator op in subgraph.Operators)
             {
                 text.Append(Invariant((int)op.BuiltinCode)).Append('/').Append(op.Code.CustomCode ?? string.Empty)
@@ -274,17 +300,23 @@ public sealed unsafe class TfliteModel : IDisposable
                     }
                     TfliteTensor constant = subgraph.Tensors[input];
                     text.Append(Invariant((int)constant.Type)).Append(':').Append(Join(constant.Shape));
+                    TfliteBuffer buffer = Buffers[constant.BufferIndex];
+                    if (buffer.Length <= FingerprintedValueBytes)
+                    {
+                        text.Append('=').Append(Convert.ToHexString(SpanOf(buffer)));
+                    }
                 }
-                AppendOptions(text, op.BuiltinOptions);
-                AppendOptions(text, op.BuiltinOptions2);
+                AppendOptions(hash, text, op.BuiltinOptions);
+                AppendOptions(hash, text, op.BuiltinOptions2);
                 text.Append('\n');
+                Flush(hash, text);
             }
         }
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))).ToLowerInvariant();
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
     /// <summary>Releases the mapping. Spans and tensors returned earlier point into it and must not be used
-    /// afterwards; tensors keep the model from being collected, not from being disposed (the safetensors and GGUF
+    /// afterwards; tensors keep the mapping from being collected, not from being disposed (the safetensors and GGUF
     /// loaders have the same contract).</summary>
     public void Dispose()
     {
@@ -296,13 +328,17 @@ public sealed unsafe class TfliteModel : IDisposable
         _pinnedBytes = null;
     }
 
-    private static void AppendOptions(StringBuilder text, TfliteOptions options)
+    private static void AppendOptions(IncrementalHash hash, StringBuilder text, TfliteOptions options)
     {
-        text.Append(" opt ").Append(Invariant(options.UnionType));
-        if (options.IsPresent)
-        {
-            text.Append(':').Append(Convert.ToHexString(options.ReadRawFields()));
-        }
+        text.Append(" opt ").Append(Invariant(options.UnionType)).Append(':');
+        Flush(hash, text);
+        options.HashRawFields(hash);
+    }
+
+    private static void Flush(IncrementalHash hash, StringBuilder text)
+    {
+        hash.AppendData(Encoding.UTF8.GetBytes(text.ToString()));
+        text.Clear();
     }
 
     private ReadOnlySpan<byte> SpanOf(TfliteBuffer buffer)

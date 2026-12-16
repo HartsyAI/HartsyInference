@@ -1,3 +1,4 @@
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Tflite;
 using Xunit;
@@ -102,6 +103,25 @@ public sealed class TfliteModelTests
         Assert.Equal(new TensorShape(2, 3), view.Shape);
         Assert.Equal(TinyTfliteModel.OffsetValues, view.AsSpan<float>().ToArray());
         Assert.True(view.AsSpan<byte>() == model.GetConstantBytes(big));
+    }
+
+    [Fact]
+    public void ConstantTensor_FromAMappedFile_RootsTheMappingSoBackendsSeeAMappedView()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"tflite-mapped-{Guid.NewGuid():N}.tflite");
+        File.WriteAllBytes(path, TinyTfliteModel.Build());
+        try
+        {
+            using TfliteModel model = TfliteModel.Open(path);
+            using Tensor view = model.GetConstantTensor(model.Subgraphs[0].Tensors[2]);
+
+            Assert.True(MappedTensorReads.IsMappedView(view));
+            Assert.Equal(TinyTfliteModel.OffsetValues, view.AsSpan<float>().ToArray());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]

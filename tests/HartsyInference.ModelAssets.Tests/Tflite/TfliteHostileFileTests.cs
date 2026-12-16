@@ -228,15 +228,65 @@ public sealed class TfliteHostileFileTests
     [Fact]
     public void AccessorsAfterParse_DoNotDrawOnTheParseBudget()
     {
-        using TfliteModel model = TfliteModel.Parse(Minimal());
+        // A 16 KB option vector read 4 000 times materializes 64 MB, four times the budget of this ~17 KB file.
+        int[] values = [.. Enumerable.Range(0, 4096)];
+        FbTable options = new((0, FbVector.Ints(values)));
+        FbTable op = new((0, FbScalar.U32(0)), (1, FbVector.Ints(0, 1)), (2, FbVector.Ints(0)),
+            (3, FbScalar.U8(1)), (4, options));
+        using TfliteModel model = TfliteModel.Parse(Minimal(op: op));
+        TfliteOptions read = model.Subgraphs[0].Operators[0].BuiltinOptions;
         string first = model.ComputeStructureFingerprint();
 
-        for (int i = 0; i < 200_000; i++)
+        for (int i = 0; i < 4_000; i++)
+        {
+            Assert.Equal(4096, read.GetInt32Array(0).Length);
+        }
+        for (int i = 0; i < 1_000; i++)
         {
             _ = model.ComputeStructureFingerprint();
         }
 
         Assert.Equal(first, model.ComputeStructureFingerprint());
+    }
+
+    [Fact]
+    public void Fingerprint_RefusesAnOptionsTableWithTooManyFields()
+    {
+        (int, FbValue)[] fields = [.. Enumerable.Range(0, 65).Select(f => (f, (FbValue)FbScalar.U8(1)))];
+        FbTable op = new((0, FbScalar.U32(0)), (1, FbVector.Ints(0, 1)), (2, FbVector.Ints(0)),
+            (3, FbScalar.U8(1)), (4, new FbTable(fields)));
+        using TfliteModel model = TfliteModel.Parse(Minimal(op: op));
+
+        Assert.Throws<InvalidDataException>(() => model.ComputeStructureFingerprint());
+    }
+
+    [Fact]
+    public void Fingerprint_IncludesTheValuesOfSmallConstantsOnly()
+    {
+        float[] other = [1f, 2f, 3f, 5f];
+        FbTable changed = new((0, FbVector.Data(MemoryMarshal.AsBytes(other.AsSpan()).ToArray())));
+        float[] big = [.. Enumerable.Range(0, 8).Select(i => (float)i)];
+        float[] bigChanged = [.. big];
+        bigChanged[7] = 99f;
+        using TfliteModel model = TfliteModel.Parse(Minimal());
+        using TfliteModel smallChanged = TfliteModel.Parse(Minimal(constantBuffer: changed));
+        using TfliteModel large = TfliteModel.Parse(Minimal(constantTensor: Tensor("w", [2, 4], 1),
+            constantBuffer: new FbTable((0, FbVector.Data(MemoryMarshal.AsBytes(big.AsSpan()).ToArray())))));
+        using TfliteModel largeChanged = TfliteModel.Parse(Minimal(constantTensor: Tensor("w", [2, 4], 1),
+            constantBuffer: new FbTable((0, FbVector.Data(MemoryMarshal.AsBytes(bigChanged.AsSpan()).ToArray())))));
+
+        Assert.NotEqual(model.ComputeStructureFingerprint(), smallChanged.ComputeStructureFingerprint());
+        Assert.Equal(large.ComputeStructureFingerprint(), largeChanged.ComputeStructureFingerprint());
+    }
+
+    [Fact]
+    public void ConstantTensor_AboveTheEngineRank_IsNotSupported()
+    {
+        int[] shape = [1, 1, 1, 1, 1, 1, 4];
+        using TfliteModel model = TfliteModel.Parse(Minimal(constantTensor: Tensor("w", shape, 1)));
+
+        Assert.Equal(Values, model.GetConstant<float>(model.Subgraphs[0].Tensors[1]).ToArray());
+        Assert.Throws<NotSupportedException>(() => model.GetConstantTensor(model.Subgraphs[0].Tensors[1]));
     }
 
     [Fact]
