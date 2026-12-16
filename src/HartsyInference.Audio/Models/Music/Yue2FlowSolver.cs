@@ -17,9 +17,11 @@ public static class Yue2FlowSolver
     /// changes every result.</param>
     /// <param name="arPrefix">Per-layer post-RoPE K/V from this chunk's AR prefill. Invariant across every step,
     /// which is why the prefill happens once outside the loop.</param>
+    /// <param name="onPrefixLayerCopied">Called with a layer's index once the solve's own buffers hold that layer's AR K/V. From then on the solve
+    /// reads only its own copy — <paramref name="arPrefix"/> is touched for its length alone — so the caller may free that layer of the AR cache here.</param>
     public static float[] Solve(IBackend backend, Yue2AcousticTransformer transformer, ReadOnlySpan<float> noise,
         (Tensor Key, Tensor Value)[] arPrefix, int arLength, int steps,
-        Action<int, int>? onProgress = null, CancellationToken cancel = default)
+        Action<int, int>? onProgress = null, CancellationToken cancel = default, Action<int>? onPrefixLayerCopied = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(transformer);
@@ -34,7 +36,7 @@ public static class Yue2FlowSolver
         // The AR prefix's keys and values are the same for every evaluation in this solve, so they are widened
         // and stored once here rather than rebuilt on each of the 2 x steps velocity calls.
         using Yue2AcousticPrefix prefix = transformer.BuildPrefix(backend, arPrefix, arLength,
-            noise.Length / transformer.LatentDim + 2);
+            noise.Length / transformer.LatentDim + 2, onPrefixLayerCopied);
 
         for (int step = 0; step < steps; step++)
         {

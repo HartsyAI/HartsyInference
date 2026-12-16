@@ -67,16 +67,42 @@ internal static class TinyYue2
     }
 
     /// <summary>A whole pipeline over fresh weights; disposing it frees the stacks and the VAE.</summary>
-    internal static Yue2Pipeline Pipeline()
+    internal static Yue2Pipeline Pipeline() => Parts().Pipeline;
+
+    /// <summary>A pipeline and the three stages inside it, so a test can name each stage's weights. Disposing the pipeline frees them all.</summary>
+    internal sealed record YuePartsOf(Yue2Config Config, Yue2ArLm Ar, Yue2AcousticTransformer Acoustic, OobleckVae Vae, Yue2Pipeline Pipeline,
+        IReadOnlyDictionary<string, Tensor> ArCheckpoint, IReadOnlyDictionary<string, Tensor> AcousticCheckpoint) : IDisposable
+    {
+        public void Dispose() => Pipeline.Dispose();
+    }
+
+    /// <summary>A whole pipeline over fresh weights with its stages exposed.</summary>
+    /// <param name="mergedDelta">Added to every query projection of both stacks before they load, as a merged LoRA would be; zero leaves the weights alone.</param>
+    internal static YuePartsOf Parts(float mergedDelta = 0f)
     {
         Yue2Config config = Config;
         Yue2ArLm ar = new(config);
-        ar.LoadWeights(ArWeights(config.Ar));
+        Dictionary<string, Tensor> arWeights = ArWeights(config.Ar);
+        Dictionary<string, Tensor> acousticWeights = AcousticWeights(config);
+        Merge(arWeights, mergedDelta);
+        Merge(acousticWeights, mergedDelta);
+        ar.LoadWeights(arWeights);
         Yue2AcousticTransformer acoustic = new(config);
-        acoustic.LoadWeights(AcousticWeights(config));
+        acoustic.LoadWeights(acousticWeights);
         OobleckVae vae = new(TinyOobleck.ConfigWith(4, config.LatentDim));
         vae.LoadWeights(TinyOobleck.Weights(DType.F32, inputChannels: config.LatentDim));
-        return new Yue2Pipeline(config, new Yue2Tokenizer(TokenizerJson()), ar, acoustic, vae);
+        return new YuePartsOf(config, ar, acoustic, vae, new Yue2Pipeline(config, new Yue2Tokenizer(TokenizerJson()), ar, acoustic, vae),
+            arWeights, acousticWeights);
+    }
+
+    private static void Merge(Dictionary<string, Tensor> weights, float delta)
+    {
+        if (delta == 0f) return;
+        foreach ((string key, Tensor tensor) in weights)
+        {
+            if (!key.EndsWith(".q_proj.weight", StringComparison.Ordinal)) continue;
+            foreach (ref float value in tensor.AsSpan<float>()) value += delta;
+        }
     }
 
     private static void AddLayers(Dictionary<string, Tensor> w, Random random, Qwen3Config c)

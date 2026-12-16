@@ -32,6 +32,12 @@ public static class KvCaches
 
     /// <summary>Creates a decode KV cache for a batch-1 sequence of at most <paramref name="maxSeqLen"/> tokens; <paramref name="numLayers"/>/<paramref name="numKvHeads"/>/<paramref name="headDim"/> come from the model's transformer config. Dispose it when the utterance/song completes.</summary>
     public static IKvCache ForDecode(int numLayers, int numKvHeads, int headDim, int maxSeqLen)
-        => new FixedKvCache(numLayers, batch: 1, numKvHeads, headDim, System.Math.Max(1, maxSeqLen),
-            F16Enabled ? DType.F16 : DType.F32);
+        => new FixedKvCache(numLayers, batch: 1, numKvHeads, headDim, System.Math.Max(1, maxSeqLen), DecodeDType);
+
+    /// <summary>The element type <see cref="ForDecode"/> stores K/V in.</summary>
+    public static DType DecodeDType => F16Enabled ? DType.F16 : DType.F32;
+
+    /// <summary>Bytes of the K and V buffers <see cref="ForDecode"/> allocates for <paramref name="tokens"/> tokens, which it allocates in full up front.</summary>
+    public static long DecodeCacheBytes(int numLayers, int numKvHeads, int headDim, long tokens)
+        => 2L * numLayers * numKvHeads * headDim * System.Math.Max(1, tokens) * DecodeDType.ComputeByteCount(1);
 }
