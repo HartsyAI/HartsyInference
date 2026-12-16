@@ -124,6 +124,7 @@ public sealed partial class Qwen4Model
         int p = st.Length;
         _ropeDelta = st.PositionDelta;
         _ropePosWritten.Clear();
+        _selectionStepWritten.Clear();
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             if (_cfg.IsLinear(i)) continue;
@@ -131,7 +132,12 @@ public sealed partial class Qwen4Model
             ulong handle = DevicePosFor(be);
             if (handle == 0) continue;
             Qwen4AttentionCache cache = st.Layers[i].Attention!;
-            if (!cache.AllVisible(p)) continue;
+            if (!cache.AllVisible(p))
+            {
+                // Past the budget the step selects on the device where it can (Qwen4Model.SelectionStep.cs); else it runs the multi-row route.
+                if (SelectionStepEligible(be, cache)) PrepareSelectionStep(be, cache, p);
+                continue;
+            }
             cache.EnsureRoomForOne(be);
             EnsureRopeTable(be, p + _ropeDelta + 1);
             if (_ropeDelta != 0) RopePosFor(be);
@@ -211,7 +217,8 @@ public sealed partial class Qwen4Model
             if (_moe[i] is { } fused && !fused.CanRunFused(be, 1)) return $"layer {i}'s MoE is not on the fused device-routed stage";
             if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache)
             {
-                if (!cache.AllVisible(p)) return $"layer {i}'s attention is past the selection budget (the selected attention uploads each step's lengths, so it is not replayed)";
+                if (!cache.AllVisible(p) && !SelectionStepReady(be, cache))
+                    return $"layer {i}'s attention is past the selection budget and its selection cannot read this step's counts on the device";
                 if (!cache.FitsOneMore) return $"layer {i}'s attention cache has no room for the row";
             }
         }
@@ -363,7 +370,7 @@ public sealed partial class Qwen4Model
         string? recapture = null;
         if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
         {
-            recapture = segment.Rope != rope ? "the rotary table grew" : "an attention cache grew (its buffers moved)";
+            recapture = segment.Rope != rope ? "the rotary table grew" : "an attention cache grew (its buffers moved) or its selection went live";
             segment.Dispose();
             _segments.Remove(from);
             segment = null;
@@ -423,7 +430,11 @@ public sealed partial class Qwen4Model
         be.LaunchGraph(segment.Graph!);
         StepGraphReplays++;
         for (int i = from; i < to; i++)
-            if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow(StepPositions(st));
+            if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache)
+            {
+                cache.CommitReplayedRow(StepPositions(st));
+                if (cache.DeviceIndexerLive) cache.CommitReplayedIndexerRow();
+            }
         return segment.Output!;
     }
 
@@ -471,13 +482,14 @@ public sealed partial class Qwen4Model
         return copy.AsReadOnlySpan<float>().ToArray();
     }
 
-    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables. The key is the
-    /// sum of their generations, which only grow, so any move gives a larger key and never one an older capture holds.</summary>
+    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables, and whether each
+    /// layer's selection is live (a live one attends through the selected route). The key is the sum of these, each of which only grows, so
+    /// any change gives a larger key and never one an older capture holds.</summary>
     internal (int Key, int Rope) Generations(Qwen4DecodeState st, int from, int to)
     {
         int g = _ropeGeneration;
         for (int i = from; i < to; i++)
-            if (st.Layers[i].Attention is { } cache) g += cache.Generation;
+            if (st.Layers[i].Attention is { } cache) g += cache.Generation + (cache.IndexerLive ? 1 : 0);
         return (g, _ropeGeneration);
     }
 
@@ -527,6 +539,7 @@ public sealed partial class Qwen4Model
             if (handle != 0) be.FreeDevicePos(handle);
         _ropePos.Clear();
         _ropePosWritten.Clear();
+        ReleaseSelectionStepInputs();
         if (_embedToken != 0) _embedBackend!.FreeDeviceTokenId(_embedToken);
         _embedToken = 0;
         _embedBackend = null;

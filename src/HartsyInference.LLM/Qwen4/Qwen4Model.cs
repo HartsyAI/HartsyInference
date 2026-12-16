@@ -962,6 +962,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int T = ids.Length, start = st.Length;
         AdvancePasses++;
         _ropeDelta = 0;
+        _selectionStepWritten.Clear();
         // A text row after an image: its positions are the row index plus the offset the image left, the same on all three axes.
         bool textAfterImage = positions is null && st.PositionDelta != 0;
         // After an image the text positions run behind the row index, so they are spelled out on all three axes.

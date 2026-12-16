@@ -79,6 +79,10 @@ public sealed partial class Qwen4Model
             return GateAndProject(be, ctx1.IntoShape(new TensorShape(1, Hq * hd)), gateRows, 1, Hq * hd, sa);
         }
 
+        // Past the budget a one-token text step selects with its counts on the device, the same work at every step (a captured step replays it).
+        if (T == 1 && !allVisible && positions is null && SelectionStepReady(be, cache))
+            return SelectedAttentionStep(be, cache, xT, qNorm, kNorm, vT, gateRows, layer, sa);
+
         // Rotary at the absolute positions P..P+T-1 (or the M-RoPE phases); the tables are shared by the layers of this step on one backend.
         (Tensor cosT, Tensor sinT) = RopeTables(be, P, T, positions);
         using Tensor qRot = qNorm.IntoShape(new TensorShape(1, T, Hq, hd));
