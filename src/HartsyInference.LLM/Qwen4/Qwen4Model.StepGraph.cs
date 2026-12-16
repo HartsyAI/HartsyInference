@@ -168,8 +168,7 @@ public sealed partial class Qwen4Model
         if (_ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) have) && have.Cos.Shape[0] >= rows) return have;
         int capacity = InitialRopeRows;
         while (capacity < rows) capacity *= 2;
-        // One entry per rotated element (the decode rotation reads the table's width as its row stride): past the 2,048-token budget the
-        // table reaches tens of thousands of rows, and a head-wide one was four times the bytes to build and upload on that step.
+        // One entry per rotated element: the decode rotation reads the table's width as its row stride.
         int R = _cfg.RotaryDim, half = R / 2;
         float[] cos = new float[(long)capacity * R], sin = new float[(long)capacity * R];
         Parallel.For(0, half, j =>
@@ -196,7 +195,8 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>True when this one-token step may try captured graphs: opted in, no capture has failed, and every backend keeps a device
-    /// position buffer. Whether each segment captures (fused MoE, no expert offload, every key visible) is decided per segment.</summary>
+    /// position buffer. Whether each segment captures (fused MoE, no expert offload, and past the budget a step that selects on the device)
+    /// is decided per segment.</summary>
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
         if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed) return false;
