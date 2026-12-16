@@ -53,7 +53,7 @@ public static class RecipeRegistryValidator
         CheckMusic(recipe.Name, recipe.Defaults, recipe.Constraints, problems);
         foreach (string variant in recipe.Variants)
         {
-            CheckMusic($"{recipe.Name} (variant '{variant}')", recipe.DefaultsFor(variant), recipe.Constraints, problems);
+            CheckMusic($"{recipe.Name} (variant '{variant}')", recipe.DefaultsFor(variant), recipe.ConstraintsFor(variant), problems);
         }
         return problems;
     }

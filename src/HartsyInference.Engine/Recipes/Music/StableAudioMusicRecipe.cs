@@ -17,6 +17,7 @@ public sealed class StableAudioMusicRecipe : IMusicRecipe
     /// <inheritdoc/>
     public MusicConstraints Constraints { get; } = new MusicConstraints
     {
+        Inputs = MusicInputs.Steps,
         MaxDurationSeconds = StableAudioDitConfig.OpenSmall.MaxLatentTokens
             * (double)StableAudioDitConfig.OpenSmall.VaeDownsample / StableAudioDitConfig.OpenSmall.SampleRate,
     };

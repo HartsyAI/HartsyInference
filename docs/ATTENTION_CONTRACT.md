@@ -63,6 +63,13 @@ Without the causal rule every row attends all `lengths[b]` keys. Such a call lea
 carries no other position-dependent or additive term: a window, a block size, a bias, a softcap, sinks and ALiBi are
 refused.
 
+The lengths may also be **on the device** (`AttentionCall.DeviceSequenceLengths`, an I32 `[B]` tensor beside the host
+lengths): the kernel reads them there, so a captured decode step attends whatever its owner wrote before the replay. The
+host lengths then only bound the work (the split geometry) and must each be at least the device value; the result is the
+call with the device lengths. Only a row that declares `DeviceSequenceLengths` takes such a call: every other row
+excludes it (it would attend up to the host bound), and a backend without such a row refuses it. CUDA's
+`flash.decode.lengths` (F.9) and `flash.decode.lengths.paged` (F.10) declare it; the host reference and Vulkan do not.
+
 A call with sequence lengths may also be **paged** (`AttentionCall.FromPagedDecodeWithLengths`): its `B` sequences share
 one layer's page buffers (key and value batch 1, whatever `B` is), and the I32 page table holds one line of equal width
 per sequence, `[B, pages per line]`. Row `r` of sequence `b` is buffer row `table[b, r / pageSize] × pageSize + r mod

@@ -1,4 +1,3 @@
-using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
@@ -35,14 +34,15 @@ internal sealed class OobleckResidualUnit(string prefix, int dim, int dilation)
     private Tensor? _conv1W, _conv1B;
     private Tensor? _conv2W, _conv2B;
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    /// <summary>Loads the unit's weights. Every tensor this unit creates goes to <paramref name="owned"/>; a borrowed F32 bias does not.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, ICollection<IDisposable> owned)
     {
-        (_snake1Alpha, _snake1Beta) = OobleckOps.LoadSnake(w, $"{_prefix}.layers.0", _dim);
-        _conv1W = WeightNormFusion.LoadFused(w, $"{_prefix}.layers.1");
-        _conv1B = WhisperOps.EnsureF32(w[$"{_prefix}.layers.1.bias"]);
-        (_snake2Alpha, _snake2Beta) = OobleckOps.LoadSnake(w, $"{_prefix}.layers.2", _dim);
-        _conv2W = WeightNormFusion.LoadFused(w, $"{_prefix}.layers.3");
-        _conv2B = WhisperOps.EnsureF32(w[$"{_prefix}.layers.3.bias"]);
+        (_snake1Alpha, _snake1Beta) = OobleckOps.LoadSnake(w, $"{_prefix}.layers.0", _dim, owned);
+        _conv1W = OobleckOps.LoadFused(w, $"{_prefix}.layers.1", owned);
+        _conv1B = TensorCasts.EnsureF32(w[$"{_prefix}.layers.1.bias"], owned);
+        (_snake2Alpha, _snake2Beta) = OobleckOps.LoadSnake(w, $"{_prefix}.layers.2", _dim, owned);
+        _conv2W = OobleckOps.LoadFused(w, $"{_prefix}.layers.3", owned);
+        _conv2B = TensorCasts.EnsureF32(w[$"{_prefix}.layers.3.bias"], owned);
     }
 
     /// <summary>Forward — channels-first <c>[B, dim, T]</c>. Returns a fresh tensor; input is NOT disposed.</summary>
