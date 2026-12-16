@@ -92,6 +92,8 @@ picture 119 s. The card peaked at 9.1 GB in use while the caption was written, f
 image model loaded, and peaked at 9.4 GB in the image model. Not run: `native`, `q8_0`, `q5_k`, and a comparison with BFL's Python on the same
 weights.
 
+After the merge of main (its new DeltaNet kernels), the caption for the same request and seed changed from the first sentence on, which is 1,615 characters against 1,695. With `numerics.ssmDeltaV2`, `numerics.ssmDeltaWarprow` and `numerics.ssmScanStaged` set to false, the caption and the picture are bit-identical to the run before the merge, so the change comes from those kernels and not from the upsampler.
+
 ### Other FLUX 3 open weights
 
 On 2026-12-09 BFL's Hugging Face page lists no FLUX 3 Dev or other larger FLUX 3 image model. Its other FLUX 3 releases are the

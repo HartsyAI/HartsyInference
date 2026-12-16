@@ -484,16 +484,16 @@ public sealed class InferenceEngine : IInferenceEngine
         using IDisposable turn = AcquireConstructionTurn(cancel);
         return GenerateWithVramCleanup(() =>
         {
-            // Before any idle pipeline is released: disposing one can sweep the device's activations (a Z-Image pipeline's does), and a held
-            // pipeline's device-only activations must be on the host by then.
-            if (HasCachedPipelines())
-                _backend?.OffloadActivations(long.MaxValue);
             EvictedPipelines idle;
             lock (_pipelineCacheLock)
             {
                 idle = RemoveVictims([.. _recipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))],
                     [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
             }
+            // Before any idle pipeline is released: disposing one can sweep the device's activations (a Z-Image pipeline's does), and a held
+            // pipeline's device-only activations must be on the host by then. Only when a pipeline is still held.
+            if (HasCachedPipelines())
+                _backend?.OffloadActivations(long.MaxValue);
             ReleaseEvicted(idle);
             turn.Dispose();
             return generate();
