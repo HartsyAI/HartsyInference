@@ -741,6 +741,113 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         return new ProbeStep(step, seqLen, ms, ids[0], ids, top, logprobs);
     }
 
+    /// <summary>A follow-up that crosses the reserved context on real weights (run with <c>vram.textContextTokens</c> set, e.g. 32,768).
+    /// Turn 1 is the first <c>QWEN4_GROWTH_FIRST</c> characters of <c>QWEN4_GROWTH_PROMPT_FILE</c> (about 30k tokens); turn 2 appends the
+    /// reply and the next <c>QWEN4_GROWTH_MORE</c> characters, past the reserve. <c>QWEN4_GROWTH_MODE</c>:
+    /// <list type="bullet">
+    /// <item><c>grow</c> (default): turn 2 grows the caches and reuses turn 1; a third turn grows again.</item>
+    /// <item><c>refuse</c>: the growth has no room (the trunk's test hook), so turn 2 drops the conversation by name; turn 3 reuses turn 2.</item>
+    /// <item><c>image</c>: turn 1 also carries <c>QWEN4_IMAGE</c>; turn 2, text only, drops the image conversation by name.</item>
+    /// <item><c>old-routes</c>: the profile is applied before the load; turn 2 prefills in full with no reuse note.</item>
+    /// </list>
+    /// Each reused turn's greedy reply is compared with the same turn prefilled in full under another tenant. Every turn's prompt, cached
+    /// tokens, time to first token, reuse note, decode rate, step-graph counts and each stage's free and pool-idle memory go to the output
+    /// (and to <c>QWEN4_GROWTH_OUT</c>).</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_GROWTH_PROMPT_FILE")]
+    public async Task Chat_GrowthPastTheReserve()
+    {
+        string mode = Environment.GetEnvironmentVariable("QWEN4_GROWTH_MODE") is { Length: > 0 } m ? m : "grow";
+        if (mode == "old-routes")
+            HartsyInference.Core.Configuration.KnobStore.ApplyRunProfile(HartsyInference.Core.Configuration.KnobProfiles.OldRoutes);
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        string text = File.ReadAllText(Environment.GetEnvironmentVariable("QWEN4_GROWTH_PROMPT_FILE")!);
+        int firstChars = ReadPositive("QWEN4_GROWTH_FIRST", 100_000), moreChars = ReadPositive("QWEN4_GROWTH_MORE", 20_000);
+        TextDeviceSlot slot = loaded.Slot();
+        Qwen4SsmModel model = (Qwen4SsmModel)slot.SsmModel!.Model;
+        IBackend[] stages = StageBackends(slot);
+        ITextService service = loaded.Engine.Text;
+        List<string> lines = [$"mode {mode}, device {load.Device}, knobs {Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS")}"];
+        List<string> failures = [];
+
+        string Memory() => string.Join("; ", stages.Select(b =>
+        {
+            DeviceMemoryUsage u = b.GetDeviceMemoryUsage();
+            return $"{b.Device}: free {u.FreeBytes >> 20} MiB, pool idle {u.PoolIdleBytes >> 20} MiB";
+        }));
+        async Task<TextResult> Turn(string name, TextRequest request)
+        {
+            string before = Memory();
+            TextResult r = await service.GenerateAsync(load.Spec, request);
+            StepGraphCounters g = model.Trunk.StepGraphStats;
+            lines.Add($"{name}: prompt {r.PromptTokens}, cached {r.CachedPromptTokens}, ttft {r.PrefillMilliseconds:F0} ms, "
+                + $"decode {r.Usage.DecodeTokensPerSecond:F1} tok/s, note {model.LastReuseNote ?? "none"}; graphs captures {g.Captures} "
+                + $"recaptures {g.Recaptures} graph steps {g.GraphSteps} eager {g.EagerSteps} oom backoffs {g.OutOfMemoryBackoffs}");
+            lines.Add($"  memory before: {before}");
+            lines.Add($"  memory after:  {Memory()}");
+            return r;
+        }
+        TextRequest Ask(List<TextMessage> messages) => new()
+        {
+            Messages = messages, Device = load.Device, Placement = load.PlacementRequested, Temperature = 0, Greedy = true, MaxTokens = 48,
+            EnableThinking = false,
+        };
+
+        string opening = text[..Math.Min(firstChars, text.Length)];
+        TextMessage firstMessage = new() { Role = TextRole.User, Content = opening + "\n\nWhat does this code do? Answer in two sentences." };
+        if (mode == "image")
+        {
+            string imagePath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
+            DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(imagePath));
+            firstMessage = new() { Role = TextRole.User, Content = "What is in this image? Answer in one sentence.",
+                Images = [new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height }] };
+        }
+        List<TextMessage> history = [firstMessage];
+        TextResult one = await Turn("turn 1", Ask(history));
+        if (mode == "refuse") model.Trunk.GrowRoomForTest = 0;
+        string more = text[Math.Min(firstChars, text.Length)..Math.Min(firstChars + moreChars, text.Length)];
+        List<TextMessage> second = mode == "image"
+            ? [new TextMessage { Role = TextRole.User, Content = text[..Math.Min(firstChars, text.Length)] + "\n\nWhat does this code do?" }]
+            : [.. history, new TextMessage { Role = TextRole.Assistant, Content = one.Text },
+                new TextMessage { Role = TextRole.User, Content = more + "\n\nAnd this part? One sentence." }];
+        TextResult two = await Turn("turn 2", Ask(second));
+        string? note = model.LastReuseNote;
+        model.Trunk.GrowRoomForTest = null;
+        TextResult full = await Turn("turn 2, full prefill (other tenant)", Ask(second) with { TenantId = "qwen4-growth-cold" });
+        lines.Add($"turn 2 replies equal: {two.Text == full.Text}");
+        if (two.Text != full.Text) lines.Add($"  reused: {two.Text}\n  full:   {full.Text}");
+        switch (mode)
+        {
+            case "grow":
+                if (two.CachedPromptTokens < one.PromptTokens - Qwen4SsmModel.MarkLead) failures.Add($"turn 2 reused {two.CachedPromptTokens}");
+                if (note is null || !note.StartsWith("grew", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                break;
+            case "refuse":
+                if (two.CachedPromptTokens != 0) failures.Add($"turn 2 reused {two.CachedPromptTokens} with no room");
+                if (note is null || !note.Contains("growing the attention caches", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                break;
+            case "image":
+                if (note is null || !note.Contains("image", StringComparison.Ordinal)) failures.Add($"turn 2's note: {note}");
+                break;
+            case "old-routes":
+                if (two.CachedPromptTokens != 0 || note is not null) failures.Add($"old-routes reused {two.CachedPromptTokens}, note {note}");
+                break;
+        }
+        if (mode is "grow" or "refuse")
+        {
+            // A third turn on the conversation turn 2 left (grown, or rebuilt after the drop) reuses it, and a long one grows it again.
+            string further = text[Math.Min(firstChars + moreChars, text.Length)..Math.Min(firstChars + 2 * moreChars, text.Length)];
+            List<TextMessage> third = [.. second, new TextMessage { Role = TextRole.Assistant, Content = two.Text },
+                new TextMessage { Role = TextRole.User, Content = further + "\n\nAnd this? One sentence." }];
+            // The full turn 2 under the other tenant replaced the held conversation; turn 2 again under the default tenant rebuilds it.
+            await Turn("turn 2 again (rebuilds the conversation)", Ask(second));
+            TextResult three = await Turn("turn 3", Ask(third));
+            if (three.CachedPromptTokens == 0) failures.Add("turn 3 reused nothing");
+        }
+        foreach (string line in lines) output.WriteLine(line);
+        if (ResolveOutput("QWEN4_GROWTH_OUT") is { } outPath) File.WriteAllLines(outPath, lines);
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
     /// <summary>A long conversation's follow-up turn on real weights: turn 1 is <c>QWEN4_REUSE_PROMPT_FILE</c>'s text as the user message, turn 2
     /// appends the reply and a short question. Prints each turn's prompt and cached tokens and time to first token, then turn 2 again with the
     /// state dropped (a full re-prefill) and whether its greedy reply is the same. With <c>QWEN4_REUSE_OUT</c> the lines go to that file.</summary>

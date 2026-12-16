@@ -42,7 +42,9 @@ longer one gets caches of its own size when every stage has room, and is otherwi
 prompt starts with the last conversation (its prompt, or its prompt and reply as generated) keeps that state and prefills only the new
 tokens. When the follow-up outgrows the context the state's caches were sized for, the caches grow in place to the longer context (with
 the same room for later turns, or exactly the need when the stage has no room for that), keeping every held row, after the same
-per-stage memory check a new context gets; without the room the conversation is dropped and the follow-up prefills in full. Either way
+per-stage memory check a new context gets, and the grown caches stay allocated for the conversation's life (an explicit
+`vram.textContextTokens` is then no ceiling for a held conversation); without the room the conversation is dropped and the follow-up
+prefills in full. Either way
 the log says so (`[Qwen4] Conversation reuse: grew ...` or `dropped ...: <reason>`), and the reason is on the request's
 `[TextService] Request:` line. A conversation past the reserve is sized with room for its next turns (4,096
 tokens or a quarter of the prompt) so it keeps reusing; that room is allocated with the caches and held for the conversation's life,

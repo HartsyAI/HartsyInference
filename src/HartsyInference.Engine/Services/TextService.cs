@@ -498,7 +498,9 @@ public sealed partial class TextService : ITextService, IDisposable
             ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens} (cached {usage.CachedPromptTokens}), "
                 + $"ttft_ms {usage.PrefillMilliseconds:F0} (on the model), prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, "
                 + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}{(outcome.ReuseNote is { } note ? $", reuse: {note}" : "")}.")
-            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} (this route does not time its prefill).");
+            : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} "
+                + "(this route does not time its prefill)"
+                + $"{(outcome.ReuseNote is { } untimed ? $", reuse: {untimed}" : "")}.");
         return outcome;
     }
 

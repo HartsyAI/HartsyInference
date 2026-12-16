@@ -240,7 +240,8 @@ public static partial class EngineKnobs
     public static readonly Knob<int> TextContextTokens =
         Int("vram.textContextTokens", 0, KnobScope.Construction, KnobDomain.Vram,
             "Context in tokens a text model's load reserves memory for (llama.cpp's -c): the GGUF placement and Qwen4's attention caches "
-            + "are sized for it (a Qwen4 conversation that outgrows it grows its caches in place when there is room). 0 plans from the loading request: its prompt and max_tokens up to 32,768, at least 8,192.",
+            + "are sized for it (a Qwen4 conversation that outgrows it grows its caches in place when there is room). "
+            + "0 plans from the loading request: its prompt and max_tokens up to 32,768, at least 8,192.",
             v => Math.Clamp(v, 0, 1 << 20));
 
     /// <summary>Streaming/eviction posture when nothing else specifies one: <c>auto</c>, <c>on</c>, or <c>off</c>.</summary>
