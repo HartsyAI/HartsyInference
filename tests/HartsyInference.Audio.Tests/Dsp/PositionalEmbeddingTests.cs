@@ -38,8 +38,8 @@ public sealed class PositionalEmbeddingTests
     [Fact]
     public void AllEqual_RecognisesThePaddingMarker()
     {
-        Assert.True(FourierPositionEmbedding.AllEqual([-0.1f, -0.1f, -0.1f], FourierPositionEmbedding.InvalidCoordinate));
-        Assert.False(FourierPositionEmbedding.AllEqual([-0.1f, 0f, -0.1f], FourierPositionEmbedding.InvalidCoordinate));
+        Assert.True(FourierPositionEmbedding.AllEqual([-0.1f, -0.1f, -0.1f], -0.1f));
+        Assert.False(FourierPositionEmbedding.AllEqual([-0.1f, 0f, -0.1f], -0.1f));
         Assert.True(FourierPositionEmbedding.AllEqual([0f, 0f, 0f], 0f));
     }
 

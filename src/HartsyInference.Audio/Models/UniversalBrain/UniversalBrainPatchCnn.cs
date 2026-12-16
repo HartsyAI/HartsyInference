@@ -69,30 +69,40 @@ public sealed class UniversalBrainPatchCnn
         int n = (int)patches.Shape[0];
         Tensor current = patches;
         int length = _config.PatchSamples;
-        for (int i = 0; i < _convWeight.Length; i++)
+        try
         {
-            int pad = _config.CnnPaddings[i];
-            int outLength = ((length + (2 * pad) - _config.CnnKernels[i]) / _config.CnnStrides[i]) + 1;
-            int channels = _config.CnnChannels[i];
-            Tensor convolved = new(new TensorShape(n, channels, outLength), DType.F32);
-            backend.Conv1d(convolved, current, _convWeight[i], _convBias[i], _config.CnnStrides[i], pad, pad, 1, 1);
-            if (!ReferenceEquals(current, patches))
+            for (int i = 0; i < _convWeight.Length; i++)
+            {
+                int pad = _config.CnnPaddings[i];
+                int outLength = ((length + (2 * pad) - _config.CnnKernels[i]) / _config.CnnStrides[i]) + 1;
+                int channels = _config.CnnChannels[i];
+                using Tensor convolved = new(new TensorShape(n, channels, outLength), DType.F32);
+                backend.Conv1d(convolved, current, _convWeight[i], _convBias[i], _config.CnnStrides[i], pad, pad, 1, 1);
+                if (!ReferenceEquals(current, patches))
+                {
+                    current.Dispose();
+                }
+                current = null!;
+                using Tensor normed = new(convolved.Shape, DType.F32);
+                backend.GroupNorm(normed, convolved, _normWeight[i], _normBias[i], _config.CnnGroups, GroupNormEps);
+                current = new Tensor(normed.Shape, DType.F32);
+                backend.GeluErf(current, normed);
+                length = outLength;
+            }
+            // The last block's result is only read under another shape, so its storage moves (no read-back of a device result, no second upload).
+            using Tensor flat = current.IntoShape(new TensorShape(1, n, Flattened));
+            current = null!;
+            Tensor tokens = new(new TensorShape(1, n, _config.Dim), DType.F32);
+            backend.Linear(tokens, flat, _projWeight, _projBias);
+            return tokens;
+        }
+        catch
+        {
+            if (current is not null && !ReferenceEquals(current, patches))
             {
                 current.Dispose();
             }
-            Tensor normed = new(convolved.Shape, DType.F32);
-            backend.GroupNorm(normed, convolved, _normWeight[i], _normBias[i], _config.CnnGroups, GroupNormEps);
-            convolved.Dispose();
-            Tensor activated = new(normed.Shape, DType.F32);
-            backend.GeluErf(activated, normed);
-            normed.Dispose();
-            current = activated;
-            length = outLength;
+            throw;
         }
-        using Tensor flat = current.Reshape(new TensorShape(1, n, Flattened));
-        Tensor tokens = new(new TensorShape(1, n, _config.Dim), DType.F32);
-        backend.Linear(tokens, flat, _projWeight, _projBias);
-        current.Dispose();
-        return tokens;
     }
 }

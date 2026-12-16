@@ -6,9 +6,6 @@ namespace HartsyInference.Audio.Dsp.Positional;
 /// model sees the angles its checkpoint was trained on.</remarks>
 public static class FourierPositionEmbedding
 {
-    /// <summary>The marker a padding channel carries instead of a position (every coordinate equal to it).</summary>
-    public const float InvalidCoordinate = -0.1f;
-
     /// <summary>The width of the embedding of <paramref name="dims"/> coordinates over <paramref name="frequencyCount"/> frequencies.</summary>
     public static int Width(int dims, int frequencyCount) => 2 * dims * frequencyCount;
 
