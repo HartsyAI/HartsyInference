@@ -37,7 +37,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
 
         string Find(string name) => Directory.EnumerateFiles(dir, Path.GetFileName(name), SearchOption.AllDirectories).FirstOrDefault()
             ?? throw new FileNotFoundException($"{name} is not under {dir}");
-        string config = Find("config.json"), tokenizer = Find("tokenizer.json"), codec = Find("codec.safetensors");
+        string config = Find("config.json"), codec = Find("codec.safetensors");
         string audio = Find(release.Audio.Name), firstShard = Find(release.FirstShard.Name);
         Find(release.SecondShard.Name);   // the reader finds it beside the first
 
@@ -45,7 +45,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         (long freeBefore, long total) = backend.GetVramInfo();
         Stopwatch clock = Stopwatch.StartNew();
         Haru122bModel.ExpertCacheScope? scope = null;
-        using HaruPipeline pipeline = HaruPipeline.LoadGguf(backend, config, tokenizer, firstShard, [audio, codec],
+        using HaruPipeline pipeline = HaruPipeline.LoadGguf(backend, config, null, firstShard, [audio, codec],
             attachExpertOffload: target => scope = Haru122bModel.AttachExperts(backend, release, target));
         double loadSeconds = clock.Elapsed.TotalSeconds;
         Assert.NotNull(scope);

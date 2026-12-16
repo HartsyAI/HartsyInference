@@ -25,13 +25,12 @@ internal static class Haru122bModel
 
     private const string Category = "tts";
     private const string ConfigFile = "config.json";
-    private const string TokenizerFile = "tokenizer.json";
     private const string CodecFile = "codec.safetensors";
     private const int Layers = 48, Hidden = 3072, ExpertWidth = 1024;
     private const long NvfpBlockElements = 64, NvfpBlockBytes = 36;
 
     /// <summary>The audio file (head and projectors) and the codec, which both live on the device.</summary>
-    private const long SpeechFileBytes = 1_083_769_096L + 1_374_843_134L;
+    internal const long SpeechFileBytes = 1_083_769_096L + 1_374_843_134L;
 
     /// <summary>Device bytes kept free of the expert cache for the attention caches, the recurrent state, the head and the codec's activations.</summary>
     internal const long ReserveBytes = 2560L << 20;
@@ -73,7 +72,7 @@ internal static class Haru122bModel
             : throw new ArgumentException($"Unknown Haru-122B release '{variant}'; expected 160e or 192e (for example 'haru-122b:192e').", nameof(variant));
     }
 
-    /// <summary>The files of the pinned release: the shared config, tokenizer and codec, the audio file, the second shard, and the first shard
+    /// <summary>The files of the pinned release: the shared config and codec (the tokenizer is the GGUF's own), the audio file, the second shard, and the first shard
     /// last, which is the file the GGUF reader opens and which finds the second beside it.</summary>
     internal static IReadOnlyList<AudioModelFile> Files(string variant)
     {
@@ -81,7 +80,6 @@ internal static class Haru122bModel
         return
         [
             new(ConfigFile, Sha256: "0af8c11820138528b1b596f8dbf90f5b4e696f1343270e8869e6718c5ee1cbe0"),
-            new(TokenizerFile, Sha256: "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"),
             new(CodecFile, Sha256: "18ba7d8e48034f7ffc5ecd91c95f1d1756d17bca4c0593644143ad556a3222f3"),
             release.Audio,
             release.SecondShard,
@@ -135,7 +133,7 @@ internal static class Haru122bModel
         }
         CheckDeviceMemory(release, backend.GetVramInfo().TotalBytes, backend.Capabilities.Name);
         IReadOnlyDictionary<string, string> paths = await AudioModelCache.FetchAllAsync(Repo, Files(variant), Category, Revision, ct: cancel).ConfigureAwait(false);
-        HaruPipeline pipeline = await Task.Run(() => HaruPipeline.LoadGguf(backend, paths[ConfigFile], paths[TokenizerFile], paths[release.FirstShard.Name],
+        HaruPipeline pipeline = await Task.Run(() => HaruPipeline.LoadGguf(backend, paths[ConfigFile], null, paths[release.FirstShard.Name],
             [paths[release.Audio.Name], paths[CodecFile]], attachExpertOffload: target => AttachExperts(backend, release, target)), cancel).ConfigureAwait(false);
         Logs.Info($"[Audio][Haru] Haru-122B {release.Name} ready.");
         return new HaruModel.HaruRunner(pipeline);

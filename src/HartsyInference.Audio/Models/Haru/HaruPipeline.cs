@@ -7,6 +7,7 @@ using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Audio.Models.Haru;
@@ -94,22 +95,19 @@ public sealed class HaruPipeline : IDisposable
     /// projectors and codec from <paramref name="speechFiles"/> (the audio file and <c>codec.safetensors</c>). The trunk keeps the GGUF's
     /// quantization, the experts packed and mapped from the file. <paramref name="dequantizeToF32"/> expands it for a backend that cannot
     /// multiply by quantized weights, which only a small checkpoint can afford.</summary>
+    /// <param name="tokenizerPath">A <c>tokenizer.json</c> for a GGUF that carries no vocabulary of its own; ignored when it does.</param>
     /// <param name="attachExpertOffload">Gives the routed experts to something that owns where they live (a device cache): called once the dense
     /// weights are resident, with the trunk, and the pipeline disposes what it returns before the trunk. When null the experts are made
     /// resident with everything else, where they fit.</param>
-    public static HaruPipeline LoadGguf(IBackend backend, string configPath, string tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
+    public static HaruPipeline LoadGguf(IBackend backend, string configPath, string? tokenizerPath, string ggufPath, IReadOnlyList<string> speechFiles,
         int capacity = DefaultCapacity, bool dequantizeToF32 = false, Func<IExpertOffloadTarget, IDisposable>? attachExpertOffload = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         HaruConfig config = HaruConfig.FromJson(File.ReadAllText(configPath));
-        HaruTextCodec text;
-        using (FileStream json = File.OpenRead(tokenizerPath))
-        {
-            text = HaruTextCodec.From(HaruTokenizer.Load(json, config));
-        }
         HaruGgufCheckpoint checkpoint = HaruGgufCheckpoint.Open(ggufPath, speechFiles, Math.Min(capacity, config.Lm.MaxPositionEmbeddings), dequantizeToF32);
         try
         {
+            HaruTextCodec text = HaruTextCodec.From(TrunkTokenizer(checkpoint.Metadata, config, tokenizerPath));
             return Build(backend, config, text, checkpoint.Speech, checkpoint, new HaruLm(config, checkpoint.Speech, checkpoint.TakeTrunk(), capacity),
                 attachExpertOffload);
         }
@@ -118,6 +116,22 @@ public sealed class HaruPipeline : IDisposable
             checkpoint.Dispose();
             throw;
         }
+    }
+
+    /// <summary>The GGUF's own vocabulary when it has one (a release's file holds the speech control tokens at the ids its config names), else the
+    /// <c>tokenizer.json</c> given, else an error that says what is missing.</summary>
+    private static GgufTokenizer TrunkTokenizer(GgufMetadata metadata, HaruConfig config, string? tokenizerPath)
+    {
+        if (metadata.GetStringArray("tokenizer.ggml.tokens") is not null)
+        {
+            return HaruTokenizer.FromGguf(metadata, config);
+        }
+        if (string.IsNullOrEmpty(tokenizerPath))
+        {
+            throw new InvalidDataException("The GGUF carries no tokenizer (tokenizer.ggml.tokens) and no tokenizer.json was given.");
+        }
+        using FileStream json = File.OpenRead(tokenizerPath);
+        return HaruTokenizer.Load(json, config);
     }
 
     /// <summary>Builds the pipeline over already-mapped weights, which <paramref name="owner"/> keeps alive; the text codec stands in for a

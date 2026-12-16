@@ -44,7 +44,7 @@ public sealed class Haru122bCatalogTests
     public async Task TheFilesAreHashedAndTheFirstShardComesLast(string variant)
     {
         IReadOnlyList<AudioModelFile> files = await Haru122bModel.Descriptor.ResolveFiles!(variant, CancellationToken.None);
-        Assert.Equal(6, files.Count);
+        Assert.Equal(5, files.Count);   // the tokenizer is the GGUF's own
         Assert.All(files, static f => Assert.Equal(64, f.Sha256!.Length));
         Assert.EndsWith($"{variant}-00001-of-00002.gguf", files[^1].Name, StringComparison.Ordinal);
         Assert.Contains(files, f => f.Name == "codec.safetensors");
