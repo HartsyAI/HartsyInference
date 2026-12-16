@@ -278,6 +278,8 @@ public static class CudaMemory
     {
         if (dptr != 0)
         {
+            // A free inside a capture is recorded into the graph, so the graph no longer owns the buffer and must not free it again.
+            state.CaptureGraphAllocations?.Remove(dptr);
             if (state.TrackCaptureWindow)
             {
                 lock (state.CaptureAllocs)
