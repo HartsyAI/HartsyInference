@@ -445,18 +445,22 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> Qwen4StepGraph =
         Bool("numerics.qwen4StepGraph", true, KnobScope.Runtime, KnobDomain.Numerics,
             "Replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it; =0 runs every step eagerly. A " +
-            "stage with an expert offload, a step past the attention budget and a step after an image run eagerly (StepGraphCounters " +
-            "counts them). The replay runs the eager step's kernels, so the results are the same. The capture is thread-local " +
-            "(CaptureGraph): another thread's or another model's allocations during it are not refused; a failed capture runs that step " +
-            "eagerly, and repeated failures turn the graphs off for the model. A settings change (or a request's own knob profile) " +
-            "captures again, so a replay runs the kernels the settings choose now.");
+            "stage with an expert offload and every step past the attention budget run eagerly (StepGraphCounters counts them); a text " +
+            "step after an image replays too, rotating from its own device position. The replay runs the eager step's kernels, so the " +
+            "results are the same. The capture is thread-local (CaptureGraph): another thread's or another model's allocations during it " +
+            "are not refused; a failed capture runs that step eagerly, and repeated failures turn the graphs off for the model. A capture " +
+            "or launch that runs out of device memory is not counted: every graph on that device is released and that stretch of layers " +
+            "runs eagerly for its own back-off (16 steps, doubling while it keeps running out) before capturing again. A settings change " +
+            "(or a request's own knob profile) captures again, so a replay runs the kernels the settings choose now.");
 
-    /// <summary>Runs the Qwen4 n-gram layer of a one-token text step on its device stage (see <c>Qwen4Model.DeviceNgram</c>).</summary>
+    /// <summary>Runs the Qwen4 n-gram layer of a one-token text step on its device stage (see <c>Qwen4Model.DeviceNgram</c>); read when the model is
+    /// built.</summary>
     public static readonly Knob<bool> Qwen4DeviceNgram =
-        Bool("numerics.qwen4DeviceNgram", true, KnobScope.Runtime, KnobDomain.Numerics,
+        Bool("numerics.qwen4DeviceNgram", true, KnobScope.Construction, KnobDomain.Numerics,
             "Runs the gate and dilated conv of the Qwen4 n-gram layer of a one-token text step on the device (the host still hashes the " +
-            "ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode " +
-            "(numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
+            "ids and reads the table rows), so the stream stays there and the step graph captures the whole step. Read when the model " +
+            "is loaded, with numerics.sdpaNoTf32: the exact mode keeps the host layer; =0 keeps it everywhere. A change takes effect at " +
+            "the next load.");
 
     /// <summary>Runs the Qwen4 n-gram layer of a many-row pass on its device stage (<c>Qwen4PleLayer.ForwardRows</c>).</summary>
     public static readonly Knob<bool> Qwen4DeviceNgramRows =
