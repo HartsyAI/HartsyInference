@@ -18,12 +18,18 @@ internal sealed record AceFlashVocabulary(int TextEnd, int TurnEnd, int PlanEnd,
     internal bool Ends(AceFlashStage stage, int id) => id == TextEnd || id == TurnEnd || (stage == AceFlashStage.Plan && id == PlanEnd);
 
     /// <summary>The run of ids a stage draws from; <see cref="Allow"/> removes the ones inside it that it may not write.</summary>
-    internal (int First, int Count) Window(AceFlashStage stage) => stage == AceFlashStage.Plan ? (0, FirstMusic) : (TextEnd, Size - TextEnd);
+    internal (int First, int Count) Window(AceFlashStage stage) => stage switch
+    {
+        AceFlashStage.Plan => (0, FirstMusic),
+        AceFlashStage.Score => (0, TextEnd),
+        _ => (TextEnd, Size - TextEnd),
+    };
 
-    /// <summary>Takes the ids a stage may not write out of the logits of its window: the plan may write anything but music, the music stage only music and the two end tokens.</summary>
+    /// <summary>Takes the ids a stage may not write out of the logits of its window: the plan may write anything but music, the score only
+    /// ordinary text, the music stage only music and the two end tokens.</summary>
     internal void Allow(AceFlashStage stage, Span<float> logits)
     {
-        if (stage == AceFlashStage.Plan) return;
+        if (stage != AceFlashStage.Music) return;
         for (int id = TextEnd; id < FirstMusic; id++)
         {
             if (id != TextEnd && id != TurnEnd) logits[id - TextEnd] = float.NegativeInfinity;
