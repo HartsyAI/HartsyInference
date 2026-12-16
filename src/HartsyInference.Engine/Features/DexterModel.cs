@@ -80,7 +80,7 @@ public sealed class DexterModel : IDisposable
             DexterHeads heads = new(config, text.HiddenSize, source.Weights);
             // The frame is capped at the checkpoint's own pixel limit, inside the processor's range; every resize is antialiased, as upstream's is.
             Qwen3VlImageProcessor images = new(tower.Config, checked((int)minPixels), checked((int)Math.Min(maxPixels, vision.MaxImagePixels)),
-                maxSideLength: 0, mean, std, antialias: true);
+                maxSideLength: 0, mean, std, resample: VisionResample.BilinearAntialias);
             return new DexterModel(source, config, vision, tower, trunk, heads, images);
         }
         catch
