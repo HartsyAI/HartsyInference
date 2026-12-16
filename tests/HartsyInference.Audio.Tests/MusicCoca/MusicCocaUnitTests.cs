@@ -67,6 +67,15 @@ public sealed class MusicCocaUnitTests
     }
 
     [Fact]
+    public void MapperNoise_RefusesANegativeSeed_AsNumpyDoes()
+    {
+        ArgumentOutOfRangeException error = Assert.Throws<ArgumentOutOfRangeException>(() => MusicCocaTextModel.MapperNoise(-1));
+        Assert.Equal("seed", error.ParamName);
+        Assert.Equal(1.7640524f, MusicCocaTextModel.MapperNoise(0)[0]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => MusicCocaTextModel.MapperNoise(int.MinValue));
+    }
+
+    [Fact]
     public void Normalize_ScalesToUnitLengthAndLeavesZeroAlone()
     {
         float[] v = [3f, 4f];

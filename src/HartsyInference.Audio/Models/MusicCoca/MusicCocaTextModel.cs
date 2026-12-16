@@ -88,8 +88,11 @@ public sealed class MusicCocaTextModel : IDisposable
 
     /// <summary>The mapper noise upstream draws for <paramref name="seed"/>: NumPy legacy normals cast to
     /// float32.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="seed"/> is negative: NumPy's <c>RandomState</c> raises for it, and a cast would
+    /// silently turn it into a large seed.</exception>
     public static float[] MapperNoise(int seed)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(seed);
         float[] noise = new float[Width];
         new NumpyRandomState((uint)seed).FillStandardNormal(noise);
         return noise;
