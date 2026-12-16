@@ -539,7 +539,7 @@ public sealed partial class TextService : ITextService, IDisposable
         GenOutcome outcome = default;
         // The per-request free releases the model under the device gate, inside the lambda; its collection runs after the lambda has returned,
         // since a frame that touched the model can still hold it (see UnloadSlot).
-        long freedBytes = -1;
+        bool freed = false;
         Action generate = () =>
         {
             // The round gate (when the server sets one) is taken before the device gate, the order scheduled rounds take them in, so the two cannot deadlock.
@@ -570,10 +570,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 // ReleaseSlotModel throws while scheduled requests hold leases. None can here: this method drained them above, and none start while
                 // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
-                {
-                    long heldBefore = NativeBuffer.LiveBytes;
-                    if (ReleaseSlotModel(slot)) freedBytes = heldBefore - NativeBuffer.LiveBytes;
-                }
+                    freed = ReleaseSlotModel(slot);
             }
         };
         // With continuous batching on, the API does not queue text requests itself, so a pipeline request takes the engine's pipeline gate here: the same
@@ -588,7 +585,8 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         finally
         {
-            if (freedBytes >= 0) CollectReleased(freedBytes, reclaim: true);
+            // Aggressive, as an explicit unload: the next request reloads the whole model anyway.
+            if (freed) CollectReleased(reclaim: true);
         }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
@@ -2792,45 +2790,39 @@ public sealed partial class TextService : ITextService, IDisposable
         }
     }
 
-    /// <summary>Host buffers a released model must have held for an unload to hand the freed memory back to the OS; below it the plain
-    /// collection is enough.</summary>
-    private const long ReclaimMinBytes = 1L << 30;
-
     /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds
-    /// <c>slot.Lock</c>. Returns whether a model was actually resident. A model that held at least <see cref="ReclaimMinBytes"/> of host buffers
-    /// has glibc's arenas trimmed after it; with <paramref name="reclaim"/> (an explicit unload, or a model switch whose next load is checked
-    /// against free RAM) the last collection is also aggressive. A failed load skips that process-wide pause; the per-request free
-    /// (<see cref="RunPipeline"/>) takes it, since its next request reloads the whole model anyway.</summary>
+    /// <c>slot.Lock</c>. Returns whether a model was actually resident. With <paramref name="reclaim"/> (an explicit unload, or a model switch
+    /// whose next load is checked against free RAM) the freed memory also goes back to the OS (<see cref="CollectReleased"/>); a failed load
+    /// collects only.</summary>
     private bool UnloadSlot(TextDeviceSlot slot, bool reclaim = false)
     {
-        long heldBefore = NativeBuffer.LiveBytes;
         if (!ReleaseSlotModel(slot)) return false;
         // Collected here, after the frame that released the model has returned: a temporary there can still hold it, and a collection
         // inside that frame keeps every managed weight array alive.
-        CollectReleased(heldBefore - NativeBuffer.LiveBytes, reclaim);
+        CollectReleased(reclaim);
         return true;
     }
 
-    /// <summary>Collects after a model's release, from a frame that no longer references it: a plain collection, and for a model that held at
-    /// least <see cref="ReclaimMinBytes"/> of host buffers the arena trim, with an aggressive collection when <paramref name="reclaim"/>.</summary>
-    private static void CollectReleased(long released, bool reclaim)
+    /// <summary>Collects after a model's release, from a frame that no longer references it. With <paramref name="reclaim"/> the last
+    /// collection is aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions, and glibc's arenas are trimmed of the
+    /// pages they keep after the native buffers are freed; without both, the process keeps GBs after an unload and the next load's RAM check
+    /// refuses it. Every model gets it, whatever its size: its host memory is spread over managed arrays, native buffers, mappings and
+    /// page-locked copies, and the pause is small beside the load that follows (UnloadCollectionPauseBenchmark).</summary>
+    private static void CollectReleased(bool reclaim)
     {
         GC.Collect();
         GC.WaitForPendingFinalizers();
-        if (released < ReclaimMinBytes)
+        if (!reclaim)
         {
             GC.Collect();
             return;
         }
-        // Aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions; the trim returns the arena pages glibc keeps after
-        // the native buffers are freed. Without them the process keeps GBs after an unload and the next load's RAM check refuses it.
         long started = Stopwatch.GetTimestamp();
-        if (reclaim) GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        else GC.Collect();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         double collectMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         HostMemory.TrimAndLog("text model unload");
-        Logs.Info($"[TextService] Unload released {released >> 20:N0} MB of host buffers: {(reclaim ? "aggressive" : "plain")} collection "
-            + $"{collectMs:F0} ms, with the arena trim {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms.");
+        Logs.Info($"[TextService] Unload returned the freed host memory: aggressive collection {collectMs:F0} ms, with the arena trim "
+            + $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms.");
     }
 
     /// <summary>The release half of <see cref="UnloadSlot"/>: disposes what the slot holds and records the deployments it served.</summary>
