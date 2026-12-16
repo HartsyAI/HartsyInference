@@ -1,3 +1,5 @@
+// The decomposed relative-position attention follows Meta's segment-anything (Apache-2.0) `add_decomposed_rel_pos` and `get_rel_pos`, as used
+// by baidu/Unlimited-SVG deepencoder.py @ cc45db73 (MIT); the row-wise evaluation is this engine's own.
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
@@ -72,14 +74,17 @@ public sealed class VitRelPosAttention : IDisposable
         }
 
         float scale = 1f / MathF.Sqrt(_headDim);
+        // No Reshape of a device result anywhere below: a view reads the device copy back and, as an output, would own the result instead of the
+        // tensor the caller holds. The permute ops count elements only, so they take the tensors as they are, and a tensor that two ops want in
+        // different shapes changes shape through IntoShape, which moves the device buffer with it.
         using Tensor keyHeads = new(new TensorShape(batch, _heads, n, _headDim), DType.F32);
         using Tensor valueHeads = new(new TensorShape(batch, _heads, n, _headDim), DType.F32);
-        backend.Permute0213(keyHeads, k.Reshape(new TensorShape(batch, n, _heads, _headDim)), n, _heads, _headDim);
-        backend.Permute0213(valueHeads, v.Reshape(new TensorShape(batch, n, _heads, _headDim)), n, _heads, _headDim);
+        backend.Permute0213(keyHeads, k, n, _heads, _headDim);
+        backend.Permute0213(valueHeads, v, n, _heads, _headDim);
 
-        // Grid rows outermost, so one query row of every grid is a contiguous block of [batch·W, C].
-        using Tensor queryRows = new(new TensorShape(1, _gridH, batch, _gridW * c), DType.F32);
-        backend.Permute0213(queryRows, q.Reshape(new TensorShape(1, batch, _gridH, _gridW * c)), batch, _gridH, _gridW * c);
+        // Grid rows outermost, so one query row of every grid is a contiguous block of [batch*W, C].
+        using Tensor queryRows = new(new TensorShape((long)_gridH * batch * _gridW, c), DType.F32);
+        backend.Permute0213(queryRows, q, batch, _gridH, _gridW * c);
 
         int rowQueries = batch * _heads * _gridW;
         EnsureGatherIndex(backend, rowQueries * _gridH, _gridH);
@@ -87,36 +92,42 @@ public sealed class VitRelPosAttention : IDisposable
         for (int qh = 0; qh < _gridH; qh++)
         {
             using Tensor slice = new(new TensorShape(batch * _gridW, c), DType.F32);
-            backend.SliceRows(slice, queryRows.Reshape(new TensorShape(_gridH * batch * _gridW, c)), qh * batch * _gridW);
-            using Tensor queryHeads = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
-            backend.Permute0213(queryHeads, slice.Reshape(new TensorShape(batch, _gridW, _heads, _headDim)), _gridW, _heads, _headDim);
+            backend.SliceRows(slice, queryRows, qh * batch * _gridW);
+            Tensor queryHeads4 = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
+            backend.Permute0213(queryHeads4, slice, _gridW, _heads, _headDim);
 
             using Tensor relH = new(new TensorShape(rowQueries, _gridH), DType.F32);
-            backend.MatMul(relH, queryHeads.Reshape(new TensorShape(rowQueries, _headDim)), _heightTables[qh]);
+            using Tensor queryFlat = queryHeads4.IntoShape(new TensorShape(rowQueries, _headDim));
+            backend.MatMul(relH, queryFlat, _heightTables[qh]);
+            using Tensor queryHeads = queryFlat.IntoShape(new TensorShape(batch, _heads, _gridW, _headDim));
 
             using Tensor byColumn = new(new TensorShape(_gridW, batch * _heads, _headDim), DType.F32);
-            backend.Permute0213(byColumn, slice.Reshape(new TensorShape(1, batch, _gridW, c)), batch, _gridW, c);
+            backend.Permute0213(byColumn, slice, batch, _gridW, c);
             using Tensor relWColumns = new(new TensorShape(_gridW, batch * _heads, _gridW), DType.F32);
             backend.BatchedMatMul(relWColumns, byColumn, _widthTables);
             using Tensor relWBatch = new(new TensorShape(batch, _gridW, _heads, _gridW), DType.F32);
-            backend.Permute0213(relWBatch, relWColumns.Reshape(new TensorShape(1, _gridW, batch, _heads * _gridW)), _gridW, batch, _heads * _gridW);
-            using Tensor relWHeads = new(new TensorShape(batch, _heads, _gridW, _gridW), DType.F32);
+            backend.Permute0213(relWBatch, relWColumns, _gridW, batch, _heads * _gridW);
+            Tensor relWHeads = new(new TensorShape(batch, _heads, _gridW, _gridW), DType.F32);
             backend.Permute0213(relWHeads, relWBatch, _gridW, _heads, _gridW);
-            Tensor relW = relWHeads.Reshape(new TensorShape(rowQueries, _gridW));
+            using Tensor relW = relWHeads.IntoShape(new TensorShape(rowQueries, _gridW));
 
-            using Tensor bias = new(new TensorShape((long)rowQueries * _gridH, _gridW), DType.F32);
-            backend.GatherRows(bias, relW, _gatherIndex!);
-            backend.BroadcastAdd(bias, relH.Reshape(new TensorShape((long)rowQueries * _gridH)), rowQueries * _gridH, _gridW);
+            Tensor bias2 = new(new TensorShape((long)rowQueries * _gridH, _gridW), DType.F32);
+            backend.GatherRows(bias2, relW, _gatherIndex!);
+            using Tensor relHFlat = relH.IntoShape(new TensorShape((long)rowQueries * _gridH));
+            backend.BroadcastAdd(bias2, relHFlat, rowQueries * _gridH, _gridW);
+            using Tensor bias = bias2.IntoShape(new TensorShape(batch, _heads, _gridW, n));
 
-            using Tensor attended = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
-            backend.ScaledDotProductAttention(attended, queryHeads, keyHeads, valueHeads,
-                bias.Reshape(new TensorShape(batch, _heads, _gridW, n)), scale);
-            backend.ScatterSeqHeadMajor(outputHeads, attended.Reshape(new TensorShape(1, batch * _heads, _gridW, _headDim)), qh * _gridW);
+            Tensor attended4 = new(new TensorShape(batch, _heads, _gridW, _headDim), DType.F32);
+            backend.ScaledDotProductAttention(attended4, queryHeads, keyHeads, valueHeads, bias, scale);
+            using Tensor attended = attended4.IntoShape(new TensorShape(1, batch * _heads, _gridW, _headDim));
+            backend.ScatterSeqHeadMajor(outputHeads, attended, qh * _gridW);
         }
 
-        backend.Permute0213(output.Reshape(new TensorShape(batch, n, _heads, _headDim)),
-            outputHeads.Reshape(new TensorShape(batch, _heads, n, _headDim)), _heads, n, _headDim);
+        backend.Permute0213(output, outputHeads, _heads, n, _headDim);
     }
+
+    /// <summary>The tables and index the ops read, for a caller that frees a phase's device copies. The index exists after the first call.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => _gatherIndex is null ? [.. _heightTables, _widthTables] : [.. _heightTables, _widthTables, _gatherIndex];
 
     /// <inheritdoc/>
     public void Dispose()
