@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
@@ -60,6 +61,37 @@ public sealed class Qwen4UnloadReleaseTests : IDisposable
         Assert.Equal(warm.Mapped, unloaded.Mapped);
         Assert.Equal(warm.Native, unloaded.Native);
         Assert.Equal(warm.HostCopies, unloaded.HostCopies);
+    }
+
+    /// <summary>The per-request free (<see cref="TextRequest.AlwaysFreeMemory"/>) gives the model back when its request returns: the trunk is
+    /// already collected, and the counters are where they were before the request.</summary>
+    [Fact]
+    public async Task AlwaysFreeMemory_ReturnsTheModelWhenTheRequestEnds()
+    {
+        string path = Qwen4TextPathTests.WriteTokenizedTiny(_root);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest request = Request([new TextMessage { Role = TextRole.User, Content = "hi" }], "always-free") with { AlwaysFreeMemory = true };
+        await engine.Text.GenerateAsync(spec, request);
+        Counters before = Counters.Read();
+        WeakReference? model = null;
+        // The load's own log line runs on the request's thread while the model is on the slot: the one moment a test can see it.
+        Logs.SetLogger((_, message) =>
+        {
+            if (model is null && message.Contains("Loaded GGUF SSM model", StringComparison.Ordinal)) model = ModelOf(engine);
+        });
+        try
+        {
+            await engine.Text.GenerateAsync(spec, request);
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+
+        Assert.NotNull(model);
+        Assert.False(model.IsAlive, "the per-request free left the model's managed objects alive after the request");
+        Assert.Equal(before, Counters.Read());
     }
 
     /// <summary>A weak reference to the loaded trunk, taken in its own frame so this test holds no strong one.</summary>

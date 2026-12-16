@@ -537,6 +537,9 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
         GenOutcome outcome = default;
+        // The per-request free releases the model under the device gate, inside the lambda; its collection runs after the lambda has returned,
+        // since a frame that touched the model can still hold it (see UnloadSlot).
+        long freedBytes = -1;
         Action generate = () =>
         {
             // The round gate (when the server sets one) is taken before the device gate, the order scheduled rounds take them in, so the two cannot deadlock.
@@ -564,18 +567,29 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             finally
             {
-                // UnloadSlot throws while scheduled requests hold leases. None can here: this method drained them above, and none start while the caller holds the slot lock.
+                // ReleaseSlotModel throws while scheduled requests hold leases. None can here: this method drained them above, and none start while
+                // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
-                    UnloadSlot(slot);
+                {
+                    long heldBefore = NativeBuffer.LiveBytes;
+                    if (ReleaseSlotModel(slot)) freedBytes = heldBefore - NativeBuffer.LiveBytes;
+                }
             }
         };
         // With continuous batching on, the API does not queue text requests itself, so a pipeline request takes the engine's pipeline gate here: the same
         // server-wide queue that image work and the scheduled rounds use.
         // Blocking is safe: RunAsync runs this method on a thread-pool worker (Task.Run) with no synchronization context for the gate's continuation to need.
-        if (EngineKnobs.ContinuousBatching.Value && _engine.PipelineGate is { } pipelineGate)
-            pipelineGate(generate).GetAwaiter().GetResult();
-        else
-            generate();
+        try
+        {
+            if (EngineKnobs.ContinuousBatching.Value && _engine.PipelineGate is { } pipelineGate)
+                pipelineGate(generate).GetAwaiter().GetResult();
+            else
+                generate();
+        }
+        finally
+        {
+            if (freedBytes >= 0) CollectReleased(freedBytes, reclaim: true);
+        }
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.RequestCompleted, outcome.CompletionTokens);
         return outcome;
     }
@@ -2785,21 +2799,28 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Frees the slot's loaded model, keeping its backend/device alive, and records the deployments it served as Unloaded. Caller holds
     /// <c>slot.Lock</c>. Returns whether a model was actually resident. A model that held at least <see cref="ReclaimMinBytes"/> of host buffers
     /// has glibc's arenas trimmed after it; with <paramref name="reclaim"/> (an explicit unload, or a model switch whose next load is checked
-    /// against free RAM) the last collection is also aggressive. A failed load and the per-request free skip that process-wide pause.</summary>
+    /// against free RAM) the last collection is also aggressive. A failed load skips that process-wide pause; the per-request free
+    /// (<see cref="RunPipeline"/>) takes it, since its next request reloads the whole model anyway.</summary>
     private bool UnloadSlot(TextDeviceSlot slot, bool reclaim = false)
     {
         long heldBefore = NativeBuffer.LiveBytes;
-        bool hadModel = ReleaseSlotModel(slot);
-        long released = heldBefore - NativeBuffer.LiveBytes;
+        if (!ReleaseSlotModel(slot)) return false;
         // Collected here, after the frame that released the model has returned: a temporary there can still hold it, and a collection
         // inside that frame keeps every managed weight array alive.
-        if (!hadModel) return false;
+        CollectReleased(heldBefore - NativeBuffer.LiveBytes, reclaim);
+        return true;
+    }
+
+    /// <summary>Collects after a model's release, from a frame that no longer references it: a plain collection, and for a model that held at
+    /// least <see cref="ReclaimMinBytes"/> of host buffers the arena trim, with an aggressive collection when <paramref name="reclaim"/>.</summary>
+    private static void CollectReleased(long released, bool reclaim)
+    {
         GC.Collect();
         GC.WaitForPendingFinalizers();
         if (released < ReclaimMinBytes)
         {
             GC.Collect();
-            return true;
+            return;
         }
         // Aggressive, so a server GC (an ASP.NET Core host) decommits the freed regions; the trim returns the arena pages glibc keeps after
         // the native buffers are freed. Without them the process keeps GBs after an unload and the next load's RAM check refuses it.
@@ -2810,7 +2831,6 @@ public sealed partial class TextService : ITextService, IDisposable
         HostMemory.TrimAndLog("text model unload");
         Logs.Info($"[TextService] Unload released {released >> 20:N0} MB of host buffers: {(reclaim ? "aggressive" : "plain")} collection "
             + $"{collectMs:F0} ms, with the arena trim {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms.");
-        return true;
     }
 
     /// <summary>The release half of <see cref="UnloadSlot"/>: disposes what the slot holds and records the deployments it served.</summary>
