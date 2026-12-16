@@ -1,3 +1,4 @@
+using HartsyInference.ThreeD.Geometry.Ops;
 using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Sampling;
 
@@ -12,6 +13,10 @@ public static class Grog3DRelease
 
     /// <summary>Padding of the scene cube per side, as a share of the side (<c>PAD_FRAC</c>).</summary>
     public const double CubePadding = 0.02;
+
+    /// <summary>How many points a voxel keeps (<c>FPS_POINTS</c>, <c>MAX_POINTS_PER_VOXEL</c> and <c>FPS_MAX_GROUP</c>): a voxel holding more than 1024 points is thinned to that many by
+    /// farthest-point sampling (after a random cut to 16384), then every voxel keeps its 1024 most confident.</summary>
+    public static VoxelSelectOptions PointSelection { get; } = new() { FpsPoints = 1024, MaxPointsPerVoxel = 1024, FpsMaxGroup = 16384 };
 
     /// <summary>The lattice of the sparse structure flow (<c>SS_MODEL.resolution</c>) and its latent channels.</summary>
     public const int StructureResolution = 16, StructureLatentChannels = 8;

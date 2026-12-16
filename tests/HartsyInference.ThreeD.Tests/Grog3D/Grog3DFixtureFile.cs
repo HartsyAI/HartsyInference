@@ -19,6 +19,8 @@ internal sealed class Grog3DFixtureFile : IDisposable
         return file;
     }
 
+    internal IEnumerable<string> Keys => _loader.Descriptors.Keys;
+
     internal bool Has(string key) => _loader.Descriptors.ContainsKey(key);
 
     internal Tensor Tensor(string key) => _loader.GetTensor(key);

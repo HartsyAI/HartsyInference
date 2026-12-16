@@ -115,6 +115,7 @@ public sealed class Grog3DFlowLoadingTests
     }
 
     [RealWeightsFact("GROG3D_SS_FLOW", "GROG3D_GEO_FLOW")]
+    [Trait("Category", "Integration")]
     public void TheReleaseFlows_LoadWithEveryTensorChecked_AndTheStoredRopePhasesAreTheRebuiltOnes()
     {
         string ssPath = Environment.GetEnvironmentVariable("GROG3D_SS_FLOW")!, geoPath = Environment.GetEnvironmentVariable("GROG3D_GEO_FLOW")!;

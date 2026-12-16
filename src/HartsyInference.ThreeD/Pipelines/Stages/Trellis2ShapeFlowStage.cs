@@ -73,23 +73,27 @@ public sealed class Trellis2ShapeFlowStage : ITrellis2ShapeFlowStage
         ReadOnlySpan<float> std,
         bool requireProjection,
         Func<Trellis2SlatFlow, Tensor, float, bool, Tensor> forward)
-        => SampleFlow(backend, () => Trellis2FlowWeights.Load(flowPath), flowPath, coords, gridResolution, seed, parameters, onStep, mean, std, requireProjection, forward);
+        => SampleFlow(
+            backend, () => Trellis2FlowWeights.Load(flowPath), flowPath, coords, gridResolution, shape => SeedGenerator.CreateNoise(shape, seed), parameters, onStep, mean, std,
+            requireProjection, forward);
 
     /// <summary>As above for a flow opened by <paramref name="open"/> (a checkpoint with its config in code, such as Grog3D's <c>.pt</c> files); <paramref name="label"/> names it in
-    /// messages. The weights are disposed with the call.</summary>
+    /// messages. The weights are disposed with the call. <paramref name="createNoise"/> makes the initial noise for the latent's shape <c>[1, N, C]</c>; <paramref name="prepare"/>,
+    /// when given, runs on the opened weights before the flow goes to the device (a point flow builds its conditioning from the same file there) and its result is disposed after the sampling.</summary>
     internal static SparseTensor SampleFlow(
         IBackend backend,
         Func<Trellis2FlowWeights> open,
         string label,
         int[] coords,
         int gridResolution,
-        int seed,
+        Func<TensorShape, Tensor> createNoise,
         FlowSamplerParams parameters,
         Action<int>? onStep,
         ReadOnlySpan<float> mean,
         ReadOnlySpan<float> std,
         bool requireProjection,
-        Func<Trellis2SlatFlow, Tensor, float, bool, Tensor> forward)
+        Func<Trellis2SlatFlow, Tensor, float, bool, Tensor> forward,
+        Func<Trellis2FlowWeights, IDisposable?>? prepare = null)
     {
         using Trellis2FlowWeights weights = open();
         if (weights.Config.HasProjection != requireProjection)
@@ -99,9 +103,10 @@ public sealed class Trellis2ShapeFlowStage : ITrellis2ShapeFlowStage
                 + $"{(requireProjection ? "Pixal3D projection" : "TRELLIS.2 plain")} flow.");
         }
 
+        using IDisposable? prepared = prepare?.Invoke(weights);
         using Trellis2SlatFlow flow = new(weights);
         int n = coords.Length / 4;
-        using Tensor noise = SeedGenerator.CreateNoise(new TensorShape(1, n, flow.Config.InChannels), seed);
+        using Tensor noise = createNoise(new TensorShape(1, n, flow.Config.InChannels));
         Tensor latent;
         backend.PreloadWeights(flow.EnumerateWeights());
         using StageWatchdog watchdog = new(Path.GetFileNameWithoutExtension(label), backend.GetVramInfo, remedy: Trellis2DeviceMemory.StallRemedy);
