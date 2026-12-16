@@ -125,6 +125,12 @@ public sealed class VitPatchInputTrunk : IDisposable
     public void Dispose()
     {
         foreach (VitBlock? b in _blocks ?? []) b?.Dispose();
+        // The views go before the tensors they were taken from.
+        _classView?.Dispose();
+        _classPositionView?.Dispose();
+        _patchPositionsView?.Dispose();
+        _classPosition?.Dispose();
+        _patchPositions?.Dispose();
         foreach (Tensor t in _owned) t.Dispose();
         _owned.Clear();
     }
