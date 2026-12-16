@@ -36,7 +36,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         string outDir = Environment.GetEnvironmentVariable("HARU122B_OUT") ?? Directory.GetCurrentDirectory();
         Directory.CreateDirectory(outDir);
         int frames = int.TryParse(Environment.GetEnvironmentVariable("HARU122B_FRAMES"), out int n) ? n : 160;
-        string card = Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
+        string card = ReadCard();
         Haru122bModel.Release release = Haru122bModel.Parse(Environment.GetEnvironmentVariable("HARU122B_RELEASE") ?? "160e");
 
         string Find(string name) => Directory.EnumerateFiles(dir, Path.GetFileName(name), SearchOption.AllDirectories).FirstOrDefault()
@@ -76,7 +76,7 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
         string outDir = Environment.GetEnvironmentVariable("HARU122B_OUT") ?? Directory.GetCurrentDirectory();
         Directory.CreateDirectory(outDir);
         int frames = int.TryParse(Environment.GetEnvironmentVariable("HARU122B_FRAMES"), out int n) ? n : 160;
-        string card = Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
+        string card = ReadCard();
         HaruPrecision precision = HaruWeights.TryParsePrecision(Environment.GetEnvironmentVariable("HARU4B_PRECISION") ?? "", out HaruPrecision parsed)
             ? parsed : HaruPrecision.Native;
         bool cuda = string.Equals(Environment.GetEnvironmentVariable("HARU4B_BACKEND"), "cuda", StringComparison.OrdinalIgnoreCase);
@@ -228,6 +228,13 @@ public sealed class Haru122bRealRunTests(ITestOutputHelper output)
             }
         }
         return (loudCount / 10.0, Math.Sqrt(total / Math.Max(1, reply.Length)), peak, first, string.Join(" ", spans));
+    }
+
+    /// <summary>The character card: the text of the file named by <c>HARU122B_CARD_FILE</c> (UTF-8), else <c>HARU122B_CARD</c>, else a one-line default.</summary>
+    private static string ReadCard()
+    {
+        string? file = Environment.GetEnvironmentVariable("HARU122B_CARD_FILE");
+        return file is { Length: > 0 } ? File.ReadAllText(file, System.Text.Encoding.UTF8) : Environment.GetEnvironmentVariable("HARU122B_CARD") ?? DefaultCard;
     }
 
     private static double FrameRms(float[] user, int start, int length)
