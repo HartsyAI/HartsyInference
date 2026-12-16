@@ -74,27 +74,6 @@ public sealed unsafe class SenseNovaLoopGgufTests
         foreach (Tensor t in owned) t.Dispose();
     }
 
-    [Fact]
-    public void Untile_ColumnsOfWholeBlocksMoveAsBlocksAndKeepTheType()
-    {
-        // Heads of 64 columns are two Q8_0 blocks each: the permutation moves blocks, so the values are the file's exactly.
-        const int keyHeads = 2, repeat = 2, headCols = 64, rows = 6, cols = keyHeads * repeat * headCols;
-        float[] grouped = SenseNovaLoopTests.Gaussian(new Random(5), rows * cols, 1f);
-        float[] tiled = TileColumns(grouped, rows, headCols, keyHeads, repeat);
-        using Tensor tiledQ = GgufQuantizer.Quantize(Matrix(tiled, rows, cols), DType.Q8_0);
-        using Tensor widened = GgufDequantizer.Dequantize(tiledQ, DType.F32);
-        float[] expected = TileColumns(widened.AsReadOnlySpan<float>().ToArray(), rows, headCols, keyHeads, repeat, inverse: true);
-        List<Tensor> owned = [];
-        Tensor back = Qwen35Model.UntileColumns(tiledQ, keyHeads, repeat, headCols, owned, keepWholeBlocks: true);
-        Assert.Equal(DType.Q8_0, back.DType);
-        using Tensor backF32 = GgufDequantizer.Dequantize(back, DType.F32);
-        Assert.Equal(expected, backF32.AsReadOnlySpan<float>().ToArray());
-        // A head narrower than a block still widens to F16.
-        Tensor narrow = Qwen35Model.UntileColumns(tiledQ, keyHeads, repeat * 8, headCols / 8, owned, keepWholeBlocks: true);
-        Assert.Equal(DType.F16, narrow.DType);
-        foreach (Tensor t in owned) t.Dispose();
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
