@@ -88,6 +88,9 @@ public sealed class PixVidRecipe : IVideoRecipe
                 throw new InvalidOperationException($"'{context.CheckpointPath}' has no pixel head; it is not a PixVid checkpoint.");
             loaders.Add(QuantizedWeightPolicy.PrepareForBackends(weights, context.TransformerBackends));
 
+            // The blocks compute in F32, so keeping the converted weights would hold twice the checkpoint beside it, in the memory the head needs.
+            RecipeBackendFlags.DisableCacheWeightCasts(context, "PixVidRecipe");
+
             ConvPixelHead head = new(dit.InnerDim, ConvPixelHeadWeights.FromCheckpoint(weights));
             loaders.Add(head);
             WanVideoTransformer transformer = new(dit) { OutputHead = head };

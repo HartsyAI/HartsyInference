@@ -18,11 +18,12 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/up")
+sys.path.insert(0, os.environ.get("PIXVID_UPSTREAM", "/up"))
 
 import torch
 from safetensors.torch import save_file

@@ -11,6 +11,7 @@ using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Sampling;
 using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Video.Pipelines;
@@ -117,6 +118,8 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             // The blocks' activations and the head's are never live together.
             long headroom = held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
                 _head.WorkspaceBytes(gridHeight, gridWidth, 1));
+            // The pool still holds the text encoder's buffers, or those of the clip before, and pooled memory does not count as free.
+            Backend.TrimMemoryPool();
             placed = _placement.Open(headroom, tokens);
             int contextTokens = (int)Math.Max(prompt.Shape[0], guided ? negative!.Shape[0] : 0);
             using (IDisposable? textKv = placed.Streaming ? null
@@ -198,9 +201,9 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     // Gives the head the memory that is left beside the placed transformer: with more frames a chunk, fewer are convolved twice.
     private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved)
     {
-        // The text encoder's and the placement's freed buffers are still pooled, and pooled memory does not count as free.
+        // The placement's freed buffers are pooled again.
         Backend.TrimMemoryPool();
-        long budget = Backend.FreeMemoryBytes() - reserved;
+        long budget = ChunkPlanner.SpendableBytes(Backend) - reserved;
         _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
         Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
             + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");

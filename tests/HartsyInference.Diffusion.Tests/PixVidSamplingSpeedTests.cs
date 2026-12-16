@@ -20,10 +20,16 @@ namespace HartsyInference.Diffusion.Tests;
 public sealed class PixVidSamplingSpeedTests(ITestOutputHelper output)
 {
     private const string Weights = "HARTSY_PIXVID_1P3B";
-    private const int Width = 832, Height = 480, Frames = 21, Steps = 4;
+    private const int Width = 832, Height = 480, Frames = 21, Steps = 3;
 
+    /// <summary>Without the cache of converted weights, as the recipe runs.</summary>
     [CudaRealWeightsFact(Weights)]
-    public void Cuda() => Time(GpuDevices.OpenCuda);
+    public void Cuda() => Time(() =>
+    {
+        IBackend backend = GpuDevices.OpenCuda();
+        backend.CacheWeightCasts = false;
+        return backend;
+    });
 
     [VulkanRealWeightsFact(Weights)]
     public void Vulkan() => Time(GpuDevices.OpenVulkan);

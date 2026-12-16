@@ -1,3 +1,6 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+
 namespace HartsyInference.Diffusion.Streaming;
 
 /// <summary>Cuts a causal frame sequence into chunks for chunk-by-chunk generation. A bounded plan knows its total and
@@ -79,6 +82,15 @@ public sealed class ChunkPlanner
         ArgumentOutOfRangeException.ThrowIfLessThan(maxFrames, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(fixedBytes);
         return (int)Math.Clamp((budgetBytes - fixedBytes) / Math.Max(1L, bytesPerFrame), 1L, maxFrames);
+    }
+
+    /// <summary>The free device memory a chunk's workspace may be sized from. On Windows that is <c>vram.preloadHeadroomMb</c> less than the card
+    /// reports: the driver pages a process out past about 8 GiB while it still reports gigabytes free.</summary>
+    public static long SpendableBytes(IBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        long free = backend.FreeMemoryBytes();
+        return OperatingSystem.IsWindows() ? free - (Math.Max(0, EngineKnobs.PreloadHeadroomMb.Value) << 20) : free;
     }
 
     /// <summary>Chunk boundaries <c>[0, c1, …, total]</c> of a bounded sequence.</summary>
