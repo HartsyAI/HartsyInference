@@ -385,6 +385,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 TokenScores = outcome.TokenScores,
                 RawText = outcome.RawText,
                 Removed = outcome.Removed,
+                ToolCallTruncated = outcome.ToolCallTruncated,
             };
         }
         catch (OperationCanceledException)
@@ -501,12 +502,15 @@ public sealed partial class TextService : ITextService, IDisposable
         Logs.Info(usage.PrefillMilliseconds > 0
             ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens} (cached {usage.CachedPromptTokens}), "
                 + $"ttft_ms {usage.PrefillMilliseconds:F0} (on the model), prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, "
-                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}{(outcome.ReuseNote is { } note ? $", reuse: {note}" : "")}.")
+                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}{(outcome.ReuseNote is { } note ? $", reuse: {note}" : "")}{TruncatedNote(usage)}.")
             : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} "
                 + "(this route does not time its prefill)"
-                + $"{(outcome.ReuseNote is { } untimed ? $", reuse: {untimed}" : "")}.");
+                + $"{(outcome.ReuseNote is { } untimed ? $", reuse: {untimed}" : "")}{TruncatedNote(usage)}.");
         return outcome;
     }
+
+    /// <summary>The request line's note for a reply that ended inside a tool call (<see cref="TextUsage.ToolCallTruncated"/>); empty otherwise.</summary>
+    internal static string TruncatedNote(TextUsage usage) => usage.ToolCallTruncated ? ", tool_call_truncated" : "";
 
     /// <summary>Loads the request's model onto <paramref name="slot"/>. Returns the scheduler when the request takes the scheduled route, with a lease on it already taken; null when it takes the pipeline route. Caller holds <see cref="TextDeviceSlot.Lock"/>.</summary>
     private DynamicBatchScheduler? PrepareSlot(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, long diagnosticId, CancellationToken cancel)
@@ -1114,13 +1118,13 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
             if (FilterSink is null)
             {
-                return new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
+                return WithTruncatedToolCall(new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                    { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
+                    { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote }, Translator);
             }
-            return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
+            return WithTruncatedToolCall(new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
                 result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
-                { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote };
+                { CachedPromptTokens = result.ReusedPromptTokens, ReuseNote = result.PrefixReuseNote }, Translator);
         }
 
         /// <summary>The outcome of a request the filter or a stop string ended: ToolCall only when a call was completed, a bare stop being a natural end of the turn.
@@ -1137,6 +1141,24 @@ public sealed partial class TextService : ITextService, IDisposable
         }
 
         public void Dispose() => StopSource?.Dispose();
+    }
+
+    /// <summary>Marks <paramref name="outcome"/> when the parser returned an unclosed tool call as text (<see cref="ParsedEventTranslator.ToolCallTruncated"/>)
+    /// and logs the one warning line for it; any other outcome is returned unchanged.</summary>
+    internal static GenOutcome WithTruncatedToolCall(GenOutcome outcome, ParsedEventTranslator? translator)
+    {
+        if (translator is not { ToolCallTruncated: true }) return outcome;
+        Logs.Warning(TruncatedToolCallWarning(translator.TruncatedToolName, outcome.CompletionTokens, outcome.Stop));
+        return outcome with { ToolCallTruncated = true };
+    }
+
+    /// <summary>The warning for a reply that ended inside a tool call; <paramref name="stop"/> is reported in the API's <c>finish_reason</c> words.</summary>
+    internal static string TruncatedToolCallWarning(string? name, int completionTokens, StopReason stop)
+    {
+        string call = name is null ? "no function name yet" : $"'{name}'";
+        string finish = stop switch { StopReason.Length => "length", StopReason.ToolCall => "tool_calls", _ => "stop" };
+        return string.Create(CultureInfo.InvariantCulture,
+            $"Reply ended inside a tool call ({call}, {completionTokens} tokens generated, finish_reason {finish}): returned as text, not executed.");
     }
 
     /// <summary>The terminal text of a request without a filter: the parser's content, which is what streamed and holds no reasoning or call markup; the raw decode only when no parser ran.</summary>
@@ -1281,7 +1303,7 @@ public sealed partial class TextService : ITextService, IDisposable
             // A call the reply made ends the turn as a tool call, as on the text route; a forced tool keeps only its own calls.
             IReadOnlyList<NativeToolCall> calls = request.ForceToolId is { Length: > 0 } forced ? [.. translator.Calls.Where(c => c.Name == forced)] : translator.Calls;
             GenOutcome parsed = VisionOutcome(gen, reasoningOpen, sink);
-            return calls.Count == 0 ? parsed : parsed with { ToolCalls = calls, Stop = StopReason.ToolCall };
+            return WithTruncatedToolCall(calls.Count == 0 ? parsed : parsed with { ToolCalls = calls, Stop = StopReason.ToolCall }, translator);
         }
         else if (slot.SsmModel is not null)
         {
@@ -3595,10 +3617,13 @@ public sealed partial class TextService : ITextService, IDisposable
         /// <summary>Prompt tokens a reused prefix supplied, so the prefill did not run them (<see cref="GenerationResult.ReusedPromptTokens"/>).</summary>
         public int CachedPromptTokens { get; init; }
 
+        /// <summary>True when the reply ended inside a tool call that never closed; its text is the end of <see cref="Text"/> (<see cref="TextResult.ToolCallTruncated"/>).</summary>
+        public bool ToolCallTruncated { get; init; }
+
         /// <summary>The request's usage with its timings: the one place its rates are defined from.</summary>
         public TextUsage Usage => new(PromptTokens, CompletionTokens, CachedPromptTokens)
         {
-            PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds,
+            PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds, ToolCallTruncated = ToolCallTruncated,
         };
     }
 }

@@ -89,6 +89,62 @@ public sealed class Qwen4ReplySplitTests
         Assert.Equal("", TextService.FinalText(parser, tok.Decode(reply)));
     }
 
+    /// <summary>The soak's empty replies: the model closed its reasoning and began a <c>write_file</c> call that ran past <c>max_tokens</c>. The reply's
+    /// answer is that call as text, streamed or not, the call is not reported, the stop stays a length stop and the outcome is marked.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReplyCutInsideAWriteFileCall_ComesBackAsText_StreamedOrNot(bool streamed)
+    {
+        GgufTokenizer tok = Tokenizer.Value;
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Write the tests." }],
+            EnableThinking = true,
+            MaxTokens = 64,
+            Tools = [new ToolDefinition { Name = "write_file", Description = "Writes a file.",
+                JsonSchema = """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}""" }],
+        };
+        const string call = "\n<function=write_file>\n<parameter=path>\ntests/test_app.py\n</parameter>\n<parameter=content>\nimport pytest\n\ndef test_one():\n    assert";
+        int[] reply = [.. tok.EncodeOrdinary("Write the test file right now."), ThinkClose, ToolOpen, .. tok.EncodeOrdinary(call)];
+
+        (IOutputParser parser, List<ParsedEvent> events) = Run(request, reply, streamed);
+        List<TextChunk> chunks = [];
+        ParsedEventTranslator translator = new(chunks.Add, requestId: 7);
+        foreach (ParsedEvent e in events) translator.Handle(e);
+        TextService.GenOutcome outcome = TextService.WithTruncatedToolCall(
+            new TextService.GenOutcome(TextService.FinalText(parser, tok.Decode(reply)), StopReason.Length, 100, reply.Length, translator.Calls), translator);
+
+        Assert.Equal("<tool_call>" + call, outcome.Text);
+        Assert.Equal(outcome.Text, string.Concat(chunks.Where(c => c.Kind == TextChunkKind.Chunk).Select(c => c.Text)));
+        Assert.DoesNotContain(chunks, c => c.Kind is TextChunkKind.ToolCallDelta or TextChunkKind.NativeToolCall);
+        Assert.Empty(translator.Calls);
+        Assert.Equal(StopReason.Length, outcome.Stop);
+        Assert.True(outcome.ToolCallTruncated);
+        Assert.True(outcome.Usage.ToolCallTruncated);
+        Assert.Equal("write_file", translator.TruncatedToolName);
+        Assert.Equal(", tool_call_truncated", TextService.TruncatedNote(outcome.Usage));
+    }
+
+    [Fact]
+    public void TheTruncationWarning_NamesTheCall_TheTokens_AndTheFinishReason()
+    {
+        Assert.Equal("Reply ended inside a tool call ('write_file', 4096 tokens generated, finish_reason length): returned as text, not executed.",
+            TextService.TruncatedToolCallWarning("write_file", 4096, StopReason.Length));
+        Assert.Equal("Reply ended inside a tool call (no function name yet, 12 tokens generated, finish_reason tool_calls): returned as text, not executed.",
+            TextService.TruncatedToolCallWarning(null, 12, StopReason.ToolCall));
+    }
+
+    [Fact]
+    public void AnOutcomeWithoutATruncatedCall_IsUnchanged()
+    {
+        ParsedEventTranslator translator = new(_ => { }, requestId: 1);
+        TextService.GenOutcome outcome = new("4", StopReason.Stop, 10, 2);
+
+        Assert.Equal(outcome, TextService.WithTruncatedToolCall(outcome, translator));
+        Assert.Equal("", TextService.TruncatedNote(outcome.Usage));
+    }
+
     private static (IOutputParser Parser, List<ParsedEvent> Events) Run(TextRequest request, int[] reply, bool streamed)
     {
         GgufTokenizer tok = Tokenizer.Value;

@@ -138,6 +138,10 @@ public sealed class ChatCompletionRequest
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("messages")] public List<ChatMessageDto> Messages { get; set; } = [];
     [JsonPropertyName("stream")] public bool Stream { get; set; }
+    /// <summary>The reply's token limit (default 4096). A reply the limit cuts while the model writes a tool call comes back with that call's text, from
+    /// its <c>&lt;tool_call&gt;</c> marker on, as the end of <c>content</c> (never as a partial call), its <c>finish_reason</c> unchanged (<c>length</c>,
+    /// or <c>tool_calls</c> when earlier calls completed) and <c>timings.tool_call_truncated</c> set. Agents that write whole files in one call need a
+    /// larger limit (16384 is a good start).</summary>
     [JsonPropertyName("max_tokens")] public int? MaxTokens { get; set; }
     /// <summary>OpenAI's current name for <c>max_tokens</c>, which its SDKs send; <c>max_tokens</c> wins when both are set.</summary>
     [JsonPropertyName("max_completion_tokens")] public int? MaxCompletionTokens { get; set; }
@@ -238,6 +242,8 @@ public sealed class ChatCompletionChoice
 {
     [JsonPropertyName("index")] public int Index { get; init; }
     [JsonPropertyName("message")] public required ChatMessageDto Message { get; init; }
+    /// <summary><c>stop</c>, <c>length</c> (the token limit) or <c>tool_calls</c>. A <c>length</c> reply cut inside a tool call carries that call's text
+    /// in <c>content</c> and <c>timings.tool_call_truncated</c> (see <see cref="ChatCompletionRequest.MaxTokens"/>).</summary>
     [JsonPropertyName("finish_reason")] public required string FinishReason { get; init; }
 }
 
@@ -276,6 +282,10 @@ public sealed class ChatTimings
     [JsonPropertyName("predicted_ms")] public required double PredictedMs { get; init; }
     [JsonPropertyName("predicted_per_second")] public required double PredictedPerSecond { get; init; }
 
+    /// <summary><c>true</c> when the reply ended inside a tool call that never closed: that call came back as the end of <c>content</c>, not as a
+    /// call. Absent otherwise. Not a llama.cpp field.</summary>
+    [JsonPropertyName("tool_call_truncated"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ToolCallTruncated { get; init; }
+
     /// <summary>The timings of <paramref name="usage"/>, whose rates are the ones the CLI and the log print: <c>prompt_n</c> is the prompt tokens
     /// the prefill ran (a reused prefix left out, as llama.cpp counts it), <c>prompt_ms</c> the time to first token on the model.</summary>
     public static ChatTimings From(Engine.Requests.TextUsage usage) => new()
@@ -286,6 +296,7 @@ public sealed class ChatTimings
         PredictedN = usage.CompletionTokens,
         PredictedMs = usage.DecodeMilliseconds,
         PredictedPerSecond = usage.DecodeTokensPerSecond,
+        ToolCallTruncated = usage.ToolCallTruncated ? true : null,
     };
 }
 

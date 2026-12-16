@@ -25,6 +25,12 @@ internal sealed class ParsedEventTranslator
     /// <summary>Every tool call completed so far, in order.</summary>
     public IReadOnlyList<NativeToolCall> Calls => _calls;
 
+    /// <summary>True once the parser reported that the reply ended inside a tool call that never closed (its text went out as content).</summary>
+    public bool ToolCallTruncated { get; private set; }
+
+    /// <summary>The function name of that truncated call when its header got that far; null otherwise.</summary>
+    public string? TruncatedToolName { get; private set; }
+
     /// <summary>Handles one parser event.</summary>
     public void Handle(ParsedEvent e)
     {
@@ -56,6 +62,10 @@ internal sealed class ParsedEventTranslator
                 break;
             case ParsedEventKind.Malformed:
                 Logs.Debug($"Malformed model output: {e.Text}");
+                break;
+            case ParsedEventKind.ToolCallTruncated:
+                ToolCallTruncated = true;
+                TruncatedToolName = e.Text;
                 break;
         }
     }

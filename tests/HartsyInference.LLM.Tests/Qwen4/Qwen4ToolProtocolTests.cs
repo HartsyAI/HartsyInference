@@ -23,6 +23,9 @@ public sealed class Qwen4ToolProtocolTests
     private const string WeatherTool =
         """{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "zip": {"type": "string"}, "days": {"type": "integer"}}}}}""";
 
+    private const string WriteFileTool =
+        """{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}}""";
+
     [Fact]
     public void Segments_Text_AndIds_MatchUpstreamEncoder_ForEveryToolCase()
     {
@@ -166,6 +169,73 @@ public sealed class Qwen4ToolProtocolTests
         Assert.Empty(result.ToolCalls);
         Assert.Contains(events, e => e.Kind == ParsedEventKind.Malformed);
         Assert.DoesNotContain(events, e => e.Kind == ParsedEventKind.ToolCallBegin);
+    }
+
+    /// <summary>A reply that ends inside a call (the token limit cut a long <c>write_file</c>) returns what the model wrote for that call as content,
+    /// from <c>&lt;tool_call&gt;</c> on, and never a partial call. Each case is the reply's ids after the open marker.</summary>
+    [Theory]
+    [InlineData("cut-mid-argument", "\n<function=write_file>\n<parameter=path>\ntests/test_app.py\n</parameter>\n<parameter=content>\nimport pytest\n\ndef test_", "write_file")]
+    [InlineData("cut-after-header", "\n<function=write_file>\n", "write_file")]
+    [InlineData("cut-inside-header", "\n<function=write_fi", null)]
+    [InlineData("cut-before-header", "\n", null)]
+    [InlineData("no-body", "", null)]
+    public void AReplyCutInsideAToolCall_ReturnsTheCallAsContent(string label, string body, string? name)
+    {
+        int[] ids = [.. Tokenizer.Value.EncodeOrdinary("Write the test file right now."), ThinkClose, ToolOpen, .. Tokenizer.Value.EncodeOrdinary(body)];
+        ParsedAssistant result = Parse(OutputParserState.Reasoning, ids, [ToolSpec.FromJson(WriteFileTool)], out List<ParsedEvent> events);
+
+        Assert.Equal("Write the test file right now.", result.Reasoning);
+        Assert.Equal("<tool_call>" + body, result.Content);
+        Assert.Empty(result.ToolCalls);
+        Assert.True(result.ToolCallTruncated, label);
+        Assert.False(result.Malformed, label);
+        Assert.Equal(result.Content, string.Concat(events.Where(e => e.Kind == ParsedEventKind.ContentDelta).Select(e => e.Text)));
+        Assert.Equal(name, Assert.Single(events, e => e.Kind == ParsedEventKind.ToolCallTruncated).Text);
+        Assert.DoesNotContain(events, e => e.Kind is ParsedEventKind.ToolCallBegin or ParsedEventKind.ToolCallArgsDelta or ParsedEventKind.ToolCallEnd);
+    }
+
+    [Fact]
+    public void TwoCompletedCalls_ThenATruncatedThird_KeepTheTwoAsCalls_AndTheThirdAsContent()
+    {
+        GgufTokenizer tok = Tokenizer.Value;
+        const string third = "\n<function=write_file>\n<parameter=path>\nb.py\n</parameter>\n<parameter=content>\nx = ";
+        int[] ids =
+        [
+            ToolOpen, .. tok.EncodeOrdinary("\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n"), ToolClose,
+            ToolOpen, .. tok.EncodeOrdinary("\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n"), ToolClose,
+            ToolOpen, .. tok.EncodeOrdinary(third),
+        ];
+        ParsedAssistant result = Parse(OutputParserState.Content, ids, tools: null, out List<ParsedEvent> events);
+
+        Assert.Equal(["get_weather", "get_time"], result.ToolCalls.Select(c => c.Name));
+        Assert.Equal("<tool_call>" + third, result.Content);
+        Assert.True(result.ToolCallTruncated);
+        ParsedEvent truncated = Assert.Single(events, e => e.Kind == ParsedEventKind.ToolCallTruncated);
+        Assert.Equal(("write_file", 2), (truncated.Text, truncated.ToolCallIndex));
+        Assert.Equal(2, events.Count(e => e.Kind == ParsedEventKind.ToolCallEnd));
+    }
+
+    [Fact]
+    public void AnEndOfTurnInsideAnOpenCall_AlsoReturnsItAsContent()
+    {
+        GgufTokenizer tok = Tokenizer.Value;
+        int[] ids = [ToolOpen, .. tok.EncodeOrdinary("\n<function=write_file>\n<parameter=path>\na.py"), ImEnd, .. tok.EncodeOrdinary("after the stop")];
+        ParsedAssistant result = Parse(OutputParserState.Content, ids, tools: null, out _);
+
+        Assert.Equal("<tool_call>\n<function=write_file>\n<parameter=path>\na.py", result.Content);
+        Assert.Empty(result.ToolCalls);
+        Assert.True(result.ToolCallTruncated);
+    }
+
+    [Fact]
+    public void ACompleteReply_IsNotTruncated()
+    {
+        int[] ids = [ToolOpen, .. Tokenizer.Value.EncodeOrdinary("\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n"), ToolClose, ImEnd];
+        ParsedAssistant result = Parse(OutputParserState.Content, ids, tools: null, out List<ParsedEvent> events);
+
+        Assert.Single(result.ToolCalls);
+        Assert.False(result.ToolCallTruncated);
+        Assert.DoesNotContain(events, e => e.Kind == ParsedEventKind.ToolCallTruncated);
     }
 
     [Fact]

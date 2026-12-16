@@ -26,4 +26,8 @@ public enum ParsedEventKind
 
     /// <summary>The completion violated the format; <see cref="ParsedEvent.Text"/> says how. Parsing continues without throwing.</summary>
     Malformed,
+
+    /// <summary>The completion ended inside a tool call that never closed: its text went out as a content delta just before this event and the call
+    /// is not reported. <see cref="ParsedEvent.Text"/> is the function name when the call's header got that far, else null.</summary>
+    ToolCallTruncated,
 }

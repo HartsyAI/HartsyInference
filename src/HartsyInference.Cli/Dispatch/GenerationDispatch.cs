@@ -363,21 +363,27 @@ public static class GenerationDispatch
         if (removed is { Count: > 0 })
             artifact.Meta["svg_removed"] = string.Join("; ", removed);
         if (usage is { } u)
-        {
-            artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
-            artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
-            if (u.CachedPromptTokens > 0) artifact.Meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
-            if (u.PrefillMilliseconds > 0)
-            {
-                // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
-                artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
-                artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
-            }
-            if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
-        }
+            AddUsageMeta(artifact.Meta, u);
         if (!artifact.Meta.ContainsKey("decode_tok_s") && pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
             artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
         return artifact;
+    }
+
+    /// <summary>The lines a text run prints after its answer for <paramref name="u"/>: token counts, rates, and a reply cut inside a tool call.</summary>
+    internal static void AddUsageMeta(Dictionary<string, string> meta, TextUsage u)
+    {
+        meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
+        meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+        if (u.CachedPromptTokens > 0) meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
+        if (u.PrefillMilliseconds > 0)
+        {
+            // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
+            meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
+            meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        }
+        if (u.DecodeMilliseconds > 0) meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        // The reply ended inside a tool call: its text is the end of the answer printed above, not a call.
+        if (u.ToolCallTruncated) meta["tool_call_truncated"] = "true";
     }
 
     /// <summary>Text-to-speech through <see cref="ISpeechService"/>; cloning models read an optional <c>reference</c> path.</summary>

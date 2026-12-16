@@ -8,4 +8,8 @@ public sealed record ParsedAssistant(
     string Content,
     IReadOnlyList<ChatToolCall> ToolCalls,
     bool Malformed,
-    bool Completed);
+    bool Completed)
+{
+    /// <summary>True when the reply ended inside a tool call that never closed; that call's text is the end of <see cref="Content"/>, not a call.</summary>
+    public bool ToolCallTruncated { get; init; }
+}
