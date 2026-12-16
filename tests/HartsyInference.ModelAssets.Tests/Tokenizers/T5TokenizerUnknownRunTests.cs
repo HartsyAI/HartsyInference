@@ -8,38 +8,29 @@ namespace HartsyInference.ModelAssets.Tests.Tokenizers;
 
 /// <summary>The embedded base T5 model against what every base-T5 model loads upstream, from
 /// <c>Fixtures/SentencePiece/t5_ids.json</c>, made by <c>tools/tokenizers/dump_t5_ids.py</c> in Docker: each model's own
-/// tokenizer folder through sentencepiece, transformers and tokenizers. sentencepiece covers a run of characters the
-/// vocabulary does not have with one unknown id; Microsoft.ML.Tokenizers gives one per character.</summary>
+/// tokenizer folder through sentencepiece, transformers and tokenizers, which all gave the same ids. sentencepiece
+/// covers a run of characters the vocabulary does not have with one unknown id; Microsoft.ML.Tokenizers gives one per
+/// character.</summary>
 public sealed class T5TokenizerUnknownRunTests
 {
     private const int CaseCount = 41;
-    private const int ModelCount = 8;
+    private const int ModelCount = 10;
+    private const int ColumnCount = 27;
 
     [Fact]
     public void BaseT5_MatchesEveryModelsUpstreamTokenizerOnEveryPrompt()
     {
+        // The dump script fails unless every column of every model gave these ids, so one list stands for all.
         using T5Tokenizer tokenizer = new();
-        string[] prompts = Prompts();
-        int columns = 0;
-        foreach (JsonProperty model in Fixture().GetProperty("models").EnumerateObject())
+        foreach (JsonElement c in Fixture().GetProperty("cases").EnumerateArray())
         {
-            foreach (string column in new[] { "spm", "transformers", "tokenizers" })
-            {
-                if (!model.Value.TryGetProperty(column, out JsonElement rows))
-                {
-                    continue;
-                }
-                int[][] ids = [.. rows.EnumerateArray().Select(r => r.EnumerateArray().Select(e => e.GetInt32()).ToArray())];
-                for (int i = 0; i < prompts.Length; i++)
-                {
-                    Assert.True(ids[i].SequenceEqual(tokenizer.EncodeRaw(prompts[i])),
-                        $"{model.Name} {column}: ids differ for {Show(prompts[i])}");
-                }
-                columns++;
-            }
+            string prompt = c.GetProperty("prompt").GetString()!;
+            int[] ids = [.. c.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32())];
+            Assert.True(ids.SequenceEqual(tokenizer.EncodeRaw(prompt)), $"ids differ for {Show(prompt)}");
         }
-        Assert.Equal(ModelCount, Fixture().GetProperty("models").EnumerateObject().Count());
-        Assert.Equal(21, columns);
+        JsonProperty[] models = [.. Fixture().GetProperty("models").EnumerateObject()];
+        Assert.Equal(ModelCount, models.Length);
+        Assert.Equal(ColumnCount, models.Sum(m => m.Value.GetProperty("columns").GetArrayLength()));
     }
 
     [Fact]
