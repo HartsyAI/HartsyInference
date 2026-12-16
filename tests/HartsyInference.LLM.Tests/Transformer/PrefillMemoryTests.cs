@@ -85,6 +85,34 @@ public sealed class PrefillMemoryTests
     }
 
     [Fact]
+    public void RequireEverFits_RefusesAReadNoEmptyCardCouldHold_AsTheRequestsFault_AndPassesOneANewerCardCould()
+    {
+        TransformerConfig trunk = Trunk();
+        DeviceMemoryUsage smallCard = new(300 * MiB, 8192 * MiB, -1, -1, -1, -1);
+        long weights = 4400 * MiB;
+        int ceiling = PrefillMemory.MaxTokens(trunk, false, 8192 * MiB - weights);
+
+        PrefillMemory.RequireEverFits(smallCard, trunk, ceiling, false, "test", weights);
+        ArgumentException fault = Assert.Throws<ArgumentException>(() => PrefillMemory.RequireEverFits(smallCard, trunk, ceiling + 1, false, "test", weights));
+        Assert.Contains($"holds about {ceiling} tokens", fault.Message);
+        Assert.Contains("even with nothing else on it", fault.Message);
+        // The same read on a 12 GB card is no request fault, whatever is on the card right now: only the free-memory check (a 503) speaks for it.
+        PrefillMemory.RequireEverFits(new DeviceMemoryUsage(300 * MiB, 12288 * MiB, -1, -1, -1, -1), trunk, ceiling + 1, false, "test", weights);
+        // A device that does not report its size is never refused.
+        PrefillMemory.RequireEverFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), trunk, 1_000_000, true, "test", weights);
+    }
+
+    [Fact]
+    public void ARequestFault_IsNotAnOutOfVramException_SoNothingIsSweptForIt()
+    {
+        TransformerConfig trunk = Trunk();
+        DeviceMemoryUsage card = new(300 * MiB, 8192 * MiB, -1, -1, -1, -1);
+        Exception fault = Record.Exception(() => PrefillMemory.RequireEverFits(card, trunk, 100_000, false, "test", 4400 * MiB))!;
+        Assert.IsNotType<OutOfVramException>(fault);
+        Assert.IsType<ArgumentException>(fault);
+    }
+
+    [Fact]
     public void ABackendThatDoesNotReportItsMemory_IsNeverRefused_AndHasNoWeightsToUpload()
     {
         using CpuBackend backend = new();

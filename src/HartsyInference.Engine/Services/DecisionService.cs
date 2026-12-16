@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Logging;
 using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Decision.Nemotron;
@@ -35,19 +34,10 @@ public sealed class DecisionService : IDecisionService, IDisposable
         string dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path)!;
         cancel.ThrowIfCancellationRequested();
         IDecisionPipeline model = Open(dir);
-        try
-        {
-            return Task.FromResult(_engine.GenerateWithVramCleanup(() => model.Decide(_engine.Backend, requestJson, cancel)));
-        }
-        catch (OutOfVramException first)
-        {
-            // A full card is a passing state, and the engine's cleanup has just swept the device buffers of every model it holds (their weights come back from the host
-            // on their next use, which is how an image generation that ran out of memory recovers). The sweep runs under the device gate, so no other job is inside an op
-            // while it happens; nothing is disposed, so a stream that is running keeps its model. Try once more; still full, and the caller gets the error (a 503).
-            Logs.Warning($"[Decision] {first.Message} The engine released its device buffers; trying once more.");
-            cancel.ThrowIfCancellationRequested();
-            return Task.FromResult(_engine.GenerateWithVramCleanup(() => model.Decide(_engine.Backend, requestJson, cancel)));
-        }
+        // Under the device gate, like a generation, so a decision never runs inside another job's op. A card that is full answers OutOfVramException (a 503) and nothing is swept
+        // or evicted: other models' device buffers include state that does not come back from a checkpoint, and the caller can try again when the card has room.
+        IBackend backend = _engine.Backend;
+        return Task.FromResult(_engine.RunUnderDeviceGate(() => model.Decide(backend, requestJson, cancel)));
     }
 
     /// <summary>The cached pipeline of <paramref name="dir"/>.</summary>

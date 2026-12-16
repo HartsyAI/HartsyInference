@@ -119,6 +119,9 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         // A read is scored in one pass and keeps no K/V (NoKvCache). Say now, from the device's free memory, how long a read can be, and not after minutes of work.
         if (reads.Length > 0)
         {
+            // A read that could never fit this card, even empty, is the request's fault: refuse it before anything is uploaded.
+            int longest = reads.Max(static r => r.Length);
+            PrefillMemory.RequireEverFits(backend, _config.Trunk, longest, retainsKv: false, "Nemotron Decision", _trunk.EnumerateWeights());
             // Upload the weights first (idempotent: what is on the device is skipped): the first forward would do it anyway, and the free memory read after it is the room the read really has.
             // A card too small for the weights refuses here, naming the allocation, instead of deep inside the read. Weights a backend still leaves off the device (a lazy preload)
             // come out of the room the read has.
@@ -128,7 +131,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             {
                 Logs.Info($"[Nemotron Decision] {pending >> 20} MiB of weights are not on the device yet ({backend.GetDeviceMemoryUsage().Describe()}); the first read uploads them.");
             }
-            PrefillMemory.Require(backend, _config.Trunk, reads.Max(static r => r.Length), retainsKv: false, "Nemotron Decision", pending);
+            PrefillMemory.Require(backend, _config.Trunk, longest, retainsKv: false, "Nemotron Decision", pending);
         }
         string? model = request.TryGetProperty("model", out JsonElement m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
         return DecisionResponse.Write(model, writer =>

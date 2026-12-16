@@ -54,6 +54,30 @@ public static class PrefillMemory
         return bytes;
     }
 
+    /// <summary>Throws <see cref="ArgumentException"/> (the request's fault, a 400) when <paramref name="tokens"/> would not fit this device even with nothing else on it: the device's total
+    /// less <paramref name="weightBytes"/> (the model's own weights) is all a read could ever have. Nothing is uploaded, swept or retried for such a read; a device that does not report its
+    /// size is never refused here.</summary>
+    public static void RequireEverFits(DeviceMemoryUsage usage, TransformerConfig config, int tokens, bool retainsKv, string what, long weightBytes)
+    {
+        if (usage.TotalBytes <= 0) return;
+        int ceiling = MaxTokens(config, retainsKv, usage.TotalBytes - Math.Max(0, weightBytes));
+        if (tokens <= ceiling) return;
+        throw new ArgumentException($"{what}: a read of {tokens} tokens needs about {tokens * BytesPerToken(config, retainsKv) / (1024 * 1024)} MiB of device memory for its activations, and this "
+            + $"{usage.TotalBytes / (1024 * 1024)} MiB device holds about {ceiling} tokens beside the model's {weightBytes / (1024 * 1024)} MiB of weights even with nothing else on it. Shorten the input.");
+    }
+
+    /// <summary><see cref="RequireEverFits(DeviceMemoryUsage, TransformerConfig, int, bool, string, long)"/> for a backend.</summary>
+    public static void RequireEverFits(IBackend backend, TransformerConfig config, int tokens, bool retainsKv, string what, IEnumerable<Tensor> weights)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(weights);
+        DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+        if (usage.TotalBytes <= 0) return;
+        long weightBytes = 0;
+        foreach (Tensor weight in weights) weightBytes += Tensor.ComputeByteSize(weight.Shape, weight.DType);
+        RequireEverFits(usage, config, tokens, retainsKv, what, weightBytes);
+    }
+
     /// <summary>Throws <see cref="OutOfVramException"/> naming the longest read that fits when <paramref name="tokens"/> does not fit what the device has free once the weights that are still to
     /// be uploaded (<paramref name="pendingWeightBytes"/>) have taken their share. A backend that does not report its memory (total of 0 or less) is never refused; a device that reports
     /// no free memory is refused for every read.</summary>
