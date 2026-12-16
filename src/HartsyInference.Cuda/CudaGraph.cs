@@ -26,8 +26,8 @@ public sealed class CudaGraph : IDisposable
     /// <summary>Base pointer of this graph's capture arena (0 = none) — set by CudaBackend.CaptureGraph, released via GpuTransferHelper.FreeGraphArena in DisposeGraph.</summary>
     internal ulong ArenaBase;
 
-    /// <summary>Allocations the capture made outside its arena (no arena, or one that overflowed): graph memory, which the graph owns and frees
-    /// with itself. Null when none were recorded.</summary>
+    /// <summary>Allocations the capture made outside its arena (no arena, or one that overflowed) and did not free: graph memory, which exists
+    /// once the graph has launched and outlives its destruction, so the graph's owner frees it then. Null when none were recorded.</summary>
     internal HashSet<ulong>? GraphAllocations;
 
     /// <summary>True once a launch succeeded, so the graph's own memory holds what the replay wrote.</summary>

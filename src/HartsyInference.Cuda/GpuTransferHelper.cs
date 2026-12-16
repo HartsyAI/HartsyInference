@@ -571,7 +571,7 @@ internal static unsafe class GpuTransferHelper
         /// A free of one during the capture is recorded into the graph and drops it from here.</summary>
         internal HashSet<ulong>? CaptureGraphAllocations;
 
-        /// <summary>The graph memory of every live captured graph: owned and freed by the graph, never by a cache.</summary>
+        /// <summary>The graph memory of every live captured graph: never freed by a cache; its graph's owner frees it when the graph goes.</summary>
         internal readonly HashSet<ulong> GraphAllocations = new();
 
         /// <summary>A Q8_1 sidecar describes an activation's CONTENTS, so a rebind stales it as surely as a swap
@@ -1146,9 +1146,25 @@ internal static unsafe class GpuTransferHelper
         return recorded;
     }
 
+    /// <summary>Frees a destroyed graph's live allocations (<paramref name="allocations"/>, recorded at capture, those the graph freed itself
+    /// already dropped) back to the pool, with the stream drained on both sides as for an arena.</summary>
+    internal static void FreeGraphAllocations(State s, HashSet<ulong>? allocations)
+    {
+        if (allocations is null || allocations.Count == 0) return;
+        if (s.StreamHandle == 0)
+        {
+            foreach (ulong p in allocations) CudaMemory.Free(p);
+            return;
+        }
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
+        foreach (ulong p in allocations) CudaMemory.FreeAsync(p, s.StreamHandle, s);
+        CudaDriverApi.cuStreamSynchronize(s.StreamHandle).ThrowOnError();
+    }
+
     /// <summary>The host side of releasing a graph's own memory (<paramref name="allocations"/>): every activation bound there is read back to
     /// the host when <paramref name="readBack"/> (the graph ran, so the memory holds its results) and unbound; every sidecar, cached cast,
-    /// resident weight, cached-set entry and parked orphan there is dropped without a free, since the memory goes with the graph.</summary>
+    /// resident weight, cached-set entry and parked orphan there is dropped without a free (<see cref="FreeGraphAllocations"/> frees the
+    /// memory).</summary>
     internal static void ForgetGraphAllocations(State s, HashSet<ulong>? allocations, bool readBack)
     {
         if (allocations is null || allocations.Count == 0) return;

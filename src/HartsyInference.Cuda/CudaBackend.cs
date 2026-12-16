@@ -9222,11 +9222,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         using OpScope _op = EnterOp();
         try
         {
-            // The graph's own memory goes with it: what is bound there is read back first (if the graph ever ran) and unbound.
+            // What is bound to the graph's own memory is read back first (if the graph ever ran) and unbound.
             HashSet<ulong>? allocations = graph.GraphAllocations;
             graph.GraphAllocations = null;
-            GpuTransferHelper.ForgetGraphAllocations(_transferState, allocations, readBack: graph.Launched);
+            bool launched = graph.Launched;
+            GpuTransferHelper.ForgetGraphAllocations(_transferState, allocations, readBack: launched);
             graph.Dispose();
+            // Destroying a graph does not free its live allocations. Once it has launched they exist and are freed here; a graph that never
+            // launched never made them, and a free of one is invalid.
+            if (launched) GpuTransferHelper.FreeGraphAllocations(_transferState, allocations);
         }
         finally
         {

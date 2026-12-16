@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Tests.Parity;
@@ -74,6 +75,89 @@ public sealed class GraphArenaReleaseCudaTests
         finally
         {
             foreach (Tensor output in outputs) output.Dispose();
+        }
+    }
+
+    // The capture's output does not land in an arena (the arena is off, or 8 MB against a 16 MB output, so it overflows) and becomes the
+    // graph's own memory. Destroying a graph does not free that memory, so its release must: over 40 graphs captured, launched and released,
+    // with the outputs kept alive, the device's free bytes (after a graph-memory trim) stay where they were (a leak would be 640 MB), and each
+    // output reads back what its launch wrote. A graph that never launched never made the memory, and releasing it frees nothing.
+    // Tolerance, fixed before the run: within 8 MiB.
+    [CudaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GraphMemoryOutsideTheArena_IsFreedWhenALaunchedGraphGoes_AndANeverLaunchedOneFreesNothing(bool arenaOverflows)
+    {
+        const int Large = 4 << 20;
+        try
+        {
+            if (arenaOverflows) KnobStore.Set(EngineKnobs.GraphArenaMb, 8);
+            else KnobStore.Set(EngineKnobs.GraphArena, false);
+            using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+            IBackend be = cuda;
+            float[] values = [.. Enumerable.Range(0, Large).Select(static i => (i % 1000) * 0.5f)];
+            using Tensor input = HostMath.Tensor(values, 1, Large);
+            be.PreloadWeights([input]);
+            GpuTransferHelper.State state = cuda.TransferState;
+            List<Tensor> outputs = [];
+            (object Graph, Tensor Output) Capture()
+            {
+                Tensor? output = null;
+                object? graph = be.CaptureGraph(() =>
+                {
+                    output = new Tensor(new TensorShape(1, Large), DType.F32);
+                    be.Scale(output, input, 2f);
+                });
+                Assert.NotNull(graph);
+                outputs.Add(output!);
+                return (graph!, output!);
+            }
+            long Free()
+            {
+                be.Sync();
+                CudaDriverApi.cuDeviceGraphMemTrim(0).ThrowOnError();
+                return be.GetDeviceMemoryUsage().FreeBytes;
+            }
+            try
+            {
+                (object first, _) = Capture();
+                be.LaunchGraph(first);
+                be.DisposeGraph(first);
+                long before = Free();
+                for (int i = 0; i < Rounds; i++)
+                {
+                    (object graph, _) = Capture();
+                    be.LaunchGraph(graph);
+                    be.DisposeGraph(graph);
+                }
+                long afterLaunched = Free();
+                for (int i = 0; i < 10; i++)
+                {
+                    (object graph, _) = Capture();
+                    be.DisposeGraph(graph);
+                }
+                long afterNeverLaunched = Free();
+
+                Assert.Empty(state.GraphAllocations);
+                Assert.True(before - afterLaunched < Bound,
+                    $"the device has {(before - afterLaunched) >> 20} MiB less free after {Rounds} released graphs");
+                Assert.True(before - afterNeverLaunched < Bound,
+                    $"the device has {(before - afterNeverLaunched) >> 20} MiB less free after the never-launched releases");
+                for (int o = 0; o <= Rounds; o++)
+                {
+                    ReadOnlySpan<float> got = outputs[o].AsReadOnlySpan<float>();
+                    for (int i = 0; i < Large; i += 4099) Assert.Equal(values[i] * 2f, got[i]);
+                }
+            }
+            finally
+            {
+                foreach (Tensor output in outputs) output.Dispose();
+            }
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.GraphArenaMb);
+            KnobStore.Clear(EngineKnobs.GraphArena);
         }
     }
 }
