@@ -16,7 +16,8 @@ public sealed record VggtOmegaDense(int Views, int Height, int Width, float[] De
 
 /// <summary>VGGT-Omega's dense head: the four taps' patch tokens (LayerNorm over <c>2 * dim</c>) go through a DPT neck (1x1 projects, UV position embedding, 4x/2x/1x/0.5x
 /// resize, 3x3 unify, four fusion blocks that end at the finest level's size), then the UV embedding once more, and two 1x1 convolutions (<c>proj</c> for depth,
-/// <c>proj_conf</c> for confidence) of <c>(patch / 4)^2</c> channels each that a pixel shuffle unpacks to the image's size. The neck is <see cref="DptHead"/>.</summary>
+/// <c>proj_conf</c> for confidence) of <c>(patch / 4)^2</c> channels each that a pixel shuffle unpacks to the image's size. The neck is <see cref="DptHead"/>.
+/// <para>Non-commercial: VGGT-Omega is released under a research-only licence (see docs/Research/GROG3D_ARCHITECTURE.md); this code is for research use, not for a hosted service.</para></summary>
 public sealed class VggtOmegaDenseHead
 {
     private readonly VggtOmegaConfig _config;

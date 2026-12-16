@@ -258,6 +258,39 @@ public sealed class VggtOmegaAggregatorTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ABiasThatIsNotFloat32_IsRefusedBeforeTheMaskReadsIt()
+    {
+        using SafeTensorsLoader loader = new();
+        loader.Load(Path.Combine(AppContext.BaseDirectory, Fixture));
+        Dictionary<string, Tensor> weights = new(loader.GetAllTensors(), StringComparer.Ordinal);
+        using Tensor half = weights["aggregator.frame_blocks.0.attn.qkv.bias"].CastTo(DType.F16);
+        weights["aggregator.frame_blocks.0.attn.qkv.bias"] = half;
+        using VggtOmegaAggregator aggregator = new(Tiny);
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => aggregator.LoadWeights(weights));
+
+        Assert.Contains("float32 bias", error.Message);
+    }
+
+    [Fact]
+    public void AMissingNeckWeight_IsNamed_AndAMisshapenOneIsRefused()
+    {
+        using SafeTensorsLoader loader = new();
+        loader.Load(Path.Combine(AppContext.BaseDirectory, Fixture));
+        Dictionary<string, Tensor> weights = new(loader.GetAllTensors(), StringComparer.Ordinal);
+        string key = "dense_head.resize_layers.1.weight";
+        Tensor original = weights[key];
+        weights.Remove(key);
+        InvalidOperationException missing = Assert.Throws<InvalidOperationException>(() => new VggtOmegaDenseHead(Tiny).LoadWeights(weights));
+        Assert.Contains(key, missing.Message);
+
+        using Tensor wrong = new(new TensorShape(original.ElementCount + 1), DType.F32);
+        weights[key] = wrong;
+        InvalidOperationException misshapen = Assert.Throws<InvalidOperationException>(() => new VggtOmegaDenseHead(Tiny).LoadWeights(weights));
+        Assert.Contains(key, misshapen.Message);
+    }
+
+    [Fact]
     public void EveryKeyOfTheFixture_IsKnown_AndAnExtraOneIsReported()
     {
         using SafeTensorsLoader loader = new();

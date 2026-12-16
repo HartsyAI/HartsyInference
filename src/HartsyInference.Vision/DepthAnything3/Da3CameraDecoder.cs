@@ -28,7 +28,7 @@ public sealed record Da3Camera(double[] WorldToCamera, double Fx, double Fy, dou
         return WithIntrinsics(w2c, encoding, height, width);
     }
 
-    /// <summary>The camera a pose encoding describes when the network regresses camera-from-world directly, as VGGT-Omega's does (upstream <c>encoding_to_camera</c>): the
+    /// <summary>The camera a pose encoding describes when the network regresses camera-from-world directly (upstream <c>encoding_to_camera</c>): the
     /// extrinsics are <c>[R(q) | t]</c> as they are.</summary>
     public static Da3Camera FromCameraFromWorldEncoding(ReadOnlySpan<float> encoding, int height, int width)
     {

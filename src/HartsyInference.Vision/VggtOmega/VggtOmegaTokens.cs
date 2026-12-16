@@ -3,7 +3,8 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Vision.VggtOmega;
 
 /// <summary>What the aggregator hands the heads: the tapped blocks' tokens of every view, <c>[views, tokens, 2 * dim]</c> (the frame block's tokens and the inter-frame block's side by side),
-/// in the order of <see cref="VggtOmegaConfig.Taps"/>. The caller owns the tensors.</summary>
+/// in the order of <see cref="VggtOmegaConfig.Taps"/>. The caller owns the tensors.
+/// <para>Non-commercial: VGGT-Omega is released under a research-only licence (see docs/Research/GROG3D_ARCHITECTURE.md); this code is for research use, not for a hosted service.</para></summary>
 public sealed class VggtOmegaTokens : IDisposable
 {
     internal VggtOmegaTokens(Tensor[] taps, int views, int gridHeight, int gridWidth, int patchStart)

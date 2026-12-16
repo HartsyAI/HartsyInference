@@ -14,7 +14,7 @@ internal static class Dinov3RopeTables
 
     /// <summary>Builds <c>[batch, prefix + gridH·gridW, headDim]</c> cos and sin tables; the caller disposes both.
     /// <paramref name="roundPeriodsToBf16"/> follows the reference the checkpoint is compared with, see <see cref="Periods"/>; <paramref name="storedPeriods"/>, when a
-    /// checkpoint carries its own (VGGT-Omega's <c>rope_embed.periods</c>), are used as they are.</summary>
+    /// checkpoint carries its own (a <c>rope_embed.periods</c> buffer), are used as they are.</summary>
     public static unsafe (Tensor Cos, Tensor Sin) Build(int batch, int prefix, int gridH, int gridW, int headDim, bool roundPeriodsToBf16 = true,
         bool normalizeByLongSide = false, float[]? storedPeriods = null)
     {

@@ -6,7 +6,7 @@ namespace HartsyInference.Vision.Dinov3;
 
 /// <summary>One DINOv3 transformer block: pre-norm RoPE self-attention and an MLP (plain GELU, or SwiGLU when the checkpoint
 /// carries <c>mlp.gate_proj</c>, as the ViT-H+ does), each scaled by a learned per-channel LayerScale before its residual add.
-/// The key projection has no bias (the reference masks the k-bias). VGGT-Omega's blocks add a per-head LayerNorm on Q and K before the rotation
+/// The key projection has no bias (the reference masks the k-bias). Blocks of multi-view networks built on this layer add a per-head LayerNorm on Q and K before the rotation
 /// (<c>attention.q_norm</c>, <c>attention.k_norm</c>) and some run without a rotation at all.</summary>
 internal sealed class Dinov3Layer
 {
