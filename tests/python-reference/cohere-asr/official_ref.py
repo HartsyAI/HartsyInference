@@ -108,6 +108,63 @@ def install_torchaudio_shim():
     iu.is_torchaudio_available = lambda: True
 
 
+# Hand-written glue, copied from `_build_checkpoint_conversion_mapping()["cohere_asr_v2"]` of transformers @ 1d95f4f0 (src/transformers/conversion_mapping.py): the
+# installed 5.25.1 has no such entry, so its from_pretrained would leave every weight newly initialised. The renames are applied in this order to the
+# checkpoint's own keys; the model-level prefix is then added to the encoder, decoder and projector (base_model_prefix = "model").
+V2_RENAMES = [
+    (r"encoder\.pre_encode\.conv\.", "encoder.subsampler.layers."),
+    (r"encoder\.pre_encode\.out\.", "encoder.subsampler.linear."),
+    (r"encoder\.final_norm\.", "encoder.out_norm."),
+    (r"encoder\.(.+)\.self_attn\.linear_q", r"encoder.\1.self_attn.q_proj"),
+    (r"encoder\.(.+)\.self_attn\.linear_k", r"encoder.\1.self_attn.k_proj"),
+    (r"encoder\.(.+)\.self_attn\.linear_v", r"encoder.\1.self_attn.v_proj"),
+    (r"encoder\.(.+)\.self_attn\.linear_out", r"encoder.\1.self_attn.o_proj"),
+    (r"\.conv\.batch_norm", ".conv.norm"),
+    (r"transf_decoder\._decoder\.embedding\.token_embedding", "decoder.embed_tokens"),
+    (r"transf_decoder\._decoder\.encoder_bridge", "multi_modal_projector.linear"),
+    (r"transf_decoder\._decoder\.final_norm", "decoder.norm"),
+    (r"transf_decoder\._decoder\.layers", "decoder.layers"),
+    (r"decoder\.layers\.(\d+)\.self_norm", r"decoder.layers.\1.input_layernorm"),
+    (r"decoder\.layers\.(\d+)\.self_attention", r"decoder.layers.\1.self_attn"),
+    (r"decoder\.layers\.(\d+)\.cross_norm", r"decoder.layers.\1.post_attention_layernorm"),
+    (r"decoder\.layers\.(\d+)\.cross_attention", r"decoder.layers.\1.encoder_attn"),
+    (r"decoder\.layers\.(\d+)\.ffn_norm", r"decoder.layers.\1.final_layernorm"),
+    (r"decoder\.layers\.(\d+)\.ffn\.", r"decoder.layers.\1.mlp."),
+    (r"aux_ctc\.heads\.(\d+)\.net\.1\.", r"alignment_head.word_timestamp_head.\1."),
+    (r"aux_ctc\.boundary_head\.enc_proj\.", "alignment_head.projector.encoder_projection."),
+    (r"aux_ctc\.boundary_head\.sub", "alignment_head.projector.subframe_embeddings"),
+    (r"aux_ctc\.boundary_head\.mel_proj\.", "alignment_head.projector.mel_projection."),
+    (r"aux_ctc\.boundary_head\.blocks\.(\d+)\.norm\.", r"alignment_head.word_boundary_head.blocks.\1.norm."),
+    (r"aux_ctc\.boundary_head\.blocks\.(\d+)\.conv\.", r"alignment_head.word_boundary_head.blocks.\1.conv."),
+    (r"aux_ctc\.boundary_head\.blocks\.(\d+)\.pw\.", r"alignment_head.word_boundary_head.blocks.\1.pointwise_conv."),
+    (r"aux_ctc\.boundary_head\.out\.", "alignment_head.word_boundary_head.classifier."),
+]
+
+
+def load_official_model(modeling, config, folder):
+    """The official model class, built from its config and loaded strictly from the checkpoint with the renames above (float32)."""
+    import re
+    from safetensors.torch import load_file
+    raw = load_file(os.path.join(folder, "model.safetensors"))
+    state = {}
+    for key, value in raw.items():
+        new = key
+        for pattern, replacement in V2_RENAMES:
+            new = re.sub(pattern, replacement, new)
+        if new.startswith(("encoder.", "decoder.", "multi_modal_projector.")):
+            new = "model." + new
+        state[new] = value.float() if value.is_floating_point() else value
+    model = modeling.CohereAsrV2ForConditionalGeneration(config).float().eval()
+    result = model.load_state_dict(state, strict=False)
+    missing = [k for k in result.missing_keys if k != "proj_out.weight" and not k.endswith("num_batches_tracked")]
+    print("load: missing", missing[:6], len(missing), "unexpected", result.unexpected_keys[:6], len(result.unexpected_keys), flush=True)
+    # The two mel front-end buffers of the NeMo checkpoint (filterbank and window) have no parameter in the official model, whose processor computes both.
+    unexpected = [k for k in result.unexpected_keys if k not in ("preprocessor.featurizer.fb", "preprocessor.featurizer.window")]
+    assert not missing and not unexpected, f"the checkpoint does not match the official model: missing {missing[:10]}, unexpected {unexpected[:10]}"
+    model.tie_weights()
+    return model
+
+
 def read_wav(path):
     import soundfile as sf
     data, rate = sf.read(path, dtype="float32")
@@ -142,7 +199,7 @@ def main():
     from transformers.models.cohere_asr_v2.configuration_cohere_asr_v2 import CohereAsrV2EncoderConfig
     AutoModel.register(CohereAsrV2EncoderConfig, modeling.CohereAsrV2Encoder, exist_ok=True)
     config = CohereAsrV2Config.from_pretrained(args.model)
-    model = modeling.CohereAsrV2ForConditionalGeneration.from_pretrained(args.model, config=config, torch_dtype=torch.float32).eval()
+    model = load_official_model(modeling, config, args.model)
     processor = processing.CohereAsrV2Processor.from_pretrained(args.model)
     processor.feature_extractor.dither = args.dither
     taps = [int(v) for v in args.taps.split(",") if v]
