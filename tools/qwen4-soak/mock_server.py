@@ -25,6 +25,8 @@ Faults (each can be combined; N is --fault-after):
   server_dies      from request N on, every request is dropped without an answer
   no_usage         no usage frame (the wire check must abort the run)
   warmup_growth    GPU 0 memory and RSS grow during the first 30 requests, then stay flat (must not fail)
+  truncate_probes  probe and needle replies run out of max_tokens inside their reasoning (finish length, no answer):
+                   they must be flagged probe_truncated, not scored as wrong
 
     python3 mock_server.py --port 8099 [--fault NAME ...] [--fault-after N]
 """
@@ -53,8 +55,11 @@ def render_message(m):
     return "".join(parts) + "<|end|>"
 
 
-def render(messages, tools):
-    return json.dumps(tools, sort_keys=True) + "".join(render_message(m) for m in messages)
+def render(messages, tools, thinking=True):
+    """The prompt text. Like the Qwen4 template (Qwen4ChatEncoder), it starts with the reasoning mode, so a request that
+    switches thinking on or off shares no prefix with the conversation the server retained."""
+    mode = "high" if thinking else "off"
+    return f"Reasoning effort is set to {mode}." + json.dumps(tools, sort_keys=True) + "".join(render_message(m) for m in messages)
 
 
 class MockModel:
@@ -170,11 +175,16 @@ class MockModel:
                     if not ok:
                         return "error", (400, {"error": {"message": f"Qwen4 tool call '{call['function']['name']}' has arguments that are not valid JSON",
                                                          "type": "invalid_request_error"}})
-            prompt_tokens = len(render(messages, tools) + "<|assistant|>") // 4 + 1
+            thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking") is not False
+            prompt_tokens = len(render(messages, tools, thinking) + "<|assistant|>") // 4 + 1
             if self.context_limit and prompt_tokens + (body.get("max_tokens") or 0) > self.context_limit:
                 return "error", (400, {"error": {"message": f"prompt {prompt_tokens} + max_tokens {body.get('max_tokens')} exceeds the reserved context {self.context_limit}",
                                                  "type": "invalid_request_error"}})
             reasoning, content, calls = self.decide(messages)
+            last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+            truncated = "truncate_probes" in self.faults and last_user.startswith("Quick check")
+            if truncated:
+                reasoning, content, calls = "Going back over the earlier tasks: " + " ".join(t["prompt"][:160] for t in self.coding), "", []
             if (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
                 reasoning = ""
             if "dropped_call" in self.faults and n >= self.fault_after and calls and self.dropped_left > 0:
@@ -189,7 +199,7 @@ class MockModel:
                     self.bad_json_left -= 1
                     args = args[: max(1, len(args) // 2)]
                 tool_calls.append({"id": f"call_{n}_{i}", "type": "function", "function": {"name": name, "arguments": args}})
-            prompt_text = render(messages, tools) + "<|assistant|>"
+            prompt_text = render(messages, tools, thinking) + "<|assistant|>"
             prompt_tokens = len(prompt_text) // 4 + 1
             if "cache_miss" in self.faults:
                 cached = 0
@@ -199,7 +209,7 @@ class MockModel:
             reply = {"role": "assistant", "content": content if (content or not tool_calls) else None, "reasoning_content": reasoning}
             if tool_calls:
                 reply["tool_calls"] = tool_calls
-            self.retained = render(messages, tools) + render_message(reply)
+            self.retained = render(messages, tools, thinking) + render_message(reply)
             completion = (len(reasoning) + len(content) + sum(len(c["function"]["arguments"]) for c in tool_calls)) // 4 + 1
             evaluated = prompt_tokens - cached
             prompt_ms = 4500.0 + evaluated * 0.4 if "slow_ttft" in self.faults else 20.0 + evaluated * 0.4
@@ -210,7 +220,7 @@ class MockModel:
                        "predicted_n": completion, "predicted_ms": completion / decode * 1000.0, "predicted_per_second": decode}
             usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion, "total_tokens": prompt_tokens + completion,
                      "prompt_tokens_details": {"cached_tokens": cached}}
-            finish = "tool_calls" if tool_calls else "stop"
+            finish = "tool_calls" if tool_calls else ("length" if truncated else "stop")
             if "no_usage" in self.faults:
                 body = dict(body, stream_options={})
             frames = self.frames(n, body.get("model", "mock"), reasoning, content, tool_calls, finish, usage, timings,
