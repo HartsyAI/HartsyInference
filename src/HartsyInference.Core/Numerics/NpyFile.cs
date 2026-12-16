@@ -36,7 +36,12 @@ public static class NpyFile
         string tuple = HeaderValue(header, "shape").Trim('(', ')');
         List<int> dimensions = [];
         foreach (string part in tuple.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            dimensions.Add(int.Parse(part, CultureInfo.InvariantCulture));
+        {
+            int dimension = int.Parse(part, CultureInfo.InvariantCulture);
+            if (dimension < 0)
+                throw new InvalidDataException($"The .npy shape has a negative dimension ({dimension}).");
+            dimensions.Add(dimension);
+        }
         shape = [.. dimensions];
         long count = 1;
         foreach (int dimension in shape)

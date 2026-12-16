@@ -8,11 +8,19 @@ namespace HartsyInference.Audio.Models.UniversalBrain;
 /// A research tool, not a medical device.</summary>
 public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, UniversalBrainConfig config)
 {
+    /// <summary>The most values (float32) the tokens and registers of one recording may hold: 256 Mi values, 1 GiB. A hop of a few milliseconds over a long recording would
+    /// otherwise ask for tens of gigabytes from one call.</summary>
+    public const long MaxOutputValues = 1L << 28;
+
     /// <summary>Encodes <paramref name="channels"/> (one array per channel at <paramref name="sampleRateHz"/>, equal lengths).</summary>
     /// <param name="positions"><c>[channels, 3]</c> in MNI305 metres, or null when no position is known (every channel then takes the learned unknown-position embedding).</param>
+    /// <param name="progress">Gets (windows done, windows in all) after each window.</param>
+    /// <param name="cancel">Checked before each window.</param>
     /// <exception cref="ArgumentException">The inputs do not fit: no channels, unequal lengths, bad positions, a rate other than the encoder's with
-    /// <see cref="UniversalBrainOptions.Preprocess"/> off, or a recording shorter than the high-pass filter needs.</exception>
-    public UniversalBrainEmbedding Embed(IBackend backend, double[][] channels, double sampleRateHz, float[]? positions, UniversalBrainOptions? options = null)
+    /// <see cref="UniversalBrainOptions.Preprocess"/> off, a recording shorter than the high-pass filter needs, a window or hop that is not finite and positive,
+    /// or a result larger than <see cref="MaxOutputValues"/>.</exception>
+    public UniversalBrainEmbedding Embed(IBackend backend, double[][] channels, double sampleRateHz, float[]? positions, UniversalBrainOptions? options = null,
+        Action<int, int>? progress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(channels);
@@ -21,13 +29,17 @@ public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, Univer
         {
             throw new ArgumentException("A recording needs at least one channel, and every channel the same, non-zero length.", nameof(channels));
         }
-        if (sampleRateHz <= 0 || double.IsNaN(sampleRateHz))
+        if (!double.IsFinite(sampleRateHz) || sampleRateHz <= 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(sampleRateHz), sampleRateHz, "The sampling rate must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(sampleRateHz), sampleRateHz, "The sampling rate must be finite and positive.");
         }
-        if (positions is not null && positions.Length != channels.Length * 3)
+        if (!double.IsFinite(options.WindowSeconds) || options.WindowSeconds <= 0 || (options.HopSeconds is double hopSeconds && (!double.IsFinite(hopSeconds) || hopSeconds <= 0)))
         {
-            throw new ArgumentException($"{channels.Length} channels need {channels.Length * 3} position values, got {positions.Length}.", nameof(positions));
+            throw new ArgumentException($"The window ({options.WindowSeconds} s) and the hop ({options.HopSeconds?.ToString() ?? "none"} s) must be finite and positive.", nameof(options));
+        }
+        if (positions is not null && positions.Length != (long)channels.Length * 3)
+        {
+            throw new ArgumentException($"{channels.Length} channels need {(long)channels.Length * 3} position values, got {positions.Length}.", nameof(positions));
         }
         float[] where = positions ?? new float[channels.Length * 3];
         double rate = config.SampleRateHz;
@@ -48,32 +60,40 @@ public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, Univer
         }
 
         int total = prepared[0].Length;
-        int window = Math.Min(total, (int)Math.Round(options.WindowSeconds * rate));
-        int hop = Math.Max(1, (int)Math.Round((options.HopSeconds ?? options.WindowSeconds) * rate));
-        if (window <= 0)
+        double windowSamples = Math.Round(options.WindowSeconds * rate);
+        if (windowSamples < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "The window holds no samples.");
         }
-        List<int> starts = [];
-        for (int s = 0; s + window <= total; s += hop)
-        {
-            starts.Add(s);
-        }
-        // A tail shorter than a window is covered by one last window that ends with the recording, overlapping the one before.
-        if (starts[^1] + window < total)
-        {
-            starts.Add(total - window);
-        }
-
+        int window = (int)Math.Min(total, windowSamples);
+        long hop = Math.Max(1, (long)Math.Min(int.MaxValue, Math.Round((options.HopSeconds ?? options.WindowSeconds) * rate)));
         int patches = (window + config.PatchSamples - 1) / config.PatchSamples;
         int width = config.Dim;
         int channelCount = channels.Length;
-        float[] tokens = new float[(long)starts.Count * channelCount * patches * width];
-        float[] registers = new float[starts.Count * config.Registers * width];
-        double[] startSeconds = new double[starts.Count];
-        float[] flat = new float[channelCount * window];
-        for (int w = 0; w < starts.Count; w++)
+        // The window count, and with it the size of the result, before anything is allocated. A tail shorter than a window is covered by one last
+        // window that ends with the recording, overlapping the one before.
+        long lastRegular = (total - window) / hop;
+        long windowCount = lastRegular + 1 + (lastRegular * hop + window < total ? 1 : 0);
+        long perWindow = ((long)channelCount * patches * width) + ((long)config.Registers * width);
+        if (windowCount * perWindow > MaxOutputValues)
         {
+            throw new ArgumentException(
+                $"{windowCount} windows of {perWindow} values are {windowCount * perWindow:N0} values; the limit is {MaxOutputValues:N0} (a window of {options.WindowSeconds} s every "
+                + $"{options.HopSeconds ?? options.WindowSeconds} s over {total / rate:0.#} s). Use a longer hop or a shorter recording.", nameof(options));
+        }
+        int[] starts = new int[windowCount];
+        for (int i = 0; i < starts.Length; i++)
+        {
+            starts[i] = (int)Math.Min(i * hop, total - window);
+        }
+
+        float[] tokens = new float[windowCount * channelCount * patches * width];
+        float[] registers = new float[windowCount * config.Registers * width];
+        double[] startSeconds = new double[starts.Length];
+        float[] flat = new float[(long)channelCount * window];
+        for (int w = 0; w < starts.Length; w++)
+        {
+            cancel.ThrowIfCancellationRequested();
             float[][] cut = RecordingFilter.Window(prepared, starts[w], window, options.Preprocess ? options.Clamp : null);
             for (int c = 0; c < channelCount; c++)
             {
@@ -81,9 +101,10 @@ public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, Univer
             }
             UniversalBrainOutput output = encoder.Encode(backend, flat, channelCount, window, where);
             output.Tokens.CopyTo(tokens, (long)w * channelCount * patches * width);
-            output.Registers.CopyTo(registers, w * config.Registers * width);
+            output.Registers.CopyTo(registers, (long)w * config.Registers * width);
             startSeconds[w] = starts[w] / rate;
+            progress?.Invoke(w + 1, starts.Length);
         }
-        return new UniversalBrainEmbedding(starts.Count, channelCount, patches, width, config.Registers, tokens, registers, startSeconds, rate);
+        return new UniversalBrainEmbedding(starts.Length, channelCount, patches, width, config.Registers, tokens, registers, startSeconds, rate);
     }
 }

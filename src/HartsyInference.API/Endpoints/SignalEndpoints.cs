@@ -18,7 +18,7 @@ public static class SignalEndpoints
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Signal);
             try
             {
-                SignalEmbedResult result = await queue.EnqueueAsync(() => engine.Signals.EmbedAsync(spec, req.Request, ct), ct);
+                SignalEmbedResult result = await queue.EnqueueAsync(() => engine.Signals.EmbedAsync(spec, req.Request, null, ct), ct);
                 return Results.Ok(ToResponse(result));
             }
             catch (ArgumentException ex)
@@ -36,7 +36,7 @@ public static class SignalEndpoints
     internal static NativeSignalResponse ToResponse(SignalEmbedResult result) => new()
     {
         Device = result.Device,
-        Notice = SignalEmbedResult.Notice,
+        Notice = result.Notice,
         SampleRateHz = result.SampleRateHz,
         WindowStartSeconds = result.WindowStartSeconds,
         TokensShape = [result.Windows, result.Channels, result.Patches, result.Width],

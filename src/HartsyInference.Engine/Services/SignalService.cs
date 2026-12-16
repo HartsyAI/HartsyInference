@@ -1,121 +1,61 @@
-using System.Collections.Concurrent;
-using HartsyInference.Audio.Models.UniversalBrain;
-using HartsyInference.Core.Exceptions;
-using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
-using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>Universal Brain EEG encoding. One encoder is cached per checkpoint file; the checkpoint is
-/// <c>model.safetensors</c> of <c>facebook/universal-brain-base</c>, with <c>config.json</c> beside it when present.</summary>
+/// <summary>Recording encoders: a biosignal in, tokens out. The service owns what is the same for every model (validation of the request, one resident encoder per checkpoint
+/// file, cancellation, progress, release); the model-specific half sits behind <see cref="ISignalModelFamily"/> and <see cref="ISignalModel"/>. Released with the engine's
+/// backend, as the other services that hold device-resident weights are.</summary>
 public sealed class SignalService : ISignalService, IDisposable
 {
     private readonly InferenceEngine _engine;
-    private readonly ConcurrentDictionary<string, Lazy<Loaded>> _models = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ISignalModelFamily _family = new UniversalBrainSignalFamily();
+    private readonly object _gate = new();
+    private readonly Dictionary<string, ISignalModel> _models = new(StringComparer.OrdinalIgnoreCase);
 
     internal SignalService(InferenceEngine engine) => _engine = engine;
 
     /// <inheritdoc/>
-    public Task<SignalEmbedResult> EmbedAsync(ModelSpec spec, SignalEmbedRequest request, CancellationToken cancel = default)
+    public Task<SignalEmbedResult> EmbedAsync(ModelSpec spec, SignalEmbedRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
-        UniversalBrainDevices.RequireEeg(request.Device);
+        _family.RequireDevice(request.Device);
         if (request.Channels.Count == 0)
         {
             throw new ArgumentException("The recording has no channels.", nameof(request));
         }
-        float[]? positions = Flatten(request.Positions, request.Channels.Count);
-        string file = CheckpointFile(spec);
-        Loaded model = _models.GetOrAdd(file, f => new Lazy<Loaded>(() => Load(f))).Value;
         cancel.ThrowIfCancellationRequested();
-        UniversalBrainOptions defaults = new();
-        UniversalBrainOptions options = defaults with
-        {
-            WindowSeconds = request.WindowSeconds ?? defaults.WindowSeconds,
-            HopSeconds = request.HopSeconds,
-            Preprocess = request.Preprocess,
-        };
-        UniversalBrainEmbedding embedding = model.Pipeline.Embed(_engine.Backend, [.. request.Channels], request.SampleRateHz, positions, options);
-        return Task.FromResult(new SignalEmbedResult
-        {
-            Device = UniversalBrainDevices.Eeg,
-            Windows = embedding.Windows,
-            Channels = embedding.Channels,
-            Patches = embedding.Patches,
-            Width = embedding.Width,
-            Registers = embedding.Registers,
-            SampleRateHz = embedding.SampleRateHz,
-            Tokens = embedding.Tokens,
-            RegisterTokens = embedding.RegisterTokens,
-            WindowStartSeconds = embedding.WindowStartSeconds,
-        });
+        ISignalModel model = GetOrLoad(_family.ResolveCheckpoint(spec));
+        cancel.ThrowIfCancellationRequested();
+        Action<int, int>? report = progress is null ? null : (done, total) => progress.Report(new StepPreview { Step = done, TotalSteps = total });
+        return Task.FromResult(model.Embed(_engine.Backend, request, report, cancel));
     }
 
-    /// <summary>Releases every cached encoder and the checkpoint behind it.</summary>
+    /// <summary>Releases every resident encoder and the checkpoint behind it.</summary>
     public void Dispose()
     {
-        foreach (Lazy<Loaded> model in _models.Values)
+        lock (_gate)
         {
-            if (model.IsValueCreated)
+            foreach (ISignalModel model in _models.Values)
             {
-                model.Value.Dispose();
+                model.Dispose();
             }
-        }
-        _models.Clear();
-    }
-
-    private static float[]? Flatten(IReadOnlyList<float[]>? positions, int channels)
-    {
-        if (positions is null)
-        {
-            return null;
-        }
-        if (positions.Count != channels || positions.Any(p => p is null || p.Length != 3))
-        {
-            throw new ArgumentException($"Positions need one [x, y, z] per channel: {channels} channels, got {positions.Count} positions.", nameof(positions));
-        }
-        return [.. positions.SelectMany(p => p)];
-    }
-
-    private static string CheckpointFile(ModelSpec spec)
-    {
-        string? path = spec.LocalPath;
-        if (string.IsNullOrEmpty(path))
-        {
-            throw new HartsyInferenceException($"No checkpoint found for model '{spec.Requested}'. Pass model.safetensors of facebook/universal-brain-base, or its folder.");
-        }
-        string file = Directory.Exists(path) ? Path.Combine(path, "model.safetensors") : path;
-        return File.Exists(file) ? file : throw new HartsyInferenceException($"'{file}' does not exist.");
-    }
-
-    private Loaded Load(string file)
-    {
-        string configFile = Path.Combine(Path.GetDirectoryName(file)!, "config.json");
-        UniversalBrainConfig config = File.Exists(configFile) ? UniversalBrainConfig.FromJson(File.ReadAllText(configFile)) : UniversalBrainConfig.Base;
-        CheckpointSource source = CheckpointSource.Open(file, new CheckpointOpenOptions());
-        try
-        {
-            UniversalBrainEncoder encoder = new(config, source.Weights);
-            return new Loaded(source, encoder, new UniversalBrainPipeline(encoder, config));
-        }
-        catch
-        {
-            source.Dispose();
-            throw;
+            _models.Clear();
         }
     }
 
-    private sealed class Loaded(CheckpointSource source, UniversalBrainEncoder encoder, UniversalBrainPipeline pipeline) : IDisposable
+    // A load that fails is not remembered: the next request loads again (a file still being copied, memory that was short, a config fixed since).
+    private ISignalModel GetOrLoad(string file)
     {
-        public UniversalBrainPipeline Pipeline { get; } = pipeline;
-
-        public void Dispose()
+        lock (_gate)
         {
-            encoder.Dispose();
-            source.Dispose();
+            if (!_models.TryGetValue(file, out ISignalModel? model))
+            {
+                model = _family.Load(file, _engine.Backend);
+                _models[file] = model;
+            }
+            return model;
         }
     }
 }

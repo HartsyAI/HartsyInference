@@ -26,6 +26,14 @@ public sealed class NpyFileReadTests
     }
 
     [Fact]
+    public void ReadFloat64_RefusesANegativeDimension()
+    {
+        byte[] file = Build(1, "{'descr': '<f8', 'fortran_order': False, 'shape': (-2, 3), }", [1.0, 2.0, 3.0]);
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => NpyFile.ReadFloat64(file, out _));
+        Assert.Contains("negative", ex.Message);
+    }
+
+    [Fact]
     public void ReadFloat64_ReadsAFloat64FileAndAVersion2Header()
     {
         double[] values = [0.1, 0.2, 0.3, 0.4];

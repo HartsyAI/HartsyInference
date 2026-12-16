@@ -107,7 +107,7 @@ public static class GenerationDispatch
             HopSeconds = parameters.GetDoubleOrNull("hop"),
             Preprocess = parameters.GetBool("preprocess", true),
         };
-        SignalEmbedResult result = await engine.Signals.EmbedAsync(spec, request, cancel).ConfigureAwait(false);
+        SignalEmbedResult result = await engine.Signals.EmbedAsync(spec, request, progress: null, cancel).ConfigureAwait(false);
 
         GeneratedArtifact artifact = new GeneratedArtifact
         {
@@ -116,7 +116,7 @@ public static class GenerationDispatch
             FileBytes = NpyFile.Float32(result.Tokens, [result.Windows, result.Channels, result.Patches, result.Width]),
             Companions = [("registers.npy", NpyFile.Float32(result.RegisterTokens, [result.Windows, result.Registers, result.Width]))],
             SlugHint = Path.GetFileNameWithoutExtension(path),
-            Text = $"{result.Windows} window(s) x {result.Channels} channel(s) x {result.Patches} patches x {result.Width}. {SignalEmbedResult.Notice}",
+            Text = $"{result.Windows} window(s) x {result.Channels} channel(s) x {result.Patches} patches x {result.Width}. {result.Notice}",
         };
         artifact.Meta["tokens"] = $"{result.Windows}x{result.Channels}x{result.Patches}x{result.Width}";
         artifact.Meta["rate"] = result.SampleRateHz.ToString("R", CultureInfo.InvariantCulture);
