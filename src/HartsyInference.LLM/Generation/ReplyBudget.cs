@@ -5,7 +5,9 @@ namespace HartsyInference.LLM.Generation;
 /// <summary>How many tokens a reply may take: a request's <c>max_tokens</c> cut to what the model's sequence still holds after the prompt.
 /// Caches, token lists and reservations are sized from the fitted figure, never from the raw request.</summary>
 /// <remarks>A limit past the window is cut, not refused, as llama.cpp's server does: clients commonly send the model's advertised context as
-/// the limit, and the reply then ends at the window with a length stop. Only a prompt that leaves no room is refused.</remarks>
+/// the limit, and the reply then ends at the window with a length stop. Only a prompt that leaves no room is refused. The routes that fit
+/// a reply are the SSM pipeline and the Qwen4 image path; of the SSM models only Qwen4 reports a window (<c>ISsmModel.ContextWindow</c>), so
+/// today the cut applies to Qwen4, and the transformer routes keep their own context checks.</remarks>
 public static class ReplyBudget
 {
     /// <summary>Refuses a <paramref name="maxTokens"/> below 1 (no request means "no limit").</summary>
