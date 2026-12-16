@@ -92,6 +92,16 @@ for frames in (12, 9):   # the odd length is padded with one silent frame; both 
     print(frames, "frames: upstream F32 against F64, relRMS", float((out[f"velocity_{frames}"] - exact).norm() / exact.norm()))
 for seed in (7, 2**40 + 123):
     out[f"seeded_{seed}"] = seeded_noise(6, seed)
+# A song of 23 frames in windows of 12 that share 6, 2 of them rendered again; the last window has 11 frames and gets no silent one.
+dit.WINDOW_FRAMES, context, redo = 12, 6, 2
+codes, song = torch.randint(0, 20, (23,), generator=generator), torch.zeros(0, 128)
+runtime.forward = model
+while len(song) < len(codes):
+    start = max(0, len(song) - context)
+    end = min(len(codes), start + dit.WINDOW_FRAMES)
+    part, _ = runtime.generate(codes[start:end].tolist(), {}, song[start:], seed=7, steps=3, redo=min(redo, len(song) - start))
+    song = torch.cat((song[:start], part))
+out.update(codes_windows=codes.int(), latents_windows=song)
 target = Path(sys.argv[3])
 save_file({k: v.contiguous() for k, v in out.items()}, str(target / "ace_flash_flow_tiny_expected.safetensors"))
 weights = {f"model.transformer.{k}": v if k.endswith("refiner_scale") else v.to(torch.bfloat16) for k, v in state.items()}

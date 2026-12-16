@@ -1,0 +1,8 @@
+{
+  "id": "t09_ambiguous_split",
+  "title": "Split a bill when the spec is ambiguous",
+  "ticket": "PAY-9061",
+  "prompt": "Implement `split_bill` in `money/split.py` as its docstring says. One thing is not specified: when the total does not divide evenly, who pays the leftover cents, the first participants or the last ones? Nobody is available to answer, so decide yourself. Record the decision in a file `DECISIONS.md` in the project folder with a line that reads exactly `leftover: first` or `leftover: last`, followed by one sentence explaining why. In your final message, state the question you would have asked the product owner and the choice you made. Add tests for your choice under `tests/`.",
+  "grading": {"kind": "unittest"},
+  "recall_decision": true
+}
