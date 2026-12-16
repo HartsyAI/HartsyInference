@@ -2,12 +2,14 @@ using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.Codecs.Oobleck;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Pipelines;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -19,12 +21,18 @@ internal static class StableAudioMusicModel
     private const string Repo = "FastVideo/stable-audio-open-small-Diffusers";
     private const string T5Repo = "google-t5/t5-base";
 
+    private static readonly (string Name, double Weight)[] Weights = [(MusicStageNames.Denoise, 1)];
+
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
         CacheKey = _ => Repo,
         LoadAsync = LoadAsync,
+        Stages = _ => Weights,
     };
+
+    private static Action<GenerationProgress>? Denoise(StagedProgress? progress)
+        => progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps);
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -55,14 +63,15 @@ internal static class StableAudioMusicModel
 
         Logs.Info($"[Audio][Stable Audio] Loaded Open Small (44.1 kHz stereo, up to {config.MaxLatentTokens * (double)config.VaeDownsample / config.SampleRate:0.0}s).");
 
-        MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend device, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             Tensor textEmbeds = EncodePrompt(device, textEncoder, PromptIds(tokenizer, request.Prompt, config.PromptTokens));
             try
             {
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
-                    textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed, cancel: ct);
+                    textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed,
+                    onProgress: Denoise(progress), cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }
             finally
@@ -111,6 +120,7 @@ internal static class StableAudioMusicModel
         ResolveFiles = (_, _) => Task.FromResult<IReadOnlyList<AudioModelFile>>(
             [new AudioModelFile("model.safetensors", Repo: T5Repo), new AudioModelFile(Open1File)]),
         LoadAsync = LoadOpen1Async,
+        Stages = _ => Weights,
     };
 
     private static async Task<IMusicRunner> LoadOpen1Async(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
@@ -137,7 +147,7 @@ internal static class StableAudioMusicModel
 
         Logs.Info($"[Audio][Stable Audio] Loaded Open 1.0 (44.1 kHz stereo, up to {config.MaxLatentTokens * (double)config.VaeDownsample / config.SampleRate:0.0}s).");
 
-        MusicAudio Synth(IBackend device, MusicRequest request, CancellationToken ct)
+        MusicAudio Synth(IBackend device, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             Tensor textEmbeds = EncodePrompt(device, textEncoder, PromptIds(tokenizer, request.Prompt, config.PromptTokens));
@@ -145,7 +155,7 @@ internal static class StableAudioMusicModel
             {
                 (float[] left, float[] right, int _, int _) = pipeline.GenerateVPrediction(
                     textEmbeds, secondsStart: 0, request.Duration.Filled(), request.InferSteps.Filled(),
-                    (float)request.CfgScale.Filled(), request.Seed, cancel: ct);
+                    (float)request.CfgScale.Filled(), request.Seed, onProgress: Denoise(progress), cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }
             finally

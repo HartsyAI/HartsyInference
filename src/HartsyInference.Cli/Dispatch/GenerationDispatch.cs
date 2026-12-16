@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using HartsyInference.Audio.Io;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
@@ -462,6 +464,11 @@ public static class GenerationDispatch
         return StemsArtifact(stems, outputDir, Path.GetFileNameWithoutExtension(prompt.Trim().Trim('"')));
     }
 
+    private static WavSampleFormat? ParseWavFormat(string? value)
+        => MusicArtifact.TryParseWavFormat(value, out WavSampleFormat? format, out string? error)
+            ? format
+            : throw new ArgumentException(error);
+
     /// <summary>Text-to-music through <see cref="IMusicService"/>.</summary>
     private static async Task<GeneratedArtifact> MusicAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
@@ -471,7 +478,16 @@ public static class GenerationDispatch
         // asking for alone: write it out, edit it, feed it back with --abc.
         if (parameters.GetBool("score-only", false))
         {
-            ScorePlanResult plan = await engine.Music.PlanScoreAsync(spec, request, cancel).ConfigureAwait(false);
+            ConsoleStepProgress? scoreProgress = quiet ? null : new ConsoleStepProgress("score");
+            ScorePlanResult plan;
+            try
+            {
+                plan = await engine.Music.PlanScoreAsync(spec, request, cancel, scoreProgress).ConfigureAwait(false);
+            }
+            finally
+            {
+                scoreProgress?.Finish();
+            }
             GeneratedArtifact score = new GeneratedArtifact
             {
                 Kind = ArtifactKind.Text,
@@ -489,6 +505,7 @@ public static class GenerationDispatch
         }
         ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("generate");
         AudioResult result;
+        Stopwatch clock = Stopwatch.StartNew();
         try
         {
             result = await engine.Music.GenerateAsync(spec, request, progress, cancel).ConfigureAwait(false);
@@ -497,7 +514,7 @@ public static class GenerationDispatch
         {
             progress?.Finish();
         }
-        return AudioArtifact(result, "music");
+        return MusicArtifact.Build(result, clock.Elapsed);
     }
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
@@ -531,6 +548,7 @@ public static class GenerationDispatch
             Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
+            WavFormat = ParseWavFormat(parameters.Get("wav-format")),
         };
     }
 
