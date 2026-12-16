@@ -38,6 +38,99 @@ public sealed partial class Qwen4Model
         return (long)MarksKept * linear * _cfg.DeltaNetStateBytes();
     }
 
+    /// <summary>Test hook: the device room every stage reports to <see cref="TryGrowState"/>, in bytes, the CPU included; null reads the
+    /// device.</summary>
+    internal long? GrowRoomForTest { get; set; }
+
+    /// <summary>Test hook: with <see cref="GrowRoomForTest"/>, the one device (as it prints, e.g. <c>cuda:1</c>) whose stage reports that room;
+    /// the other stages read their device. Null: every stage.</summary>
+    internal string? GrowRoomForTestDevice { get; set; }
+
+    /// <summary>Grows the attention caches of <paramref name="st"/> to <paramref name="toTokens"/> in place, keeping every row held (keys,
+    /// values, the device indexer's keys and pooled groups; the waiting hidden rows are bounded and stay where they are): a held
+    /// conversation that outgrows its context keeps being reused. Each stage is checked first against its room as
+    /// <see cref="PlanSequenceContext"/> checks a new context: what its caches' growths allocate less what they free (a buffer an earlier
+    /// attempt already grew counts as grown), and, while one cache's buffers move, the largest set of old buffers one cache replaces.
+    /// Returns null when every cache grew, else the reason, with <paramref name="extraBytes"/> the bytes the caches gained or would gain.
+    /// Each cache grows all or nothing (<see cref="Qwen4AttentionCache.GrowTo"/>); caches grown before a failed one keep their larger size,
+    /// and a retry grows what is still short, its indexer included.</summary>
+    internal string? TryGrowState(Qwen4DecodeState st, int toTokens, out long extraBytes)
+    {
+        st.ThrowIfDisposed();
+        extraBytes = 0;
+        int start = 0;
+        while (start < _layerBackends.Length)
+        {
+            IBackend be = _layerBackends[start];
+            int end = start;
+            while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
+            // extra: what the stage's caches gain now; moving: the most one cache holds twice while its rows move; pending: what the
+            // indexers not yet live take at the grown capacity once they go live, after the moves.
+            long extra = 0, moving = 0, pending = 0;
+            int from = int.MaxValue;
+            for (int i = start; i < end; i++)
+            {
+                if (st.Layers[i].Attention is not { } cache) continue;
+                (long allocated, long replaced, long later) = cache.GrowthBytes(toTokens);
+                extra += allocated - replaced;
+                pending += later;
+                moving = Math.Max(moving, replaced);
+                from = Math.Min(from, cache.Capacity);
+            }
+            extraBytes += extra;
+            if (from == int.MaxValue)
+            {
+                start = end;
+                continue;
+            }
+            long room;
+            bool check;
+            if (GrowRoomForTest is long forced && (GrowRoomForTestDevice is null || GrowRoomForTestDevice == be.Device.ToString()))
+            {
+                room = forced;
+                check = true;
+            }
+            else
+            {
+                DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
+                room = usage.FreeBytes + usage.PoolIdleBytes - ContextHeadroomBytes;
+                check = !be.Device.IsCpu && usage.FreeBytes > 0;
+            }
+            long need = extra + Math.Max(moving, pending);
+            if (check && extra > 0 && need > room)
+            {
+                return $"growing the attention caches from {from:N0} to {toTokens:N0} tokens needs {need >> 20:N0} MB "
+                    + $"on {be.Device} (layers [{start},{end})), and {Math.Max(0, room) >> 20:N0} MB is free there "
+                    + $"beyond a {ContextHeadroomBytes >> 20} MB headroom";
+            }
+            start = end;
+        }
+        try
+        {
+            for (int i = 0; i < _cfg.NumLayers; i++) st.Layers[i].Attention?.GrowTo(_layerBackends[i], toTokens);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return $"growing the attention caches to {toTokens:N0} tokens failed: {ex.Message}";
+        }
+        return null;
+    }
+
+    /// <summary>Whether <see cref="TryRollBack"/> would take <paramref name="st"/> back to <paramref name="mark"/>: the state is whole and not
+    /// shorter than the mark, at the mark's rotary position, and every attention layer's indexer is live as it was at the mark (and, on the
+    /// host route, not past it).</summary>
+    internal bool CanRollBack(Qwen4DecodeState st, StateMark mark)
+    {
+        if (st.Faulted || st.Length < mark.Length || st.PositionDelta != mark.PositionDelta) return false;
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            if (st.Layers[i].Attention is not { } cache) continue;
+            if (cache.IndexerLive != mark.IndexerLive[i] || (cache.IndexerLive && !cache.DeviceIndexerLive && cache.Count != mark.Length))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>Copies what <paramref name="st"/> cannot recompute from its rows (see <see cref="StateMark"/>) at its current length.</summary>
     internal StateMark Mark(Qwen4DecodeState st)
     {
@@ -79,13 +172,7 @@ public sealed partial class Qwen4Model
     internal bool TryRollBack(Qwen4DecodeState st, StateMark mark)
     {
         st.ThrowIfDisposed();
-        if (st.Faulted || st.Length < mark.Length || st.PositionDelta != mark.PositionDelta) return false;
-        for (int i = 0; i < _cfg.NumLayers; i++)
-        {
-            if (st.Layers[i].Attention is not { } cache) continue;
-            if (cache.IndexerLive != mark.IndexerLive[i] || (cache.IndexerLive && !cache.DeviceIndexerLive &&
-                cache.Count != mark.Length)) return false;
-        }
+        if (!CanRollBack(st, mark)) return false;
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             Qwen4LayerState layer = st.Layers[i];

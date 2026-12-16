@@ -106,35 +106,39 @@ public sealed unsafe class CausalConv3d : IVaeModule
     {
         // The cast temporary must stay reachable for the whole copy loop: `sp` is a raw pointer, so once the local
         // is dead the GC can finalize the Tensor mid-loop and free the buffer under us (AccessViolation under
-        // memory pressure). The explicit Dispose at the end doubles as the keep-alive AND fixes the leak (the
+        // memory pressure). The Dispose at the end doubles as the keep-alive AND fixes the leak (the
         // full VAE's cast slices are ~240 MB otherwise held until GC).
-        Tensor? cast = weight5d.DType == DType.F32 ? null : weight5d.CastTo(DType.F32);
+        using Tensor? cast = weight5d.DType == DType.F32 ? null : weight5d.CastTo(DType.F32);
         Tensor src = cast ?? weight5d;
         float* sp = (float*)src.DataPointer;
         int khw = _kh * _kw;
         Tensor[] slices = new Tensor[_kt];
-        for (int dt = 0; dt < _kt; dt++)
+        try
         {
-            Tensor w = new Tensor(new TensorShape(_cOut, _cIn, _kh, _kw), DType.F32);
-            float* dp = (float*)w.DataPointer;
-            for (int co = 0; co < _cOut; co++)
-                for (int ci = 0; ci < _cIn; ci++)
-                {
-                    long srcOff = (((long)co * _cIn + ci) * _kt + dt) * khw;
-                    long dstOff = ((long)co * _cIn + ci) * khw;
-                    Buffer.MemoryCopy(sp + srcOff, dp + dstOff, (long)khw * 4, (long)khw * 4);
-                }
-            if (_computeDtype == DType.F32)
+            for (int dt = 0; dt < _kt; dt++)
             {
+                Tensor w = new Tensor(new TensorShape(_cOut, _cIn, _kh, _kw), DType.F32);
                 slices[dt] = w;
-            }
-            else
-            {
-                slices[dt] = w.CastTo(_computeDtype);
-                w.Dispose();
+                float* dp = (float*)w.DataPointer;
+                for (int co = 0; co < _cOut; co++)
+                    for (int ci = 0; ci < _cIn; ci++)
+                    {
+                        long srcOff = (((long)co * _cIn + ci) * _kt + dt) * khw;
+                        long dstOff = ((long)co * _cIn + ci) * khw;
+                        Buffer.MemoryCopy(sp + srcOff, dp + dstOff, (long)khw * 4, (long)khw * 4);
+                    }
+                if (_computeDtype != DType.F32)
+                {
+                    slices[dt] = w.CastTo(_computeDtype);
+                    w.Dispose();
+                }
             }
         }
-        cast?.Dispose();
+        catch
+        {
+            foreach (Tensor? slice in slices) slice?.Dispose();
+            throw;
+        }
         GC.KeepAlive(weight5d);
         return slices;
     }
@@ -258,29 +262,16 @@ public sealed unsafe class CausalConv3d : IVaeModule
             backend.BuildPaddedFrames(padded, input, cacheFrames, zeroPad, _replicateFirstPad,
                 prePad ? _padH : 0, prePad ? _padW : 0, reflectPre);
             Tensor fastOut = new Tensor(new TensorShape([1L, _cOut, tout, hOut, wOut]), _computeDtype);
-            // Native 3-D convolution where the backend has one: every tap in one reduction, and only the output frames
-            // are computed — the per-tap pass below convolves all paddedT frames for each of the kt taps.
-            bool tryNative = !DisableNativeConv3d && !_nativeDeclined;
-            if (tryNative && backend.TryConv3DFrameMajor(fastOut, padded, _weight5d!, _bias, _strideT, _strideH, _strideW, convPadH, convPadW))
+            try
             {
-                _nativeServed = true;
+                ConvolveFrames(backend, fastOut, padded, convPadH, convPadW);
                 return fastOut;
             }
-
-            Tensor[] weights2d = Slices();
-            if (tryNative && !_nativeServed && ++_nativeDeclines >= DeclinesBeforeSettling)
-                SettleOnPerTap(backend);
-            FillBias(backend, fastOut);
-            // Each tap's frame-major conv output [paddedT, cOut, H', W'] adds its strideT-spaced frames into the
-            // channel-major output: out[co, to] += convDt[to·strideT + dt, co].
-            StridedView taps = StridedView.Of(fastOut.Shape).Select(0, 0).Permute([1, 0, 2, 3]);
-            for (int dt = 0; dt < _kt; dt++)
+            catch
             {
-                using Tensor convDt = new Tensor(new TensorShape(paddedT, _cOut, hOut, wOut), _computeDtype);
-                backend.Conv2D(convDt, padded, weights2d[dt], null, _strideH, _strideW, convPadH, convPadW);
-                backend.AccumulateStrided(fastOut, convDt, new StridedCopySpec(taps, StridedView.Of(convDt.Shape).Slice(0, dt, tout, _strideT)));
+                fastOut.Dispose();
+                throw;
             }
-            return fastOut;
         }
 
         // Device-resident output: every temporal slot is written by the strided frame scatter below (GPU), so no host clear.
@@ -328,10 +319,38 @@ public sealed unsafe class CausalConv3d : IVaeModule
         return output;
     }
 
+    // The batched path's convolution of the padded frames [paddedT, cIn, H, W] into output [1, cOut, Tout, H', W'].
+    private void ConvolveFrames(IBackend backend, Tensor output, Tensor padded, int convPadH, int convPadW)
+    {
+        int paddedT = (int)padded.Shape[0], tout = (int)output.Shape[2], hOut = (int)output.Shape[3], wOut = (int)output.Shape[4];
+        // Native 3-D convolution where the backend has one: every tap in one reduction, and only the output frames
+        // are computed — the per-tap pass below convolves all paddedT frames for each of the kt taps.
+        bool tryNative = !DisableNativeConv3d && !_nativeDeclined;
+        if (tryNative && backend.TryConv3DFrameMajor(output, padded, _weight5d!, _bias, _strideT, _strideH, _strideW, convPadH, convPadW))
+        {
+            _nativeServed = true;
+            return;
+        }
+
+        Tensor[] weights2d = Slices();
+        if (tryNative && !_nativeServed && ++_nativeDeclines >= DeclinesBeforeSettling)
+            SettleOnPerTap(backend);
+        FillBias(backend, output);
+        // Each tap's frame-major conv output [paddedT, cOut, H', W'] adds its strideT-spaced frames into the
+        // channel-major output: out[co, to] += convDt[to·strideT + dt, co].
+        StridedView taps = StridedView.Of(output.Shape).Select(0, 0).Permute([1, 0, 2, 3]);
+        for (int dt = 0; dt < _kt; dt++)
+        {
+            using Tensor convDt = new Tensor(new TensorShape(paddedT, _cOut, hOut, wOut), _computeDtype);
+            backend.Conv2D(convDt, padded, weights2d[dt], null, _strideH, _strideW, convPadH, convPadW);
+            backend.AccumulateStrided(output, convDt, new StridedCopySpec(taps, StridedView.Of(convDt.Shape).Slice(0, dt, tout, _strideT)));
+        }
+    }
+
     /// <summary><see cref="Forward"/> for one chunk of a stream. The left context is the tail of the input the conv saw on
-    /// earlier chunks, kept in <paramref name="cache"/>; while the stream is shorter than the context, the oldest frame is
-    /// repeated, which is the replicate padding a whole-clip pass gives the first frames. The chunk's own tail is staged for the
-    /// next call. A null cache, or a conv with no temporal context, is a plain <see cref="Forward"/>.</summary>
+    /// earlier chunks, kept in <paramref name="cache"/>; while the stream is shorter than the context, the missing frames are filled
+    /// the way a whole-clip pass pads them: the oldest frame repeated for a replicate-padded conv, zeros for a zero-padded one. The
+    /// chunk's own tail is staged for the next call. A null cache, or a conv with no temporal context, is a plain <see cref="Forward"/>.</summary>
     /// <exception cref="InvalidOperationException">The conv is not causal: its output would depend on frames after the chunk.</exception>
     public Tensor ForwardStreaming(IBackend backend, Tensor input, CausalStreamCache? cache)
     {
@@ -340,8 +359,9 @@ public sealed unsafe class CausalConv3d : IVaeModule
         if (!_causal)
             throw new InvalidOperationException("Only a causal convolution can run a stream a chunk at a time.");
         FrameTailCache tail = cache.NextTail(_padTLeft);
-        using Tensor? context = tail.ReplicatePadded(_padTLeft);
-        Tensor output = Forward(backend, input, context);
+        using Tensor? replicated = _replicateFirstPad ? tail.ReplicatePadded(_padTLeft) : null;
+        // Forward zero-fills whatever a short context leaves of the left pad.
+        Tensor output = Forward(backend, input, _replicateFirstPad ? replicated : tail.Current);
         try
         {
             tail.Stage(input);

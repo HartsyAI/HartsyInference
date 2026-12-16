@@ -785,6 +785,51 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(fine.CompletionTokens >= 1, "a request in range after the refusals produced no token");
     }
 
+    /// <summary>A follow-up that outgrows the reserved context keeps the conversation: the caches grow in place, the follow-up prefills only
+    /// its new tokens, the note says so, and its logits are, to the bit, those of a model reserved for the longer context running the same
+    /// calls. Without the room the growth is refused by name and the conversation is dropped (a full prefill), with the reason in the note.</summary>
+    [Qwen4TinyFact]
+    public void ReusePastTheReserve_GrowsTheCaches_OrDropsByName()
+    {
+        string path = WriteTokenizedTiny();
+        using IBackend cpu = new CpuBackend();
+        using Qwen4SsmModel small = Qwen4SsmModel.Load(path, cpu, new Qwen4LoadOptions { ReservedContextTokens = 64 });
+        using Qwen4SsmModel large = Qwen4SsmModel.Load(path, cpu, new Qwen4LoadOptions { ReservedContextTokens = 16_384 });
+        Random random = new(9);
+        int vocab = small.VocabSize;
+        int[] first = [.. Enumerable.Range(0, 40).Select(_ => random.Next(vocab))];
+        int[] reply = [.. Enumerable.Range(0, 5).Select(_ => random.Next(vocab))];
+        int[] second = [.. first, .. reply, .. Enumerable.Range(0, 40).Select(_ => random.Next(vocab))];
+
+        float[] Turns(Qwen4SsmModel model, out int keptSecond)
+        {
+            Assert.Equal(0, model.ReusePrefix(first, 8, "conversation"));
+            model.ForwardLastLogits(cpu, first);
+            foreach (int id in reply) model.ForwardLastLogits(cpu, [id]);
+            keptSecond = model.ReusePrefix(second, 8, "conversation");
+            return model.ForwardLastLogits(cpu, second[keptSecond..]);
+        }
+
+        float[] grown = Turns(small, out int keptGrown);
+        Assert.Equal(first.Length + reply.Length, keptGrown);
+        Assert.Contains("grew the attention caches 64 -> ", small.LastReuseNote);
+        Assert.Contains($"kept {keptGrown} cached tokens", small.LastReuseNote);
+        float[] roomy = Turns(large, out int keptRoomy);
+        Assert.Equal(keptGrown, keptRoomy);
+        Assert.Null(large.LastReuseNote);
+        Assert.Equal(roomy, grown);
+
+        // No room: the growth is refused with the numbers and the follow-up prefills in full.
+        using Qwen4SsmModel tight = Qwen4SsmModel.Load(path, cpu, new Qwen4LoadOptions { ReservedContextTokens = 64 });
+        tight.Trunk.GrowRoomForTest = 0;
+        tight.ReusePrefix(first, 8, "conversation");
+        tight.ForwardLastLogits(cpu, first);
+        foreach (int id in reply) tight.ForwardLastLogits(cpu, [id]);
+        Assert.Equal(0, tight.ReusePrefix(second, 8, "conversation"));
+        Assert.StartsWith("dropped the held conversation: growing the attention caches from 64 to ", tight.LastReuseNote);
+        Assert.Contains("MB on", tight.LastReuseNote);
+    }
+
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
     [Qwen4TinyFact]
     public async Task ImageInput_WithoutASidecar_IsRefusedByName()

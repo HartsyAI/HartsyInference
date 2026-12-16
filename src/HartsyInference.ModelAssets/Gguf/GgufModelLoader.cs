@@ -222,6 +222,12 @@ public sealed class GgufModelLoader : IDisposable
                 Logs.Info($"GGUF: matched architecture '{architecture}' → {hit.GetType().Name}.");
                 return hit;
             }
+            // Key heuristics read the file as a plain stack of layers. A file that declares loops would run once and write garbage, so it is refused here.
+            foreach (string key in new[] { $"{architecture}.num_loops", $"{architecture}.loop.count" })
+            {
+                if (loader.Metadata.ContainsKey(key) && loader.Metadata.GetInteger(key, 1) > 1)
+                    throw new NotSupportedException($"GGUF architecture '{architecture}' declares {key} = {loader.Metadata.GetInteger(key, 1)}: its layers run in loops, which this engine does not read for an architecture without a registered mapper.");
+            }
             Logs.Warning($"GGUF: declared architecture '{architecture}' has no registered mapper; falling back to key-heuristic detection.");
         }
         IGgufKeyMapper detected = GgufKeyMapperRegistry.DetectByKeys(loader.Descriptors.Keys.ToList());

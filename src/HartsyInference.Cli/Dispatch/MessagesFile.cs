@@ -133,7 +133,7 @@ internal static class MessagesFile
             int comma = url.IndexOf(',');
             if (comma < 0 || !url[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException($"An image data URI in message {index} of '{path}' must be base64: data:<type>;base64,<data>.");
-            return ImageDataCodec.DecodeBase64(url[(comma + 1)..]);
+            return ImageDataCodec.DecodeBase64UprightWithAlpha(url[(comma + 1)..]);
         }
         if (url.Contains("://", StringComparison.Ordinal))
             throw new ArgumentException($"The image url '{url}' in message {index} of '{path}' is remote; the CLI reads a data: URI or a file path.");

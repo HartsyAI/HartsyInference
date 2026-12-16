@@ -55,6 +55,9 @@ internal static class MusicRequestValidator
         new(MusicInputs.Loras, nameof(MusicRequest.Loras), r => r.Loras is { Entries.Count: > 0 }, Refuse: true),
     ];
 
+    /// <summary>The request properties the table checks, for a test that every new property is either listed or deliberately exempt.</summary>
+    internal static IReadOnlyList<string> RuleNames => [.. Rules.Select(rule => rule.Name).Distinct(StringComparer.Ordinal)];
+
     /// <summary>Refuses an input the family never reads and a silent result would hide (a source clip, a video, a LoRA), and
     /// returns the names of the other unread inputs the caller set. A recipe that declares no <see cref="MusicInputs"/> passes everything.</summary>
     /// <exception cref="NotSupportedException">The request sets an input the family cannot honour.</exception>

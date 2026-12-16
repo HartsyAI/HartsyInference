@@ -142,6 +142,12 @@ public static class ModelCatalog
         },
     };
 
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> and <c>nanbeige43-3b-q4km</c> files are fetched at.</summary>
+    private const string Nanbeige3bGgufRevision = "fe50591c889c2beeb957f0bc39a9bec23783846f";
+
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B the <c>nanbeige43-3b-safetensors</c> files are fetched at.</summary>
+    private const string Nanbeige3bRevision = "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12";
+
     private const string Hunyuan3DBaseWeightsSha = "360bc281fc956d4acac0c3d36d5ec0ebf8cdddbf4b8892e894d12419388d479b";
     private const string Hunyuan3DBaseConfigSha = "70bbfcdd18b9686ee56fe011c3a059b222eae1f5450f904577c50f0e107a8a53";
 
@@ -737,6 +743,60 @@ public static class ModelCatalog
 
             new CatalogEntry
             {
+                // Nanbeige4.3-3B (Apache-2.0): a Llama layer stack (22 layers, GQA 48/8, hidden 3072, rope theta 1.2e8) that runs twice per token over the same weights
+                // (num_loops 2, norm after each loop), so it holds 44 KV slots per token. The loop count is read from the GGUF's nanbeige.num_loops; a file converted without
+                // that key would load as a plain 22-layer Llama and answer wrongly. Decode is eager only (no graph, speculative or batched decode for a looped stack).
+                // Q8_0 here: against the checkpoint's own class it matches the forced continuations on every prompt of the saved set (36 of 36 CPU), and llama.cpp reads the same file to the
+                // same answers. Q4_K_M is the named variant nanbeige43-3b-q4km; the repo also has Q6_K and BF16.
+                Id = "nanbeige43-3b", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q8_0.gguf", Revision = Nanbeige3bGgufRevision,
+                        TargetSubdir = "LLM/nanbeige43-3b", Role = "transformer",
+                        Sha256 = "ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // The smaller file of the same model (2.8 GB against 4.4 GB). 4-bit weights cost quality: on the saved forced continuations the engine and llama.cpp (on the same weights in F32)
+                // both agree with the checkpoint's top token on 29 of 36 steps, against 36 of 36 for Q8_0.
+                Id = "nanbeige43-3b-q4km", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack, Q4_K_M)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q4_K_M.gguf", Revision = Nanbeige3bGgufRevision,
+                        TargetSubdir = "LLM/nanbeige43-3b-q4km", Role = "transformer",
+                        Sha256 = "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // The same model as a Hugging Face directory (BF16 safetensors, two shards): pass the directory as the model path. Its tokenizer.json is a byte-fallback BPE with a
+                // Metaspace pre-tokenizer; the chat template comes from tokenizer_config.json. The modeling_nanbeige.py in the repo is never run.
+                Id = "nanbeige43-3b-safetensors", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack, safetensors)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model-00001-of-00002.safetensors", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "77c7bb12fccd97c6a8df862029a2433519b4d183222450f8f0627dcd7420fe5f" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model-00002-of-00002.safetensors", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "eb7d0fdba95d4491c6da9473099b5143964d398a0c68510def3ac0c3027b2405" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model.safetensors.index.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "736e328f9f487891967582308f0f3fa79e9115447dbead79e0d9342ee630486c" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "config.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "350d5eb349adc6b8c55d9cea729680357742bca0f272436e69d13fa6d7c5393d" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "tokenizer.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "1d858a0fc007f22af6ae18bfa1ae52d30e398aa9cd1ea06e7777176869346a3f" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "tokenizer_config.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "91f4aec9f1fafb9924659bc3d843130bd3b092418327f31a998156aa07aa44b7" },
+                },
+            },
+
+            new CatalogEntry
+            {
                 // XHToken Spark-X2.6-4B (Apache-2.0): dense GELU-gated decoder, fused QKV, head-wise sigmoid output gate, sliding (512) and
                 // full attention with a partial RoPE (SparkModel, Hugging Face directory). CPU logits and a 12-token greedy decode match an F32
                 // PyTorch script written from modeling_spark.py, including with a lowered sliding window; no CUDA or Vulkan run yet. Pass the
@@ -1308,6 +1368,8 @@ public static class ModelCatalog
 
             // Text / LLM — MOSS-VL-Realtime: cross-attention VLM; GGUF (vision inside) or the official BF16 checkpoint.
             MossVlCatalog.Build(),
+            // Text / LLM — Unlimited-SVG: DeepSeek-OCR-family image-to-SVG model; folder checkpoint, image in, SVG text out.
+            UnlimitedSvgCatalog.Build(),
 
             // Image / diffusion
             new CatalogEntry
