@@ -73,12 +73,29 @@ public sealed class Trellis2ShapeFlowStage : ITrellis2ShapeFlowStage
         ReadOnlySpan<float> std,
         bool requireProjection,
         Func<Trellis2SlatFlow, Tensor, float, bool, Tensor> forward)
+        => SampleFlow(backend, () => Trellis2FlowWeights.Load(flowPath), flowPath, coords, gridResolution, seed, parameters, onStep, mean, std, requireProjection, forward);
+
+    /// <summary>As above for a flow opened by <paramref name="open"/> (a checkpoint with its config in code, such as Grog3D's <c>.pt</c> files); <paramref name="label"/> names it in
+    /// messages. The weights are disposed with the call.</summary>
+    internal static SparseTensor SampleFlow(
+        IBackend backend,
+        Func<Trellis2FlowWeights> open,
+        string label,
+        int[] coords,
+        int gridResolution,
+        int seed,
+        FlowSamplerParams parameters,
+        Action<int>? onStep,
+        ReadOnlySpan<float> mean,
+        ReadOnlySpan<float> std,
+        bool requireProjection,
+        Func<Trellis2SlatFlow, Tensor, float, bool, Tensor> forward)
     {
-        using Trellis2FlowWeights weights = Trellis2FlowWeights.Load(flowPath);
+        using Trellis2FlowWeights weights = open();
         if (weights.Config.HasProjection != requireProjection)
         {
             throw new InvalidOperationException(
-                $"'{flowPath}' {(weights.Config.HasProjection ? "is" : "is not")} a projection flow; this stage needs a "
+                $"'{label}' {(weights.Config.HasProjection ? "is" : "is not")} a projection flow; this stage needs a "
                 + $"{(requireProjection ? "Pixal3D projection" : "TRELLIS.2 plain")} flow.");
         }
 
@@ -87,7 +104,7 @@ public sealed class Trellis2ShapeFlowStage : ITrellis2ShapeFlowStage
         using Tensor noise = SeedGenerator.CreateNoise(new TensorShape(1, n, flow.Config.InChannels), seed);
         Tensor latent;
         backend.PreloadWeights(flow.EnumerateWeights());
-        using StageWatchdog watchdog = new(Path.GetFileNameWithoutExtension(flowPath), backend.GetVramInfo, remedy: Trellis2DeviceMemory.StallRemedy);
+        using StageWatchdog watchdog = new(Path.GetFileNameWithoutExtension(label), backend.GetVramInfo, remedy: Trellis2DeviceMemory.StallRemedy);
         Action<int> watched = step =>
         {
             watchdog.Step();

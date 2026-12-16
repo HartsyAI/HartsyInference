@@ -127,6 +127,7 @@ Desktop.ini
 *.ckpt
 *.pt
 *.pth
+!/tests/HartsyInference.ThreeD.Tests/Grog3D/Fixtures/*.pt
 *.onnx
 *.bin
 # Idol's 98 KB token positions, an embedded resource of the ThreeD package

@@ -1,3 +1,4 @@
+using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Sampling;
 
 namespace HartsyInference.ThreeD.Models.Grog3D;
@@ -23,6 +24,21 @@ public static class Grog3DRelease
 
     /// <summary>The resolution the shape decoder meshes at (<c>GEOMETRY_RESOLUTION</c>).</summary>
     public const int MeshResolution = 512;
+
+    /// <summary>The trunk both geometry flows share (<c>_TRUNK</c>): 30 blocks of width 1536 over 12 heads, MLP ratio 5.3334 (hidden width 8192), DINOv3 tokens of 1024 channels,
+    /// the point branch and camera embedding of <see cref="Trellis2PointConditioningConfig.Release"/>. The checkpoints carry no config, so the released values live here; each
+    /// file is checked against them tensor by tensor on load.</summary>
+    private static Trellis2FlowConfig Flow(bool dense, int resolution, int channels) => new()
+    {
+        Dense = dense, Resolution = resolution, InChannels = channels, OutChannels = channels, ModelChannels = 1536, CondChannels = 1024, NumBlocks = 30, NumHeads = 12,
+        MlpRatio = 5.3334, PointConditioning = Trellis2PointConditioningConfig.Release,
+    };
+
+    /// <summary>The architecture of <c>ss_flow.pt</c> (<c>SS_MODEL</c>): a dense flow over the 16³ lattice of 8-channel latents.</summary>
+    public static Trellis2FlowConfig StructureFlow { get; } = Flow(true, StructureResolution, StructureLatentChannels);
+
+    /// <summary>The architecture of <c>geo_flow.pt</c> (<c>GEO_MODEL</c>): a sparse flow over the 32³ lattice of 32-channel latents.</summary>
+    public static Trellis2FlowConfig GeometryFlow { get; } = Flow(false, GeometryResolution, GeometryLatentChannels);
 
     /// <summary>Sampling of the sparse structure flow (<c>SS_SAMPLER</c>).</summary>
     public static FlowSamplerParams StructureSampler { get; } = new()

@@ -1,3 +1,4 @@
+using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Geometry.Ops;
 
 namespace HartsyInference.ThreeD.Models.Grog3D;
@@ -100,13 +101,13 @@ public static class Grog3DPointPacker
         // a stable sort by voxel; the selection already groups by voxel, so this keeps its order
         (int Cell, int Source)[] sorted = [.. rows.Select((row, position) => (row, position)).OrderBy(x => x.row.Cell).ThenBy(x => x.position).Select(x => x.row)];
         int[] lengths = new int[cells];
-        float[] features = new float[sorted.Length * Grog3DConditioningConfig.PointFeatureChannels];
+        float[] features = new float[sorted.Length * Trellis2PointConditioningConfig.PointFeatureChannels];
         float[] frequencies = Frequencies(resolution);
         for (int r = 0; r < sorted.Length; r++)
         {
             (int cell, int source) = sorted[r];
             lengths[cell]++;
-            Span<float> row = features.AsSpan(r * Grog3DConditioningConfig.PointFeatureChannels, Grog3DConditioningConfig.PointFeatureChannels);
+            Span<float> row = features.AsSpan(r * Trellis2PointConditioningConfig.PointFeatureChannels, Trellis2PointConditioningConfig.PointFeatureChannels);
             for (int a = 0; a < 3; a++)
             {
                 row[a] = Math.Clamp(rgb[source * 3 + a], 0f, 1f);

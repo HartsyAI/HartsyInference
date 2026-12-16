@@ -1,3 +1,4 @@
+using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Models.Grog3D;
 using Xunit;
 using Xunit.Abstractions;
@@ -123,7 +124,7 @@ public sealed class Grog3DPointsParityTests
         float[] expected = f.Floats($"pack.{name}.features");
         Assert.Equal(expected.Length, packed.Features.Length);
         double max = expected.Zip(packed.Features, (a, b) => (double)Math.Abs(a - b)).Max();
-        _output.WriteLine($"{name}: {packed.Lengths.Sum()} points, {Grog3DConditioningConfig.PointFeatureChannels} channels each, max abs diff {max:E2}");
+        _output.WriteLine($"{name}: {packed.Lengths.Sum()} points, {Trellis2PointConditioningConfig.PointFeatureChannels} channels each, max abs diff {max:E2}");
         Assert.True(max < 1e-5, $"max abs diff {max:E2}");
     }
 }
