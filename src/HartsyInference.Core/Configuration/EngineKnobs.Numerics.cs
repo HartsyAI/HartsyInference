@@ -363,6 +363,11 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> Qwen4StagePipeline =
         Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (2,048 rows each) as a pipeline: the second stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order, so the rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
 
+    /// <summary>Whether a Qwen4 pass whose keys are all visible attends through the paged union prefill kernel (F16 tensor cores) instead of
+    /// the F32 per-row decode.</summary>
+    public static readonly Knob<bool> Qwen4DensePaged =
+        Bool("numerics.qwen4DensePaged", true, KnobScope.Runtime, KnobDomain.Numerics, "On the device selection route, a Qwen4 pass of 64 or more rows whose keys are all visible (below the indexer budget) attends through the paged union prefill kernel with each row's page line the identity: the same keys, read 16 rows at a time on F16 tensor cores (F16 query, key and probability operands, F32 accumulation). =0 keeps the F32 per-row decode over the cache. The exact knobs take the host route and never reach it. Changes numerics.");
+
     /// <summary>Kill-switch for the tiled CUDA indexer-score kernel (many query tokens over F32 keys; bit-identical to the warp kernel).</summary>
     public static readonly Knob<bool> IndexerScoresTiled =
         Bool("numerics.indexerScoresTiled", true, KnobScope.Runtime, KnobDomain.Numerics, "Scores 8 or more query tokens against F32 indexer keys (the Qwen4 selection prefill) with a kernel that stages 32 keys and 8 tokens per block in shared memory; the values are the warp-per-score kernel's to the bit. =0 keeps the warp kernel.");

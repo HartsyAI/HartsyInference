@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Rotary;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
@@ -100,7 +101,8 @@ public sealed partial class Qwen4Model
 
         // The rotated queries; a declined paged call hands them back in a new tensor of the same shape.
         Tensor queries = qRot;
-        if (allVisible && !HostSelection && T >= DensePagedMinRows && !be.Device.IsCpu)
+        if (allVisible && !HostSelection && T >= DensePagedMinRows && !be.Device.IsCpu && EngineKnobs.Qwen4DensePaged.Value
+            && DensePagedPass(be, P, T) is not { Admitted: false })
         {
             Tensor? pagedContext = DenseAsPagedAttention(be, cache, qRot, P, T, scale, out Tensor? handedBack);
             if (pagedContext is not null) return GateAndProject(be, pagedContext, gateRows, T, Hq * hd, sa);
@@ -182,31 +184,25 @@ public sealed partial class Qwen4Model
     {
         handedBack = null;
         int G = _cfg.IndexerCompressRatio, Hq = _cfg.NumHeads, hd = _cfg.HeadDim;
-        int line = (P + T) / G + 1;
-        using Tensor table = new(new TensorShape(T, line), DType.I32);
-        Span<int> pages = table.AsSpan<int>();
-        int[] lengths = new int[T];
-        for (int t = 0; t < T; t++)
-        {
-            int seen = P + t + 1, own = seen / G;
-            lengths[t] = seen;
-            Span<int> row = pages.Slice(t * line, line);
-            for (int j = 0; j < line; j++) row[j] = j <= own ? j : -1;
-        }
-        AttentionKvPages paged = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1) { DistinctPages = true };
+        DensePagedTable pass = DensePagedPass(be, P, T) ?? CreateDensePagedPass(be, P, T, G, (int)(cache.Keys.Shape[2] / G) - 1);
         TensorShape rotatedShape = qRot.Shape;
         Tensor context = new(new TensorShape(T, Hq * hd), DType.F32);
         Tensor q = qRot.IntoShape(new TensorShape(T, Hq, 1, hd));
         try
         {
-            AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, paged, lengths, causal: true, scale);
-            if (be.PlanAttention(in call).RowId != PagedPrefillRowId || (P + T) / G + 1 > cache.Keys.Shape[2] / G)
+            AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pass.Pages, pass.Lengths, causal: true,
+                scale);
+            // The first attention layer of the pass asks the backend once whether its paged union row takes the call; the rest reuse that.
+            pass.Admitted ??= (P + T) / G + 1 <= cache.Keys.Shape[2] / G && be.PlanAttention(in call).Row?.Capability is
+                { PagedKv: true, SequenceLengths: true, MaxQueryTokens: 1, UsesQueryKey: AttentionFormats.F16 };
+            if (pass.Admitted != true)
             {
                 context.Dispose();
                 handedBack = q.IntoShape(rotatedShape);
                 return null;
             }
             using (StageProfiler.Begin(be, StageName, "attn.dense_paged")) be.Attention(in call);
+            Interlocked.Increment(ref _densePagedCalls);
             q.Dispose();
             return context;
         }
@@ -218,8 +214,66 @@ public sealed partial class Qwen4Model
         }
     }
 
-    /// <summary>The CUDA row that attends many one-row sequences against the union of their pages (F.11).</summary>
-    private const string PagedPrefillRowId = "flash.prefill.lengths.paged";
+    /// <summary>One pass's identity page table on one backend (<see cref="DenseAsPagedAttention"/>), built by the pass's first attention layer
+    /// and shared by the rest; whether the backend's paged union row takes it, once asked.</summary>
+    private sealed class DensePagedTable(int start, int rows, Tensor table, AttentionKvPages pages, int[] lengths) : IDisposable
+    {
+        public int Start { get; } = start;
+        public int Rows { get; } = rows;
+        public AttentionKvPages Pages { get; } = pages;
+        public int[] Lengths { get; } = lengths;
+        public bool? Admitted { get; set; }
+        public void Dispose() => table.Dispose();
+    }
+
+    private readonly Dictionary<IBackend, DensePagedTable> _densePaged = new(ReferenceEqualityComparer.Instance);
+    private long _densePagedCalls;
+
+    /// <summary>Attention layers that ran through <see cref="DenseAsPagedAttention"/> since the model was built; tests read it.</summary>
+    internal long DensePagedCalls => Interlocked.Read(ref _densePagedCalls);
+
+    /// <summary>The pass's table on <paramref name="be"/> when its first attention layer built it, else null.</summary>
+    private DensePagedTable? DensePagedPass(IBackend be, int P, int T)
+    {
+        lock (_densePaged) return _densePaged.TryGetValue(be, out DensePagedTable? pass) && pass.Start == P && pass.Rows == T ? pass : null;
+    }
+
+    /// <summary>Builds the pass's identity page table on the host: row t reads groups 0..(P + t + 1) / G through itself, the rest -1.</summary>
+    private DensePagedTable CreateDensePagedPass(IBackend be, int P, int T, int G, int highestPage)
+    {
+        int line = (P + T) / G + 1;
+        Tensor table = new(new TensorShape(T, line), DType.I32);
+        Span<int> pages = table.AsSpan<int>();
+        int[] lengths = new int[T];
+        for (int t = 0; t < T; t++)
+        {
+            int seen = P + t + 1, own = seen / G;
+            lengths[t] = seen;
+            Span<int> row = pages.Slice(t * line, line);
+            for (int j = 0; j < line; j++) row[j] = j <= own ? j : -1;
+        }
+        DensePagedTable pass = new(P, T, table, new AttentionKvPages(table, G, highestPage) { DistinctPages = true }, lengths);
+        lock (_densePaged)
+        {
+            if (_densePaged.Remove(be, out DensePagedTable? old)) old.Dispose();
+            _densePaged[be] = pass;
+        }
+        return pass;
+    }
+
+    /// <summary>Frees the pass tables of <paramref name="only"/>, or of every backend.</summary>
+    private void ReleaseDensePagedTables(IBackend? only)
+    {
+        lock (_densePaged)
+        {
+            foreach (IBackend be in _densePaged.Keys.ToArray())
+            {
+                if (only is not null && !ReferenceEquals(be, only)) continue;
+                _densePaged[be].Dispose();
+                _densePaged.Remove(be);
+            }
+        }
+    }
 
     /// <summary>The <c>[1, T, head dim]</c> cos and sin tables of the rows <paramref name="P"/>..<paramref name="P"/>+<paramref name="T"/>-1 on
     /// <paramref name="be"/>: built on the host once per step and backend, then shared by that step's attention layers there. Freed by
@@ -255,6 +309,7 @@ public sealed partial class Qwen4Model
     /// while the other stage runs another pass).</summary>
     private void ReleaseRopeTables(IBackend? only = null)
     {
+        ReleaseDensePagedTables(only);
         lock (_stepRope)
         {
             for (int i = _stepRope.Count - 1; i >= 0; i--)
