@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Cache;
+using HartsyInference.Audio.Models.CohereAsr;
 using HartsyInference.Audio.Models.Kyutai;
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
@@ -98,6 +99,7 @@ internal static class SttCatalog
     internal static SttModelDescriptor CohereTranscribe { get; } = new SttModelDescriptor
     {
         ResolveRepo = ResolveCohereRepo,
+        TimesWords = true,
         ResolveFiles = (variant, _) =>
         {
             string repo = ResolveCohereRepo(variant);
@@ -112,9 +114,37 @@ internal static class SttCatalog
                 pipeline.Transcribe(backend, audio, CohereLanguage(request.Language)), pipeline)
             {
                 WeightSource = pipeline.EnumerateWeights,
+                Timed = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request),
             };
         },
     };
+
+    /// <summary>Cohere Transcribe's timed decode: one span per word from the two alignment heads (chunk by chunk for long audio), aligning the request's known
+    /// text when it has one. The words carry their own leading space (none for Chinese and Japanese, which are written without), so
+    /// <see cref="SttSegment.Join"/> gives the transcript back.</summary>
+    private static IReadOnlyList<SttSegment> TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request)
+    {
+        if (request.Translate)
+        {
+            throw new NotSupportedException("Cohere Transcribe transcribes; it has no translate task.");
+        }
+        string? language = CohereLanguage(request.Language);
+        CohereAsrTranscript transcript = pipeline.TranscribeWithWords(backend, audio, language,
+            text: string.IsNullOrWhiteSpace(request.AlignText) ? null : request.AlignText.Trim());
+        bool spaced = !(language is not null
+            ? language.StartsWith("ja", StringComparison.OrdinalIgnoreCase) || language.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+            : CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(transcript.Text));
+        List<SttSegment> segments = new(transcript.Words.Count);
+        foreach (CohereAsrWord word in transcript.Words)
+        {
+            segments.Add(new SttSegment { Text = spaced && segments.Count > 0 ? " " + word.Text : word.Text, Start = word.Start, End = word.End, IsWord = true });
+        }
+        if (transcript.AlignmentError is not null)
+        {
+            Logs.Warning($"[Audio][STT] Cohere Transcribe: {transcript.AlignmentError}");
+        }
+        return segments;
+    }
 
     /// <summary>Cohere Transcribe variant → repo: the nano for <c>nano</c>, a full repo id or an existing folder as given, else the 2B model.</summary>
     private static string ResolveCohereRepo(string variant)
@@ -135,6 +165,7 @@ internal static class SttCatalog
     internal static SttModelDescriptor Whisper { get; } = new SttModelDescriptor
     {
         ResolveRepo = ResolveWhisperRepo,
+        TimesWords = true,
         ResolveFiles = (_, _) => Task.FromResult(WhisperPipeline.ModelFiles),
         LoadAsync = async (repo, cancel) =>
         {
@@ -147,6 +178,7 @@ internal static class SttCatalog
     internal static SttModelDescriptor DistilWhisper { get; } = new SttModelDescriptor
     {
         ResolveRepo = ResolveDistilWhisperRepo,
+        TimesWords = true,
         ResolveFiles = (_, _) => Task.FromResult(WhisperPipeline.ModelFiles),
         LoadAsync = async (repo, cancel) =>
         {
@@ -276,10 +308,10 @@ internal static class SttCatalog
         WeightSource = pipeline.EnumerateWeights,
     };
 
-    /// <summary>Whether <paramref name="id"/> is a catalog family that times words (Whisper and distil-whisper), so it can hear a Duo
+    /// <summary>Whether <paramref name="id"/> is a catalog family that times words (Whisper, distil-whisper, Cohere Transcribe), so it can hear a Duo
     /// conversation.</summary>
     internal static bool TimesWords(string id) =>
-        Registry.TryGetValue(id ?? string.Empty, out SttModelDescriptor? descriptor) && (descriptor == Whisper || descriptor == DistilWhisper);
+        Registry.TryGetValue(id ?? string.Empty, out SttModelDescriptor? descriptor) && descriptor.TimesWords;
 
     /// <summary>The Whisper family's timed decode: one span per word, aligned through cross-attention, when the
     /// request asks for word timestamps (aligning its known text when it has one); otherwise the model's native

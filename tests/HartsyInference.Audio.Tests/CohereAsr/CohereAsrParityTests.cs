@@ -93,6 +93,26 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
             float encoderError = RelativeError(Floats(encoded), Floats(expected["encoder_out"]));
             output.WriteLine($"{name} encoder output: relative {encoderError:E3}");
 
+            // The alignment heads read the reference's own layer outputs (the dump holds the two layers it tapped), so only the heads' error shows.
+            if (asr.AlignmentHead is { } head)
+            {
+                int ctcLayer = asr.Config.WordTimestampLayer;
+                if (expected.TryGetValue($"layer{ctcLayer}", out Tensor? ctcStates) && expected.ContainsKey("ctc_logits"))
+                {
+                    using Tensor states = Matrix(ctcStates);
+                    float[] ours = head.CtcLogProbabilities(backend, states);
+                    float[] truth = LogSoftmaxRows(Floats(expected["ctc_logits"]), asr.Config.AlignmentVocabSize);
+                    output.WriteLine($"{name} word timestamp head: relative {RelativeError(ours, truth):E3}");
+                }
+                int boundaryLayer = asr.Config.WordBoundaryLayer;
+                if (expected.TryGetValue($"layer{boundaryLayer}", out Tensor? boundaryStates) && expected.ContainsKey("boundary_logits"))
+                {
+                    using Tensor states = Matrix(boundaryStates);
+                    float[] ours = head.BoundaryScores(states, referenceMel);
+                    output.WriteLine($"{name} word boundary head: relative {RelativeError(ours, Floats(expected["boundary_logits"])):E3}");
+                }
+            }
+
             // The decoder reads the reference's encoder output, so only its own error shows.
             using Tensor referenceEncoded = Matrix(expected["encoder_out"]);
             long[] ids = Longs(expected["ids"]);
@@ -175,6 +195,30 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
             }
         }
         throw new InvalidDataException($"{path} has no data chunk.");
+    }
+
+    private static float[] LogSoftmaxRows(float[] logits, int columns)
+    {
+        float[] result = new float[logits.Length];
+        for (int row = 0; row < logits.Length / columns; row++)
+        {
+            double max = double.NegativeInfinity;
+            for (int c = 0; c < columns; c++)
+            {
+                max = Math.Max(max, logits[row * columns + c]);
+            }
+            double sum = 0;
+            for (int c = 0; c < columns; c++)
+            {
+                sum += Math.Exp(logits[row * columns + c] - max);
+            }
+            double log = max + Math.Log(sum);
+            for (int c = 0; c < columns; c++)
+            {
+                result[row * columns + c] = (float)(logits[row * columns + c] - log);
+            }
+        }
+        return result;
     }
 
     private static float[] Floats(Tensor tensor)

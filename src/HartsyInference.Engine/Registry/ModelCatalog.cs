@@ -2237,7 +2237,7 @@ public static class ModelCatalog
             {
                 Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B / nano)", Architecture = "Conformer encoder + decoder", Status = ok,
                 // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
-                // Word timestamps and language detection are a later part of the series, so the entry transcribes text only for now.
+                // Word timestamps (--word-timestamps, and aligning a known text) come from two alignment heads in the checkpoint; the model does not report the language it detected.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {

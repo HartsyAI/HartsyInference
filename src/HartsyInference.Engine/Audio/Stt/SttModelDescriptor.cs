@@ -21,4 +21,8 @@ internal sealed class SttModelDescriptor
     /// <para>Async because a sharded family cannot know its own file list without first reading the shard
     /// index, which is itself a (small) download.</para></summary>
     internal Func<string, CancellationToken, Task<IReadOnlyList<AudioModelFile>>>? ResolveFiles { get; init; }
+
+    /// <summary>Whether the family times every word of what it hears (through <see cref="ISttRunner.TranscribeTimed"/> with word timestamps asked for), which is
+    /// what lets it hear a Duo conversation.</summary>
+    internal bool TimesWords { get; init; }
 }
