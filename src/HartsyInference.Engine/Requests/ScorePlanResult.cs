@@ -30,4 +30,8 @@ public sealed record ScorePlanResult
 
     /// <summary>The request settings the family does not read; null when it read them all.</summary>
     public IReadOnlyList<string>? IgnoredInputs { get; init; }
+
+    /// <summary>The problems and warnings of the score the request brought, each with its line and column; null when there were none.
+    /// The score is still used as written.</summary>
+    public IReadOnlyList<string>? ScoreWarnings { get; init; }
 }

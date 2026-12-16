@@ -46,6 +46,9 @@ public interface IInferenceEngine : IDisposable
     /// <summary>Text-to-music generation.</summary>
     IMusicService Music { get; }
 
+    /// <summary>The CPU score tools for the two-voice ABC dialect; they load no model.</summary>
+    IScoreService Score => new ScoreService();
+
     /// <summary>Text-to-speech synthesis.</summary>
     ISpeechService Speech { get; }
 

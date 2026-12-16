@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Notation;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine;
@@ -132,6 +133,56 @@ public static class AudioEndpoints
             try
             {
                 return Results.Ok(await queue.EnqueueAsync(() => engine.Music.BudgetAsync(spec, req.Request, ct), ct));
+            }
+            catch (Exception ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
+        });
+
+        // The score tools are short CPU jobs that load no model, so they stay off the long-running queue.
+        app.MapPost("/v1/native/music/score/validate", (NativeScoreValidateRequest req, IInferenceEngine engine) =>
+        {
+            try
+            {
+                return Results.Ok(engine.Score.Validate(req.Text));
+            }
+            catch (Exception ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
+        });
+
+        app.MapPost("/v1/native/music/score/transform", (NativeScoreTransformRequest req, IInferenceEngine engine) =>
+        {
+            try
+            {
+                switch (req.Operation)
+                {
+                    case "stripChords":
+                        ScoreVoiceName? keep = null;
+                        if (req.KeepVoice is not null)
+                        {
+                            if (!Enum.TryParse(req.KeepVoice, ignoreCase: true, out ScoreVoiceName voice) || !Enum.IsDefined(voice))
+                                throw new ArgumentException("keepVoice must be vocal or ins.");
+                            keep = voice;
+                        }
+                        return Results.Ok(new NativeScoreTransformResponse { Text = engine.Score.StripChords(req.Text, keep) });
+                    case "instrumental":
+                        OverlapPolicy overlap = OverlapPolicy.Vocal;
+                        if (req.Overlap is not null
+                            && (!Enum.TryParse(req.Overlap, ignoreCase: true, out overlap) || !Enum.IsDefined(overlap)))
+                            throw new ArgumentException("overlap must be vocal or error.");
+                        InstrumentalResult result = engine.Score.Instrumental(req.Text, overlap, !req.DropChords);
+                        return Results.Ok(new NativeScoreTransformResponse
+                        {
+                            Text = result.Text,
+                            Instrumental = new InstrumentalSummary(result.VocalNotes, result.InsNotes, result.UnalteredInsNotes, result.OutputInsNotes,
+                                result.ChordsKept, result.Changed, result.DurationSeconds),
+                        });
+                    default:
+                        throw new ArgumentException("operation must be stripChords or instrumental.");
+                }
             }
             catch (Exception ex)
             {

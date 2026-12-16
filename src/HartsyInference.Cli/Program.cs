@@ -142,6 +142,25 @@ public static class Program
                     .WithDescription("Check a pack's checksums and values against the GGUF it came from.")
                     .WithExample("moe", "verify", "model.gguf", "packs/model");
             });
+            config.AddBranch("score", score =>
+            {
+                score.SetDescription("Two-voice ABC scores: check one, strip its chords, move its vocal melody to the instrumental voice, compare two, or price one in context.");
+                score.AddCommand<ScoreValidateCommand>("validate")
+                    .WithDescription("Check a score and list every problem with its line and column.")
+                    .WithExample("score", "validate", "song.abc");
+                score.AddCommand<ScoreStripChordsCommand>("strip-chords")
+                    .WithDescription("Remove the chord symbols, leaving every other byte as it was.")
+                    .WithExample("score", "strip-chords", "song.abc", "-o", "cover.abc", "--keep-voice", "vocal");
+                score.AddCommand<ScoreInstrumentalCommand>("instrumental")
+                    .WithDescription("Move the vocal melody to the instrumental voice.")
+                    .WithExample("score", "instrumental", "song.abc", "-o", "instrumental.abc", "--overlap", "error");
+                score.AddCommand<ScoreCompareCommand>("compare")
+                    .WithDescription("Check that an edit kept the melody and meter; exit code 1 when it did not.")
+                    .WithExample("score", "compare", "song.abc", "edited.abc", "--voice", "ins");
+                score.AddCommand<ScoreBudgetCommand>("budget")
+                    .WithDescription("Report how much audio the model's context leaves behind a score and the prompt.")
+                    .WithExample("score", "budget", "song.abc", "-m", "yue2", "--lyrics", "[verse] ...", "-d", "60");
+            });
             config.AddBranch("fx", fx =>
             {
                 fx.SetDescription("Audio effects: stem separation (Demucs) and speech enhancement (Resemble-Enhance).");
