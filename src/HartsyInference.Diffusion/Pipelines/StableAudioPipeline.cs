@@ -43,6 +43,13 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
     public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
         Tensor textEmbeds, double secondsTotal,
         int? steps = null, int? seed = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
+        => Generate(textEmbeds, secondsTotal, onDecodePart: null, steps, seed, onProgress, cancel);
+
+    /// <summary>As the overload without it, and <paramref name="onDecodePart"/> gets (parts done, parts total) after each part of the VAE decode, which runs in
+    /// parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames and stops between parts when <paramref name="cancel"/> is set.</summary>
+    public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
+        Tensor textEmbeds, double secondsTotal, Action<int, int>? onDecodePart,
+        int? steps = null, int? seed = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         double maxDurationSeconds = _config.MaxLatentTokens * (double)_config.VaeDownsample / _config.SampleRate;
         double duration = Math.Clamp(secondsTotal, 0.0, maxDurationSeconds);
@@ -56,7 +63,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         using Tensor z = DenoisePingPong(noise, textEmbeds, duration, inferSteps,
             step => SeedGenerator.CreateNoise(noise.Shape, actualSeed + step + 1), onProgress, cancel);
         cancel.ThrowIfCancellationRequested();
-        (float[] left, float[] right) = DecodeAndTrim(z, 0, duration);
+        (float[] left, float[] right) = DecodeAndTrim(z, 0, duration, onDecodePart, cancel);
         Logs.Info($"Stable Audio complete: {left.Length / (double)_config.SampleRate:0.00}s stereo, seed={actualSeed}");
         return (left, right, _config.SampleRate, actualSeed);
     }
@@ -114,6 +121,15 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         Tensor textEmbeds, double secondsStart, double secondsTotal, int steps, float cfgScale, int? seed = null,
         float sigmaMin = StableAudioEdm.DefaultSigmaMin, float sigmaMax = StableAudioEdm.DefaultSigmaMax,
         Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
+        => GenerateVPrediction(textEmbeds, secondsStart, secondsTotal, steps, cfgScale, onDecodePart: null, seed, sigmaMin, sigmaMax,
+            onProgress, cancel);
+
+    /// <summary>As the overload without it, and <paramref name="onDecodePart"/> gets (parts done, parts total) after each part of the VAE decode, which runs in
+    /// parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames and stops between parts when <paramref name="cancel"/> is set.</summary>
+    public (float[] Left, float[] Right, int SampleRate, int Seed) GenerateVPrediction(
+        Tensor textEmbeds, double secondsStart, double secondsTotal, int steps, float cfgScale, Action<int, int>? onDecodePart, int? seed = null,
+        float sigmaMin = StableAudioEdm.DefaultSigmaMin, float sigmaMax = StableAudioEdm.DefaultSigmaMax,
+        Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         double maxDurationSeconds = _config.MaxLatentTokens * (double)_config.VaeDownsample / _config.SampleRate;
         double start = Math.Clamp(secondsStart, 0.0, maxDurationSeconds);
@@ -129,7 +145,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         DenoiseVPrediction(z, textEmbeds, start, duration, sigmas, cfgScale, actualSeed, null, onProgress, cancel);
         cancel.ThrowIfCancellationRequested();
         double denoiseSeconds = sw.Elapsed.TotalSeconds;
-        (float[] left, float[] right) = DecodeAndTrim(z, start, duration);
+        (float[] left, float[] right) = DecodeAndTrim(z, start, duration, onDecodePart, cancel);
         ScaleIntoRange(left, right);
         Logs.Info($"Stable Audio Open 1.0 complete: {left.Length / (double)_config.SampleRate:0.00}s stereo, denoise {denoiseSeconds:0.00}s, "
             + $"decode {sw.Elapsed.TotalSeconds - denoiseSeconds:0.00}s, seed={actualSeed}");
@@ -228,13 +244,13 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         }
     }
 
-    /// <summary>Decodes the latent and keeps <c>[start, start + duration)</c> of each channel.</summary>
-    private (float[] Left, float[] Right) DecodeAndTrim(Tensor z, double start, double duration)
+    /// <summary>Decodes the latent in parts and keeps <c>[start, start + duration)</c> of each channel. The weights leave the device on every path.</summary>
+    private (float[] Left, float[] Right) DecodeAndTrim(Tensor z, double start, double duration, Action<int, int>? onPart, CancellationToken cancel)
     {
-        Backend.PreloadWeights(_vae.EnumerateWeights());
         try
         {
-            using Tensor pcm = _vae.Decode(Backend, z);
+            Backend.PreloadWeights(_vae.EnumerateWeights());
+            using Tensor pcm = _vae.DecodeInParts(Backend, z, IAudioLatentDecoder.DefaultPartFrames, cancel, onPart);
             int totalSamples = (int)pcm.Shape[2];
             int first = Math.Min(totalSamples, (int)(start * _config.SampleRate));
             int keep = Math.Min(totalSamples - first, (int)(duration * _config.SampleRate));

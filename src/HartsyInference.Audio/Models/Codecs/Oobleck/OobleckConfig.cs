@@ -87,6 +87,25 @@ public record OobleckConfig
         return peak * sizeof(float);
     }
 
+    /// <summary>Latent frames of context a decoded part needs beside its core for the core's samples to equal a whole decode's: the reach of the
+    /// stem, every block's residual units and transpose convolution, and the output convolution, walked back from the output at each edge of the core.</summary>
+    /// <remarks>A transpose conv sends input <c>i</c> to outputs <c>i·s − p … i·s + 2s − 1 − p</c>, so a core edge needing <c>m</c> samples beyond it needs
+    /// <c>⌊(m − p + 2s − 1)/s⌋</c> frames to its left and <c>⌊(m + p − 1)/s⌋ + 1</c> to its right. The larger edge is returned.</remarks>
+    public int DecodeReachFrames()
+    {
+        int unitReach = 0;
+        foreach (int dilation in OobleckResidualUnit.Dilations) unitReach += (OobleckResidualUnit.Kernel - 1) / 2 * dilation;
+        long left = OobleckDecoder.EdgePadding, right = left;
+        int[] strides = DecoderStrides();
+        for (int i = strides.Length - 1; i >= 0; i--)
+        {
+            int stride = strides[i], padding = (stride + 1) / 2;
+            left = (left + unitReach - padding + 2 * stride - 1) / stride;
+            right = (right + unitReach + padding - 1) / stride + 1;
+        }
+        return checked((int)Math.Max(left, right) + OobleckDecoder.EdgePadding);
+    }
+
     /// <summary>Samples per latent frame = product of <see cref="DownsamplingRatios"/>. This is the tiling and
     /// alignment ratio; for an exact output length use <see cref="DecodedLength"/>.</summary>
     public int HopLength

@@ -161,20 +161,7 @@ public sealed class StageResidency
     }
 
     /// <summary>True if <paramref name="error"/> or anything in its exception tree, including every <see cref="AggregateException"/> branch, is an <see cref="OutOfVramException"/>.</summary>
-    public static bool IsOutOfVram(Exception? error, int depth = 0)
-    {
-        if (error is null || depth > 8) return false;
-        if (error is OutOfVramException) return true;
-        if (error is AggregateException aggregate)
-        {
-            foreach (Exception inner in aggregate.InnerExceptions)
-            {
-                if (IsOutOfVram(inner, depth + 1)) return true;
-            }
-            return false;
-        }
-        return IsOutOfVram(error.InnerException, depth + 1);
-    }
+    public static bool IsOutOfVram(Exception? error) => OutOfVramException.FindIn(error) is not null;
 
     /// <summary>True when <paramref name="freeBytes"/> covers <paramref name="requiredBytes"/> plus a third again for activations, plus <paramref name="workingBytes"/>.
     /// <paramref name="totalBytes"/> not being positive means the backend can't report VRAM at all (the CPU backend, mainly), which this treats as

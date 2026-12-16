@@ -9,6 +9,9 @@ public sealed class OutOfVramException : HartsyInferenceException
     /// <summary>Amount of VRAM available at the time of the error, in bytes.</summary>
     public long AvailableBytes { get; }
 
+    /// <summary>True when the failure ended a stage that already tried its smallest memory plan, so running the whole job again cannot succeed.</summary>
+    public bool RetryCannotHelp { get; init; }
+
     public OutOfVramException(long requestedBytes, long availableBytes)
         : this(requestedBytes, availableBytes, 0) { }
 
@@ -20,6 +23,34 @@ public sealed class OutOfVramException : HartsyInferenceException
     {
         RequestedBytes = requestedBytes;
         AvailableBytes = availableBytes;
+    }
+
+    /// <summary>The out-of-VRAM failure in <paramref name="error"/> or anywhere in its exception tree (inner exceptions and every
+    /// <see cref="AggregateException"/> branch, up to eight levels deep), or null.</summary>
+    public static OutOfVramException? FindIn(Exception? error) => FindIn(error, 0);
+
+    private static OutOfVramException? FindIn(Exception? error, int depth)
+    {
+        if (error is null || depth > 8)
+        {
+            return null;
+        }
+        if (error is OutOfVramException outOfVram)
+        {
+            return outOfVram;
+        }
+        if (error is AggregateException aggregate)
+        {
+            foreach (Exception inner in aggregate.InnerExceptions)
+            {
+                if (FindIn(inner, depth + 1) is { } found)
+                {
+                    return found;
+                }
+            }
+            return null;
+        }
+        return FindIn(error.InnerException, depth + 1);
     }
 
     public OutOfVramException(string message) : base(message) { }
