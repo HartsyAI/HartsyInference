@@ -7,6 +7,7 @@ using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Diagnostics;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Features;
@@ -73,8 +74,77 @@ public static class GenerationDispatch
             Modality.VoiceConvert => await VoiceConvertAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
             Modality.Fx => await FxAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
             Modality.Restore => await RestoreAsync(engine, spec, prompt, parameters, outputDir, quiet, cancel).ConfigureAwait(false),
+            Modality.Signal => await SignalAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             _ => throw new NotSupportedException($"The '{Modalities.ToCliName(spec.Modality)}' modality has no CLI dispatch."),
         };
+    }
+
+    /// <summary>Encodes a <c>.npy</c> recording (channels x samples) through <see cref="ISignalService"/>; the tokens are saved as a <c>.npy</c> with the register tokens beside them.</summary>
+    private static async Task<GeneratedArtifact> SignalAsync(
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
+    {
+        string path = prompt.Trim().Trim('"');
+        if (!File.Exists(path))
+        {
+            throw new FileNotFoundException($"Recording not found: {path}");
+        }
+        double[] samples = NpyFile.ReadFloat64(await File.ReadAllBytesAsync(path, cancel).ConfigureAwait(false), out int[] shape);
+        if (shape.Length != 2)
+        {
+            throw new ArgumentException($"The recording must be a 2-D array (channels x samples); {path} has {shape.Length} dimension(s).");
+        }
+        double[][] channels = new double[shape[0]][];
+        for (int c = 0; c < channels.Length; c++)
+        {
+            channels[c] = samples.AsSpan(c * shape[1], shape[1]).ToArray();
+        }
+        float[][]? positions = null;
+        if (parameters.Get("positions") is { Length: > 0 } positionsPath)
+        {
+            double[] flat = NpyFile.ReadFloat64(await File.ReadAllBytesAsync(positionsPath, cancel).ConfigureAwait(false), out int[] positionShape);
+            if (positionShape.Length != 2 || positionShape[1] != 3 || positionShape[0] != channels.Length)
+            {
+                throw new ArgumentException($"Positions must be {channels.Length} x 3 (MNI305 metres); {positionsPath} is {string.Join('x', positionShape)}.");
+            }
+            positions = new float[channels.Length][];
+            for (int c = 0; c < positions.Length; c++)
+            {
+                positions[c] = [(float)flat[c * 3], (float)flat[c * 3 + 1], (float)flat[c * 3 + 2]];
+            }
+        }
+        SignalEmbedRequest request = new SignalEmbedRequest
+        {
+            Device = parameters.Get("device") ?? "eeg",
+            SampleRateHz = parameters.GetDoubleOrNull("sample-rate") ?? throw new ArgumentException("--sample-rate is required."),
+            Channels = channels,
+            Positions = positions,
+            WindowSeconds = parameters.GetDoubleOrNull("window"),
+            HopSeconds = parameters.GetDoubleOrNull("hop"),
+            Preprocess = parameters.GetBool("preprocess", true),
+        };
+        ConsoleStepProgress? progress = quiet ? null : new ConsoleStepProgress("window");
+        SignalEmbedResult result;
+        try
+        {
+            result = await engine.Signals.EmbedAsync(spec, request, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
+
+        GeneratedArtifact artifact = new GeneratedArtifact
+        {
+            Kind = ArtifactKind.Data,
+            Extension = "npy",
+            FileBytes = NpyFile.Float32(result.Tokens, [result.Windows, result.Channels, result.Patches, result.Width]),
+            Companions = [("registers.npy", NpyFile.Float32(result.RegisterTokens, [result.Windows, result.Registers, result.Width]))],
+            SlugHint = Path.GetFileNameWithoutExtension(path),
+            Text = $"{result.Windows} window(s) x {result.Channels} channel(s) x {result.Patches} patches x {result.Width}. {result.Notice}",
+        };
+        artifact.Meta["tokens"] = $"{result.Windows}x{result.Channels}x{result.Patches}x{result.Width}";
+        artifact.Meta["rate"] = result.SampleRateHz.ToString("R", CultureInfo.InvariantCulture);
+        return artifact;
     }
 
     /// <summary>Text-to-image through <see cref="IImagesService"/>; the RGB result is PNG-encoded for saving and kept raw for preview.</summary>

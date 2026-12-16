@@ -89,6 +89,9 @@ public static class Program
             config.AddCommand<TranscribeCommand>("transcribe")
                 .WithDescription("Transcribe a WAV file to text with Whisper.")
                 .WithExample("transcribe", "speech.wav", "-m", "whisper-base");
+            config.AddCommand<SignalCommand>("signal")
+                .WithDescription("Encode an EEG recording (.npy, channels x samples) into Universal Brain tokens. Research use, not a medical device; CC-BY-NC-4.0 weights.")
+                .WithExample("signal", "eeg.npy", "--sample-rate", "256", "--positions", "positions.npy", "-o", "out");
             config.AddCommand<SpeechCommand>("speak")
                 .WithDescription("Synthesize speech from text with Piper (saves a WAV).")
                 .WithExample("speak", "\"Hello world\"", "-m", "en_US-lessac-medium");
