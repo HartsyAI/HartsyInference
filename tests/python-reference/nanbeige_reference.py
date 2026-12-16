@@ -1,116 +1,40 @@
-"""Reference logits for Nanbeige4.3-3B, a torch transcription of modeling_nanbeige.py (checkpoint revision 2840e39d, read as data, never executed).
+"""Reference logits for Nanbeige4.3-3B from the checkpoint's own NanbeigeForCausalLM (modeling_nanbeige.py at revision 2840e39d, loaded with trust_remote_code
+after reading it: it imports only transformers and torch and makes no network, file or process calls).
 
-The released modeling file cannot be imported here (it needs transformers >= 4.48 and flash-attention utilities), so the stack is written out
-the way NanbeigeModel.forward runs it: embed once, run the 22 Llama layers `loops` times over the same weights, RMS-normalise after every loop
-unless skip_loop_final_norm, project with lm_head. Weights are the checkpoint's BF16 values widened to F32; all arithmetic is F32.
-
-usage: python -I nanbeige_reference.py <model dir> <ids json> <out dir> [steps]
-  ids json: {"prompts": {"name": [token ids]}}
-  writes <out dir>/<name>.logits.bin (last-row logits of the prompt, F32 little endian), <name>.loops1.logits.bin (same with one loop),
-  and nanbeige_reference.json (top tokens, greedy continuation, per-step log-probabilities, checkpoint and library versions).
+Run in the hartsy-ref:cpu container (transformers 5.25.1, torch 2.7.1 CPU, no network), the model directory mounted read-only and a folder for the outputs:
+  docker run --rm --network none --memory 20g -v <model dir>:/model:ro -v <folder with ids.json>:/work:ro -v <out folder>:/out hartsy-ref:cpu python -I /work/nanbeige_reference.py 6
+ids.json is {"prompts": {"name": [token ids]}}. Float32 weights widened from the checkpoint's BF16; eager attention; no cache, so every step is a full forward.
 """
-import json, math, os, sys, time
+import json, sys, time
 import torch
-from safetensors import safe_open
-
-model_dir, ids_path, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-steps = int(sys.argv[4]) if len(sys.argv) > 4 else 8
-torch.set_num_threads(max(1, os.cpu_count() // 2))
-os.makedirs(out_dir, exist_ok=True)
-
-cfg = json.load(open(os.path.join(model_dir, "config.json"), encoding="utf8"))
-L, H, NH, NKV, HD = cfg["num_hidden_layers"], cfg["hidden_size"], cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
-EPS, THETA = cfg["rms_norm_eps"], float(cfg["rope_theta"])
-weights_loss = cfg.get("loop_loss_weights") or []
-LOOPS = len(weights_loss) + 1 if weights_loss else cfg.get("num_loops", 1)
-SKIP = bool(cfg.get("skip_loop_final_norm", False))
-assert cfg.get("rope_scaling") is None and not cfg.get("attention_bias") and cfg.get("hidden_act") == "silu" and cfg.get("pretraining_tp", 1) == 1
-
-index = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))["weight_map"]
-handles = {}
-def get(name):
-    f = index[name]
-    if f not in handles:
-        handles[f] = safe_open(os.path.join(model_dir, f), framework="pt")
-    return handles[f].get_tensor(name)
-
+from transformers import AutoModelForCausalLM
+torch.set_num_threads(8)
+steps = int(sys.argv[1]) if len(sys.argv) > 1 else 6
 t0 = time.time()
-embed = get("model.embed_tokens.weight")          # BF16, kept as stored; rows widen on use
-lm_head = get("lm_head.weight")
-final_norm = get("model.norm.weight").float()
-layers = []
-for i in range(L):
-    p = f"model.layers.{i}."
-    layers.append({k: get(p + k + ".weight") for k in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
-                                                    "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "input_layernorm", "post_attention_layernorm"]})
-print(f"loaded in {time.time() - t0:.0f}s, loops={LOOPS} skip_loop_final_norm={SKIP}", flush=True)
-
-inv_freq = 1.0 / (THETA ** (torch.arange(0, HD, 2, dtype=torch.int64).float() / HD))
-
-def rms(x, w):
-    x = x.float()
-    return w.float() * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS))
-
-def rotate_half(x):
-    a, b = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2:]
-    return torch.cat((-b, a), dim=-1)
-
-def lin(x, w):
-    return x @ w.float().T
-
-def forward(ids, loops):
-    t = len(ids)
-    h = embed[torch.tensor(ids)].float()
-    pos = torch.arange(t).float()
-    freqs = pos[:, None] * inv_freq[None, :]
-    emb = torch.cat((freqs, freqs), dim=-1)
-    cos, sin = emb.cos()[None, None], emb.sin()[None, None]
-    mask = torch.full((t, t), float("-inf")).triu(1)
-    for k in range(loops):
-        for lw in layers:
-            x = rms(h, lw["input_layernorm"])
-            q = lin(x, lw["self_attn.q_proj"]).view(t, NH, HD).transpose(0, 1)[None]
-            kk = lin(x, lw["self_attn.k_proj"]).view(t, NKV, HD).transpose(0, 1)[None]
-            v = lin(x, lw["self_attn.v_proj"]).view(t, NKV, HD).transpose(0, 1)[None]
-            q = q * cos + rotate_half(q) * sin
-            kk = kk * cos + rotate_half(kk) * sin
-            kk = kk.repeat_interleave(NH // NKV, dim=1)
-            v = v.repeat_interleave(NH // NKV, dim=1)
-            att = (q @ kk.transpose(2, 3)) / math.sqrt(HD) + mask
-            att = torch.softmax(att.float(), dim=-1)
-            o = (att @ v)[0].transpose(0, 1).reshape(t, NH * HD)
-            h = h + lin(o, lw["self_attn.o_proj"])
-            x = rms(h, lw["post_attention_layernorm"])
-            m = torch.nn.functional.silu(lin(x, lw["mlp.gate_proj"])) * lin(x, lw["mlp.up_proj"])
-            h = h + lin(m, lw["mlp.down_proj"])
-        if not SKIP:
-            h = rms(h, final_norm)
-    if SKIP:
-        h = rms(h, final_norm)
-    return lin(h[-1:], lm_head)[0]
-
-def top(logits, n=10):
-    v, i = torch.topk(logits, n)
+model = AutoModelForCausalLM.from_pretrained("/model", trust_remote_code=True, torch_dtype=torch.float32, attn_implementation="eager")
+model.eval()
+cfg = model.config
+print("loaded", round(time.time() - t0), "s", type(model).__name__, "loops", getattr(cfg, "num_loops", None), "skip", getattr(cfg, "skip_loop_final_norm", None), flush=True)
+import transformers
+prompts = json.load(open("/work/ids.json"))["prompts"]
+out = {"checkpoint": "Nanbeige4.3-3B", "torch": torch.__version__, "transformers": transformers.__version__, "class": type(model).__name__, "prompts": {}}
+def top(l, n=10):
+    v, i = torch.topk(l, n)
     return [{"id": int(a), "logit": float(b)} for a, b in zip(i, v)]
-
-prompts = json.load(open(ids_path))["prompts"]
-result = {"checkpoint": os.path.basename(os.path.normpath(model_dir)), "torch": torch.__version__, "loops": LOOPS, "skip_loop_final_norm": SKIP, "prompts": {}}
-for name, ids in prompts.items():
-    t1 = time.time()
-    logits = forward(ids, LOOPS)
-    logits.numpy().astype("<f4").tofile(os.path.join(out_dir, f"{name}.logits.bin"))
-    one = forward(ids, 1)
-    one.numpy().astype("<f4").tofile(os.path.join(out_dir, f"{name}.loops1.logits.bin"))
-    seq, cont, scores = list(ids), [], []
-    cur = logits
-    for _ in range(steps):
-        nxt = int(torch.argmax(cur))
-        lp = torch.log_softmax(cur.double(), -1)
-        scores.append({"id": nxt, "logprob": float(lp[nxt]), "top_logit": float(cur[nxt])})
-        cont.append(nxt)
-        seq.append(nxt)
-        cur = forward(seq, LOOPS)
-    result["prompts"][name] = {"ids": ids, "top": top(logits), "top_with_one_loop": top(one), "continuation": cont, "steps": scores,
-                               "logit_min": float(logits.min()), "logit_max": float(logits.max()), "seconds": round(time.time() - t1, 1)}
-    print(name, cont, f"{time.time() - t1:.0f}s", flush=True)
-json.dump(result, open(os.path.join(out_dir, "nanbeige_reference.json"), "w", encoding="utf8"), indent=1)
+with torch.no_grad():
+    for name, ids in prompts.items():
+        t1 = time.time()
+        x = torch.tensor([ids])
+        logits = model(input_ids=x, use_cache=False).logits[0, -1].float()
+        logits.numpy().astype("<f4").tofile(f"/out/{name}.logits.bin")
+        seq, cont, scores = list(ids), [], []
+        cur = logits
+        for _ in range(steps):
+            nxt = int(torch.argmax(cur))
+            lp = torch.log_softmax(cur.double(), -1)
+            scores.append({"id": nxt, "logprob": float(lp[nxt]), "top_logit": float(cur[nxt])})
+            cont.append(nxt); seq.append(nxt)
+            cur = model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1].float()
+        out["prompts"][name] = {"ids": ids, "top": top(logits), "continuation": cont, "steps": scores, "seconds": round(time.time() - t1, 1)}
+        print(name, cont, round(time.time() - t1), "s", flush=True)
+json.dump(out, open("/out/nanbeige_reference.json", "w"), indent=1)

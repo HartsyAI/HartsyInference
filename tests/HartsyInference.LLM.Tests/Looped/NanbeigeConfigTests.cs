@@ -56,6 +56,13 @@ public sealed class NanbeigeConfigTests
     }
 
     [Fact]
+    public void Gguf_Nanbeige_PairsRopeDimensionsLikeLlama()
+    {
+        // llama.cpp converts nanbeige like Llama (permuted Q/K, interleaved pairs); split-half pairing gave plausible-looking wrong logits (log-probability off by 2.1 on the first prompt, 2026-12-16).
+        Assert.Equal(RopeStyle.Interleaved, GgufConfigFactory.FromGguf(Gguf("nanbeige", 2u, false), Weights()).Rope);
+    }
+
+    [Fact]
     public void Gguf_ZeroLoops_IsRefused()
     {
         Assert.Throws<InvalidDataException>(() => GgufConfigFactory.FromGguf(Gguf("nanbeige", 0u, false), Weights()));

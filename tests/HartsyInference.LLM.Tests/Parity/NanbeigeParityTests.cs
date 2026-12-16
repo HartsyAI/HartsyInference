@@ -10,18 +10,17 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.LLM.Tests.Parity;
 
-/// <summary>Nanbeige4.3-3B (22 layers run twice) against tests/python-reference/nanbeige_reference.py, a torch F32 transcription of the checkpoint's modeling_nanbeige.py (read, not run: it needs a newer transformers than
-/// is installable here). Set NANBEIGE_MODEL to the Hugging Face directory's config.json (the reference output sits in its <c>reference</c> folder) and, for the GGUF checks, NANBEIGE_GGUF to a Nanbeige4.3-3B GGUF file.
+/// <summary>Nanbeige4.3-3B (22 layers run twice) against tests/python-reference/nanbeige_reference.py, the checkpoint's own NanbeigeForCausalLM (modeling_nanbeige.py) run in F32 on the CPU in the hartsy-ref:cpu container. Set NANBEIGE_MODEL to the Hugging Face directory's config.json (the reference output sits in its <c>reference</c> folder) and, for the GGUF checks, NANBEIGE_GGUF to a Nanbeige4.3-3B GGUF file.
 /// The reference runs the same prompt ids, so tokenization is checked separately (HF tokenizer.json against the GGUF tokenizer in the engine, see the docs entry).</summary>
 public sealed unsafe class NanbeigeParityTests
 {
     private const string ModelVar = "NANBEIGE_MODEL";
     private const string GgufVar = "NANBEIGE_GGUF";
 
-    // Measured on the CPU runs of 2026-12-16 (docs/Checklists/PARITY_VERIFICATION.md): safetensors logits within 3e-4 of the F32 reference; Q8_0 within the quantization error (tolerance set from the measurement).
+    // Measured on the CPU runs of 2026-12-16 (docs/Checklists/PARITY_VERIFICATION.md): safetensors logits within 5e-4 and log-probabilities within 1.1e-5 of the F32 reference; Q8_0 log-probabilities within 7.3e-2 (quantization error).
     private const float HfLogitTolerance = 5e-3f;
     private const float HfLogProbTolerance = 5e-3f;
-    private const float GgufLogProbTolerance = 0.25f;
+    private const float GgufLogProbTolerance = 0.15f;
 
     private readonly ITestOutputHelper _output;
 
@@ -53,7 +52,7 @@ public sealed unsafe class NanbeigeParityTests
 
     [RealWeightsFact(ModelVar)]
     [Trait("Category", "Integration")]
-    public void SafetensorsLastRowLogits_MatchTheReference_AndCloserToTwoLoopsThanToOne()
+    public void SafetensorsLastRowLogits_MatchTheReference()
     {
         string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable(ModelVar)!)!;
         using JsonDocument reference = Reference();
@@ -68,7 +67,6 @@ public sealed unsafe class NanbeigeParityTests
         {
             int[] ids = Ids(prompt.Value.GetProperty("ids"));
             float[] expected = ReadLogits(Path.Combine(ReferenceDir(), $"{prompt.Name}.logits.bin"));
-            float[] oneLoop = ReadLogits(Path.Combine(ReferenceDir(), $"{prompt.Name}.loops1.logits.bin"));
             Stopwatch clock = Stopwatch.StartNew();
             using Tensor embeds = new(new TensorShape(1, ids.Length, cfg.HiddenSize), DType.F32);
             transformer.EmbedLookup(embeds, ids);
@@ -79,10 +77,8 @@ public sealed unsafe class NanbeigeParityTests
             new ReadOnlySpan<float>((float*)logits.DataPointer + (long)(ids.Length - 1) * cfg.VocabSize, actual.Length).CopyTo(actual);
 
             float diff = MaxDiff(expected, actual);
-            float diffOneLoop = MaxDiff(oneLoop, actual);
-            _output.WriteLine($"{prompt.Name}: {ids.Length} tokens, {clock.Elapsed.TotalSeconds:F1} s, max |dlogit| {diff:E2} (to the one-loop reference {diffOneLoop:E2})");
+            _output.WriteLine($"{prompt.Name}: {ids.Length} tokens, {clock.Elapsed.TotalSeconds:F1} s, max |dlogit| {diff:E2}");
             Assert.True(diff <= HfLogitTolerance, $"{prompt.Name}: max logit difference {diff:E3}");
-            Assert.True(diffOneLoop > 10 * diff, $"{prompt.Name}: the one-loop reference is as close ({diffOneLoop:E3}) as the two-loop one ({diff:E3})");
             Assert.Equal(TopIds(expected, 10), TopIds(actual, 10));
         }
     }

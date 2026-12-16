@@ -141,6 +141,12 @@ public static class ModelCatalog
         },
     };
 
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> file is fetched at.</summary>
+    private const string Nanbeige3bGgufRevision = "fe50591c889c2beeb957f0bc39a9bec23783846f";
+
+    /// <summary>Commit of Nanbeige/Nanbeige4.3-3B the <c>nanbeige43-3b-safetensors</c> files are fetched at.</summary>
+    private const string Nanbeige3bRevision = "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12";
+
     private const string Hunyuan3DBaseWeightsSha = "360bc281fc956d4acac0c3d36d5ec0ebf8cdddbf4b8892e894d12419388d479b";
     private const string Hunyuan3DBaseConfigSha = "70bbfcdd18b9686ee56fe011c3a059b222eae1f5450f904577c50f0e107a8a53";
 
@@ -731,6 +737,45 @@ public static class ModelCatalog
                     new() { Repo = "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF", RepoPath = "Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf",
                         TargetSubdir = "LLM/nanbeige43", Role = "transformer",
                         Sha256 = "2cef79855ca47ee6571e166db32a07089e34f3cf78e0397b262d124ddb814c37" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // Nanbeige4.3-3B (Apache-2.0): a Llama layer stack (22 layers, GQA 48/8, hidden 3072, rope theta 1.2e8) that runs twice per token over the same weights
+                // (num_loops 2, norm after each loop), so it holds 44 KV slots per token. The loop count is read from the GGUF's nanbeige.num_loops; a file converted without
+                // that key would load as a plain 22-layer Llama and answer wrongly. Decode is eager only (no graph, speculative or batched decode for a looped stack).
+                // Q4_K_M here; the repo also has Q6_K, Q8_0 and BF16.
+                Id = "nanbeige43-3b", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B-GGUF", RepoPath = "Nanbeige4.3-3B-Q4_K_M.gguf", Revision = Nanbeige3bGgufRevision,
+                        TargetSubdir = "LLM/nanbeige43-3b", Role = "transformer",
+                        Sha256 = "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8" },
+                },
+            },
+
+            new CatalogEntry
+            {
+                // The same model as a Hugging Face directory (BF16 safetensors, two shards): pass the directory as the model path. Its tokenizer.json is a byte-fallback BPE with a
+                // Metaspace pre-tokenizer; the chat template comes from tokenizer_config.json. The modeling_nanbeige.py in the repo is never run.
+                Id = "nanbeige43-3b-safetensors", Modality = txt, DisplayName = "Nanbeige4.3 (3B, looped Llama stack, safetensors)",
+                Architecture = "Llama layers x2 loops, GQA 48/8, rope theta 1.2e8", Status = vp, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model-00001-of-00002.safetensors", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "77c7bb12fccd97c6a8df862029a2433519b4d183222450f8f0627dcd7420fe5f" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model-00002-of-00002.safetensors", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "eb7d0fdba95d4491c6da9473099b5143964d398a0c68510def3ac0c3027b2405" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "model.safetensors.index.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "736e328f9f487891967582308f0f3fa79e9115447dbead79e0d9342ee630486c" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "config.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "350d5eb349adc6b8c55d9cea729680357742bca0f272436e69d13fa6d7c5393d" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "tokenizer.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "1d858a0fc007f22af6ae18bfa1ae52d30e398aa9cd1ea06e7777176869346a3f" },
+                    new() { Repo = "Nanbeige/Nanbeige4.3-3B", RepoPath = "tokenizer_config.json", Revision = Nanbeige3bRevision, TargetSubdir = "LLM/nanbeige43-3b-hf", Role = "transformer",
+                        Sha256 = "91f4aec9f1fafb9924659bc3d843130bd3b092418327f31a998156aa07aa44b7" },
                 },
             },
 
