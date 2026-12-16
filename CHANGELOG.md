@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.480
+
+- FLUX.3 Klein (distilled and Base; FLUX Kommunity License: non-commercial, with limited commercial use of outputs) runs text-to-image and edits with reference images (one and two were run; the upsampler reads up to ten) through `hartsy image -m flux3` / `-m flux3-klein-base`, in int8 and BF16, on an RTX 3060 and an RTX 4090; `--prompt-upsampler default` first rewrites a short prompt with BFL's caption model (`hartsy pull flux3-klein-upsampler`). An edit with one reference on a GPU keeps its reference, and a held pipeline keeps its activations when an idle one is released.
+
 ## alpha.479
 
 - Ideogram 4.6 dev (gated weights, Ideogram 4.6 Non-Commercial licence: serving the model to others needs an agreement with Ideogram) runs text-to-image and editing with reference images through `hartsy image -m ideogram4.6-dev` (`--reference-image`, optional `--magic-prompt`), with 512x512 edits that match Ideogram's own code at 45 to 49 dB; a 1024x1024 image takes about 15 s on an RTX 4090 once the files are in memory, and it streams on a 12 GB card.

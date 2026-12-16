@@ -57,11 +57,18 @@ public sealed class PromptUpsamplingStageTests
             ModelSpec idle = new() { Requested = Family, Modality = Modality.Image, LocalPath = idleFile };
             ModelSpec held = new() { Requested = Family, Modality = Modality.Image, LocalPath = heldFile };
             // The idle one is built and its lease released; the held one is built keeping the idle one cached, so both are in the cache.
-            engine.GetOrConstructRecipeLeased(idle).Lease.Dispose();
+            LeasedRecipe idleLeased = engine.GetOrConstructRecipeLeased(idle);
+            idleLeased.Lease.Dispose();
+            ProbePipeline idlePipeline = (ProbePipeline)idleLeased.Pipeline;
             LeasedRecipe leased = engine.GetOrConstructRecipeLeased(held, alsoKeepPath: idleFile);
             using IDisposable lease = leased.Lease;
             ProbePipeline heldPipeline = (ProbePipeline)leased.Pipeline;
             heldPipeline.Prepare();
+            // The idle one is really cached before the release: a cache hit returns the same instance.
+            LeasedRecipe cachedIdle = engine.GetOrConstructRecipeLeased(idle);
+            Assert.Same(idlePipeline, cachedIdle.Pipeline);
+            cachedIdle.Lease.Dispose();
+            Assert.False(idlePipeline.Disposed);
             // The stage's order of work: idle pipelines are released, then the upsampler's sweep runs.
             engine.GenerateWithIdlePipelinesReleased(() =>
             {
@@ -69,6 +76,42 @@ public sealed class PromptUpsamplingStageTests
                 return true;
             }, CancellationToken.None);
             Assert.Equal((float)ProbePipeline.Value, heldPipeline.ReadKept());
+            Assert.True(idlePipeline.Disposed, "the idle pipeline was not released");
+        }
+        finally
+        {
+            File.Delete(idleFile);
+            File.Delete(heldFile);
+        }
+    }
+
+    /// <summary>A failed copy of a held pipeline's activations: nothing is removed, so the idle pipeline stays cached and undisposed.</summary>
+    [Fact]
+    public async Task AFailedActivationCopy_LeavesTheIdlePipelineCached()
+    {
+        if (RecipeRegistry.Resolve(Family) is null)
+            RecipeRegistry.Register(Probe);
+        Probe.Built.Clear();
+        string idleFile = Path.Combine(Path.GetTempPath(), $"{Family}-cp-idle-{Guid.NewGuid():N}.safetensors");
+        string heldFile = Path.Combine(Path.GetTempPath(), $"{Family}-cp-held-{Guid.NewGuid():N}.safetensors");
+        await File.WriteAllBytesAsync(idleFile, []);
+        await File.WriteAllBytesAsync(heldFile, []);
+        try
+        {
+            using InferenceEngine engine = new("cpu");
+            ModelSpec idle = new() { Requested = Family, Modality = Modality.Image, LocalPath = idleFile };
+            ModelSpec held = new() { Requested = Family, Modality = Modality.Image, LocalPath = heldFile };
+            LeasedRecipe idleLeased = engine.GetOrConstructRecipeLeased(idle);
+            idleLeased.Lease.Dispose();
+            ProbePipeline idlePipeline = (ProbePipeline)idleLeased.Pipeline;
+            LeasedRecipe leased = engine.GetOrConstructRecipeLeased(held, alsoKeepPath: idleFile);
+            using IDisposable lease = leased.Lease;
+            engine.ActivationCopyFailureForTests = () => throw new InvalidOperationException("the copy failed");
+            Assert.Throws<InvalidOperationException>(() => engine.GenerateWithIdlePipelinesReleased(() => true, CancellationToken.None));
+            Assert.False(idlePipeline.Disposed);
+            LeasedRecipe cachedIdle = engine.GetOrConstructRecipeLeased(idle);
+            Assert.Same(idlePipeline, cachedIdle.Pipeline);
+            cachedIdle.Lease.Dispose();
         }
         finally
         {
