@@ -18,17 +18,21 @@ def main() -> None:
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--head-chunk", type=int, help="frames the head renders at a time; the release renders all 21, which a 12 GB card may not hold")
     args = parser.parse_args()
     sys.path.insert(0, args.upstream)
 
+    import dataclasses
+
     import torch
     from pixvid._arch.wan2p1_pixel import load_model_3d_pixel_wan2p1
-    from pixvid._arch.wan2p1_pixel.config import config_wan2p1_pixel_t2v_1p3b_480p as config
+    from pixvid._arch.wan2p1_pixel.config import config_wan2p1_pixel_t2v_1p3b_480p as released
     from pixvid._pipeline.wan2p1_pixel.sampler import sample, sigma_schedule
 
+    config = dataclasses.replace(released, head_chunk=args.head_chunk or released.head_chunk)
     device = torch.device("cuda")
     model = load_model_3d_pixel_wan2p1(str(args.weights), config, device, torch.bfloat16)
-    print(torch.cuda.get_device_name(device), "torch", torch.__version__, "weights", torch.cuda.memory_allocated() >> 20, "MiB", flush=True)
+    print(torch.cuda.get_device_name(device), "torch", torch.__version__, "weights", torch.cuda.memory_allocated() >> 20, "MiB, head chunk", config.head_chunk, flush=True)
 
     def now() -> float:
         torch.cuda.synchronize()
