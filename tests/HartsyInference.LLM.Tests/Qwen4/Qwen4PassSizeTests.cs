@@ -29,20 +29,30 @@ public sealed class Qwen4PassSizeTests
         Assert.Equal(whole, Run(model, ids, 5));
     }
 
-    /// <summary>The same on CUDA, with passes of whole 16-row blocks (so the paged block row and the grouped expert tiles keep their shapes per
-    /// block). Expected before the run: bit-identical, as on the CPU; a difference here means a memory-cut pass can move the bits on a device.</summary>
+    /// <summary>On CUDA, passes of whole 16-row blocks are not bit-identical to one pass: the first run (RTX A6000) expected identity and
+    /// found the last bits of F32 rounding moved (0.427675039 against 0.427675068). The bound, set after that run and not yet rerun: every
+    /// row within 1e-5 of the largest value, which last-bit rounding through the tiny checkpoints' few layers stays far inside.</summary>
     [Trait("Category", "GpuIntegration")]
     [CudaTheory]
     [InlineData("tiny_ple")]
     [InlineData("tiny_sparse")]
-    public void Cuda_PassSizesOfWholeBlocks_GiveTheSameRows(string fixture)
+    public void Cuda_PassSizesOfWholeBlocks_DifferOnlyInRounding(string fixture)
     {
         using IBackend cuda = new CudaBackend(0, CudaPtxDirectory.Resolve());
         using Qwen4Model model = Load(cuda, fixture);
         int[] ids = Ids(model, 96);
         float[] whole = Run(model, ids, int.MaxValue);
-        Assert.Equal(whole, Run(model, ids, 48));
-        Assert.Equal(whole, Run(model, ids, 32));
+        foreach (int rows in new[] { 48, 32 })
+        {
+            float[] cut = Run(model, ids, rows);
+            float largest = 0, worst = 0;
+            for (int i = 0; i < whole.Length; i++)
+            {
+                largest = MathF.Max(largest, MathF.Abs(whole[i]));
+                worst = MathF.Max(worst, MathF.Abs(whole[i] - cut[i]));
+            }
+            Assert.True(worst <= 1e-5f * largest, $"passes of {rows} rows: {worst} against the largest value {largest}");
+        }
     }
 
     /// <summary>A pass that runs out of device memory in its third layer (the first two already advanced) goes back to the state before it

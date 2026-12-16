@@ -991,8 +991,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Rows one pass of <paramref name="count"/> new rows on top of <paramref name="start"/> runs on the device selection route:
     /// <see cref="DevicePassRows"/> (and <see cref="MaxPassRows"/>), unless a device stage cannot hold that pass's activations beside
     /// <see cref="PassHeadroomBytes"/>, when it is the most whole multiples of <see cref="MinDevicePassRows"/> that fit (at least one). The
-    /// passes give the same rows at any size on the CPU (Qwen4PassSizeTests); on CUDA a smaller pass can change the GEMM tiling, so a card
-    /// with room for a full pass always takes it.</summary>
+    /// passes give the same rows at any size on the CPU (Qwen4PassSizeTests); on CUDA another pass size moves the last bits of F32 rounding,
+    /// so a card with room for a full pass always takes it and only a card that would run out of memory gets other bits.</summary>
     private int DevicePassRowsFor(int start, int count)
     {
         int cap = Math.Min(MaxPassRows, DevicePassRows);
@@ -1039,7 +1039,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary><see cref="AdvancePass"/>, and on the device selection route, when a pass of at least <see cref="MinRetryRows"/> rows runs
     /// out of device memory, the state goes back to the mark taken before it (<see cref="TryRollBack"/>) and the pass runs again once as two
-    /// halves, which give the same rows (Qwen4PassSizeTests). The failure stands, with the state faulted, when no mark could be taken (it
+    /// halves: the same rows on the CPU, on CUDA the same rows but for the last bits of F32 rounding (Qwen4PassSizeTests). The failure stands, with the state faulted, when no mark could be taken (it
     /// needs memory too) or the state cannot go back to it (an indexer went live during the pass).</summary>
     private float[] AdvancePassRetrying(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId, float[]? imageRows,
         int[]? positions)
