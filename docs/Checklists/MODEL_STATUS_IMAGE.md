@@ -830,7 +830,7 @@ mirror. Architecture, layouts and licence: [IDEOGRAM_4_6_ARCHITECTURE](../Resear
 
 - **Use.** `hartsy image "<prompt>" -m ideogram4.6-dev`. A plain prompt or a JSON caption works. `--reference-image` (repeatable) edits or
   combines images; snapback then restores the pixels the edit did not change (`--snapback off` keeps the raw output).
-  `--magic-prompt <folder>` first expands the prompt into a JSON caption with Ideogram's LoRA on the Qwen3-VL-8B encoder. On the RTX 3060 (2026-12-15) the real INT8 encoder and the real LoRA wrote a coherent caption for "a fox reading a newspaper on a park bench in autumn" (the text is in the PR body). The 4090 runs of 2026-12-10 wrote captions whose text was not checked.
+  `--magic-prompt <folder>` first expands the prompt into a JSON caption with Ideogram's LoRA on the Qwen3-VL-8B encoder. On the RTX 3060 (2026-12-15) the real INT8 encoder and the real LoRA wrote a coherent caption for "a fox reading a newspaper on a park bench in autumn". It follows the prompt and adds a second fox, a jogger and pumpkins that the prompt does not ask for. The 4090 runs of 2026-12-10 wrote captions whose text was not checked.
 - **Checkpoints.** The INT8 ConvRot file (the catalog's) and the bf16 file ran. The fp8, nf4 and split-attention layouts are tested on
   tiny files only.
 - **RTX 4090** (INT8, 12 steps, 2026-12-10): 14 to 16 s for a 1024x1024 image or a one-reference edit with the files in memory, 40 s at
