@@ -2,7 +2,7 @@
 `acemusic/backend/pytorch/lm_transformers.py` computes for it in F32 at loop depths 1, 2 and 3, for AceFlashLoopParityTests.
 
 Usage: python -I dump_ace_flash_lm_tiny.py <ACE-Music-V1-Flash checkout> <folder holding loguru.py, or - when loguru is installed> <output dir>
-Reference: github.com/ACE-Music/ACE-Music-V1-Flash @ 009c3c6b22ec88ce1309a5f461a0ed292bb120a1. CPU only.
+Reference: github.com/ACE-Music/ACE-Music-V1-Flash @ 009c3c6b22ec88ce1309a5f461a0ed292bb120a1 (Apache-2.0). CPU only.
 Every weight is random: nothing here comes from the released checkpoint. Output goes to tests/HartsyInference.LLM.Tests/Fixtures/AceFlash (committed).
 """
 import json
