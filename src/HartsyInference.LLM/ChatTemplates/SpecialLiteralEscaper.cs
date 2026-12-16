@@ -42,7 +42,9 @@ public static class SpecialLiteralEscaper
         return output.ToString();
     }
 
-    /// <summary>Encodes a rendered prompt: the tokenizer's special literals become their ids, and the text between them is restored and encoded ordinarily. Equal to <c>tokenizer.Encode(rendered, addSpecial: true)</c> whenever no content escaped anything.</summary>
+    /// <summary>Encodes a rendered prompt: the tokenizer's special literals become their ids, and the text between them is restored and encoded ordinarily. Equal to <c>tokenizer.Encode(rendered, addSpecial: true)</c> whenever no content escaped anything and the tokenizer has no
+    /// control-like tokens outside <see cref="ILlmTokenizer.SpecialLiterals"/> (DeepSeek's <c>special: false</c> User, Assistant,
+    /// fill-in-the-middle and tool markers match in user text and are not seen here).</summary>
     public static int[] EncodeRendered(string rendered, ILlmTokenizer tokenizer)
     {
         ArgumentNullException.ThrowIfNull(rendered);
