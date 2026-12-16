@@ -6,7 +6,7 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Audio.Models.CohereAsr;
 
 /// <summary>Cohere Transcribe's encoder: a three-stage convolutional subsampler (eight-fold in time and frequency), a stack of macaron Conformer
-/// layers, and a closing RMS norm. The layers are the shared <see cref="ConformerLayer"/> configured for RMS pre-norms, SwiGLU feed-forwards,
+/// layers, and a closing RMS norm. The layers are the shared <see cref="ConformerLayer"/> configured for RMS pre-norms, gated SiLU feed-forwards,
 /// per-head query and key norms and a folded batch norm after the depthwise convolution; this class only maps the checkpoint's keys onto them.
 ///
 /// <para>Matrices stay in the checkpoint's BF16 and are read in place from the mapped file, which keeps the 2B model's encoder near 4 GB;
@@ -65,8 +65,10 @@ public sealed class CohereAsrEncoder : IDisposable
         Intermediate = config.EncoderIntermediate,
         ConvKernel = config.ConvKernel,
         Norm = ConformerNormKind.RmsNorm,
-        FeedForward = ConformerFeedForwardKind.SwiGlu,
-        ConvNorm = ConformerConvNormKind.FoldedBatchNormSilu,
+        FeedForward = ConformerFeedForwardKind.Gated,
+        FeedForwardActivation = ConformerActivation.Silu,
+        ConvNorm = ConformerConvNormKind.FoldedBatchNorm,
+        ConvActivation = ConformerActivation.Silu,
         FeedForwardBias = true,
         AttentionInputBias = false,
         AttentionOutputBias = true,

@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Text;
 using HartsyInference.Audio.Dsp.Windowing;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
@@ -117,7 +118,7 @@ public sealed class CohereAsrModel : IDisposable
                 texts.Add(text);
             }
         }
-        return string.Join(JoinsWithoutSpace(language) ? string.Empty : " ", texts);
+        return TranscriptJoiner.Join(texts);
     }
 
     /// <summary>One window of audio: features, encoder, then greedy decoding until the end token or the generation cap. Returns the text.</summary>
@@ -163,18 +164,6 @@ public sealed class CohereAsrModel : IDisposable
             logits.Dispose();
         }
         return generated;
-    }
-
-    /// <summary>Chinese and Japanese are written without spaces, so chunk texts of those run together; with the language unknown, the
-    /// text's own script decides (see <see cref="JoinsWithoutSpace(string?)"/>).</summary>
-    private static bool JoinsWithoutSpace(string? language)
-    {
-        if (language is null)
-        {
-            return false;
-        }
-        string code = language.Trim().ToLowerInvariant();
-        return code.StartsWith("ja", StringComparison.Ordinal) || code.StartsWith("zh", StringComparison.Ordinal);
     }
 
     /// <summary>Keeps the weights resident on <paramref name="backend"/>; a card that cannot hold them streams them per use instead, with one warning.</summary>

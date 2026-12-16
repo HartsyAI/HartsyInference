@@ -29,6 +29,16 @@ public sealed class WordTimedTranscriptTests
     private static AudioRequest Request(bool words) => new() { Audio = new AudioClip { Data = [] }, WordTimestamps = words, Diarization = !words };
 
     [Fact]
+    public void Join_PhrasesFollowTheScriptAtTheJoin()
+    {
+        SttSegment Phrase(string text) => new() { Text = text, Start = 0, End = 1 };
+        Assert.Equal("今日は天気がいいですね", SttSegment.Join([Phrase("今日は天気が"), Phrase(" いいですね ")]));
+        Assert.Equal("สวัสดีครับยินดีที่ได้รู้จัก", SttSegment.Join([Phrase("สวัสดีครับ"), Phrase("ยินดีที่ได้รู้จัก")]));
+        Assert.Equal("안녕하세요 반갑습니다", SttSegment.Join([Phrase("안녕하세요"), Phrase("반갑습니다")]));
+        Assert.Equal("Hello world", SttSegment.Join([Phrase("Hello"), Phrase("world")]));
+    }
+
+    [Fact]
     public void Join_ConcatenatesWordsAsTheyAre_AndSpacesPhrases()
     {
         Assert.Equal("Hello, world", SttSegment.Join([Word(" Hello,", 0, 1), Word(" world", 1, 2)]));

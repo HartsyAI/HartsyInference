@@ -17,6 +17,7 @@ The feature extractor's dither is switched off (`--dither 0`, the default here) 
 """
 import argparse
 import json
+import importlib.machinery
 import os
 import sys
 import time
@@ -96,6 +97,9 @@ def install_torchaudio_shim():
     functional.forced_align = forced_align
     functional.merge_tokens = merge_tokens
     pkg.functional = functional
+    pkg.__spec__ = importlib.machinery.ModuleSpec("torchaudio", None)
+    functional.__spec__ = importlib.machinery.ModuleSpec("torchaudio.functional", None)
+    pkg.__version__ = "2.7.1"
     sys.modules["torchaudio"] = pkg
     sys.modules["torchaudio.functional"] = functional
     import transformers.utils as tu
@@ -132,6 +136,11 @@ def main():
     from transformers.models.cohere_asr_v2 import processing_cohere_asr_v2 as processing
     from transformers.models.cohere_asr_v2.configuration_cohere_asr_v2 import CohereAsrV2Config
 
+    # Glue: the installed transformers does not list cohere_asr_v2 in its auto mappings, so the encoder's config class is mapped to the
+    # official encoder class by hand (the upstream auto-registration does exactly this).
+    from transformers import AutoModel
+    from transformers.models.cohere_asr_v2.configuration_cohere_asr_v2 import CohereAsrV2EncoderConfig
+    AutoModel.register(CohereAsrV2EncoderConfig, modeling.CohereAsrV2Encoder, exist_ok=True)
     config = CohereAsrV2Config.from_pretrained(args.model)
     model = modeling.CohereAsrV2ForConditionalGeneration.from_pretrained(args.model, config=config, torch_dtype=torch.float32).eval()
     processor = processing.CohereAsrV2Processor.from_pretrained(args.model)
