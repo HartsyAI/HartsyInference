@@ -430,13 +430,6 @@ public static partial class EngineKnobs
             "ids and reads the table rows), so the stream stays there and the step graph captures the whole step. The exact mode " +
             "(numerics.sdpaNoTf32) keeps the host layer; =0 keeps it everywhere.");
 
-    /// <summary>Optional expert-offload admission mode: a missed expert admitted after this many misses, displacing the least recently used
-    /// resident; 0 keeps the default (decayed-frequency score admission and eviction).</summary>
-    public static readonly Knob<int> MoeAdmitAfterMisses =
-        Int("numerics.moeAdmitAfterMisses", 0, KnobScope.Construction, KnobDomain.Numerics,
-            "Expert offload admission mode, read when the offload is created: with K > 0 a missed routed expert is admitted into the full device cache once it has missed K times since its last admission (at most one per layer per step), and the least recently used resident is evicted; 0 (default) keeps the decayed-frequency score rule for both.",
-            static v => Math.Max(0, v));
-
     /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
     public static readonly Knob<bool> MoeFusedStreamMisses =
         Bool("numerics.moeFusedStreamMisses", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, the fused MoE decode stage uploads each expert the device cache does not hold for that call and runs it with the cached ones (the cache and its admissions are unchanged; such rows count as streamed); =0 computes those experts on the CPU instead. Applies only where the fused stage runs (numerics.moeFused and numerics.moeIndexed on).");
