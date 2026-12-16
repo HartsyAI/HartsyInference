@@ -14,8 +14,8 @@ public sealed partial class Qwen4Model
     /// <summary>Each full-attention layer's indexer parameters as backend tensors, by layer.</summary>
     private readonly Dictionary<int, Qwen4SelectionWeights> _selection = [];
 
-    /// <summary>The slow masked fallback of <see cref="SelectedAttention"/> was logged once.</summary>
-    private bool _maskFallbackLogged;
+    /// <summary>1 once the slow masked fallback of <see cref="SelectedAttention"/> was logged; both pipeline stages may set it.</summary>
+    private int _maskFallbackLogged;
 
     /// <summary>The reference attention route: a prefill of more than <see cref="DecodeAttentionRows"/> rows attends a compact copy of the cache
     /// with a host causal mask through the dense SDPA, and past the budget the sparse selection runs on the host (<see cref="Qwen4IndexerCache"/>,
@@ -100,9 +100,8 @@ public sealed partial class Qwen4Model
                 }
                 else
                 {
-                    if (!_maskFallbackLogged)
+                    if (Interlocked.Exchange(ref _maskFallbackLogged, 1) == 0)
                     {
-                        _maskFallbackLogged = true;
                         HartsyInference.Core.Logging.Logs.Warning($"[Qwen4] No attention row on {be.Device} reads the selection's page table (head dim {hd}, "
                             + $"pages of {G}); the selected attention runs as a dense call over a host mask of the whole cache, which is slow at long context.");
                     }

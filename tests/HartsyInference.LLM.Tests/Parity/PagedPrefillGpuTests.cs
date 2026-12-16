@@ -121,6 +121,16 @@ public sealed class PagedPrefillGpuTests(Xunit.Abstractions.ITestOutputHelper ou
         Assert.Equal("flash.prefill.lengths.paged", backend.PlanAttention(in call).RowId);
         Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(call with { KvPages = distinct with { DistinctPages = false } }).RowId);
         Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(call with { Lse = lse }).RowId);
+        // numerics.sdpaNoF16 turns F16 attention off everywhere, this row included.
+        KnobStore.Set(EngineKnobs.SdpaNoF16, true);
+        try
+        {
+            Assert.Equal("flash.decode.lengths.paged", backend.PlanAttention(in call).RowId);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.SdpaNoF16);
+        }
         using Tensor few = Filled(new TensorShape(8, 16, 1, 256), random);
         using Tensor fewOut = new(new TensorShape(8, 1, 16 * 256), DType.F32);
         using Tensor fewTable = new(new TensorShape(8, 4), DType.I32);
