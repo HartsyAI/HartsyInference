@@ -32,4 +32,7 @@
     <!-- The emitted forwarder the Qwen3-ASR precision tests use to round a Linear's input as a CUDA BF16 GEMM does. -->
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\TinyUniversalBrainCheckpoint.cs" Link="Shared\TinyUniversalBrainCheckpoint.cs" />
+  </ItemGroup>
 </Project>

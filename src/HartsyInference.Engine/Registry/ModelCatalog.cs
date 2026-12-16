@@ -3018,6 +3018,8 @@ public static class ModelCatalog
             Da3Catalog.Base(),
             Da3Catalog.MonoLarge(),
             Da3Catalog.MetricLarge(),
+            // Universal Brain: EEG encoder, research use, CC-BY-NC-4.0 non-commercial (licence and scope in UniversalBrainCatalog).
+            UniversalBrainCatalog.Base(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,

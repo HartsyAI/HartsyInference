@@ -2,6 +2,7 @@ using HartsyInference.Audio.Models.UniversalBrain;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Audio.Tests.UniversalBrain;
@@ -11,12 +12,9 @@ namespace HartsyInference.Audio.Tests.UniversalBrain;
 [Trait("Category", "Unit")]
 public sealed unsafe class UniversalBrainEncoderTests : IDisposable
 {
-    private static readonly UniversalBrainConfig Tiny = new()
-    {
-        Dim = 12, Heads = 2, Depth = 2, Registers = 2, CnnChannels = [8, 8, 8, 8], CnnGroups = 8,
-    };
+    private static readonly UniversalBrainConfig Tiny = TinyUniversalBrainCheckpoint.Config;
 
-    private readonly Dictionary<string, Tensor> _weights = TinyCheckpoint(Tiny);
+    private readonly Dictionary<string, Tensor> _weights = TinyUniversalBrainCheckpoint.Tensors(Tiny);
     private readonly IBackend _backend = new CpuBackend();
 
     public void Dispose()
@@ -193,57 +191,5 @@ public sealed unsafe class UniversalBrainEncoderTests : IDisposable
             values[i] = (float)((random.NextDouble() - 0.5) * 4);
         }
         return values;
-    }
-
-    private static Dictionary<string, Tensor> TinyCheckpoint(UniversalBrainConfig c)
-    {
-        Random random = new(11);
-        Dictionary<string, Tensor> w = [];
-        void Add(string key, double scale, double offset, params long[] shape)
-        {
-            Tensor t = new(new TensorShape(shape), DType.F32);
-            Span<float> span = new((void*)t.DataPointer, (int)t.ElementCount);
-            for (int i = 0; i < span.Length; i++)
-            {
-                span[i] = (float)(offset + ((random.NextDouble() - 0.5) * 2 * scale));
-            }
-            w[key] = t;
-        }
-
-        int dim = c.Dim, ffn = c.FeedForwardDim;
-        for (int i = 0; i < c.Depth; i++)
-        {
-            string p = $"encoder.layers.{i}";
-            Add($"{p}.attention_norm.weight", 0.1, 1, dim);
-            Add($"{p}.ffn_norm.weight", 0.1, 1, dim);
-            foreach (string name in new[] { "wq", "wk", "wv", "wo" })
-            {
-                Add($"{p}.attention.{name}.weight", 0.3, 0, dim, dim);
-            }
-            Add($"{p}.feed_forward.w1.weight", 0.2, 0, ffn, dim);
-            Add($"{p}.feed_forward.w3.weight", 0.2, 0, ffn, dim);
-            Add($"{p}.feed_forward.w2.weight", 0.2, 0, dim, ffn);
-        }
-        Add("encoder.norm.weight", 0.1, 1, dim);
-        Add("register_tokens", 0.5, 0, c.Registers, dim);
-        const string t = "tokenizers.eeg";
-        Add($"{t}.encoder_modality_embed", 0.1, 0, dim);
-        Add($"{t}.encoder_pos_embeds.space.frequencies", 4, 5, (dim + 5) / 6);
-        Add($"{t}.encoder_pos_embeds.space.unknown", 0.5, 0, dim);
-        Add($"{t}.encoder_pos_embeds.time.omega", 3, 3, dim / 2);
-        int width = 1, length = c.PatchSamples;
-        for (int i = 0; i < c.CnnChannels.Count; i++)
-        {
-            int channels = c.CnnChannels[i];
-            Add($"{t}.input_proj.module.layers.{3 * i}.weight", 0.3, 0, channels, width, c.CnnKernels[i]);
-            Add($"{t}.input_proj.module.layers.{3 * i}.bias", 0.1, 0, channels);
-            Add($"{t}.input_proj.module.layers.{(3 * i) + 1}.weight", 0.1, 1, channels);
-            Add($"{t}.input_proj.module.layers.{(3 * i) + 1}.bias", 0.1, 0, channels);
-            length = ((length + (2 * c.CnnPaddings[i]) - c.CnnKernels[i]) / c.CnnStrides[i]) + 1;
-            width = channels;
-        }
-        Add($"{t}.input_proj.module.proj.weight", 0.2, 0, dim, width * length);
-        Add($"{t}.input_proj.module.proj.bias", 0.1, 0, dim);
-        return w;
     }
 }
