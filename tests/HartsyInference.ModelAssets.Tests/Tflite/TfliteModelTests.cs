@@ -1,3 +1,4 @@
+using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Tflite;
 using Xunit;
 
@@ -88,6 +89,31 @@ public sealed class TfliteModelTests
         Assert.Throws<InvalidDataException>(() => model.GetConstantBytes(main.Tensors[6]));
         Assert.Throws<InvalidDataException>(() => model.GetConstantBytes(main.Tensors[0]));
         Assert.Throws<InvalidOperationException>(() => model.GetConstant<double>(main.Tensors[1]));
+    }
+
+    [Fact]
+    public void ConstantTensor_BorrowsTheMappedBytesWithTheFileShape()
+    {
+        using TfliteModel model = TfliteModel.Parse(TinyTfliteModel.Build());
+        TfliteTensor big = model.Subgraphs[0].Tensors[2];
+
+        using Tensor view = model.GetConstantTensor(big);
+        Assert.Equal(DType.F32, view.DType);
+        Assert.Equal(new TensorShape(2, 3), view.Shape);
+        Assert.Equal(TinyTfliteModel.OffsetValues, view.AsSpan<float>().ToArray());
+        Assert.True(view.AsSpan<byte>() == model.GetConstantBytes(big));
+    }
+
+    [Fact]
+    public void StructureFingerprint_IsStableAndPinsConstantShapes()
+    {
+        using TfliteModel model = TfliteModel.Parse(TinyTfliteModel.Build());
+        using TfliteModel again = TfliteModel.Parse(TinyTfliteModel.Build());
+        using TfliteModel transposed = TfliteModel.Parse(TinyTfliteModel.Build(transposedConstant: true));
+
+        Assert.Equal(64, model.ComputeStructureFingerprint().Length);
+        Assert.Equal(model.ComputeStructureFingerprint(), again.ComputeStructureFingerprint());
+        Assert.NotEqual(model.ComputeStructureFingerprint(), transposed.ComputeStructureFingerprint());
     }
 
     [Fact]

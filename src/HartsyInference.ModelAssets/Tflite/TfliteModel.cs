@@ -1,4 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ModelAssets.Tflite;
 
@@ -165,6 +168,63 @@ public sealed unsafe class TfliteModel : IDisposable
                 $"Tensor {tensor} has {bits}-bit elements; {typeof(T).Name} has {sizeof(T) * 8}.");
         }
         return MemoryMarshal.Cast<byte, T>(bytes);
+    }
+
+    /// <summary>Returns a constant as an engine tensor that borrows the mapped bytes, with the file's shape (a scalar
+    /// as shape <c>[1]</c>); the tensor keeps the model's storage alive and must not be written.</summary>
+    /// <exception cref="NotSupportedException">The element type has no engine dtype.</exception>
+    public Tensor GetConstantTensor(TfliteTensor tensor)
+    {
+        ReadOnlySpan<byte> bytes = GetConstantBytes(tensor);
+        DType dtype = tensor.Type switch
+        {
+            TfliteTensorType.Float32 => DType.F32,
+            TfliteTensorType.Float16 => DType.F16,
+            TfliteTensorType.BFloat16 => DType.BF16,
+            TfliteTensorType.Int32 => DType.I32,
+            TfliteTensorType.Int64 => DType.I64,
+            TfliteTensorType.Int16 => DType.I16,
+            TfliteTensorType.Int8 => DType.I8,
+            TfliteTensorType.UInt8 => DType.U8,
+            _ => throw new NotSupportedException($"Tensor {tensor} has type {tensor.Type}, which has no engine dtype.")
+        };
+        long[] dims = tensor.Shape.Count == 0 ? [1] : [.. tensor.Shape.Select(d => (long)d)];
+        fixed (byte* pointer = bytes)
+        {
+            Tensor view = new(pointer, new TensorShape(dims), dtype);
+            view.SetKeepAlive(this);
+            return view;
+        }
+    }
+
+    /// <summary>A sha256 digest of the graph structure: every subgraph's operator codes in order, with the type and
+    /// shape of each constant input. Constant values and tensor names are left out, so the digest pins the layout a
+    /// loader maps weights from by position, and a re-exported file with another layout fails fast.</summary>
+    public string ComputeStructureFingerprint()
+    {
+        StringBuilder text = new();
+        foreach (TfliteSubgraph subgraph in Subgraphs)
+        {
+            text.Append('#').Append(subgraph.Index).Append('\n');
+            foreach (TfliteOperator op in subgraph.Operators)
+            {
+                text.Append((int)op.BuiltinCode);
+                foreach (int input in op.Inputs)
+                {
+                    TfliteTensor? constant = input >= 0 && HasConstantData(subgraph.Tensors[input])
+                        ? subgraph.Tensors[input] : null;
+                    text.Append('|');
+                    if (constant is null)
+                    {
+                        text.Append('-');
+                        continue;
+                    }
+                    text.Append((int)constant.Type).Append(':').Append(string.Join(',', constant.Shape));
+                }
+                text.Append('\n');
+            }
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))).ToLowerInvariant();
     }
 
     /// <summary>Releases the mapping; views returned earlier must not be used afterwards.</summary>

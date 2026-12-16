@@ -9,12 +9,14 @@ internal static class TinyTfliteModel
     public static readonly float[] InlineValues = [1f, -2f, 3.5f, 4f];
     public static readonly float[] OffsetValues = [10f, 20f, 30f, 40f, 50f, 60f];
 
-    /// <summary>Returns the file bytes; the offset buffer's data follows the flatbuffer at a 16-byte boundary.</summary>
-    public static byte[] Build()
+    /// <summary>Returns the file bytes; the offset buffer's data follows the flatbuffer at a 16-byte boundary.
+    /// <paramref name="transposedConstant"/> stores the inline constant as <c>[4, 1]</c> instead of <c>[1, 4]</c>, the
+    /// same bytes in another layout.</summary>
+    public static byte[] Build(bool transposedConstant = false)
     {
-        byte[] probe = TinyFlatBufferWriter.Write(Root(0), "TFL3");
+        byte[] probe = TinyFlatBufferWriter.Write(Root(0, transposedConstant), "TFL3");
         int dataOffset = (probe.Length + 15) / 16 * 16;
-        byte[] flatBuffer = TinyFlatBufferWriter.Write(Root((ulong)dataOffset), "TFL3");
+        byte[] flatBuffer = TinyFlatBufferWriter.Write(Root((ulong)dataOffset, transposedConstant), "TFL3");
         if (flatBuffer.Length != probe.Length)
         {
             throw new InvalidOperationException("The offset value changed the flatbuffer layout.");
@@ -26,7 +28,7 @@ internal static class TinyTfliteModel
         return file;
     }
 
-    private static FbTable Root(ulong dataOffset)
+    private static FbTable Root(ulong dataOffset, bool transposedConstant)
     {
         FbTable[] codes =
         [
@@ -46,7 +48,7 @@ internal static class TinyTfliteModel
         FbTable main = new(
             (0, new FbTables(
                 Tensor("x", 0, [1, 4], 3),
-                Tensor("w", 0, [1, 4], 1),
+                Tensor("w", 0, transposedConstant ? [4, 1] : [1, 4], 1),
                 Tensor("big", 0, [2, 3], 2),
                 Tensor("y", 0, [1, 4], 0),
                 new FbTable((1, FbScalar.U8(2)), (2, FbScalar.U32(0)), (3, new FbString("count")),
