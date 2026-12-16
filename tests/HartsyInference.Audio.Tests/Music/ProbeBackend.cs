@@ -12,7 +12,8 @@ namespace HartsyInference.Audio.Tests.Music;
 /// allocation, and counts the memory-pool trims and activation frees a decode asks for. Built on <see cref="ForwardingBackend"/>.</summary>
 public sealed class ProbeBackend : IDisposable
 {
-    private readonly CpuBackend _cpu = new();
+    private readonly CpuBackend? _cpu;
+    private readonly IBackend _inner;
 
     /// <summary>The backend to hand to the code under test.</summary>
     public IBackend Backend { get; }
@@ -41,19 +42,28 @@ public sealed class ProbeBackend : IDisposable
     /// <summary>How many times the activations were freed.</summary>
     public int ActivationFrees { get; private set; }
 
-    private ProbeBackend()
+    /// <summary>True to pass <c>TrimMemoryPool</c> and <c>FreeActivations</c> on to the inner backend after counting them, as a real device needs.</summary>
+    public bool ForwardMemoryCalls { get; set; }
+
+    private ProbeBackend(IBackend? inner)
     {
+        _cpu = inner is null ? new CpuBackend() : null;
+        _inner = inner ?? _cpu!;
         IBackend proxy = DispatchProxy.Create<IBackend, Hooks>();
         ((Hooks)(object)proxy).Owner = this;
         HashSet<string> names = new(StringComparer.Ordinal) { "Conv1d", "ConvTranspose1d", "Snake", "Add", "TrimMemoryPool", "FreeActivations" };
-        Backend = ForwardingBackend.Create(_cpu, intercept: proxy, intercepted: names);
+        Backend = ForwardingBackend.Create(_inner, intercept: proxy, intercepted: names);
     }
 
     /// <summary>A probe over a fresh CPU backend.</summary>
-    public static ProbeBackend Create() => new();
+    public static ProbeBackend Create() => new(null);
+
+    /// <summary>A probe over <paramref name="inner"/>, which the caller owns; the memory-pool trims and activation frees reach it when
+    /// <see cref="ForwardMemoryCalls"/> is set.</summary>
+    public static ProbeBackend Over(IBackend inner) => new(inner);
 
     /// <inheritdoc/>
-    public void Dispose() => _cpu.Dispose();
+    public void Dispose() => _cpu?.Dispose();
 
     /// <summary>The proxy class <see cref="ForwardingBackend"/> sends the intercepted members to; public because <see cref="DispatchProxy"/> needs one.</summary>
     public class Hooks : DispatchProxy
@@ -67,11 +77,13 @@ public sealed class ProbeBackend : IDisposable
             if (name == "TrimMemoryPool")
             {
                 Owner.Trims++;
+                if (Owner.ForwardMemoryCalls) Owner._inner.TrimMemoryPool();
                 return null;
             }
             if (name == "FreeActivations")
             {
                 Owner.ActivationFrees++;
+                if (Owner.ForwardMemoryCalls) Owner._inner.FreeActivations();
                 return null;
             }
             if (args![0] is Tensor output)
@@ -86,7 +98,7 @@ public sealed class ProbeBackend : IDisposable
             }
             try
             {
-                return targetMethod.Invoke(Owner._cpu, args);
+                return targetMethod.Invoke(Owner._inner, args);
             }
             catch (TargetInvocationException ex) when (ex.InnerException is not null)
             {
