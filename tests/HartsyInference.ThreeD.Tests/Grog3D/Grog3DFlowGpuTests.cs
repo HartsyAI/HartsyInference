@@ -21,6 +21,7 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
     private const double VulkanBound = 3e-6;
     private const double CudaBound = 7e-4;
     private double _bound;
+    private bool _exact;
 
     [Fact]
     public void OnCuda_EveryStageMatchesUpstream()
@@ -32,6 +33,22 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
         }
 
         using CudaBackend backend = new(0, PtxDir());
+        RunAll(backend);
+    }
+
+    /// <summary>The same on CUDA inside <see cref="ExactGemmScope"/> (plain F32 matrix multiplies and attention, no TF32): shows whether the CUDA numbers above come from TF32.</summary>
+    [Fact]
+    public void OnCuda_UnderExactGemm_EveryStageMatchesUpstream()
+    {
+        if (!CudaContext.IsAvailable())
+        {
+            output.WriteLine("SKIPPED: CUDA unavailable");
+            return;
+        }
+
+        using CudaBackend backend = new(0, PtxDir());
+        using ExactGemmScope exact = new(backend);
+        _exact = true;
         RunAll(backend);
     }
 
@@ -58,7 +75,7 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
     private void RunAll(IBackend backend)
     {
         _bound = backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
-        output.WriteLine($"backend {backend.GetType().Name}, build {(IsDebug ? "Debug" : "Release")}");
+        output.WriteLine($"backend {backend.GetType().Name}{(_exact ? " (exact GEMM)" : "")}, build {(IsDebug ? "Debug" : "Release")}");
         List<string> failures = [];
         Structure(backend, failures);
         Geometry(backend, failures);

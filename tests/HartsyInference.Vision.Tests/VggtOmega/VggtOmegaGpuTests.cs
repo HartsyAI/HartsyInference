@@ -23,6 +23,7 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
     private const double VulkanBound = 8e-6;
     private const double CudaBound = 2e-3;
     private double _bound;
+    private bool _exact;
 
     private static readonly VggtOmegaConfig Tiny = new()
     {
@@ -40,6 +41,22 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
         }
 
         using CudaBackend backend = new(0, HartsyInference.LLM.Tests.CudaPtxDirectory.Resolve());
+        Run(backend);
+    }
+
+    /// <summary>The same on CUDA inside <see cref="ExactGemmScope"/> (plain F32 matrix multiplies and attention, no TF32): shows whether the CUDA numbers above come from TF32.</summary>
+    [Fact]
+    public void OnCuda_UnderExactGemm_EveryOutputMatchesUpstream()
+    {
+        if (!CudaContext.IsAvailable())
+        {
+            output.WriteLine("SKIPPED: CUDA unavailable");
+            return;
+        }
+
+        using CudaBackend backend = new(0, HartsyInference.LLM.Tests.CudaPtxDirectory.Resolve());
+        using ExactGemmScope exact = new(backend);
+        _exact = true;
         Run(backend);
     }
 
@@ -66,7 +83,7 @@ public sealed class VggtOmegaGpuTests(ITestOutputHelper output)
     private void Run(IBackend backend)
     {
         _bound = backend.GetType().Name.Contains("Cuda", StringComparison.Ordinal) ? CudaBound : VulkanBound;
-        output.WriteLine($"backend {backend.GetType().Name}, build {(IsDebug ? "Debug" : "Release")}");
+        output.WriteLine($"backend {backend.GetType().Name}{(_exact ? " (exact GEMM)" : "")}, build {(IsDebug ? "Debug" : "Release")}");
         using SafeTensorsLoader loader = new();
         loader.Load(Path.Combine(AppContext.BaseDirectory, Fixture));
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
