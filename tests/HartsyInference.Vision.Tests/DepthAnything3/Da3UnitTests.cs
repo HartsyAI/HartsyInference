@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Vision.DepthAnything;
 using HartsyInference.Vision.DepthAnything3;
 
 namespace HartsyInference.Vision.Tests.DepthAnything3;
@@ -136,7 +137,7 @@ public sealed class Da3UnitTests
     [Fact]
     public void PositionEmbedding_IsScaledByOneTenth_AndSplitsHorizontalThenVertical()
     {
-        float[] embedding = Da3DualHead.PositionEmbedding(8, 4, 3, 40, 30);
+        float[] embedding = UvPositionEmbedding.Build(8, 4, 3, 40, 30);
         Assert.Equal(8 * 3 * 4, embedding.Length);
         // Channel 0 is sin(u·ω₀) with ω₀ = 1: u is the horizontal coordinate, so it grows along x and is constant down a column.
         Assert.Equal(embedding[0 * 12 + 0 * 4 + 1], embedding[0 * 12 + 2 * 4 + 1]);

@@ -16,16 +16,14 @@ public sealed record Da3HeadOutput(int Views, int Height, int Width, float[] Dep
 /// confidence <c>exp + 1</c> of channel 6. Only the last of the ray branch's four pyramid levels is used, as upstream does.</summary>
 internal sealed class Da3DualHead
 {
-    private const float PositionRatio = 0.1f;
     private const float NormEps = 1e-5f;   // torch's LayerNorm default
-    private const int MaxCachedPositions = 16;
 
     private readonly int _features;
     private readonly DptHead _main;
     private readonly DptHead.FusionBlock[] _aux = [new(), new(), new(), new()];
     private readonly Tensor?[] _auxConv1W = new Tensor?[5], _auxConv1B = new Tensor?[5];
     private Tensor? _normW, _normB, _auxConv2W, _auxConv2B, _auxLnW, _auxLnB, _auxOutW, _auxOutB;
-    private readonly Dictionary<(int, int, int, int, int), float[]> _positions = [];
+    private readonly UvPositionEmbedding _position = new();
 
     public Da3DualHead(Da3Preset preset)
     {
@@ -77,13 +75,13 @@ internal sealed class Da3DualHead
                 normed[i] = new Tensor(patchFeatures[i].Shape, DType.F32);
                 backend.LayerNorm(normed[i], patchFeatures[i], _normW!, _normB!, NormEps);
             }
-            Tensor[] layers = _main.Reassemble(backend, normed, gridH, gridW, x => AddPosition(backend, x, imageHeight, imageWidth), tap);
+            Tensor[] layers = _main.Reassemble(backend, normed, gridH, gridW, x => _position.Add(backend, x, imageHeight, imageWidth), tap);
             Tensor[] rn = _main.Unify(backend, layers, tap);
 
             // Both chains read the same four features; the depth chain takes them over.
             Tensor aux = DptHead.Fuse(backend, rn, _aux, _features, tap, "_aux", ownsRn: false);
             Tensor path = DptHead.Fuse(backend, rn, _main.Refinenets, _features, tap);
-            using Tensor logits = _main.OutputConvs(backend, path, gridH * 14, gridW * 14, up => AddPosition(backend, up, imageHeight, imageWidth));
+            using Tensor logits = _main.OutputConvs(backend, path, gridH * 14, gridW * 14, up => _position.Add(backend, up, imageHeight, imageWidth));
             tap?.Invoke("depth_logits", logits);
             using Tensor rayLogits = RayBranch(backend, aux, imageHeight, imageWidth, tap);
             tap?.Invoke("ray_logits", rayLogits);
@@ -108,7 +106,7 @@ internal sealed class Da3DualHead
             x = next;
         }
         tap?.Invoke("aux_out1", x);
-        AddPosition(backend, x, imageHeight, imageWidth);
+        _position.Add(backend, x, imageHeight, imageWidth);
 
         int views = (int)x.Shape[0], height = (int)x.Shape[2], width = (int)x.Shape[3], hidden = (int)_auxConv2W!.Shape[0];
         Tensor conv = new(new TensorShape(views, hidden, height, width), DType.F32);
@@ -159,61 +157,5 @@ internal sealed class Da3DualHead
             }
         }
         return new Da3HeadOutput(views, height, width, depth, confidence, rayHeight, rayWidth, ray, rayConfidence);
-    }
-
-    // x [views, C, h, w] += 0.1 · the UV sine-cosine embedding of its grid, for an image of the given size (upstream _add_pos_embed). In place.
-    private void AddPosition(IBackend backend, Tensor x, int imageHeight, int imageWidth)
-    {
-        int views = (int)x.Shape[0], channels = (int)x.Shape[1], height = (int)x.Shape[2], width = (int)x.Shape[3];
-        (int, int, int, int, int) key = (channels, height, width, imageHeight, imageWidth);
-        if (!_positions.TryGetValue(key, out float[]? embedding))
-        {
-            if (_positions.Count >= MaxCachedPositions) _positions.Clear();   // a run uses a handful of shapes; a long-lived service must not keep every size it saw
-            _positions[key] = embedding = PositionEmbedding(channels, width, height, imageWidth, imageHeight);
-        }
-        using Tensor table = new(x.Shape, DType.F32);
-        Span<float> dst = table.AsSpan<float>();
-        for (int v = 0; v < views; v++) embedding.CopyTo(dst.Slice(v * embedding.Length, embedding.Length));
-        backend.Add(x, x, table);
-    }
-
-    /// <summary>The UV position embedding <c>[channels, height, width]</c>, already scaled by 0.1 (upstream <c>create_uv_grid</c> and <c>position_grid_to_embed</c>, omega₀ = 100):
-    /// the grid spans the image's aspect ratio normalised by its diagonal; the first half of the channels embed the horizontal coordinate, the second half the vertical, each
-    /// as <c>[sin | cos]</c> of coordinate / 100^(k / (channels/4)).</summary>
-    internal static float[] PositionEmbedding(int channels, int width, int height, int imageWidth, int imageHeight)
-    {
-        if (channels % 4 != 0) throw new ArgumentException($"The position embedding needs a multiple of 4 channels; got {channels}.", nameof(channels));
-        double aspect = (double)imageWidth / imageHeight, diagonal = Math.Sqrt(aspect * aspect + 1.0);
-        double spanX = aspect / diagonal, spanY = 1.0 / diagonal;
-        double[] xs = Linspace(-spanX * (width - 1) / width, spanX * (width - 1) / width, width);
-        double[] ys = Linspace(-spanY * (height - 1) / height, spanY * (height - 1) / height, height);
-
-        int half = channels / 2, quarter = channels / 4;
-        float[] frequency = new float[quarter];
-        for (int k = 0; k < quarter; k++) frequency[k] = 1f / MathF.Pow(100f, k / (float)quarter);
-        float[] embedding = new float[channels * height * width];
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                for (int k = 0; k < quarter; k++)
-                {
-                    float u = (float)xs[x] * frequency[k], v = (float)ys[y] * frequency[k];
-                    long at = (long)y * width + x, plane = (long)height * width;
-                    embedding[k * plane + at] = MathF.Sin(u) * PositionRatio;
-                    embedding[(quarter + k) * plane + at] = MathF.Cos(u) * PositionRatio;
-                    embedding[(half + k) * plane + at] = MathF.Sin(v) * PositionRatio;
-                    embedding[(half + quarter + k) * plane + at] = MathF.Cos(v) * PositionRatio;
-                }
-            }
-        }
-        return embedding;
-    }
-
-    private static double[] Linspace(double start, double end, int count)
-    {
-        double[] values = new double[count];
-        for (int i = 0; i < count; i++) values[i] = count == 1 ? start : start + (end - start) * i / (count - 1);
-        return values;
     }
 }
