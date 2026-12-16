@@ -232,43 +232,162 @@ public static class WavFile
 
     /// <summary>Writes a fixed 44-byte-header mono 16-bit PCM WAV to <paramref name="stream"/>, rounding and clamping each sample from [-1, 1] to <see cref="short"/> range.</summary>
     public static void WriteMono16(Stream stream, ReadOnlySpan<float> samples, int sampleRate)
+        => Write(stream, samples, sampleRate, WavSampleFormat.Pcm16);
+
+    /// <summary>Writes a mono WAV in <paramref name="format"/>.</summary>
+    public static void Write(Stream stream, ReadOnlySpan<float> samples, int sampleRate, WavSampleFormat format)
     {
-        int dataBytes = samples.Length * 2;
-        Span<byte> hdr = stackalloc byte[44];
-        // RIFF
-        hdr[0] = (byte)'R'; hdr[1] = (byte)'I'; hdr[2] = (byte)'F'; hdr[3] = (byte)'F';
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[4..], (uint)(36 + dataBytes));
-        hdr[8] = (byte)'W'; hdr[9] = (byte)'A'; hdr[10] = (byte)'V'; hdr[11] = (byte)'E';
-        // fmt
-        hdr[12] = (byte)'f'; hdr[13] = (byte)'m'; hdr[14] = (byte)'t'; hdr[15] = (byte)' ';
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[16..], 16);
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr[20..], 1);              // PCM
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr[22..], 1);              // channels
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[24..], (uint)sampleRate);
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[28..], (uint)(sampleRate * 2)); // byte rate
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr[32..], 2);              // block align
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr[34..], 16);             // bits
-        // data
-        hdr[36] = (byte)'d'; hdr[37] = (byte)'a'; hdr[38] = (byte)'t'; hdr[39] = (byte)'a';
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[40..], (uint)dataBytes);
+        ArgumentNullException.ThrowIfNull(stream);
+        WriteHeader(stream, 1, samples.Length, sampleRate, format);
+        byte[] buffer = new byte[BufferFrames * BytesPerSample(format)];
+        WriteSamples(stream, samples, format, buffer);
+        WritePad(stream, samples.Length, format);
+    }
 
-        stream.Write(hdr);
-
-        byte[] buf = new byte[Math.Min(dataBytes, 1 << 16) & ~1];
-        int i = 0;
-        while (i < samples.Length)
+    /// <summary>Writes the channels as one interleaved WAV in <paramref name="format"/>. The shortest channel sets the frame count.</summary>
+    public static void Write(Stream stream, IReadOnlyList<float[]> channels, int sampleRate, WavSampleFormat format)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(channels);
+        if (channels.Count == 0)
         {
-            int n = Math.Min(samples.Length - i, buf.Length / 2);
+            throw new ArgumentException("A WAV needs at least one channel.", nameof(channels));
+        }
+        int frames = int.MaxValue;
+        foreach (float[] channel in channels)
+        {
+            frames = Math.Min(frames, channel.Length);
+        }
+        WriteHeader(stream, channels.Count, frames, sampleRate, format);
+        float[] block = new float[Math.Min(frames, BufferFrames) * channels.Count];
+        byte[] buffer = new byte[block.Length * BytesPerSample(format)];
+        for (int start = 0; start < frames; start += BufferFrames)
+        {
+            int count = Math.Min(BufferFrames, frames - start);
+            for (int c = 0; c < channels.Count; c++)
+            {
+                float[] channel = channels[c];
+                for (int i = 0; i < count; i++)
+                {
+                    block[i * channels.Count + c] = channel[start + i];
+                }
+            }
+            WriteSamples(stream, block.AsSpan(0, count * channels.Count), format, buffer);
+        }
+        WritePad(stream, (long)frames * channels.Count, format);
+    }
+
+    /// <summary>Encodes the channels as a WAV in <paramref name="format"/> and returns the bytes.</summary>
+    public static byte[] Encode(IReadOnlyList<float[]> channels, int sampleRate, WavSampleFormat format)
+    {
+        using MemoryStream stream = new MemoryStream();
+        Write(stream, channels, sampleRate, format);
+        return stream.ToArray();
+    }
+
+    /// <summary>The size of the file <see cref="Write(Stream, ReadOnlySpan{float}, int, WavSampleFormat)"/> produces for this much audio.</summary>
+    /// <exception cref="ArgumentException">The file would pass the 4 GB limit of a RIFF container.</exception>
+    public static long FileBytes(long frames, int channels, WavSampleFormat format)
+    {
+        long data = frames * channels * BytesPerSample(format);
+        long total = HeaderBytes(format) + data + (data & 1);
+        if (frames < 0 || channels < 1 || total - 8 > uint.MaxValue)
+        {
+            throw new ArgumentException(
+                $"{frames} frames of {channels} channel(s) as {format} do not fit in a WAV: the RIFF container is limited to 4 GB.");
+        }
+        return total;
+    }
+
+    /// <summary>A RIFF chunk with an odd size is followed by one pad byte that the chunk size does not count.</summary>
+    private static void WritePad(Stream stream, long samples, WavSampleFormat format)
+    {
+        if (((samples * BytesPerSample(format)) & 1) == 1)
+        {
+            stream.WriteByte(0);
+        }
+    }
+
+    private const int BufferFrames = 1 << 14;
+
+    private static int BytesPerSample(WavSampleFormat format) => format switch
+    {
+        WavSampleFormat.Pcm16 => 2,
+        WavSampleFormat.Pcm24 => 3,
+        WavSampleFormat.Float32 => 4,
+        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unknown WAV sample format."),
+    };
+
+    /// <summary>44 bytes for PCM; float adds the two bytes of fmt extension and the fact chunk the spec requires for non-PCM.</summary>
+    private static int HeaderBytes(WavSampleFormat format) => format == WavSampleFormat.Float32 ? 58 : 44;
+
+    private static void WriteHeader(Stream stream, int channels, int frames, int sampleRate, WavSampleFormat format)
+    {
+        long fileBytes = FileBytes(frames, channels, format);
+        bool isFloat = format == WavSampleFormat.Float32;
+        int bytesPerSample = BytesPerSample(format);
+        int dataBytes = frames * channels * bytesPerSample;
+        Span<byte> hdr = stackalloc byte[58];
+        hdr = hdr[..HeaderBytes(format)];
+        "RIFF"u8.CopyTo(hdr);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[4..], (uint)(fileBytes - 8));
+        "WAVE"u8.CopyTo(hdr[8..]);
+        "fmt "u8.CopyTo(hdr[12..]);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[16..], isFloat ? 18u : 16u);
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr[20..], isFloat ? (ushort)FormatTag.IeeeFloat : (ushort)FormatTag.Pcm);
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr[22..], (ushort)channels);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[24..], (uint)sampleRate);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[28..], (uint)(sampleRate * channels * bytesPerSample));
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr[32..], (ushort)(channels * bytesPerSample));
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr[34..], (ushort)(bytesPerSample * 8));
+        int at = 36;
+        if (isFloat)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr[36..], 0);   // cbSize
+            "fact"u8.CopyTo(hdr[38..]);
+            BinaryPrimitives.WriteUInt32LittleEndian(hdr[42..], 4);
+            BinaryPrimitives.WriteUInt32LittleEndian(hdr[46..], (uint)frames);
+            at = 50;
+        }
+        "data"u8.CopyTo(hdr[at..]);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[(at + 4)..], (uint)dataBytes);
+        stream.Write(hdr);
+    }
+
+    /// <summary>Converts interleaved samples and writes them. A NaN is written as silence in the PCM formats.</summary>
+    private static void WriteSamples(Stream stream, ReadOnlySpan<float> samples, WavSampleFormat format, byte[] buffer)
+    {
+        int width = BytesPerSample(format);
+        int perPass = buffer.Length / width;
+        for (int i = 0; i < samples.Length; i += perPass)
+        {
+            int n = Math.Min(perPass, samples.Length - i);
+            Span<byte> bytes = buffer;
             for (int k = 0; k < n; k++)
             {
                 float v = samples[i + k];
-                int s = (int)Math.Clamp(MathF.Round(v * 32767f), -32768f, 32767f);
-                BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(k * 2), (short)s);
+                switch (format)
+                {
+                    case WavSampleFormat.Pcm16:
+                        BinaryPrimitives.WriteInt16LittleEndian(bytes[(k * 2)..], (short)ToPcm(v, 32767f, 32768f));
+                        break;
+                    case WavSampleFormat.Pcm24:
+                        int s24 = ToPcm(v, 8388607f, 8388608f);
+                        bytes[k * 3] = (byte)s24;
+                        bytes[(k * 3) + 1] = (byte)(s24 >> 8);
+                        bytes[(k * 3) + 2] = (byte)(s24 >> 16);
+                        break;
+                    default:
+                        BinaryPrimitives.WriteSingleLittleEndian(bytes[(k * 4)..], v);
+                        break;
+                }
             }
-            stream.Write(buf, 0, n * 2);
-            i += n;
+            stream.Write(buffer, 0, n * width);
         }
     }
+
+    private static int ToPcm(float v, float scale, float negativeLimit)
+        => float.IsNaN(v) ? 0 : (int)Math.Clamp(MathF.Round(v * scale), -negativeLimit, scale);
 
     private static void ReadExact(Stream s, Span<byte> dst)
     {
