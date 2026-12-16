@@ -79,6 +79,14 @@ public static class RequestExtras
     /// <summary>Pixel budget of each reference's copy for the text encoder's vision tower (scaled down only).</summary>
     public const string ReferenceVisionPixels = "reference.vision_pixels";
 
+    /// <summary>The folder of a prompt upsampler to rewrite the prompt with first, or <c>default</c> for the family's own under the models
+    /// root. Absent sends the prompt as typed. FLUX.3 only (see <see cref="Flux3PromptUpsampler"/>).</summary>
+    public const string PromptUpsampler = "prompt.upsampler";
+
+    /// <summary>The precision the upsampler's projections load at: <c>native</c>, <c>q8_0</c>, <c>q6_k</c>, <c>q5_k</c> or <c>q4_k</c>. Absent
+    /// picks the widest that fits.</summary>
+    public const string PromptUpsamplerPrecision = "prompt.upsampler_precision";
+
     /// <summary>The edit layout a reference-trained adapter expects: <c>ostris</c> (default, ai-toolkit's edit LoRAs, kv cache
     /// or joint) or <c>colorize</c> (one page between the image and the text, <c>sorryhyun/moss-image-colorize</c>).</summary>
     public const string ReferenceLayout = "reference.layout";

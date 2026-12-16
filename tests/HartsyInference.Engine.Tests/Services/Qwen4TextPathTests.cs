@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
@@ -13,6 +14,7 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.Engine.Tests.Qwen4;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Ssm;
@@ -726,6 +728,63 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True((await engine.Text.GenerateAsync(spec, second)).CachedPromptTokens > 0);
     }
 
+    /// <summary>An ordinary request plans the load exactly as before the reply allowance existed (prompt, reply limit and the floor), for every
+    /// prompt size and every common reply limit; only a reply limit past the allowance is cut, so it cannot size the whole load.</summary>
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(6_000)]
+    [InlineData(30_000)]
+    public void PlannedContext_OrdinaryRequests_MatchThePlanBeforeTheAllowance(int promptTokens)
+    {
+        KnobStore.Set(EngineKnobs.TextContextTokens, 0);
+        try
+        {
+            TextMessage[] prompt = [new TextMessage { Role = TextRole.User, Content = new string('a', promptTokens * 3) }];
+            foreach (int maxTokens in new[] { 256, 4096, 32_768 })
+            {
+                TextRequest request = new() { Messages = prompt, MaxTokens = maxTokens };
+                Assert.Equal(PlanBeforeAllowance(request), TextService.PlannedContextTokens(request));
+            }
+            TextRequest extreme = new() { Messages = prompt, MaxTokens = 1_000_000 };
+            Assert.True(TextService.PlannedContextTokens(extreme) < PlanBeforeAllowance(extreme), "an extreme reply limit still sizes the load");
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextContextTokens);
+        }
+
+        // The planned context as main computed it (prompt at three characters a token, 64 tokens of template, the whole reply limit, the floor).
+        static int PlanBeforeAllowance(TextRequest r)
+        {
+            long chars = r.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
+            return (int)Math.Clamp(chars / 3 + 64 + Math.Max(0, r.MaxTokens), TextPlacementPlanner.MinContextTokens, 1 << 20);
+        }
+    }
+
+    /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default (<see cref="ReplyBudget"/> cuts one past the
+    /// context instead; its tests cover the cut).</summary>
+    [Qwen4TinyFact]
+    public async Task MaxTokens_BelowOne_IsRefusedByName()
+    {
+        string path = WriteTokenizedTiny();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }], Device = "cpu", Temperature = 0, MaxTokens = 2,
+        };
+
+        HartsyInferenceException zero = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(spec, request with { MaxTokens = 0 }));
+        HartsyInferenceException negative = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(spec, request with { MaxTokens = -3 }));
+        TextResult fine = await engine.Text.GenerateAsync(spec, request);
+
+        Assert.Contains("max_tokens must be at least 1; got 0", zero.Message, StringComparison.Ordinal);
+        Assert.Contains("got -3", negative.Message, StringComparison.Ordinal);
+        Assert.True(fine.CompletionTokens >= 1, "a request in range after the refusals produced no token");
+    }
+
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
     [Qwen4TinyFact]
     public async Task ImageInput_WithoutASidecar_IsRefusedByName()
@@ -870,8 +929,8 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
     }
 
-    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply
-    /// limit decide it, at least 8,192 tokens, as before the setting existed.</summary>
+    /// <summary><c>vram.textContextTokens</c> is the context every load plans for when set; unset, the loading request's prompt and reply limit
+    /// decide it, at least 8,192 tokens, the reply limit counting up to <see cref="TextService.PlannedReplyAllowance"/>.</summary>
     [Fact]
     public void PlannedContext_IsTheSettingWhenSet()
     {
@@ -880,6 +939,7 @@ public sealed class Qwen4TextPathTests : IDisposable
         try
         {
             Assert.Equal(10_364, TextService.PlannedContextTokens(request));
+            Assert.Equal(10_064 + TextService.PlannedReplyAllowance, TextService.PlannedContextTokens(request with { MaxTokens = int.MaxValue }));
             Assert.Equal(8192, TextService.PlannedContextTokens(request with { Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }] }));
             KnobStore.Set(EngineKnobs.TextContextTokens, 32768);
             Assert.Equal(32768, TextService.PlannedContextTokens(request));
@@ -1086,7 +1146,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     /// <summary>The tiny F32 qwen4exp GGUF the LLM tests use. It has no tokenizer, so the test writes a copy with one (<see cref="WriteTokenizedTiny"/>).</summary>
-    private static string TinyGgufPath()
+    internal static string TinyGgufPath()
     {
         string? dir = AppContext.BaseDirectory;
         while (dir is not null)
@@ -1102,10 +1162,13 @@ public sealed class Qwen4TextPathTests : IDisposable
     /// are the real Qwen4 ones. The token embedding and lm_head are widened to <see cref="Vocab"/> rows with small deterministic values, so the chat
     /// template's ids index real rows. The reply is not checked for content, only that the path runs.</summary>
     /// <param name="withMrope">Adds <c>rope.dimension_sections</c> over the tiny trunk's two rotary pairs, which an image prompt needs.</param>
-    private string WriteTokenizedTiny(bool withMrope = false)
+    private string WriteTokenizedTiny(bool withMrope = false) => WriteTokenizedTiny(_root, withMrope);
+
+    /// <summary>As <see cref="WriteTokenizedTiny(bool)"/>, into <paramref name="root"/>, for other test classes.</summary>
+    internal static string WriteTokenizedTiny(string root, bool withMrope = false)
     {
-        Directory.CreateDirectory(_root);
-        string path = Path.Combine(_root, "tiny_qwen4exp_tokenized_f32.gguf");
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, "tiny_qwen4exp_tokenized_f32.gguf");
         // The raw loader, not GgufModelLoader: that one relabels every matrix's shape to [out, in], and writing the relabelled shape back would
         // break the file's own layout.
         using GgufLoader source = new();
@@ -1182,7 +1245,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     /// <summary>The tiny trunk's hidden width, which the synthetic tower projects to.</summary>
-    private const int TinyHidden = 64;
+    internal const int TinyHidden = 64;
 
     /// <summary>Writes a one-block Qwen3-VL mmproj (<c>qwen3vl_merger</c>, hidden 32, patch 16, merge 2) projecting to <paramref name="projection"/>,
     /// with small deterministic weights. Shapes are the real mmproj's in row-major order (the writer reverses them into the ggml header).</summary>

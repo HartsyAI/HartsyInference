@@ -52,7 +52,7 @@ public sealed partial class TextService
 
         // A reply inside a reasoning block is streamed only after it is split, so its reasoning never reads as the answer.
         Action<string>? stream = sink is null || reasoningOpen ? null : delta => sink(new TextChunk { Kind = TextChunkKind.Chunk, Text = delta });
-        int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
+        int maxTokens = request.MaxTokens;
         Hy4FlashVisionGenerator generator = new(hy4.Model, hy4.Vision, hy4.Tokenizer);
         Hy4FlashVisionReply reply = generator.Generate(promptIds, patched, BuildVisionSampling(request), maxTokens, stream, cancel);
 

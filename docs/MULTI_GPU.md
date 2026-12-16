@@ -36,7 +36,7 @@ DiT sharding, CFG parallelism and context parallelism are mutually exclusive. Ex
 
 A Qwen4 load allocates each sequence's attention caches on the device stage that holds the layer, sized for one context. `vram.textContextTokens`
 (llama.cpp's `-c`) sets that context; 0, the default, plans it from the loading request: about one token per three prompt characters, plus
-`max_tokens`, at least 8,192. The placement charges the caches before it sizes the expert cache, so a larger setting can move experts to host
+`max_tokens` counted up to 32,768 (a larger limit does not size the whole load), at least 8,192. The placement charges the caches before it sizes the expert cache, so a larger setting can move experts to host
 offload. A request whose prompt and `max_tokens` fit the setting runs in the reserved caches and never re-plans, grows or is refused. A
 longer one gets caches of its own size when every stage has room, and is otherwise refused by name with the numbers. A follow-up turn whose
 prompt starts with the last conversation (its prompt, or its prompt and reply as generated) keeps that state and prefills only the new

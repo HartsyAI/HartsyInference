@@ -29,13 +29,17 @@ public sealed class Qwen3VlChatModel : IDisposable
     private static readonly float[] HalfMeanStd = [0.5f, 0.5f, 0.5f];
 
     private readonly IDisposable _weights;
+    private readonly IReadOnlyDictionary<string, LowRankAdjunctTerm>? _visionDeltas;
+    // The vision weights with their adjunct attached: views of the base tensors, uploaded under their own identity, freed here.
+    private readonly List<Tensor> _adjunctViews;
     private readonly IBackend _backend;
     private readonly long _videoMinPixels;
     private readonly long _videoMaxPixels;
     private int _disposed;
 
     private Qwen3VlChatModel(Qwen3VlTextDecoder decoder, Qwen3VlVisionEncoder vision, Qwen3VlVisionConfig visionConfig,
-        Qwen3VlImageProcessor processor, (long Min, long Max) video, ILlmTokenizer? tokenizer, IDisposable weights, IBackend backend)
+        Qwen3VlImageProcessor processor, (long Min, long Max) video, ILlmTokenizer? tokenizer, IDisposable weights,
+        IReadOnlyDictionary<string, LowRankAdjunctTerm>? visionDeltas, List<Tensor> adjunctViews, IBackend backend)
     {
         Decoder = decoder;
         Vision = vision;
@@ -44,6 +48,8 @@ public sealed class Qwen3VlChatModel : IDisposable
         (_videoMinPixels, _videoMaxPixels) = video;
         Tokenizer = tokenizer;
         _weights = weights;
+        _visionDeltas = visionDeltas;
+        _adjunctViews = adjunctViews;
         _backend = backend;
     }
 
@@ -86,6 +92,7 @@ public sealed class Qwen3VlChatModel : IDisposable
         catch
         {
             options.TextAdapter?.Dispose();
+            Release(options.VisionDeltas);
             throw;
         }
     }
@@ -110,6 +117,7 @@ public sealed class Qwen3VlChatModel : IDisposable
         CheckpointSource weights = CheckpointSource.OpenShards(files);
         Qwen3VlTextDecoder? decoder = null;
         Qwen3VlVisionEncoder? vision = null;
+        List<Tensor> adjunctViews = [];
         try
         {
             Qwen3VlTextLoadOptions textLoad = new()
@@ -122,7 +130,7 @@ public sealed class Qwen3VlChatModel : IDisposable
                 ? Qwen3VlTextDecoder.Open(source, config, backend, Interlocked.Exchange(ref adapter, null), textLoad)
                 : Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend, adapter: Interlocked.Exchange(ref adapter, null), options: textLoad);
             vision = new Qwen3VlVisionEncoder(visionConfig);
-            vision.LoadWeights(VisionWeights(weights.Weights, source));
+            vision.LoadWeights(WithDeltas(VisionWeights(weights.Weights, source), options.VisionDeltas, source, adjunctViews));
             (long imageMin, long imageMax, float[] mean, float[] std) = ReadProcessor(Path.Combine(directory, "preprocessor_config.json"), 65_536, 16_777_216);
             (long videoMin, long videoMax, _, _) = ReadProcessor(Path.Combine(directory, "video_preprocessor_config.json"), 128 * 32 * 32, 32 * 32 * 768);
             (videoMin, videoMax) = options.VideoPixels ?? (videoMin, videoMax);
@@ -140,13 +148,14 @@ public sealed class Qwen3VlChatModel : IDisposable
             if (textLoad.Converts && !options.KeepPackedWeightCasts) DropPackedWeightCasts(backend, textLoad.Placement);
             if (backend is not CpuBackend) backend.PreloadWeights(vision.EnumerateWeights());
             decoder.PreloadWeights(backend);
-            return new Qwen3VlChatModel(decoder, vision, visionConfig, processor, (videoMin, videoMax), tokenizer, weights, backend);
+            return new Qwen3VlChatModel(decoder, vision, visionConfig, processor, (videoMin, videoMax), tokenizer, weights, options.VisionDeltas, adjunctViews, backend);
         }
         catch
         {
             vision?.Dispose();
             decoder?.Dispose();
             adapter?.Dispose();
+            foreach (Tensor view in adjunctViews) view.Dispose();
             weights.Dispose();
             throw;
         }
@@ -259,7 +268,36 @@ public sealed class Qwen3VlChatModel : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Vision.Dispose();
         Decoder.Dispose();
+        foreach (Tensor view in _adjunctViews) view.Dispose();
+        Release(_visionDeltas);
         _weights.Dispose();
+    }
+
+    private static void Release(IReadOnlyDictionary<string, LowRankAdjunctTerm>? deltas)
+    {
+        if (deltas is null) return;
+        foreach (LowRankAdjunctTerm term in deltas.Values)
+        {
+            term.Down.Dispose();
+            term.Up?.Dispose();
+        }
+    }
+
+    /// <summary>Hangs each delta on its weight as an adjunct, so the tower's stored bytes stay as they are.</summary>
+    private static Dictionary<string, Tensor> WithDeltas(Dictionary<string, Tensor> tower, IReadOnlyDictionary<string, LowRankAdjunctTerm>? deltas, string origin,
+        List<Tensor> views)
+    {
+        foreach ((string name, LowRankAdjunctTerm term) in deltas ?? new Dictionary<string, LowRankAdjunctTerm>())
+        {
+            if (!tower.TryGetValue(name, out Tensor? weight) || weight.Shape.Rank != 2)
+                throw new InvalidDataException($"A vision delta targets '{name}', which is not a linear weight of the tower in '{origin}'.");
+            LowRankAdjunct adjunct = new() { Terms = [term] };
+            adjunct.Validate(weight.Shape[0], weight.Shape[1], name);
+            Tensor view = weight.WithLowRankAdjunct(adjunct);
+            views.Add(view);
+            tower[name] = view;
+        }
+        return tower;
     }
 
     private Qwen3VlVisualFeatures EncodeBlock(Tensor pixels, int gridH, int gridW, List<Tensor> owned)
