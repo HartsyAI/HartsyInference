@@ -229,9 +229,10 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.True(worst <= bound, $"{what} differs by {worst}");
     }
 
-    // Three captures in a row run out of device memory (injected): each runs its step eagerly, releases the captured segments and backs off
+    // Three captures in a row run out of device memory (injected at the end of the real capture, after the step's work was recorded, so the
+    // capture appended attention rows that must be taken back): each runs its step eagerly, releases the captured segments and backs off
     // (16, 32, then 64 steps), and none counts against the failure budget, so the graphs are still on afterwards: a later capture succeeds
-    // and replays. Every step, the failed captures' included, gives the eager steps' bits; the steps the capture took back rows for included.
+    // and replays. Every step, the failed captures' included, gives the eager steps' bits, which a row left behind would break.
     [CudaFact]
     public void GraphSteps_WhoseCaptureRunsOutOfMemory_RunEagerly_BackOff_AndCaptureAgain()
     {
@@ -245,6 +246,7 @@ public sealed class Qwen4StepGraphCudaTests
         eager.UseStepGraph = false;
         graphed.UseStepGraph = true;
         capture.FaultsLeft = faults;
+        capture.AfterWork = true;
         Random rng = new(15);
         int[] ids = new int[prompt + steps + 16];
         for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
@@ -259,6 +261,92 @@ public sealed class Qwen4StepGraphCudaTests
         Assert.Equal(faults, graphed.StepGraphStats.OutOfMemoryBackoffs);
         Assert.True(graphed.StepGraphStats.Captures > 0, "no capture succeeded after the back-offs");
         Assert.True(graphed.StepGraphStats.GraphSteps > 0, "no step ran from graphs after the back-offs: the graphs were turned off");
+    }
+
+    // Two segments (the n-gram layer on the host splits the step at layer 1). The second runs out of memory whenever the first holds a graph,
+    // and the first always captures: the second's back-off must still grow (16, 32, 64: its out-of-memory captures at steps 2, 19 and 52,
+    // then 117, four in 125 steps), not restart at 16 each time the first captures again (seven in 125 steps). Every step gives the eager bits.
+    [CudaFact]
+    public void TwoSegments_TheOneThatRunsOutOfMemory_BacksOffLongerEachTime_WhileTheOtherCaptures()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, steps = 125;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        (IBackend wrapped, OutOfMemoryCaptureStandIn capture) = OutOfMemoryCaptureStandIn.Over(backend);
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true, pleLayer: 1);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(wrapped, layers, fileTypes: true, pleLayer: 1);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        eager.DeviceNgram = false;
+        graphed.DeviceNgram = false;
+        capture.FailWhen = () => graphed.CapturedStepSegments > 0;
+        capture.AfterWork = true;
+        Random rng = new(23);
+        int[] ids = new int[prompt + steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+        }
+        Assert.True(graphed.StepGraphReplays > 0, "the first segment never replayed; the case is not exercised");
+        Assert.Equal(capture.Faults, graphed.StepGraphStats.OutOfMemoryBackoffs);
+        Assert.InRange(graphed.StepGraphStats.OutOfMemoryBackoffs, 3, 4);
+    }
+
+    // A real squeeze: after the graphs are released, the device is filled with ballast until less is free than one capture arena (32 MiB).
+    // The captures that follow run out of real device memory (in the capture, its instantiation or its first launch), and each such step runs
+    // eagerly with the eager steps' bits; none counts as a refused capture. Once the ballast goes and the back-off ends, a segment captures
+    // and replays again.
+    [CudaFact]
+    public void GraphSteps_UnderARealMemorySqueeze_RunEagerly_AndCaptureAgainAfterIt()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, squeezed = 6, after = 2 + 16 + 32 + 8;
+        const long slackBytes = 20L << 20;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        Random rng = new(27);
+        int[] ids = new int[prompt + 4 + squeezed + after];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        int t = prompt;
+        void Step()
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+            t++;
+        }
+        for (int i = 0; i < 4; i++) Step();
+        Assert.True(graphed.StepGraphReplays > 0, "no step replayed before the squeeze; the case is not exercised");
+        graphed.ReleaseStepGraphs(sg);
+        List<ulong> ballast = [];
+        try
+        {
+            ((IBackend)backend).Sync();
+            foreach (nuint chunk in new nuint[] { 256u << 20, 16u << 20, 1u << 20 })
+            {
+                while (CudaDriverApi.cuMemGetInfo(out nuint free, out _) == 0 && (long)free - (long)chunk > slackBytes
+                    && CudaDriverApi.cuMemAlloc(out ulong p, chunk) == 0)
+                    ballast.Add(p);
+            }
+            for (int i = 0; i < squeezed; i++) Step();
+        }
+        finally
+        {
+            foreach (ulong p in ballast) CudaDriverApi.cuMemFree(p);
+        }
+        Assert.True(graphed.StepGraphStats.OutOfMemoryBackoffs > 0,
+            $"no capture ran out of memory under the squeeze ({ballast.Count} ballast blocks); the case is not exercised");
+        long replays = graphed.StepGraphReplays;
+        for (int i = 0; i < after; i++) Step();
+        Assert.True(graphed.StepGraphReplays > replays, "no step replayed after the squeeze: the graphs were turned off");
     }
 
     // Conversation after conversation on one model, each capturing and replaying its segments and releasing them with its state: the backend

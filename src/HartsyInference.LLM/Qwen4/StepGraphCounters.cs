@@ -35,5 +35,6 @@ public sealed class StepGraphCounters
     /// <inheritdoc />
     public override string ToString() =>
         $"graph steps {GraphSteps}, partial {PartialSteps}, eager {EagerSteps} ({PositionOffsetSteps} after an image); eager segments {EagerSegments}, captures {Captures}, "
-        + $"re-captures {Recaptures}, out-of-memory back-offs {OutOfMemoryBackoffs}; launches outside graphs per graph step {OutsideLaunchesPerGraphStep}";
+        + $"re-captures {Recaptures}, out-of-memory back-offs {OutOfMemoryBackoffs}; "
+        + $"launches outside graphs per graph step {OutsideLaunchesPerGraphStep}";
 }
