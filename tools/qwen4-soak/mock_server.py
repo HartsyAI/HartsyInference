@@ -25,6 +25,8 @@ Faults (each can be combined; N is --fault-after):
   server_dies      from request N on, every request is dropped without an answer
   no_usage         no usage frame (the wire check must abort the run)
   warmup_growth    GPU 0 memory and RSS grow during the first 30 requests, then stay flat (must not fail)
+  truncate_probes  probe and needle replies run out of max_tokens inside their reasoning (finish length, no answer):
+                   they must be flagged probe_truncated, not scored as wrong
 
     python3 mock_server.py --port 8099 [--fault NAME ...] [--fault-after N]
 """
@@ -179,6 +181,10 @@ class MockModel:
                 return "error", (400, {"error": {"message": f"prompt {prompt_tokens} + max_tokens {body.get('max_tokens')} exceeds the reserved context {self.context_limit}",
                                                  "type": "invalid_request_error"}})
             reasoning, content, calls = self.decide(messages)
+            last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+            truncated = "truncate_probes" in self.faults and last_user.startswith("Quick check")
+            if truncated:
+                reasoning, content, calls = "Going back over the earlier tasks: " + " ".join(t["prompt"][:160] for t in self.coding), "", []
             if (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
                 reasoning = ""
             if "dropped_call" in self.faults and n >= self.fault_after and calls and self.dropped_left > 0:
@@ -214,7 +220,7 @@ class MockModel:
                        "predicted_n": completion, "predicted_ms": completion / decode * 1000.0, "predicted_per_second": decode}
             usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion, "total_tokens": prompt_tokens + completion,
                      "prompt_tokens_details": {"cached_tokens": cached}}
-            finish = "tool_calls" if tool_calls else "stop"
+            finish = "tool_calls" if tool_calls else ("length" if truncated else "stop")
             if "no_usage" in self.faults:
                 body = dict(body, stream_options={})
             frames = self.frames(n, body.get("model", "mock"), reasoning, content, tool_calls, finish, usage, timings,

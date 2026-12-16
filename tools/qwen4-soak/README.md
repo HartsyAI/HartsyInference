@@ -24,11 +24,16 @@ Stdlib Python 3.8+ only. No GPU, no model and no installs are needed to test the
    an estimate of what was appended since, at 3 characters per token. When that passes the trigger, it does what real clients do:
    it asks the model for a concise state summary, starts a fresh conversation with only the system prompt, that summary and the
    next task (or "continue the task in progress"), and goes on. The trigger leaves room for the end of a conversation:
-   `min(0.9 x context, context - max_tokens - reserve)`. The reserve is three probes plus the summary request, each a 200-token
-   question plus its whole reply. The budgets follow the thinking mode of those requests (below):
-   - Thinking on (the default `--probe-thinking same`): `--probe-max-tokens` 1,024, `--summary-max-tokens` 3,072. With 32,768
-     tokens and `--max-tokens 4096` the trigger is 21,728 tokens (66%).
+   `min(0.9 x context, context - max_tokens - reserve)`. The reserve is the needle and the summary request with their whole
+   replies, plus the ticket and decision probes with at least min(1,024, probe budget) each (each with a 200-token question).
+   The budgets follow the thinking mode of those requests:
+   - Thinking on (the default `--probe-thinking same`): `--probe-max-tokens` 3,072 and `--summary-max-tokens` 3,072, so a
+     reasoning reply has room to finish. With 32,768 tokens and `--max-tokens 4096` the trigger is 19,680 tokens (60%).
    - `--probe-thinking off`: 256 and 2,048, trigger 25,056 (76%).
+
+   A probe, needle or summary whose budget runs out inside its reasoning (`finish_reason` `length`, no answer) is flagged
+   `probe_truncated`. That flag is a harness budget, not a defect: it is reported, it does not fail `output_integrity`, and
+   the probe is left out of `recall` instead of being scored wrong.
 
    In both cases the turn that crosses the trigger (prompt + its 4,096-token reply), three probes and the summary end within
    32,768.
@@ -128,7 +133,7 @@ the server's `VmRSS` and `RssAnon` from `/proc/<--server-pid>/status`, and `free
 Integrity flags per reply: `repetition_loop` (the text ends in a block repeated 4+ times, or one 8-word sequence covers 30% of a
 long text), `token_run` (one character 200+ times or one word 40+ times in a row), `garbled` (invalid UTF-8 or U+FFFD),
 `control_chars`, `empty_reply` (no content and no tool call), `thinking_unclosed` (reasoning cut by the token limit with no
-answer), `think_tag_in_content`.
+answer, on a task turn), `think_tag_in_content`. On a probe, needle or summary the same cut is `probe_truncated`, reported only.
 
 ## Verdicts
 

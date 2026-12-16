@@ -856,10 +856,12 @@ class Session:
         return None
 
     def compaction_reserve(self):
-        """Room the end of a conversation needs: up to three probes (needle, ticket, decision) and the summary request, each
-        a question plus its reply."""
+        """Room the end of a conversation needs: the needle and the summary request with their full budgets, and up to two
+        more probes (ticket, decision) with at least min(1024, probe budget) each; fit_reply gives them what is left, and a
+        probe whose thinking a smaller budget cuts short is flagged probe_truncated, not scored as wrong."""
         cfg = self.cfg
-        return 3 * (cfg["probe_max_tokens"] + PROBE_QUESTION_TOKENS) + cfg["summary_max_tokens"] + PROBE_QUESTION_TOKENS
+        probe, floor = cfg["probe_max_tokens"], min(1024, cfg["probe_max_tokens"])
+        return (probe + PROBE_QUESTION_TOKENS) + 2 * (floor + PROBE_QUESTION_TOKENS) + cfg["summary_max_tokens"] + PROBE_QUESTION_TOKENS
 
     def soft_limit(self):
         """Compact before a request whose projected prompt passes this: the turn that crosses it still has max_tokens for its
@@ -1016,6 +1018,9 @@ class Session:
             except ValueError:
                 failures += 1
         flags = [] if res["error"] else integrity_flags(res["content"], res["reasoning"], res["finish_reason"], res["tool_calls"], res["decode_errors"])
+        if purpose in ("probe", "needle", "compaction") and "thinking_unclosed" in flags:
+            # The side request's budget ran out inside its reasoning: a harness budget, not a model or engine defect.
+            flags = ["probe_truncated" if f == "thinking_unclosed" else f for f in flags]
         return {"kind": "request", "purpose": purpose, "arm": conv["arm"], "conv": conv["index"], "turn": conv["turns"] + 1,
                 "follow_up": conv["turns"] >= 1, "after_compaction": conv["after_compaction"], "attempt": attempt,
                 "retry": attempt_no, "messages": len(conv["messages"]), "projected_tokens": projected,
@@ -1223,7 +1228,7 @@ class Session:
             return
         if conv["messages"][-1].get("content") != probe["prompt"]:
             conv["messages"].append({"role": "user", "content": probe["prompt"]})
-        answer, error = None, None
+        answer, error, truncated = None, None, False
         for _ in range(3):
             res = self.request("needle" if probe["probe"] == "needle" else "probe")
             if res["error"]:
@@ -1235,15 +1240,16 @@ class Session:
             conv["msgs_at_last"] = len(conv["messages"])
             if not msg.get("tool_calls"):
                 answer = res["content"]
+                truncated = res["finish_reason"] == "length" and not answer.strip()
                 break
             for call in msg["tool_calls"]:
                 conv["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": NO_TOOLS_RESULT})
-        correct = probe_correct(probe["probe"], answer or "", probe["expected"])
+        correct = None if truncated else probe_correct(probe["probe"], answer or "", probe["expected"])
         self.record({"kind": "probe", "probe": probe["probe"], "conv": conv["index"], "expected": probe["expected"],
-                     "answer": (answer or "")[:400], "correct": correct, "error": error})
+                     "answer": (answer or "")[:400], "correct": correct, "truncated": truncated, "error": error})
         self.state["pending_probes"] = [p for p in pending if p is not probe]
         self.save()
-        self.progress(f"probe {probe['probe']}: {'correct' if correct else 'WRONG'} (expected {probe['expected'][0]!r}, got {(answer or error or '')[:60]!r})")
+        self.progress(f"probe {probe['probe']}: {'TRUNCATED' if truncated else 'correct' if correct else 'WRONG'} (expected {probe['expected'][0]!r}, got {(answer or error or '')[:60]!r})")
 
     # --- the run ------------------------------------------------------------------------------------------------------
 
@@ -1461,13 +1467,16 @@ def build_summary(out_dir, events_path=None):
         verdicts.append(_verdict("tool_call_json", "NO DATA", "no tool calls", f"<= {allowed}"))
 
     # 6. Output integrity.
-    flagged = [r for r in ok if r["integrity"]]
+    flagged = [r for r in ok if [f for f in r["integrity"] if f != "probe_truncated"]]
     kinds = {}
     for r in flagged:
         for f in r["integrity"]:
             kinds[f] = kinds.get(f, 0) + 1
+    truncated_side = sum(1 for r in ok if "probe_truncated" in r["integrity"])
     verdicts.append(_verdict("output_integrity", ("PASS" if not flagged else "FAIL") if ok else "NO DATA",
-                             f"{len(flagged)} flagged replies of {len(ok)} {kinds if kinds else ''}".strip(), "0"))
+                             f"{len(flagged)} flagged replies of {len(ok)} {kinds if kinds else ''}".strip(), "0",
+                             f"{truncated_side} probe/needle/summary replies cut inside their reasoning (probe_truncated, reported, not gated)"
+                             if truncated_side else ""))
 
     # 7, 8. HTTP errors / refusals and timeouts.
     errors = [r for r in requests if r["error"] and not r["timeout"]]
@@ -1537,13 +1546,15 @@ def build_summary(out_dir, events_path=None):
                              "no run of unanswered requests", died[0]["last_error"][:160] if died else ""))
 
     # 11. Recall probes and the final needle.
-    if probes:
-        wrong = [p for p in probes if not p["correct"]]
-        verdicts.append(_verdict("recall", "PASS" if not wrong else "FAIL", f"{len(probes) - len(wrong)}/{len(probes)} correct "
-                                 f"({sum(1 for p in probes if p['probe'] == 'needle')} needle)", "all",
+    truncated_probes = [p for p in probes if p.get("truncated")]
+    answered = [p for p in probes if not p.get("truncated")]
+    if answered:
+        wrong = [p for p in answered if not p["correct"]]
+        verdicts.append(_verdict("recall", "PASS" if not wrong else "FAIL", f"{len(answered) - len(wrong)}/{len(answered)} correct "
+                                 f"({sum(1 for p in answered if p['probe'] == 'needle')} needle; {len(truncated_probes)} truncated, not scored)", "all",
                                  "; ".join(f"{p['probe']} expected {p['expected'][0]!r} got {p['answer'][:60]!r}" for p in wrong[:3])))
     else:
-        verdicts.append(_verdict("recall", "NO DATA", "no probes ran", "all"))
+        verdicts.append(_verdict("recall", "NO DATA", f"no answered probe ({len(truncated_probes)} truncated)", "all"))
 
     # 12. The soak must cross compactions.
     verdicts.append(_verdict("compactions", "PASS" if len(compactions) >= th["min_compactions"] else "FAIL",
@@ -1579,7 +1590,7 @@ def build_summary(out_dir, events_path=None):
                    "stubbed_results": sum(r.get("stubbed_results", 0) for r in requests)},
         "quarters": quarters, "per_task": per_task, "conversations": list(convs.values()), "vram": vram_rows,
         "rss": rss_detail, "warmup_end_seq": warm_seq, "mode_switches": mode_switches,
-        "probes": [{k: p[k] for k in ("probe", "conv", "expected", "answer", "correct")} for p in probes],
+        "probes": [dict({k: p[k] for k in ("probe", "conv", "expected", "answer", "correct")}, truncated=bool(p.get("truncated"))) for p in probes],
         "compaction_events": [{k: c[k] for k in ("seq", "reason", "from_conv", "to_conv", "prompt_tokens_before", "summary_chars", "summary_fallback", "mid_task")} for c in compactions],
     }
 
@@ -1625,7 +1636,7 @@ def write_report(summary, out_dir, suffix=""):
     if summary["probes"]:
         lines += ["", "## Probes", "", "| Probe | Conv | Expected | Answer | Correct |", "|---|---|---|---|---|"]
         for p in summary["probes"]:
-            lines.append(f"| {p['probe']} | {p['conv']} | {p['expected'][0]} | {p['answer'][:60].replace('|', '/').replace(chr(10), ' ')} | {p['correct']} |")
+            lines.append(f"| {p['probe']} | {p['conv']} | {p['expected'][0]} | {p['answer'][:60].replace('|', '/').replace(chr(10), ' ')} | {'truncated' if p.get('truncated') else p['correct']} |")
     if summary["vram"]:
         lines += ["", f"## Memory (warm-up ends at seq {summary['warmup_end_seq']})", "",
                   "| GPU | After first turn MiB | After warm-up (baseline) | Min | Max | Max deviation % |", "|---|---|---|---|---|---|"]
@@ -1721,7 +1732,7 @@ def parse_args(argv):
                    help="thinking mode of the probes, the needle and the summary: 'same' as the task turns (default; a switch "
                         "inside a conversation changes the Qwen4 prompt's first line and costs a full re-prefill) or 'off'")
     p.add_argument("--probe-max-tokens", type=int, default=None,
-                   help="max_tokens of a recall probe or the needle (default 1024 with thinking, 256 with --probe-thinking off)")
+                   help="max_tokens of a recall probe or the needle (default 3072 with thinking, 256 with --probe-thinking off)")
     p.add_argument("--summary-max-tokens", type=int, default=None,
                    help="max_tokens of the compaction summary (default 3072 with thinking, 2048 with --probe-thinking off)")
     p.add_argument("--compact-every", type=int, default=0,
@@ -1792,7 +1803,7 @@ def main(argv=None):
                "request_timeout": args.request_timeout, "stall_timeout": args.stall_timeout, "retries": args.retries,
                "retry_wait": args.retry_wait, "test_timeout": args.test_timeout, "python_timeout": args.python_timeout,
                "drop_reasoning": args.drop_reasoning, "max_consecutive_errors": args.max_consecutive_errors,
-               "probe_max_tokens": args.probe_max_tokens or (256 if args.probe_thinking == "off" else 1024),
+               "probe_max_tokens": args.probe_max_tokens or (256 if args.probe_thinking == "off" else 3072),
                "summary_max_tokens": args.summary_max_tokens or (2048 if args.probe_thinking == "off" else 3072),
                "probe_thinking": args.probe_thinking, "compact_every": args.compact_every, "seed": args.seed, "server_pid": args.server_pid,
                "sample_interval": args.sample_interval, "sample_source": args.sample_source,
