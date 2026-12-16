@@ -557,7 +557,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             else
             {
-                UntilePlainValueHeads(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
+                PreparePlainLinearAttention(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
             }
 
             Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,

@@ -270,7 +270,7 @@ public sealed unsafe class SenseNovaLoopGgufTests
     /// <summary>Moves value heads from transformers' grouped order to llama.cpp's tiled order (<c>_reorder_v_heads</c>): tiled head
     /// <c>t = repeatIndex * keyHeads + keyIndex</c> holds grouped head <c>keyIndex * repeat + repeatIndex</c>. With <paramref name="inverse"/>
     /// it goes the other way. Rows before <paramref name="firstRow"/> stay.</summary>
-    private static float[] TileRows(float[] data, int rowLen, int firstRow, int rowsPerHead, int keyHeads, int repeat, bool inverse = false)
+    internal static float[] TileRows(float[] data, int rowLen, int firstRow, int rowsPerHead, int keyHeads, int repeat, bool inverse = false)
     {
         float[] result = (float[])data.Clone();
         for (int t = 0; t < keyHeads * repeat; t++)
@@ -282,7 +282,7 @@ public sealed unsafe class SenseNovaLoopGgufTests
         return result;
     }
 
-    private static float[] TileColumns(float[] data, int rows, int headCols, int keyHeads, int repeat, bool inverse = false)
+    internal static float[] TileColumns(float[] data, int rows, int headCols, int keyHeads, int repeat, bool inverse = false)
     {
         float[] result = (float[])data.Clone();
         int cols = keyHeads * repeat * headCols;
@@ -296,14 +296,14 @@ public sealed unsafe class SenseNovaLoopGgufTests
         return result;
     }
 
-    private static Tensor Matrix(float[] data, int rows, int cols)
+    internal static Tensor Matrix(float[] data, int rows, int cols)
     {
         Tensor t = new(new TensorShape(rows, cols), DType.F32);
         data.CopyTo(t.AsSpan<float>());
         return t;
     }
 
-    private static Tensor Vector(float[] data)
+    internal static Tensor Vector(float[] data)
     {
         Tensor t = new(new TensorShape(data.Length), DType.F32);
         data.CopyTo(t.AsSpan<float>());
