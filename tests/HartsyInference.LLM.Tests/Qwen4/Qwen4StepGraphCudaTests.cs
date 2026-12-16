@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Qwen4;
@@ -187,6 +188,38 @@ public sealed class Qwen4StepGraphCudaTests
             Assert.True(want.AsSpan().SequenceEqual(got), $"after the release, the step at position {t} differs between the graph and the eager step");
         }
         Assert.True(graphed.StepGraphStats.Captures > captures, "the released segments did not capture again");
+    }
+
+    // Three captures in a row run out of device memory (injected): each runs its step eagerly, releases the captured segments and backs off
+    // (16, 32, then 64 steps), and none counts against the failure budget, so the graphs are still on afterwards: a later capture succeeds
+    // and replays. Every step, the failed captures' included, gives the eager steps' bits; the steps the capture took back rows for included.
+    [CudaFact]
+    public void GraphSteps_WhoseCaptureRunsOutOfMemory_RunEagerly_BackOff_AndCaptureAgain()
+    {
+        bool[] layers = [true, true, true, false];
+        const int prompt = 12, faults = StepGraphFailureBudget.MaxFailures;
+        int steps = 2 + 16 + 32 + 64 + 6;
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        (IBackend wrapped, OutOfMemoryCaptureStandIn capture) = OutOfMemoryCaptureStandIn.Over(backend);
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(wrapped, layers, fileTypes: true);
+        eager.UseStepGraph = false;
+        graphed.UseStepGraph = true;
+        capture.FaultsLeft = faults;
+        Random rng = new(15);
+        int[] ids = new int[prompt + steps + 16];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+        }
+        Assert.Equal(faults, capture.Faults);
+        Assert.Equal(faults, graphed.StepGraphStats.OutOfMemoryBackoffs);
+        Assert.True(graphed.StepGraphStats.Captures > 0, "no capture succeeded after the back-offs");
+        Assert.True(graphed.StepGraphStats.GraphSteps > 0, "no step ran from graphs after the back-offs: the graphs were turned off");
     }
 
     // Conversation after conversation on one model, each capturing and replaying its segments and releasing them with its state: the backend

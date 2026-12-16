@@ -94,6 +94,35 @@ public sealed class StepGraphCaptureFallbackTests
     }
 
     [Fact]
+    public void DeviceOutOfMemory_IsTheVramFailure_AloneOrInAnAggregate_AndNotTheHostOne()
+    {
+        Assert.True(StepGraphCapture.IsDeviceOutOfMemory(new OutOfVramException(1024, 0)));
+        Assert.True(StepGraphCapture.IsDeviceOutOfMemory(new AggregateException(new InvalidOperationException(), new OutOfVramException(1024, 0))));
+        Assert.False(StepGraphCapture.IsDeviceOutOfMemory(new OutOfMemoryException("simulated")));
+        Assert.False(StepGraphCapture.IsDeviceOutOfMemory(new InvalidOperationException("capture invalidated")));
+    }
+
+    [Fact]
+    public void AnOutOfMemoryBackoff_CountsNoFailure_DoublesUpToItsCap_AndShortensAfterACapture()
+    {
+        StepGraphFailureBudget budget = new();
+        Assert.False(budget.TakeBackoffStep());
+
+        int expected = StepGraphFailureBudget.InitialBackoffSteps;
+        for (int run = 0; run < 12; run++)
+        {
+            Assert.Equal(expected, budget.RecordOutOfMemory());
+            for (int step = 0; step < expected; step++) Assert.True(budget.TakeBackoffStep(), $"back-off {run} ended at step {step}");
+            Assert.False(budget.TakeBackoffStep());
+            expected = Math.Min(expected * 2, StepGraphFailureBudget.MaxBackoffSteps);
+        }
+        Assert.False(budget.Exhausted);
+
+        budget.RecordCaptured();
+        Assert.Equal(StepGraphFailureBudget.InitialBackoffSteps, budget.RecordOutOfMemory());
+    }
+
+    [Fact]
     public void AnOutOfMemoryInsideAnAggregate_Propagates_AndIsNotCountedAgainstTheBudget()
     {
         using CpuBackend cpu = new();

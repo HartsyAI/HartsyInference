@@ -184,7 +184,7 @@ public sealed partial class Qwen4Model
     /// position buffer. Whether each segment captures (fused MoE, no expert offload, every key visible) is decided per segment.</summary>
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
-        if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed) return false;
+        if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed || _captureFailures.TakeBackoffStep()) return false;
         foreach (IBackend be in _layerBackends.Append(_outBackend))
         {
             if (DevicePosFor(be) != 0) continue;
@@ -388,25 +388,33 @@ public sealed partial class Qwen4Model
             int[] counts = new int[to - from];
             for (int i = from; i < to; i++) counts[i - from] = st.Layers[i].Attention?.Count ?? 0;
             long launchesBefore = be.KernelLaunches;
+            bool outOfMemory = false;
             try
             {
                 graph = be.CaptureGraph(() => output = SegmentWork(st, be, input is null ? null : segment.Input, from, to, last));
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            catch (Exception ex) when (StepGraphCapture.IsDeviceOutOfMemory(ex))
+            {
+                outOfMemory = true;
+                Logs.Warning($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} ran out of device memory capturing ({ex.Message}); this step runs eagerly.");
+            }
+            catch (Exception ex) when (!StepGraphCapture.IsOutOfMemory(ex))
             {
                 Logs.Warning($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} did not capture ({ex.Message}); this step runs eagerly.");
             }
             if (graph is null || output is null)
             {
                 // Nothing of the step ran on the device: take back the rows the capture counted and run the segment eagerly.
-                RecordCaptureFailure();
                 segment.Dispose();
+                if (outOfMemory) BackOffAfterOutOfMemory();
+                else RecordCaptureFailure();
                 for (int i = from; i < to; i++) st.Layers[i].Attention?.RollBackTo(counts[i - from]);
                 owned = true;
                 StepGraphStats.EagerSegments++;
                 return SegmentEagerly(st, from, to, last, input);
             }
             long inside = launchesBefore < 0 ? -1 : be.KernelLaunches - launchesBefore;
+            _captureFailures.RecordCaptured();
             if (recapture is null) StepGraphStats.Captures++;
             else StepGraphStats.Recaptures++;
             Logs.Info($"Qwen4 step graph: {(recapture is null ? "captured" : "re-captured")} layers {from}-{to - 1}{(last ? " and the final read" : "")} "
@@ -491,6 +499,17 @@ public sealed partial class Qwen4Model
             Logs.Warning($"Qwen4 step graph: {StepGraphFailureBudget.MaxFailures} captures failed; every step runs eagerly from here on.");
         }
         return _stepGraphFailed;
+    }
+
+    /// <summary>After a capture ran out of device memory: no failure is counted, every captured segment is released so its arena goes back,
+    /// and the steps run eagerly for a back-off (<see cref="StepGraphFailureBudget.RecordOutOfMemory"/>) before a segment captures again.</summary>
+    internal void BackOffAfterOutOfMemory()
+    {
+        int steps = _captureFailures.RecordOutOfMemory();
+        StepGraphStats.OutOfMemoryBackoffs++;
+        // The segments of this step that already ran were read; the rest warm up again, eagerly.
+        ReleaseStepGraphs();
+        Logs.Warning($"Qwen4 step graph: captured segments released after running out of device memory; the next {steps} steps run eagerly.");
     }
 
     /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>

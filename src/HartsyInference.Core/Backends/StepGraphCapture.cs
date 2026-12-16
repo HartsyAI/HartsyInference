@@ -21,6 +21,19 @@ public static class StepGraphCapture
         return false;
     }
 
+    /// <summary>True for running out of device memory (<see cref="OutOfVramException"/>, alone or inside an aggregate), the failure an owner that
+    /// can release its graphs and run eagerly may wait out (<see cref="StepGraphFailureBudget.RecordOutOfMemory"/>) rather than fail on.</summary>
+    public static bool IsDeviceOutOfMemory(Exception ex)
+    {
+        if (ex is OutOfVramException) return true;
+        if (ex is AggregateException aggregate)
+        {
+            foreach (Exception inner in aggregate.InnerExceptions)
+                if (IsDeviceOutOfMemory(inner)) return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// Captures <paramref name="record"/> through <paramref name="backend"/>. Returns the graph handle, or null when the step
     /// must run eagerly: the capture was refused or invalidated, or the budget is already exhausted (no attempt is made then).
