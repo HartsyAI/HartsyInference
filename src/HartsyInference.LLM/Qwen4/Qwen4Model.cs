@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
@@ -810,8 +811,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, {limit}. Shorten the prompt or the reply limit (max tokens).");
         }
         // Only the host selection route builds a mask over every earlier row; the device route's passes are bounded by their activations.
-        int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : Math.Min(MaxPassRows, DevicePassRows);
-        if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
+        int rows = HostSelection ? PassRows(st.Length, ids.Length, MaxPassRows) : DevicePassRowsFor(st.Length, ids.Length);
+        if (ids.Length <= rows) return AdvancePassRetrying(st, ids, streams, imageTokenId, imageRows, positions);
 
         // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result. An image
         // call's feature rows and M-RoPE positions are cut with its ids; every layer is causal per row, so a pass may end inside an image.
@@ -836,7 +837,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             List<float[]>? part = streams is null ? null : [];
             float[]? chunkRows = imageRows is null ? null : ImageRowsOf(chunk, imageTokenId, imageRows, ref imageRowsTaken);
             int[]? chunkPositions = positions is null ? null : PositionsOf(positions, ids.Length, at, count);
-            AdvancePass(st, chunk, part, imageTokenId, chunkRows, chunkPositions).CopyTo(hidden, at * _d);
+            AdvancePassRetrying(st, chunk, part, imageTokenId, chunkRows, chunkPositions).CopyTo(hidden, at * _d);
             for (int i = 0; part is not null && i < part.Count; i++) part[i].CopyTo(layerStreams![i], at * _D);
         }
         if (layerStreams is not null) streams!.AddRange(layerStreams);
@@ -872,6 +873,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>Test hook: called with the pass index and the stage (0 for a serial pass or the first stage, 1 for the second stage's thread)
     /// as each pass of a many-pass <see cref="Advance"/> starts.</summary>
     internal Action<int, int>? PassHookForTest { get; set; }
+
+    /// <summary>Test hook: called with the layer index and the pass's rows as each layer of an eager pass starts (a failure injected here
+    /// leaves the earlier layers advanced).</summary>
+    internal Action<int, int>? LayerHookForTest { get; set; }
 
     /// <summary>Stops a many-pass call at a pass boundary when <paramref name="cancel"/> is set. The rows of the passes already run are in
     /// the state but the call's are not all there, so the state is faulted and the caller starts over on a fresh one.</summary>
@@ -968,6 +973,123 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
     public const int DevicePassRows = 2048;
 
+    /// <summary>The fewest rows <see cref="DevicePassRowsFor"/> cuts a pass to; a call of at most this many rows reads no device memory.</summary>
+    internal const int MinDevicePassRows = 256;
+
+    /// <summary>Device memory a pass leaves free beside its activations (<see cref="PassRowBytes"/>) when its size is chosen.</summary>
+    internal const long PassHeadroomBytes = 256L << 20;
+
+    /// <summary>Calls whose passes were cut below <see cref="DevicePassRows"/> because a device stage had no room for a full one.</summary>
+    internal long MemoryLimitedPasses { get; private set; }
+
+    /// <summary>Passes that ran out of device memory and ran again as two halves (<see cref="AdvancePassRetrying"/>).</summary>
+    internal long RetriedPasses { get; private set; }
+
+    /// <summary>Rows one pass of <paramref name="count"/> new rows on top of <paramref name="start"/> runs on the device selection route:
+    /// <see cref="DevicePassRows"/> (and <see cref="MaxPassRows"/>), unless a device stage cannot hold that pass's activations beside
+    /// <see cref="PassHeadroomBytes"/>, when it is the most whole multiples of <see cref="MinDevicePassRows"/> that fit (at least one). The
+    /// passes give the same rows at any size on the CPU (Qwen4PassSizeTests); on CUDA a smaller pass can change the GEMM tiling, so a card
+    /// with room for a full pass always takes it.</summary>
+    private int DevicePassRowsFor(int start, int count)
+    {
+        int cap = Math.Min(MaxPassRows, DevicePassRows);
+        if (count <= Math.Min(cap, MinDevicePassRows)) return cap;
+        long rowBytes = PassRowBytes((long)start + count);
+        int rows = cap;
+        IBackend? last = null;
+        foreach (IBackend be in _layerBackends)
+        {
+            if (ReferenceEquals(be, last) || be.Device.IsCpu) continue;
+            last = be;
+            rows = Math.Min(rows, PassRowsThatFit(be.GetDeviceMemoryUsage().AvailableBytes, rowBytes, cap));
+        }
+        if (rows < cap && rows < count) MemoryLimitedPasses++;
+        return rows;
+    }
+
+    /// <summary>The rows a pass may take on a device that can give <paramref name="availableBytes"/> to an allocation: <paramref name="cap"/>
+    /// when a pass of that many rows of <paramref name="rowBytes"/> fits beside <see cref="PassHeadroomBytes"/> (or the device reports no
+    /// memory), otherwise the most whole multiples of <see cref="MinDevicePassRows"/> that fit, at least one.</summary>
+    internal static int PassRowsThatFit(long availableBytes, long rowBytes, int cap)
+    {
+        if (availableBytes <= 0 || (long)cap * rowBytes + PassHeadroomBytes <= availableBytes) return cap;
+        long fit = Math.Max(0, availableBytes - PassHeadroomBytes) / Math.Max(1, rowBytes) / MinDevicePassRows * MinDevicePassRows;
+        return (int)Math.Min(cap, Math.Max(MinDevicePassRows, fit));
+    }
+
+    /// <summary>An estimate of the device bytes one row of a pass holds at its peak, for a sequence of <paramref name="contextTokens"/>: the
+    /// residual stream and its next copy (two <c>[n, d]</c> rows), plus the largest of the sublayers' own rows, which never live at once: the
+    /// n-gram layer's (about six more stream rows), attention's or Gated DeltaNet's projections (about sixteen hidden-wide rows) with the
+    /// indexer's score row over every complete group, and the routed experts' (the gathered BF16 input, the BF16 activation and the F32
+    /// output of each top-k pair).</summary>
+    internal long PassRowBytes(long contextTokens)
+    {
+        long stream = 2L * _D * sizeof(float);
+        long ngram = 6L * _D * sizeof(float);
+        long attention = 16L * _d * sizeof(float) + contextTokens / Math.Max(1, _cfg.IndexerCompressRatio) * sizeof(float);
+        long experts = (long)_cfg.NumExpertsPerTok * (_d * (sizeof(float) + sizeof(ushort)) + _cfg.MoeIntermediateSize * sizeof(ushort));
+        return stream + Math.Max(ngram, Math.Max(attention, experts));
+    }
+
+    /// <summary>Rows a pass must have for <see cref="AdvancePassRetrying"/> to take a mark before it and retry it as two halves.</summary>
+    internal const int MinRetryRows = 32;
+
+    /// <summary><see cref="AdvancePass"/>, and on the device selection route, when a pass of at least <see cref="MinRetryRows"/> rows runs
+    /// out of device memory, the state goes back to the mark taken before it (<see cref="TryRollBack"/>) and the pass runs again once as two
+    /// halves, which give the same rows (Qwen4PassSizeTests). The failure stands, with the state faulted, when no mark could be taken (it
+    /// needs memory too) or the state cannot go back to it (an indexer went live during the pass).</summary>
+    private float[] AdvancePassRetrying(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId, float[]? imageRows,
+        int[]? positions)
+    {
+        StateMark? mark = RetryMark(st, ids.Length, streams);
+        try
+        {
+            return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
+        }
+        catch (OutOfVramException ex) when (mark is not null)
+        {
+            st.Faulted = false;
+            if (!TryRollBack(st, mark))
+            {
+                st.Faulted = true;
+                throw;
+            }
+            RetriedPasses++;
+            Logs.Warning($"[Qwen4] A {ids.Length}-row pass ran out of device memory ({ex.Message}); it runs again as "
+                + "two halves from the state before it.");
+            int half = ids.Length / 2, taken = 0;
+            int[] first = ids[..half], second = ids[half..];
+            float[]? firstRows = imageRows is null ? null : ImageRowsOf(first, imageTokenId, imageRows, ref taken);
+            float[]? secondRows = imageRows is null ? null : ImageRowsOf(second, imageTokenId, imageRows, ref taken);
+            float[] hidden = new float[checked(ids.Length * _d)];
+            AdvancePass(st, first, null, imageTokenId, firstRows, positions is null ? null : PositionsOf(positions, ids.Length, 0, half))
+                .CopyTo(hidden, 0);
+            AdvancePass(st, second, null, imageTokenId, secondRows,
+                positions is null ? null : PositionsOf(positions, ids.Length, half, ids.Length - half)).CopyTo(hidden, half * _d);
+            return hidden;
+        }
+        finally
+        {
+            mark?.Dispose();
+        }
+    }
+
+    /// <summary>The mark <see cref="AdvancePassRetrying"/> retries a pass from, or null when the pass is not retried: the host selection
+    /// route, a pass under <see cref="MinRetryRows"/> rows (a decode step), a call that collects the per-layer streams, or a mark the
+    /// memory cannot hold.</summary>
+    private StateMark? RetryMark(Qwen4DecodeState st, int rows, List<float[]>? streams)
+    {
+        if (HostSelection || rows < MinRetryRows || streams is not null) return null;
+        try
+        {
+            return Mark(st);
+        }
+        catch (Exception e) when (e is OutOfVramException or OutOfHostMemoryException or OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
     public const long PassMaskElements = 16L << 20;
 
@@ -1052,6 +1174,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             for (int i = from; i < to; i++)
             {
+                LayerHookForTest?.Invoke(i, T);
                 IBackend be = _layerBackends[i];
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
                 Qwen4PleLayer? ple = pleDone && i == from ? null : _ple.GetValueOrDefault(i);
