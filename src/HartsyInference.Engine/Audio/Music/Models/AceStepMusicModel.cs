@@ -30,12 +30,23 @@ internal static class AceStepMusicModel
     private const string QwenEmbeddingRepo = "Qwen/Qwen3-Embedding-0.6B";
     private const string QwenEmbeddingFile = "model.safetensors";
 
+    /// <summary>The longest 1.5 render, read from the recipe so the loader and the request check share one number.</summary>
+    private static double MaxSeconds => MusicRecipeRegistry.MaxDurationSeconds(AudioWeightsCatalog.AceStepId);
+
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = false,
         CacheKey = selector => MusicCatalog.ResolveLocalCheckpoint(AudioWeightsCatalog.AceStepId, selector),
         LoadAsync = LoadAsync,
     };
+
+    /// <summary>Reads the checkpoint header alone: whether it is the v1 all-in-one, and the model id the converter stamped into it. The loader and the recipe share this one sniff.</summary>
+    internal static (bool IsV1, string? StampedModelId) SniffHeader(string path)
+    {
+        using SafeTensorsLoader sniff = new SafeTensorsLoader();
+        sniff.Load(path);
+        return (AceStepCheckpointConverter.IsV1AllInOne(sniff.Descriptors), sniff.Metadata?.GetValueOrDefault("hartsy.model_id"));
+    }
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -69,17 +80,11 @@ internal static class AceStepMusicModel
         }
         // v1 all-in-one (Comfy repackage) routes to its own arm — BEFORE the 1.5 companion downloads.
         {
-            bool isV1;
-            using (SafeTensorsLoader sniff = new SafeTensorsLoader())
+            (bool isV1, string? stamped) = SniffHeader(mainPath);
+            // A path-selected checkpoint may carry no variant (or the family id in its place); fall back to the stamped model id.
+            if (AudioWeightsCatalog.AssetsFor(AudioWeightsCatalog.AceStepId, variant).Count == 0 && stamped is { Length: > 0 })
             {
-                sniff.Load(mainPath);
-                isV1 = AceStepCheckpointConverter.IsV1AllInOne(sniff.Descriptors);
-                // A path-selected checkpoint may carry no variant (or the family id in its place); fall back to the stamped model id.
-                if (AudioWeightsCatalog.AssetsFor(AudioWeightsCatalog.AceStepId, variant).Count == 0
-                    && sniff.Metadata?.GetValueOrDefault("hartsy.model_id") is { Length: > 0 } stamped)
-                {
-                    variant = stamped;
-                }
+                variant = stamped;
             }
             if (isV1)
             {
@@ -103,25 +108,27 @@ internal static class AceStepMusicModel
             : new AceStep15Config();
         // Keep bf16 residency (upstream's inference dtype; ~half the host RAM + PCIe streaming — XL would not fit as
         // F32). Host-read tensors are cast to F32 selectively inside the models.
+        using LoadScope scope = new();
         (Dictionary<string, Tensor> weights, SafeTensorsLoader mainLoader) = AceStepCheckpointConverter.LoadModel15(mainPath, castToF32: false);
+        scope.Add(mainLoader);
         AceStep15Dit dit = new AceStep15Dit(config);
         dit.LoadWeights(weights);
         // The condition side runs at encoder width (XL: 2048 under a 2560 decoder; identity for 2B).
         AceStep15ConditionEncoder conditionEncoder = new AceStep15ConditionEncoder(config.EncoderVariant());
         conditionEncoder.LoadWeights(weights);
 
-        SafeTensorsLoader vaeLoader = new SafeTensorsLoader();
+        SafeTensorsLoader vaeLoader = scope.Add(new SafeTensorsLoader());
         vaeLoader.Load(vaePath);
-        OobleckVae vae = new OobleckVae(OobleckConfig.AceStep15);
+        OobleckVae vae = scope.Add(new OobleckVae(OobleckConfig.AceStep15));
         vae.LoadWeights(vaeLoader.GetAllTensors());
 
-        SafeTensorsLoader qwenLoader = new SafeTensorsLoader();
+        SafeTensorsLoader qwenLoader = scope.Add(new SafeTensorsLoader());
         qwenLoader.Load(qwenPath);
-        LlamaStyleEncoder qwen = new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_Embedding_0_6B);
+        LlamaStyleEncoder qwen = scope.Add(new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_Embedding_0_6B));
         qwen.LoadWeights(qwenLoader.GetAllTensors());
-        Qwen3Tokenizer tokenizer = new Qwen3Tokenizer();
+        Qwen3Tokenizer tokenizer = scope.Add(new Qwen3Tokenizer());
 
-        AceStepPipeline15 pipeline = new AceStepPipeline15(context.Backend, dit, conditionEncoder, vae, config);
+        AceStepPipeline15 pipeline = scope.Add(new AceStepPipeline15(context.Backend, dit, conditionEncoder, vae, config));
         // Beside the checkpoint first; a checkpoint selected by path elsewhere uses the catalog's shared copy.
         string latentDirectory = Path.GetDirectoryName(mainPath)!;
         // The latent is optional (absent = VAE recompute), so only a copy already on disk is used; nothing is fetched.
@@ -133,9 +140,9 @@ internal static class AceStepMusicModel
         }
         LoadSilenceLatent(pipeline, latentDirectory);
         // 5 Hz code detokenizer (LM-planner hints → 25 Hz latents); its weights ride in the same checkpoint.
-        AceStep15AudioDetokenizer detokenizer = new AceStep15AudioDetokenizer(config);
+        AceStep15AudioDetokenizer detokenizer = scope.Add(new AceStep15AudioDetokenizer(config));
         detokenizer.LoadWeights(weights);
-        PlannerHolder plannerHolder = new PlannerHolder();
+        PlannerHolder plannerHolder = scope.Add(new PlannerHolder());
         // The learned CFG uncond row ships in every checkpoint; base/sft need it (turbo keeps CFG off).
         if (weights.TryGetValue("null_condition_emb", out Tensor? nullEmb))
         {
@@ -190,7 +197,7 @@ internal static class AceStepMusicModel
             EditInputs? edit = ResolveEdit(request, config);
             // Continuation re-generates the source AND the appended tail in one pass, so the DiT duration is the sum;
             // repaint/cover run at the source's own length and ignore the requested duration.
-            double duration = edit is null ? Math.Clamp(request.Duration.Filled(), 1d, 600d) : edit.TotalSeconds;
+            double duration = edit is null ? Math.Clamp(request.Duration.Filled(), 1d, MaxSeconds) : edit.TotalSeconds;
             // Upstream SFT_GEN_PROMPT layout: the DiT is trained on THIS format — a bare style string is
             // out-of-distribution.
             string caption = string.IsNullOrWhiteSpace(request.Genre) ? "pop" : request.Genre;
@@ -220,16 +227,10 @@ internal static class AceStepMusicModel
                 // Optional 5 Hz LM planner: caption+lyrics → FSQ codes → detokenized 25 Hz hints.
                 Tensor? lmHints = null;
                 bool lmThink = false;
-                string lmKind = (request.LmModel ?? string.Empty).Trim().ToLowerInvariant();
-                if (edit is not null && lmKind is not ("" or "none" or "disabled"))
+                AceStepRequestRules.PlannerWithEdit(request);
+                if (MusicRequestValidator.PlannerSelected(request.LmModel))
                 {
-                    throw new NotSupportedException(
-                        $"ACE-Step '{edit.Mode}' and the 5 Hz LM planner both occupy the src_latents slot — "
-                        + "disable the planner (LmModel = \"none\") to use an audio-conditioned edit mode.");
-                }
-                if (lmKind is not ("" or "none" or "disabled"))
-                {
-                    AceStepLmPlanner planner = plannerHolder.GetOrLoad(lmKind);
+                    AceStepLmPlanner planner = plannerHolder.GetOrLoad(request.LmModel!.Trim().ToLowerInvariant());
                     lmThink = request.Thinking.Filled();
                     (int[] codes, string _) = planner.Plan(device, caption, lyrics, duration, new AceStepPlannerOptions
                     {
@@ -281,7 +282,9 @@ internal static class AceStepMusicModel
             }
         }
 
-        return new MusicRunner(48_000, Synth, pipeline, detokenizer, plannerHolder, qwen, tokenizer, mainLoader, vaeLoader, qwenLoader);
+        IMusicRunner runner = new MusicRunner(48_000, Synth, pipeline, vae, detokenizer, plannerHolder, qwen, tokenizer, mainLoader, vaeLoader, qwenLoader);
+        scope.Commit();
+        return runner;
     }
 
     /// <summary>Copies a (possibly bf16) tensor into a fresh owned F32 tensor the pipeline can retain.</summary>
@@ -334,10 +337,10 @@ internal static class AceStepMusicModel
         }
         double sourceSeconds = Math.Min(left.Length, right.Length) / (double)config.SampleRate;
         double total = mode == "continuation" ? sourceSeconds + Math.Max(request.Duration.Filled(), 0d) : sourceSeconds;
-        if (total < 1d || total > 600d)
+        if (total < 1d || total > MaxSeconds)
         {
             throw new ArgumentException(
-                $"ACE-Step '{mode}' resolves to a {total:0.0}s generation; the pipeline accepts 1..600 s "
+                $"ACE-Step '{mode}' resolves to a {total:0.0}s generation; the pipeline accepts 1..{MaxSeconds:0} s "
                 + $"(source is {sourceSeconds:0.0}s).", nameof(request));
         }
         if (mode == "continuation" && request.Duration.Filled() < 1d / config.LatentRate)
@@ -347,12 +350,8 @@ internal static class AceStepMusicModel
         }
         if (mode == "repaint")
         {
-            if (request.RepaintEnd <= request.RepaintStart)
-            {
-                throw new ArgumentException(
-                    $"ACE-Step 'repaint' needs RepaintEnd > RepaintStart; got [{request.RepaintStart:0.00}, {request.RepaintEnd:0.00}] s.", nameof(request));
-            }
-            if (request.RepaintStart < 0d || request.RepaintStart >= sourceSeconds)
+            AceStepRequestRules.RepaintSpan(request);
+            if (request.RepaintStart >= sourceSeconds)
             {
                 throw new ArgumentException(
                     $"ACE-Step 'repaint' span starts at {request.RepaintStart:0.00}s, outside the {sourceSeconds:0.0}s source.", nameof(request));
@@ -512,23 +511,25 @@ internal static class AceStepMusicModel
 
         // The CPU kernels are F32-only; GPU backends read the bf16 checkpoint as it is.
         bool castToF32 = context.Backend.Device.IsCpu;
+        using LoadScope scope = new();
         (Dictionary<string, Tensor> ditWeights, Dictionary<string, Tensor> dcaeWeights,
             Dictionary<string, Tensor> vocoderWeights, Dictionary<string, Tensor> textWeights,
             SafeTensorsLoader loader) = AceStepCheckpointConverter.LoadV1AllInOne(mainPath, castToF32);
+        scope.Add(loader);
 
         AceStepConfig config = new AceStepConfig();
-        AceStepDit dit = new AceStepDit(config);
+        AceStepDit dit = scope.Add(new AceStepDit(config));
         dit.LoadWeights(ditWeights);
         MusicDcaeDecoder dcae = new MusicDcaeDecoder();
         dcae.LoadWeights(dcaeWeights);
         AdaMosHiFiGanV1 vocoder = new AdaMosHiFiGanV1();
         vocoder.LoadWeights(vocoderWeights);
-        T5TextEncoder textEncoder = new T5TextEncoder(T5TextEncoderConfig.Umt5Base);
+        T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(T5TextEncoderConfig.Umt5Base));
         textEncoder.LoadWeights(textWeights);
         T5Tokenizer textTokenizer = T5Tokenizer.CreateUmt5(maxLength: 256);
         AceStepLyricTokenizer lyricTokenizer = AceStepLyricTokenizer.FromTokenizerJson(lyricVocabPath);
 
-        AceStepPipeline pipeline = new AceStepPipeline(context.Backend, dit, dcae, vocoder, config);
+        AceStepPipeline pipeline = scope.Add(new AceStepPipeline(context.Backend, dit, dcae, vocoder, config));
         Logs.Info($"[Audio][ACE-Step] Loaded v1 3.5B all-in-one '{Path.GetFileName(mainPath)}' "
             + "(44.1 kHz stereo; DiT, DCAE, vocoder and UMT5 all from the selected checkpoint).");
 
@@ -541,26 +542,18 @@ internal static class AceStepMusicModel
                     "ACE-Step v1 has no audio-conditioned edit path — continuation/repaint/cover are ACE-Step 1.5 features. "
                     + "Pick a 1.5 checkpoint or remove the Source Audio.");
             }
-            if (!string.IsNullOrEmpty(request.LmModel) && request.LmModel != "none")
+            if (MusicRequestValidator.PlannerSelected(request.LmModel))
             {
                 throw new NotSupportedException("The 5 Hz LM planner is ACE-Step 1.5 only — set ACE-Step LM Planner to none for v1 checkpoints.");
             }
-            string guidanceType = string.IsNullOrEmpty(request.GuidanceType) ? "apg" : request.GuidanceType.ToLowerInvariant();
-            AceStepPipeline.GuidanceMode guidanceMode = guidanceType switch
+            double v1Limit = new AceStepMusicRecipe().ConstraintsFor("v1").MaxDurationSeconds!.Value;
+            if (request.Duration.Filled() > v1Limit)
             {
-                "apg" => AceStepPipeline.GuidanceMode.Apg,
-                "cfg" => AceStepPipeline.GuidanceMode.Cfg,
-                _ => throw new NotSupportedException(
-                    $"ACE-Step v1 guidance types are apg and cfg; '{guidanceType}' is ACE-Step 1.5 only."),
-            };
-            AceStepPipeline.SamplerMode sampler = (request.InferMethod ?? string.Empty).Trim().ToLowerInvariant() switch
-            {
-                "" or "ode" or "euler" => AceStepPipeline.SamplerMode.Euler,
-                "heun" => AceStepPipeline.SamplerMode.Heun,
-                "sde" or "pingpong" => AceStepPipeline.SamplerMode.PingPong,
-                string other => throw new NotSupportedException(
-                    $"Unknown ACE-Step v1 solver '{other}' — expected ode (Euler), heun, or sde (ping-pong)."),
-            };
+                throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), request.Duration,
+                    $"ACE-Step v1 renders at most {v1Limit:0} s; {request.Duration:0.###} s was requested. Lower the duration.");
+            }
+            AceStepPipeline.GuidanceMode guidanceMode = AceStepRequestRules.V1Guidance(request.GuidanceType);
+            AceStepPipeline.SamplerMode sampler = AceStepRequestRules.V1Solver(request.InferMethod);
 
             // Upstream v1 conditions on the raw tag string via UMT5 (no SFT prompt template — that is 1.5's).
             // ERG defaults ON, matching upstream pipeline_ace_step.py.
@@ -602,7 +595,7 @@ internal static class AceStepMusicModel
                     : lyricTokenizer.TokenizeLyrics(request.Prompt,
                         string.IsNullOrWhiteSpace(request.VocalLanguage) ? null : request.VocalLanguage);
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
-                    textEmbeds, lyricIds, Math.Clamp(request.Duration.Filled(), 1d, 240d),
+                    textEmbeds, lyricIds, Math.Max(request.Duration.Filled(), 1d),
                     steps: request.InferSteps is > 0 ? request.InferSteps : null,
                     guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
                     guidanceMode: guidanceMode,
@@ -621,8 +614,10 @@ internal static class AceStepMusicModel
         }
 
         // MusicDcaeDecoder / AdaMosHiFiGanV1 are not IDisposable: their tensors are loader views (F32 copies on CPU).
-        return new MusicRunner(44100, Synth,
+        IMusicRunner runner = new MusicRunner(44100, Synth,
             pipeline as IDisposable, dit as IDisposable, textEncoder as IDisposable, loader);
+        scope.Commit();
+        return runner;
     }
 
     /// <summary>Loads the shipped silence latent (fp32 [1, 64, 15000]) into the pipeline's src-latent slot, transposed to per-frame rows. An absent file keeps the VAE-recompute fallback.</summary>

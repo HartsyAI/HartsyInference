@@ -160,3 +160,80 @@ extern "C" __global__ void __launch_bounds__(IDX_WARPS * 32) indexer_scores_f32(
     }
     if (lane == 0) scores[at] = __fmul_rn(sum, scale);
 }
+
+// indexer_scores_tiled_f32: indexer_scores_f32 over F32 keys for many query tokens at once, to the bit. A block stages IST_KEYS key rows
+// (padded a float, so the threads of a warp read 32 distinct banks) and the queries and head weights of IST_TOKENS tokens in shared memory;
+// a thread computes one (token, key) score. Each head's dot is summed as the warp kernel sums it: 32 lane partials over d = lane + 32 i,
+// i ascending, then the xor butterfly's tree as lane 0 sees it (16, 8, 4, 2, 1), each step a plain add of the same two operands.
+// Launch: grid = (ceil(keys / IST_KEYS), ceil(tokens / IST_TOKENS)), block = IST_KEYS * IST_TOKENS, dynamic shared =
+// 4 * (IST_KEYS * (dim + 1) + IST_TOKENS * heads * (dim + 1)) bytes (keys, queries, head weights), dim <= 512.
+#define IST_KEYS 32
+#define IST_TOKENS 8
+
+extern "C" __global__ void __launch_bounds__(IST_KEYS * IST_TOKENS) indexer_scores_tiled_f32(
+    float* __restrict__ scores,
+    const float* __restrict__ query,
+    const float* __restrict__ keys,
+    const float* __restrict__ headWeights,
+    const int* __restrict__ compressLens,
+    const unsigned char* __restrict__ candidates,
+    int tokens, int heads, int dim, int nkeys, float scale)
+{
+    extern __shared__ float ist[];
+    const int ldk = dim + 1, qn = heads * dim;
+    float* ks = ist;                              // [IST_KEYS][dim + 1]
+    float* qs = ks + IST_KEYS * ldk;              // [IST_TOKENS][heads * dim]
+    float* ws = qs + IST_TOKENS * qn;             // [IST_TOKENS][heads]
+    const int n0 = blockIdx.x * IST_KEYS, t0 = blockIdx.y * IST_TOKENS;
+    for (int i = threadIdx.x; i < IST_KEYS * dim; i += blockDim.x)
+    {
+        const int r = i / dim, c = i - r * dim, n = n0 + r;
+        ks[r * ldk + c] = n < nkeys ? keys[(long long)n * dim + c] : 0.0f;
+    }
+    for (int i = threadIdx.x; i < IST_TOKENS * qn; i += blockDim.x)
+    {
+        const int r = i / qn, t = t0 + r;
+        qs[i] = t < tokens ? query[(long long)t * qn + (i - r * qn)] : 0.0f;
+    }
+    for (int i = threadIdx.x; i < IST_TOKENS * heads; i += blockDim.x)
+    {
+        const int r = i / heads, t = t0 + r;
+        ws[i] = t < tokens ? headWeights[(long long)t * heads + (i - r * heads)] : 0.0f;
+    }
+    __syncthreads();
+
+    const int kn = threadIdx.x % IST_KEYS, tt = threadIdx.x / IST_KEYS;
+    const int n = n0 + kn, t = t0 + tt;
+    if (n >= nkeys || t >= tokens) return;
+    const long long at = (long long)t * nkeys + n;
+    if (n >= compressLens[t] || (candidates != nullptr && candidates[at] == 0))
+    {
+        scores[at] = __int_as_float(0xff800000);
+        return;
+    }
+    const float* kr = ks + kn * ldk;
+    float sum = 0.0f;
+    for (int h = 0; h < heads; h++)
+    {
+        const float* q = qs + tt * qn + h * dim;
+        float p[32];
+        #pragma unroll
+        for (int l = 0; l < 32; l++)
+        {
+            float a = 0.0f;
+            for (int d = l; d < dim; d += 32) a = __fadd_rn(a, __fmul_rn(q[d], kr[d]));
+            p[l] = a;
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; j++) p[j] = __fadd_rn(p[j], p[j + 16]);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) p[j] = __fadd_rn(p[j], p[j + 8]);
+        #pragma unroll
+        for (int j = 0; j < 4; j++) p[j] = __fadd_rn(p[j], p[j + 4]);
+        #pragma unroll
+        for (int j = 0; j < 2; j++) p[j] = __fadd_rn(p[j], p[j + 2]);
+        const float dot = __fadd_rn(p[0], p[1]);
+        sum = __fadd_rn(sum, __fmul_rn(fmaxf(dot, 0.0f), ws[tt * heads + h]));
+    }
+    scores[at] = __fmul_rn(sum, scale);
+}

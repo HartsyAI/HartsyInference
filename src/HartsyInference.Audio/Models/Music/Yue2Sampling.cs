@@ -34,20 +34,30 @@ public sealed record Yue2Sampling
     public static Yue2Sampling Semantic => new();
 
     /// <summary>Throws if the settings are outside what the release protocol accepts.</summary>
-    public void Validate()
+    public void Validate() => Validate(static name => name);
+
+    /// <summary>Throws if the settings are outside what the release protocol accepts, naming each setting as <paramref name="fieldName"/> maps its property
+    /// name, so a caller whose request spells the knobs differently gets its own names back.</summary>
+    public void Validate(Func<string, string> fieldName)
     {
+        ArgumentNullException.ThrowIfNull(fieldName);
+        string temperature = fieldName(nameof(Temperature)), topP = fieldName(nameof(TopP)), topK = fieldName(nameof(TopK));
+        string penalty = fieldName(nameof(RepetitionPenalty)), window = fieldName(nameof(PenaltyWindow));
+        string minTokens = fieldName(nameof(MinTokens)), maxTokens = fieldName(nameof(MaxTokens));
         if (!float.IsFinite(Temperature) || Temperature is < 0 or > 5)
-            throw new ArgumentOutOfRangeException(nameof(Temperature), Temperature, "Temperature must be in [0, 5].");
+            throw new ArgumentOutOfRangeException(temperature, Temperature, $"{temperature} must be in [0, 5].");
         if (!float.IsFinite(TopP) || TopP is <= 0 or > 1)
-            throw new ArgumentOutOfRangeException(nameof(TopP), TopP, "top_p must be in (0, 1].");
+            throw new ArgumentOutOfRangeException(topP, TopP, $"{topP} must be in (0, 1].");
         if (TopK < 1)
-            throw new ArgumentOutOfRangeException(nameof(TopK), TopK, "top_k must be at least 1.");
+            throw new ArgumentOutOfRangeException(topK, TopK, $"{topK} must be at least 1.");
         if (!float.IsFinite(RepetitionPenalty) || RepetitionPenalty <= 0)
-            throw new ArgumentOutOfRangeException(nameof(RepetitionPenalty), RepetitionPenalty, "The repetition penalty must be positive and finite.");
+            throw new ArgumentOutOfRangeException(penalty, RepetitionPenalty, $"{penalty} must be positive and finite.");
         if (PenaltyWindow is < 1 or > 100)
-            throw new ArgumentOutOfRangeException(nameof(PenaltyWindow), PenaltyWindow, "The penalty window must be in [1, 100].");
-        if (MaxTokens < 1 || MinTokens < 0 || MinTokens > MaxTokens)
-            throw new ArgumentOutOfRangeException(nameof(MinTokens), "Require 0 <= min_tokens <= max_tokens and max_tokens >= 1.");
+            throw new ArgumentOutOfRangeException(window, PenaltyWindow, $"{window} must be in [1, 100].");
+        if (MaxTokens < 1)
+            throw new ArgumentOutOfRangeException(maxTokens, MaxTokens, $"{maxTokens} must be at least 1.");
+        if (MinTokens < 0 || MinTokens > MaxTokens)
+            throw new ArgumentOutOfRangeException(minTokens, MinTokens, $"{minTokens} must be between 0 and {MaxTokens} (the token budget of this pass).");
     }
 }
 

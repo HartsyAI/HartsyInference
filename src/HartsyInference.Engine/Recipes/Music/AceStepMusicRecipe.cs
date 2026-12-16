@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Audio;
 
 namespace HartsyInference.Engine.Recipes.Music;
@@ -38,14 +39,61 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
         LmTopP = 0.9,
     };
 
-    /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints { MaxDurationSeconds = 600 };
+    /// <remarks>The 1.5 pipeline. It has no ERG stage: its loader throws on the ERG toggles, so they are refused by name.</remarks>
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        MaxDurationSeconds = 600,
+        Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Shift | MusicInputs.Solver
+            | MusicInputs.GuidanceType | MusicInputs.CfgInterval | MusicInputs.Metas | MusicInputs.VocalLanguage
+            | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint | MusicInputs.Cover,
+        Refused = MusicInputs.Erg,
+        LengthFromSource = MusicInputs.Cover | MusicInputs.Repaint,
+    };
+
+    /// <summary>The v1 pipeline: ERG on, no shift, no cfg interval, no metas, and no edit modes or LM planner (its loader throws on them).</summary>
+    private static readonly MusicConstraints V1Constraints = new MusicConstraints
+    {
+        MaxDurationSeconds = V1MaxDurationSeconds,
+        Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Solver | MusicInputs.GuidanceType
+            | MusicInputs.Erg | MusicInputs.VocalLanguage,
+        Refused = MusicInputs.LmPlanner,
+    };
 
     /// <inheritdoc/>
     public IReadOnlyList<string> Variants { get; } =
     [
         "turbo", "turbo-shift1", "turbo-shift3", "turbo-continuous", "sft", "base", "xl-turbo", "xl-sft", "xl-base",
     ];
+
+    /// <summary>The v1 pipeline renders at most 240 s, against the 1.5 model's 600.</summary>
+    public const double V1MaxDurationSeconds = 240;
+
+    /// <summary>The name <see cref="VariantOf"/> gives a v1 checkpoint. No catalog id or alias selects v1: it is only ever a placed file.</summary>
+    public const string V1Variant = "v1";
+
+    /// <inheritdoc/>
+    public MusicConstraints ConstraintsFor(string variant) => IsV1(variant) ? V1Constraints : Constraints;
+
+    private static bool IsV1(string variant) =>
+        string.Equals((variant ?? string.Empty).Trim(), V1Variant, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc/>
+    public string? VariantOf(string checkpointPath)
+    {
+        try
+        {
+            return AceStepMusicModel.SniffHeader(checkpointPath).IsV1 ? V1Variant : null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Missing or unreadable: the family's own limits apply and the load reports the file.
+            return null;
+        }
+    }
+
+    /// <inheritdoc/>
+    public void ValidateRequest(MusicRequest request, string variant) =>
+        AceStepRequestRules.Validate(request, IsV1(variant));
 
     /// <inheritdoc/>
     public MusicDefaults DefaultsFor(string variant)
