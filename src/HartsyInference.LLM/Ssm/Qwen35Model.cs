@@ -532,6 +532,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
                 ropeScaling = ReadGgufRopeScaling(m, arch);
             }
+            else
+            {
+                PreparePlainLinearAttention(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
+            }
 
             Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
                 numHeads, numKvHeads, attnHeadDim, rotaryDim, ropeTheta,
