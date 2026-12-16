@@ -41,17 +41,39 @@ public sealed class AceFlashMusicModelTests
     }
 
     [Fact]
+    public void TheScore_TravelsUnderTheSharedKeys()
+    {
+        AceFlashSong song = new(AceFlashPlan.Parse("<think>\nduration: 60\n</think>"), 60, "X:1\nK:C\nCDEF|\n", true, [1]);
+        Dictionary<string, string> meta = AceFlashMusicModel.Describe(song);
+        Assert.Equal((song.Score, "true"), (meta["abc"], meta["abcTruncated"]));
+        meta = AceFlashMusicModel.Describe(song with { Score = null, ScoreTruncated = false });
+        Assert.False(meta.ContainsKey("abc"));
+        Assert.Equal("false", meta["abcTruncated"]);
+    }
+
+    [Fact]
     public void Fields_ReachTheStageTheyBelongTo()
     {
         AceFlashSongRequest song = AceFlashMusicModel.BuildRequest(Request() with
         {
             Seed = 7, Duration = 45, Bpm = 96, KeyScale = "D major", TimeSignature = "3", VocalLanguage = "en",
-            Temperature = 0.8, TopK = 50, TopP = 0.9, RepetitionPenalty = 1.1, LmTemperature = 0.7, LmTopK = 20, LmTopP = 0.85,
         });
         Assert.Equal("Warm folk, acoustic guitar", song.Caption);
         Assert.Equal("[Verse]\nMorning light", song.Lyrics);
         Assert.Equal((7, 45.0, 96), ((int)song.Seed, song.Duration!.Value, song.Bpm!.Value));
         Assert.Equal(("D major", "3", "en"), (song.KeyScale, song.TimeSignature, song.Language));
+        Assert.Equal((AceFlashSolver.DefaultSteps, 1f, false), (song.Steps, song.Shift, song.WholeSong));
+        song = AceFlashMusicModel.BuildRequest(Request() with { InferSteps = 8, Shift = 2.5, WholeSong = true });
+        Assert.Equal((8, 2.5f, true), (song.Steps, song.Shift, song.WholeSong));
+    }
+
+    [Fact]
+    public void Sampling_ReachesTheStageItBelongsTo()
+    {
+        AceFlashSongRequest song = AceFlashMusicModel.BuildRequest(Request() with
+        {
+            Temperature = 0.8, TopK = 50, TopP = 0.9, RepetitionPenalty = 1.1, LmTemperature = 0.7, LmTopK = 20, LmTopP = 0.85,
+        });
         Assert.Equal(AceFlashSampling.Music with { Temperature = 0.8f, TopK = 50, TopP = 0.9f, RepetitionPenalty = 1.1f }, song.MusicSampling);
         Assert.Equal(AceFlashSampling.Plan with { Temperature = 0.7f, TopK = 20, TopP = 0.85f }, song.PlanSampling);
     }

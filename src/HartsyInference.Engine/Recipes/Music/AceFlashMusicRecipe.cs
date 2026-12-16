@@ -29,5 +29,5 @@ public sealed class AceFlashMusicRecipe : IMusicRecipe
     };
 
     /// <inheritdoc/>
-    public void ValidateRequest(MusicRequest request, string variant) => AceFlashMusicModel.BuildRequest(request);
+    public void ValidateRequest(MusicRequest request, string variant) => AceFlashMusicModel.BuildRequest(request).Validate();
 }

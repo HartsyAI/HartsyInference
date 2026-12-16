@@ -86,13 +86,15 @@ internal static class MusicRequestValidator
         return ignored;
     }
 
-    /// <summary>Refuses a score or budget request on a family that plans no score.</summary>
-    /// <exception cref="NotSupportedException">The family declares inputs and has no score planning.</exception>
+    /// <summary>Refuses a score or budget request on a family that plans no score, or plans one only on the way to audio.</summary>
+    /// <exception cref="NotSupportedException">The family declares inputs without <see cref="MusicInputs.ScoreAlone"/>.</exception>
     internal static void RequireScorePlanning(string modelId, MusicConstraints constraints, string what)
     {
-        if (constraints.Inputs is MusicInputs read && !read.HasFlag(MusicInputs.ScorePlanning))
+        if (constraints.Inputs is MusicInputs read && !read.HasFlag(MusicInputs.ScoreAlone))
         {
-            throw new NotSupportedException($"The '{modelId}' music family plans no score, so it cannot {what}.");
+            throw new NotSupportedException(read.HasFlag(MusicInputs.ScorePlanning)
+                ? $"The '{modelId}' music family writes its score only on the way to audio, so it cannot {what} alone. Ask for the song; the score comes with it."
+                : $"The '{modelId}' music family plans no score, so it cannot {what}.");
         }
     }
 

@@ -204,6 +204,18 @@ public sealed class MusicRequestChecksTests
         Assert.Contains("'musicgen'", error.Message);
     }
 
+    /// <summary>Reading the score's settings is not the same as returning a score without audio.</summary>
+    [Theory]
+    [InlineData("plan a score")]
+    [InlineData("report a context budget")]
+    public void AScoreAloneNeedsItsOwnFlag(string what)
+    {
+        MusicRequestValidator.RequireScorePlanning("yue2", Recipe("yue2").Constraints, what);
+        MusicConstraints reads = new() { Inputs = MusicInputs.ScorePlanning };
+        Assert.Contains(what, Assert.Throws<NotSupportedException>(() => MusicRequestValidator.RequireScorePlanning("other", reads, what)).Message);
+        Assert.Empty(MusicRequestValidator.CheckInputs("other", reads, new MusicRequest { Prompt = "a", Yue2Cot = "full" }));
+    }
+
     [Theory]
     [MemberData(nameof(LimitedVariants))]
     public void ADurationPastTheLimitIsRefusedAndTheLimitItPrintsIsItselfAccepted(string family, string variant)

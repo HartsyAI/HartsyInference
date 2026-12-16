@@ -402,19 +402,8 @@ public sealed class AukPipeline : IAudioPipeline, IDisposable
         return samples;
     }
 
-    private static T RunStage<T>(IBackend backend, IEnumerable<Tensor> weights, bool release, Func<T> stage)
-    {
-        List<Tensor> held = [.. weights];
-        backend.PreloadWeights(held);
-        try
-        {
-            return stage();
-        }
-        finally
-        {
-            if (release) backend.FreeWeights(held);
-        }
-    }
+    private static T RunStage<T>(IBackend backend, IEnumerable<Tensor> weights, bool release, Func<T> stage) =>
+        WeightPlacement.Run(weights, backend.PreloadWeights, placed => { if (release) backend.FreeWeights(placed); }, stage);
 
     private void ThrowIfDisposed()
     {

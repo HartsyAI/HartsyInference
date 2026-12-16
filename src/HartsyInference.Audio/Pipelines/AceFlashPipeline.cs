@@ -22,16 +22,20 @@ public sealed class AceFlashPipeline : IDisposable
     /// <summary>The credit the model's licence asks every product that uses it to show.</summary>
     public const string Attribution = "ACE Music (https://acemusic.ai)";
 
+    /// <summary>The terms of the weights a user has to know before building on them.</summary>
+    public const string Licence = "Its weights are under the ACE Music v1 Flash Community License: show the credit \"ACE Music\" with a link to "
+        + "https://acemusic.ai, and a service whose main purpose is making music from its users' prompts needs a separate licence from ACE Music.";
+
     private const int PromptLimit = 512, LyricLimit = 2048;
 
-    private readonly AceFlashLanguageModel _writer;
+    private readonly IAceFlashWriter _writer;
     private readonly GgufTokenizer _conditionTokenizer;
     private readonly AceFlashTextEncoder _promptEncoder, _lyricEncoder;
     private readonly AceFlashFlowModel _flow;
     private readonly AceFlashDecoder _decoder;
     private int _disposed;
 
-    private AceFlashPipeline(AceFlashLanguageModel writer, GgufTokenizer conditionTokenizer, AceFlashTextEncoder promptEncoder,
+    private AceFlashPipeline(IAceFlashWriter writer, GgufTokenizer conditionTokenizer, AceFlashTextEncoder promptEncoder,
         AceFlashTextEncoder lyricEncoder, AceFlashFlowModel flow, AceFlashDecoder decoder)
     {
         _writer = writer;
@@ -42,17 +46,21 @@ public sealed class AceFlashPipeline : IDisposable
         _decoder = decoder;
     }
 
-    /// <summary>Builds the pipeline from a language model and the tensors of the other stages, which must outlive it. Takes
-    /// <paramref name="writer"/> over, also when it fails.</summary>
+    /// <summary>Builds the pipeline from a language model and the tensors of the other stages, which must outlive it. The
+    /// pipeline owns <paramref name="writer"/> from then on; when this fails, the caller still does.</summary>
     /// <param name="flow">The flow stage and its text encoders: the ComfyUI file, or the release's <c>dit/weights.safetensors</c>.</param>
     /// <param name="decoder">The audio decoder: the ComfyUI file, or the release's <c>decoder/weights.safetensors</c>.</param>
     /// <param name="conditionTokenizerJson">The <c>tokenizer.json</c> of the text encoders, which is not the language model's.</param>
     public static AceFlashPipeline Load(AceFlashLanguageModel writer, IReadOnlyDictionary<string, Tensor> flow,
+        IReadOnlyDictionary<string, Tensor> decoder, ReadOnlySpan<byte> conditionTokenizerJson) =>
+        Load((IAceFlashWriter)writer, flow, decoder, conditionTokenizerJson);
+
+    internal static AceFlashPipeline Load(IAceFlashWriter writer, IReadOnlyDictionary<string, Tensor> flow,
         IReadOnlyDictionary<string, Tensor> decoder, ReadOnlySpan<byte> conditionTokenizerJson)
     {
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(flow);
-        List<IDisposable> built = [writer];
+        List<IDisposable> built = [];
         try
         {
             using MemoryStream json = new(conditionTokenizerJson.ToArray(), writable: false);
@@ -78,28 +86,25 @@ public sealed class AceFlashPipeline : IDisposable
     }
 
     /// <summary>Writes one song.</summary>
-    /// <param name="steps">Solver intervals of the flow stage, two model calls each.</param>
-    /// <param name="shift">Moves the flow stage's times towards noise when above 1.</param>
-    /// <param name="wholeSong">Renders the latents in one piece instead of in windows, so that every moment sees the whole song. Its memory
-    /// grows with the song.</param>
     /// <param name="cleanup">What an optional cleanup takes out of the decoder's output before the loudness is set. The release has no such step,
     /// so nothing by default.</param>
     /// <param name="progress">Gets the stage's name, what is done of it and how much it has; the language model may finish before its limit.</param>
-    public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, int steps = AceFlashSolver.DefaultSteps, float shift = 1f,
-        bool wholeSong = false, AudioCleanupLevel cleanup = AudioCleanupLevel.Off,
-        Action<string, int, int>? progress = null, CancellationToken cancel = default)
+    /// <exception cref="ArgumentException">See <see cref="AceFlashSongRequest.Validate"/>.</exception>
+    public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, Action<string, int, int>? progress = null,
+        CancellationToken cancel = default, AudioCleanupLevel cleanup = AudioCleanupLevel.Off)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        request.Validate();
         Stopwatch clock = Stopwatch.StartNew();
-        AceFlashSong song = Stage(backend, _writer.EnumerateWeights(), () =>
-            _writer.Write(backend, request, (stage, done, limit) => progress?.Invoke(stage switch
-            {
-                AceFlashStage.Plan => "plan",
-                AceFlashStage.Score => "score",
-                _ => "music tokens",
-            }, done, limit), cancel));
+        Action<AceFlashStage, int, int>? writing = progress is null ? null : (stage, done, limit) => progress(stage switch
+        {
+            AceFlashStage.Plan => "plan",
+            AceFlashStage.Score => "score",
+            _ => "music tokens",
+        }, done, limit);
+        AceFlashSong song = Stage(backend, _writer.EnumerateWeights(), () => _writer.Write(backend, request, writing, cancel));
         Report($"plan, {(song.Score is null ? "no score" : "score")} and {song.Codes.Length} music tokens for {song.Duration:0.##} s planned");
 
         AceFlashCondition condition = AceFlashCondition.From(song.Plan, song.Duration, request.Caption.Trim(), (request.Lyrics ?? "").Trim());
@@ -109,18 +114,18 @@ public sealed class AceFlashPipeline : IDisposable
         cancel.ThrowIfCancellationRequested();
         using Tensor latents = Stage(backend, _flow.EnumerateWeights(), () =>
         {
-            if (!wholeSong)
+            if (!request.WholeSong)
             {
-                return OnHost(backend, AceFlashWindows.Render(backend, _flow, song.Codes, prompt, lyrics, request.Seed, steps, shift,
-                    (done, all) => progress?.Invoke("flow", done, all), cancel));
+                return OnHost(backend, AceFlashWindows.Render(backend, _flow, song.Codes, prompt, lyrics, request.Seed, request.Steps,
+                    request.Shift, (done, all) => progress?.Invoke("flow", done, all), cancel));
             }
             using AceFlashFlowModel.Song prepared = _flow.Prepare(backend, song.Codes, prompt, lyrics);
             using Tensor noise = new(new TensorShape(1, song.Codes.Length, AceFlashFlowModel.Channels), DType.F32);
             AceFlashNoise.Draw(song.Codes.Length, request.Seed).CopyTo(noise.AsSpan<float>());
-            return OnHost(backend, AceFlashSolver.Solve(backend, noise, prepared.Velocity, steps, shift,
-                done => progress?.Invoke("flow", done, steps), cancel));
+            return OnHost(backend, AceFlashSolver.Solve(backend, noise, prepared.Velocity, request.Steps, request.Shift,
+                done => progress?.Invoke("flow", done, request.Steps), cancel));
         });
-        Report($"flow stage, {steps} intervals, {(wholeSong ? "the whole song at once" : "in windows")}");
+        Report($"flow stage, {request.Steps} intervals, {(request.WholeSong ? "the whole song at once" : "in windows")}");
 
         (float[] left, float[] right) = Stage(backend, _decoder.EnumerateWeights(), () =>
             _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decoder", done, chunks), cancel));
@@ -155,16 +160,25 @@ public sealed class AceFlashPipeline : IDisposable
         }
     }
 
-    /// <summary>Runs one stage with its weights on the device and takes them off after it.</summary>
+    /// <summary>Runs one stage with its weights on the device and takes them off after it, with everything else the stage left there.</summary>
     private static T Stage<T>(IBackend backend, IEnumerable<Tensor> weights, Func<T> run)
     {
-        Tensor[] placed = [.. weights];
-        try
+        return WeightPlacement.Run(weights, Place, Release, run);
+
+        void Place(IEnumerable<Tensor> placed)
         {
-            backend.PreloadWeights(placed);
-            return run();
+            try
+            {
+                backend.PreloadWeights(placed);
+            }
+            catch
+            {
+                Release(placed);
+                throw;
+            }
         }
-        finally
+
+        void Release(IEnumerable<Tensor> placed)
         {
             backend.Sync();
             backend.FreeWeights(placed);

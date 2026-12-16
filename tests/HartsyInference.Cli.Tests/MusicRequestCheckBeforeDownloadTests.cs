@@ -1,6 +1,9 @@
 using HartsyInference.Cli.Commands;
+using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Cli.Repl;
+using HartsyInference.Engine;
+using HartsyInference.Engine.Requests;
 using Spectre.Console;
 using Spectre.Console.Cli;
 using Xunit;
@@ -88,6 +91,64 @@ public sealed class MusicRequestCheckBeforeDownloadTests
         Assert.Contains("plans no score", output);
         Assert.DoesNotContain("Download", output, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(fetchesBefore, ModelAcquisition.FetchSteps);
+    }
+
+    /// <summary>ACE Music V1 Flash is nearly 7 GB; nothing about a request it cannot run may wait for that.</summary>
+    [Theory]
+    [InlineData("300", "--bpm", "301")]
+    [InlineData("english", "--language", "english")]
+    [InlineData("temperature", "--temperature", "0.01")]
+    [InlineData("on the way to audio", "--score-only")]
+    [InlineData("without the score", "--abc-top-k", "10")]
+    [InlineData("600", "-d", "601")]
+    [InlineData("melody", "--cot", "melody", "score mode")]
+    public void ABadValueForAceMusicFlashIsRefusedBeforeTheModelIsOffered(string says, params string[] flags)
+    {
+        int fetchesBefore = ModelAcquisition.FetchSteps;
+        if (says == "melody") (says, flags) = (flags[2], flags[..2]);
+        (int code, string output) = RunMusic(["la la la", "-m", "acemusicflash", "-g", "warm folk", .. flags]);
+
+        Assert.NotEqual(0, code);
+        Assert.Contains(says, output);
+        Assert.DoesNotContain("Download", output, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(fetchesBefore, ModelAcquisition.FetchSteps);
+    }
+
+    [Fact]
+    public void TooMuchTextForAceMusicFlashIsRefusedBeforeTheModelIsOffered()
+    {
+        int fetchesBefore = ModelAcquisition.FetchSteps;
+        (int code, string output) = RunMusic(new string('a', 4097), "-m", "acemusicflash", "-g", "warm folk");
+
+        Assert.NotEqual(0, code);
+        Assert.Contains("4096 characters", output);
+        Assert.Equal(fetchesBefore, ModelAcquisition.FetchSteps);
+    }
+
+    /// <summary>Every music setting that is a flag can be set in the interactive CLI too, and reaches the request.</summary>
+    [Fact]
+    public void TheSongSettings_ReachTheRequestFromTheInteractiveCli()
+    {
+        ParamState parameters = new(Modality.Music);
+        foreach ((string key, string value) in (ReadOnlySpan<(string, string)>)[("genre", "warm folk"), ("bpm", "96"), ("key", "D major"),
+            ("time-signature", "3"), ("language", "en"), ("whole-song", "true"), ("cot", "full")])
+            Assert.True(parameters.TrySet(key, value), key);
+
+        MusicRequest request = GenerationDispatch.BuildMusicRequest("la la la", parameters);
+
+        Assert.Equal(("warm folk", 96, "D major", "3"), (request.Genre, request.Bpm, request.KeyScale, request.TimeSignature));
+        Assert.Equal(("en", true, "full"), (request.VocalLanguage, request.WholeSong, request.Yue2Cot));
+        MusicRequest unset = GenerationDispatch.BuildMusicRequest("la la la", new ParamState(Modality.Music));
+        Assert.Equal((null, null, null, null, false), (unset.Bpm, unset.KeyScale, unset.TimeSignature, unset.VocalLanguage, unset.WholeSong));
+    }
+
+    [Fact]
+    public void TheHelp_NamesTheLicenceOfAceMusicFlash()
+    {
+        (_, string output) = RunMusic("--help");
+        string text = string.Join(' ', output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("needs a separate licence from ACE Music", text);
+        Assert.Contains("https://acemusic.ai", text);
     }
 
     [Fact]
