@@ -4,10 +4,20 @@ using System.Text;
 namespace HartsyInference.ModelAssets.Tflite;
 
 /// <summary>Bounds-checked reads of a little-endian FlatBuffers image at a fixed base address; every position is
-/// absolute from the image start.</summary>
+/// absolute from the image start. Every vector and string the view materializes is charged to a budget: FlatBuffers
+/// lets many offsets share one large vector, so without it a small hostile file could ask for memory quadratic in
+/// its size.</summary>
 internal readonly unsafe struct FlatBufferView
 {
+    /// <summary>The longest string the view reads; names and descriptions are far shorter.</summary>
+    public const int MaxStringBytes = 1 << 20;
+
+    // Materialized bytes allowed per image byte, on top of a fixed allowance for tiny files.
+    private const long BudgetPerImageByte = 4;
+    private const long BudgetFloor = 16L << 20;
+
     private readonly byte* _base;
+    private readonly ReadBudget _budget;
 
     public FlatBufferView(byte* basePointer, long length)
     {
@@ -18,6 +28,7 @@ internal readonly unsafe struct FlatBufferView
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         _base = basePointer;
         Length = length;
+        _budget = new ReadBudget(BudgetFloor + (BudgetPerImageByte * length));
     }
 
     /// <summary>Image length in bytes.</summary>
@@ -147,12 +158,25 @@ internal readonly unsafe struct FlatBufferView
             return null;
         }
         (long start, int count) = ReadVectorField(table, field, 1);
+        if (count > MaxStringBytes)
+        {
+            throw new InvalidDataException($"FlatBuffers string at {start} is {count} bytes, over the "
+                + $"{MaxStringBytes}-byte limit.");
+        }
+        Charge(count * 2L);
         return Encoding.UTF8.GetString(Slice(start, count));
     }
 
-    public int[] ReadInt32VectorField(long table, int field)
+    /// <summary>Reads an <c>[int]</c> field of at most <paramref name="maxCount"/> elements.</summary>
+    public int[] ReadInt32VectorField(long table, int field, int maxCount = int.MaxValue)
     {
         (long start, int count) = ReadVectorField(table, field, 4);
+        if (count > maxCount)
+        {
+            throw new InvalidDataException($"FlatBuffers vector at {start} has {count} elements; at most {maxCount} "
+                + "are allowed there.");
+        }
+        Charge(count * 4L);
         int[] values = new int[count];
         for (int i = 0; i < count; i++)
         {
@@ -164,6 +188,7 @@ internal readonly unsafe struct FlatBufferView
     public float[] ReadSingleVectorField(long table, int field)
     {
         (long start, int count) = ReadVectorField(table, field, 4);
+        Charge(count * 4L);
         float[] values = new float[count];
         for (int i = 0; i < count; i++)
         {
@@ -175,6 +200,7 @@ internal readonly unsafe struct FlatBufferView
     public long[] ReadInt64VectorField(long table, int field)
     {
         (long start, int count) = ReadVectorField(table, field, 8);
+        Charge(count * 8L);
         long[] values = new long[count];
         for (int i = 0; i < count; i++)
         {
@@ -183,16 +209,50 @@ internal readonly unsafe struct FlatBufferView
         return values;
     }
 
+    /// <summary>Each field present in the table's vtable as one id byte and up to four stored bytes.</summary>
+    public byte[] ReadRawFields(long table)
+    {
+        long vtable = table - ReadInt32(table);
+        CheckRange(vtable, 4);
+        int vtableSize = ReadUInt16(vtable);
+        CheckRange(vtable, vtableSize);
+        List<byte> bytes = [];
+        for (int field = 0; 4 + (2 * field) + 2 <= vtableSize; field++)
+        {
+            int offset = ReadUInt16(vtable + 4 + (2 * field));
+            if (offset == 0)
+            {
+                continue;
+            }
+            long position = table + offset;
+            long count = Math.Clamp(Length - position, 0, 4);
+            bytes.Add((byte)field);
+            bytes.AddRange(Slice(position, count));
+        }
+        Charge(bytes.Count);
+        return [.. bytes];
+    }
+
     /// <summary>Positions of the tables in a vector-of-tables field.</summary>
     public long[] ReadTableVectorField(long table, int field)
     {
         (long start, int count) = ReadVectorField(table, field, 4);
+        Charge(count * 8L);
         long[] tables = new long[count];
         for (int i = 0; i < count; i++)
         {
             tables[i] = Follow(start + (4L * i));
         }
         return tables;
+    }
+
+    private void Charge(long bytes)
+    {
+        if (!_budget.TryTake(bytes))
+        {
+            throw new InvalidDataException($"Reading the FlatBuffers image would materialize more than "
+                + $"{_budget.Limit} bytes for a {Length}-byte file; offsets are shared to inflate it.");
+        }
     }
 
     private void CheckRange(long position, long count)

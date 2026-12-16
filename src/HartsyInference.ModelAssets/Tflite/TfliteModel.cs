@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using HartsyInference.Core.Memory.Host;
@@ -7,10 +8,20 @@ namespace HartsyInference.ModelAssets.Tflite;
 
 /// <summary>A read-only TFLite (LiteRT) flatbuffer model: operator codes, subgraphs with tensors and operators,
 /// buffers, signatures and metadata. Constants are returned as views of the memory-mapped file, never copied. This
-/// reads the graph and its constants only; it does not execute anything.</summary>
+/// reads the graph and its constants only; it does not execute anything. Every malformed file is refused with
+/// <see cref="InvalidDataException"/>; files that use features the reader does not resolve (external buffers) with
+/// <see cref="NotSupportedException"/>.</summary>
 public sealed unsafe class TfliteModel : IDisposable
 {
     private const int MinimumLength = 8;
+
+    /// <summary>The highest tensor rank the reader accepts; TFLite kernels support far fewer dimensions.</summary>
+    public const int MaxRank = 32;
+
+    /// <summary>The <c>BuiltinOptions</c> union type of <c>WhileOptions</c>.</summary>
+    public const byte WhileOptionsType = 93;
+
+    private const int WhileCondField = 0, WhileBodyField = 1;
 
     // Field ids from the LiteRT schema.fbs; a union takes two ids (type, then value).
     private const int ModelVersion = 0, ModelOperatorCodes = 1, ModelSubgraphs = 2, ModelDescription = 3;
@@ -39,19 +50,26 @@ public sealed unsafe class TfliteModel : IDisposable
         _pinnedBytes = pinnedBytes;
         _view = view;
         FilePath = filePath;
-        long root = ReadHeader(view);
-        SchemaVersion = view.ReadUInt32Field(root, ModelVersion, 0);
-        Description = view.ReadStringField(root, ModelDescription);
-        if (view.ReadVectorField(root, ModelExternalBuffers, 4).Count > 0)
+        try
         {
-            throw new NotSupportedException(
-                "This TFLite file keeps constants in external buffer groups, which this reader does not resolve.");
+            long root = ReadHeader(view);
+            SchemaVersion = view.ReadUInt32Field(root, ModelVersion, 0);
+            Description = view.ReadStringField(root, ModelDescription);
+            if (view.ReadVectorField(root, ModelExternalBuffers, 4).Count > 0)
+            {
+                throw new NotSupportedException(
+                    "This TFLite file keeps constants in external buffer groups, which this reader does not resolve.");
+            }
+            Buffers = ReadBuffers(view, root);
+            OperatorCodes = ReadOperatorCodes(view, root);
+            Metadata = ReadMetadata(view, root, Buffers.Count);
+            Subgraphs = ReadSubgraphs(root);
+            Signatures = ReadSignatures(view, root, Subgraphs);
         }
-        Buffers = ReadBuffers(view, root);
-        OperatorCodes = ReadOperatorCodes(view, root);
-        Metadata = ReadMetadata(view, root, Buffers.Count);
-        Subgraphs = ReadSubgraphs(root);
-        Signatures = ReadSignatures(view, root, Subgraphs);
+        catch (OverflowException e)
+        {
+            throw new InvalidDataException("A size in the TFLite file overflows; the file is corrupt.", e);
+        }
     }
 
     /// <summary>The mapped file, or null for a model parsed from memory.</summary>
@@ -95,6 +113,14 @@ public sealed unsafe class TfliteModel : IDisposable
     public static TfliteModel Open(string path)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
+        using (FileStream probe = new(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            // An empty file cannot be memory-mapped; refuse it as the too-short file it is.
+            if (probe.Length < MinimumLength)
+            {
+                throw new InvalidDataException($"'{path}' is {probe.Length} bytes, too short to be a TFLite model.");
+            }
+        }
         MmapHandle mapping = MmapHandle.OpenRead(path);
         try
         {
@@ -119,6 +145,8 @@ public sealed unsafe class TfliteModel : IDisposable
     }
 
     /// <summary>Returns a borrowed view of one buffer's bytes; empty for a buffer without data.</summary>
+    /// <exception cref="InvalidDataException">The buffer is larger than one span can address (2 GB); use
+    /// <see cref="GetConstantTensor"/>, which does not go through a span.</exception>
     public ReadOnlySpan<byte> GetBufferBytes(int bufferIndex)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(bufferIndex);
@@ -127,33 +155,22 @@ public sealed unsafe class TfliteModel : IDisposable
         return buffer.Length == 0 ? [] : View.Slice(buffer.Offset, buffer.Length);
     }
 
-    /// <summary>Whether the tensor's buffer holds data, which makes it a constant.</summary>
+    /// <summary>Whether the tensor is a constant: its buffer holds data, or, for a tensor with no elements, its buffer
+    /// declares an (empty) data field. Buffer 0 is the sentinel and never makes a constant.</summary>
     public bool HasConstantData(TfliteTensor tensor)
     {
         ArgumentNullException.ThrowIfNull(tensor);
-        return Buffers[tensor.BufferIndex].Length > 0;
+        TfliteBuffer buffer = Buffers[tensor.BufferIndex];
+        return buffer.Length > 0 || (tensor.BufferIndex != 0 && buffer.HasDataField && tensor.ElementCount == 0);
     }
 
     /// <summary>Returns a borrowed view of a constant tensor's bytes, checked against its type and shape.</summary>
-    /// <exception cref="InvalidDataException">The tensor has no data, or the data length does not match the shape.
-    /// </exception>
+    /// <exception cref="InvalidDataException">The tensor has no data, a negative dimension, or a data length that
+    /// does not match its shape; or the data is over 2 GB (use <see cref="GetConstantTensor"/>).</exception>
     public ReadOnlySpan<byte> GetConstantBytes(TfliteTensor tensor)
     {
-        ArgumentNullException.ThrowIfNull(tensor);
-        ReadOnlySpan<byte> bytes = GetBufferBytes(tensor.BufferIndex);
-        if (bytes.IsEmpty)
-        {
-            throw new InvalidDataException($"Tensor {tensor} has no constant data.");
-        }
-        int bits = tensor.Type.GetElementBits();
-        long elements = tensor.ElementCount;
-        long expected = ((elements * bits) + 7) / 8;
-        if (bits > 0 && elements >= 0 && bytes.Length != expected)
-        {
-            throw new InvalidDataException(
-                $"Tensor {tensor} holds {bytes.Length} bytes, but its shape and type need {expected}.");
-        }
-        return bytes;
+        TfliteBuffer buffer = CheckConstant(tensor);
+        return buffer.Length == 0 ? [] : View.Slice(buffer.Offset, buffer.Length);
     }
 
     /// <summary>Returns a borrowed, typed view of a constant tensor; <typeparamref name="T"/> must have the tensor's
@@ -171,11 +188,20 @@ public sealed unsafe class TfliteModel : IDisposable
     }
 
     /// <summary>Returns a constant as an engine tensor that borrows the mapped bytes, with the file's shape (a scalar
-    /// as shape <c>[1]</c>); the tensor keeps the model's storage alive and must not be written.</summary>
+    /// as shape <c>[1]</c>); it must not be written. As with the safetensors and GGUF loaders, the tensor roots the
+    /// model so the garbage collector cannot unmap it, but an explicit <see cref="Dispose"/> still does: do not
+    /// dispose the model while its tensors are in use. Constants over 2 GB are served too, since this does not go
+    /// through a span.</summary>
     /// <exception cref="NotSupportedException">The element type has no engine dtype.</exception>
+    /// <exception cref="InvalidDataException">The constant is malformed (see <see cref="GetConstantBytes"/>), has no
+    /// elements, or is not aligned to its element size.</exception>
     public Tensor GetConstantTensor(TfliteTensor tensor)
     {
-        ReadOnlySpan<byte> bytes = GetConstantBytes(tensor);
+        TfliteBuffer buffer = CheckConstant(tensor);
+        if (buffer.Length == 0)
+        {
+            throw new InvalidDataException($"Tensor {tensor} has no elements, which an engine tensor cannot hold.");
+        }
         DType dtype = tensor.Type switch
         {
             TfliteTensorType.Float32 => DType.F32,
@@ -188,46 +214,81 @@ public sealed unsafe class TfliteModel : IDisposable
             TfliteTensorType.UInt8 => DType.U8,
             _ => throw new NotSupportedException($"Tensor {tensor} has type {tensor.Type}, which has no engine dtype.")
         };
-        long[] dims = tensor.Shape.Count == 0 ? [1] : [.. tensor.Shape.Select(d => (long)d)];
-        fixed (byte* pointer = bytes)
+        byte* pointer = View.Pointer(buffer.Offset, buffer.Length);
+        if ((nuint)pointer % (nuint)dtype.SizeInBytes != 0)
         {
-            Tensor view = new(pointer, new TensorShape(dims), dtype);
-            view.SetKeepAlive(this);
-            return view;
+            throw new InvalidDataException($"Tensor {tensor} starts at a byte not aligned to its "
+                + $"{dtype.SizeInBytes}-byte elements.");
         }
+        long[] dims = tensor.Shape.Count == 0 ? [1] : [.. tensor.Shape.Select(d => (long)d)];
+        Tensor view = new(pointer, new TensorShape(dims), dtype);
+        view.SetKeepAlive(this);
+        return view;
     }
 
-    /// <summary>A sha256 digest of the graph structure: every subgraph's operator codes in order, with the type and
-    /// shape of each constant input. Constant values and tensor names are left out, so the digest pins the layout a
-    /// loader maps weights from by position, and a re-exported file with another layout fails fast.</summary>
+    /// <summary>The condition and body subgraph indices of a WHILE operator, checked against this model.</summary>
+    /// <exception cref="ArgumentException">The operator is not a WHILE with <c>WhileOptions</c>.</exception>
+    /// <exception cref="InvalidDataException">An index is outside the subgraph table, or names subgraph 0.</exception>
+    public (int Condition, int Body) GetWhileSubgraphs(TfliteOperator op)
+    {
+        ArgumentNullException.ThrowIfNull(op);
+        if (op.BuiltinCode != TfliteBuiltinOperator.While || op.BuiltinOptions.UnionType != WhileOptionsType
+            || !op.BuiltinOptions.IsPresent)
+        {
+            throw new ArgumentException($"Operator {op} is not a WHILE with WhileOptions.", nameof(op));
+        }
+        int condition = op.BuiltinOptions.GetInt32(WhileCondField);
+        int body = op.BuiltinOptions.GetInt32(WhileBodyField);
+        foreach (int index in (ReadOnlySpan<int>)[condition, body])
+        {
+            if (index <= 0 || index >= Subgraphs.Count)
+            {
+                throw new InvalidDataException($"WHILE operator {op} names subgraph {index}, outside 1.."
+                    + $"{Subgraphs.Count - 1}.");
+            }
+        }
+        return (condition, body);
+    }
+
+    /// <summary>A sha256 digest of the graph structure, for loaders that map weights by graph position: per
+    /// subgraph its inputs and outputs, and per operator its builtin code, custom name, version, input and output
+    /// tensor indices, the type and shape of each constant input, and its options (union type and raw field bytes).
+    /// Constant values and tensor names are left out. A file re-exported with another layout or wiring gives another
+    /// digest; so may a re-serialization of the same graph, since option fields are hashed as stored.</summary>
     public string ComputeStructureFingerprint()
     {
         StringBuilder text = new();
         foreach (TfliteSubgraph subgraph in Subgraphs)
         {
-            text.Append('#').Append(subgraph.Index).Append('\n');
+            text.Append('#').Append(Invariant(subgraph.Index)).Append(" in ").Append(Join(subgraph.Inputs))
+                .Append(" out ").Append(Join(subgraph.Outputs)).Append('\n');
             foreach (TfliteOperator op in subgraph.Operators)
             {
-                text.Append((int)op.BuiltinCode);
+                text.Append(Invariant((int)op.BuiltinCode)).Append('/').Append(op.Code.CustomCode ?? string.Empty)
+                    .Append('/').Append(Invariant(op.Code.Version)).Append(" in ").Append(Join(op.Inputs))
+                    .Append(" out ").Append(Join(op.Outputs)).Append(" const");
                 foreach (int input in op.Inputs)
                 {
-                    TfliteTensor? constant = input >= 0 && HasConstantData(subgraph.Tensors[input])
-                        ? subgraph.Tensors[input] : null;
                     text.Append('|');
-                    if (constant is null)
+                    if (input < 0 || !HasConstantData(subgraph.Tensors[input]))
                     {
                         text.Append('-');
                         continue;
                     }
-                    text.Append((int)constant.Type).Append(':').Append(string.Join(',', constant.Shape));
+                    TfliteTensor constant = subgraph.Tensors[input];
+                    text.Append(Invariant((int)constant.Type)).Append(':').Append(Join(constant.Shape));
                 }
+                AppendOptions(text, op.BuiltinOptions);
+                AppendOptions(text, op.BuiltinOptions2);
                 text.Append('\n');
             }
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))).ToLowerInvariant();
     }
 
-    /// <summary>Releases the mapping; views returned earlier must not be used afterwards.</summary>
+    /// <summary>Releases the mapping. Spans and tensors returned earlier point into it and must not be used
+    /// afterwards; tensors keep the model from being collected, not from being disposed (the safetensors and GGUF
+    /// loaders have the same contract).</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -236,6 +297,51 @@ public sealed unsafe class TfliteModel : IDisposable
         }
         Interlocked.Exchange(ref _mapping, null)?.Dispose();
         _pinnedBytes = null;
+    }
+
+    private static void AppendOptions(StringBuilder text, TfliteOptions options)
+    {
+        text.Append(" opt ").Append(Invariant(options.UnionType));
+        if (options.IsPresent)
+        {
+            text.Append(':').Append(Convert.ToHexString(options.ReadRawFields()));
+        }
+    }
+
+    private static string Invariant(int value) => value.ToString(CultureInfo.InvariantCulture);
+
+    private static string Join(IReadOnlyList<int> values) =>
+        string.Join(',', values.Select(v => v.ToString(CultureInfo.InvariantCulture)));
+
+    /// <summary>Checks a constant tensor against its buffer: present, no negative dimension, and exactly the bytes
+    /// its shape and type need, computed so that a huge shape cannot wrap around.</summary>
+    private TfliteBuffer CheckConstant(TfliteTensor tensor)
+    {
+        ArgumentNullException.ThrowIfNull(tensor);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!HasConstantData(tensor))
+        {
+            throw new InvalidDataException($"Tensor {tensor} has no constant data.");
+        }
+        TfliteBuffer buffer = Buffers[tensor.BufferIndex];
+        long elements = tensor.ElementCount;
+        if (elements < 0)
+        {
+            throw new InvalidDataException($"Tensor {tensor} has a negative or overflowing shape.");
+        }
+        int bits = tensor.Type.GetElementBits();
+        if (bits > 0)
+        {
+            // Compare against what the buffer could hold before multiplying, so elements * bits cannot overflow.
+            long maxElements = buffer.Length * 8L / bits;
+            long expected = elements <= maxElements ? ((elements * bits) + 7) / 8 : -1;
+            if (expected != buffer.Length)
+            {
+                throw new InvalidDataException($"Tensor {tensor} holds {buffer.Length} bytes, which does not match "
+                    + $"{elements} elements of {bits} bits.");
+            }
+        }
+        return buffer;
     }
 
     private static long ReadHeader(FlatBufferView view)
@@ -267,11 +373,12 @@ public sealed unsafe class TfliteModel : IDisposable
                     throw new InvalidDataException($"Buffer {i} spans {size} bytes at offset {offset}, past the end "
                         + $"of the {view.Length}-byte file.");
                 }
-                buffers[i] = new TfliteBuffer((long)offset, (long)size, true);
+                buffers[i] = new TfliteBuffer((long)offset, (long)size, true, true);
                 continue;
             }
+            bool hasData = view.FieldPosition(tables[i], BufferData) >= 0;
             (long start, int count) = view.ReadVectorField(tables[i], BufferData, 1);
-            buffers[i] = new TfliteBuffer(count == 0 ? 0 : start, count, false);
+            buffers[i] = new TfliteBuffer(count == 0 ? 0 : start, count, false, hasData);
         }
         return buffers;
     }
@@ -284,6 +391,13 @@ public sealed unsafe class TfliteModel : IDisposable
         {
             int deprecated = (sbyte)view.ReadByteField(tables[i], CodeDeprecatedBuiltin, 0);
             int builtin = view.ReadInt32Field(tables[i], CodeBuiltin, 0);
+            // 127 in the byte field means "the real code is in the int32 field"; without that field it names nothing.
+            if (deprecated == (int)TfliteBuiltinOperator.PlaceholderForGreaterOpCodes
+                && view.FieldPosition(tables[i], CodeBuiltin) < 0)
+            {
+                throw new InvalidDataException($"Operator code {i} defers to the extended builtin field, which is "
+                    + "missing.");
+            }
             codes[i] = new TfliteOperatorCode((TfliteBuiltinOperator)Math.Max(deprecated, builtin),
                 view.ReadStringField(tables[i], CodeCustom), view.ReadInt32Field(tables[i], CodeVersion, 1));
         }
@@ -309,8 +423,10 @@ public sealed unsafe class TfliteModel : IDisposable
         for (int s = 0; s < tables.Length; s++)
         {
             TfliteTensor[] tensors = ReadTensors(_view, tables[s], Buffers.Count);
-            int[] inputs = CheckTensorIndices(_view.ReadInt32VectorField(tables[s], SubgraphInputs), tensors.Length);
-            int[] outputs = CheckTensorIndices(_view.ReadInt32VectorField(tables[s], SubgraphOutputs), tensors.Length);
+            int[] inputs = CheckTensorIndices(_view.ReadInt32VectorField(tables[s], SubgraphInputs), tensors.Length,
+                allowOmitted: false);
+            int[] outputs = CheckTensorIndices(_view.ReadInt32VectorField(tables[s], SubgraphOutputs), tensors.Length,
+                allowOmitted: false);
             long[] operatorTables = _view.ReadTableVectorField(tables[s], SubgraphOperators);
             TfliteOperator[] operators = new TfliteOperator[operatorTables.Length];
             for (int o = 0; o < operatorTables.Length; o++)
@@ -348,7 +464,8 @@ public sealed unsafe class TfliteModel : IDisposable
             }
             tensors[t] = new TfliteTensor(t, view.ReadStringField(table, TensorName) ?? string.Empty,
                 (TfliteTensorType)view.ReadByteField(table, TensorType, 0),
-                view.ReadInt32VectorField(table, TensorShape), view.ReadInt32VectorField(table, TensorShapeSignature),
+                view.ReadInt32VectorField(table, TensorShape, MaxRank),
+                view.ReadInt32VectorField(table, TensorShapeSignature, MaxRank),
                 CheckIndex(view.ReadUInt32Field(table, TensorBuffer, 0), bufferCount, "tensor buffer"),
                 view.ReadBoolField(table, TensorIsVariable, false), view.ReadBoolField(table, TensorHasRank, false),
                 quantization);
@@ -364,9 +481,10 @@ public sealed unsafe class TfliteModel : IDisposable
         TfliteOptions options2 = new(this, _view.ReadByteField(table, OpOptions2Type, 0),
             _view.ReadTableField(table, OpOptions2));
         return new TfliteOperator(index, OperatorCodes[code],
-            CheckTensorIndices(_view.ReadInt32VectorField(table, OpInputs), tensorCount),
-            CheckTensorIndices(_view.ReadInt32VectorField(table, OpOutputs), tensorCount),
-            CheckTensorIndices(_view.ReadInt32VectorField(table, OpIntermediates), tensorCount), options, options2);
+            CheckTensorIndices(_view.ReadInt32VectorField(table, OpInputs), tensorCount, allowOmitted: true),
+            CheckTensorIndices(_view.ReadInt32VectorField(table, OpOutputs), tensorCount, allowOmitted: true),
+            CheckTensorIndices(_view.ReadInt32VectorField(table, OpIntermediates), tensorCount, allowOmitted: false),
+            options, options2);
     }
 
     private static TfliteSignature[] ReadSignatures(FlatBufferView view, long root,
@@ -399,11 +517,14 @@ public sealed unsafe class TfliteModel : IDisposable
         return maps;
     }
 
-    private static int[] CheckTensorIndices(int[] indices, int tensorCount)
+    /// <summary>Checks tensor indices; -1 (an omitted optional tensor) is allowed only on operator inputs and
+    /// outputs.</summary>
+    private static int[] CheckTensorIndices(int[] indices, int tensorCount, bool allowOmitted)
     {
+        int lowest = allowOmitted ? -1 : 0;
         foreach (int index in indices)
         {
-            if (index < -1 || index >= tensorCount)
+            if (index < lowest || index >= tensorCount)
             {
                 throw new InvalidDataException($"Tensor index {index} is outside a subgraph of {tensorCount} tensors.");
             }

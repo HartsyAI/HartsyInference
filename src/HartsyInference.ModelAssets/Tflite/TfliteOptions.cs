@@ -44,5 +44,9 @@ public readonly struct TfliteOptions
     /// <summary>Reads a <c>string</c> field; null when absent.</summary>
     public string? GetString(int field) => IsPresent ? View.ReadStringField(_table, field) : null;
 
+    /// <summary>Every present field as its id and up to four stored bytes, in field order; used to fingerprint
+    /// options without knowing their schema. Offset-typed fields contribute their stored relative offset.</summary>
+    internal byte[] ReadRawFields() => IsPresent ? View.ReadRawFields(_table) : [];
+
     private FlatBufferView View => _model!.View;
 }

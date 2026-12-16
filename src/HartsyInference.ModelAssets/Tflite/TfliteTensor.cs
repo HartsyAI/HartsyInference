@@ -51,7 +51,8 @@ public sealed class TfliteTensor
     /// <summary>Quantization parameters, or null for an unquantized tensor.</summary>
     public TfliteQuantization? Quantization { get; }
 
-    /// <summary>Product of the static shape (1 for a scalar), or -1 if any dimension is negative.</summary>
+    /// <summary>Product of the static shape (1 for a scalar), or -1 if any dimension is negative or the product
+    /// overflows.</summary>
     public long ElementCount
     {
         get
@@ -63,7 +64,11 @@ public sealed class TfliteTensor
                 {
                     return -1;
                 }
-                count = checked(count * dimension);
+                if (dimension != 0 && count > long.MaxValue / dimension)
+                {
+                    return -1;
+                }
+                count *= dimension;
             }
             return count;
         }
