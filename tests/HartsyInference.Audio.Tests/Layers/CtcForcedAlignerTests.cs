@@ -75,10 +75,17 @@ public sealed class CtcForcedAlignerTests
         infinite[2] = float.NegativeInfinity;
         Assert.Contains("finite", Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(nan, 4, 3, [1], 0)).Message);
         Assert.Contains("finite", Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(infinite, 4, 3, [1], 0)).Message);
-        // frames x classes beyond int: the size is compared as a long, so the refusal names the mismatch instead of overflowing.
-        Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(good, 1_500_000_000, 3, [1], 0));
-        // a lattice of more than int.MaxValue cells (frames x states) is refused with its size.
-        Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(new float[3], 1, 3, new int[1_000_000_000], 0));
+        // 1,073,741,827 x 4 wraps to exactly 12 as an int, the length of the span below: compared as a long, the mismatch is seen.
+        Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(good, 1_073_741_827, 4, [1], 0));
+        // 33,000 frames x 66,001 states is more than int.MaxValue cells: refused by size before anything is allocated.
+        float[] big = new float[33_000 * 3];
+        Array.Fill(big, -1.1f);
+        int[] alternating = new int[33_000];
+        for (int i = 0; i < alternating.Length; i++)
+        {
+            alternating[i] = 1 + i % 2;
+        }
+        Assert.Contains("too many to align", Assert.Throws<ArgumentException>(() => CtcForcedAligner.Align(big, 33_000, 3, alternating, 0)).Message);
     }
 
     [Fact]

@@ -152,6 +152,7 @@ public sealed class ConformerLayerUpstreamTests(ITestOutputHelper output)
     }
 
     [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
     public void MaskedBlock_OnCuda_MatchesUpstream_AfterASweepBetweenTwoCalls()
     {
         using Fixture f = new();

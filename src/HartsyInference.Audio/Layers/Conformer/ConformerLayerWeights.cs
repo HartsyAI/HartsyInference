@@ -63,7 +63,7 @@ public sealed record ConformerLayerWeights
     /// <summary>Depthwise bias.</summary>
     public Tensor? ConvDepthwiseBias { get; init; }
 
-    /// <summary>Inner LayerNorm weight over the channels; required for <see cref="ConformerConvNormKind.LayerNormGelu"/>.</summary>
+    /// <summary>Inner LayerNorm weight over the channels; required for <see cref="ConformerConvNormKind.LayerNorm"/>.</summary>
     public Tensor? ConvInnerNormWeight { get; init; }
 
     /// <summary>Inner LayerNorm bias.</summary>
