@@ -87,7 +87,8 @@ public sealed partial class CudaKernels
 
     /// <summary>Down of every routed row and the shared row, summed per token as <c>sigmoid(gateLogit) * shared + sum_j w_j * routed_j</c>.</summary>
     public unsafe void LaunchMoeFusedDown(DType format, ulong output, ulong act, ulong gateLogit, ulong topkWeight, ulong downW, ulong ids,
-        long expertStride, ulong rowPtrs, ulong sharedDownW, bool sharedQ8, int hidden, int n, int sharedN, int topk, int tokens, int numExperts, nint stream,
+        long expertStride, ulong rowPtrs, ulong sharedDownW, bool sharedQ8, int hidden, int n, int sharedN, int topk, int tokens,
+            int numExperts, nint stream,
         ulong actQ = 0, ulong actD = 0, ulong actS = 0)
     {
         nint fn = FusedDown(format);
