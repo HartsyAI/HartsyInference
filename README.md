@@ -35,9 +35,16 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
 
-Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
 Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
+`hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"` writes a whole song with ACE Music V1 Flash, up to
+ten minutes at 48 kHz stereo, on a 12 GB card. @@TIMES@@ `--whole-song` renders it in one piece instead of in windows; that
+is faster and takes more memory as the song grows. `--cot full` makes the model write an ABC score first: it costs 12 to 34 s more
+for a 60 s song and is not a quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
+model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
+([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
 
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
