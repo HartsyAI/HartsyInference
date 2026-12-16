@@ -28,6 +28,9 @@ public sealed class LoraStack : IDisposable
     /// <c>lora.partialApplication</c> knob.</summary>
     public LoraPartialPolicy PartialPolicy { get; set; } = LoraPartialPolicy.Allow;
 
+    /// <summary>Whether an int8 target is requantized after the merge or kept as it is and patched at runtime. The default keeps the image and video behavior.</summary>
+    public LoraInt8Policy Int8Policy { get; init; } = LoraInt8Policy.MergeAndRequantize;
+
     /// <summary>What every <see cref="ApplyTo"/> call on this stack did, summed over the calls. The counts measure different
     /// units, so they are kept apart; see <see cref="ApplyReport"/>. A stack applied to several components sums its counts across them.</summary>
     public ApplyReport Report { get; private set; }
@@ -506,12 +509,13 @@ public sealed class LoraStack : IDisposable
         weight.DType == DType.I8 && weight.QuantInfo is { Format: "int8_tensorwise", RowScale: not null };
 
     /// <summary>Whether this weight's delta must live on the weight at runtime instead of being merged into it.</summary>
-    /// <remarks>Block-quantized formats only. The classic GGUF codecs an H3/Wan community build uses (Q4_0/Q5_0/Q5_1)
-    /// have no quantizer at all, and even where one exists, requantizing a merged result degrades the base as well as
-    /// the LoRA. fp8 and int8_tensorwise are excluded on purpose: both have a working requantizer, and the round trip
-    /// keeps them on their native packed GEMM path — which is also what ComfyUI does for those two.</remarks>
-    private static bool RequiresRuntimeAdjunct(Tensor weight)
-        => weight.DType.IsQuantized || weight.QuantInfo is { BlockScale: not null };   // block scales have no requantizer
+    /// <remarks>Block-quantized formats, and int8_tensorwise under <see cref="LoraInt8Policy.RuntimeAdjunct"/>. The classic GGUF codecs
+    /// an H3/Wan community build uses (Q4_0/Q5_0/Q5_1) have no quantizer at all, and even where one exists, requantizing a merged result
+    /// degrades the base as well as the LoRA. fp8 and, by default, int8_tensorwise are excluded on purpose: both have a working
+    /// requantizer, and the round trip keeps them on their native packed GEMM path — which is also what ComfyUI does for those two.</remarks>
+    private bool RequiresRuntimeAdjunct(Tensor weight)
+        => weight.DType.IsQuantized || weight.QuantInfo is { BlockScale: not null }   // block scales have no requantizer
+            || (Int8Policy == LoraInt8Policy.RuntimeAdjunct && IsInt8Tensorwise(weight));
 
     /// <summary>Refuses a block-quantized target that is not a 2-D Linear weight — a quantized rank-4 convolution has no GEMM to hang an adjunct off.</summary>
     private static void RequireRank2AdjunctTarget(Tensor baseW, string canonicalKey)

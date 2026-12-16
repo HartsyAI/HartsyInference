@@ -264,7 +264,7 @@ public sealed class MusicService : IMusicService
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>
-    private MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request)
+    internal MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request)
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
         bool sharded = shardDevices.Count >= 2;
