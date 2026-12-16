@@ -80,7 +80,8 @@ public static class GatedStateCases
             return t;
         },
         (be, t) => be.SsmGatedDeltaStep(t.Outputs["out"], t.Outputs["state"], t.Outputs["history"], t.Inputs["qk"], t.Inputs["v"], t.Inputs["z"],
-            t.Inputs["alpha"], t.Inputs["beta"], t.Inputs["convW"], t.Inputs["dtBias"], t.Inputs["ssmA"], t.Inputs["normW"], kernel, kHeads, sk, hv, sv,
+            t.Inputs["alpha"], t.Inputs["beta"], t.Inputs["convW"], t.Inputs["dtBias"], t.Inputs["ssmA"], t.Inputs["normW"], kernel, kHeads, sk,
+            hv, sv,
             1e-6f, 1f / MathF.Sqrt(sk), 1e-6f, sigmoidGate), Serves, CpuAndCuda, Composed);
 
     /// <summary>Maps a seeded value in [-1, 1] to [-1.5, -0.1], the decay rates' range.</summary>

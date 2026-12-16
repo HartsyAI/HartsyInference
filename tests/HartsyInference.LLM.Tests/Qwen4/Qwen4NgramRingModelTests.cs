@@ -11,11 +11,10 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
 
-/// <summary>The device n-gram ring and the host catch-up (<c>Qwen4Model.Ngram.cs</c>, <c>Qwen4Model.Prefix.cs</c>) in the CPU lane. The model
-/// runs on a CPU backend that reports a CUDA device and serves <see cref="IBackend.NgramGateConvStep"/> with a host transcription of the
-/// device kernel's contract (its ops, run for one row as the host layer of a device stage runs them), so <c>PrepareNgramStep</c>, <c>CommitNgramStep</c>, <c>CatchUpNgramHost</c>, the ring refill after a roll-back and
-/// the host layer's own steps run the code a GPU runs. The reference is the same placement with <c>DeviceNgram</c> off, whose n-gram layer
-/// runs on the host table: the two must give the same bits.</summary>
+/// <summary>The device n-gram ring, host catch-up, marks and roll-backs in the CPU lane, bit for bit against the host-table route.</summary>
+// A CPU backend reports a CUDA device and serves NgramGateConvStep with the ops the host layer of a device stage runs, so the state
+// machine around the step (PrepareNgramStep, CommitNgramStep, CatchUpNgramHost, the ring refill) runs as on a GPU. The reference is the
+// same placement with DeviceNgram off. The kernel itself is checked only on a GPU.
 public sealed class Qwen4NgramRingModelTests
 {
     private static readonly string Dir = Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_ple");
