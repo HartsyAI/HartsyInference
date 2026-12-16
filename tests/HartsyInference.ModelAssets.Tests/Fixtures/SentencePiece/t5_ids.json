@@ -1,0 +1,349 @@
+{
+ "versions": {
+  "sentencepiece": "0.2.3",
+  "tokenizers": "0.23.3",
+  "transformers": "5.25.1"
+ },
+ "cases": [
+  {
+   "kind": "sentencepiece",
+   "prompt": "a cat sitting on a windowsill at sunset, cinematic lighting",
+   "ids": [3, 9, 1712, 3823, 30, 3, 9, 3196, 1092, 44, 13744, 6, 10276, 1225, 3598]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "A red sports car drives along a coastal road, 4K, highly detailed.",
+   "ids": [71, 1131, 2100, 443, 9350, 590, 3, 9, 13064, 1373, 6, 314, 439, 6, 1385, 3117, 5]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "Portrait of an old fisherman, oil painting, dramatic shadows",
+   "ids": [25634, 13, 46, 625, 2495, 49, 348, 6, 1043, 3924, 6, 8417, 8552, 7]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "naïve café, crème brûlée",
+   "ids": [3, 29, 9, 2, 162, 11949, 6, 20435, 29925, 721]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "Straße über München",
+   "ids": [5438, 5202, 15, 510, 13405]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "¿Dónde está la biblioteca?",
+   "ids": [3, 2, 308, 15742, 221, 259, 2975, 50, 3, 31482, 5822, 9, 58]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "Кошка спит на диване",
+   "ids": [3, 2, 2044, 2, 12095, 12681, 2, 22682, 3, 8194, 3, 5814, 2795, 16624, 14142]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "Η γάτα κοιμάται",
+   "ids": [3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "一只猫坐在窗台上",
+   "ids": [3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "猫が窓辺に座っている",
+   "ids": [3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "고양이가 창가에 앉아 있다",
+   "ids": [3, 2, 3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "قطة تجلس على النافذة",
+   "ids": [3, 2, 3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "बिल्ली खिड़की पर बैठी है",
+   "ids": [3, 2, 3, 2, 3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "Hello, world! (test) [x] {y} \"quoted\" 'single' - dash; colon: 50% & more? #tag @name",
+   "ids": [8774, 6, 296, 55, 41, 4377, 61, 784, 226, 908, 3, 2, 63, 2, 96, 14460, 1054, 121, 3, 31, 7, 53, 109, 31, 3, 18, 211, 107, 117, 6718, 10, 5743, 3, 184, 72, 58, 1713, 2408, 3320, 4350]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "1234567890 3.14159 1,000,000 2026-12-16 10:30",
+   "ids": [586, 3710, 4834, 3940, 2394, 1877, 2534, 27904, 209, 23916, 460, 2688, 5947, 10892, 26132]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "multiple   spaces   between words",
+   "ids": [1317, 4856, 344, 1234]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "",
+   "ids": []
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "   ",
+   "ids": []
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": " \t\n ",
+   "ids": []
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "𝄞 musical symbol",
+   "ids": [3, 2, 4183, 6083]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "ᚠᛇᚻ runes",
+   "ids": [3, 2, 661, 15, 7]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "𐍈 gothic letter",
+   "ids": [3, 2, 281, 189, 447, 2068]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "ꙮ",
+   "ids": [3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "a flamingo 🦩 at dawn",
+   "ids": [3, 9, 3, 10980, 53, 32, 3, 2, 44, 20915]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "𓀀",
+   "ids": [3, 2]
+  },
+  {
+   "kind": "sentencepiece",
+   "prompt": "mixed: café 𝄞 猫",
+   "ids": [4838, 10, 11949, 3, 2, 3, 2]
+  },
+  {
+   "kind": "latin",
+   "prompt": "A majestic lion resting on a rock at golden hour, ultra detailed, 8k, cinematic composition",
+   "ids": [71, 25941, 3, 7325, 880, 53, 30, 3, 9, 2480, 44, 7069, 1781, 6, 6173, 3117, 6, 505, 157, 6, 10276, 1225, 5761]
+  },
+  {
+   "kind": "latin",
+   "prompt": "portrait photo of an elderly woman, soft window light, 85mm, f/1.8, film grain",
+   "ids": [7956, 1202, 13, 46, 12766, 2335, 6, 1835, 2034, 659, 6, 11989, 635, 6, 3, 89, 87, 16253, 6, 814, 8273]
+  },
+  {
+   "kind": "latin",
+   "prompt": "Le chat dort sur le canapé, à côté de la fenêtre.",
+   "ids": [312, 3582, 5048, 244, 90, 54, 9, 3890, 6, 3, 85, 6747, 20, 50, 25301, 5]
+  },
+  {
+   "kind": "latin",
+   "prompt": "Der Hund läuft über die Straße; es regnet.",
+   "ids": [660, 14587, 3, 15241, 510, 67, 5438, 5202, 15, 117, 3, 15, 7, 5925, 1582, 5]
+  },
+  {
+   "kind": "latin",
+   "prompt": "a (red:1.2) cat, (blue eyes), [background], <lora:x:0.8>",
+   "ids": [3, 9, 41, 1271, 10, 10917, 61, 1712, 6, 41, 7060, 15, 2053, 201, 784, 1549, 9232, 13679, 3, 2, 322, 9, 10, 226, 10, 22384, 3155]
+  },
+  {
+   "kind": "latin",
+   "prompt": "multiple   spaces\tand\nnew lines  ",
+   "ids": [1317, 4856, 11, 126, 2356]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "一位身穿红色连衣裙的女孩在雨后奔跑",
+   "ids": [3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "고양이가 창가에 앉아 있다",
+   "ids": [3, 2, 3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "قطة تجلس على النافذة",
+   "ids": [3, 2, 3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "बिल्ली खिड़की पर",
+   "ids": [3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "Η γάτα κοιμάται",
+   "ids": [3, 2, 3, 2, 3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "猫が窓辺に座っている",
+   "ids": [3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "a cat 🐱🐱 and a dog 🐶",
+   "ids": [3, 9, 1712, 3, 2, 11, 3, 9, 1782, 3, 2]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "mixed: café 猫犬 and 고양이, then Latin again",
+   "ids": [4838, 10, 11949, 3, 2, 11, 3, 2, 6, 258, 6271, 541]
+  },
+  {
+   "kind": "unknown",
+   "prompt": "neon sign reading “東京” over a rainy street",
+   "ids": [22432, 1320, 1183, 105, 2, 153, 147, 3, 9, 3412, 63, 2815]
+  }
+ ],
+ "models": {
+  "flux1": {
+   "class": "T5TokenizerFast",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "f5dfec163765e18e270537fe896c49f5fad74db1525641d9b255a3008b999596",
+    "tokenizer_config.json": "1a3d2db64215ed77854dd4208aac5f8361c1b5471cabd19c0ef1472d1a895eb0"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "hidream": {
+   "class": "T5Tokenizer",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "f5dfec163765e18e270537fe896c49f5fad74db1525641d9b255a3008b999596",
+    "tokenizer_config.json": "1a3d2db64215ed77854dd4208aac5f8361c1b5471cabd19c0ef1472d1a895eb0"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "sd3": {
+   "class": "T5TokenizerFast",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "652ffdfc379606bad8edfb653f92dcf28e2e5dbf1cdfe50d685d29b2cad12dd6",
+    "tokenizer_config.json": "83b3e7737eef754efca607d9f580798cc35457daa96052cc60179f095a375c14"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "chroma": {
+   "class": "T5Tokenizer",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer_config.json": "00ded71621afa8f055c4dccf1805d6f2cab12eebe5fd61a95491a009c8c13878"
+   },
+   "columns": [
+    "spm",
+    "transformers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "f-lite": {
+   "class": "T5TokenizerFast",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "9ff7af7a0e36de354e8abb7f1689f2a876ff6f20440b75c561203e0ff1d4b62e",
+    "tokenizer_config.json": "00ded71621afa8f055c4dccf1805d6f2cab12eebe5fd61a95491a009c8c13878"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "ltx-video": {
+   "class": "T5Tokenizer",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer_config.json": "e8c727fbdfbc495f9ec68fc4b89eda5d7d0a800cc33d1a661ae208b20b50e17a"
+   },
+   "columns": [
+    "spm",
+    "transformers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "stable-audio-open": {
+   "class": "T5TokenizerFast",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "71c33c3bf57bf2e19b4f8ac686ad8d182a79f7cd1a4921889437c453420223f1",
+    "tokenizer_config.json": "63c92e838e62d98bf80514739be8eba70707aedf656a1faf113d5d4ae585045c"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "anima": {
+   "class": "T5TokenizerFast",
+   "files": {
+    "tokenizer.json": "6cd1badb7467cdab971403bbeb1945070ca385652385a2b6549f672b08089dfc",
+    "tokenizer_config.json": "c1aaab7805b1b4dff4cdf2022f1bfee7534bfde49f8cd60baea5f929601580b9"
+   },
+   "columns": [
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "musicgen": {
+   "class": "T5Tokenizer",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "5f0ed8ab5b8cfa9812bb73752f1d80c292e52bcf5a87a144dc9ab2d251056cbb",
+    "tokenizer_config.json": "88922cb67999604f60f3176db748b20975efc9ea7f72d5c80211be02d93c3b92"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  },
+  "audiogen": {
+   "class": "T5Tokenizer",
+   "files": {
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066"
+   },
+   "columns": [
+    "spm",
+    "transformers",
+    "tokenizers"
+   ],
+   "transformers_class": "T5Tokenizer"
+  }
+ }
+}
