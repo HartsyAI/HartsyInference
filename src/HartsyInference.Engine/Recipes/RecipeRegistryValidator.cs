@@ -173,7 +173,7 @@ public static class RecipeRegistryValidator
     private static void CheckMusic(string owner, MusicDefaults defaults, MusicConstraints constraints, List<string> problems)
     {
         CheckRevision(owner, defaults.Revision, problems);
-        if (!double.IsFinite(defaults.Duration) || defaults.Duration <= 0)
+        if (defaults.Duration is double seconds && (!double.IsFinite(seconds) || seconds <= 0))
         {
             problems.Add($"{owner}: duration {defaults.Duration} must be finite and above 0.");
         }

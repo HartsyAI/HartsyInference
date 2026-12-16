@@ -13,7 +13,7 @@ public sealed class MusicStageTablesTests
     private static readonly string[] Families =
     [
         "musicgen", "audiogen", "acestep", "yue", "heartmula", "minimaxmusic3", "yue2",
-        "stableaudio", "stable-audio-open-1.0", "controlfoley",
+        "stableaudio", "stable-audio-open-1.0", "controlfoley", "acemusicflash",
     ];
 
     private static MusicRequest Request(string id = "yue2", MusicRequest? with = null) =>

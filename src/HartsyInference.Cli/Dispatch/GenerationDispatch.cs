@@ -548,7 +548,7 @@ public static class GenerationDispatch
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
     /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
-    private static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
+    internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
         return new MusicRequest
         {
@@ -563,6 +563,11 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             TopP = parameters.GetDoubleOrNull("top-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            Bpm = parameters.GetIntOrNull("bpm"),
+            KeyScale = parameters.GetStringOrNull("key"),
+            TimeSignature = parameters.GetStringOrNull("time-signature"),
+            VocalLanguage = parameters.GetStringOrNull("language"),
+            WholeSong = parameters.GetBool("whole-song", false),
             Yue2Cot = parameters.Get("cot"),
             Yue2Abc = parameters.Get("abc"),
             Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),

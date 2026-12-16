@@ -56,7 +56,8 @@ public enum MusicInputs
     /// <summary>The LM planner block: LmModel and the settings that follow it.</summary>
     LmPlanner = 1 << 15,
 
-    /// <summary>A symbolic score the family plans before audio: the Yue2Cot, Yue2Abc and Yue2Abc* inputs, and the score and budget passes.</summary>
+    /// <summary>The settings of a symbolic score the family plans before audio: the Yue2Cot, Yue2Abc and Yue2Abc* inputs. Says nothing about a
+    /// score without audio, which is <see cref="ScoreAlone"/>.</summary>
     ScorePlanning = 1 << 16,
 
     /// <summary>The sampler window settings Yue2PenaltyWindow and Yue2MinTokens.</summary>
@@ -85,4 +86,10 @@ public enum MusicInputs
 
     /// <summary>Loras applied at load.</summary>
     Loras = 1 << 25,
+
+    /// <summary>WholeSong.</summary>
+    WholeSong = 1 << 26,
+
+    /// <summary>The score pass and the budget pass: the family can return its score, or its context budget, without audio.</summary>
+    ScoreAlone = 1 << 27,
 }
