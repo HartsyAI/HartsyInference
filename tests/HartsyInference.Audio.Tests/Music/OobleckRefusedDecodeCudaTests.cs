@@ -49,7 +49,7 @@ public sealed class OobleckRefusedDecodeCudaTests
             Assert.True(difference <= RelativeBound * peak,
                 $"after the refusal the samples differ from the same card's run without one by {difference:E3} (peak {peak:E3}, bound {RelativeBound:E0} of the peak)");
             Assert.Equal(0, refused.ActivationFrees);
-    }
+        }
         TinyOobleck.DisposeAll(weights);
     }
 
