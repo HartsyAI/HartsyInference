@@ -1,14 +1,16 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Tests.Shared;
+using HartsyInference.Vulkan;
 
 namespace HartsyInference.Engine.Tests;
 
-/// <summary>Every e4m3 code read by each CUDA decoder means what <c>torch.float8_e4m3fn</c> says it means: 0x7F and 0xFF are NaN, ±448
-/// the largest finite value. The plain fp8 cast (hand-written PTX), the NVFP4 block-scale decode and the MXFP8 element decode
-/// (both <c>nvfp4_e4m3_decode</c> in block_scale.cuh) once read 0x7F as 480. Synthetic bytes, no weights.</summary>
+/// <summary>Every e4m3 code read by each CUDA decoder and by the Vulkan fp8 cast means what <c>torch.float8_e4m3fn</c> says it
+/// means: 0x7F and 0xFF are NaN, ±448 the largest finite value. The plain fp8 cast (hand-written PTX), the NVFP4 block-scale
+/// decode and the MXFP8 element decode (both <c>nvfp4_e4m3_decode</c> in block_scale.cuh) once read 0x7F as 480, the Vulkan
+/// cast as 0. Synthetic bytes, no weights.</summary>
 [Trait("Category", "GpuIntegration")]
-public sealed class E4m3CodeMeaningCudaTests
+public sealed class E4m3CodeMeaningGpuTests
 {
     [CudaDeviceFact]
     public void ThePlainFp8CastReadsEveryCodeAsTorchDoesOnBothRoutes()
@@ -62,6 +64,22 @@ public sealed class E4m3CodeMeaningCudaTests
         ushort[] bits = cuda.DequantBlockScaledToF16BitsForTest(BlockScaleFormat.Mxfp8, codes, scales, Rows, Cols, PaddedCols);
         for (int code = 0; code < 256; code++)
             AssertCode(code, (float)BitConverter.UInt16BitsToHalf(bits[code]), "mxfp8 element");
+    }
+
+    /// <summary>The Vulkan fp8 cast (cast_f8e4m3_f16.comp.glsl), which once read 0x7F as 0: the NaN must survive the F16 store on the
+    /// driver too.</summary>
+    [VulkanF16DeviceFact]
+    public void TheVulkanFp8CastReadsEveryCodeAsTorchDoes()
+    {
+        using VulkanBackend vulkan = GpuDevices.OpenVulkan();
+        using Tensor codes = new(new TensorShape(256), DType.F8E4M3);
+        Span<byte> bytes = codes.AsSpan<byte>();
+        for (int i = 0; i < 256; i++) bytes[i] = (byte)i;
+        using Tensor f16 = new(new TensorShape(256), DType.F16);
+        vulkan.CastToF16(f16, codes);
+        ReadOnlySpan<Half> values = f16.AsReadOnlySpan<Half>();
+        for (int code = 0; code < 256; code++)
+            AssertCode(code, (float)values[code], "Vulkan fp8 cast");
     }
 
     private static void AssertCode(int code, float actual, string what)

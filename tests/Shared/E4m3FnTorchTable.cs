@@ -1,7 +1,7 @@
 namespace HartsyInference.Tests.Shared;
 
 /// <summary>Every e4m3 code as <c>torch.float8_e4m3fn</c> decodes it (torch 2.7.1, <c>torch.arange(256, dtype=torch.uint8)
-/// .view(torch.float8_e4m3fn).float()</c>): bias 7, no infinities, ±448 the largest finite value, 0x7F and 0xFF NaN, 0x80 the
+/// .view(torch.float8_e4m3fn).float()</c>): bias 7, no infinities, Â±448 the largest finite value, 0x7F and 0xFF NaN, 0x80 the
 /// negative zero. A literal golden, not a re-derived formula, so a decoder cannot agree with itself by construction.</summary>
 internal static class E4m3FnTorchTable
 {

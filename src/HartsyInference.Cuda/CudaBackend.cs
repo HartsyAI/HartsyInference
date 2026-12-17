@@ -8122,8 +8122,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>The route an fp8 to BF16 cast takes. Only a card without native fp8 tensor cores (SM below 8.9) takes the in-place route,
     /// so a native-fp8 card keeps the ladder it had; the in-place kernel is optional (<c>moe_prefill.ptx</c>, SM 8.0+) and reads 16 bytes
-    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits: every e4m3 value is exact in F16 and in
-    /// BF16 (at most three mantissa bits, magnitude at most 480), so neither BF16 rounding has anything to round.</summary>
+    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits for every finite code: each finite e4m3
+    /// value is exact in F16 and in BF16 (at most three mantissa bits, magnitude at most 448), so neither BF16 rounding has anything to
+    /// round. The NaN codes 0x7F/0xFF stay NaN on both routes, though the NaN payload may differ.</summary>
     internal static Fp8Bf16CastRoute PlanFp8Bf16Cast(bool nativeFp8Device, bool hasInPlaceKernel, ulong destination, bool forceLadder) =>
         !nativeFp8Device && hasInPlaceKernel && !forceLadder && destination % 16 == 0 ? Fp8Bf16CastRoute.InPlace : Fp8Bf16CastRoute.Ladder;
 
