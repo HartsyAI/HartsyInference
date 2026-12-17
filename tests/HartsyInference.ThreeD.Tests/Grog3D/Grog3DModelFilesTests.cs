@@ -37,6 +37,7 @@ public sealed class Grog3DModelFilesTests(ITestOutputHelper output) : IDisposabl
         {
             Touch(Path.Combine(folder, Grog3DModelFiles.TextureFlowFile));
             Touch(Path.Combine(folder, Grog3DModelFiles.TextureDecoderFile));
+            Touch(Path.Combine(folder, Grog3DModelFiles.ShapeEncoderFile));
         }
 
         return Path.Combine(_root, folder);

@@ -1,7 +1,9 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Sparse;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ThreeD.Geometry;
+using HartsyInference.ThreeD.Geometry.Ops;
 using HartsyInference.ThreeD.Models.TrellisV2;
 
 namespace HartsyInference.ThreeD.Pipelines.Stages;
@@ -15,24 +17,55 @@ public sealed class ShapeVaeEncoderStage : ISparseShapeEncoder, IDisposable
     /// <param name="encoder">Built from the shape VAE encoder weights; this stage owns it.</param>
     public ShapeVaeEncoderStage(ShapeVaeEncoder encoder) => _encoder = encoder ?? throw new ArgumentNullException(nameof(encoder));
 
+    /// <summary>Opens the shape VAE encoder checkpoint (<c>shape_enc_next_dc_f16c32_fp16</c>). The returned stage owns the encoder;
+    /// <paramref name="loaders"/> receives the safetensors mapping its weights borrow from, which must outlive the stage.</summary>
+    public static ShapeVaeEncoderStage LoadNextDcF16C32(string path, ICollection<IDisposable> loaders)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(loaders);
+        SafeTensorsLoader loader = new();
+        loaders.Add(loader);
+        loader.Load(path);
+        return new ShapeVaeEncoderStage(new ShapeVaeEncoder(ShapeVaeConfig.NextDcF16C32.Encoder, loader.GetAllTensors()));
+    }
+
     /// <inheritdoc/>
     public SparseTensor Encode(IBackend backend, DualGridVoxels voxels, int resolution)
     {
-        ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(voxels);
-        int n = voxels.Coords.Length / 3;
-        if (n == 0)
-            throw new ArgumentException("The dual grid holds no voxels.", nameof(voxels));
+        int count = voxels.Coords.Length / 3;
+        float[] offsets = new float[count * 3];
+        for (int i = 0; i < offsets.Length; i++)
+        {
+            offsets[i] = voxels.DualVertices[i] - voxels.Coords[i];
+        }
 
-        int[] coords = SparseCoords.WithBatch(voxels.Coords);
+        return EncodeCore(backend, voxels.Coords, offsets, voxels.Intersected, resolution);
+    }
+
+    /// <summary>Encodes an O-Voxel grid (byte dual-vertex offsets, as the training corpus stored them) to the latent mean on the grid 16x coarser.</summary>
+    public SparseTensor Encode(IBackend backend, OVoxelGrid grid)
+    {
+        ArgumentNullException.ThrowIfNull(grid);
+        return EncodeCore(backend, grid.Coords, grid.Offsets(), grid.Intersected, grid.Resolution);
+    }
+
+    private SparseTensor EncodeCore(IBackend backend, int[] xyz, float[] offsetValues, bool[] intersected, int resolution)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        int n = xyz.Length / 3;
+        if (n == 0)
+            throw new ArgumentException("The dual grid holds no voxels.", nameof(xyz));
+
+        int[] coords = SparseCoords.WithBatch(xyz);
         Tensor offsets = new(new TensorShape(n, 3), DType.F32);
         Tensor flags = new(new TensorShape(n, 3), DType.F32);
         Span<float> o = offsets.AsSpan<float>();
         Span<float> f = flags.AsSpan<float>();
         for (int i = 0; i < n * 3; i++)
         {
-            o[i] = voxels.DualVertices[i] - voxels.Coords[i];
-            f[i] = voxels.Intersected[i] ? 1f : 0f;
+            o[i] = offsetValues[i];
+            f[i] = intersected[i] ? 1f : 0f;
         }
 
         SparseTensor mean;

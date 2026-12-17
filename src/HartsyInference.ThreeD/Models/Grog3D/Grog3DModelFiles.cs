@@ -11,6 +11,7 @@ public sealed record Grog3DModelFiles
     public const string StructureFlowFile = "ss_flow.pt";
     public const string GeometryFlowFile = "geo_flow.pt";
     public const string TextureFlowFile = "tex_flow.pt";
+    public const string ShapeEncoderFile = "shape_enc_next_dc_f16c32_fp16.safetensors";
     public const string StructureDecoderFile = Trellis2ModelFiles.StructureDecoderFile;
     public const string ShapeDecoderFile = Trellis2ModelFiles.ShapeDecoderFile;
     public const string TextureDecoderFile = Trellis2ModelFiles.TextureDecoderFile;
@@ -36,8 +37,11 @@ public sealed record Grog3DModelFiles
     /// <summary>The texture decoder, or null when it is not installed.</summary>
     public string? TextureDecoder { get; init; }
 
-    /// <summary>Whether the texture flow and decoder are both installed.</summary>
-    public bool HasTexture => TextureFlow is not null && TextureDecoder is not null;
+    /// <summary>The shape encoder that turns the mesh into the texture flow's shape condition, or null when it is not installed.</summary>
+    public string? ShapeEncoder { get; init; }
+
+    /// <summary>Whether the texture flow, its shape encoder and the texture decoder are all installed.</summary>
+    public bool HasTexture => TextureFlow is not null && TextureDecoder is not null && ShapeEncoder is not null;
 
     /// <summary>Finds every file from the Grog3D folder (or any file inside it). The decoders and the DINOv3 encoder may also sit where TRELLIS.2 keeps them
     /// (<c>TRELLIS2-ShapeVAE</c>, <c>DINOv3</c> or <c>Vision/Dinov3</c>, beside the folder or at the models root).</summary>
@@ -79,6 +83,7 @@ public sealed record Grog3DModelFiles
             ShapeDecoder = Find(ShapeDecoderFile, Trellis2ModelFiles.ShapeDecoderCandidates(dir)),
             Dino = Find("DINOv3 " + Trellis2ModelFiles.DinoFile, dino),
             TextureFlow = Optional(Path.Combine(dir, TextureFlowFile)),
+            ShapeEncoder = Optional(Path.Combine(dir, ShapeEncoderFile)),
             TextureDecoder = Optional(Trellis2ModelFiles.TextureDecoderCandidates(dir)),
         };
         if (missing.Count > 0)
