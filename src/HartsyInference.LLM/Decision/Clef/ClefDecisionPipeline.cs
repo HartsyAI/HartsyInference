@@ -253,7 +253,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
 
     /// <summary>Joins a trunk and the head; on a failure the trunk is disposed, so a caller hands over its ownership either way.</summary>
     private static ClefDecisionPipeline Assemble(IDecisionBackbone trunk, IReadOnlyDictionary<string, Tensor> head, ClefJointHeadConfig headConfig,
-        GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders, bool normalizeNfc = true, bool refuseControlLiterals = false)
+        GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders, bool normalizeNfc = true, bool refuseControlLiterals = true)
     {
         ClefJointHead? jointHead = null;
         try
