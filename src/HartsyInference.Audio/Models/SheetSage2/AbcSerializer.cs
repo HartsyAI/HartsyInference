@@ -504,7 +504,9 @@ public static partial class AbcSerializer
             int startT = Math.Clamp(QuantizeTime(note.Start, subbeatTimes), 0, result.Length - 1);
             int endT = Math.Clamp(QuantizeTime(note.End, subbeatTimes), 0, result.Length - 1);
             if (startT == endT && endT == result.Length - 1) continue;
-            if (endT <= startT)
+            // A note shorter than one subbeat occupies no grid step, as a chord does: it is dropped, not raised. A short note at the end of a clip is the common case.
+            if (endT == startT) continue;
+            if (endT < startT)
             {
                 throw new MelodyVoiceException($"{voiceId}: note pitch={note.Pitch} at "
                     + $"{Seconds(note.Start)}-{Seconds(note.End)} cannot be represented on the decoded subbeat grid");
