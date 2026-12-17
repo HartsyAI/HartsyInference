@@ -11,6 +11,9 @@ namespace HartsyInference.ThreeD.Models.Grog3D;
 /// <param name="ConfidentPoints">Pixels above the confidence threshold: the points the cube was fitted to.</param>
 public sealed record Grog3DScenePoints(PaddedCube Cube, Grog3DPackedPoints Structure, Grog3DPackedPoints Geometry, int ConfidentPoints)
 {
+    /// <summary>The unprojected points the lattices were packed from, set by <see cref="Build"/>: the texture stage packs them again over the mesh's own cube.</summary>
+    public Grog3DUnprojectedPoints? Unprojected { get; init; }
+
     /// <summary>Unprojects <paramref name="prediction"/> (depth and confidence rounded to half precision, as the training caches were), keeps the pixels above
     /// <see cref="Grog3DRelease.ConfidenceThreshold"/>, fits the cube and packs both lattices. Single cube, no gravity frame and no point filters: the release's default run.</summary>
     /// <param name="prediction">VGGT-Omega's output for the photos.</param>
@@ -60,6 +63,6 @@ public sealed record Grog3DScenePoints(PaddedCube Cube, Grog3DPackedPoints Struc
 
         Grog3DPackedPoints structure = Grog3DPointPacker.Pack(points, confidence, rgb, cube, Grog3DRelease.StructureResolution, shuffle: shuffle, cancellationToken: cancellationToken);
         Grog3DPackedPoints geometry = Grog3DPointPacker.Pack(points, confidence, rgb, cube, Grog3DRelease.GeometryResolution, shuffle: shuffle, cancellationToken: cancellationToken);
-        return new Grog3DScenePoints(cube, structure, geometry, confident);
+        return new Grog3DScenePoints(cube, structure, geometry, confident) { Unprojected = new Grog3DUnprojectedPoints(points, confidence, rgb) };
     }
 }
