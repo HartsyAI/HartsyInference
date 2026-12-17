@@ -64,7 +64,7 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
         string other = Rewrite("llama");
         using GgufModelLoader.LoadedGgufModel model = GgufModelLoader.Load(other);
 
-        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => Qwen4MtpLayout.TrunkLayers(model.Metadata) is var _ ? Qwen4GgufConfig.Read(model.Metadata, 512, 0) : null!);
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => Qwen4GgufConfig.Read(model.Metadata, 512, 0));
         Assert.Contains("qwen4exp", ex.Message, StringComparison.Ordinal);
     }
 
@@ -75,11 +75,18 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
     {
         string config = Environment.GetEnvironmentVariable(EnvConfig)!;
         Qwen4Config hf = Qwen4Config.FromJson(File.ReadAllText(config));
-        using GgufModelLoader.LoadedGgufModel gguf = GgufModelLoader.Load(Environment.GetEnvironmentVariable(EnvGguf)!);
+        string path = Environment.GetEnvironmentVariable(EnvGguf)!;
+        using GgufModelLoader.LoadedGgufModel gguf = GgufModelLoader.Load(path);
         Assert.Equal("clef2", Qwen4GgufArchitecture.Of(gguf.Metadata));
         Assert.Equal(new[] { 1 }, gguf.Metadata.GetIntArray("clef2.ple.layers")!);
+        // The vocabulary size the load uses is the embedded tokenizer's token count; it is the release's, and the output matrix has that many rows.
+        int vocab = gguf.Metadata.GetStringArray("tokenizer.ggml.tokens")!.Length;
+        using GgufLoader header = new();
+        header.Load(path);
+        Assert.Equal(hf.VocabSize, vocab);
+        Assert.Equal(vocab, header.Descriptors["output.weight"].Shape[1]);
 
-        Qwen4Config fromGguf = Qwen4GgufConfig.Read(gguf.Metadata, hf.VocabSize, Qwen4GgufWeights.PleTableWidth(gguf.Weights));
+        Qwen4Config fromGguf = Qwen4GgufConfig.Read(gguf.Metadata, vocab, Qwen4GgufWeights.PleTableWidth(gguf.Weights));
 
         Assert.Equal(new[] { 1 }, fromGguf.PleLayers);
         Assert.Equal(hf.PleLayers, fromGguf.PleLayers);

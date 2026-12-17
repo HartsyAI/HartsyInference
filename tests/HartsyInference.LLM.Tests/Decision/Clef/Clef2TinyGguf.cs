@@ -11,8 +11,8 @@ namespace HartsyInference.LLM.Tests.Decision.Clef;
 /// <summary>A tiny <c>clef2</c> GGUF written the way the real converter lays one out: the tiny Qwen4 trunk of <c>Fixtures/Qwen4/tiny_gguf</c> under the <c>clef2</c> key prefix, the
 /// byte-level BPE vocabulary and merges of the tiny release's <c>tiktoken.model</c> (the specials of its <c>tokenizer_config.json</c> as control tokens, every other reserved slot as the
 /// <c>[PAD&lt;id&gt;]</c> of the unused type, as the real file has them), and the joint head of <c>Fixtures/Clef2/tiny/joint_head.safetensors</c> under the <c>dec.*</c> and
-/// <c>decision.*</c> names with the three scalars stored as the factors the head uses. Everything is F32; the Q8_0 and BF16 tensors of the real file are covered by the real-weight
-/// test.</summary>
+/// <c>decision.*</c> names with the three scalars stored as the factors the head uses. Everything is F32, except with <c>packedHead</c>: then one head matrix is stored as Q8_0
+/// and one as BF16, the two types the real file's head uses (<see cref="PackedHead"/>).</summary>
 internal static class Clef2TinyGguf
 {
     private static readonly string Fixtures = Path.Combine(AppContext.BaseDirectory, "Fixtures");
@@ -23,7 +23,17 @@ internal static class Clef2TinyGguf
     /// <summary>The tiny release directory's fixture files (<c>tiktoken.model</c>, <c>tokenizer_config.json</c>, the head and its config).</summary>
     public static string ReleaseFixtures => Path.Combine(Fixtures, "Clef2", "tiny");
 
-    public static string Build(string path)
+    /// <summary>The head tensors <c>Build(path, packedHead: true)</c> stores packed, by GGUF name: the global projection as Q8_0 and the first decoder layer's feed-forward input as BF16.</summary>
+    public static readonly IReadOnlyDictionary<string, DType> PackedHead = new Dictionary<string, DType>(StringComparer.Ordinal)
+    {
+        ["decision.proj_global.weight"] = DType.Q8_0,
+        ["dec.blk.2.ffn_up.weight"] = DType.BF16,
+    };
+
+    /// <summary>The trunk matrix <c>Build(path, packedTrunkMatrix: true)</c> stores as Q8_0 (the first two-dimensional <c>blk.*</c> weight whose rows are whole Q8_0 blocks), or null before a build.</summary>
+    public static string? PackedTrunkMatrixName { get; private set; }
+
+    public static string Build(string path, bool packedHead = false, bool packedTrunkMatrix = false)
     {
         string trunk = Path.Combine(Fixtures, "Qwen4", "tiny_gguf", "tiny_ple_qwen4exp_f32.gguf");
         using GgufLoader source = new();
@@ -52,18 +62,57 @@ internal static class Clef2TinyGguf
         writer.SetMetadata("clef2.decision.routing_block_count", 2u);
         writer.SetMetadata("clef2.decision.block_count", 2u);
         writer.SetMetadata("clef2.decision.head_count", 4u);
+        List<Tensor> trunkPacked = [];
+        PackedTrunkMatrixName = null;
         foreach (GgufTensorDescriptor desc in source.Descriptors.Values)
         {
             // Each tensor goes back in the header's own (ggml) order: GetTensor hands out row-major [out, in], which would swap the file's shape.
-            writer.AddTensor(desc.Name, source.GetTensor(desc.Name).Reshape(new TensorShape([.. Enumerable.Range(0, desc.Shape.Rank).Reverse().Select(i => desc.Shape[i])])));
+            Tensor ggmlOrder = source.GetTensor(desc.Name).Reshape(new TensorShape([.. Enumerable.Range(0, desc.Shape.Rank).Reverse().Select(i => desc.Shape[i])]));
+            if (packedTrunkMatrix && PackedTrunkMatrixName is null && desc.Name.StartsWith("blk.", StringComparison.Ordinal) && desc.Name.EndsWith(".weight", StringComparison.Ordinal)
+                && desc.Shape.Rank == 2 && desc.Shape[0] % 32 == 0)
+            {
+                PackedTrunkMatrixName = desc.Name;
+                Tensor q8 = GgufQuantizer.Quantize(ggmlOrder, DType.Q8_0);
+                trunkPacked.Add(q8);
+                writer.AddTensor(desc.Name, q8);
+                continue;
+            }
+            writer.AddTensor(desc.Name, ggmlOrder);
         }
-        AddHead(writer, head);
-        writer.Flush();
+        List<Tensor> packed = [.. trunkPacked];
+        try
+        {
+            AddHead(new Sink(writer, packedHead ? PackedHead : new Dictionary<string, DType>(), packed), head);
+            writer.Flush();
+        }
+        finally
+        {
+            foreach (Tensor t in packed)
+            {
+                t.Dispose();
+            }
+        }
         return path;
     }
 
+    /// <summary>Hands a head tensor to the writer as it is, or packed as <see cref="PackedHead"/> asks.</summary>
+    private sealed class Sink(GgufWriter writer, IReadOnlyDictionary<string, DType> packedTypes, List<Tensor> packed)
+    {
+        public void AddTensor(string name, Tensor tensor)
+        {
+            if (!packedTypes.TryGetValue(name, out DType type))
+            {
+                writer.AddTensor(name, tensor);
+                return;
+            }
+            Tensor converted = type == DType.BF16 ? tensor.CastTo(DType.BF16) : GgufQuantizer.Quantize(tensor, type);
+            packed.Add(converted);
+            writer.AddTensor(name, converted);
+        }
+    }
+
     /// <summary>The head's tensors under the converter's names: the attention's fused <c>in_proj</c> split into q, k and v, the output layer's matrix as a vector.</summary>
-    private static void AddHead(GgufWriter writer, SafeTensorsLoader head)
+    private static void AddHead(Sink writer, SafeTensorsLoader head)
     {
         for (int i = 0; i < 2; i++)
         {
@@ -115,13 +164,13 @@ internal static class Clef2TinyGguf
         writer.AddTensor("decision.scales", HostMath.Tensor(scales, 3));
     }
 
-    private static void Copy(GgufWriter writer, SafeTensorsLoader head, string from, string to)
+    private static void Copy(Sink writer, SafeTensorsLoader head, string from, string to)
     {
         writer.AddTensor(to + "weight", F32(head, from + "weight"));
         writer.AddTensor(to + "bias", F32(head, from + "bias"));
     }
 
-    private static void Qkv(GgufWriter writer, SafeTensorsLoader head, string from, string to)
+    private static void Qkv(Sink writer, SafeTensorsLoader head, string from, string to)
     {
         using Tensor weight = F32(head, from + "weight");
         using Tensor bias = F32(head, from + "bias");

@@ -3056,7 +3056,8 @@ public sealed partial class TextService : ITextService, IDisposable
         tensors.Where(d => !Qwen4MtpLayout.IsDraftTensor(d.Name, trunkLayers));
 
     /// <summary>The host-RAM refusal of a Qwen4 GGUF load on <paramref name="backend"/> that is not a text chat: a device that reads packed weights keeps them mapped
-    /// (<see cref="EnsureRamHeadroomForQwen4(string)"/>), the CPU expands every quantized weight to F32 (the same check the SSM route makes). The decision service uses it for a clef2 file.</summary>
+    /// (<see cref="EnsureRamHeadroomForQwen4(string)"/>), the CPU expands every quantized weight to F32 (the same check the SSM route makes; the Qwen4 trunk itself refuses a
+    /// packed matrix on the CPU, so this counts a file the decision service has already found free of them). The decision service uses it for a clef2 file.</summary>
     internal static void EnsureRamHeadroomForQwen4Load(string path, IBackend backend)
     {
         if (backend.Capabilities.SupportsQuantized) EnsureRamHeadroomForQwen4(path);

@@ -14,19 +14,27 @@ internal static class Qwen4GgufTrunk
     /// <exception cref="NotSupportedException">The weights exceed the device's budget under <paramref name="options"/>; nothing is left on the device.</exception>
     public static Qwen4Model Load(string path, IBackend backend, Qwen4LoadOptions options)
     {
-        ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(backend);
+        return Load(path, layers => LlmPlacement.Single(backend, layers), options, vocabSize: null, out _);
+    }
+
+    /// <summary>Loads the trunk across the placement <paramref name="placementFor"/> makes for the file's layer count: the config is read from the header (the vocabulary size
+    /// is <paramref name="vocabSize"/>, or the embedded tokenizer's token count) and an unrunnable placement is refused before any weight is read. The file's metadata comes
+    /// back in <paramref name="metadata"/> for a caller that keeps reading it (<see cref="Qwen4SsmModel"/>).</summary>
+    public static Qwen4Model Load(string path, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options, int? vocabSize, out GgufMetadata metadata)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        ArgumentNullException.ThrowIfNull(placementFor);
         ArgumentNullException.ThrowIfNull(options);
         Qwen4Config cfg;
-        GgufMetadata metadata;
         using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
         {
             metadata = probe.Metadata;
-            int vocab = metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
-                ?? throw new InvalidDataException("The GGUF has no embedded tokenizer (tokenizer.ggml.tokens).");
+            int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
+                ?? throw new InvalidDataException("The GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
             cfg = Qwen4GgufConfig.Read(metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
         }
-        LlmPlacement placement = LlmPlacement.Single(backend, cfg.NumLayers);
+        LlmPlacement placement = placementFor(cfg.NumLayers);
         Qwen4Model.RequirePlacement(placement, options, cfg.NumLayers);
         Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
         try

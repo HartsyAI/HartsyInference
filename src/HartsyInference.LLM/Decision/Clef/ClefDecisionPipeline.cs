@@ -164,6 +164,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(backend);
+        CheckGguf(path, backend);
         GgufMetadata metadata;
         ClefGgufHead head;
         using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
@@ -184,9 +185,19 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
             offload = prepare?.Invoke(model);
             DecisionBackbone backbone = ClefBackbones.ForQwen4(model);
             model = null;
-            ClefDecisionPipeline pipeline = Assemble(backbone, head.Weights, head.Config, tokenizer, ClefRecordEncoder.DefaultMaxLength, [], normalizeNfc: false,
-                refuseControlLiterals: true, ggufHead: head, before: offload is null ? null : [offload]);
-            return pipeline;
+            // From here Assemble owns the offload and the trunk (released in that order on a failure); the head stays this method's to release.
+            IDisposable? attached = offload;
+            offload = null;
+            try
+            {
+                return Assemble(backbone, head.Weights, head.Config, tokenizer, ClefRecordEncoder.DefaultMaxLength, [], normalizeNfc: false,
+                    refuseControlLiterals: true, ggufHead: head, before: attached is null ? null : [attached]);
+            }
+            catch
+            {
+                head.Dispose();
+                throw;
+            }
         }
         catch
         {
@@ -194,6 +205,36 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
             model?.Dispose();
             head.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Refuses, from the file's header and before anything is read, a GGUF that <see cref="OpenGguf"/> cannot run on <paramref name="backend"/>: one that is not a
+    /// <c>clef2</c> file with a Clef decision head, and, on the CPU, one that stores a trunk matrix packed (the CPU engine multiplies F32 matrices only, so such a file runs on
+    /// CUDA).</summary>
+    /// <exception cref="HartsyInferenceException">The file cannot be opened on <paramref name="backend"/>; the message says why.</exception>
+    public static void CheckGguf(string path, IBackend backend)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(backend);
+        using GgufLoader header = new();
+        header.Load(path);
+        string? architecture = header.Metadata.GetString("general.architecture");
+        if (!string.Equals(architecture, Qwen4GgufArchitecture.Clef2, StringComparison.Ordinal) || !ClefGgufHead.IsPresent(header.Metadata))
+        {
+            throw new HartsyInferenceException($"'{path}' is not a clef2 GGUF with a Clef decision head (general.architecture '{architecture ?? "none"}').");
+        }
+        if (backend.Device != DeviceKind.Cpu)
+        {
+            return;
+        }
+        foreach (GgufTensorDescriptor tensor in header.Descriptors.Values)
+        {
+            bool trunkMatrix = tensor.Name.StartsWith("blk.", StringComparison.Ordinal) || tensor.Name == "output.weight";
+            if (trunkMatrix && tensor.DType.IsQuantized)
+            {
+                throw new HartsyInferenceException($"'{path}' stores '{tensor.Name}' as {tensor.DType}. The CPU backend multiplies F32 matrices only, so a packed clef2 file runs on CUDA; "
+                    + "on the CPU use the release directory.");
+            }
         }
     }
 
@@ -332,6 +373,11 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         }
         catch
         {
+            // What runs on the trunk (an expert offload) goes before the trunk it is attached to.
+            foreach (IDisposable owner in before ?? [])
+            {
+                owner.Dispose();
+            }
             jointHead?.Dispose();
             trunk.Dispose();
             throw;

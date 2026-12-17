@@ -64,6 +64,34 @@ public sealed class Clef2GgufTests : IDisposable
         Assert.Equal(1f / (1f + MathF.Exp(-Value("residual_gate"))), head.Gate);
     }
 
+    /// <summary>The two packed types of the real file's head: a Q8_0 matrix and a BF16 matrix are widened to F32 as the dequantizer / the cast give them, and every other tensor is
+    /// still the release's.</summary>
+    [Fact]
+    public void PackedHeadMatrices_AreWidenedToTheDequantizedValues()
+    {
+        string path = Clef2TinyGguf.Build(Path.Combine(_directory, "tiny-clef2-packed.gguf"), packedHead: true);
+        using GgufModelLoader.LoadedGgufModel file = GgufModelLoader.Load(path);
+        using SafeTensorsLoader release = new();
+        release.Load(Path.Combine(Clef2TinyGguf.ReleaseFixtures, "joint_head.safetensors"));
+        Assert.Equal(DType.Q8_0, file.Weights["decision.proj_global.weight"].DType);
+        Assert.Equal(DType.BF16, file.Weights["dec.blk.2.ffn_up.weight"].DType);
+
+        using ClefGgufHead head = ClefGgufHead.Read(file.Metadata, file.Weights);
+
+        using Tensor global = release.GetTensor("global_projection.weight").CastTo(DType.F32);
+        using Tensor q8 = GgufQuantizer.Quantize(global, DType.Q8_0);
+        using Tensor wantQ8 = GgufDequantizer.Dequantize(q8, DType.F32);
+        using Tensor up = release.GetTensor("layers.0.linear1.weight").CastTo(DType.F32);
+        using Tensor wantBf16 = up.CastTo(DType.BF16).CastTo(DType.F32);
+        Assert.Equal(global.Shape.ToString(), head.Weights["global_projection.weight"].Shape.ToString());
+        Assert.True(wantQ8.AsReadOnlySpan<float>().SequenceEqual(head.Weights["global_projection.weight"].AsReadOnlySpan<float>()), "the Q8_0 matrix differs from its dequantization");
+        Assert.False(global.AsReadOnlySpan<float>().SequenceEqual(head.Weights["global_projection.weight"].AsReadOnlySpan<float>()), "the Q8_0 matrix should differ from F32");
+        Assert.Equal(up.Shape.ToString(), head.Weights["layers.0.linear1.weight"].Shape.ToString());
+        Assert.True(wantBf16.AsReadOnlySpan<float>().SequenceEqual(head.Weights["layers.0.linear1.weight"].AsReadOnlySpan<float>()), "the BF16 matrix differs from its widening");
+        using Tensor other = release.GetTensor("layers.1.linear1.weight").CastTo(DType.F32);
+        Assert.True(other.AsReadOnlySpan<float>().SequenceEqual(head.Weights["layers.1.linear1.weight"].AsReadOnlySpan<float>()));
+    }
+
     [Fact]
     public void Encode_WithTheFilesTokenizer_GivesTheReleasesTokenIdsAndSpans()
     {
@@ -73,7 +101,7 @@ public sealed class Clef2GgufTests : IDisposable
         {
             int[] expectedIds = [.. c.GetProperty("input_ids").EnumerateArray().Select(static e => e.GetInt32())];
 
-            ClefEncodedRecord record = new ClefRecordEncoder(tokenizer, normalizeNfc: false).Encode(c.GetProperty("request"));
+            ClefEncodedRecord record = new ClefRecordEncoder(tokenizer, normalizeNfc: false, refuseControlLiterals: false).Encode(c.GetProperty("request"));
 
             Assert.Equal(expectedIds, record.InputIds);
         }
@@ -135,11 +163,32 @@ public sealed class Clef2GgufTests : IDisposable
             HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => ClefDecisionPipeline.OpenGguf(other, backend));
 
             Assert.Contains("not a clef2 GGUF", ex.Message, StringComparison.Ordinal);
+            Assert.Contains("qwen4exp", ex.Message, StringComparison.Ordinal);
         }
         finally
         {
             File.Delete(other);
         }
+    }
+
+    /// <summary>The CPU engine multiplies F32 matrices only: a clef2 file that stores a trunk matrix packed is refused up front, naming the tensor, its type and the backend that runs it.
+    /// A file with no packed trunk matrix (the head's own packed matrices are widened on the host) is not refused.</summary>
+    [Fact]
+    public void CheckGguf_OnTheCpu_RefusesAPackedTrunkMatrix_ButNotAPackedHead()
+    {
+        string packedTrunk = Clef2TinyGguf.Build(Path.Combine(_directory, "packed-trunk.gguf"), packedTrunkMatrix: true);
+        string name = Clef2TinyGguf.PackedTrunkMatrixName!;
+        string packedHead = Clef2TinyGguf.Build(Path.Combine(_directory, "packed-head.gguf"), packedHead: true);
+        using CpuBackend backend = new();
+
+        HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => ClefDecisionPipeline.CheckGguf(packedTrunk, backend));
+        ClefDecisionPipeline.CheckGguf(packedHead, backend);
+        ClefDecisionPipeline.CheckGguf(Gguf, backend);
+
+        Assert.Contains(name, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Q8_0", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("F32 matrices only", ex.Message, StringComparison.Ordinal);
+        Assert.Throws<HartsyInferenceException>(() => ClefDecisionPipeline.OpenGguf(packedTrunk, backend));
     }
 
     [Fact]
