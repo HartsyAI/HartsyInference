@@ -342,7 +342,8 @@ internal static class VideoRecipeUtils
             {
                 for (int i = 0; i < tokenSets.Length; i++)
                 {
-                    ZeroPaddedRows(embeds[i], tokenSets[i], textDim);
+                    // Wan cross-attends every context row with no text mask; its reference zero-pads.
+                    EncoderPaddingRows.Zero(embeds[i], masks[i]);
                 }
             }
         }
@@ -386,8 +387,8 @@ internal static class VideoRecipeUtils
         IBackend backend, T5TextEncoder umt5, T5Tokenizer tokenizer, int textDim, string prompt, string negative)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
-        (int[] promptTokens, float[]? promptWeights) = TokenizeWeightedWan(tokenizer, PromptWeighting.Parse(prompt));
-        (int[] negTokens, float[]? negativeWeights) = TokenizeWeightedWan(tokenizer, PromptWeighting.Parse(negative));
+        (int[] promptTokens, float[]? promptWeights) = TokenizeWeightedWan(tokenizer, CleanAndParse(prompt));
+        (int[] negTokens, float[]? negativeWeights) = TokenizeWeightedWan(tokenizer, CleanAndParse(negative));
         if (promptWeights is null && negativeWeights is null)
         {
             return EncodeWanPrompts(backend, umt5, textDim, promptTokens, negTokens);
@@ -409,9 +410,9 @@ internal static class VideoRecipeUtils
         string prompt, string negative, string driving)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
-        (int[] promptTokens, float[]? promptWeights) = TokenizeWeightedWan(tokenizer, PromptWeighting.Parse(prompt));
-        (int[] negTokens, float[]? negativeWeights) = TokenizeWeightedWan(tokenizer, PromptWeighting.Parse(negative));
-        (int[] drivingTokens, float[]? drivingWeights) = TokenizeWeightedWan(tokenizer, PromptWeighting.Parse(driving));
+        (int[] promptTokens, float[]? promptWeights) = TokenizeWeightedWan(tokenizer, CleanAndParse(prompt));
+        (int[] negTokens, float[]? negativeWeights) = TokenizeWeightedWan(tokenizer, CleanAndParse(negative));
+        (int[] drivingTokens, float[]? drivingWeights) = TokenizeWeightedWan(tokenizer, CleanAndParse(driving));
         if (promptWeights is null && negativeWeights is null && drivingWeights is null)
         {
             return EncodeWanPrompts(backend, umt5, textDim, promptTokens, negTokens, drivingTokens);
@@ -429,6 +430,12 @@ internal static class VideoRecipeUtils
         }
         return (promptEmbeds, negEmbeds, drivingEmbeds);
     }
+
+    /// <summary>Upstream's <c>prompt_clean</c> (ftfy, HTML unescape, whitespace collapse) on the whole prompt, then the
+    /// emphasis grammar taken only from the characters the user typed: a bracket the cleaning makes (full-width
+    /// <c>（</c>, <c>&amp;#40;</c>) stays text, as it does upstream.</summary>
+    internal static IReadOnlyList<WeightedSpan> CleanAndParse(string prompt) =>
+        PromptWeightingAfterCleaning.Parse(prompt, PythonTextClean.PromptClean);
 
     /// <summary>The family's token/weight pairing, shared with every other T5-conditioned recipe.</summary>
     internal static (int[] Tokens, float[]? Weights) TokenizeWeightedWan(
@@ -449,7 +456,8 @@ internal static class VideoRecipeUtils
         Dictionary<string, Tensor> umt5Weights = CheckpointConvertUtils.ApplyFp8ScaledDequant(umt5Loader.GetAllTensors());
         T5TextEncoder umt5 = new T5TextEncoder(T5TextEncoderConfig.Umt5Xxl);
         umt5.LoadWeights(umt5Weights);
-        return (umt5, T5Tokenizer.CreateUmt5(maxLength: WanVideoRecipe.TokenLength));
+        // Wan, FastFrames and LongCat tokenize with the Hugging Face tokenizer.json of umT5 (no byte fallback).
+        return (umt5, T5Tokenizer.CreateUmt5(WanVideoRecipe.TokenLength, SentencePieceIdOptions.HuggingFaceFast));
     }
 
     /// <summary>Loads the Wan VAE at F32 (the precision this family's decode is validated at) and builds the matching decoder/encoder pair — the z=16 Wan2.1 modules when <paramref name="isWan21"/>, else the z=48 Wan2.2 ones. Both halves share one weight dict, so the encoder costs no extra load.</summary>
@@ -476,23 +484,6 @@ internal static class VideoRecipeUtils
         Wan22VaeEncoder wan22Encoder = new Wan22VaeEncoder();
         wan22Encoder.LoadWeights(vaeWeights);
         return (wan22Decoder, wan22Encoder);
-    }
-
-    /// <summary>Zeroes embedding rows past the real tokens (content + EOS; pad id 0). The Wan family cross-attends every context row with no text mask, and umT5 emits garbage at pad positions that otherwise drowns the prompt — the reference pipeline zero-pads instead. (LTX-Video does NOT use this: its reference truncates to the real tokens instead, via <c>CfgHelper.SliceBatchElementPrefix</c> — see <see cref="LtxVideoRecipePipeline"/>.)</summary>
-    internal static unsafe void ZeroPaddedRows(Tensor embeds, int[] tokens, int dim)
-    {
-        int realLen = 0;
-        while (realLen < tokens.Length && tokens[realLen] != 0)
-        {
-            realLen++;
-        }
-        int rows = (int)(embeds.Shape.ElementCount / dim);
-        if (realLen >= rows)
-        {
-            return;
-        }
-        float* p = (float*)embeds.DataPointer;
-        new Span<float>(p + (long)realLen * dim, (rows - realLen) * dim).Clear();
     }
 
     /// <summary>Fresh host-materialized F32 copy of a device-produced tensor (call after <c>backend.Sync()</c>) — the cross-generation cache form that survives per-step activation sweeps and re-faults to device on use.</summary>

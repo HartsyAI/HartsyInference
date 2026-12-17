@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+
 namespace HartsyInference.ModelAssets.Tokenizers;
 
 /// <summary>Loads a tiktoken rank file (<c>tiktoken.model</c>: a base64 token and its rank per line) as the engine's byte-level BPE, with the pre-tokenizer
@@ -28,6 +31,50 @@ public static class TiktokenFileTokenizer
         byte[] json = TiktokenConverter.ToHuggingFaceJson(tiktokenPath, pattern, normalizer: null, addedTokens: specials);
         using MemoryStream stream = new(json);
         return HfTokenizerJson.LoadByteLevelBpe(stream, stopIds, bos, eos);
+    }
+
+    /// <summary>The <c>added_tokens_decoder</c> table of a <c>tokenizer_config.json</c>: token id to its literal and whether it is special. The one parser for every
+    /// family that names its added tokens there. Anything malformed throws; an entry is never skipped.</summary>
+    /// <param name="tokenizerConfigJson">The text of <c>tokenizer_config.json</c>.</param>
+    /// <param name="source">What the file is called in a message (its path).</param>
+    /// <param name="required">Whether a config without the table is an error; when false it gives an empty table.</param>
+    /// <exception cref="InvalidDataException">The text is not JSON, the table is not an object (or is missing and <paramref name="required"/>), an id is not a non-negative integer,
+    /// or an entry has no string <c>content</c>.</exception>
+    public static IReadOnlyDictionary<int, (string Content, bool Special)> ReadAddedTokens(string tokenizerConfigJson, string source, bool required)
+    {
+        ArgumentNullException.ThrowIfNull(tokenizerConfigJson);
+        Dictionary<int, (string, bool)> added = [];
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(tokenizerConfigJson);
+            if (!document.RootElement.TryGetProperty("added_tokens_decoder", out JsonElement table))
+            {
+                return required ? throw new InvalidDataException($"'{source}' has no added_tokens_decoder table.") : added.ToDictionary(static p => p.Key, static p => p.Value);
+            }
+            if (table.ValueKind != JsonValueKind.Object)
+            {
+                throw new InvalidDataException($"'{source}' has an added_tokens_decoder that is not an object.");
+            }
+            foreach (JsonProperty entry in table.EnumerateObject())
+            {
+                if (!int.TryParse(entry.Name, NumberStyles.None, CultureInfo.InvariantCulture, out int id))
+                {
+                    throw new InvalidDataException($"'{source}' names a non-integer added token id '{entry.Name}'.");
+                }
+                if (entry.Value.ValueKind != JsonValueKind.Object || !entry.Value.TryGetProperty("content", out JsonElement content) || content.ValueKind != JsonValueKind.String)
+                {
+                    throw new InvalidDataException($"'{source}' gives added token {id} no string content.");
+                }
+                string literal = content.GetString()!;
+                bool special = entry.Value.TryGetProperty("special", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
+                added[id] = (literal, special);
+            }
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"'{source}' is not valid JSON: {ex.Message}", ex);
+        }
+        return added.ToDictionary(static p => p.Key, static p => p.Value);
     }
 
     /// <summary>Counts the rank lines of a tiktoken file, which is the first special id a tiktoken encoding assigns.</summary>

@@ -357,16 +357,17 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     }
 
     /// <summary>Maps one qwen35moe layer's raw GGUF MoE tensors to the HF-style names <see cref="MoeFeedForward.LoadWeights"/> expects, splitting the stacked experts into per-expert quant views (reuses the same [E·out, in] flatten + byte-range slice as the transformer path).</summary>
-    private static Dictionary<string, Tensor> BuildMoeLayerWeights(IReadOnlyDictionary<string, Tensor> w, int li, int e, int inter, int hidden)
+    private static Dictionary<string, Tensor> BuildMoeLayerWeights(IReadOnlyDictionary<string, Tensor> w, int li, int e, int inter, int hidden,
+        GgufOutputScales outputScales)
     {
         string b = $"blk.{li}";
         Dictionary<string, Tensor> lw = new(StringComparer.Ordinal) { [$"{b}.mlp.gate.weight"] = w[$"{b}.ffn_gate_inp.weight"] };
         // A trained per-expert bias (a llama.cpp router patch writes it as exp_probs_b) steers which experts are picked, never their weights.
         if (w.TryGetValue($"{b}.exp_probs_b.bias", out Tensor? selectionBias))
             lw[$"{b}.mlp.gate.e_score_correction_bias"] = selectionBias;
-        SplitExpertsInto(lw, w, $"{b}.ffn_gate_exps.weight", $"{b}.mlp.experts.{{0}}.gate_proj.weight", e, inter, hidden);
-        SplitExpertsInto(lw, w, $"{b}.ffn_up_exps.weight", $"{b}.mlp.experts.{{0}}.up_proj.weight", e, inter, hidden);
-        SplitExpertsInto(lw, w, $"{b}.ffn_down_exps.weight", $"{b}.mlp.experts.{{0}}.down_proj.weight", e, hidden, inter);
+        SplitExpertsInto(lw, w, $"{b}.ffn_gate_exps.weight", $"{b}.mlp.experts.{{0}}.gate_proj.weight", e, inter, hidden, outputScales);
+        SplitExpertsInto(lw, w, $"{b}.ffn_up_exps.weight", $"{b}.mlp.experts.{{0}}.up_proj.weight", e, inter, hidden, outputScales);
+        SplitExpertsInto(lw, w, $"{b}.ffn_down_exps.weight", $"{b}.mlp.experts.{{0}}.down_proj.weight", e, hidden, inter, outputScales);
         if (w.ContainsKey($"{b}.ffn_up_shexp.weight"))
         {
             lw[$"{b}.mlp.shared_expert.gate_proj.weight"] = w[$"{b}.ffn_gate_shexp.weight"];
@@ -391,9 +392,11 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 
     /// <summary>Splits one stacked GGUF expert tensor into per-expert views (<see cref="StackedExperts.Split"/>); the stacked source stays in <paramref name="w"/>.</summary>
     private static void SplitExpertsInto(Dictionary<string, Tensor> dst, IReadOnlyDictionary<string, Tensor> w,
-        string stackedKey, string targetFormat, int e, int outDim, int inDim)
+        string stackedKey, string targetFormat, int e, int outDim, int inDim, GgufOutputScales outputScales)
     {
-        if (w.TryGetValue(stackedKey, out Tensor? stacked)) StackedExperts.Split(dst, stacked, targetFormat, e, outDim, inDim);
+        if (!w.TryGetValue(stackedKey, out Tensor? stacked)) return;
+        StackedExperts.Split(dst, stacked, targetFormat, e, outDim, inDim);
+        if (outputScales.TakeStack(stackedKey, e) is { } perExpert) StackedExperts.ScaleViews(dst, targetFormat, perExpert);
     }
 
     /// <param name="maxSequenceLength">Tokens the full-attention KV caches hold; the default is the fixed 8192 every earlier caller got.</param>
@@ -424,8 +427,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 }
             }
             // Per-tensor output scales of an NVFP4 file (llama.cpp 66a3b01b writes one beside every weight it repacks, and multiplies that
-            // weight's product by it) fold into the F32 expansion, or are refused when the weight stays packed.
-            GgufOutputScales.Fold(w, expanded);
+            // weight's product by it) fold into the F32 expansion; a weight that stays packed carries its scale (a per-expert one on each expert's view).
+            GgufOutputScales outputScales = GgufOutputScales.Fold(w, expanded);
             // Host-consumed / non-Linear tensors must be F32:
             //  - every rank-1 tensor (norm weights, ssm_a, ssm_dt.bias — RmsNorm and the host SSM
             //    math read them as float*),
@@ -501,6 +504,36 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             int expertCount = (int)m.GetUInt32($"{arch}.expert_count", 0u);
             if (expertCount > 0 && arch == SenseNovaLoopArchitecture)
                 throw new NotSupportedException("A SenseNova-Loop GGUF with routed experts is not supported (the dense Loop trunk only).");
+
+            // SenseNova-Loop: execution slots with shared weights, hyper-connection routers, tiled value heads and fused projections.
+            // Plain qwen35 / qwen35moe files get the same value-head untile and fused-projection split below (llama.cpp's converter writes both for them
+            // too); no RoPE scaling is applied to them.
+            SenseNovaLoopConfig? loop = null;
+            Dictionary<int, MhcRouterWeights>? routers = null;
+            RopeScaling ropeScaling = RopeScaling.None;
+            bool[]? slotRecr = recrOverride;
+            if (arch == SenseNovaLoopArchitecture)
+            {
+                loop = ReadSenseNovaLoop(m, arch, layers);
+                // The file's recurrent_layers is per execution slot (the converter rewrites layer_types through the plan). Without
+                // it, the kind is the physical layer's, as the HF route reads it; a later visit of a layer then runs the same kind.
+                bool[] linear = new bool[loop.Slots];
+                for (int slot = 0; slot < loop.Slots; slot++)
+                {
+                    int physical = loop.Plan[slot];
+                    linear[slot] = recrOverride is { Length: > 0 } ? recrOverride[slot] : (physical + 1) % fullAttnInterval != 0;
+                }
+                slotRecr = linear;
+                routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
+                ropeScaling = ReadGgufRopeScaling(m, arch);
+            }
+            else
+            {
+                PreparePlainLinearAttention(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
+            }
+
+            // After the untile, which replaces the tensors it moves: a scale set earlier would stay on the superseded view.
+            outputScales.ApplyToTensors(w, converted);
             if (expertCount > 0)
             {
                 int expertFfn = (int)m.GetUInt32($"{arch}.expert_feed_forward_length", 0u);
@@ -529,37 +562,11 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 for (int li = 0; li < layers; li++)
                 {
                     MoeFeedForward ff = new MoeFeedForward(moeCfg, dModel, lowVram: false);
-                    ff.LoadWeights(BuildMoeLayerWeights(w, li, expertCount, expertFfn, dModel), $"blk.{li}");
+                    ff.LoadWeights(BuildMoeLayerWeights(w, li, expertCount, expertFfn, dModel, outputScales), $"blk.{li}");
                     moe[li] = ff;
                 }
             }
-
-            // SenseNova-Loop: execution slots with shared weights, hyper-connection routers, tiled value heads and fused projections.
-            // Plain qwen35 / qwen35moe files get the same value-head untile and fused-projection split below (llama.cpp's converter writes both for them
-            // too); no RoPE scaling is applied to them.
-            SenseNovaLoopConfig? loop = null;
-            Dictionary<int, MhcRouterWeights>? routers = null;
-            RopeScaling ropeScaling = RopeScaling.None;
-            bool[]? slotRecr = recrOverride;
-            if (arch == SenseNovaLoopArchitecture)
-            {
-                loop = ReadSenseNovaLoop(m, arch, layers);
-                // The file's recurrent_layers is per execution slot (the converter rewrites layer_types through the plan). Without
-                // it, the kind is the physical layer's, as the HF route reads it; a later visit of a layer then runs the same kind.
-                bool[] linear = new bool[loop.Slots];
-                for (int slot = 0; slot < loop.Slots; slot++)
-                {
-                    int physical = loop.Plan[slot];
-                    linear[slot] = recrOverride is { Length: > 0 } ? recrOverride[slot] : (physical + 1) % fullAttnInterval != 0;
-                }
-                slotRecr = linear;
-                routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
-                ropeScaling = ReadGgufRopeScaling(m, arch);
-            }
-            else
-            {
-                PreparePlainLinearAttention(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
-            }
+            outputScales.EnsureAllApplied();
 
             Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
                 numHeads, numKvHeads, attnHeadDim, rotaryDim, ropeTheta,

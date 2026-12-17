@@ -124,6 +124,7 @@ SINGLE_KERNELS=(
     guided_euler
     norm_modulate_channel
     chunk_activate
+    oklab_clip_gamut
     cast_f32_f16
     cast_f32_f16_sat
     cast_f16_f32

@@ -33,8 +33,10 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
         // the pipeline encodes it once.
         (int[] promptTokens, float[]? promptWeights) = T5WeightedConditioning.Tokenize(_tokenizer, prompt);
         (int[] negTokens, float[]? negativeWeights) = T5WeightedConditioning.Tokenize(_tokenizer, negative);
-        int[] promptMask = T5Tokenizer.CreateAttentionMask(promptTokens);
-        int[] negMask = T5Tokenizer.CreateAttentionMask(negTokens);
+        int[] promptMask = _tokenizer.AttentionMask(promptTokens);
+        int[] negMask = _tokenizer.AttentionMask(negTokens);
+
+        int[] emptyTokens = T5WeightedConditioning.EmptyTokens(_tokenizer);
 
         (int reqWidth, int reqHeight) = (settings.Width, settings.Height);
         using Img2ImgResolver.Img2ImgSpec? img2img = RecipeImg2ImgBinder.Resolve(request, reqWidth, reqHeight);
@@ -44,7 +46,7 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
 
         (byte[] rgb, int width, int height, int usedSeed) = _pipeline.GenerateFromTokens(
             promptTokens, negTokens, promptMask, negMask, inner, bridge,
-            promptWeights, negativeWeights, T5WeightedConditioning.EmptyTokens(_tokenizer));
+            promptWeights, negativeWeights, emptyTokens, _tokenizer.AttentionMask(emptyTokens));
 
         return new ImageResult
         {

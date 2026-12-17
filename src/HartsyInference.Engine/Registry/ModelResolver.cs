@@ -27,6 +27,7 @@ public static class ModelResolver
         [Modality.Restore] = "Video",
         [Modality.Decision] = "Decision",
         [Modality.Signal] = "Signal",
+        [Modality.LiveMusic] = "Audio",
     };
 
     /// <summary>Resolves a model selection for <paramref name="modality"/>. <paramref name="modelArg"/> may be a catalog id, a local path, or an HF repo id; <paramref name="modelPathArg"/> is an explicit override that wins.</summary>

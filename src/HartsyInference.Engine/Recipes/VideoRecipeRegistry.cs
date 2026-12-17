@@ -72,6 +72,7 @@ public static class VideoRecipeRegistry
         new Video.HunyuanVideoRecipe(),
         new Video.MovieRollRecipe(),
         new Video.FastFramesRecipe(),
+        new Video.PixVidRecipe(),
         new Video.MiniMaxH3Recipe(),
         new Video.DuoRecipe(),
         new Video.DuoRecipe(distilled: true),

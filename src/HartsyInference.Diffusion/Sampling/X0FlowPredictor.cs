@@ -27,11 +27,19 @@ namespace HartsyInference.Diffusion.Sampling;
 /// samplers recover x0 as <c>x − σ·v</c> (<see cref="SamplerMath.ToDenoised"/>), which is not the model's x0 once σ is below
 /// the floor.</para>
 ///
-/// <para>What the model sees as its input and timestep (an input rescale, a calibrated timestep) stays in the
-/// <see cref="ForwardX0"/> closure: the predictor knows only the sample and σ it was asked about.</para></summary>
+/// <para><b>Model sigma.</b> A release may ask the model about a σ that is not the sampler's: a timestep cut to a whole number,
+/// for instance. With a <see cref="ModelSigma"/> map the forward gets the mapped σ, and the model's velocity is taken at it. The
+/// transform then sees the clean sample that velocity implies at the sampler's σ, <c>x − σ·v = x·(1 − r) + x0·r</c> with
+/// <c>r = σ / max(model σ, floor)</c>, and its result goes back to a velocity at the sampler's σ. Without the map nothing changes:
+/// the transform sees the model's own x0, also below the floor, where <c>r</c> would not be 1.</para>
+///
+/// <para>What else the model sees (an input rescale, a calibrated timestep) stays in the <see cref="ForwardX0"/> closure.</para></summary>
 public sealed class X0FlowPredictor : IDenoisePredictor
 {
-    /// <summary>Runs the model on <c>(x, σ)</c> and returns its x0 predictions, conditional and unconditional (null or the
+    /// <summary>Maps the sampler's σ to the σ the model is asked about.</summary>
+    public delegate float ModelSigma(float sigma);
+
+    /// <summary>Runs the model on <c>(x, σ)</c>, σ after the <see cref="ModelSigma"/> map when there is one, and returns its x0 predictions, conditional and unconditional (null or the
     /// same tensor when the evaluation is guidance-free). The predictor owns and disposes them.</summary>
     public delegate (Tensor Cond, Tensor? Uncond) ForwardX0(Tensor x, float sigma, int stepIndex);
 
@@ -45,12 +53,14 @@ public sealed class X0FlowPredictor : IDenoisePredictor
     private readonly float _sigmaFloor;
     private readonly GuidanceAnchor _anchor;
     private readonly GuidedX0Transform? _transform;
+    private readonly ModelSigma? _modelSigma;
 
     /// <summary>Creates the predictor.</summary>
     /// <param name="guidanceScale">The CFG scale <c>w</c>, applied whenever the forward returns an unconditional prediction.</param>
     /// <param name="sigmaFloor">The floor under σ in <c>v = (x − x0) / max(σ, floor)</c>.</param>
     public X0FlowPredictor(IBackend backend, ForwardX0 forward, float guidanceScale, float sigmaFloor,
-        GuidanceAnchor anchor = GuidanceAnchor.Uncond, GuidedX0Transform? guidedX0Transform = null)
+        GuidanceAnchor anchor = GuidanceAnchor.Uncond, GuidedX0Transform? guidedX0Transform = null,
+        ModelSigma? modelSigma = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(forward);
@@ -61,6 +71,7 @@ public sealed class X0FlowPredictor : IDenoisePredictor
         _sigmaFloor = sigmaFloor;
         _anchor = anchor;
         _transform = guidedX0Transform;
+        _modelSigma = modelSigma;
     }
 
     /// <inheritdoc/>
@@ -69,7 +80,8 @@ public sealed class X0FlowPredictor : IDenoisePredictor
     /// <inheritdoc/>
     public DenoisePrediction Predict(Tensor x, float sigma, int stepIndex)
     {
-        (Tensor cond, Tensor? uncond) = _forward(x, sigma, stepIndex);
+        float asked = _modelSigma is null ? sigma : _modelSigma(sigma);
+        (Tensor cond, Tensor? uncond) = _forward(x, asked, stepIndex);
         bool guided = uncond is not null && !ReferenceEquals(uncond, cond);
         // Every tensor this call still owns is held in one of these and cleared as ownership moves on, so the finally
         // releases exactly what an exception (or an early return) left behind.
@@ -79,11 +91,11 @@ public sealed class X0FlowPredictor : IDenoisePredictor
         {
             if (_transform is null)
             {
-                condVelocity = X0Prediction.ToVelocityDevice(_backend, condX0, x, sigma, _sigmaFloor);
+                condVelocity = X0Prediction.ToVelocityDevice(_backend, condX0, x, asked, _sigmaFloor);
                 condX0.Dispose();
                 condX0 = null;
                 if (!guided) return Hand(ref condVelocity, ref condVelocity, 1f);
-                uncondVelocity = X0Prediction.ToVelocityDevice(_backend, uncondX0!, x, sigma, _sigmaFloor);
+                uncondVelocity = X0Prediction.ToVelocityDevice(_backend, uncondX0!, x, asked, _sigmaFloor);
                 uncondX0!.Dispose();
                 uncondX0 = null;
                 return Hand(ref condVelocity, ref uncondVelocity, _anchor == GuidanceAnchor.Cond ? _guidance + 1f : _guidance);
@@ -100,6 +112,22 @@ public sealed class X0FlowPredictor : IDenoisePredictor
             {
                 x0 = condX0;
                 condX0 = null;
+            }
+            if (_modelSigma is not null)
+            {
+                float ratio = sigma / MathF.Max(asked, _sigmaFloor);
+                Tensor atSigma = new(x0.Shape, DType.F32);
+                try
+                {
+                    _backend.AffineMix(atSigma, x, x0, 1f - ratio, ratio);
+                }
+                catch
+                {
+                    atSigma.Dispose();
+                    throw;
+                }
+                x0.Dispose();
+                x0 = atSigma;
             }
             transformed = _transform(x0, sigma);
             if (ReferenceEquals(transformed, x0)) x0 = null;

@@ -55,7 +55,7 @@ These produce clean visual output on real weights, confirmed end-to-end.
 | **Flux.2 Klein 4B** | ✅ | Clean astronaut. ([details](#flux2-klein-4b)) |
 | **Flux.2 Klein 9B** (distilled, and the undistilled Base 9B; FLUX Non-Commercial) | ✅ CUDA | `flux2-klein-9b` (8 steps, CFG 1) and `flux2-klein-base-9b` (50 steps, true CFG 4). 1024² text-to-image on both and a one-photo edit on the distilled build, RTX 3060 12 GB with the DiT block-streamed, 2026-12-10. Real-weight layer diff against diffusers ([parity](PARITY_VERIFICATION.md#image-diffusion--see-model_status_imagemd-for-build-detail)). Not for commercial hosting. Fewer features than Klein 4B. ([details](#flux2-klein-9b)) |
 | **FLUX.3 Klein** (5.6B, distilled and Base; FLUX Kommunity License) | ✅ CUDA | `flux3` (16 steps, CFG 1) and `flux3-klein-base` (25 steps, CFG 3.5). 1024² text-to-image on both and one- and two-reference edits, RTX 3060 12 GB, 2026-12-10. The int8 file fits whole; the BF16 one fits for text-to-image and streams 13 of 43 blocks for an edit. On an RTX 4090 everything is resident and a step takes 0.27 to 1.4 s ([timings](../Research/FLUX3_KLEIN_ARCHITECTURE.md#real-weights-2026-12-10)). The distilled DiT matches BFL's own code on real weights ([parity](PARITY_VERIFICATION.md#image-diffusion--see-model_status_imagemd-for-build-detail)). Not run on real weights: LoRA, layout boxes, inpainting, Vulkan, the nvfp4 files, and Base against BFL's code. ([details](#flux3-klein)) |
-| **AuraFlow v0.3** | ✅ | Clean on-prompt horse+rider @1024 (`calcuis/aura` fp8). ([details](#auraflow-v03)) |
+| **AuraFlow v0.3** | ✅ | Pictures checked by eye @1024 (`calcuis/aura` fp8); conditioning compared with diffusers on the CPU (2026-12-16); full DiT never compared, two block-norm differences open. ([details](#auraflow-v03)) |
 | **Qwen-Image** (20B MMDiT) | ✅ | Clean photoreal astronaut-on-horse @1024 (Q4_K GGUF + Qwen2.5-VL fp8 TE). ([details](#qwen-image)) |
 | **Qwen-Image 2.1** (7B single-stream DiT) | ✅ | Clean on-prompt apple @512 text-to-image (bf16 DiT + Qwen3-VL-8B bf16 TE + RGBA VAE). Reference-image editing and LoRA not wired. ([details](#qwen-image-21)) |
 | **Qwen-Image 2.1 Turbo** (7B, 8-step distilled) | 🔧 | Built from Comfy-Org's single fused file `diffusion_models/qwen_image_2.1_turbo_bf16.safetensors` (Qwen's diffusers release is two shards and is no longer the catalog source). Fixed 8-step sigma schedule, CFG pinned to 1. Not yet run on a GPU. ([details](#qwen-image-21-turbo)) |
@@ -269,15 +269,18 @@ consumer card here can hold; whether the 8B/32B variants ship their own distills
   A surviving 2.1 GGUF is `svjack/HunyuanImage_gguf` (`hunyuanimage2.1-q4_0.gguf` / `-q8_0.gguf`);
   `calcuis/hunyuanimage-gguf` and `sanyixiansheng/hunyuanimage-gguf` publish "hunyuanimage-lite", a DIFFERENT
   model, and should not be substituted.
-- [ ] **AuraFlow's Pile-T5 special ids may not match the reference — found 2026-09-19, PRE-EXISTING, unverified.**
-  ComfyUI's `aura_t5.py` declares `special_tokens={"end": 2, "pad": 1}`, while our `T5Tokenizer` hardcodes
-  `EosTokenId = 1` / `PadTokenId = 0` for every T5 family it serves. If Pile-T5's vocab really puts `</s>` at 2,
-  our AuraFlow encode has been terminating with token 1 and padding with 0 — plausible output rather than an
-  error, which is why it has never surfaced. Noticed while reading `gen_empty_tokens` for the weighting
-  baselines; NOT diagnosed and NOT changed, because fixing the base tokenization is a different job from
-  weighting and would move every existing AuraFlow generation. Verify against the Pile-T5 SentencePiece vocab
-  before touching it. Carried as a `TODO` in `AuraFlowRecipe.Construct`, beside the tokenizer construction, so
-  it is visible from the code and not only from this checklist.
+- [x] **AuraFlow's Pile-T5 special ids — FIXED 2026-12-16.** The engine ended the text with 1 and padded with 0,
+  and fed the encoder's padding rows to the DiT. diffusers (fal/AuraFlow-v0.3 tokenizer, `prompt_embeds * mask`)
+  and ComfyUI (`aura_t5.py`: end 2, pad 1, `zero_out_masked`) end with 2, pad with 1 and zero the padding rows;
+  the engine now does the same. Conditioning compared with diffusers' `encode_prompt` on the CPU (prompt,
+  negative, empty: max diff ≤2.5e-5, zero rows equal).
+- [x] **AuraFlow DiT block norms — FIXED 2026-12-16.** `AuraFlowJointBlock` and `AuraFlowSingleBlock` used LayerNorm
+  eps 1e-6 for the AdaLN norms where diffusers' `FP32LayerNorm` uses 1e-5, and RMSNorm for the QK-norm where
+  AuraFlow's is a non-affine LayerNorm; a tiny random model's step differed from diffusers by 1.6e-2 of 0.83. Both
+  now follow diffusers (no other model uses these blocks). The tiny step matches diffusers to 9e-7
+  (`AuraFlowTinyStepParityTests`), and the real v0.3 checkpoint, one CPU step at 256², matches diffusers block by
+  block (`tools/parity/auraflow_layerwise_reference.py`, each block fed the engine's input): every one of the 4 joint
+  and 32 single blocks, norm_out and proj_out within 1.5e-6 relative RMS.
 - [x] **Chroma-Radiance UnpatchifyTokens shape failure fixed in alpha.351 (2026-10-11), CPU-tested only.**
   `chroma-radiance-x0.safetensors` (2026-09-19, 512² and 1024²) and prod Swarm's
   `chroma1-radiance-1_0-chroma-radiance-base-bf16.safetensors` (2026-10-11, alpha.348/349, 1024²) both failed
@@ -471,6 +474,12 @@ Photoreal across all three. **CLI catalog-path verified 2026-07-21** for Dev (`h
 ### AuraFlow v0.3
 
 Clean on-prompt horse+rider @1024 (`calcuis/aura` fp8). Two fixes: Pile-T5-XL attn scale 1.0 + correct `pile_t5xl_spiece.model` tokenizer. See PARITY §Bugs. **CLI catalog-path bug found + fixed 2026-07-21**: `AuraFlowRecipe.Construct` had regressed to constructing `T5Tokenizer` with the embedded Google-T5 vocab (the TODO(E-IMG-5) "correct tokenizer" fix from the note above was never actually landed in the shipped recipe, only proven in the AuraFlow generation test, since removed) — produced coherent-but-garbled-text, off-prompt output. Fixed by resolving `SideModels.PileT5XlSpiece` (new entry, `EleutherAI/pile-t5-xl/spiece.model`) and passing its path to `T5Tokenizer`. `hartsy image -m auraflow` now verified end-to-end (clean painterly scene, no garbled text); `CliDrivable=true`. **Prompt-adherence follow-up (re-verified after initial under-testing)**: at the catalog default cfg 3.5 with no negative prompt, "an astronaut riding a horse" rendered only the horse; a plain-text retry at cfg 5.0 + a negative prompt rendered only the astronaut (no horse). Neither is a wiring/conditioning bug — a third attempt with more explicit compositional phrasing ("a photo of an astronaut sitting on top of a brown horse in a green field, the astronaut is wearing a white spacesuit and helmet", `-n "text, watermark, poster, collage, painting, blurry, cropped"`, cfg 6.5, seed 7) rendered **both subjects together correctly**. AuraFlow needs explicit compositional language + a style-negative prompt + cfg≈6-7 to reliably bind two subjects in one scene; terse prompts at the family-default cfg 3.5 are not sufficient for compound scenes. `CliDrivable=true` confirmed genuine (not just crash-free).
+
+**Conditioning fix 2026-12-16 (3060, same seeds, main d685d6df4 vs the fix):** every check above was by eye, made with end id 1,
+pad 0 and unzeroed padding rows. After the fix "a lighthouse on a cliff at sunset, oil painting" (seed 3, cfg 5) gives the
+lighthouse where it gave two cats before; "a red apple on a wooden table" (seed 42, cfg 3.5, no negative) gives one
+apple on a table where it gave a still life of many; the astronaut prompt above keeps both subjects but loses the
+field (dark green backdrop).
 
 ### Qwen-Image
 

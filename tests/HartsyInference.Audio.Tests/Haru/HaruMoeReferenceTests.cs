@@ -1,6 +1,8 @@
 using HartsyInference.Audio.Models.Haru;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Ssm;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
@@ -54,11 +56,35 @@ public sealed class HaruMoeReferenceTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void GgufRoute_RefusesPerExpertScalesTheQuantizedExpertsCannotApply()
+    public void GgufRoute_KeepsTheExpertsPacked_AndEachProjectionCarriesItsOwnScale_AsTheF32RouteFoldsIt()
     {
-        NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
-            HaruGgufCheckpoint.Open(Fixture("haru_moe_tiny.gguf"), [Fixture("haru_moe_tiny_audio.safetensors")], capacity: 64, dequantizeToF32: false));
-        Assert.Contains("output scale", error.Message, StringComparison.Ordinal);
+        string gguf = Fixture("haru_moe_tiny.gguf");
+        string[] audio = [Fixture("haru_moe_tiny_audio.safetensors")];
+        using HaruGgufCheckpoint packed = HaruGgufCheckpoint.Open(gguf, audio, capacity: 64, dequantizeToF32: false);
+        using HaruGgufCheckpoint expanded = HaruGgufCheckpoint.Open(gguf, audio, capacity: 64, dequantizeToF32: true);
+        using Qwen35Model packedTrunk = packed.TakeTrunk();
+        using Qwen35Model foldedTrunk = expanded.TakeTrunk();
+        Tensor[] packedExperts = [.. packedTrunk.EnumerateExpertWeights()];
+        Tensor[] foldedExperts = [.. foldedTrunk.EnumerateExpertWeights()];
+
+        Assert.Equal(foldedExperts.Length, packedExperts.Length);
+        Assert.All(packedExperts, static t => Assert.Equal(DType.NVFP4, t.DType));
+        Assert.True(packedExperts.Select(static t => t.Fp8ScaleFactor).Distinct().Count() > 1, "the fixture must carry scales that differ");
+        float widest = 0f;
+        for (int i = 0; i < packedExperts.Length; i++)
+        {
+            using Tensor values = GgufDequantizer.Dequantize(packedExperts[i], DType.F32);
+            float factor = packedExperts[i].Fp8ScaleFactor;
+            ReadOnlySpan<float> unscaled = values.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> folded = foldedExperts[i].AsReadOnlySpan<float>();
+            Assert.Equal(folded.Length, unscaled.Length);
+            for (int j = 0; j < folded.Length; j++)
+            {
+                widest = MathF.Max(widest, MathF.Abs(unscaled[j] * factor - folded[j]));
+            }
+        }
+        output.WriteLine($"packed expert x its scale against the F32 route over {packedExperts.Length} projections: widest difference {widest:E3}");
+        Assert.Equal(0f, widest);
     }
 
     [Fact]
