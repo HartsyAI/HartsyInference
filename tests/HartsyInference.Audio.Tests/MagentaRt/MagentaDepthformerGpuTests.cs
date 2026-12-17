@@ -55,7 +55,7 @@ public sealed class MagentaDepthformerGpuTests(ITestOutputHelper log) : IDisposa
         MagentaDepthformerRun.Differences gpu = MagentaDepthformerRun.Run(device, _tiny, widen);
         float output = MaxDiff(gpu.Values.TemporalOutput, cpu.Values.TemporalOutput);
         float logits = MaxDiff(gpu.Values.Logits, cpu.Values.Logits);
-        int mismatches = PickMismatches(gpu.Values.Logits);
+        int mismatches = PickMismatches(gpu.Values.Logits, gpu.Values.WindowLogits);
         log.WriteLine($"against upstream: output {gpu.TemporalOutput:E2}, logits {gpu.Logits:E2}; against the CPU: output {output:E2}, " +
             $"logits {logits:E2}; window {gpu.Window:E2}; picks unlike upstream's {mismatches}");
         Assert.True(gpu.TemporalOutput < tolerance && gpu.Logits < tolerance, "against upstream");
@@ -64,8 +64,9 @@ public sealed class MagentaDepthformerGpuTests(ITestOutputHelper log) : IDisposa
         Assert.Equal(0, mismatches);
     }
 
-    /// <summary>Codebooks whose best id in <paramref name="logits"/> is not the best in upstream's logits.</summary>
-    private int PickMismatches(float[] logits)
+    /// <summary>Depth steps where the best id of the full <paramref name="logits"/>, or of the windowed logits the sampler
+    /// reads (<paramref name="windows"/>, one codebook each), is not the best of upstream's logits for that codebook.</summary>
+    private int PickMismatches(float[] logits, float[] windows)
     {
         MagentaDepthformerConfig c = _tiny.Config;
         int mismatches = 0;
@@ -73,7 +74,10 @@ public sealed class MagentaDepthformerGpuTests(ITestOutputHelper log) : IDisposa
         {
             int q = step % c.Codebooks;
             int at = (step * c.OutputVocab) + c.CodebookStart(q);
-            if (ArgMax(logits.AsSpan(at, c.CodebookSize)) != ArgMax(_tiny.DepthLogits.AsSpan(at, c.CodebookSize))) mismatches++;
+            int upstream = ArgMax(_tiny.DepthLogits.AsSpan(at, c.CodebookSize));
+            bool full = ArgMax(logits.AsSpan(at, c.CodebookSize)) != upstream;
+            bool window = ArgMax(windows.AsSpan(step * c.CodebookSize, c.CodebookSize)) != upstream;
+            if (full || window) mismatches++;
         }
         return mismatches;
     }
