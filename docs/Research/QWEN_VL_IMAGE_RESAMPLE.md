@@ -73,6 +73,8 @@ Which processor the upstream of each caller uses, and what the engine does now. 
 
 ## Left as it is: `Qwen25VlImageProcessor`
 
-It mirrors ComfyUI's `process_qwen2vl_images` (plain bilinear) on purpose, because LongCat-Image and Qwen-Image are checked against ComfyUI. Its numbers
-against transformers' own Qwen2-VL processor are measured by `Qwen25VlProcessorRealPictureTests` (`tools/parity/dump_qwen25_processor_reference.py`) and
-added here when the run lands. Qwen4 and MiniMax-H3 were not measured; their default stays `Bilinear`.
+It mirrors ComfyUI's `process_qwen2vl_images` (plain bilinear) on purpose, because LongCat-Image and Qwen-Image are checked against ComfyUI. Against
+transformers 5.6.2's own `Qwen2VLImageProcessor` (Qwen2.5-VL-7B-Instruct `preprocessor_config.json`: `min_pixels`/`max_pixels` keys, `resample` 3)
+on the 2400x1800 page at 1048576 px (grid 62x84 patches of 14 px), pixel values rel L2 1.2e-2 (max 0.38) against both the fast and the slow class
+(`Qwen25VlProcessorRealPictureTests`, `tools/parity/dump_qwen25_processor_reference.py`, CPU, 2026-12-17). Pixels only; the Qwen2.5-VL tower was
+not run, so how far this moves a model's answer is not measured. Qwen4 and MiniMax-H3 were not measured; their default stays `Bilinear`.

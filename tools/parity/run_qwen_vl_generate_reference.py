@@ -1,6 +1,6 @@
 """One question about one picture, answered greedily by transformers' own Qwen3.5 on the same prompt with different pixel values.
 
-Loads the real checkpoint with `Qwen3_5ForConditionalGeneration` (bfloat16, CPU, offline) and answers with the pixel values of
+Loads the real checkpoint with `Qwen3_5ForConditionalGeneration` (bfloat16, offline; CPU, or CUDA when `QWENVL_DEVICE=cuda`) and answers with the pixel values of
   hf_fast / hf_slow      transformers' own image processor, torchvision and PIL resize (the checkpoint's `preprocessor_config.json`),
   engine_<filter>        raw float32 files the engine wrote (`QWENVL_DUMP` of QwenVlResampleRealWeightsTests), one per resize filter,
 so the only thing that differs between answers is the resize. Writes a JSON file with each answer and its token ids.
@@ -23,6 +23,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGe
 
 checkpoint_dir, processor_dir, picture, max_pixels_arg, pixel_dir, question, out_path = sys.argv[1:8]
 torch.set_grad_enabled(False)
+device = os.environ.get("QWENVL_DEVICE", "cpu")
 config = json.load(open(f"{checkpoint_dir}/config.json"))
 image_token, start_token, end_token = config["image_token_id"], config["vision_start_token_id"], config["vision_end_token_id"]
 size = {"shortest_edge": 65536, "longest_edge": int(max_pixels_arg)}
@@ -47,13 +48,14 @@ input_ids = tokenizer(prompt, return_tensors="pt")["input_ids"]
 assert int((input_ids == image_token).sum()) == merged, (int((input_ids == image_token).sum()), merged)
 print(f"prompt {input_ids.shape[1]} tokens, {merged} image tokens, grid {grid.tolist()}", flush=True)
 
-model = Qwen3_5ForConditionalGeneration.from_pretrained(checkpoint_dir, dtype=torch.bfloat16, local_files_only=True).eval()
+with torch.device(device):   # the weights land on the card as they are read, so the host needs little memory
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(checkpoint_dir, dtype=torch.bfloat16, local_files_only=True).eval()
 answers = {}
 for name, (pixels, thw) in variants.items():
     start = time.time()
-    out = model.generate(input_ids=input_ids, attention_mask=torch.ones_like(input_ids), pixel_values=pixels.to(torch.bfloat16),
-                         image_grid_thw=thw, max_new_tokens=100, do_sample=False)
-    ids = out[0, input_ids.shape[1]:].tolist()
+    out = model.generate(input_ids=input_ids.to(device), attention_mask=torch.ones_like(input_ids).to(device),
+                         pixel_values=pixels.to(torch.bfloat16).to(device), image_grid_thw=thw.to(device), max_new_tokens=100, do_sample=False)
+    ids = out[0, input_ids.shape[1]:].cpu().tolist()
     answers[name] = {"text": tokenizer.decode(ids, skip_special_tokens=True), "ids": ids}
     print(f"[{name}] {time.time() - start:.0f}s: {answers[name]['text']!r}", flush=True)
-json.dump({"question": question, "picture": os.path.basename(picture), "max_pixels": int(max_pixels_arg), "answers": answers}, open(out_path, "w"), indent=1)
+json.dump({"device": device, "question": question, "picture": os.path.basename(picture), "max_pixels": int(max_pixels_arg), "answers": answers}, open(out_path, "w"), indent=1)

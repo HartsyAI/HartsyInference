@@ -17,10 +17,10 @@ from transformers import AutoImageProcessor
 
 processor_dir, picture, max_pixels_arg, out_path = sys.argv[1:5]
 image = Image.open(picture).convert("RGB")
-size = {"shortest_edge": 3136, "longest_edge": int(max_pixels_arg)}
+pixel_limits = {"min_pixels": 3136, "max_pixels": int(max_pixels_arg)}   # this config names its limits min_pixels and max_pixels
 tensors, grids = {}, {}
 for name, fast in (("fast", True), ("slow", False)):
-    processor = AutoImageProcessor.from_pretrained(processor_dir, use_fast=fast, size=size)
+    processor = AutoImageProcessor.from_pretrained(processor_dir, use_fast=fast, **pixel_limits)
     batch = processor(images=image, return_tensors="pt")
     flat, thw = batch["pixel_values"].float(), batch["image_grid_thw"][0].tolist()
     t, h, w = thw
