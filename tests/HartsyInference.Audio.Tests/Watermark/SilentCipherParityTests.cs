@@ -1,0 +1,133 @@
+using HartsyInference.Audio.Watermark;
+using HartsyInference.Audio.Tests.VoiceIsolator;
+using HartsyInference.Audio.Watermark.SilentCipher;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Audio.Tests.Watermark;
+
+/// <summary>The sony/silentcipher 44.1 kHz checkpoint (<c>44_1_khz/73999_iteration</c>, pinned a1c4d021) against the upstream networks (SesameAILabs/silentcipher
+/// d46d7d08) run by <c>tests/python-reference/silentcipher/silentcipher_ref.py</c> on a 5 s clip at 44.1 kHz (a FLEURS clip, CC BY 4.0, resampled), through
+/// upstream's own <c>encode_wav</c> / <c>decode_wav</c> signal path. Each stage starts from the reference's saved input, so an error is attributed to the stage
+/// that made it. 44.1 kHz is the model's rate: the resampling around it is the engine's sinc resampler, checked in its own tests.
+///
+/// <para><c>HARTSY_SILENTCIPHER_DIR</c> is the folder holding <c>hparams.yaml</c>, <c>enc_c.ckpt</c>, <c>dec_c.ckpt</c> and <c>dec_m_0.ckpt</c>;
+/// <c>HARTSY_SILENTCIPHER_REF</c> is the dump.</para></summary>
+public sealed class SilentCipherParityTests(ITestOutputHelper output)
+{
+    private const float PatternBound = 1f;
+    private const float MarkedBound = 1f;
+    private static readonly byte[] IrodoriPayload = [73, 82, 68, 84, 83];
+
+    [RealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
+    public void Stages_MatchUpstream_OnCpu()
+    {
+        using SilentCipherModel model = SilentCipherModel.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_DIR")!);
+        using SafeTensorsLoader dump = new();
+        dump.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_REF")!);
+        Dictionary<string, Tensor> r = dump.GetAllTensors();
+        using CpuBackend backend = new();
+
+        float[] input = Floats(r["input"]);
+        float[] carrier = Floats(r["carrier"]);
+        int frames = (int)r["carrier"].Shape[1];
+        Assert.Equal(model.Config.Bins, (int)r["carrier"].Shape[0]);
+
+        // Stage 0: the STFT of the power-normalised input and the inverse of the reconstructed magnitude with the original phase.
+        double power = 0;
+        foreach (float v in input) power += (double)v * v;
+        float toTraining = MathF.Sqrt((float)model.Config.AverageEnergy / (float)(power / input.Length));
+        float[] padded = new float[input.Length + (model.Config.NFft - input.Length % model.Config.NFft)];
+        for (int i = 0; i < input.Length; i++) padded[i] = input[i] * toTraining;
+        (float[] magnitude, float[] phase, int analysedFrames) = model.Analyze(padded);
+        Assert.Equal(frames, analysedFrames);
+        float stftError = RelativeError(magnitude, carrier);
+        float[] synthesized = model.Synthesize(Floats(r["reconstructed"]), Floats(r["phase"]), frames, input.Length);
+        float[] expectedSynth = Floats(r["marked"]);
+        for (int i = 0; i < expectedSynth.Length; i++) expectedSynth[i] *= toTraining;
+        float istftError = RelativeError(synthesized, expectedSynth);
+        output.WriteLine($"stft magnitude: relative error {stftError:E3}, max abs {MaxAbsError(magnitude, carrier):E3}; phase max abs {MaxAbsError(phase, Floats(r["phase"])):E3}; istft: relative error {istftError:E3}, max abs {MaxAbsError(synthesized, expectedSynth):E3}");
+
+        // Stage 1: the encoder and carrier decoder, from the reference's own carrier.
+        float[] pattern = model.MessagePattern(backend, carrier, frames, SilentCipherMessage.Encode(IrodoriPayload));
+        float patternError = RelativeError(pattern, Floats(r["pattern"]));
+        output.WriteLine($"pattern [{model.Config.MessageBandSize}, {frames}]: relative error {patternError:E3}, max abs {MaxAbsError(pattern, Floats(r["pattern"])):E3}");
+        Assert.True(patternError <= PatternBound, $"pattern error {patternError:E3}");
+
+        // Stage 2: the detector's symbols, from the reference's own magnitudes (clean and marked).
+        int[] clean = model.ReadSymbols(backend, carrier, frames);
+        int[] marked = model.ReadSymbols(backend, Floats(r["marked_carrier"]), frames);
+        int cleanMiss = Misses(clean, r["symbols_clean"].AsReadOnlySpan<int>());
+        int markedMiss = Misses(marked, r["symbols_marked"].AsReadOnlySpan<int>());
+        output.WriteLine($"symbols over {frames} frames: clean {cleanMiss} differ, marked {markedMiss} differ");
+        Assert.Equal(0, cleanMiss);
+        Assert.Equal(0, markedMiss);
+
+        // Stage 3: the whole embedder from the 44.1 kHz input.
+        float[] ours = model.Embed(backend, input, 44_100, IrodoriPayload);
+        float[] theirs = Floats(r["marked"]);
+        float markedError = RelativeError(ours, theirs);
+        output.WriteLine($"embed {input.Length} samples: relative error {markedError:E3}, max abs {MaxAbsError(ours, theirs):E3}; "
+            + $"our mark vs the input {Sdr(input, ours):F2} dB, upstream's {Sdr(input, theirs):F2} dB");
+        Assert.True(markedError <= MarkedBound, $"embedded audio error {markedError:E3}");
+
+        // Stage 4: the whole detector, on upstream's audio and on ours.
+        WatermarkReading onTheirs = model.Detect(backend, theirs, 44_100);
+        WatermarkReading onOurs = model.Detect(backend, ours, 44_100);
+        float upstreamConfidence = r["confidence"].AsReadOnlySpan<float>()[0];
+        output.WriteLine($"detect upstream audio: {string.Join(",", onTheirs.Payload)} confidence {onTheirs.Confidence:F6} (upstream {upstreamConfidence:F6}); our audio: {string.Join(",", onOurs.Payload)} confidence {onOurs.Confidence:F6}");
+        Assert.True(onTheirs.Found);
+        Assert.Equal(IrodoriPayload, onTheirs.Payload);
+        Assert.Equal(upstreamConfidence, onTheirs.Confidence, 5);
+        Assert.Equal(IrodoriPayload, onOurs.Payload);
+        Assert.False(model.Detect(backend, input, 44_100).Found, "the unmarked input must read as unmarked");
+    }
+
+    private static float[] Floats(Tensor t) => t.AsReadOnlySpan<float>().ToArray();
+
+    private static int Misses(int[] actual, ReadOnlySpan<int> expected)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        int n = 0;
+        for (int i = 0; i < actual.Length; i++)
+            if (actual[i] != expected[i]) n++;
+        return n;
+    }
+
+    private static float RelativeError(float[] actual, float[] expected)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double difference = 0, norm = 0;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            double d = actual[i] - expected[i];
+            difference += d * d;
+            norm += (double)expected[i] * expected[i];
+        }
+
+        return (float)(Math.Sqrt(difference) / Math.Max(Math.Sqrt(norm), 1e-12));
+    }
+
+    private static float MaxAbsError(float[] actual, float[] expected)
+    {
+        float worst = 0f;
+        for (int i = 0; i < expected.Length; i++) worst = MathF.Max(worst, MathF.Abs(actual[i] - expected[i]));
+        return worst;
+    }
+
+    private static double Sdr(float[] original, float[] marked)
+    {
+        double signal = 0, noise = 0;
+        for (int i = 0; i < original.Length; i++)
+        {
+            signal += (double)original[i] * original[i];
+            double d = original[i] - marked[i];
+            noise += d * d;
+        }
+
+        return 10 * Math.Log10(signal / noise);
+    }
+}
