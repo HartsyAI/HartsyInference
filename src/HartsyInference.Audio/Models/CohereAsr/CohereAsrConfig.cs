@@ -112,6 +112,15 @@ public sealed record CohereAsrConfig
     /// <summary>Width of the window, at the end of a full-length chunk, searched for the quietest split point.</summary>
     public float OverlapChunkSeconds { get; init; } = 5f;
 
+    /// <summary>How far, in 10 ms frames, a word boundary may move from where the CTC head put it.</summary>
+    public int BoundaryWindowFrames { get; init; } = 48;
+
+    /// <summary>Score lost per frame a boundary moves from its CTC anchor.</summary>
+    public double BoundaryPenalty { get; init; } = 0.05;
+
+    /// <summary>The shortest a placed word may be, in 10 ms frames.</summary>
+    public int BoundaryMinDurationFrames { get; init; } = 6;
+
     /// <summary>Reads the config from a model folder's <c>config.json</c> (and <c>processor_config.json</c> when present).</summary>
     public static CohereAsrConfig FromFolder(string folder)
     {
@@ -171,6 +180,15 @@ public sealed record CohereAsrConfig
             BoundaryKernel = alignment.GetProperty("kernel_size").GetInt32(),
             BoundaryDilations = alignment.GetProperty("word_boundary_dilations").EnumerateArray().Select(static e => e.GetInt32()).ToArray(),
         };
+        if (processor is { } timing)
+        {
+            result = result with
+            {
+                BoundaryWindowFrames = timing.TryGetProperty("word_boundary_window_frames", out JsonElement window) ? window.GetInt32() : result.BoundaryWindowFrames,
+                BoundaryPenalty = timing.TryGetProperty("word_boundary_penalty", out JsonElement penalty) ? penalty.GetDouble() : result.BoundaryPenalty,
+                BoundaryMinDurationFrames = timing.TryGetProperty("word_boundary_min_duration_frames", out JsonElement minimum) ? minimum.GetInt32() : result.BoundaryMinDurationFrames,
+            };
+        }
         if (processor is { } p && p.TryGetProperty("feature_extractor", out JsonElement extractor))
         {
             result = result with

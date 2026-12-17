@@ -142,6 +142,9 @@ public static class ModelCatalog
         },
     };
 
+    /// <summary>Commit of nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 the <c>nemotron-decision-8b</c> files are fetched at.</summary>
+    private const string NemotronDecisionRevision = "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535";
+
     /// <summary>Commit of Nanbeige/Nanbeige4.3-3B-GGUF the <c>nanbeige43-3b</c> and <c>nanbeige43-3b-q4km</c> files are fetched at.</summary>
     private const string Nanbeige3bGgufRevision = "fe50591c889c2beeb957f0bc39a9bec23783846f";
 
@@ -2298,9 +2301,10 @@ public static class ModelCatalog
             E("moonshine", stt, "Moonshine", "encoder-decoder", ok, cli: true),
             new CatalogEntry
             {
-                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = vp,
+                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = ok,
                 // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
-                // Word timestamps and language detection are a later part of the series, so the entry transcribes text only for now.
+                // Word timestamps (--timestamps, and aligning a known text with --align-text, which takes one 35 s chunk and assumes the text is in the audio) come from two alignment heads in the checkpoint; the model does not report the language it detected.
+                // Verified 2026-12-16 (RTX 3060, exact GEMMs): 56/56 transcripts and every word time equal upstream's (except 5 ja/zh words one frame off) on 28 clips in 14 languages, a 62 s clip through two chunks equal to the word; see MODEL_STATUS_AUDIO.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
@@ -2310,6 +2314,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "coheretranscribenano", Modality = stt, DisplayName = "Cohere Transcribe 2 nano", Architecture = "Conformer encoder + decoder", Status = vp,
+                // Stays ValidationPending: transcripts (28/28) and every stage including both alignment heads match upstream, but the nano's own word times were not compared with upstream's nano output.
                 // The 0.9 GB sibling of coheretranscribe, with its own entry so that neither downloads the other. `-m coheretranscribe:nano` is the same model.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
@@ -2509,6 +2514,25 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Haru-122B A10B Preview (OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF @ 36b30b10): Haru's full-duplex speech-to-speech
+                // model on a 48-layer Qwen3.5 mixture-of-experts trunk, a Japanese-pruned bank of 160 experts (or 192: `haru-122b:192e`) with a trained
+                // router bias, the experts stored as GGUF NVFP4. Weights and code Apache-2.0; the codec is the MIT VibeVoice tokenizer, whose card forbids
+                // voice impersonation without recorded consent and real-time voice conversion. The experts stay packed and mapped from the file and a
+                // CUDA expert cache holds the ones routed most (about 53 GB on disk, 38 GiB of it experts); it needs a CUDA device and refuses any other
+                // backend with the memory it would take. Matches the upstream PyTorch modules on a tiny checkpoint of the same structure (CPU, F32).
+                Id = "haru-122b", Modality = tts, DisplayName = "Haru-122B A10B Preview", Architecture = "Qwen3.5-MoE 122B-A10B (NVFP4 experts) + VibeVoice codec + MeanFlow head (full duplex)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "config.json", TargetSubdir = "Audio/Haru122b", Role = "config", Sha256 = "0af8c11820138528b1b596f8dbf90f5b4e696f1343270e8869e6718c5ee1cbe0" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "codec.safetensors", TargetSubdir = "Audio/Haru122b", Role = "codec", Sha256 = "18ba7d8e48034f7ffc5ecd91c95f1d1756d17bca4c0593644143ad556a3222f3" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-audio.safetensors", TargetSubdir = "Audio/Haru122b", Role = "audio", Sha256 = "e1b7ab92cae51169d61e71d05f919a817dacd0eba6db3108a35b9951d2d76c78" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-JA-160e-00002-of-00002.gguf", TargetSubdir = "Audio/Haru122b", Role = "weights", Sha256 = "0b3e955e8a32f82055085e7040cf7d6610b6305c58a6f17144482229319e94c0" },
+                    new() { Repo = "OS-Software/Haru-122B-A10B-Preview-NVFP4-JA-Pruned-GGUF", Revision = "36b30b108f1a864a13826b95a72dbe7d61132763", RepoPath = "160e/Haru-122B-A10B-Preview-NVFP4-JA-160e-00001-of-00002.gguf", TargetSubdir = "Audio/Haru122b", Role = "weights", Sha256 = "ece22ef9bbd0bdb9eb664efc2d6c74c1b9bdb5daa295d54c4a76fbe133a752a0" },
+                },
+            },
+            new CatalogEntry
+            {
                 // Breeze TTS 2 (BreezeBlue): T5Gemma2 text encoder + Qwen3 backbone + depth decoder + Qwen3-TTS-Tokenizer-12Hz
                 // vocoder. Voice clone / design / direction. Research and non-commercial weights.
                 Id = "breeze", Modality = tts, DisplayName = "Breeze TTS 2", Architecture = "T5Gemma2 + Qwen3 backbone + depth decoder", Status = st,
@@ -2540,6 +2564,29 @@ public static class ModelCatalog
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "joint_head_config.json", TargetSubdir = "Decision/clef-flash", Role = "config" },
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "config.json", TargetSubdir = "Decision/clef-flash", Role = "config" },
                     new() { Repo = "Cloudflare/clef-flash", RepoPath = "tokenizer.json", TargetSubdir = "Decision/clef-flash", Role = "tokenizer" },
+                },
+            },
+            new CatalogEntry
+            {
+                // NVIDIA Nemotron 3.5 Decision 8B NVFP4 (OpenMDW-1.1; LICENSE and NOTICE travel with the weights, derived from Nemotron-Labs-Diffusion-8B under the NVIDIA Nemotron
+                // Open Model License, on Ministral-3-8B, Apache-2.0): a bidirectional Ministral-3 trunk (YaRN, is_causal false) that answers choice, score and boolean questions
+                // with label probabilities, not text. API: POST /v1/systemone. The release directory is the model path; reads over 16,384 tokens are refused.
+                Id = "nemotron-decision-8b", Modality = Modality.Decision, DisplayName = "Nemotron 3.5 Decision 8B NVFP4 (typed decisions; on the CPU it needs about 30 GB of free RAM)",
+                Architecture = "bidirectional Ministral-3 trunk, FP8 + NVFP4, label readout", Status = st, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "model.safetensors", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "transformer",
+                        Sha256 = "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "config.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "config",
+                        Sha256 = "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "decision.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "config",
+                        Sha256 = "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "tokenizer.json", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "tokenizer",
+                        Sha256 = "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "LICENSE", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "licence",
+                        Sha256 = "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df" },
+                    new() { Repo = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", RepoPath = "NOTICE", Revision = NemotronDecisionRevision, TargetSubdir = "Decision/Nemotron-Decision-8B-NVFP4", Role = "licence",
+                        Sha256 = "26947ba8f9a8b3c1195d8e29b90f5d62e19634c6b7441e9d0fe094257469842d" },
                 },
             },
             new CatalogEntry

@@ -68,7 +68,7 @@ internal sealed class DacDecoder
             for (int j = 0; j < cfg.ResidualDilations.Count; j++)
             {
                 _stageUnits[i][j] = new DacResidualUnit(
-                    prefix: $"{prefix}.model.{i + 1}.block.{j + 2}",
+                    prefix: $"{prefix}.model.{i + 1}.block.{(cfg.DecoderUnitBlockIndices is { } units ? units[j] : j + 2)}",
                     dim: outDim,
                     kernel: cfg.ResidualKernelSize,
                     dilation: cfg.ResidualDilations[j]);
@@ -97,9 +97,11 @@ internal sealed class DacDecoder
         }
 
         // Final snake + conv at decoder.model.{n_stages+1}.alpha and .{n_stages+2}.weight.
-        _finalSnakeAlpha = WhisperOps.EnsureF32(w[$"{_prefix}.model.{_nStages + 1}.alpha"]).Reshape(new TensorShape(dim));
-        _finalConvW = LoadFusedWeight(w, $"{_prefix}.model.{_nStages + 2}");
-        _finalConvB = WhisperOps.EnsureF32(w[$"{_prefix}.model.{_nStages + 2}.bias"]);
+        string snakeKey = _cfg.DecoderFinalKeys is { } keys ? $"{_prefix}.{keys.SnakePrefix}" : $"{_prefix}.model.{_nStages + 1}";
+        string convKey = _cfg.DecoderFinalKeys is { } keys2 ? $"{_prefix}.{keys2.ConvPrefix}" : $"{_prefix}.model.{_nStages + 2}";
+        _finalSnakeAlpha = WhisperOps.EnsureF32(w[$"{snakeKey}.alpha"]).Reshape(new TensorShape(dim));
+        _finalConvW = LoadFusedWeight(w, convKey);
+        _finalConvB = WhisperOps.EnsureF32(w[$"{convKey}.bias"]);
     }
 
     /// <summary>Forward — <paramref name="latent"/> channels-first <c>[B, latent_dim, T_frames]</c> → <c>[B, 1, T_frames * hop]</c>.</summary>

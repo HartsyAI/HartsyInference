@@ -1,0 +1,112 @@
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Features;
+using HartsyInference.LLM.Models.Dexter1;
+using HartsyInference.LLM.Ssm;
+using Xunit;
+
+namespace HartsyInference.Engine.Tests.Dexter;
+
+/// <summary>The small parts of the Dexter-1 loader that need no checkpoint: the vision settings read from the config, the gathering of a
+/// prefix's rows and the trunk's refusals. The trunk and the tower against upstream are in
+/// <see cref="DexterTrunkRealWeightsTests"/>.</summary>
+public sealed class DexterLoaderPartsTests
+{
+    private const string ShippedConfig = """{"fovea_crop_px": 224, "fovea_render_px": 672, "max_image_pixels": 518400, "chunk_size": 4}""";
+
+    [Fact]
+    public void VisionSettings_ReadTheShippedNumbers()
+    {
+        DexterVisionSettings settings = DexterVisionSettings.FromJson(ShippedConfig);
+
+        Assert.Equal(518400, settings.MaxImagePixels);
+        Assert.Equal(224, settings.FoveaCropPixels);
+        Assert.Equal(672, settings.FoveaRenderPixels);
+    }
+
+    [Fact]
+    public void VisionSettings_FallBackToTheUpstreamFramePixelLimit_WhenTheConfigHasNone()
+    {
+        DexterVisionSettings settings = DexterVisionSettings.FromJson("""{"fovea_crop_px": 224, "fovea_render_px": 672}""");
+
+        Assert.Equal(1920 * 1080, settings.MaxImagePixels);
+    }
+
+    [Theory]
+    [InlineData("""{"fovea_render_px": 672}""")]
+    [InlineData("""{"fovea_crop_px": 224}""")]
+    [InlineData("""{"fovea_crop_px": 224.5, "fovea_render_px": 672}""")]
+    [InlineData("""{"fovea_crop_px": 0, "fovea_render_px": 672}""")]
+    [InlineData("""{"fovea_crop_px": "224", "fovea_render_px": 672}""")]
+    [InlineData("""{"fovea_crop_px": 224, "fovea_render_px": 672, "max_image_pixels": 1e6}""")]
+    [InlineData("[1, 2]")]
+    [InlineData("{not json")]
+    public void VisionSettings_RefuseAnythingElse(string json) =>
+        Assert.Throws<InvalidDataException>(() => DexterVisionSettings.FromJson(json));
+
+    [Fact]
+    public void Gather_TakesEachSlotsRowFromItsSource()
+    {
+        const int hidden = 2;
+        DexterPrefixLayout layout = new(
+            [DexterSegment.Text, DexterSegment.Frame, DexterSegment.Frame, DexterSegment.State, DexterSegment.Fovea, DexterSegment.Head,
+                DexterSegment.Text],
+            [0, 1, 0, 1, 0, 2, 1], [7, 8], [], [], [], 0);
+
+        using Tensor result = DexterPrefixEmbedding.Gather(layout, hidden,
+            text: [1, 1, 2, 2], state: [10, 10, 11, 11], frame: [20, 20, 21, 21], fovea: [30, 30], head: [40, 40, 41, 41, 42, 42]);
+
+        Assert.Equal(new TensorShape(1, 7, 2), result.Shape);
+        Assert.Equal(new float[] { 1, 1, 21, 21, 20, 20, 11, 11, 30, 30, 42, 42, 2, 2 }, result.AsReadOnlySpan<float>().ToArray());
+    }
+
+    [Fact]
+    public void Gather_RefusesARowItsSourceDoesNotHave()
+    {
+        DexterPrefixLayout layout = new([DexterSegment.Frame], [3], [], [], [], [], 0);
+
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() =>
+            DexterPrefixEmbedding.Gather(layout, 2, [], [], frame: [1, 1, 2, 2], [], []));
+
+        Assert.Contains("Frame", ex.Message);
+    }
+
+    [Fact]
+    public void Trunk_RefusesAMixtureOfExpertsConfig_AndACheckpointWithoutTheTokenTable()
+    {
+        Qwen35HfConfig dense = Qwen35HfConfig.FromJson(DenseTextConfig);
+        Assert.Throws<InvalidDataException>(() => DexterTrunk.FromWeights(new Dictionary<string, Tensor>(), dense, 64));
+    }
+
+    private const string DenseTextConfig = """
+        {"model_type": "qwen3_5_text", "hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 4, "num_attention_heads": 2,
+         "num_key_value_heads": 1, "head_dim": 4, "vocab_size": 32, "rms_norm_eps": 1e-6, "full_attention_interval": 4,
+         "linear_conv_kernel_dim": 4, "linear_key_head_dim": 4, "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_value_head_dim": 4,
+         "partial_rotary_factor": 0.25, "tie_word_embeddings": false, "attn_output_gate": true,
+         "rope_parameters": {"mrope_interleaved": true, "mrope_section": [1, 1, 0], "rope_theta": 10000000, "rope_type": "default"}}
+        """;
+
+    [Fact]
+    public void Load_RefusesAFrameLimitBelowTheProcessorsMinimumByName()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "dexter-limits-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(folder, "pretrained_model"));
+        Directory.CreateDirectory(Path.Combine(folder, "processor"));
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "pretrained_model", "config.json"),
+                """{"fovea_crop_px": 224, "fovea_render_px": 672, "max_image_pixels": 1000}""");
+            File.WriteAllText(Path.Combine(folder, "processor", "config.json"), "{}");
+            File.WriteAllText(Path.Combine(folder, "processor", "preprocessor_config.json"), """
+                {"size": {"shortest_edge": 65536, "longest_edge": 16777216}, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}
+                """);
+
+            InvalidDataException refused = Assert.Throws<InvalidDataException>(() => DexterModel.Load(folder));
+
+            Assert.Contains("max_image_pixels", refused.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+}

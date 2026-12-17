@@ -6409,7 +6409,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// views, whose plan is then a function of the call's shape; null for every other row (the causal row builds a mask of its own).</summary>
     private static CudnnSdpa.SdpaDtype? CudnnPrepareTarget(string rowId) => rowId switch
     {
-        "cudnn.f16" or "cudnn.f32.sat" or "cudnn.tokenmajor" or "cudnn.tokenmajor.gqa" => CudnnSdpa.SdpaDtype.F16,
+        "cudnn.f16" or "cudnn.f32.sat" or "cudnn.tokenmajor" or "cudnn.tokenmajor.gqa" or "cudnn.bidirectional" => CudnnSdpa.SdpaDtype.F16,
         "cudnn.f32.bf16" => CudnnSdpa.SdpaDtype.BF16,
         _ => null,
     };
@@ -6439,6 +6439,26 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Execution plans the cuDNN session holds, for tests.</summary>
     internal int CudnnPlanCount => _cudnnSdpa?.PlanCount ?? 0;
+
+    /// <summary>Evidence only (a session is recording): reads the F32 operand back and records how many of its values the saturating F16 cast clips
+    /// (<c>Count</c> of the event at <paramref name="site"/> plus ".saturated") and its largest magnitude rounded up (<c>Count</c> of the event at
+    /// <paramref name="site"/> plus ".absmax"), under the layer the attention context names. A synchronizing read, so never on the serving path.</summary>
+    private unsafe void ObserveSaturation(string site, ulong device, long count)
+    {
+        CudaDriverApi.cuStreamSynchronize(_stream.Handle).ThrowOnError();
+        float[] host = new float[count];
+        fixed (float* p = host) CudaMemory.CopyDeviceToHost(p, device, (nuint)(count * sizeof(float)));
+        long clipped = 0;
+        float largest = 0f;
+        foreach (float x in host)
+        {
+            float a = MathF.Abs(x);
+            if (!(a <= 65504f)) clipped++;
+            if (a > largest && !float.IsNaN(a)) largest = a;
+        }
+        AttentionEvidence.Observed(AttentionEvidenceKind.Cast, site + ".saturated", 0, count: (int)Math.Min(clipped, int.MaxValue));
+        AttentionEvidence.Observed(AttentionEvidenceKind.Cast, site + ".absmax", 0, count: (int)Math.Min(Math.Ceiling(largest), int.MaxValue));
+    }
 
     private unsafe bool TryCudnnSdpaLocked(
         Tensor output, Tensor query, Tensor key, Tensor value, Tensor? mask, float scale,
@@ -6492,6 +6512,12 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         (query.ElementCount + key.ElementCount + value.ElementCount) * 2, count: 3);
                     AttentionEvidence.Observed(AttentionEvidenceKind.Workspace, "cudnn.casts",
                         (query.ElementCount + key.ElementCount + value.ElementCount + output.ElementCount) * 2);
+                    if (!bf16)
+                    {
+                        ObserveSaturation("cudnn.f16.q", pQ, query.ElementCount);
+                        ObserveSaturation("cudnn.f16.k", pK, key.ElementCount);
+                        ObserveSaturation("cudnn.f16.v", pV, value.ElementCount);
+                    }
                 }
                 _cudnnSdpa.Execute(qCast, kCast, vCast, oCast, plan, scale, pMask, offsets);
                 if (bf16) _kernels!.LaunchCastBf16ToF32(pOut, oCast, (int)output.ElementCount, _stream.Handle);

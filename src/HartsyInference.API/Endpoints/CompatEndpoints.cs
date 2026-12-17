@@ -706,8 +706,8 @@ public static class CompatEndpoints
     internal static ChatMessageDto ToAssistantMessage(TextResult result) => new ChatMessageDto
     {
         Role = "assistant",
-        // OpenAI sets content null (not "") when a tool call is present.
-        Content = result.ToolCall is null ? result.Text : null,
+        // OpenAI sets content null (not "") when a tool call is present; a call cut by the token limit is the end of the content, so it is kept.
+        Content = result.ToolCall is null || result.ToolCallTruncated ? result.Text : null,
         ReasoningContent = string.IsNullOrEmpty(result.Reasoning) ? null : result.Reasoning,
         ToolCalls = result.ToolCalls is { Count: > 0 } calls ? [.. calls.Select(c => ToToolCallDto(c))] : null,
     };

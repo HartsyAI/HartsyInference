@@ -52,6 +52,10 @@ public static partial class EngineKnobs
     public static readonly Knob<string?> ModelFolderDecision =
         Str("paths.folder.decision", null, KnobScope.Runtime, KnobDomain.Paths, "Folder under the models root for decision models; unset uses Decision.");
 
+    /// <summary>Folder under the models root for brain-signal encoders; unset uses <c>Signal</c>.</summary>
+    public static readonly Knob<string?> ModelFolderSignal =
+        Str("paths.folder.signal", null, KnobScope.Runtime, KnobDomain.Paths, "Folder under the models root for brain-signal encoders; unset uses Signal.");
+
     /// <summary>Folder under the models root for video models; unset uses <c>Video</c>.</summary>
     public static readonly Knob<string?> ModelFolderVideo =
         Str("paths.folder.video", null, KnobScope.Runtime, KnobDomain.Paths, "Folder under the models root for video models; unset uses Video.");

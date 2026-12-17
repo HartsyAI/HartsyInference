@@ -71,6 +71,12 @@ public sealed record DacConfig
     /// <summary>Explicit encoder-output width, overriding the doubling-derived default. The YuE x-codec's acoustic <c>encoder</c> is <c>dac2.Encoder(d_model=64, strides=[8,5,4,2], d_latent=256)</c> — its final projection narrows 1024 -> 256, which the derived formula cannot express.</summary>
     public int? EncoderLatentDim { get; init; } = null;
 
+    /// <summary>State-dict block index of each decoder residual unit inside a stage (<c>decoder.model.{stage}.block.{index}</c>). Null (default) is descript's <c>[2, 3, 4]</c>: Snake, transposed conv, then the units. A checkpoint whose stage also carries a watermark path interleaves other modules, so its units sit elsewhere: Semantic-DACVAE keeps them at <c>[4, 5, 8]</c>.</summary>
+    public IReadOnlyList<int>? DecoderUnitBlockIndices { get; init; } = null;
+
+    /// <summary>Where the decoder's final Snake and output conv live when they are not <c>model.{stages+1}</c> and <c>model.{stages+2}</c>. Null (default) is descript's layout. Semantic-DACVAE stores them under its watermark encoder's first two layers (<c>wm_model.encoder_block.pre.0</c> and <c>.pre.1</c>); the checkpoint's own decode path with the watermark branch off is exactly Snake, conv, tanh over these.</summary>
+    public DacDecoderFinalKeys? DecoderFinalKeys { get; init; } = null;
+
     /// <summary>Convenience — the latent dimension at the encoder output (= bottleneck channels = <c>EncoderDim * 2^len(EncoderRates)</c>). 64 * 16 = 1024 for the published configs.</summary>
     public int LatentDim => EncoderLatentDim ?? EncoderDim * (1 << EncoderRates.Count);
 
@@ -106,3 +112,6 @@ public sealed record DacConfig
         NCodebooks = 12,
     };
 }
+
+/// <summary>Where a checkpoint keeps the decoder's final Snake and output convolution, relative to the decoder prefix.</summary>
+public sealed record DacDecoderFinalKeys(string SnakePrefix, string ConvPrefix);

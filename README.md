@@ -33,17 +33,33 @@ ImageResult image = await engine.Images.GenerateAsync(
 ```
 
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
-VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
+VoiceConversion, Fx, Embeddings, Decisions and Signals. Inspect the service interfaces for their request/result contracts.
 
-Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
 Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
+`hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"` writes a whole song with ACE Music V1 Flash, up to
+ten minutes at 48 kHz stereo, on a 12 GB card. A one-minute song took 62 to 76 s on an RTX 3060, and up to 129 s the first time, when the
+file comes from the disk. `--whole-song` renders it in one piece instead of in windows; that is faster and takes more memory as the song
+grows. `--cot full` makes the model write an ABC score first: it is off by default, cost 4 to 34 s more for a 60 s song and is not a
+quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
+model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
+([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
+
+Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
+on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
+It is a research encoder, not a medical device, and EEG only (MEG, iEEG, fMRI and fNIRS are refused). The weights are about 520 MB and CC-BY-NC-4.0:
+non-commercial, so hosting them on a service is not covered. It has been checked against the upstream code on the CPU (float32) and on CUDA (3060: 7e-4 relative RMS to the CPU's tokens with TF32, 1.3 GB of device memory, 55-103 ms per 8 s window). See
+[the architecture note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNIVERSAL_BRAIN_ARCHITECTURE.md).
 
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
 timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
+
+Cohere Transcribe 2 cuts audio past 35 s at the quietest point of the last 5 s, as its reference does, and joins the chunk texts; `--timestamps` gives one start and end per word, and `--align-text` times a script you already have (one 35 s chunk; the text is assumed to be in the audio). See the [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
 
 Images cover text-to-image, editing and inpainting across the families in
 [image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`
@@ -72,6 +88,9 @@ so do not rely on a logo, small text or a colour being exact. On an RTX 3060 (12
 [the note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNLIMITED_SVG_ARCHITECTURE.md)). Over HTTP send one
 `image_url` part to `POST /v1/chat/completions` with `"model": "unlimited-svg"`; the SVG is text and is never run. Read
 [LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
+
+Typed decisions (Clef-Flash and NVIDIA Nemotron 3.5 Decision 8B NVFP4) answer choice, score and yes/no questions with label probabilities through
+`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight runs (CPU, and an RTX 3060) matched a transcription of its upstream code; its token ids equal upstream's own class, and its probabilities sit within 4e-4 of upstream's own run on the BF16 release (a measured difference, not parity). On the CPU it needs a machine with about 30 GB of free RAM.
 
 ## CLI and HTTP
 
@@ -263,3 +282,6 @@ Model weights retain their publishers' licenses; consult the checkpoint's licens
 before use or redistribution. The Depth Pro 2 weights (`depthpro2-s/-b/-l/-h`) are research-only under the
 [Apple Machine Learning Research Model License](https://huggingface.co/apple/DepthPro2-S/blob/main/LICENSE): non-commercial,
 personal and revocable, so fetch them yourself with `hartsy pull` and do not host or redistribute them.
+The ACE Music V1 Flash weights (`acemusicflash`) need the credit "[ACE Music](https://acemusic.ai)" in every product that uses them, a
+notice to the licensor above USD 500,000 of yearly revenue, and a separate licence for a service whose main purpose is making music from
+its users' prompts ([licence](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)).

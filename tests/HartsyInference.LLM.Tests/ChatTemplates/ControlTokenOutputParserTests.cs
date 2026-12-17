@@ -138,18 +138,61 @@ public sealed class ControlTokenOutputParserTests
         Assert.True(result.Malformed);
         Assert.Contains(events, static e => e.Kind == ParsedEventKind.Malformed);
         Assert.Equal("after", result.Content);
+        // A call that closed is not a truncated one: its broken body is still dropped.
+        Assert.False(result.ToolCallTruncated);
     }
 
+    /// <summary>A call the token limit cut used to be reported malformed and dropped, so a reply that was nothing but a long call came back
+    /// empty. It is
+    /// now the end of the content, from its open marker on, and never a call.</summary>
     [Fact]
-    public void AToolCallThatNeverCloses_IsMalformedAtTheEnd()
+    public void AToolCallThatNeverCloses_IsReturnedAsContent_NotAsACall()
     {
         SentencePieceBpeTokenizer t = Tokenizer();
 
-        (_, ParsedAssistant result) = Run(OutputParserState.Content, [Id(t, "<ctrl3>")], Text(t, """{"name":"x","argu"""));
+        (List<ParsedEvent> events, ParsedAssistant result) =
+            Run(OutputParserState.Content, Text(t, "ok "), [Id(t, "<ctrl3>")], Text(t, """{"name":"x","argu"""));
 
         Assert.Empty(result.ToolCalls);
-        Assert.True(result.Malformed);
+        Assert.Equal("""ok <ctrl3>{"name":"x","argu""", result.Content);
+        Assert.True(result.ToolCallTruncated);
+        Assert.False(result.Malformed);
         Assert.True(result.Completed);
+        Assert.Equal(result.Content, string.Concat(events.Where(static e => e.Kind == ParsedEventKind.ContentDelta).Select(static e => e.Text)));
+        ParsedEvent truncated = Assert.Single(events, static e => e.Kind == ParsedEventKind.ToolCallTruncated);
+        Assert.Equal(("x", 0), (truncated.Text, truncated.ToolCallIndex));
+        Assert.Equal([ParsedEventKind.ContentDelta, ParsedEventKind.ToolCallTruncated, ParsedEventKind.Stop],
+            events.TakeLast(3).Select(static e => e.Kind));
+        Assert.DoesNotContain(events, static e => e.Kind is ParsedEventKind.ToolCallBegin or ParsedEventKind.Malformed);
+    }
+
+    [Theory]
+    [InlineData("""{"na""", null)]
+    [InlineData("""{"name":"get_wea""", null)]
+    [InlineData("{\"name\":\"get_weather\"", "get_weather")]
+    [InlineData("""{"name": "get_weather", "arguments": {"city": "Par""", "get_weather")]
+    [InlineData("", null)]
+    public void ATruncatedJsonCall_NamesItsFunction_OnceTheNameIsWritten(string body, string? name)
+    {
+        SentencePieceBpeTokenizer t = Tokenizer();
+
+        (List<ParsedEvent> events, ParsedAssistant result) = Run(OutputParserState.Content, [Id(t, "<ctrl3>")], Text(t, body));
+
+        Assert.Equal("<ctrl3>" + body, result.Content);
+        Assert.Equal(name, Assert.Single(events, static e => e.Kind == ParsedEventKind.ToolCallTruncated).Text);
+    }
+
+    [Fact]
+    public void AStopTokenInsideAnOpenCall_AlsoReturnsItAsContent()
+    {
+        SentencePieceBpeTokenizer t = Tokenizer();
+
+        (_, ParsedAssistant result) =
+            Run(OutputParserState.Content, [Id(t, "<ctrl3>")], Text(t, """{"name":"x"""), [Id(t, "<ctrl100>")], Text(t, "ignored"));
+
+        Assert.Empty(result.ToolCalls);
+        Assert.Equal("""<ctrl3>{"name":"x""", result.Content);
+        Assert.True(result.ToolCallTruncated);
     }
 
     [Fact]

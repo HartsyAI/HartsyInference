@@ -626,6 +626,20 @@ public sealed partial class CudaBackend
                 {
                     MaterializeMask = (long)c.QueryTokens * c.Positions.KvLength * sizeof(float),
                 }),
+            // The unmasked counterpart of F.2: a prefill that attends every key (an encoder, a bidirectional trunk) has no causal bit for
+            // F.2 and F.3, so it fell to the scalar F32 kernel below, whose time grows with the square of the length (2,930 tokens of an
+            // 8B trunk took 32 s on an RTX 3060). Chosen by what the call is (unmasked, no logit terms, whole F32 tensors, as many
+            // key rows in the buffer as keys in use), never by the model. cuDNN's fused engine runs it behind the saturating F16 cast,
+            // and only for a call that grants F16 (AttentionNumerics.F16Saturating): every other unmasked call, and one that refuses
+            // F16, runs under HighPrecisionGemm or sets numerics.sdpaNoF16, keeps the F32 kernel.
+            new DelegateAttentionRow(CudnnSdpaRows.Capability("cudnn.bidirectional", E, AttentionDTypes.F32, HM, gqa: true, strided: false) with
+                {
+                    Masks = AttentionMaskSupport.None, MinQueryTokens = Fa2MinQueryRows, Saturates = true, Lowering = AttentionLowering.Cast,
+                    NarrowsF32To = AttentionFormats.F16,
+                }, "F.12",
+                (in AttentionCall c) => !c.Mask.Causal && c.Batch == 1 && c.KeyTokens == c.Positions.KvLength
+                    && !HighPrecisionGemm && !_sdpaF16Disabled && CudnnSdpaRows.ViewsFit(in c) && Bf16CastFits(in c) && CudnnReady(in c),
+                (in AttentionCall c) => TryCudnnSdpa(in c), static (in AttentionCall c) => CudnnCastPreparation(in c)),
             new DelegateAttentionRow(Cap("fa2.causal", E, AttentionDTypes.F32, AttentionDTypes.F32 | AttentionDTypes.F16, HM) with
                 {
                     MinHeadDim = 64, MaxHeadDim = 128, Gqa = true, Masks = CW, MinQueryTokens = Fa2MinQueryRows, UsesQueryKey = AttentionFormats.F16,

@@ -92,6 +92,30 @@ public sealed class Qwen35VisionTower : IDisposable
         return null;
     }
 
+    /// <summary>The tower held under <paramref name="prefix"/> (for example <c>model.visual.</c>) in <paramref name="weights"/>, shaped by the
+    /// <c>vision_config</c> of <paramref name="configJson"/> (the text of the checkpoint's <c>config.json</c>).
+    /// The tensors must outlive the tower.</summary>
+    /// <exception cref="InvalidDataException">The weights hold no tower under <paramref name="prefix"/>, or the config has no
+    /// <c>vision_config</c>.</exception>
+    public static Qwen35VisionTower FromWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix, string configJson)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        ArgumentException.ThrowIfNullOrEmpty(prefix);
+        ArgumentException.ThrowIfNullOrWhiteSpace(configJson);
+        if (!weights.ContainsKey(prefix + "patch_embed.proj.weight"))
+            throw new InvalidDataException($"The checkpoint holds no vision tower under '{prefix}'.");
+        Dictionary<string, Tensor> bare = new(StringComparer.Ordinal);
+        foreach ((string key, Tensor value) in weights)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+                bare[key[prefix.Length..]] = value;
+        }
+        using JsonDocument doc = JsonDocument.Parse(configJson);
+        if (!doc.RootElement.TryGetProperty("vision_config", out JsonElement vision))
+            throw new InvalidDataException("The config has no vision_config.");
+        return Build(bare, Qwen3VlVisionConfig.FromJson(vision), null);
+    }
+
     private static Qwen35VisionTower Build(Dictionary<string, Tensor> bare, string? configJson, IDisposable? owner)
     {
         Qwen3VlVisionConfig? fromJson = null;
@@ -101,6 +125,11 @@ public sealed class Qwen35VisionTower : IDisposable
             if (doc.RootElement.TryGetProperty("vision_config", out JsonElement vision))
                 fromJson = Qwen3VlVisionConfig.FromJson(vision);
         }
+        return Build(bare, fromJson, owner);
+    }
+
+    private static Qwen35VisionTower Build(Dictionary<string, Tensor> bare, Qwen3VlVisionConfig? fromJson, IDisposable? owner)
+    {
         Qwen3VlVisionConfig config = (fromJson ?? Qwen3VlVisionConfig.FromWeights(bare)) with { MergerExactGelu = true };
         if (config.DeepstackVisualIndexes.Length != 0)
             throw new NotSupportedException("A Qwen3.5 vision tower has no deepstack taps; this checkpoint declares some.");

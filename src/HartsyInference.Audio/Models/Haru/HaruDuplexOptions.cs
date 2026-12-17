@@ -32,6 +32,10 @@ public sealed record HaruDuplexOptions
     /// <summary>The longest voice reference that is kept, counted from its end.</summary>
     public double ReferenceSeconds { get; init; } = HaruAudio.MaxReferenceSeconds;
 
+    /// <summary>How many of the most likely text tokens every frame reports in <see cref="HaruFrame.TopLogits"/>; zero reports none. A diagnostic: it
+    /// scans the vocabulary once per frame.</summary>
+    public int TopLogits { get; init; }
+
     /// <summary>Seed of the sampler and of the default noise source.</summary>
     public int Seed { get; init; } = 1;
 }

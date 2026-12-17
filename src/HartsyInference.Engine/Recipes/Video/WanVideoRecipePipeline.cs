@@ -85,11 +85,13 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         int width, height;
         if (request.InitImage is not null)
         {
-            (width, height) = VideoRecipeUtils.ResolveI2VResolution(request, settings, request.InitImage.Width, request.InitImage.Height, _config.VaeSpatialCompression);
+            (width, height) = VideoRecipeUtils.ResolveI2VResolution(request, settings, request.InitImage.Width, request.InitImage.Height,
+                VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
         }
         else
         {
-            (width, height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
+            (width, height) = VideoRecipeUtils.ResolveResolution(settings,
+                VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
         }
 
         (Tensor promptEmbeds, Tensor negEmbeds) = EncodeWeightedPrompts(prompt, negative);
@@ -212,7 +214,8 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
-        (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
+        (int width, int height) = VideoRecipeUtils.ResolveResolution(settings,
+            VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
 
         (Tensor promptEmbeds, Tensor negEmbeds) = EncodeWeightedPrompts(prompt, negative);
 

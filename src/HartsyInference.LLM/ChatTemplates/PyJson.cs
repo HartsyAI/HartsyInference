@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
+using HartsyInference.ModelAssets.Json;
 
 namespace HartsyInference.LLM.ChatTemplates;
 
@@ -63,7 +64,7 @@ internal static class PyJson
             case bool b: sb.Append(b ? "true" : "false"); break;
             case string s: WriteString(sb, s); break;
             case BigInteger n: sb.Append(n.ToString(CultureInfo.InvariantCulture)); break;
-            case double d: sb.Append(FloatRepr(d)); break;
+            case double d: sb.Append(PythonJson.FloatRepr(d)); break;
             case PyJsonObject obj: WriteObject(sb, obj); break;
             case List<object?> list: WriteArray(sb, list); break;
             default: throw new ArgumentException($"Cannot serialize {value.GetType().Name} to JSON.");
@@ -94,66 +95,5 @@ internal static class PyJson
         sb.Append(']');
     }
 
-    private static void WriteString(StringBuilder sb, string s)
-    {
-        sb.Append('"');
-        AppendEscaped(sb, s);
-        sb.Append('"');
-    }
-
-    /// <summary>Appends <paramref name="s"/> escaped as the body of a JSON string exactly like <c>json.dumps(ensure_ascii=False)</c>; per-character, so it may be applied to a string in pieces.</summary>
-    public static void AppendEscaped(StringBuilder sb, string s)
-    {
-        foreach (char c in s)
-        {
-            switch (c)
-            {
-                case '"': sb.Append("\\\""); break;
-                case '\\': sb.Append("\\\\"); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\r': sb.Append("\\r"); break;
-                case '\t': sb.Append("\\t"); break;
-                case '\b': sb.Append("\\b"); break;
-                case '\f': sb.Append("\\f"); break;
-                default:
-                    if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                    else sb.Append(c);
-                    break;
-            }
-        }
-    }
-
-    /// <summary>Python's shortest-repr float formatting (exponent form when the decimal point sits at or below -4 or above 16).</summary>
-    internal static string FloatRepr(double d)
-    {
-        if (double.IsNaN(d)) return "NaN";
-        if (double.IsInfinity(d)) return d > 0 ? "Infinity" : "-Infinity";
-        string sign = d < 0 || (d == 0 && double.IsNegative(d)) ? "-" : string.Empty;
-        string r = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
-        int exp = 0;
-        int e = r.IndexOf('E');
-        if (e >= 0)
-        {
-            exp = int.Parse(r.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-            r = r[..e];
-        }
-        int dot = r.IndexOf('.');
-        string digits = dot < 0 ? r : r[..dot] + r[(dot + 1)..];
-        int decpt = (dot < 0 ? r.Length : dot) + exp;
-        int lead = 0;
-        while (lead < digits.Length - 1 && digits[lead] == '0') { lead++; decpt--; }
-        digits = digits[lead..].TrimEnd('0');
-        if (digits.Length == 0) { digits = "0"; decpt = 1; }
-
-        if (decpt <= -4 || decpt > 16)
-        {
-            int e10 = decpt - 1;
-            string mantissa = digits.Length > 1 ? digits[..1] + "." + digits[1..] : digits;
-            string expPart = (e10 < 0 ? "-" : "+") + Math.Abs(e10).ToString("00", CultureInfo.InvariantCulture);
-            return sign + mantissa + "e" + expPart;
-        }
-        if (decpt <= 0) return sign + "0." + new string('0', -decpt) + digits;
-        if (decpt >= digits.Length) return sign + digits + new string('0', decpt - digits.Length) + ".0";
-        return sign + digits[..decpt] + "." + digits[decpt..];
-    }
+    private static void WriteString(StringBuilder sb, string s) => PythonJson.WriteString(sb, s);
 }
