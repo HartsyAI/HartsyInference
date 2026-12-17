@@ -86,8 +86,7 @@ public sealed unsafe class WanS2VPipeline : DiffusionPipelineBase
         ThrowIfDisposed();
         int width = request.Width, height = request.Height;
         int sp = _config.VaeSpatialCompression, tp = _config.VaeTemporalCompression;
-        if (width % sp != 0 || height % sp != 0)
-            throw new ArgumentException($"Width/height must be divisible by {sp} for Wan-S2V.");
+        WanVideoPipeline.RequireWholePatches(width, height, _config, "Wan-S2V");
         if (numFrames < 1 || (numFrames - 1) % tp != 0)
             throw new ArgumentException($"num_frames must satisfy (num_frames-1) % {tp} == 0; got {numFrames}.");
         if (referenceLatent is null && !referenceRgb24.IsEmpty && _encoder is null)

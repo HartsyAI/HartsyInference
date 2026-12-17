@@ -1,7 +1,11 @@
 using System.Diagnostics;
+using HartsyInference.Core.Exceptions;
 using System.Text.Json;
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
+using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Nemotron;
 using HartsyInference.ModelAssets.Checkpoints;
 using Xunit.Abstractions;
@@ -87,6 +91,142 @@ public sealed class NemotronDecisionParityTests
         Assert.True(worstUpstream <= UpstreamTolerance, $"worst probability difference from upstream's own run {worstUpstream:E3}");
     }
 
+    /// <summary>The attention of the first CUDA device on F32 (the scalar kernel, <c>numerics.sdpaNoF16</c>) and on F16 (the cuDNN unmasked row the model's grant admits), the
+    /// three saved requests each, both against the CPU F32 reference: the worst probability difference of each, whether any best option or yes/no decision differs between
+    /// them, and what the F16 cast clipped (values past 65504 in Q, K or V, by layer, and the largest magnitude seen). The F16 row must stay within the difference of upstream's own
+    /// bfloat16 run from the same reference (3.9e-4, measured 2026-12-16) and change no decision.</summary>
+    [CudaRealWeightsFact(EnvVar)]
+    [Trait("Category", "GpuIntegration")]
+    public void Decide_OnCuda_F16AttentionStaysWithinUpstreamsPrecisionOfTheF32Attention()
+    {
+        string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable(EnvVar)!)!;
+        using JsonDocument reference = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Nemotron", "nemotron_decision_reference.json")));
+        Dictionary<string, string> f32Answers = new(), f16Answers = new();
+        double worstF32 = 0, worstF16 = 0;
+        foreach (bool f16 in new[] { false, true })
+        {
+            using IDisposable policy = KnobProfile.Create("nemotron-attention-precision").With(EngineKnobs.SdpaNoF16, !f16).Push();
+            using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+            using NemotronDecisionPipeline pipeline = NemotronDecisionPipeline.Open(directory, CheckpointOpenOptions.ForResidentNvfp4([backend]));
+            foreach (JsonElement c in reference.RootElement.GetProperty("cases").EnumerateArray())
+            {
+                string name = c.GetProperty("name").GetString()!;
+                using AttentionEvidenceSession evidence = AttentionEvidence.Begin(400000);
+                Stopwatch clock = Stopwatch.StartNew();
+                string response = pipeline.Decide(backend, c.GetProperty("request").GetRawText());
+                backend.Sync();
+                double seconds = clock.Elapsed.TotalSeconds;
+                using JsonDocument answered = JsonDocument.Parse(response);
+                double diff = MaxDifference(c.GetProperty("answers"), answered.RootElement.GetProperty("answers"), name);
+                AttentionEvidenceEvent[] events = evidence.Snapshot();
+                string row = events.Where(e => e.Kind == AttentionEvidenceKind.Execution).Select(e => e.Implementation).Distinct().Aggregate("", (a, e) => a + (a.Length > 0 ? ", " : "") + e);
+                _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}: {seconds:F1} s, max |dp| {diff:E2} from the CPU reference, rows: {row}");
+                foreach (JsonProperty question in c.GetProperty("answers").EnumerateObject())
+                    _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}.{question.Name}: |dp| {MaxDifference(question.Value, answered.RootElement.GetProperty("answers").GetProperty(question.Name), question.Name):E2}");
+                if (f16)
+                {
+                    worstF16 = Math.Max(worstF16, diff);
+                    f16Answers[name] = response;
+                    Assert.Contains("cudnn.bidirectional", row);
+                    long clipped = events.Where(e => e.Site?.EndsWith(".saturated", StringComparison.Ordinal) == true).Sum(e => e.Count);
+                    long largest = events.Where(e => e.Site?.EndsWith(".absmax", StringComparison.Ordinal) == true).Select(e => e.Count).DefaultIfEmpty(0).Max();
+                    _output.WriteLine($"F16 {name}: {clipped} values clipped by the cast, largest |Q|, |K| or |V| {largest}");
+                    foreach (IGrouping<int, AttentionEvidenceEvent> layer in events.Where(e => e.Site?.EndsWith(".saturated", StringComparison.Ordinal) == true && e.Count > 0).GroupBy(e => e.Layer))
+                        _output.WriteLine($"F16 {name}: layer {layer.Key}: {layer.Sum(e => e.Count)} clipped");
+                }
+                else
+                {
+                    worstF32 = Math.Max(worstF32, diff);
+                    f32Answers[name] = response;
+                    Assert.DoesNotContain("cudnn.bidirectional", row);
+                }
+            }
+        }
+        double betweenRows = 0;
+        foreach (string name in f32Answers.Keys)
+        {
+            using JsonDocument a = JsonDocument.Parse(f32Answers[name]);
+            using JsonDocument b = JsonDocument.Parse(f16Answers[name]);
+            betweenRows = Math.Max(betweenRows, MaxProbabilityDifference(a.RootElement.GetProperty("answers"), b.RootElement.GetProperty("answers"), name));
+            AssertSameDecisions(a.RootElement.GetProperty("answers"), b.RootElement.GetProperty("answers"));
+        }
+        _output.WriteLine($"worst |dp| from the CPU reference: F32 attention {worstF32:E2}, F16 attention {worstF16:E2}; between the two rows {betweenRows:E2}");
+        Assert.True(worstF32 <= 1e-4, $"F32 attention: worst probability difference from the CPU reference {worstF32:E3}");
+        Assert.True(worstF16 <= UpstreamPrecision, $"F16 attention: worst probability difference from the CPU reference {worstF16:E3}, past upstream's own {UpstreamPrecision:E1}");
+    }
+
+    /// <summary>Long reads have no saved reference, so the F32 attention row is the yardstick: the F16 row must give the same decisions and report how far it moves each probability and how many
+    /// values the cast clips. NEMOTRON_LONG_REQUESTS is a folder of request files (any length); the test does nothing when it is not set.</summary>
+    [CudaRealWeightsFact(EnvVar)]
+    [Trait("Category", "GpuIntegration")]
+    public void Decide_OnCuda_F16AttentionOnLongReadsKeepsTheDecisionsOfTheF32Attention()
+    {
+        string? folder = Environment.GetEnvironmentVariable("NEMOTRON_LONG_REQUESTS");
+        if (folder is null || !Directory.Exists(folder)) return;
+        string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable(EnvVar)!)!;
+        // Longest first: the read that most needs the card runs while the pool still holds nothing from shorter ones.
+        string[] files = Directory.GetFiles(folder, "*.json").OrderByDescending(static f => new FileInfo(f).Length).ToArray();
+        Dictionary<string, string> f32Answers = new();
+        foreach (bool f16 in new[] { false, true })
+        {
+            using IDisposable policy = KnobProfile.Create("nemotron-long-attention").With(EngineKnobs.SdpaNoF16, !f16).Push();
+            using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+            using NemotronDecisionPipeline pipeline = NemotronDecisionPipeline.Open(directory, CheckpointOpenOptions.ForResidentNvfp4([backend]));
+            foreach (string file in files)
+            {
+                string name = Path.GetFileNameWithoutExtension(file);
+                using AttentionEvidenceSession evidence = AttentionEvidence.Begin(400000);
+                Stopwatch clock = Stopwatch.StartNew();
+                string response;
+                try
+                {
+                    response = pipeline.Decide(backend, File.ReadAllText(file));
+                }
+                catch (OutOfVramException refusal)
+                {
+                    // The memory check names the longest read the card's free memory holds; another process may be using the card.
+                    _output.WriteLine($"{(f16 ? "F16" : "F32")} {name}: refused before the read: {refusal.Message}");
+                    continue;
+                }
+                backend.Sync();
+                double seconds = clock.Elapsed.TotalSeconds;
+                AttentionEvidenceEvent[] events = evidence.Snapshot();
+                string row = events.Where(e => e.Kind == AttentionEvidenceKind.Execution).Select(e => e.Implementation).Distinct().Aggregate("", (a, e) => a + (a.Length > 0 ? ", " : "") + e);
+                if (!f16)
+                {
+                    f32Answers[name] = response;
+                    _output.WriteLine($"F32 {name}: {seconds:F1} s, rows: {row}");
+                    continue;
+                }
+                if (!f32Answers.TryGetValue(name, out string? f32Response)) continue;
+                using JsonDocument a = JsonDocument.Parse(f32Response);
+                using JsonDocument b = JsonDocument.Parse(response);
+                double diff = MaxProbabilityDifference(a.RootElement.GetProperty("answers"), b.RootElement.GetProperty("answers"), name);
+                long clipped = events.Where(e => e.Site?.EndsWith(".saturated", StringComparison.Ordinal) == true).Sum(e => e.Count);
+                long largest = events.Where(e => e.Site?.EndsWith(".absmax", StringComparison.Ordinal) == true).Select(e => e.Count).DefaultIfEmpty(0).Max();
+                _output.WriteLine($"F16 {name}: {seconds:F1} s, rows: {row}; max |dp| from the F32 row {diff:E2}; {clipped} values clipped by the cast, largest |Q|, |K| or |V| {largest}");
+                foreach (IGrouping<int, AttentionEvidenceEvent> layer in events.Where(e => e.Site?.EndsWith(".saturated", StringComparison.Ordinal) == true && e.Count > 0).GroupBy(e => e.Layer))
+                    _output.WriteLine($"F16 {name}: layer {layer.Key}: {layer.Sum(e => e.Count)} clipped");
+                AssertSameDecisions(a.RootElement.GetProperty("answers"), b.RootElement.GetProperty("answers"));
+            }
+        }
+    }
+
+    // Upstream's own bfloat16 run of the BF16 release against this file's CPU F32 reference, measured 2026-12-16: 3.9e-4; the F16 row must not be farther from F32 than that.
+    private const double UpstreamPrecision = 4e-4;
+
+    /// <summary>The yes/no value of a <c>noul</c> question is a decision on its side of one half, a <c>choice</c> is its best option.</summary>
+    private static void AssertSameDecisions(JsonElement f32, JsonElement f16)
+    {
+        foreach (JsonProperty question in f32.EnumerateObject())
+        {
+            JsonElement other = f16.GetProperty(question.Name);
+            string type = question.Value.GetProperty("type").GetString()!;
+            if (type == "noul") Assert.Equal(question.Value.GetProperty("noul").GetDouble() > 0.5, other.GetProperty("noul").GetDouble() > 0.5);
+            else if (type == "choice") Assert.Equal(question.Value.GetProperty("choice").GetString(), other.GetProperty("choice").GetString());
+        }
+    }
+
     /// <summary>Largest difference between the probabilities of two answer trees (keys of <c>probabilities</c>, and <c>noul</c> as the pair of its value and one minus it); the best
     /// option (<c>choice</c>) must be the same.</summary>
     private static double MaxProbabilityDifference(JsonElement upstream, JsonElement actual, string path)
@@ -119,7 +259,7 @@ public sealed class NemotronDecisionParityTests
         double worst = 0;
         foreach (JsonElement c in reference.RootElement.GetProperty("cases").EnumerateArray())
         {
-            NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(c.GetProperty("request"), pipeline.Config, out _);
+            SystemOneQuestion[] questions = SystemOneRequest.Parse(c.GetProperty("request"), pipeline.Config.SystemOneLimits, out _);
             JsonElement[] saved = [.. c.GetProperty("questions").EnumerateArray()];
             for (int i = 0; i < questions.Length; i++)
             {

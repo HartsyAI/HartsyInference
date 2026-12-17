@@ -99,6 +99,7 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 | **YuE** (music, Stage-1) | ✅ | Stage-1 7B LM corr 1.0 (argmax 8/8) + XCodec (SoundStream) decode corr 1.0 → generates 16 kHz vocal audio. ([details](#yue)) |
 | **HeartMuLa** (oss-3B) | ✅ | LM corr 0.9996–0.9999 + HeartCodec rewritten: flow-match estimator corr 1.0 + ScalarModel corr 1.0 → generates 48 kHz audio (CPU + CUDA). ([details](#heartmula)) |
 | **YuE2** (music, 3B AR+NAR) | ✅ | Shares only its name with YuE v1 — different stack, tokenizer, codec and sample rate. All six parity gates pass against `yue2_infer` 0.1.5: AR greedy logits + tokens, the exported KV prefix the acoustic stack consumes, the acoustic velocity, the full 32-step midpoint solve, the Oobleck VAE, and the logit processor. Generates up to six minutes of 48 kHz stereo with intelligible sung lyrics, via CLI, HTTP and the AudioLab extension. **Faster than the reference implementation end to end** ([details](#yue2)) |
+| **ACE Music V1 Flash** (music, 2B LM + flow) | ✅ | Not a version of ACE-Step. Every stage matches upstream on the released weights, in BF16 and with ComfyUI's INT8 ConvRot file. Writes songs of up to ten minutes at 48 kHz stereo through CLI and HTTP on an RTX 3060, with about 4 GB of card memory for its own use. Restricted licence: a credit must be shown, and a music generation service needs a separate one. ([details](#ace-music-v1-flash)) |
 | **MiniMax Music 3** | ✅ | Prompt ids exact; condition encoder, DiT block 0 and the full 36-layer DiT match diffusers (meanAbs < 1e-3); vocoder maxAbs 1e-4 with a distinct stereo fold; window/crop geometry reproduces the reference's 529408-sample stitch. Generates real 44.1 kHz stereo on CUDA. AR parity corr 0.9999989 on CUDA, flow parity corr 0.999996, and end-to-end output confirmed by ear as real music with intelligible sung lyrics. ([details](#minimax-music-3)) |
 | **RVC** (voice conversion) | 🔬 | RMVPE front-end wired as the default F0 estimator (`VcCatalog.ConvertRvc`), corr 1.000000/maxAbs 9.5e-8 vs real `rmvpe.pt` ([details](../Checklists/PARITY_VERIFICATION.md)). YIN remains selectable via `f0_method`. RVC flow/decoder + index/protect/rms_mix_rate still pending. |
 | **Demucs** (separation) | ✅ e2e | Real htdemucs CPU output: four distinct stems; full numerical parity remains pending. See consumer-path evidence above. |
@@ -170,6 +171,56 @@ See [ROADMAP.md](ROADMAP.md) for cross-cutting infra (multi-GPU, kernel perf, qu
 ### Music runs: progress, streaming, WAV format
 
 Every music family reports its stages as `StepPreview` ticks (stage name, stage i/n, step/total, overall fraction). `POST /v1/native/music/stream` sends them as SSE `progress` events and ends with a `complete` event shaped like the `/v1/native/music` reply; a bad request gets an ordinary 400/501 before the stream starts. `/music`, `/stream`, `/score` and `/budget` use the long-running queue. A short speech job still waits for a running song, because `AudioRuntime` runs one audio job at a time. The CLI prints a live stage line, writes the ABC score next to the WAV as `<name>.abc`, and takes `--wav-format pcm16|pcm24|float32` (the request field is `wavFormat`; the default is 16-bit PCM).
+
+### ACE Music V1 Flash
+
+A description and optional lyrics to a song of up to ten minutes, 48 kHz stereo. Not a version of ACE-Step: the weights, the code and the licence
+are others. `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`.
+
+**Stages.** A Qwen3.5-2B language model that runs layers 8 to 15 twice writes a plan (caption, tempo, key, length) and then 25 music tokens for each
+second. A 24-layer Qwen3.5 flow stage, conditioned by two small text encoders, turns them into latents in 16 midpoint steps without guidance. A
+spectral decoder makes the samples, which are levelled to -16 LUFS with upstream's soft clip. The stages take turns on the card.
+
+**Licence.** ACE Music v1 Flash Community License. Commercial use is free up to USD 500,000 of yearly revenue; above it you must notify the licensor
+within 30 days. A service whose main purpose is making music from users' prompts needs a separate written licence at any revenue. Every product that
+uses the model must show "ACE Music" with a link to [acemusic.ai](https://acemusic.ai), and its output must not train other models. *ACE Music v1
+Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.*
+
+**Options**
+
+| Option | Default | What it does |
+|---|---|---|
+| `--whole-song` | off | Renders the latents in one piece. Default: windows of 31 s that share 10 s, as the official app does. The flow stage alone took 8.2 to 9.6 s in one piece and 13 to 20 s in windows for a 59 s song, and 34 and 99 s for a 208 s song, where one piece used 2.5 GiB next to the weights and windows 0.4 GiB. The static was often a little lower with windows, but not for every seed |
+| `--cot full` | off | The model writes a score in ABC notation before the music. It cost 4 to 34 s more for a 60 s song and is not a quality switch. Off in both official clients (`src/crates/acemusic/src/client/songs.rs:80`, `src/web/index.html:118`), although `options.py:83` has it on |
+| `--bpm`, `--key`, `--time-signature`, `--language`, `-d` | the model's own plan | Fixes that field of the plan |
+
+**Static.** Songs can hold a faint pattern at 25 Hz, the decoder's frame rate, and some hiss. It comes with the released model: the official app's
+tokens through this engine give the official app's levels to 0.2 dB, and upstream calls the hiss the model's current quality level (their issue 7). How
+loud it is differs from song to song, so another seed can help.
+
+**Not supported yet:** covers, a given or edited ABC score, LoRAs, streaming playback, the drafter that speeds up the language model. Each is refused
+by name or has no option. Vulkan gives correct values on the tiny models but has no attention kernel for heads of 256, so it is not usable for songs.
+
+**Parity** is in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). No upstream reference exists at ten minutes; there only the level and the memory
+were checked.
+
+**Performance** (RTX 3060 12 GB, INT8 file, CLI, seed 4242, 2026-12-16, engine `cc902d6b5`, whose code is `main` at `03e3dbdeb`; loading is not
+counted; one run each, in this order):
+
+| Song | plan, score and music tokens | text | flow stage | decoder | all stages |
+|---|---|---|---|---|---|
+| instrumental, 30 s, first song after a pause | 50.6 s | 15.2 s | 21.7 s | 13.8 s | 101.3 s |
+| folk with vocals, 59 s, windows | 40.7 s | 1.4 s | 15.7 s | 16.0 s | 73.8 s |
+| the same with `--whole-song` | 43.1 s | 1.1 s | 9.0 s | 14.6 s | 67.8 s |
+| the same with `--cot full`, 60 s | 47.2 s | 1.1 s | 15.1 s | 14.5 s | 77.9 s |
+
+Other programs used the PC during all runs. Warm runs of the one-minute song in windows took 62 to 76 s, and the music tokens vary most. The first
+song after a pause is slower in every stage (108 to 129 s for the one-minute song), most likely because the 6.9 GB file had to come from the disk.
+
+The card peaked at 4.3 to 4.4 GiB in use, 0.6 GiB of it before the run. The process used 3.2 GiB of working set and 6.3 GiB of private memory; on
+Windows the private figure includes the card memory. The official app v0.2.2 made
+a 59 s song in 54.7 s in windows and in 57.5 s in one piece on the same card, as a warm server whose stages overlap, with its language model in
+INT8 on vLLM and its own music tokens.
 
 ### YuE2
 

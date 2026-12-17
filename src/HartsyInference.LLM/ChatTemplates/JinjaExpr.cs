@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using HartsyInference.ModelAssets.Json;
 
 namespace HartsyInference.LLM.ChatTemplates;
 
@@ -107,34 +108,7 @@ internal static class Values
     {
         if (double.IsNaN(d)) return "nan";
         if (double.IsInfinity(d)) return d > 0 ? "inf" : "-inf";
-        if (d == 0) return double.IsNegative(d) ? "-0.0" : "0.0";
-        string r = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
-        int e = r.IndexOf('E');
-        int exponent = e < 0 ? 0 : int.Parse(r[(e + 1)..], CultureInfo.InvariantCulture);
-        string mantissa = e < 0 ? r : r[..e];
-        int dot = mantissa.IndexOf('.');
-        string whole = dot < 0 ? mantissa : mantissa[..dot], fraction = dot < 0 ? "" : mantissa[(dot + 1)..];
-        string digits = whole + fraction;
-        int point = whole.Length + exponent;
-        int lead = 0;
-        while (lead < digits.Length - 1 && digits[lead] == '0') lead++;
-        digits = digits[lead..];
-        point -= lead;
-        digits = digits.TrimEnd('0');
-        if (digits.Length == 0) digits = "0";
-        int scientific = point - 1;
-        string text;
-        if (scientific >= -4 && scientific < 16)
-        {
-            text = point <= 0 ? "0." + new string('0', -point) + digits
-                : digits.Length <= point ? digits + new string('0', point - digits.Length) + ".0"
-                : digits[..point] + "." + digits[point..];
-        }
-        else
-        {
-            text = digits[..1] + (digits.Length > 1 ? "." + digits[1..] : "") + "e" + (scientific < 0 ? "-" : "+") + Math.Abs(scientific).ToString("00", CultureInfo.InvariantCulture);
-        }
-        return d < 0 ? "-" + text : text;
+        return PythonJson.FloatRepr(d);
     }
 
     private static void WriteJson(StringBuilder sb, object? v, JsonStyle style, int level = 0)
@@ -190,27 +164,7 @@ internal static class Values
         if (style.Indent is { } width) sb.Append('\n').Append(' ', width * level);
     }
 
-    private static void WriteJsonString(StringBuilder sb, string s, bool ensureAscii)
-    {
-        sb.Append('"');
-        foreach (char c in s)
-            switch (c)
-            {
-                case '"': sb.Append("\\\""); break;
-                case '\\': sb.Append("\\\\"); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\r': sb.Append("\\r"); break;
-                case '\t': sb.Append("\\t"); break;
-                case '\b': sb.Append("\\b"); break;
-                case '\f': sb.Append("\\f"); break;
-                default:
-                    // Python's json.dumps writes every control character and, with ensure_ascii, every non-ASCII one as \uXXXX (DEL only with ensure_ascii).
-                    if (c < 0x20 || (ensureAscii && c >= 0x7F)) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                    else sb.Append(c);
-                    break;
-            }
-        sb.Append('"');
-    }
+    private static void WriteJsonString(StringBuilder sb, string s, bool ensureAscii) => PythonJson.WriteString(sb, s, ensureAscii);
 
     public static bool Eq(object? a, object? b)
     {
