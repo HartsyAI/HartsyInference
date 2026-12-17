@@ -319,7 +319,9 @@ DiT/cond-encoder/8-step loop all corr 1.0 (~1e-6) vs torch oracle on the real Co
 
 **Long songs, 2026-12-16 (RTX 3060, 12 GB):** the decode runs in parts of at most 1,024 latent frames (41 s), so a 600 s song finishes in 71 s at
 8,153 MiB peak for the whole card. Before, the decoder asked for one 7,031 MB block, was refused, and the song started again. Stop works
-between parts; a refused part continues in smaller ones. Reading a source song for covers and edits still encodes it in one piece.
+between parts; a refused part continues in smaller ones. A source song for covers and edits is read in parts the same way, each with the
+context it needs, so a long source no longer needs the whole song on the card; stop works between parts.
+TODO-3060: measured card peak and time for a 600 s source.
 
 ### YuE
 

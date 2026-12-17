@@ -271,7 +271,7 @@ internal static class AceStepMusicModel
                     DcwScaler = lmHints is not null && lmThink ? 0.02f : 0.05f,
                     DcwHighScaler = lmHints is not null && lmThink ? 0.06f : 0.02f,
                 };
-                AceStep15EditPlan? editPlan = edit is null ? null : BuildEditPlan(device, vae, config, edit);
+                AceStep15EditPlan? editPlan = edit is null ? null : BuildEditPlan(device, vae, config, edit, ct);
                 try
                 {
                     (float[] left, float[] right, int _, int _) =
@@ -385,11 +385,12 @@ internal static class AceStepMusicModel
     }
 
     /// <summary>Builds the pipeline edit plan for one mode: source latents from the VAE encoder plus the per-frame chunk mask (1 = generate, 0 = preserve) and schedule entry point. <b>Cover is an approximation</b> — upstream feeds FSQ-detokenized 5 Hz hints as <c>src_latents</c> with <c>is_covers=1</c>, and the 25 Hz-latent → 5 Hz-code tokenizer half is not ported here, so raw 25 Hz Oobleck latents are substituted; upstream's cover strength also blends a cover-instruction and a text2music-instruction velocity per step, where this maps it to the schedule entry point instead. Parity-pending on all three modes — none is validated against real weights.</summary>
-    private static AceStep15EditPlan BuildEditPlan(IBackend device, OobleckVae vae, AceStep15Config config, EditInputs edit)
+    private static AceStep15EditPlan BuildEditPlan(IBackend device, OobleckVae vae, AceStep15Config config, EditInputs edit,
+        CancellationToken cancel)
     {
         int frames = config.FrameCount(edit.TotalSeconds);
         bool continuation = edit.Mode == "continuation";
-        Tensor src = EncodeSourceLatents(device, vae, config, edit, frames, padWithLastFrame: !continuation, out int sourceFrames);
+        Tensor src = EncodeSourceLatents(device, vae, config, edit, frames, padWithLastFrame: !continuation, cancel, out int sourceFrames);
         try
         {
             float[] mask = new float[frames];
@@ -443,9 +444,9 @@ internal static class AceStepMusicModel
         }
     }
 
-    /// <summary>VAE-encodes the source PCM to src latents <c>[1, frames, latentChannels]</c> using the same <c>EncodeMode</c> + transpose recipe the pipeline's silence latent uses; rows past the source are either the repeated final frame or zero (continuation, where the context falls back to the silence latent instead).</summary>
+    /// <summary>VAE-encodes the source PCM to src latents <c>[1, frames, latentChannels]</c> in parts of <see cref="OobleckVae.DefaultCoreFrames"/> frames (a long song never sits on the device whole; <paramref name="cancel"/> is checked between parts) with the same transpose recipe the pipeline's silence latent uses; rows past the source are either the repeated final frame or zero (continuation, where the context falls back to the silence latent instead).</summary>
     private static unsafe Tensor EncodeSourceLatents(IBackend device, OobleckVae vae, AceStep15Config config,
-        EditInputs edit, int frames, bool padWithLastFrame, out int sourceFrames)
+        EditInputs edit, int frames, bool padWithLastFrame, CancellationToken cancel, out int sourceFrames)
     {
         if (!vae.CanEncode)
         {
@@ -474,7 +475,7 @@ internal static class AceStepMusicModel
         try
         {
             device.PreloadWeights(vae.EnumerateWeights());
-            latent = vae.EncodeMode(device, pcm);
+            latent = vae.EncodeInParts(device, pcm, OobleckVae.DefaultCoreFrames, cancel, onPart: null);
             device.Sync();
             device.FreeWeights(vae.EnumerateWeights());
         }

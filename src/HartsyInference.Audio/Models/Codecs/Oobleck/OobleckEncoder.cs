@@ -17,6 +17,9 @@ namespace HartsyInference.Audio.Models.Codecs.Oobleck;
 /// (diffusers' <c>latent_dist.mode()</c> / "argmax" sampling).</remarks>
 internal sealed class OobleckEncoder
 {
+    /// <summary>Frames the output convolution (three taps) reads either side of a frame.</summary>
+    internal const int OutputPadding = 1;
+
     private readonly OobleckConfig _cfg;
     private readonly string _prefix;
     private readonly int[] _dims;
@@ -67,7 +70,7 @@ internal sealed class OobleckEncoder
             _blockUnits[i] = new OobleckResidualUnit[3];
             for (int j = 0; j < 3; j++)
             {
-                _blockUnits[i][j] = new OobleckResidualUnit($"{blk}.layers.{j}", _dims[i], dilation: j == 0 ? 1 : j == 1 ? 3 : 9);
+                _blockUnits[i][j] = new OobleckResidualUnit($"{blk}.layers.{j}", _dims[i], dilation: OobleckResidualUnit.Dilations[j]);
                 _blockUnits[i][j].LoadWeights(w, owned);
             }
             (_blockSnakeAlpha[i], _blockSnakeBeta[i]) = OobleckOps.LoadSnake(w, $"{blk}.layers.3", _dims[i], owned);
@@ -85,45 +88,61 @@ internal sealed class OobleckEncoder
     {
         if (_stemW is null) throw new InvalidOperationException("OobleckEncoder weights not loaded.");
 
-        Tensor x = new(new TensorShape(batch, _dims[0], tPcm), DType.F32);
-        backend.Conv1d(x, pcm, _stemW!, _stemB,
-            stride: 1, padLeft: 3, padRight: 3, dilation: 1, groups: 1);
-
-        int t = tPcm;
-        for (int i = 0; i < _cfg.DownsamplingRatios.Length; i++)
+        // A refused op leaves nothing behind: the tensors in flight are freed before the failure goes up.
+        Tensor? x = null, next = null;
+        try
         {
-            foreach (OobleckResidualUnit unit in _blockUnits[i])
+            x = new(new TensorShape(batch, _dims[0], tPcm), DType.F32);
+            backend.Conv1d(x, pcm, _stemW!, _stemB,
+                stride: 1, padLeft: OobleckDecoder.EdgePadding, padRight: OobleckDecoder.EdgePadding, dilation: 1, groups: 1);
+
+            int t = tPcm;
+            for (int i = 0; i < _cfg.DownsamplingRatios.Length; i++)
             {
-                Tensor next = unit.Forward(backend, x, batch, t);
+                foreach (OobleckResidualUnit unit in _blockUnits[i])
+                {
+                    next = unit.Forward(backend, x, batch, t);
+                    x.Dispose();
+                    x = next;
+                    next = null;
+                }
+
+                next = new(x.Shape, DType.F32);
+                backend.Snake(next, x, _blockSnakeAlpha[i]!, _blockSnakeBeta[i]);
                 x.Dispose();
                 x = next;
+                next = null;
+
+                // WNConv1d(k=2s, stride=s, padding=ceil(s/2)); even s + T multiple of s → exact T/s.
+                int stride = _cfg.DownsamplingRatios[i];
+                int pad = (stride + 1) / 2;
+                int tDown = (t + 2 * pad - 2 * stride) / stride + 1;
+                next = new(new TensorShape(batch, _dims[i + 1], tDown), DType.F32);
+                backend.Conv1d(next, x, _blockDownW[i]!, _blockDownB[i],
+                    stride: stride, padLeft: pad, padRight: pad, dilation: 1, groups: 1);
+                x.Dispose();
+                x = next;
+                next = null;
+                t = tDown;
             }
 
-            Tensor snk = new(x.Shape, DType.F32);
-            backend.Snake(snk, x, _blockSnakeAlpha[i]!, _blockSnakeBeta[i]);
+            next = new(x.Shape, DType.F32);
+            backend.Snake(next, x, _finalSnakeAlpha!, _finalSnakeBeta);
             x.Dispose();
+            x = next;
 
-            // WNConv1d(k=2s, stride=s, padding=ceil(s/2)); even s + T multiple of s → exact T/s.
-            int stride = _cfg.DownsamplingRatios[i];
-            int pad = (stride + 1) / 2;
-            int tDown = (t + 2 * pad - 2 * stride) / stride + 1;
-            Tensor down = new(new TensorShape(batch, _dims[i + 1], tDown), DType.F32);
-            backend.Conv1d(down, snk, _blockDownW[i]!, _blockDownB[i],
-                stride: stride, padLeft: pad, padRight: pad, dilation: 1, groups: 1);
-            snk.Dispose();
-            x = down;
-            t = tDown;
+            next = new(new TensorShape(batch, _cfg.EncoderHiddenSize, t), DType.F32);
+            backend.Conv1d(next, x, _outW!, _outB,
+                stride: 1, padLeft: OutputPadding, padRight: OutputPadding, dilation: 1, groups: 1);
+            x.Dispose();
+            return next;
         }
-
-        Tensor act = new(x.Shape, DType.F32);
-        backend.Snake(act, x, _finalSnakeAlpha!, _finalSnakeBeta);
-        x.Dispose();
-
-        Tensor parameters = new(new TensorShape(batch, _cfg.EncoderHiddenSize, t), DType.F32);
-        backend.Conv1d(parameters, act, _outW!, _outB,
-            stride: 1, padLeft: 1, padRight: 1, dilation: 1, groups: 1);
-        act.Dispose();
-        return parameters;
+        catch
+        {
+            next?.Dispose();
+            x?.Dispose();
+            throw;
+        }
     }
 
     public IEnumerable<Tensor> EnumerateWeights()

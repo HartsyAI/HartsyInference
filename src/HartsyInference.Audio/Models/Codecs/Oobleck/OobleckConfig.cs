@@ -106,6 +106,25 @@ public record OobleckConfig
         return checked((int)Math.Max(left, right) + OobleckDecoder.EdgePadding);
     }
 
+    /// <summary>Latent frames of context an encoded part needs beside its core for the core's frames to equal a whole encode's: the output
+    /// convolution, every block's strided convolution and residual units and the stem, walked back from the latent frames to the samples at each edge.</summary>
+    /// <remarks>A strided conv (kernel <c>2s</c>, padding <c>p</c>) reads inputs <c>j·s − p … j·s − p + 2s − 1</c> for output <c>j</c>, so a margin of <c>m</c>
+    /// outputs beyond a core edge is <c>m·s + p</c> inputs on the left and <c>m·s + s − p</c> on the right. The larger margin, in samples, is rounded up to whole frames.</remarks>
+    public int EncodeReachFrames()
+    {
+        int unitReach = 0;
+        foreach (int dilation in OobleckResidualUnit.Dilations) unitReach += (OobleckResidualUnit.Kernel - 1) / 2 * dilation;
+        long left = OobleckEncoder.OutputPadding, right = left;
+        for (int i = DownsamplingRatios.Length - 1; i >= 0; i--)
+        {
+            int stride = DownsamplingRatios[i], padding = (stride + 1) / 2;
+            left = left * stride + padding + unitReach;
+            right = right * stride + stride - padding + unitReach;
+        }
+        long samples = Math.Max(left, right) + OobleckDecoder.EdgePadding;
+        return checked((int)((samples + HopLength - 1) / HopLength));
+    }
+
     /// <summary>Samples per latent frame = product of <see cref="DownsamplingRatios"/>. This is the tiling and
     /// alignment ratio; for an exact output length use <see cref="DecodedLength"/>.</summary>
     public int HopLength

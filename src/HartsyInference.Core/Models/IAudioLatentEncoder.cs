@@ -17,4 +17,15 @@ public interface IAudioLatentEncoder
 
     /// <summary>Encodes PCM <c>[B, channels, T]</c> (T a multiple of the hop) to the latent mean <c>[B, latent_dim, T / hop]</c> — the distribution mode, the convention diffusion conditioning uses.</summary>
     Tensor EncodeMode(IBackend backend, Tensor pcm);
+
+    /// <summary>Encodes like <see cref="EncodeMode"/> but in parts of at most <paramref name="coreFrames"/> latent frames when the encoder can, so the device
+    /// holds one part's activations rather than the song's. The default is one part. <paramref name="cancel"/> is checked before each part;
+    /// <paramref name="onPart"/> gets (parts done, parts total) after each.</summary>
+    Tensor EncodeInParts(IBackend backend, Tensor pcm, int coreFrames, CancellationToken cancel, Action<int, int>? onPart)
+    {
+        cancel.ThrowIfCancellationRequested();
+        Tensor latent = EncodeMode(backend, pcm);
+        onPart?.Invoke(1, 1);
+        return latent;
+    }
 }

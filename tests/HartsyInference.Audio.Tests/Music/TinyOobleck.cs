@@ -85,7 +85,7 @@ internal static class TinyOobleck
     /// <summary>Decoder weights for <paramref name="config"/> in its real structure, built to make a dependency visible: every weight-norm gain is one, the
     /// directions are random and the biases and snake logs are zero, so zero latents decode to exact zeros and one nonzero frame decodes to a response that
     /// reaches as far as the stack's receptive field.</summary>
-    internal static Dictionary<string, Tensor> StrongWeights(OobleckConfig config, int seed = 11)
+    internal static Dictionary<string, Tensor> StrongWeights(OobleckConfig config, int seed = 11, bool withEncoder = false)
     {
         Random random = new(seed);
         Dictionary<string, Tensor> w = [];
@@ -129,6 +129,29 @@ internal static class TinyOobleck
         }
         Snake($"decoder.layers.{strides.Length + 1}", widths[^1]);
         Conv($"decoder.layers.{strides.Length + 2}", config.AudioChannels, widths[^1], 7, bias: false);
+        if (withEncoder)
+        {
+            int blocks = config.DownsamplingRatios.Length;
+            int[] multiples = [1, .. config.ChannelMultiples];
+            long[] dims = [.. multiples.Select(m => (long)config.EncoderHiddenSize * m)];
+            Conv("encoder.layers.0", dims[0], config.AudioChannels, 7);
+            for (int i = 0; i < blocks; i++)
+            {
+                string block = $"encoder.layers.{i + 1}";
+                for (int unit = 0; unit < 3; unit++)
+                {
+                    string prefix = $"{block}.layers.{unit}";
+                    Snake($"{prefix}.layers.0", dims[i]);
+                    Conv($"{prefix}.layers.1", dims[i], dims[i], 7);
+                    Snake($"{prefix}.layers.2", dims[i]);
+                    Conv($"{prefix}.layers.3", dims[i], dims[i], 1);
+                }
+                Snake($"{block}.layers.3", dims[i]);
+                Conv($"{block}.layers.4", dims[i + 1], dims[i], 2 * config.DownsamplingRatios[i]);
+            }
+            Snake($"encoder.layers.{blocks + 1}", dims[blocks]);
+            Conv($"encoder.layers.{blocks + 2}", config.EncoderHiddenSize, dims[blocks], 3);
+        }
         return w;
     }
 
