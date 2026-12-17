@@ -249,6 +249,29 @@ public sealed class CudnnF32ConvGpuTests
         }
     }
 
+    /// <summary>A 3-D convolution declines its native route when the workspace limit leaves cuDNN only an engine without tensor cores, which is
+    /// slower than the caller's 2-D route. The same shape in BF16 needs no workspace, and a smaller F32 one stays within the limit.</summary>
+    [Theory]
+    [InlineData(true, 832, false)]
+    [InlineData(false, 832, true)]
+    [InlineData(true, 416, true)]
+    public void ALarge3dConvolutionWithoutTensorCoresIsDeclined(bool f32, int width, bool served)
+    {
+        if (!CudaContext.IsAvailable()) { _output.WriteLine("SKIPPED: CUDA unavailable"); return; }
+        DType dtype = f32 ? DType.F32 : DType.BF16;
+        using CudaBackend backend = new(0, PtxDir());
+        using Tensor frames = Zeros(dtype, 5, 128, 480, width), weight = Zeros(dtype, 64, 128, 3, 3, 3), result = new(new TensorShape([1, 64, 3, 480, width]), dtype);
+        Assert.Equal(served, backend.TryConv3DFrameMajor(result, frames, weight, null, 1, 1, 1, 1, 1));
+        Assert.Equal(served ? 1 : 0, backend.ChannelsLastConvCount);
+    }
+
+    private static Tensor Zeros(DType dtype, params long[] dims)
+    {
+        Tensor t = new(new TensorShape(dims), dtype);
+        t.AsSpan<byte>().Clear();
+        return t;
+    }
+
     private static Tensor Half16(TensorShape shape, Random random, float scale)
     {
         Tensor t = new(shape, DType.F16);
