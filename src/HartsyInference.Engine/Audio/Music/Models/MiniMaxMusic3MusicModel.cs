@@ -164,7 +164,7 @@ internal static class MiniMaxMusic3MusicModel
             // ACE-Step's mapping, which the CLI and the request DTO already speak: the style/description rides in
             // Genre and the lyrics in Prompt.
             string caption = string.IsNullOrWhiteSpace(request.Genre) ? "A warm instrumental track." : request.Genre;
-            string lyrics = request.Instrumental || string.IsNullOrWhiteSpace(request.Prompt) ? "[instrumental]" : request.Prompt;
+            string lyrics = LyricsOf(request);
             (int[] conditional, int[] unconditional) = MiniMaxMusic3Prompt.Tokenize(tokenizer, caption, lyrics);
 
             int frames = (int)Math.Clamp(
@@ -283,4 +283,8 @@ internal static class MiniMaxMusic3MusicModel
         ditWeights = transformer;
         return stack;
     }
+
+    /// <summary>The lyrics the model is sent: the caller's, or the model's own instrumental tag when the song is to have none (an empty prompt, or <c>Instrumental</c>).</summary>
+    internal static string LyricsOf(MusicRequest request)
+        => request.Instrumental || string.IsNullOrWhiteSpace(request.Prompt) ? "[instrumental]" : request.Prompt;
 }
