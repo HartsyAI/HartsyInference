@@ -22,6 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="Fixtures\Dexter1\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />

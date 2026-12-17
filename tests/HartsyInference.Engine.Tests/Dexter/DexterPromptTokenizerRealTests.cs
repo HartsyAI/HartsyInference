@@ -32,4 +32,26 @@ public sealed class DexterPromptTokenizerRealTests(ITestOutputHelper output)
         output.WriteLine($"task '{prompt}' and {markers.Count} time markers equal upstream's ids; " +
             $"vision ids {tokenizer.VisionStartId}, {tokenizer.VisionEndId}");
     }
+
+    /// <summary>Task texts with and without a trailing newline, through LeRobot's rule (add a newline only when the text does not end with one),
+    /// against the ids the checkpoint's <c>tokenizer.json</c> gives the text after that rule (Hugging Face tokenizers, 2026-12-17; the
+    /// fixture is <c>tools/parity/newline_ids.py</c>'s output). Covers spaces, tabs, carriage returns, Unicode and a spelled special token.</summary>
+    [DexterRealParityFact]
+    [Trait("Category", "RealWeights")]
+    public void TaskIdsFollowTheNewlineRuleAsUpstreamTokenizes()
+    {
+        DexterPromptTokenizer tokenizer = DexterPromptTokenizer.Open(Environment.GetEnvironmentVariable("DEXTER_REAL_PARITY_DIR")!);
+        string path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Dexter1", "prompt_newline_reference.json");
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
+        int expectedCases = document.RootElement.GetProperty("cases").GetArrayLength();
+        int checkedCases = 0;
+        foreach (JsonElement c in document.RootElement.GetProperty("cases").EnumerateArray())
+        {
+            string text = c.GetProperty("text").GetString()!;
+            int[] expected = c.GetProperty("ids").EnumerateArray().Select(v => v.GetInt32()).ToArray();
+            Assert.Equal(expected, tokenizer.Task(text));
+            checkedCases++;
+        }
+        Assert.Equal(expectedCases, checkedCases);
+    }
 }
