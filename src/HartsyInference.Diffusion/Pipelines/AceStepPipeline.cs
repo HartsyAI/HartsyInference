@@ -60,20 +60,22 @@ public sealed unsafe class AceStepPipeline : DiffusionPipelineBase
         float? guidanceInterval = null, float? guidanceIntervalDecay = null, float? minGuidanceScale = null,
         float? omegaScale = null, float? guidanceScaleText = null, float? guidanceScaleLyric = null,
         int[]? ossSteps = null, Action<GenerationProgress>? onProgress = null,
-        Tensor? ergTextEmbeds = null, bool useErgLyric = false, bool useErgDiffusion = false)
+        Tensor? ergTextEmbeds = null, bool useErgLyric = false, bool useErgDiffusion = false,
+        Action<int, int>? onDecodePart = null)
     {
         ThrowIfDisposed();
         using ExactGemmScope exact = new(Backend);
         return GenerateCore(textEmbeds, lyricIds, durationSeconds, steps, guidance, guidanceMode, sampler, seed, speakerVec,
             guidanceInterval, guidanceIntervalDecay, minGuidanceScale, omegaScale, guidanceScaleText, guidanceScaleLyric,
-            ossSteps, onProgress, ergTextEmbeds, useErgLyric, useErgDiffusion);
+            ossSteps, onProgress, ergTextEmbeds, useErgLyric, useErgDiffusion, onDecodePart);
     }
 
     private (float[] Left, float[] Right, int SampleRate, int Seed) GenerateCore(
         Tensor textEmbeds, int[] lyricIds, double durationSeconds, int? steps, float? guidance, GuidanceMode guidanceMode,
         SamplerMode sampler, int? seed, float[]? speakerVec, float? guidanceInterval, float? guidanceIntervalDecay,
         float? minGuidanceScale, float? omegaScale, float? guidanceScaleText, float? guidanceScaleLyric, int[]? ossSteps,
-        Action<GenerationProgress>? onProgress, Tensor? ergTextEmbeds, bool useErgLyric, bool useErgDiffusion)
+        Action<GenerationProgress>? onProgress, Tensor? ergTextEmbeds, bool useErgLyric, bool useErgDiffusion,
+        Action<int, int>? onDecodePart)
     {
         if (durationSeconds < 1 || durationSeconds > 600)
             throw new ArgumentOutOfRangeException(nameof(durationSeconds), "duration must be 1..600 s.");
@@ -211,6 +213,28 @@ public sealed unsafe class AceStepPipeline : DiffusionPipelineBase
         for (long e = 0; e < z.Shape.ElementCount; e++)
             lp[e] = lp[e] / _config.LatentScaleFactor + _config.LatentShiftFactor;
 
+        (float[] left, float[] right) = DecodeSteps(() => DecodeMel(z), DecodeChannel, onDecodePart);
+        Backend.FreeWeights(_vocoder.EnumerateWeights());
+
+        Logs.Info($"ACE-Step complete: {left.Length / (double)_config.SampleRate:0.0}s stereo, seed={actualSeed}");
+        return (left, right, _config.SampleRate, actualSeed);
+    }
+
+    /// <summary>The decode's three steps, the mel and then each channel's samples; <paramref name="onPart"/> gets (done, 3) after each.</summary>
+    internal static (float[] Left, float[] Right) DecodeSteps(Func<Tensor> toMel, Func<Tensor, int, float[]> toSamples, Action<int, int>? onPart)
+    {
+        using Tensor mel = toMel();
+        onPart?.Invoke(1, 3);
+        float[] left = toSamples(mel, 0);
+        onPart?.Invoke(2, 3);
+        float[] right = toSamples(mel, 1);
+        onPart?.Invoke(3, 3);
+        return (left, right);
+    }
+
+    /// <summary>Latents to the vocoder's log-mel, with the vocoder then on the device. Consumes <paramref name="z"/>.</summary>
+    private Tensor DecodeMel(Tensor z)
+    {
         Tensor mel = _dcae.Decode(Backend, z);
         z.Dispose();
         // De-standardize ([-1,1] → [0,1]) then back to the clipped log-mel range [-11, +3].
@@ -219,13 +243,7 @@ public sealed unsafe class AceStepPipeline : DiffusionPipelineBase
             mp[e] = (mp[e] * 0.5f + 0.5f) * 14f - 11f;
 
         Backend.PreloadWeights(_vocoder.EnumerateWeights());
-        float[] left = DecodeChannel(mel, 0);
-        float[] right = DecodeChannel(mel, 1);
-        mel.Dispose();
-        Backend.FreeWeights(_vocoder.EnumerateWeights());
-
-        Logs.Info($"ACE-Step complete: {left.Length / (double)_config.SampleRate:0.0}s stereo, seed={actualSeed}");
-        return (left, right, _config.SampleRate, actualSeed);
+        return mel;
     }
 
     private Tensor GuidedVelocity(Tensor z, Tensor ctx, Tensor uncondCtx, Tensor? onlyTextCtx, float t, float g,

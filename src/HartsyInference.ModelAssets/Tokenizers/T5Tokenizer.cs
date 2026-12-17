@@ -31,6 +31,14 @@ public sealed class T5Tokenizer : IDisposable
     private readonly int _wordMarkerId;
     private readonly int _maxLength;
 
+    /// <summary>The id <see cref="Encode"/> ends the text with: <see cref="EosTokenId"/> unless the model was
+    /// created with its own.</summary>
+    public int EndId { get; }
+
+    /// <summary>The id <see cref="Encode"/> pads with: <see cref="PadTokenId"/> unless the model was created with its
+    /// own.</summary>
+    public int PaddingId { get; }
+
     /// <summary>The fixed window <see cref="Encode"/> pads to. Exposed because a caller building its own weighted
     /// id array has to pad it identically — a weight array shorter than the ids it describes shifts every emphasis.</summary>
     public int MaxLength => _maxLength;
@@ -62,6 +70,17 @@ public sealed class T5Tokenizer : IDisposable
     {
     }
 
+    /// <summary>Creates a tokenizer from a SentencePiece .model file whose vocabulary puts the end and padding pieces
+    /// at other ids than T5's 1 and 0.</summary>
+    /// <param name="modelPath">Path to the SentencePiece .model protobuf file.</param>
+    /// <param name="maxLength">Maximum sequence length.</param>
+    /// <param name="endId">The id <see cref="Encode"/> ends the text with.</param>
+    /// <param name="paddingId">The id <see cref="Encode"/> pads with; <see cref="AttentionMask"/> masks it.</param>
+    public T5Tokenizer(string modelPath, int maxLength, int endId, int paddingId)
+        : this(ReadPatched(() => File.OpenRead(modelPath), owns: true), maxLength, options: null, endId, paddingId)
+    {
+    }
+
     /// <summary>Creates a T5 tokenizer from a stream.</summary>
     /// <param name="modelStream">Stream containing the SentencePiece .model protobuf.</param>
     /// <param name="maxLength">Maximum sequence length. Default: 77.</param>
@@ -70,8 +89,16 @@ public sealed class T5Tokenizer : IDisposable
     {
     }
 
-    private T5Tokenizer(byte[] patchedModel, int maxLength, SentencePieceIdOptions? options)
+    private T5Tokenizer(byte[] patchedModel, int maxLength, SentencePieceIdOptions? options, int endId = EosTokenId,
+        int paddingId = PadTokenId)
     {
+        if (endId == paddingId)
+        {
+            throw new ArgumentException("The end and padding ids must differ: the attention mask tells them apart.",
+                nameof(paddingId));
+        }
+        EndId = endId;
+        PaddingId = paddingId;
         _options = options ?? SentencePieceIdOptions.ModelFile;
         _byteFallback = SentencePieceByteFallbackTokenizer.TryCreate(patchedModel);
         if (_byteFallback is null)
@@ -105,12 +132,12 @@ public sealed class T5Tokenizer : IDisposable
             result[i] = tokenIds[i];
         }
 
-        result[tokenCount] = EosTokenId;
+        result[tokenCount] = EndId;
 
         // Fill remaining with pad tokens
         for (int i = tokenCount + 1; i < _maxLength; i++)
         {
-            result[i] = PadTokenId;
+            result[i] = PaddingId;
         }
 
         return result;
@@ -133,7 +160,7 @@ public sealed class T5Tokenizer : IDisposable
         for (int i = 0; i < tokenIds.Length; i++)
         {
             int id = tokenIds[i];
-            if (id != PadTokenId && id != EosTokenId)
+            if (id != PaddingId && id != EndId)
             {
                 filtered.Add(id);
             }
@@ -211,7 +238,20 @@ public sealed class T5Tokenizer : IDisposable
         }
     }
 
-    /// <summary>Creates an attention mask for the encoded tokens (1 for real tokens, 0 for padding).</summary>
+    /// <summary>The attention mask of ids this tokenizer padded: 1 for the text and its end id, 0 for
+    /// <see cref="PaddingId"/>. Same as <see cref="CreateAttentionMask"/> for T5's own ids.</summary>
+    public int[] AttentionMask(ReadOnlySpan<int> tokenIds)
+    {
+        int[] mask = new int[tokenIds.Length];
+        for (int i = 0; i < tokenIds.Length; i++)
+        {
+            mask[i] = tokenIds[i] != PaddingId ? 1 : 0;
+        }
+        return mask;
+    }
+
+    /// <summary>Creates an attention mask for the encoded tokens (1 for real tokens, 0 for padding id
+    /// <see cref="PadTokenId"/>).</summary>
     public static int[] CreateAttentionMask(ReadOnlySpan<int> tokenIds)
     {
         int[] mask = new int[tokenIds.Length];

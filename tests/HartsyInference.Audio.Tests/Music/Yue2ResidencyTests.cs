@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.Codecs.Oobleck;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Audio.Pipelines;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -140,6 +141,45 @@ public sealed class Yue2ResidencyTests
         Assert.True(Set(parts.Acoustic.EnumerateWeights()).SetEquals(recorder.Calls[1].Tensors));
         Assert.True(Set(parts.Vae.EnumerateDecoderWeights()).SetEquals(recorder.Calls[2].Tensors));
         Assert.Equal(second == LowVramMode.ForceOn ? "free,free,free,preload,free,preload,free,preload,free,preload,free" : "free,free,free", Kinds(recorder));
+    }
+
+    /// <summary>With every stage resident the decode has the least room. Refused at its smallest part, the song asks for a repeat, and the repeat holds one
+    /// stage at a time and finishes.</summary>
+    [Fact]
+    public void AResidentSongWhoseDecodeIsRefusedAsksForARepeatThatRunsTheStagesOneAtATime()
+    {
+        using ResidencyRecorder recorder = ResidencyRecorder.Create();
+        recorder.Vram = (1L << 40, 1L << 40);
+        using ProbeBackend probe = ProbeBackend.Over(recorder.Backend);
+        probe.ForwardMemoryCalls = true;
+        LowVramPolicy.SetOverride(probe.Backend, LowVramMode.Auto);
+        try
+        {
+            using Yue2Pipeline pipeline = TinyYue2.Pipeline();
+            // Both transformers add, so refusing every op would end the song before its decode; only the decoder convolves.
+            Func<string, Tensor, int, bool> onlyTheDecoder = (op, _, _) => op == "Conv1d";
+            probe.Refuse = onlyTheDecoder;
+
+            OutOfVramException error = Assert.Throws<OutOfVramException>(() => pipeline.Generate(probe.Backend, Request()));
+
+            Assert.Contains("decode stage", error.Message, StringComparison.Ordinal);
+            Assert.False(error.RetryCannotHelp);
+            Assert.Equal("free,free,free", Kinds(recorder));
+
+            recorder.Clear();
+            probe.Refuse = null;
+            Yue2Result repeat = pipeline.Generate(probe.Backend, Request());
+            Assert.Equal("preload,free,preload,free,preload,free,preload,free", Kinds(recorder));
+            AssertSameSong(Song(LowVramMode.ForceOff, Request(), out ResidencyRecorder plain), repeat);
+            plain.Dispose();
+
+            probe.Refuse = onlyTheDecoder;
+            Assert.True(Assert.Throws<OutOfVramException>(() => pipeline.Generate(probe.Backend, Request())).RetryCannotHelp);
+        }
+        finally
+        {
+            LowVramPolicy.ClearOverride(probe.Backend);
+        }
     }
 
     [Fact]

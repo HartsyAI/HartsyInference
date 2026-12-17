@@ -81,6 +81,7 @@ public static class LoraRoleSuffix
     public static bool IsUnrecognizedAdapterKey(string key) =>
         !TryStrip(key, out _, out _)
         && !key.StartsWith(Mappers.LongCatLoraMapper.KeyPrefix, StringComparison.Ordinal)
+        && !Mappers.Yue2LoraMapper.IsDistinctive(key)
         && (key.Contains(".lora_", StringComparison.Ordinal)
             || key.Contains(".hada_", StringComparison.Ordinal)
             || key.Contains(".lokr_", StringComparison.Ordinal));

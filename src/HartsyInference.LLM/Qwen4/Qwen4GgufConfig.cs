@@ -2,13 +2,11 @@ using HartsyInference.ModelAssets.Gguf;
 
 namespace HartsyInference.LLM.Qwen4;
 
-/// <summary>Reads the <see cref="Qwen4Config"/> a <c>qwen4exp</c> GGUF declares in its metadata, for a load that has no <c>config.json</c>.</summary>
+/// <summary>Reads the <see cref="Qwen4Config"/> a <c>qwen4exp</c> or <c>clef2</c> GGUF (<see cref="Qwen4GgufArchitecture"/>) declares in its metadata, for a load that has no <c>config.json</c>.</summary>
 internal static class Qwen4GgufConfig
 {
-    private const string Arch = "qwen4exp";
-
     /// <summary>The context length the GGUF declares (<c>context_length</c>), or <see cref="int.MaxValue"/> when it declares none.</summary>
-    public static int ContextLength(GgufMetadata m) => (int)Math.Min(int.MaxValue, m.GetUInt32($"{Arch}.context_length", uint.MaxValue));
+    public static int ContextLength(GgufMetadata m) => (int)Math.Min(int.MaxValue, m.GetUInt32($"{Qwen4GgufArchitecture.Of(m)}.context_length", uint.MaxValue));
 
     /// <param name="m">The file's metadata.</param>
     /// <param name="vocabSize">The vocabulary size, the row count of the token embedding.</param>
@@ -18,13 +16,13 @@ internal static class Qwen4GgufConfig
     {
         // Per-layer arrays carry the draft blocks too; the trunk reads its own layers only.
         int trunk = Qwen4MtpLayout.TrunkLayers(m);
-        bool[] linearAll = m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers");
+        bool[] linearAll = m.GetBoolArray($"{Qwen4GgufArchitecture.Of(m)}.attention.recurrent_layers") ?? throw Missing(m, "attention.recurrent_layers");
         if (linearAll.Length < trunk) throw new InvalidDataException($"The qwen4exp GGUF's attention.recurrent_layers has {linearAll.Length} entries for {trunk} trunk layers.");
         bool[] linear = linearAll[..trunk];
-        int[] compress = [.. (m.GetIntArray($"{Arch}.attention.compress_ratios") ?? []).Take(trunk)];
+        int[] compress = [.. (m.GetIntArray($"{Qwen4GgufArchitecture.Of(m)}.attention.compress_ratios") ?? []).Take(trunk)];
         int valueHeads = (int)Required(m, "ssm.time_step_rank");
         int innerSize = (int)Required(m, "ssm.inner_size");
-        int[] pleLayers = [.. (m.GetIntArray($"{Arch}.ple.layers") ?? []).Where(layer => layer < trunk)];
+        int[] pleLayers = [.. (m.GetIntArray($"{Qwen4GgufArchitecture.Of(m)}.ple.layers") ?? []).Where(layer => layer < trunk)];
         int ngramSize = (int)Required(m, "ple.ngram_size");
         int headsPerNgram = (int)Required(m, "ple.heads_per_ngram");
         return new Qwen4Config
@@ -37,8 +35,8 @@ internal static class Qwen4GgufConfig
             HeadDim = (int)Required(m, "attention.key_length"),
             RotaryDim = (int)Required(m, "rope.dimension_count"),
             RopeTheta = Required(m, "rope.freq_base"),
-            MropeSection = MropeSectionOf(m.GetIntArray($"{Arch}.rope.dimension_sections"), (int)Required(m, "rope.dimension_count") / 2),
-            RmsNormEps = m.GetFloat32($"{Arch}.attention.layer_norm_rms_epsilon", 1e-6f),
+            MropeSection = MropeSectionOf(m.GetIntArray($"{Qwen4GgufArchitecture.Of(m)}.rope.dimension_sections"), (int)Required(m, "rope.dimension_count") / 2),
+            RmsNormEps = m.GetFloat32($"{Qwen4GgufArchitecture.Of(m)}.attention.layer_norm_rms_epsilon", 1e-6f),
             LinearLayers = linear,
             LinearConvKernel = (int)Required(m, "ssm.conv_kernel"),
             LinearKeyHeadDim = (int)Required(m, "ssm.state_size"),
@@ -84,8 +82,8 @@ internal static class Qwen4GgufConfig
     internal static int CompressRatio(GgufMetadata m)
     {
         int trunk = Qwen4MtpLayout.TrunkLayers(m);
-        bool[] linear = (m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers")).Take(trunk).ToArray();
-        return CompressRatio([.. (m.GetIntArray($"{Arch}.attention.compress_ratios") ?? []).Take(trunk)], linear);
+        bool[] linear = (m.GetBoolArray($"{Qwen4GgufArchitecture.Of(m)}.attention.recurrent_layers") ?? throw Missing(m, "attention.recurrent_layers")).Take(trunk).ToArray();
+        return CompressRatio([.. (m.GetIntArray($"{Qwen4GgufArchitecture.Of(m)}.attention.compress_ratios") ?? []).Take(trunk)], linear);
     }
 
     /// <summary>The indexer's pooling group size. The GGUF stores one ratio per layer (0 on the linear-attention layers, the group size on the
@@ -118,9 +116,9 @@ internal static class Qwen4GgufConfig
 
     private static double Required(GgufMetadata m, string key)
     {
-        if (!m.TryGetValue($"{Arch}.{key}", out object? value) || value is null) throw Missing(key);
+        if (!m.TryGetValue($"{Qwen4GgufArchitecture.Of(m)}.{key}", out object? value) || value is null) throw Missing(m, key);
         return System.Convert.ToDouble(value);
     }
 
-    private static InvalidDataException Missing(string key) => new($"The qwen4exp GGUF has no '{Arch}.{key}'.");
+    private static InvalidDataException Missing(GgufMetadata m, string key) => new($"The {Qwen4GgufArchitecture.Of(m)} GGUF has no '{Qwen4GgufArchitecture.Of(m)}.{key}'.");
 }

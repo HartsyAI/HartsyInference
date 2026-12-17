@@ -488,13 +488,7 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         {
             parameters.Put("no-model-enhancements", "true");
         }
-        if (settings.Loras is { Length: > 0 })
-        {
-            parameters.Put("loras", string.Join('\n', settings.Loras));
-            parameters.Put("lora-weights", string.Join('\n',
-                settings.Loras.Select((_, i) => (settings.LoraWeights is not null && i < settings.LoraWeights.Length
-                    ? settings.LoraWeights[i] : 1.0).ToString(CultureInfo.InvariantCulture))));
-        }
+        parameters.PutLoras(settings.Loras, settings.LoraWeights);
         parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
 
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Image);

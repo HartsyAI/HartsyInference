@@ -31,6 +31,25 @@ public sealed unsafe class ClefJointHead : IDisposable
     /// <summary>Loads the state dict of <c>JointSchemaHead</c> (<c>joint_head.safetensors</c>), converted to F32.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
+        Dictionary<string, Tensor> f32 = ToF32(weights);
+        _w = f32;
+        _priorScale = MathF.Exp(MathF.Min(Scalar("prior_logit_scale"), MathF.Log(100f)));
+        _jointScale = MathF.Exp(MathF.Min(Scalar("joint_logit_scale"), MathF.Log(100f)));
+        _gate = 1f / (1f + MathF.Exp(-Scalar("residual_gate")));
+    }
+
+    /// <summary>As <see cref="LoadWeights(IReadOnlyDictionary{string, Tensor})"/> for a head whose three scalars are stored already turned into the factors the pass uses
+    /// (a GGUF stores <c>exp(prior_logit_scale)</c>, <c>exp(joint_logit_scale)</c> and <c>sigmoid(residual_gate)</c>), so <paramref name="weights"/> has no scalar tensors.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, float priorScale, float jointScale, float gate)
+    {
+        _w = ToF32(weights);
+        _priorScale = priorScale;
+        _jointScale = jointScale;
+        _gate = gate;
+    }
+
+    private Dictionary<string, Tensor> ToF32(IReadOnlyDictionary<string, Tensor> weights)
+    {
         Dictionary<string, Tensor> f32 = new(StringComparer.Ordinal);
         foreach (KeyValuePair<string, Tensor> kv in weights)
         {
@@ -43,10 +62,7 @@ public sealed unsafe class ClefJointHead : IDisposable
             _owned.Add(converted);
             f32[kv.Key] = converted;
         }
-        _w = f32;
-        _priorScale = MathF.Exp(MathF.Min(Scalar("prior_logit_scale"), MathF.Log(100f)));
-        _jointScale = MathF.Exp(MathF.Min(Scalar("joint_logit_scale"), MathF.Log(100f)));
-        _gate = 1f / (1f + MathF.Exp(-Scalar("residual_gate")));
+        return f32;
     }
 
     /// <summary>Returns one logit per option for each question, in question order.</summary>

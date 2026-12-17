@@ -8040,6 +8040,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
             return;
         }
+        if (srcDtype.IsQuantized && dstDtype == DType.BF16 && _kernels!.TryLaunchGgufDequantToBf16(srcDtype, output, input, count, _stream.Handle))
+        {
+            // Dequantize and round to BF16 in one pass (the F16 rounding in between is kept, so the bytes equal the two-kernel route below).
+            return;
+        }
         if (srcDtype.IsQuantized && dstDtype == DType.BF16 && _kernels!.HasCastF16ToBf16InPlace)
         {
             // Dequantize to F16 straight into the destination (same byte size as BF16), then convert in place: no staging buffers.
@@ -10066,15 +10071,30 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <inheritdoc/>
-    /// <remarks>An fp8 weight's input scale is a separate device allocation keyed by the weight, so freeing the
-    /// weight without it strands the scale for the life of the backend.</remarks>
+    /// <remarks>An fp8 weight's input scale and a resident int8 weight's row scales are separate device allocations keyed by the weight, so freeing the
+    /// weight without them strands them for the life of the backend, and the key keeps the freed tensor reachable.</remarks>
     protected override void FreeExpandedWeights(IReadOnlyList<Tensor> weights)
     {
         GpuTransferHelper.FreeWeights(weights);
         foreach (Tensor weight in weights)
         {
             FreeFp8InputScale(weight);
+            FreeInt8RowScale(weight);
         }
+    }
+
+    /// <summary>Frees the device row scales of one resident int8 weight, if it has any (the stream was drained by the weight free before this).</summary>
+    private void FreeInt8RowScale(Tensor weight)
+    {
+        ulong pointer;
+        lock (_int8RowScaleLock)
+        {
+            if (!_int8RowScaleDevice.Remove(weight, out pointer))
+            {
+                return;
+            }
+        }
+        GpuTransferHelper.FreeDevice(pointer);
     }
 
     /// <inheritdoc/>

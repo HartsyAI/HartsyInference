@@ -5,6 +5,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -21,11 +22,14 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
     private readonly ClefRecordEncoder _encoder;
     private readonly int _maxLength;
     private readonly IReadOnlyList<SafeTensorsLoader> _loaders;
+    private readonly IReadOnlyList<IDisposable> _before, _after;
     private int _disposed;
 
     private ClefDecisionPipeline(IDecisionBackbone backbone, ClefJointHead head, ClefRecordEncoder encoder, int maxLength,
-        IReadOnlyList<SafeTensorsLoader> loaders)
+        IReadOnlyList<SafeTensorsLoader> loaders, IReadOnlyList<IDisposable>? before = null, IReadOnlyList<IDisposable>? after = null)
     {
+        _before = before ?? [];
+        _after = after ?? [];
         _backbone = backbone;
         _head = head;
         _encoder = encoder;
@@ -94,8 +98,8 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
     /// <summary>Opens a Clef or Clef-2 release directory on <paramref name="backend"/>: a directory whose <c>config.json</c> is <c>qwen4_moe</c>
     /// is Clef-2 (<see cref="Qwen4DecisionBackbone"/>, tokenizer from <c>tiktoken.model</c>, the trunk's matrices kept as mapped safetensors
     /// views), any other is opened as <see cref="Open(string)"/>. Releases are checked against the head before the first decision:
-    /// the head's hidden size must be the trunk's. On CUDA, attach a MoeExpertOffload to the Qwen4 trunk unless the checkpoint
-    /// fits the device (not yet wired here).</summary>
+    /// the head's hidden size must be the trunk's. A Clef-2 directory runs on the CPU backend only; on CUDA use the release's GGUF (<see cref="OpenGguf"/>),
+    /// whose trunk takes the expert offload.</summary>
     /// <exception cref="HartsyInferenceException">The directory is not a release of either kind.</exception>
     public static ClefDecisionPipeline Open(string directory, IBackend backend)
     {
@@ -121,7 +125,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         // The 35B trunk's experts do not fit a card; until the decision pipeline attaches MoeExpertOffload, a device backend would upload experts until it is full and never free them.
         if (backend.Device != DeviceKind.Cpu)
         {
-            throw new NotSupportedException($"Clef-2 runs on the CPU backend only for now: its 35B trunk has no expert offload on {backend.Device} yet, so a decision would fill the card.");
+            throw new NotSupportedException($"Clef-2 runs on the CPU backend only for now: its 35B trunk has no expert offload on {backend.Device} yet, so a decision would fill the card. The release's GGUF opens on CUDA with the expert offload (OpenGguf).");
         }
         string head = Path.Combine(directory, "joint_head.safetensors");
         string tokenizerPath = Path.Combine(directory, "tiktoken.model");
@@ -148,6 +152,89 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
                 l.Dispose();
             }
             throw;
+        }
+    }
+
+    /// <summary>Opens a <c>clef2</c> GGUF: the Qwen4 trunk and its tokenizer from the file as <see cref="Qwen4GgufTokenizer"/> reads them, and the joint head from the file's
+    /// <c>dec.*</c> and <c>decision.*</c> tensors (<see cref="ClefGgufHead"/>). The trunk loads with <paramref name="options"/> on <paramref name="backend"/>; on a CUDA device
+    /// the caller attaches the expert offload in <paramref name="prepare"/>, after the load and before the first forward, and returns what must be released before the trunk
+    /// (the offload), or null. The pipeline owns the trunk, the head and what <paramref name="prepare"/> returned, and keeps the file mapped until <see cref="Dispose"/>.</summary>
+    /// <exception cref="HartsyInferenceException">The file is not a <c>clef2</c> GGUF with a Clef decision head.</exception>
+    public static ClefDecisionPipeline OpenGguf(string path, IBackend backend, Qwen4LoadOptions? options = null, Func<Qwen4Model, IDisposable?>? prepare = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(backend);
+        CheckGguf(path, backend);
+        GgufMetadata metadata;
+        ClefGgufHead head;
+        using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
+        {
+            metadata = probe.Metadata;
+            if (!string.Equals(metadata.GetString("general.architecture"), Qwen4GgufArchitecture.Clef2, StringComparison.Ordinal) || !ClefGgufHead.IsPresent(metadata))
+            {
+                throw new HartsyInferenceException($"'{path}' is not a clef2 GGUF with a Clef decision head (general.architecture '{metadata.GetString("general.architecture") ?? "none"}').");
+            }
+            head = ClefGgufHead.Read(metadata, probe.Weights);
+        }
+        Qwen4Model? model = null;
+        IDisposable? offload = null;
+        try
+        {
+            GgufTokenizer tokenizer = Qwen4GgufTokenizer.Load(metadata);
+            model = Qwen4GgufTrunk.Load(path, backend, options ?? new Qwen4LoadOptions());
+            offload = prepare?.Invoke(model);
+            DecisionBackbone backbone = ClefBackbones.ForQwen4(model);
+            model = null;
+            // From here Assemble owns the offload and the trunk (released in that order on a failure); the head stays this method's to release.
+            IDisposable? attached = offload;
+            offload = null;
+            try
+            {
+                return Assemble(backbone, head.Weights, head.Config, tokenizer, ClefRecordEncoder.DefaultMaxLength, [], normalizeNfc: false,
+                    refuseControlLiterals: true, ggufHead: head, before: attached is null ? null : [attached]);
+            }
+            catch
+            {
+                head.Dispose();
+                throw;
+            }
+        }
+        catch
+        {
+            offload?.Dispose();
+            model?.Dispose();
+            head.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Refuses, from the file's header and before anything is read, a GGUF that <see cref="OpenGguf"/> cannot run on <paramref name="backend"/>: one that is not a
+    /// <c>clef2</c> file with a Clef decision head, and, on the CPU, one that stores a trunk matrix packed (the CPU engine multiplies F32 matrices only, so such a file runs on
+    /// CUDA).</summary>
+    /// <exception cref="HartsyInferenceException">The file cannot be opened on <paramref name="backend"/>; the message says why.</exception>
+    public static void CheckGguf(string path, IBackend backend)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(backend);
+        using GgufLoader header = new();
+        header.Load(path);
+        string? architecture = header.Metadata.GetString("general.architecture");
+        if (!string.Equals(architecture, Qwen4GgufArchitecture.Clef2, StringComparison.Ordinal) || !ClefGgufHead.IsPresent(header.Metadata))
+        {
+            throw new HartsyInferenceException($"'{path}' is not a clef2 GGUF with a Clef decision head (general.architecture '{architecture ?? "none"}').");
+        }
+        if (backend.Device != DeviceKind.Cpu)
+        {
+            return;
+        }
+        foreach (GgufTensorDescriptor tensor in header.Descriptors.Values)
+        {
+            bool trunkMatrix = tensor.Name.StartsWith("blk.", StringComparison.Ordinal) || tensor.Name == "output.weight";
+            if (trunkMatrix && tensor.DType.IsQuantized)
+            {
+                throw new HartsyInferenceException($"'{path}' stores '{tensor.Name}' as {tensor.DType}. The CPU backend multiplies F32 matrices only, so a packed clef2 file runs on CUDA; "
+                    + "on the CPU use the release directory.");
+            }
         }
     }
 
@@ -229,8 +316,17 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         {
             return;
         }
+        // What runs on the trunk (an expert offload) goes first, the trunk and the head next, then what they read (the head's host tensors).
+        foreach (IDisposable owner in _before)
+        {
+            owner.Dispose();
+        }
         _backbone.Dispose();
         _head.Dispose();
+        foreach (IDisposable owner in _after)
+        {
+            owner.Dispose();
+        }
         foreach (SafeTensorsLoader loader in _loaders)
         {
             loader.Dispose();
@@ -253,7 +349,8 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
 
     /// <summary>Joins a trunk and the head; on a failure the trunk is disposed, so a caller hands over its ownership either way.</summary>
     private static ClefDecisionPipeline Assemble(IDecisionBackbone trunk, IReadOnlyDictionary<string, Tensor> head, ClefJointHeadConfig headConfig,
-        GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders, bool normalizeNfc = true, bool refuseControlLiterals = true)
+        GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders, bool normalizeNfc = true, bool refuseControlLiterals = true,
+        ClefGgufHead? ggufHead = null, IReadOnlyList<IDisposable>? before = null)
     {
         ClefJointHead? jointHead = null;
         try
@@ -263,11 +360,24 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
                 throw new HartsyInferenceException($"The joint head reads hidden rows {headConfig.HiddenSize} wide; the trunk's are {trunk.HiddenSize} wide.");
             }
             jointHead = new ClefJointHead(headConfig);
-            jointHead.LoadWeights(head);
-            return new ClefDecisionPipeline(trunk, jointHead, new ClefRecordEncoder(tokenizer, normalizeNfc, refuseControlLiterals), maxLength, loaders);
+            if (ggufHead is null)
+            {
+                jointHead.LoadWeights(head);
+            }
+            else
+            {
+                jointHead.LoadWeights(head, ggufHead.PriorScale, ggufHead.JointScale, ggufHead.Gate);
+            }
+            return new ClefDecisionPipeline(trunk, jointHead, new ClefRecordEncoder(tokenizer, normalizeNfc, refuseControlLiterals), maxLength, loaders,
+                before, ggufHead is null ? null : [ggufHead]);
         }
         catch
         {
+            // What runs on the trunk (an expert offload) goes before the trunk it is attached to.
+            foreach (IDisposable owner in before ?? [])
+            {
+                owner.Dispose();
+            }
             jointHead?.Dispose();
             trunk.Dispose();
             throw;

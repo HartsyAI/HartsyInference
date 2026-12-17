@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Audio;
@@ -24,16 +25,15 @@ internal sealed record MusicLoadContext
     /// <summary>True when a layer-split placement is available to loaders.</summary>
     internal bool IsSharded => ShardStages is { Count: >= 2 };
 
-    /// <summary>Runner-cache key suffix so a quant/placement change never reuses a stale runner. Empty for the single-device Q4_K default, keeping existing cache keys byte-identical.</summary>
+    /// <summary>Runner-cache key suffix so a quant/placement/LoRA change never reuses a stale runner. Empty for the single-device Q4_K default with no LoRA that changes anything, keeping existing cache keys byte-identical. The LoRAs are described as the image keys describe them, so a strength of zero shares the base model's runner.</summary>
     internal string CacheSuffix()
     {
-        if (!IsSharded && LmQuant == AudioLmQuant.Q4K && Loras is null or { Entries.Count: 0 })
+        string loras = RecipeCacheKey.DescribeLoras(Loras);
+        if (!IsSharded && LmQuant == AudioLmQuant.Q4K && loras.Length == 0)
         {
             return "";
         }
-        string loras = Loras is null or { Entries.Count: 0 } ? ""
-            : "|lora=" + string.Join("+", Loras.Entries.Select(entry => $"{entry.Model}@{entry.Weight}"));
         string shard = IsSharded ? string.Join("+", ShardStages!.Select(s => s.Selector)) : "";
-        return $"|lmq={LmQuant}|shard={shard}{loras}";
+        return $"|lmq={LmQuant}|shard={shard}{(loras.Length == 0 ? "" : "|" + loras)}";
     }
 }

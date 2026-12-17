@@ -145,6 +145,16 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         [Description("Sample format of the WAV: pcm16 (default), pcm24 or float32.")]
         public string WavFormat { get; init; } = "";
 
+        /// <summary>LoRAs merged into the model; only the families that read them accept any.</summary>
+        [CommandOption("--lora")]
+        [Description("LoRA to merge, by name or path; repeat for more. YuE2 (native or ComfyUI file) and MiniMax Music 3 only. An int8 build keeps its weights and carries the LoRA beside them.")]
+        public string[]? Loras { get; init; }
+
+        /// <summary>Per-LoRA strengths, positionally matched to --lora; missing entries default to 1.0.</summary>
+        [CommandOption("--lora-weight")]
+        [Description("Strength for the same-position --lora (default 1.0). 0 loads the plain model.")]
+        public double[]? LoraWeights { get; init; }
+
         /// <summary>Suppress progress output.</summary>
         [CommandOption("-q|--quiet")]
         [Description("Suppress progress output.")]
@@ -187,6 +197,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         PutIfSet(parameters, "min-tokens", settings.MinTokens);
         parameters.Put("score-only", settings.ScoreOnly ? "true" : "false");
         parameters.Put("wav-format", settings.WavFormat);
+        parameters.PutLoras(settings.Loras, settings.LoraWeights);
 
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
