@@ -34,7 +34,7 @@ public sealed class ConvPixelHeadChunkSizeTests
             long exact = head.WorkspaceBytes(GridHeight, GridWidth, frames);
             Assert.Equal(frames, head.ChunkFramesFor(GridHeight, GridWidth, Frames, exact));
             if (frames > 1) Assert.Equal(frames - 1, head.ChunkFramesFor(GridHeight, GridWidth, Frames, exact - 1));
-            else Assert.Throws<OutOfMemoryException>(() => head.ChunkFramesFor(GridHeight, GridWidth, Frames, exact - 1));
+            else Assert.Throws<OutOfMemoryException>(() => head.ChunkFramesFor(GridHeight, GridWidth, Frames, exact - 1, refuseBelowOneFrame: true));
         }
         Assert.Equal(0, head.ChunkFramesFor(GridHeight, GridWidth, Frames, head.WorkspaceBytes(GridHeight, GridWidth, Frames)));
     }
@@ -53,7 +53,7 @@ public sealed class ConvPixelHeadChunkSizeTests
     {
         using ConvPixelHead head = Head();
 
-        Assert.Throws<OutOfMemoryException>(() => head.ChunkFramesFor(GridHeight, GridWidth, 1, 0));
+        Assert.Throws<OutOfMemoryException>(() => head.ChunkFramesFor(GridHeight, GridWidth, 1, 0, refuseBelowOneFrame: true));
     }
 
     /// <summary>The 14B 960p head at its real widths: 5120 channels into the first up block, then 4096, 1024, 256, 64, 64, on a 960x1664
@@ -66,7 +66,7 @@ public sealed class ConvPixelHeadChunkSizeTests
         long oneFrame = ConvPixelHead.WorkspaceBytes(blocks, 30, 52, 1);
         Assert.InRange(oneFrame / (double)(1L << 30), 5.0, 5.2);
 
-        Assert.Throws<OutOfMemoryException>(() => ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame - 1));
+        Assert.Throws<OutOfMemoryException>(() => ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame - 1, refuseBelowOneFrame: true));
         Assert.Equal(1, ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame));
     }
 
@@ -88,7 +88,7 @@ public sealed class ConvPixelHeadChunkSizeTests
         IReadOnlyList<(int Mid, int Out)> blocks = [(5120, 1024), (1024, 256), (256, 64), (64, 64)];
         long oneFrame = ConvPixelHead.WorkspaceBytes(blocks, 30, 52, 1);
 
-        Assert.Throws<OutOfMemoryException>(() => ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame - 1));
+        Assert.Throws<OutOfMemoryException>(() => ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame - 1, refuseBelowOneFrame: true));
     }
 
     [Theory]

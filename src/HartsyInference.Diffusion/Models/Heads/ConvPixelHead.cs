@@ -134,10 +134,10 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     /// <summary>The largest <see cref="FramesPerChunk"/> whose <see cref="WorkspaceBytes"/> is inside <paramref name="budgetBytes"/>; 0 when the
     /// whole clip of <paramref name="frames"/> frames fits at once.</summary>
     /// <param name="refuseBelowOneFrame">True for a streamed run: when not even one frame fits <paramref name="budgetBytes"/>, the head refuses
-    /// rather than run over the budget. False for a preloaded run (Vulkan, or a policy that forbids streaming): the head renders one frame,
-    /// as it always did.</param>
+    /// rather than run over the budget. False, the default, for a preloaded run (Vulkan, or a policy that forbids streaming): the head renders
+    /// one frame, as main did.</param>
     /// <exception cref="OutOfMemoryException">Not even one frame fits, and <paramref name="refuseBelowOneFrame"/> is true.</exception>
-    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes, bool refuseBelowOneFrame = true) =>
+    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes, bool refuseBelowOneFrame = false) =>
         ChunkFramesFor(BlockWidths(), gridHeight, gridWidth, frames, budgetBytes, refuseBelowOneFrame);
 
     /// <summary>The workspace of a head whose up blocks have the given widths, as <see cref="WorkspaceBytes(int, int, int)"/>.</summary>
@@ -157,7 +157,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 
     /// <summary><see cref="ChunkFramesFor(int, int, int, long)"/> for a head of the given widths.</summary>
     internal static int ChunkFramesFor(IReadOnlyList<(int Mid, int Out)> blocks, int gridHeight, int gridWidth, int frames, long budgetBytes,
-        bool refuseBelowOneFrame = true)
+        bool refuseBelowOneFrame = false)
     {
         long history = WorkspaceBytes(blocks, gridHeight, gridWidth, 0), one = WorkspaceBytes(blocks, gridHeight, gridWidth, 1);
         if (one > budgetBytes)
