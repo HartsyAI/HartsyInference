@@ -23,6 +23,9 @@ public sealed class NativeMusicCompleteEvent
     /// <summary>Notes about the run: model, seed, channels, truncation and ignored inputs.</summary>
     public IReadOnlyDictionary<string, string>? Meta { get; init; }
 
+    /// <summary>What each stage made, as a stage bundle (base64 in JSON); null unless the request set <c>SaveStages</c>. Send it back as <c>ResumeFrom</c> to continue the song. A 900 s song is about 5.8 MB of it, 7.8 MB as base64.</summary>
+    public byte[]? StageBundle { get; init; }
+
     /// <summary>Persisted file path, or null when saving was disabled or failed.</summary>
     public string? SavedPath { get; init; }
 }

@@ -44,6 +44,12 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
     [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"la","duration":901}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"la","loras":{"entries":[{"model":"x","weight":1}]}}""", HttpStatusCode.NotImplemented)]
     [InlineData("/v1/native/music", "yue2", """{"prompt":"la","temperature":-1}""", HttpStatusCode.BadRequest)]
+    [InlineData("/v1/native/music", "yue2", """{"prompt":"","resumeFrom":"AQIDBAUGBwgJCg=="}""", HttpStatusCode.BadRequest)]
+    [InlineData("/v1/native/music", "yue2", """{"prompt":"la","decoder":"sharp"}""", HttpStatusCode.BadRequest)]
+    [InlineData("/v1/native/music", "yue2", """{"prompt":"la","resumeStage":"mix"}""", HttpStatusCode.BadRequest)]
+    [InlineData("/v1/native/music", "musicgen", """{"prompt":"la","saveStages":true}""", HttpStatusCode.NotImplemented)]
+    [InlineData("/v1/native/music", "musicgen", """{"prompt":"la","decoder":"legacy"}""", HttpStatusCode.NotImplemented)]
+    [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"","resumeFrom":"AQIDBAUGBwgJCg=="}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music", "yue2", """{"prompt":"la","duration":901}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music", "yue2", """{"prompt":"la","loras":{"entries":[{"model":"x","weight":1}]}}""", HttpStatusCode.NotImplemented)]
     public async Task TheAnswerIsMadeBeforeTheModelLoads(string route, string model, string request, HttpStatusCode status)

@@ -40,6 +40,10 @@ internal static class MusicArtifact
         {
             companions.Add(("abc", new UTF8Encoding(false).GetBytes(score)));
         }
+        if (result.StageBundle is { } bundle)
+        {
+            companions.Add(("stages.safetensors", bundle));
+        }
         GeneratedArtifact artifact = new()
         {
             Kind = ArtifactKind.Audio,
@@ -84,6 +88,18 @@ internal static class MusicArtifact
         if (notes.GetValueOrDefault("instrumentalLyricsDropped") == "true")
         {
             artifact.Meta["lyrics dropped"] = "the sung words of an instrumental song were not sent";
+        }
+        if (notes.GetValueOrDefault("resumedFrom") is { Length: > 0 } resumed)
+        {
+            artifact.Meta["resumed from"] = resumed;
+        }
+        if (notes.GetValueOrDefault("resumeChanges") is { Length: > 0 } changes)
+        {
+            artifact.Meta["resume changes"] = changes;
+        }
+        if (notes.GetValueOrDefault("resumeWarnings") is { Length: > 0 } warnings)
+        {
+            artifact.Meta["resume warnings"] = warnings;
         }
         if (notes.GetValueOrDefault("ignoredInputs") is { Length: > 0 } ignored)
         {

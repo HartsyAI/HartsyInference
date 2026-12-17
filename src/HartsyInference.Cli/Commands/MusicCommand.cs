@@ -46,8 +46,8 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>RNG seed; &lt; 0 uses 0.</summary>
         [CommandOption("--seed")]
-        [Description("RNG seed.")]
-        public int Seed { get; init; } = -1;
+        [Description("RNG seed (default 0; with --from-stages, the bundle's own seed).")]
+        public int? Seed { get; init; }
 
         /// <summary>Directory to save the WAV to.</summary>
         [CommandOption("-o|--output")]
@@ -158,6 +158,39 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
             + "ACE-Step, ACE Music V1 Flash and MiniMax Music 3 send the lyrics [[Instrumental]]; other models refuse it.")]
         public bool Instrumental { get; init; }
 
+        /// <summary>Save what each stage produced beside the song.</summary>
+        [CommandOption("--save-stages [FILE]")]
+        [Description("YuE2: also save what each stage made (the score and its token ids, the semantic tokens, the latents) as one file, to FILE or beside the WAV as .stages.safetensors. "
+            + "Continue from it later with --from-stages. It holds the request as it ran, the checkpoint's file name and size, and no folders.")]
+        public FlagValue<string> SaveStages { get; init; } = new();
+
+        /// <summary>A saved bundle to continue from.</summary>
+        [CommandOption("--from-stages")]
+        [Description("YuE2: continue the song in a stage bundle saved with --save-stages, instead of starting over. Starts at the stage after the last one the bundle holds (see --stage). "
+            + "What you leave out is taken from the bundle, including its seed; what you give is applied where the stage reads it and reported where it does not.")]
+        public string? FromStages { get; init; }
+
+        /// <summary>The stage a resume starts at.</summary>
+        [CommandOption("--stage")]
+        [Description("YuE2 with --from-stages: the stage to run again from: semantic (everything after the score), acoustic (new noise or steps) or decode (another decoder or WAV format).")]
+        public string? Stage { get; init; }
+
+        /// <summary>The VAE decoder.</summary>
+        [CommandOption("--vae")]
+        [Description("YuE2: the decoder that turns latents into audio: standard (the checkpoint's own, the default), legacy (YuE2-Vae-legacy, fetched on first use, CC BY-NC 4.0), or the path of a decoder file with the same tensors.")]
+        public string? Vae { get; init; }
+
+        /// <summary>A file of songs to make with one loaded model.</summary>
+        [CommandOption("--batch")]
+        [Description("A JSON Lines file: one song per line, the request's own field names (prompt, genre, seed, duration, ...) plus optional id and output. The other options are the defaults of every line. "
+            + "Every line is checked first, one model is loaded for all of them, a failing song does not stop the rest, and results.jsonl in the output folder says what each did.")]
+        public string? Batch { get; init; }
+
+        /// <summary>Skip songs a previous batch finished.</summary>
+        [CommandOption("--skip-done")]
+        [Description("With --batch: skip a song whose id results.jsonl already lists as done and whose WAV is still there. Without it every line runs again.")]
+        public bool SkipDone { get; init; }
+
         /// <summary>Sample format of the saved WAV.</summary>
         [CommandOption("--wav-format")]
         [Description("Sample format of the WAV: pcm16 (default), pcm24 or float32.")]
@@ -174,7 +207,9 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
     {
         int exitCode = 0;
         // An instrumental song needs no lyrics, and its style has a default of its own.
-        if (!settings.Instrumental && !CommandRunner.RequireNonEmpty(settings.Prompt, "A prompt is required.", out exitCode))
+        // A batch carries its prompts in the file, and a resume takes the one in its bundle.
+        bool needsPrompt = !settings.Instrumental && settings.Batch is null && settings.FromStages is null;
+        if (needsPrompt && !CommandRunner.RequireNonEmpty(settings.Prompt, "A prompt is required.", out exitCode))
             return exitCode;
 
         // --model-path is an override for a local checkpoint (or a user-placed ACE-Step/YuE folder); it is NOT
@@ -182,7 +217,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         // self-downloads through the engine's audio cache, same as the speech/transcribe commands.
         ParamState parameters = new ParamState(Modality.Music) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         PutIfSet(parameters, "duration", settings.Duration);
-        parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
+        PutIfSet(parameters, "seed", settings.Seed);
         parameters.Put("genre", settings.Genre);
         PutIfSet(parameters, "steps", settings.Steps);
         PutIfSet(parameters, "cfg-scale", settings.CfgScale);
@@ -210,12 +245,24 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         parameters.Put("keep-harmony", settings.KeepHarmony ? "true" : "false");
         parameters.Put("instrumental", settings.Instrumental ? "true" : "false");
         parameters.Put("wav-format", settings.WavFormat);
+        if (settings.SaveStages.IsSet)
+        {
+            parameters.Put("save-stages", "true");
+            parameters.Put("save-stages-file", settings.SaveStages.Value ?? "");
+        }
+        parameters.Put("from-stages", settings.FromStages ?? "");
+        parameters.Put("stage", settings.Stage ?? "");
+        parameters.Put("vae", settings.Vae ?? "");
 
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
 
         (int? gpu, EngineOptions? engineOptions) = PlacementCli.Build(settings, settings.Backend,
             HartsyInference.Engine.Modality.Music, PlacementCli.TryModelBytes(settings.Model));
+        if (settings.Batch is not null)
+        {
+            return MusicBatch.Run(settings.Batch.Trim().Trim('"'), settings, parameters, spec, label, gpu, engineOptions);
+        }
         return CommandRunner.Run(Modality.Music, spec, settings.Prompt ?? "", parameters, settings.Backend, settings.Quiet,
             settings.Output, label, showResponseRule: false, gpu, engineOptions);
     }
