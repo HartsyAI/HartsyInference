@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 namespace HartsyInference.Audio.Tests.SpectroStream;
 
 /// <summary>The streaming SpectroStream decoder on the GPU backends against the CPU and upstream, with the tiny codec and
-/// the real one. Skipped without the device or the weights. A Vulkan refusal with NotSupportedException counts as clear.</summary>
+/// the real one. Skipped without the device or the weights; on a device that opens, every test must pass.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class SpectroStreamGpuTests
 {
@@ -30,17 +30,11 @@ public sealed class SpectroStreamGpuTests
     }
 
     [VulkanDeviceFact]
-    public void Vulkan_TinyCodec_MatchesTheCpuOrRefusesClearly()
+    public void Vulkan_TinyCodec_MatchesTheCpuAndStreamsLikeTheWhole()
     {
+        // VulkanDeviceFact skips without a Vulkan device; with one, a refused op is a failure, not a pass.
         using IBackend backend = GpuDevices.OpenVulkan();
-        try
-        {
-            AssertTinyMatchesCpu(backend, "vulkan");
-        }
-        catch (NotSupportedException refusal)
-        {
-            _output.WriteLine($"Vulkan refused: {refusal.Message}");
-        }
+        AssertTinyMatchesCpu(backend, "vulkan");
     }
 
     [CudaPresentFileFact(SpectroStreamFixtures.DecoderProbe)]
