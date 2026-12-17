@@ -8,3 +8,9 @@ google/magenta-realtime-3 @ d432ee581d834114ee99e1b11cca1b1d91f5b61b. The weight
 Creative Commons Attribution 4.0 International (https://creativecommons.org/licenses/by/4.0/legalcode).
 Copyright 2026 Google LLC. The generating script is tools/magenta/dump_musiccoca_text.py.
 No weights are stored here; the engine reads them from the user's own copy of the checkpoint.
+
+depthformer_tiny.safetensors, depthformer_tiny_reference.safetensors and depthformer_tiny.json are a tiny
+depthformer built with the same upstream code (Apache License 2.0) from random weights, not from the released
+model, and its teacher-forced float32 run; tools/magenta/dump_depthformer_tiny.py makes them.
+depthformer_header.json lists the names and shapes of the depthformer tensors of checkpoints/mrt3_base.safetensors
+of google/magenta-realtime-3 @ d432ee581d834114ee99e1b11cca1b1d91f5b61b; it holds no values.
