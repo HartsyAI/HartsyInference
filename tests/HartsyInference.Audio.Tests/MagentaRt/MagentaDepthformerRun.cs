@@ -13,9 +13,10 @@ internal static class MagentaDepthformerRun
     /// <param name="TemporalOutput">Temporal decoder output against upstream.</param>
     /// <param name="Logits">Capped full logits of every depth step against upstream's, capped.</param>
     /// <param name="Window">Each codebook's windowed logits against the same codebook's slice of the full logits.</param>
-    /// <param name="Values">Every value compared, per stage, for the run's own record: input, output and logits.</param>
+    /// <param name="Values">Every value compared, per stage, for the run's own record: output, full logits, and each
+    /// codebook's windowed logits (the ones the sampler reads), <c>CodebookSize</c> per depth step.</param>
     internal readonly record struct Differences(float TemporalInput, float TemporalOutput, float Logits, float Window,
-        (float[] TemporalOutput, float[] Logits) Values);
+        (float[] TemporalOutput, float[] Logits, float[] WindowLogits) Values);
 
     public static Differences Run(IBackend backend, MagentaTinyDepthformer tiny, bool widen) =>
         Run(backend, tiny, tiny.Model(widen));
@@ -31,6 +32,7 @@ internal static class MagentaDepthformerRun
         int width = c.Temporal.Width, vocab = c.OutputVocab;
         float[] outputs = new float[tiny.Steps * width];
         float[] logits = new float[tiny.Steps * c.Codebooks * vocab];
+        float[] windows = new float[tiny.Steps * c.Codebooks * c.CodebookSize];
         int[] previous = Enumerable.Repeat(c.StartId, c.Codebooks).ToArray();
         for (int t = 0; t < tiny.Steps; t++)
         {
@@ -53,13 +55,14 @@ internal static class MagentaDepthformerRun
                     windowDiff = MathF.Max(windowDiff, MaxDiff(window,
                         full.AsReadOnlySpan<float>().Slice(c.CodebookStart(q), c.CodebookSize), null));
                     full.AsReadOnlySpan<float>().CopyTo(logits.AsSpan(at));
+                    window.AsReadOnlySpan<float>().CopyTo(windows.AsSpan(((t * c.Codebooks) + q) * c.CodebookSize));
                 }
                 if (!ReferenceEquals(depthInput, temporal)) depthInput.Dispose();
                 if (q + 1 < c.Codebooks) depthInput = model.EmbedId(tiny.Forced[(t * c.Codebooks) + q]);
             }
             previous = tiny.Forced.AsSpan(t * c.Codebooks, c.Codebooks).ToArray();
         }
-        return new Differences(inputDiff, outputDiff, logitDiff, windowDiff, (outputs, logits));
+        return new Differences(inputDiff, outputDiff, logitDiff, windowDiff, (outputs, logits, windows));
     }
 
     /// <summary>Largest |a − b|, with <paramref name="cap"/> applied to <paramref name="expected"/> first when given.</summary>
