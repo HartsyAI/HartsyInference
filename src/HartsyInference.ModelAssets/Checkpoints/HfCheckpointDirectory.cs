@@ -16,6 +16,15 @@ public static class HfCheckpointDirectory
     /// <summary>File name of the fast-tokenizer definition.</summary>
     public const string TokenizerFileName = "tokenizer.json";
 
+    /// <summary>The string entries of the <c>architectures</c> array of a <c>config.json</c> text; empty when there is none.</summary>
+    /// <exception cref="JsonException">The text is not JSON.</exception>
+    public static string[] ReadArchitectures(string configJson)
+    {
+        using JsonDocument doc = JsonDocument.Parse(configJson);
+        return doc.RootElement.TryGetProperty("architectures", out JsonElement arch) && arch.ValueKind == JsonValueKind.Array
+            ? [.. arch.EnumerateArray().Where(static a => a.ValueKind == JsonValueKind.String).Select(static a => a.GetString()!)] : [];
+    }
+
     /// <summary>Describes <paramref name="directory"/>, or returns null when it is not such a checkpoint.</summary>
     /// <remarks>Requires a parseable <c>config.json</c> with a <c>model_type</c> and either a shard index or at least one <c>.safetensors</c> file, so a folder that only carries a GGUF plus a stray config is not claimed.</remarks>
     public static HfCheckpointInfo? TryProbe(string? directory)

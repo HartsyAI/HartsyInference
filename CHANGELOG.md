@@ -7,6 +7,10 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 - Cohere Transcribe 2 (`coheretranscribe`, 2B, and `coheretranscribe:nano`, Apache-2.0, 14 languages) transcribes through `hartsy transcribe -m coheretranscribe`, the Transcribe service and the OpenAI-style endpoint; `--timestamps` gives one start and end per word from the model's two alignment heads, `--align-text` times a script or lyrics you already have, and audio over 35 s is cut at the quietest point and joined. On an RTX 3060 28 test clips in 14 languages gave 56 of 56 transcripts and every word time equal to the official code's (word error rate 9.25 %, 0.078 real-time factor, peak card use 6.2 GB), and a 62 s clip through two chunks matched it to the word and the hundredth of a second. The nano is built and matches stage by stage, but its own word times were not compared.
 
+## alpha.486
+
+- ACE Music V1 Flash (`acemusicflash`) writes songs with vocals, or instrumentals, up to ten minutes at 48 kHz stereo: `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`, and the music routes of the API. On an RTX 3060 a 30 s instrumental and one-minute vocal songs took about 1.1 to 1.7 minutes each, loading not counted, with 4.4 GiB of card memory in use at the peak. Every stage matches upstream on the released weights (BF16 and ComfyUI's INT8 file). The ABC score is an option, off by default (`--cot full`). Licence: show the credit "ACE Music" with a link to https://acemusic.ai; a service whose main purpose is making music from its users' prompts needs a separate written licence. Covers, a given score, LoRAs, streaming playback and songs on Vulkan are not supported; cleanup of generated music is parked.
+
 ## alpha.485
 
 - A reply cut off inside a tool call by `max_tokens` now comes back as partial text with a warning (Qwen4 and the shared control-token parser) instead of an empty reply.

@@ -35,9 +35,17 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, Embeddings, Decisions and Signals. Inspect the service interfaces for their request/result contracts.
 
-Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
 Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
+`hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"` writes a whole song with ACE Music V1 Flash, up to
+ten minutes at 48 kHz stereo, on a 12 GB card. A one-minute song took 62 to 76 s on an RTX 3060, and up to 129 s the first time, when the
+file comes from the disk. `--whole-song` renders it in one piece instead of in windows; that is faster and takes more memory as the song
+grows. `--cot full` makes the model write an ABC score first: it is off by default, cost 4 to 34 s more for a 60 s song and is not a
+quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
+model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
+([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
 
 Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
 on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
@@ -274,3 +282,6 @@ Model weights retain their publishers' licenses; consult the checkpoint's licens
 before use or redistribution. The Depth Pro 2 weights (`depthpro2-s/-b/-l/-h`) are research-only under the
 [Apple Machine Learning Research Model License](https://huggingface.co/apple/DepthPro2-S/blob/main/LICENSE): non-commercial,
 personal and revocable, so fetch them yourself with `hartsy pull` and do not host or redistribute them.
+The ACE Music V1 Flash weights (`acemusicflash`) need the credit "[ACE Music](https://acemusic.ai)" in every product that uses them, a
+notice to the licensor above USD 500,000 of yearly revenue, and a separate licence for a service whose main purpose is making music from
+its users' prompts ([licence](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)).
