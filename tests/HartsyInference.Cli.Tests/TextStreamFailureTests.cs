@@ -59,6 +59,20 @@ public sealed class TextStreamFailureTests
     public void ACompletedStop_DoesNotThrow(StopReason stop) => GenerationDispatch.ThrowIfFailed(stop, null);
 
     [Fact]
+    public void AReplyCutInsideAToolCall_IsNamedAfterTheAnswer()
+    {
+        Dictionary<string, string> cut = [];
+        Dictionary<string, string> whole = [];
+
+        GenerationDispatch.AddUsageMeta(cut, new TextUsage(40, 1024) { ToolCallTruncated = true });
+        GenerationDispatch.AddUsageMeta(whole, new TextUsage(40, 12));
+
+        Assert.Equal("true", cut["tool_call_truncated"]);
+        Assert.Equal("1024", cut["completion_tokens"]);
+        Assert.False(whole.ContainsKey("tool_call_truncated"));
+    }
+
+    [Fact]
     public void ALimitTheCallerNeverSetIsLeftToAModelWithItsOwnAndIs256ForOthers()
     {
         ParamState untouched = new(Modality.Text);

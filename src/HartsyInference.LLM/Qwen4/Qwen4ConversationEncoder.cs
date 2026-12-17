@@ -58,7 +58,7 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
             ToolCallClose = Qwen4ChatEncoder.ToolCallClose,
             Stops = [EndOfTurn, EndOfText],
         };
-        return new ControlTokenOutputParser(tokenizer, markers, state, new Qwen4ToolCallReader(tools).TryRead);
+        return new ControlTokenOutputParser(tokenizer, markers, state, new Qwen4ToolCallReader(tools).TryRead, Qwen4ToolCallReader.ReadOpenCallName);
     }
 
     /// <summary>The Qwen4 reasoning effort of a request. An effort asks for thinking even when the thinking switch is unset; the engine's named

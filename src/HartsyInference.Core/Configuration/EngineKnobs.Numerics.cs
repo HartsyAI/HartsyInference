@@ -388,6 +388,8 @@ public static partial class EngineKnobs
 
     /// <summary>Whether a Qwen4 pass whose keys are all visible attends through the paged union prefill kernel (F16 tensor cores) instead of
     /// the F32 per-row decode.</summary>
+    // TODO(qwen4): this route closes the prefill gap to llama.cpp but failed its accuracy gate. Make the F32 route as fast, or find the F16 operand that breaks
+    // the gate and keep the rest, then retire this knob (numbers: the Qwen4 pod-gate row in docs/Checklists/MODEL_STATUS_LLM.md).
     public static readonly Knob<bool> Qwen4DensePaged =
         Bool("numerics.qwen4DensePaged", false, KnobScope.Runtime, KnobDomain.Numerics,
             "On the device selection route, a Qwen4 pass of 64 or more rows whose keys are all visible (below the indexer budget) " +

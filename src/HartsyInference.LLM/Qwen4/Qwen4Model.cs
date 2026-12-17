@@ -1120,6 +1120,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Rows one pass runs on the device selection route: the stream (32 KiB a row on the 35B), the MoE's grouped rows and the
     /// indexer's scores (a row per complete group) scale with it, and fewer, larger passes keep the expert multiplies efficient.</summary>
+    // TODO(qwen4): default prefill is slower than llama.cpp on the same GGUF; numerics.qwen4SplitPasses and numerics.qwen4DensePaged close it at an accuracy cost.
+    // Close the gap without that cost (numbers: the Qwen4 pod-gate row in docs/Checklists/MODEL_STATUS_LLM.md).
     public const int DevicePassRows = 2048;
 
     /// <summary>Passes that ran out of device memory and ran again as two halves (<see cref="AdvancePassRetrying"/>), and calls of pipelined
