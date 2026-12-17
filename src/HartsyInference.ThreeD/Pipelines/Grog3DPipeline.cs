@@ -288,7 +288,7 @@ public sealed class Grog3DPipeline
         }
     }
 
-    private (Grog3DScenePoints Points, float[] CameraTokens) SceneGeometry(IReadOnlyList<Grog3DPhoto> photos, CancellationToken cancellationToken)
+    internal (Grog3DScenePoints Points, float[] CameraTokens) SceneGeometry(IReadOnlyList<Grog3DPhoto> photos, CancellationToken cancellationToken)
     {
         int width = VggtOmegaPixels.ResizedWidth(photos[0].Width, photos[0].Height), height = VggtOmegaPixels.Height;
         float[] pixels = new float[(long)photos.Count * 3 * height * width];
@@ -308,9 +308,10 @@ public sealed class Grog3DPipeline
         return (Grog3DScenePoints.Build(prediction, pixels, cancellationToken), prediction.CameraTokens);
     }
 
-    private Tensor DinoTokens(IReadOnlyList<Grog3DPhoto> photos, CancellationToken cancellationToken)
+    /// <summary>The photos' DINOv3 tokens at height 512 and their own aspect, or at 512 x 512 when <paramref name="square"/> (the texture flow's).</summary>
+    internal Tensor DinoTokens(IReadOnlyList<Grog3DPhoto> photos, CancellationToken cancellationToken, bool square = false)
     {
-        int width = VggtOmegaPixels.ResizedWidth(photos[0].Width, photos[0].Height), height = VggtOmegaPixels.Height;
+        int width = square ? DinoResolution : VggtOmegaPixels.ResizedWidth(photos[0].Width, photos[0].Height), height = square ? DinoResolution : VggtOmegaPixels.Height;
         using Dinov3ImageConditioner dino = Dinov3ImageConditioner.Load(_files.Dino, DinoResolution);
         Tensor[] weights = [.. dino.EnumerateWeights()];
         _backend.PreloadWeights(weights);
@@ -358,7 +359,7 @@ public sealed class Grog3DPipeline
         return new Mesh { Vertices = vertices, Indices = mesh.Indices, Normals = mesh.Normals };
     }
 
-    private static void ValidatePhotos(IReadOnlyList<Grog3DPhoto> photos)
+    internal static void ValidatePhotos(IReadOnlyList<Grog3DPhoto> photos)
     {
         ArgumentNullException.ThrowIfNull(photos);
         if (photos.Count == 0)

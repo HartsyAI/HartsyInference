@@ -30,6 +30,12 @@ public static class Grog3DRelease
     /// <summary>The resolution the shape decoder meshes at (<c>GEOMETRY_RESOLUTION</c>).</summary>
     public const int MeshResolution = 512;
 
+    /// <summary>The face count the textured mesh is simplified to before it is unwrapped and baked (<c>BAKE_FACES</c>).</summary>
+    public const int BakeFaces = 400_000;
+
+    /// <summary>The atlas edge in texels (<c>TEXTURE_SIZE</c>).</summary>
+    public const int TextureSize = 2048;
+
     /// <summary>The face count the repaired mesh is simplified to (upstream <c>POSTPROCESS_FACES</c>).</summary>
     public const int TargetFaces = 1_000_000;
 
