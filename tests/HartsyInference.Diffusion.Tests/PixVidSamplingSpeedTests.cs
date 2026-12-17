@@ -22,14 +22,8 @@ public sealed class PixVidSamplingSpeedTests(ITestOutputHelper output)
     private const string Weights = "HARTSY_PIXVID_1P3B";
     private const int Width = 832, Height = 480, Frames = 21, Steps = 3;
 
-    /// <summary>Without the cache of converted weights, as the recipe runs.</summary>
     [CudaRealWeightsFact(Weights)]
-    public void Cuda() => Time(() =>
-    {
-        IBackend backend = GpuDevices.OpenCuda();
-        backend.CacheWeightCasts = false;
-        return backend;
-    });
+    public void Cuda() => Time(GpuDevices.OpenCuda);
 
     [VulkanRealWeightsFact(Weights)]
     public void Vulkan() => Time(GpuDevices.OpenVulkan);
@@ -37,6 +31,8 @@ public sealed class PixVidSamplingSpeedTests(ITestOutputHelper output)
     private void Time(Func<IBackend> open)
     {
         using IBackend backend = open();
+        // As the recipe runs: the blocks compute in F32, and a kept copy of every converted weight takes the memory the head needs.
+        backend.CacheWeightCasts = false;
         using PixVidReference reference = new(Environment.GetEnvironmentVariable(Weights)!, Path.Combine(PixVidReference.FixtureDirectory, "sampling.safetensors"));
         using ConvPixelHead head = new(reference.Config.InnerDim, ConvPixelHeadWeights.FromCheckpoint(reference.Weights));
         using WanVideoTransformer transformer = new(reference.Config) { OutputHead = head };
