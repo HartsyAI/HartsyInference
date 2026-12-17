@@ -38,4 +38,29 @@ public static class LogSumExp
             destination[c] = (float)(top + Math.Log(sum));
         }
     }
+
+    /// <summary>Turns <paramref name="row"/> of logits into log-probabilities in place: each value less the log of the sum of exponentials of the row (the
+    /// exponentials in float, summed in double, as torch's <c>log_softmax</c> does in float32). An empty row is left alone.</summary>
+    public static void LogSoftmaxInPlace(Span<float> row)
+    {
+        if (row.IsEmpty)
+        {
+            return;
+        }
+        float max = float.NegativeInfinity;
+        foreach (float v in row)
+        {
+            max = MathF.Max(max, v);
+        }
+        double sum = 0;
+        foreach (float v in row)
+        {
+            sum += MathF.Exp(v - max);
+        }
+        float lse = max + (float)Math.Log(sum);
+        for (int i = 0; i < row.Length; i++)
+        {
+            row[i] -= lse;
+        }
+    }
 }
