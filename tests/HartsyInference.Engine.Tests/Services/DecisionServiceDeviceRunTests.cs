@@ -25,7 +25,9 @@ public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
     private static string Device()
     {
         string device = Environment.GetEnvironmentVariable(DeviceVariable) is { Length: > 0 } named ? named : "cuda:0";
-        Assert.True(device.StartsWith("cuda", StringComparison.OrdinalIgnoreCase), $"{DeviceVariable} must name a CUDA device such as cuda:0 (it is '{device}')");
+        // The CPU is accepted only when the harness itself is being checked on a tiny release (HARTSY_DECISION_LIMIT names its limit).
+        bool checkingTheHarness = device == "cpu" && Environment.GetEnvironmentVariable("HARTSY_DECISION_LIMIT") is { Length: > 0 };
+        Assert.True(checkingTheHarness || device.StartsWith("cuda", StringComparison.OrdinalIgnoreCase), $"{DeviceVariable} must name a CUDA device such as cuda:0 (it is '{device}')");
         return device;
     }
 
@@ -65,44 +67,97 @@ public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>A read of 16,383, 16,384 and 16,385 tokens (state and question together, counted from the response's own usage). The first two must answer; the last is the one past the
-    /// unscaled positions and must be refused, its exception type and exact text printed. Each read prints its time. The state is one sentence repeated, padded with single-token words
-    /// to the exact count; the layout is calibrated on two short reads first.</summary>
+    /// <summary>The limit of Nemotron Decision's reads: 16,384 tokens, state and one question together. The states are found without a long forward pass: a read past the limit is
+    /// refused before any layer runs, with its exact token count in the message, so the count of a state just above the limit is read from the refusal, tuned down one padding
+    /// word at a time until it is 16,385, and the two states below it (one and two padding words fewer) are then answered, their counts read from the usage. The answered reads must
+    /// stay at or under 16,384, the refused one must name 16,385 (or what the tuning reached; printed). Each read prints its time. Only for a Nemotron Decision checkpoint (the limit is
+    /// its own; a Clef request has another shape): a GGUF or any other model returns after saying so.</summary>
     [RealWeightsFact(ModelVariable)]
     public async Task ReadsAtTheLimit_AreAnsweredUpToIt_AndRefusedPastIt()
     {
         string device = Device();
-        using InferenceEngine engine = new(device);
-        long baseTokens = await TokensOf(engine, 0, 0);
-        long perSentence = await TokensOf(engine, 10, 0) - baseTokens;
-        long perPad = await TokensOf(engine, 0, 10) - baseTokens;
-        output.WriteLine($"device {device}: empty state {baseTokens} tokens, {perSentence / 10.0:F1} per sentence repeat, {perPad / 10.0:F1} per pad word");
-        Assert.True(perSentence % 10 == 0 && perPad == 10, "the padding word is not one token here; the exact counts below cannot be built");
-
-        foreach (long target in new long[] { 16383, 16384, 16385 })
+        if (!IsNemotronDecision(Environment.GetEnvironmentVariable(ModelVariable)!))
         {
-            long room = target - baseTokens;
-            int sentences = (int)(room / (perSentence / 10));
-            int pads = (int)(room - sentences * (perSentence / 10));
-            Stopwatch clock = Stopwatch.StartNew();
-            try
-            {
-                string response = await engine.Decisions.DecideAsync(Spec(), Request(sentences, pads));
-                long used = UsageOf(response);
-                output.WriteLine($"{target} tokens asked ({sentences} sentences + {pads} pad words): answered, usage {used}, {clock.Elapsed.TotalSeconds:F1} s, answers {Compact(response)}");
-                Assert.True(target <= 16384, $"a read of {target} tokens should have been refused");
-                Assert.Equal(target, used);
-            }
-            catch (Exception ex) when (target > 16384 && ex is NotSupportedException or ArgumentException)
-            {
-                output.WriteLine($"{target} tokens asked ({sentences} sentences + {pads} pad words): refused after {clock.Elapsed.TotalSeconds:F1} s with {ex.GetType().Name}: {ex.Message}");
-                Assert.Contains(target.ToString(System.Globalization.CultureInfo.InvariantCulture), ex.Message, StringComparison.Ordinal);
-            }
+            output.WriteLine($"SKIPPED: {Environment.GetEnvironmentVariable(ModelVariable)} is not a Nemotron Decision checkpoint; the 16,384-token limit is Nemotron's.");
+            return;
         }
+        using InferenceEngine engine = new(device);
+        long c3000 = await RefusedCount(engine, 3000, 0), c2900 = await RefusedCount(engine, 2900, 0);
+        Assert.True(c2900 > Limit, "3000 sentences are not past the limit; the calibration needs a read longer than it");
+        double perSentence = (c3000 - c2900) / 100.0;
+        output.WriteLine($"device {device}: 3000 sentences read {c3000} tokens, 2900 read {c2900}: {perSentence:F2} tokens per sentence");
+        int sentences = 3000 - (int)((c3000 - Limit - 1) / perSentence) + 5;
+        long count = await RefusedCount(engine, sentences, 0);
+        while (count - (Limit + 1) >= (long)Math.Ceiling(perSentence) + 2)
+        {
+            sentences--;
+            count = await RefusedCount(engine, sentences, 0);
+        }
+        // One sentence becomes padding words, enough of them to stay above the limit, then padding comes off one word at a time.
+        sentences--;
+        int pads = (int)Math.Ceiling(perSentence) + 12;
+        count = await RefusedCount(engine, sentences, pads);
+        while (count > Limit + 1)
+        {
+            pads--;
+            count = await RefusedCount(engine, sentences, pads);
+        }
+        if (count <= Limit)
+        {
+            // A padding word read as two tokens stepped over the boundary: the state one word longer is the refused one.
+            pads++;
+            count = await RefusedCount(engine, sentences, pads);
+        }
+        output.WriteLine($"refused state: {sentences} sentences + {pads} padding words read {count} tokens");
+        Assert.True(count > Limit, $"the tuned state reads {count} tokens, which is not past the limit");
+        string refusal = await RefusedText(engine, sentences, pads);
+        output.WriteLine($"refusal: {refusal}");
+
+        long worstAnswered = 0;
+        foreach (int fewer in new[] { 1, 2, 3 })
+        {
+            Stopwatch clock = Stopwatch.StartNew();
+            string response = await engine.Decisions.DecideAsync(Spec(), Request(sentences, pads - fewer));
+            long used = UsageOf(response);
+            worstAnswered = Math.Max(worstAnswered, used);
+            output.WriteLine($"{sentences} sentences + {pads - fewer} padding words: answered, usage {used} tokens, {clock.Elapsed.TotalSeconds:F1} s, answers {Compact(response)}");
+            Assert.True(used <= Limit, $"a read of {used} tokens was answered; the limit is {Limit}");
+        }
+        output.WriteLine($"largest answered read {worstAnswered}, refused read {count} (limit {Limit})");
     }
 
-    private async Task<long> TokensOf(InferenceEngine engine, int sentences, int pads) =>
-        UsageOf(await engine.Decisions.DecideAsync(Spec(), Request(sentences, pads)));
+    /// <summary>The limit under test: 16,384 for the real release; <c>HARTSY_DECISION_LIMIT</c> names the tiny release's smaller one when the harness itself is checked on the CPU.</summary>
+    private static readonly int Limit = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_DECISION_LIMIT"), out int named) ? named : 16384;
+
+    private static bool IsNemotronDecision(string model)
+    {
+        string? directory = Path.GetDirectoryName(model);
+        if (model.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || directory is null) return false;
+        string config = Path.Combine(directory, "config.json");
+        return File.Exists(config) && File.ReadAllText(config).Contains("NemotronForDecision", StringComparison.Ordinal);
+    }
+
+    /// <summary>The token count a refused request names (the read is refused before any layer runs): "a read of N tokens" from the 16,384 limit, or "N tokens exceed max_input_tokens" from the release's own cap.</summary>
+    private async Task<long> RefusedCount(InferenceEngine engine, int sentences, int pads)
+    {
+        string text = await RefusedText(engine, sentences, pads);
+        System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(text, @"(?:a read of |: )(\d+) tokens");
+        Assert.True(m.Success, $"the refusal does not name a count: {text}");
+        return long.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private async Task<string> RefusedText(InferenceEngine engine, int sentences, int pads)
+    {
+        try
+        {
+            string response = await engine.Decisions.DecideAsync(Spec(), Request(sentences, pads));
+            throw new Xunit.Sdk.XunitException($"{sentences} sentences + {pads} padding words were answered (usage {UsageOf(response)}), not refused");
+        }
+        catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
+        {
+            return ex.Message;
+        }
+    }
 
     private static string Request(int sentences, int pads)
     {
