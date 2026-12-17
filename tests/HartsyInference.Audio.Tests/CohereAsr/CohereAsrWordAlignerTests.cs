@@ -36,7 +36,7 @@ public sealed class CohereAsrWordAlignerTests
     }
 
     [Fact]
-    public void Align_TimesWordsFromTheirLabelSpans_AndSplitsFramesForFastSpeech()
+    public void Align_TimesWordsFromTheirLabelSpans_AndKeepsPunctuationWithTheWordBefore()
     {
         // 3 classes: 0 = blank, 1, 2. Two words: "a" = [1], "b" = [2, 1]. Lattice of 6 encoder frames that says blank 1 1 2 2 1.
         const int classes = 3;
@@ -57,6 +57,42 @@ public sealed class CohereAsrWordAlignerTests
         Assert.Equal(("a", 0.08, 0.24), (aligned.Words[0].Text, Math.Round(aligned.Words[0].Start, 2), Math.Round(aligned.Words[0].End, 2)));
         // The lone "!" has no labels and no time of its own: it stays with the word before it, so no text is lost.
         Assert.Equal(("b !", 0.24, 0.48), (aligned.Words[1].Text, Math.Round(aligned.Words[1].Start, 2), Math.Round(aligned.Words[1].End, 2)));
+    }
+
+    [Fact]
+    public void Align_SplitsEachFrameInTwo_WhenTheEncoderFramesAreFewerThanTheLabels()
+    {
+        // 3 labels on 2 encoder frames: too few frames as they are, enough once each is split in two (fast speech), which halves the step to 4 spectrogram frames.
+        const int classes = 4;
+        int[] frameClass = [1, 2];
+        float[] logProbabilities = new float[frameClass.Length * classes];
+        for (int t = 0; t < frameClass.Length; t++)
+        {
+            for (int c = 0; c < classes; c++)
+            {
+                logProbabilities[t * classes + c] = c == frameClass[t] ? -0.01f : -8f;
+            }
+        }
+        CohereAsrConfig config = CohereAsrConfig.FromFolder(Path.Combine(AppContext.BaseDirectory, "Fixtures", "CohereAsr", "tiny"));
+        Assert.Equal(8, config.SubsamplingFactor);
+
+        CohereAsrAlignment aligned = CohereAsrWordAligner.Align([("a", [1]), ("bc", [2, 3])], logProbabilities, frameClass.Length, classes, 0, 16, null, config);
+
+        Assert.Null(aligned.Error);
+        Assert.Equal(2, aligned.Words.Count);
+        // Whole steps of 4 spectrogram frames (0.04 s).
+        foreach (CohereAsrWord word in aligned.Words)
+        {
+            Assert.Equal(0.0, Math.Abs(word.Start / 0.04 - Math.Round(word.Start / 0.04)), 6);
+            Assert.Equal(0.0, Math.Abs(word.End / 0.04 - Math.Round(word.End / 0.04)), 6);
+        }
+        Assert.True(aligned.Words[0].End <= aligned.Words[1].Start + 1e-9);
+        Assert.True(aligned.Words[1].End <= 0.16 + 1e-9);
+
+        // One more label than the split frames can hold is still refused.
+        CohereAsrAlignment refused = CohereAsrWordAligner.Align([("a", [1]), ("bcde", [2, 3, 1, 2, 3])], logProbabilities, frameClass.Length, classes, 0, 16, null, config);
+        Assert.NotNull(refused.Error);
+        Assert.Equal(2, refused.Unaligned.Count);
     }
 
     [Fact]

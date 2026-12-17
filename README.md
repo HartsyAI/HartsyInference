@@ -59,7 +59,7 @@ timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these win
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
 
-Cohere Transcribe 2 cuts audio past 35 s at the quietest point of the last 5 s, as its reference does, and joins the chunk texts; `--timestamps` gives one start and end per word, and `--align-text` times a script you already have (one window). See the [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+Cohere Transcribe 2 cuts audio past 35 s at the quietest point of the last 5 s, as its reference does, and joins the chunk texts; `--timestamps` gives one start and end per word, and `--align-text` times a script you already have (one 35 s chunk; the text is assumed to be in the audio). See the [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
 
 Images cover text-to-image, editing and inpainting across the families in
 [image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`

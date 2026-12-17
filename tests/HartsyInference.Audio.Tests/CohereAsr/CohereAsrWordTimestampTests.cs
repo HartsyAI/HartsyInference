@@ -39,7 +39,7 @@ public sealed class CohereAsrWordTimestampTests(ITestOutputHelper output)
         {
             string language = sample.GetProperty("language").GetString()!;
             string name = Path.GetFileName(sample.GetProperty("audio").GetString()!);
-            float[] audio = ReadWav16k(Path.Combine(samplesFolder, "tests", "audio", name));
+            float[] audio = TestWav.Read16k(Path.Combine(samplesFolder, "tests", "audio", name));
             JsonElement verbatim = sample.GetProperty("outputs").GetProperty("verbatim");
             // The transcript decides the words; the full model must produce the repo's transcript, the nano's may differ, so the nano aligns the repo's text.
             string text = verbatim.GetProperty("transcript").GetString()!;
@@ -126,6 +126,9 @@ public sealed class CohereAsrWordTimestampTests(ITestOutputHelper output)
             Assert.Equal(0, textMismatch);
             Assert.Equal(0, boundaryMismatch);
             Assert.Equal(0, ctcMismatch);
+            // Every clip aligned without an error, and the Japanese and Chinese words with out-of-vocabulary characters stay within the 5 measured on the 2B (a frame off).
+            Assert.Equal(0, clipsWithError);
+            Assert.True(cjkOff <= 5, $"{cjkOff} Japanese/Chinese words are off by a frame or more; 5 were measured.");
         }
     }
 
@@ -152,26 +155,4 @@ public sealed class CohereAsrWordTimestampTests(ITestOutputHelper output)
 
     private static (string, double, double)[] Read(JsonElement list) =>
         [.. list.EnumerateArray().Select(static w => (w[0].GetString()!, w[1].GetDouble(), w[2].GetDouble()))];
-
-    private static float[] ReadWav16k(string path)
-    {
-        byte[] bytes = File.ReadAllBytes(path);
-        int position = 12;
-        while (position + 8 <= bytes.Length)
-        {
-            string id = Encoding.ASCII.GetString(bytes, position, 4);
-            int size = BitConverter.ToInt32(bytes, position + 4);
-            if (id == "data")
-            {
-                float[] samples = new float[size / 2];
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = BitConverter.ToInt16(bytes, position + 8 + 2 * i) / 32768f;
-                }
-                return samples;
-            }
-            position += 8 + size + (size & 1);
-        }
-        throw new InvalidDataException($"{path} has no data chunk.");
-    }
 }

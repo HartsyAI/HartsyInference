@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.CohereAsr;
@@ -48,6 +49,7 @@ public sealed class CohereAsrAlignmentHead : IDisposable
 
             Tensor ctcWeight = CheckpointTensors.Require(weights, Family, $"{ctc}.weight", config.AlignmentVocabSize, config.EncoderDim, 1);
             _ctcWeight = ctcWeight.Reshape(new TensorShape(config.AlignmentVocabSize, config.EncoderDim));
+            _owned.Add(_ctcWeight);   // the view is what the backend places on the device, so it is the view that must be disposed to free that copy
             _ctcBias = Weight($"{ctc}.bias", config.AlignmentVocabSize);
             _encoderProjection = Weight($"{head}.enc_proj.weight", width, config.EncoderDim);
             _encoderProjectionBias = Weight($"{head}.enc_proj.bias", width);
@@ -107,7 +109,7 @@ public sealed class CohereAsrAlignmentHead : IDisposable
         using Tensor logits = new(new TensorShape(frames, classes), DType.F32);
         backend.Linear(logits, states, _ctcWeight, _ctcBias);
         float[] result = logits.AsReadOnlySpan<float>().ToArray();
-        Parallel.For(0, frames, row => LogSoftmax(result.AsSpan(row * classes, classes)));
+        Parallel.For(0, frames, row => LogSumExp.LogSoftmaxInPlace(result.AsSpan(row * classes, classes)));
         return result;
     }
 
@@ -212,24 +214,8 @@ public sealed class CohereAsrAlignmentHead : IDisposable
         return sum;
     }
 
-    private static void LogSoftmax(Span<float> row)
-    {
-        float max = float.NegativeInfinity;
-        foreach (float v in row)
-        {
-            max = MathF.Max(max, v);
-        }
-        double sum = 0;
-        foreach (float v in row)
-        {
-            sum += Math.Exp(v - max);
-        }
-        float log = max + (float)Math.Log(sum);
-        for (int i = 0; i < row.Length; i++)
-        {
-            row[i] -= log;
-        }
-    }
+    /// <summary>Whether this head owns (and will dispose) <paramref name="tensor"/>: every weight it hands to the backend is one it owns.</summary>
+    internal bool Owns(Tensor tensor) => _owned.Contains(tensor);
 
     /// <summary>Frees the widened copies.</summary>
     public void Dispose()

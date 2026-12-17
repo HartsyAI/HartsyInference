@@ -715,9 +715,6 @@ public static class GenerationDispatch
         return sb.ToString().TrimEnd('\n');
     }
 
-    /// <summary>Embed / detect / segment through <see cref="IVisionService"/>; the CLI's "prompt" is the image path.</summary>
-    /// <remarks>Segment masks have no meaningful text form, so they self-write as PNGs under <paramref name="outputDir"/>
-    /// (mirroring the video frame-sequence pattern) — otherwise the mask is invisible to inspection.</remarks>
     /// <summary>The text of <c>--align-text</c>: the value itself, or the contents of the file when it starts with <c>@</c>; null when not given.</summary>
     private static async Task<string?> KnownTextAsync(string? value, CancellationToken cancel)
     {
@@ -734,6 +731,9 @@ public static class GenerationDispatch
             : throw new FileNotFoundException($"The --align-text file was not found: {path}");
     }
 
+    /// <summary>Embed / detect / segment through <see cref="IVisionService"/>; the CLI's "prompt" is the image path.</summary>
+    /// <remarks>Segment masks have no meaningful text form, so they self-write as PNGs under <paramref name="outputDir"/>
+    /// (mirroring the video frame-sequence pattern) — otherwise the mask is invisible to inspection.</remarks>
     private static async Task<GeneratedArtifact> VisionAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, string? outputDir, CancellationToken cancel)
     {

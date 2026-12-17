@@ -2303,8 +2303,8 @@ public static class ModelCatalog
             {
                 Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = ok,
                 // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
-                // Word timestamps (--timestamps, and aligning a known text with --align-text) come from two alignment heads in the checkpoint; the model does not report the language it detected.
-                // Verified 2026-12-16 (RTX 3060, exact GEMMs): 56/56 transcripts and every word time equal upstream's on 28 clips in 14 languages, a 62 s clip through two chunks equal to the word; see MODEL_STATUS_AUDIO.
+                // Word timestamps (--timestamps, and aligning a known text with --align-text, which takes one 35 s chunk and assumes the text is in the audio) come from two alignment heads in the checkpoint; the model does not report the language it detected.
+                // Verified 2026-12-16 (RTX 3060, exact GEMMs): 56/56 transcripts and every word time equal upstream's (except 5 ja/zh words one frame off) on 28 clips in 14 languages, a 62 s clip through two chunks equal to the word; see MODEL_STATUS_AUDIO.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {

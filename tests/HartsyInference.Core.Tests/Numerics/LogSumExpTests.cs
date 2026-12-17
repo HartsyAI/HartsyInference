@@ -38,4 +38,36 @@ public sealed class LogSumExpTests
         Assert.Throws<ArgumentException>(() => LogSumExp.OverRows([float.NaN], 1, 1, 1f, one));
         Assert.Throws<ArgumentException>(() => LogSumExp.OverRows([float.NegativeInfinity], 1, 1, 1f, one));
     }
+
+    [Fact]
+    public void LogSoftmaxInPlace_ExponentiatesToOne_AndMatchesTheClosedForm()
+    {
+        float[] row = [1f, -2f, 3f, 0.5f];
+        double expected = Math.Log(Math.Exp(1) + Math.Exp(-2) + Math.Exp(3) + Math.Exp(0.5));
+        float[] copy = [.. row];
+
+        LogSumExp.LogSoftmaxInPlace(copy);
+
+        Assert.Equal(1.0, copy.Sum(v => Math.Exp(v)), 5);
+        for (int i = 0; i < row.Length; i++)
+        {
+            Assert.Equal(row[i] - expected, copy[i], 5);
+        }
+    }
+
+    [Fact]
+    public void LogSoftmaxInPlace_LargeValuesStayFinite_MaskedEntriesStayNegativeInfinity_AndAnEmptyRowIsLeftAlone()
+    {
+        float[] large = [1000f, 1000f];
+        LogSumExp.LogSoftmaxInPlace(large);
+        // The row's maximum is 1000, where a float step is 6e-5: three decimals is what float arithmetic holds.
+        Assert.Equal(-Math.Log(2), large[0], 3);
+
+        float[] masked = [float.NegativeInfinity, 0f, 0f];
+        LogSumExp.LogSoftmaxInPlace(masked);
+        Assert.True(float.IsNegativeInfinity(masked[0]));
+        Assert.Equal(-Math.Log(2), masked[1], 5);
+
+        LogSumExp.LogSoftmaxInPlace([]);
+    }
 }

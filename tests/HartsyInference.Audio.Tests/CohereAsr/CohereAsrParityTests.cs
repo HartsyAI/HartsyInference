@@ -112,7 +112,7 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
             int melBins = asr.Config.MelBins;
             float[] expectedMel = Floats(expected["mel"])[..(valid * melBins)];
 
-            float[] samples = ReadWav16k(Path.Combine(model, "tests", "audio", wav + ".wav"));
+            float[] samples = TestWav.Read16k(Path.Combine(model, "tests", "audio", wav + ".wav"));
             // The reference ran with the dither off (the processor's default is 1e-5, seeded by the clip length: that path is checked against torch in CohereAsrFrontEndTests),
             // so the comparison runs the same front end with the dither off too.
             using Tensor features = new CohereAsrFeatureExtractor(asr.Config with { Dither = 0f }).Compute(samples);
@@ -208,46 +208,6 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
 
     /// <summary>The first <paramref name="count"/> values of a dump: the reference's padded rows beyond the valid ones are not compared.</summary>
     private static float[] Rows(Tensor tensor, int count) => Floats(tensor)[..count];
-
-    private static float[] ReadWav16k(string path)
-    {
-        using FileStream stream = File.OpenRead(path);
-        using BinaryReader reader = new(stream);
-        reader.ReadBytes(12);
-        int sampleRate = 0, channels = 0, bits = 0;
-        while (stream.Position + 8 <= stream.Length)
-        {
-            string id = new(reader.ReadChars(4));
-            int size = reader.ReadInt32();
-            if (id == "fmt ")
-            {
-                reader.ReadInt16();
-                channels = reader.ReadInt16();
-                sampleRate = reader.ReadInt32();
-                reader.ReadInt32();
-                reader.ReadInt16();
-                bits = reader.ReadInt16();
-                reader.ReadBytes(size - 16);
-            }
-            else if (id == "data")
-            {
-                Assert.Equal(16_000, sampleRate);
-                Assert.Equal(1, channels);
-                Assert.Equal(16, bits);
-                float[] samples = new float[size / 2];
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = reader.ReadInt16() / 32768f;
-                }
-                return samples;
-            }
-            else
-            {
-                reader.ReadBytes(size);
-            }
-        }
-        throw new InvalidDataException($"{path} has no data chunk.");
-    }
 
     private static float[] LogSoftmaxRows(float[] logits, int columns)
     {

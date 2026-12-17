@@ -2,8 +2,10 @@ using HartsyInference.Audio.Dsp.Alignment;
 
 namespace HartsyInference.Audio.Models.CohereAsr;
 
-/// <summary>A word with its start and end in seconds from the start of the audio.</summary>
-public sealed record CohereAsrWord(string Text, double Start, double End);
+/// <summary>A word with its start and end in seconds from the start of the audio. <paramref name="Separator"/> is what stands before it in the transcript when it
+/// follows another word (a space, or nothing in Chinese and Japanese or where two scripts that are written without spaces meet): the model decides it once, where it
+/// knows the language and the text of each chunk, and the caller does not guess it again.</summary>
+public sealed record CohereAsrWord(string Text, double Start, double End, string Separator = " ");
 
 /// <summary>A word the audio could not hold, by its position among the words that carry CTC labels.</summary>
 public sealed record CohereAsrUnalignedWord(string Text, int Index);

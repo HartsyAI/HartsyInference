@@ -155,28 +155,33 @@ internal static class SttCatalog
     }
 
     /// <summary>Cohere Transcribe's timed decode: one span per word from the two alignment heads (chunk by chunk for long audio), aligning the request's known
-    /// text when it has one (only for a request for word timestamps: a diarization-only request decodes the audio). The words carry their own leading space
-    /// (none for Chinese and Japanese, which are written without) and any punctuation of their own; the transcript text comes back beside them, because a word
-    /// the alignment could not time has no span. Known text that cannot be aligned is refused with the reason, not replaced by a fresh decode.</summary>
+    /// text when it has one (only for a request for word timestamps: a diarization-only request decodes the audio). The words carry the separator the model chose
+    /// before them (a space, none inside Chinese and Japanese chunks) and any punctuation of their own; the transcript text comes back beside them, because a word
+    /// the alignment could not time has no span. Known text is taken to be in the audio: the heads lay it over the clip and cannot say that it is not there, so a
+    /// text that is not spoken still comes back timed. Known text that cannot be laid over the audio at all (more labels than the clip has frames) is refused with
+    /// the reason, as an <see cref="ArgumentException"/> (the caller's text and clip do not fit), not replaced by a fresh decode.</summary>
     private static (string Text, IReadOnlyList<SttSegment> Segments) TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request,
         CancellationToken cancel)
     {
         CheckCohereRequest(audio, request);
         string? language = CohereLanguage(request.Language);
         string? known = request.WordTimestamps && !string.IsNullOrWhiteSpace(request.AlignText) ? request.AlignText.Trim() : null;
-        CohereAsrTranscript transcript = pipeline.TranscribeWithWords(backend, audio, language, text: known, cancel: cancel);
-        if (known is not null && transcript.Unaligned.Count > 0)
+        return CohereTimedResult(pipeline.TranscribeWithWords(backend, audio, language, text: known, cancel: cancel), known is not null);
+    }
+
+    /// <summary>The engine's timed result for a Cohere transcript: one word span each, a word's text carrying the separator the model put before it, and known text
+    /// that left words with no frames refused with the reason as an <see cref="ArgumentException"/> (400 at the API).</summary>
+    internal static (string Text, IReadOnlyList<SttSegment> Segments) CohereTimedResult(CohereAsrTranscript transcript, bool knownText)
+    {
+        if (knownText && transcript.Unaligned.Count > 0)
         {
-            throw new InvalidOperationException(
-                $"The known text could not be aligned to the audio: {transcript.AlignmentError ?? $"{transcript.Unaligned.Count} words found no frames"}");
+            throw new ArgumentException(
+                $"The known text could not be aligned to the audio: {transcript.AlignmentError ?? $"{transcript.Unaligned.Count} words found no frames"}", "request");
         }
-        bool spaced = !(language is not null
-            ? language.StartsWith("ja", StringComparison.OrdinalIgnoreCase) || language.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-            : CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(transcript.Text));
         List<SttSegment> segments = new(transcript.Words.Count);
         foreach (CohereAsrWord word in transcript.Words)
         {
-            segments.Add(new SttSegment { Text = spaced && segments.Count > 0 ? " " + word.Text : word.Text, Start = word.Start, End = word.End, IsWord = true });
+            segments.Add(new SttSegment { Text = segments.Count > 0 ? word.Separator + word.Text : word.Text, Start = word.Start, End = word.End, IsWord = true });
         }
         if (transcript.AlignmentError is not null)
         {

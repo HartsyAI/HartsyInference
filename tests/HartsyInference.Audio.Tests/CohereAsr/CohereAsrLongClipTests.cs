@@ -23,7 +23,7 @@ public sealed class CohereAsrLongClipTests(ITestOutputHelper output)
     [CudaRealWeightsFact("HARTSY_COHERE_ASR_DIR", "HARTSY_COHERE_ASR_LONG_AUDIO", "HARTSY_COHERE_ASR_LONG_REF")]
     public void Full_LongClip_MatchesUpstream_OnCuda()
     {
-        float[] audio = ReadWav16k(Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_LONG_AUDIO")!);
+        float[] audio = TestWav.Read16k(Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_LONG_AUDIO")!);
         using JsonDocument reference = JsonDocument.Parse(File.ReadAllBytes(Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_LONG_REF")!));
         JsonElement expected = reference.RootElement[0].GetProperty("verbatim");
         string expectedText = expected.GetProperty("transcript").GetString()!;
@@ -74,27 +74,5 @@ public sealed class CohereAsrLongClipTests(ITestOutputHelper output)
         output.WriteLine($"{expectedWords.Length} words: {textMismatches} text mismatches, {off} times off by more than 5 ms (worst {worst:0.000} s); within 2 s of a border: {nearBorder} words, {offNearBorder} off (worst {worstNearBorder:0.000} s)");
         Assert.Equal(0, textMismatches);
         Assert.Equal(0, off);
-    }
-
-    private static float[] ReadWav16k(string path)
-    {
-        byte[] bytes = File.ReadAllBytes(path);
-        int position = 12;
-        while (position + 8 <= bytes.Length)
-        {
-            string id = Encoding.ASCII.GetString(bytes, position, 4);
-            int size = BitConverter.ToInt32(bytes, position + 4);
-            if (id == "data")
-            {
-                float[] samples = new float[size / 2];
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = BitConverter.ToInt16(bytes, position + 8 + 2 * i) / 32768f;
-                }
-                return samples;
-            }
-            position += 8 + size + (size & 1);
-        }
-        throw new InvalidDataException($"{path} has no data chunk.");
     }
 }

@@ -79,38 +79,6 @@ public sealed class CohereAsrAlignmentTokenizer
         throw new InvalidDataException($"'{tokenizerJsonPath}' has no Precompiled normalizer; the alignment tokenizer's normalizer chain is not the one this reader follows.");
     }
 
-    /// <summary>Whether a language code names a language written without spaces between words (Chinese and Japanese), so its words are cut by character.</summary>
-    public static bool IsNoSpaceLanguage(string language)
-    {
-        string code = language.Trim().ToLowerInvariant();
-        return code.StartsWith("ja", StringComparison.Ordinal) || code.StartsWith("zh", StringComparison.Ordinal);
-    }
-
-    /// <summary>Whether <paramref name="text"/> is mostly Chinese characters and kana, for a transcript whose language was not given: the model does not
-    /// report the language it detected, so the script decides how its words are cut and its chunks joined.</summary>
-    public static bool IsChineseOrJapaneseScript(string text)
-    {
-        int letters = 0, han = 0;
-        foreach (Rune rune in text.EnumerateRunes())
-        {
-            if (Rune.GetUnicodeCategory(rune) is System.Globalization.UnicodeCategory.UppercaseLetter or System.Globalization.UnicodeCategory.LowercaseLetter
-                or System.Globalization.UnicodeCategory.TitlecaseLetter or System.Globalization.UnicodeCategory.ModifierLetter or System.Globalization.UnicodeCategory.OtherLetter)
-            {
-                letters++;
-                if (IsChineseOrJapaneseCharacter(rune.Value))
-                {
-                    han++;
-                }
-            }
-        }
-        return 2 * han > letters;
-    }
-
-    private static bool IsChineseOrJapaneseCharacter(int c) =>
-        c is >= 0x4E00 and <= 0x9FFF or >= 0x3400 and <= 0x4DBF or >= 0x20000 and <= 0x2A6DF or >= 0x2A700 and <= 0x2B73F or >= 0x2B740 and <= 0x2B81F
-            or >= 0x2B820 and <= 0x2CEAF or >= 0xF900 and <= 0xFAFF or >= 0x2F800 and <= 0x2FA1F or >= 0x3040 and <= 0x30FF or >= 0x31F0 and <= 0x31FF
-            or >= 0xFF66 and <= 0xFF9F;
-
     /// <summary>The words of <paramref name="text"/> with the CTC labels of each (none for a word of punctuation only), cut by whitespace or, when
     /// <paramref name="noSpace"/>, by tokenizer piece.</summary>
     public IReadOnlyList<(string Word, int[] Labels)> Words(string text, bool noSpace)

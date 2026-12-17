@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Audio.Models.CohereAsr;
+using HartsyInference.Audio.Text;
 using HartsyInference.Audio.Tests.VoiceIsolator;
 using Xunit;
 using Xunit.Abstractions;
@@ -47,7 +48,7 @@ public sealed class CohereAsrAlignmentTokenizerTests(ITestOutputHelper output)
                     }
                 }
                 // Without a language the script decides, and must agree with the language for these clips.
-                Assert.Equal(language is "ja" or "zh", CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(text));
+                Assert.Equal(language is "ja" or "zh", WritingScripts.IsChineseOrJapanese(text));
             }
         }
         output.WriteLine($"{clips} transcripts, {words} words, {mismatches} transcripts with a different word list; {droppedCharacters} out-of-vocabulary characters that samples.json leaves out and we time.");
@@ -102,10 +103,10 @@ public sealed class CohereAsrAlignmentTokenizerTests(ITestOutputHelper output)
     [Fact]
     public void ChineseOrJapaneseScript_NeedsMostLettersToBeHanOrKana()
     {
-        Assert.True(CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript("ロスB数が小さいほど、"));
-        Assert.True(CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript("今天天气很好"));
-        Assert.False(CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript("Hello 世界 and more words"));
-        Assert.False(CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript("لا تجعل القماش"));
-        Assert.False(CohereAsrAlignmentTokenizer.IsChineseOrJapaneseScript(string.Empty));
+        Assert.True(WritingScripts.IsChineseOrJapanese("ロスB数が小さいほど、"));
+        Assert.True(WritingScripts.IsChineseOrJapanese("今天天气很好"));
+        Assert.False(WritingScripts.IsChineseOrJapanese("Hello 世界 and more words"));
+        Assert.False(WritingScripts.IsChineseOrJapanese("لا تجعل القماش"));
+        Assert.False(WritingScripts.IsChineseOrJapanese(string.Empty));
     }
 }

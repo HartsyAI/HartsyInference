@@ -43,7 +43,7 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 
         /// <summary>The words spoken, when already known.</summary>
         [CommandOption("--align-text")]
-        [Description("With --timestamps: time this known text (lyrics, a script) instead of transcribing; '@file.txt' reads it from a file. The clip must fit one model window.")]
+        [Description("With --timestamps: time this known text (lyrics, a script) instead of transcribing; '@file.txt' reads it from a file. The clip must fit one chunk (35 s for Cohere Transcribe; one window for Whisper), and the text is assumed to be in the audio.")]
         public string? AlignText { get; init; }
 
         /// <summary>Directory to save the transcript to.</summary>
