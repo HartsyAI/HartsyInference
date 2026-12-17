@@ -33,7 +33,7 @@ ImageResult image = await engine.Images.GenerateAsync(
 ```
 
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
-VoiceConversion, Fx, Embeddings, Decisions and Signals. Inspect the service interfaces for their request/result contracts.
+VoiceConversion, Fx, Embeddings, Decisions, Signals and LiveMusic. Inspect the service interfaces for their request/result contracts.
 
 Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
 Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
@@ -46,6 +46,13 @@ grows. `--cot full` makes the model write an ABC score first: it is off by defau
 quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
 model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
 ([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
+
+Live music streams 48 kHz stereo from Magenta RealTime 3 (`magenta-rt3`):
+text-to-music with live style changes; audio input and audio style prompts are not part of this version. `hartsy live-music "disco funk" --seconds 60 --then 30:"a jazz piano trio" -o out` renders a
+WAV with the style changed at 30 s, and `GET /v1/native/live-music/ws` streams it over a WebSocket that takes style and sampling changes
+while it plays. On an RTX 3060 (F32 checkpoint, 9.5 GB) a 60 s stream took 84.4 ms per 40 ms frame, real-time factor 2.11, so the 3060
+does not reach real time. Magenta RealTime by Google, CC-BY-4.0
+([status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#magenta-realtime-3)).
 
 Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
 on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
@@ -285,3 +292,5 @@ personal and revocable, so fetch them yourself with `hartsy pull` and do not hos
 The ACE Music V1 Flash weights (`acemusicflash`) need the credit "[ACE Music](https://acemusic.ai)" in every product that uses them, a
 notice to the licensor above USD 500,000 of yearly revenue, and a separate licence for a service whose main purpose is making music from
 its users' prompts ([licence](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)).
+The Magenta RealTime 3 weights (`magenta-rt3`) are CC-BY-4.0: credit "Magenta RealTime by Google" wherever they are used or shared
+([model card](https://huggingface.co/google/magenta-realtime-3)).

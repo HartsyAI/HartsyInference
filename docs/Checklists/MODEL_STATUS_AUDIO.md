@@ -102,6 +102,7 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 | **YuE2** (music, 3B AR+NAR) | ✅ | Shares only its name with YuE v1 — different stack, tokenizer, codec and sample rate. All six parity gates pass against `yue2_infer` 0.1.5: AR greedy logits + tokens, the exported KV prefix the acoustic stack consumes, the acoustic velocity, the full 32-step midpoint solve, the Oobleck VAE, and the logit processor. Generates up to six minutes of 48 kHz stereo with intelligible sung lyrics, via CLI, HTTP and the AudioLab extension. **Faster than the reference implementation end to end** ([details](#yue2)) |
 | **ACE Music V1 Flash** (music, 2B LM + flow) | ✅ | Not a version of ACE-Step. Every stage matches upstream on the released weights, in BF16 and with ComfyUI's INT8 ConvRot file. Writes songs of up to ten minutes at 48 kHz stereo through CLI and HTTP on an RTX 3060, with about 4 GB of card memory for its own use. Restricted licence: a credit must be shown, and a music generation service needs a separate one. ([details](#ace-music-v1-flash)) |
 | **MiniMax Music 3** | ✅ | Prompt ids exact; condition encoder, DiT block 0 and the full 36-layer DiT match diffusers (meanAbs < 1e-3); vocoder maxAbs 1e-4 with a distinct stereo fold; window/crop geometry reproduces the reference's 529408-sample stitch. Generates real 44.1 kHz stereo on CUDA. AR parity corr 0.9999989 on CUDA, flow parity corr 0.999996, and end-to-end output confirmed by ear as real music with intelligible sung lyrics. ([details](#minimax-music-3)) |
+| **Magenta RealTime 3** (`magenta-rt3`, live music, 48 kHz stereo) | 🔬 | Text-to-music with live style changes; audio input and audio style prompts are not part of this version. MusicCoCa, the depthformer and the SpectroStream decoder each match upstream; the 3060 does not reach real time (RTF 2.11). Nobody has listened to the output yet. ([details](#magenta-realtime-3)) |
 | **RVC** (voice conversion) | 🔬 | RMVPE front-end wired as the default F0 estimator (`VcCatalog.ConvertRvc`), corr 1.000000/maxAbs 9.5e-8 vs real `rmvpe.pt` ([details](../Checklists/PARITY_VERIFICATION.md)). YIN remains selectable via `f0_method`. RVC flow/decoder + index/protect/rms_mix_rate still pending. |
 | **Demucs** (separation) | ✅ e2e | Real htdemucs CPU output: four distinct stems; full numerical parity remains pending. See consumer-path evidence above. |
 | **Kim_Vocal_2** (vocal separation, UVR MDX-Net TFC-TDF-UNet, `-m kim-vocal-2`) | ✅ CPU, CUDA, Vulkan F32 | Matches the reference on the real weights (2026-11-26, `audio-separator` 0.30.2 + LongCat `separate_vocals`): every network block relRMS at most 1.2e-6, stem 8.1e-7, 16 kHz vocals against librosa `soxr_hq` 2.7e-4 with the first resampler stand-in, 2.5e-5 from python-soxr with the current one on a stand-in reference stem ([parity](PARITY_VERIFICATION.md)). Real CLI run: a constructed 8 s mix separates from SI-SDR 0.51 dB (mix) to 17.10 dB, 5 m 58 s on a Debug build. On a second speech clip the 44.1 kHz stem matches to 6.2e-7 and the 16 kHz hand-off to video recipes is 2.3e-4 from `soxr_hq`. The parity test also passes on CUDA (RTX 3060, two machines) and Vulkan (RTX 4090 and RTX 3060), 2026-11-26, `03be72744` and `12902f63b`; when those ran, Vulkan took the decoder's transposed convolutions on the host (31 to 41 s per chunk on one RTX 3060, about 1.3 s on CUDA); a Vulkan shader was added later on 2026-11-26. `fx separate` runs it on the engine's GPU backend: through the CLI on a server RTX 3060 (CUDA, 2026-11-26, `8a0ed543c`) the stem is 2.3e-5 relRMS from `main`'s CPU stem, 3 s against 139 to 143 s for a 7.44 s clip. On another RTX 3060 (same head, 2026-11-26) the CUDA and Vulkan stems are 1.1e-5 and 1.0e-5 relRMS from the CPU stem. The video pre-step stays on the CPU. SwarmUI: AudioLab does not offer the model yet; a local AudioLab change ran it in a separate instance with output bit-identical to the CLI (2026-11-26, engine `586847e90`). The out-of-memory fall back to the CPU triggered on a card under CUDA (server RTX 3060 with 728 MiB free, 2026-11-26, `586847e90`), with a stem bit-identical to an earlier CPU run there; it has not been triggered under Vulkan. Quantization and LoRA do not apply: the only released weights read for this port are 32-bit float ONNX (66.8 MB), with no quantized release to compare against, and a vocal separator takes no LoRA adapter; it runs in F32 only. `--separate-vocals` ran through LongCat-Video-Avatar 1.6 (server RTX 4090, 2026-11-26, `1ce13303a`): the output soundtrack is 20.06 dB SI-SDR against the clean speech, from a driving mix at -6.48 dB; lip sync and frame quality are not claimed. Licence of the weights unstated. ([details](../Research/KIM_VOCAL2_SEPARATOR.md)) |
@@ -222,6 +223,40 @@ The card peaked at 4.3 to 4.4 GiB in use, 0.6 GiB of it before the run. The proc
 Windows the private figure includes the card memory. The official app v0.2.2 made
 a 59 s song in 54.7 s in windows and in 57.5 s in one piece on the same card, as a warm server whose stages overlap, with its language model in
 INT8 on vLLM and its own music tokens.
+
+### Magenta RealTime 3
+
+Google's live music model (`google/magenta-realtime-3` @ `d432ee58`, CC-BY-4.0: credit "Magenta RealTime by Google"):
+text-to-music with live style changes; audio input and audio style prompts are not part of this version.
+A style prompt becomes 12 tokens through MusicCoCa (text encoder, mapper at seed 0 as upstream's `embed_style`, quantizer; on the CPU), the
+depthformer makes 12 codes per 40 ms frame from the style and the previous frames, and the SpectroStream decoder streams them to 1920 stereo
+samples at 48 kHz. A style change takes effect at the next frame.
+
+- CLI: `hartsy live-music "disco funk" --seconds 60 --then 30:"a jazz piano trio" -o out` writes a WAV. `--then SECONDS:prompt` may repeat;
+  `--temperature` (1.0), `--top-k` (30), `--style-guidance` (1.4) and `--seed` (0) set the sampling.
+- Engine: `engine.LiveMusic.OpenAsync(spec, request)` returns a stream with `Generate`, `SetStyle`, `SetStyleTokens` and `SetSampling`.
+  The model stays loaded between streams and an engine release closes the open ones.
+- API: `GET /v1/native/live-music/ws`. The first message opens the stream (`model`, `modelPath`, `request`, `leadFrames` 1 to 50, default 4,
+  `format` `pcm16` or `f32`); the server replies `ready`, then sends one binary message per frame, paced to stay at most `leadFrames` ahead
+  of playback. The client sends `{"type":"style","prompt":...}` or `{"type":"style","tokens":[...]}`, `{"type":"sampling",...}` and
+  `{"type":"close"}`; stats arrive every 5 s and at the end, with the count of frames that came late.
+- Files: the six files of the repository layout (`checkpoints/mrt3_base.safetensors`, the SpectroStream decoder and the four MusicCoCa files),
+  each pinned by sha256 in the catalogue. `--model-path` takes the folder or the checkpoint file.
+
+Measured on an RTX 3060 12 GB (CUDA, F32 checkpoint, 2026-12-17):
+
+| Run | ms per 40 ms frame | Real-time factor | Peak card use | Weights left on the host | Load |
+|---|---|---|---|---|---|
+| 60 s stream, style change at 30 s | 84.4 | 2.11 | 11.22 of 12.9 GB | 150 MB | 10.9 s warm, 78 s cold |
+
+The 3060 does not reach real time: the stream needs a frame in under 40 ms and takes about twice that. A short run of 50 frames took
+134.8 ms per frame (RTF 3.37, 11.15 GB, 184 MB on the host), as the first frames are slower. A 20 s CLI run gave 72.1 ms per frame (RTF 1.80).
+Nobody has listened to the output yet; what is known is from numbers only. The 60 s WAV is non-silent throughout (RMS 0.04 to 0.15 per
+second), its spectral centroid falls from about 4.7 kHz to about 2.5 kHz after the change to "a jazz piano trio", and 184 samples reach full scale.
+
+Through the engine on CUDA, "disco funk" and "a jazz piano trio" give upstream's golden style tokens. Not run: Vulkan, the 4090, a
+listening check. Not in this version: audio input and audio style prompts, prefill from a recording, and a BF16 checkpoint
+([ROADMAP](ROADMAP.md#magenta-realtime-3-left-out-of-the-first-version-model_status_audiomd)).
 
 ### YuE2
 
