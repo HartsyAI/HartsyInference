@@ -46,4 +46,54 @@ public sealed class GgufQ2KReferenceParityTests
         string hash = Convert.ToHexString(SHA256.HashData(decoded.AsReadOnlySpan<byte>())).ToLowerInvariant();
         Assert.Equal(ReferenceSha256, hash);
     }
+
+    /// <summary>Every <c>.q2k</c> file that <c>tests/python-reference/dump_gguf_q2k_reference.py</c> wrote to
+    /// <c>GGUF_Q2K_REF_DIR</c> decodes to its <c>.ref.f32</c> bit for bit, in F32 and as BF16 rounded to nearest even.</summary>
+    [Q2KReferenceDumpFact]
+    [Trait("Category", "Integration")]
+    public void TheDumpedWeightsDecodeAsGgufPyDecodesThem()
+    {
+        string folder = Environment.GetEnvironmentVariable(Q2KReferenceDumpFactAttribute.Variable)!;
+        string[] files = Directory.GetFiles(folder, "*.q2k");
+        Assert.NotEmpty(files);
+        foreach (string file in files)
+        {
+            byte[] bytes = File.ReadAllBytes(file);
+            float[] reference = new float[bytes.Length / DType.Q2_K.BlockByteSize * DType.Q2_K.BlockElementCount];
+            byte[] referenceBytes = File.ReadAllBytes(Path.ChangeExtension(file, ".ref.f32"));
+            Assert.Equal(reference.Length * sizeof(float), referenceBytes.Length);
+            Buffer.BlockCopy(referenceBytes, 0, reference, 0, referenceBytes.Length);
+            using Tensor packed = new(new TensorShape(reference.Length), DType.Q2_K);
+            bytes.CopyTo(packed.AsSpan<byte>());
+
+            using Tensor wide = GgufDequantizer.Dequantize(packed, DType.F32);
+            using Tensor narrow = GgufDequantizer.Dequantize(packed, DType.BF16);
+
+            ReadOnlySpan<float> values = wide.AsReadOnlySpan<float>();
+            ReadOnlySpan<ushort> bits = narrow.AsReadOnlySpan<ushort>();
+            for (int i = 0; i < reference.Length; i++)
+            {
+                uint expected = BitConverter.SingleToUInt32Bits(reference[i]);
+                if (BitConverter.SingleToUInt32Bits(values[i]) != expected)
+                    Assert.Fail($"{Path.GetFileName(file)}[{i}]: {values[i]} against gguf-py {reference[i]}");
+                ushort expectedBf16 = (ushort)((expected + 0x7FFF + ((expected >> 16) & 1)) >> 16);
+                if (bits[i] != expectedBf16)
+                    Assert.Fail($"{Path.GetFileName(file)}[{i}]: BF16 {bits[i]:X4} against {expectedBf16:X4}");
+            }
+        }
+    }
+}
+
+/// <summary>Runs only when <c>GGUF_Q2K_REF_DIR</c> names a folder the gguf-py dump script wrote, and says so when it does not.</summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+internal sealed class Q2KReferenceDumpFactAttribute : FactAttribute
+{
+    public const string Variable = "GGUF_Q2K_REF_DIR";
+
+    public Q2KReferenceDumpFactAttribute()
+    {
+        string? folder = Environment.GetEnvironmentVariable(Variable);
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            Skip = $"SKIPPED: {Variable} names no gguf-py dump folder; the real-weight comparison did not run.";
+    }
 }
