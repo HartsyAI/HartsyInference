@@ -6,20 +6,18 @@ namespace HartsyInference.LLM.Qwen4;
 /// <c>block_count - nextn_predict_layers</c> blocks as the trunk. The draft block's tensors are never loaded, placed or charged to a device.</summary>
 public static class Qwen4MtpLayout
 {
-    private const string Arch = "qwen4exp";
-
     /// <summary>The draft blocks the file declares (<c>nextn_predict_layers</c>), 0 when it declares none.</summary>
     public static int DraftLayers(GgufMetadata metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
-        return Math.Max(0, metadata.GetInteger($"{Arch}.nextn_predict_layers"));
+        return Math.Max(0, metadata.GetInteger($"{Qwen4GgufArchitecture.Of(metadata)}.nextn_predict_layers"));
     }
 
     /// <summary>The blocks the trunk runs: <c>block_count</c> without the draft blocks.</summary>
     /// <exception cref="InvalidDataException">The draft blocks are as many as the file's blocks, or <c>block_count</c> is missing.</exception>
     public static int TrunkLayers(GgufMetadata metadata)
     {
-        int blocks = metadata.GetInteger($"{Arch}.block_count");
+        int blocks = metadata.GetInteger($"{Qwen4GgufArchitecture.Of(metadata)}.block_count");
         int trunk = blocks - DraftLayers(metadata);
         if (blocks < 1 || trunk < 1)
             throw new InvalidDataException($"The qwen4exp GGUF has block_count {blocks} and nextn_predict_layers {DraftLayers(metadata)}; the trunk needs at least one block.");
