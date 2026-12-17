@@ -81,6 +81,17 @@ public static class AudioEndpoints
         app.MapPost("/v1/native/music/stream", async Task<IResult> (NativeMusicRequest req, IInferenceEngine engine,
             [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue, HttpContext ctx, CancellationToken ct) =>
         {
+            // The checkpoint's header is read before any stream opens, so a file that is not a checkpoint gets the plain route's status.
+            ModelSpec spec;
+            try
+            {
+                spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
+                engine.Music.CheckCheckpoint(spec);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return GenerationErrors.Map(ex);
+            }
             await SseHelpers.RunAsync(ctx, queue, async (writer, jsonOptions) =>
             {
                 bool written = false;
@@ -91,7 +102,6 @@ public static class AudioEndpoints
                 });
                 try
                 {
-                    ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
                     AudioResult result = await engine.Music.GenerateAsync(spec, req.Request, progress, ct);
                     writer.TryWrite(SseHelpers.Event("complete",
                         WithSavedPath(result, ArtifactPersistence.Save(req, result.Data, req.Request.Prompt, result.Format)), jsonOptions));

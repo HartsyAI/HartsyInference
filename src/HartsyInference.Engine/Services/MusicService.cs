@@ -7,6 +7,7 @@ using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
 
@@ -92,6 +93,15 @@ public sealed class MusicService : IMusicService
     /// <inheritdoc/>
     public void Validate(ModelSpec spec, MusicRequest request, bool scoreOnly = false)
         => Check(spec, request, scoreOnly ? "plan a score" : null);
+
+    /// <inheritdoc/>
+    public void CheckCheckpoint(ModelSpec spec)
+    {
+        string? path = AudioModelSelector.Parse(spec).LocalPath;
+        if (path is not { Length: > 0 } || !File.Exists(path))
+            return;
+        using CheckpointSource _ = CheckpointSource.Open(path);
+    }
 
     /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>
     private readonly record struct CheckedRequest(AudioModelSelector Selector, MusicRequest Request, IReadOnlyList<string> Ignored);

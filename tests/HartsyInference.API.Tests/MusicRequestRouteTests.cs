@@ -42,7 +42,7 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
     [InlineData("/v1/native/music/score", "yue2", """{"prompt":"la","yue2Cot":"sideways"}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"la","yue2Cot":"sideways"}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"la","duration":901}""", HttpStatusCode.BadRequest)]
-    [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"la","loras":{"entries":[{"model":"x","weight":1}]}}""", HttpStatusCode.OK)]
+    [InlineData("/v1/native/music/stream", "yue2", """{"prompt":"la","loras":{"entries":[{"model":"x","weight":1}]}}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music", "yue2", """{"prompt":"la","temperature":-1}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music", "yue2", """{"prompt":"la","duration":901}""", HttpStatusCode.BadRequest)]
     [InlineData("/v1/native/music", "yue2", """{"prompt":"la","loras":{"entries":[{"model":"x","weight":1}]}}""", HttpStatusCode.BadRequest)]
@@ -57,18 +57,10 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
         Assert.True(status == response.StatusCode, $"{route}: {(int)response.StatusCode} {text}");
         if (request.Contains("\"loras\""))
         {
-            if (route.EndsWith("/stream", StringComparison.Ordinal))
-            {
-                // The stream opens and reaches its loading stage; the checkpoint format check fails there, and the error event is generic.
-                // This row does not show that no model loads: it shows that the stream reaches loading.
-                Assert.Contains("\"stage\":\"loading\"", text);
-                Assert.Contains("event: error", text);
-            }
-            else
-            {
-                // The music route answers before any load: the checkpoint format check, which reads only the header, is the answer.
-                Assert.Contains("neither safetensors nor GGUF", text);
-            }
+            // Both routes refuse a checkpoint that is not a model at its header check, which reads the header and loads no weights.
+            // The answer is the plain status with the checkpoint's message, and no stream was opened (no SSE event in the body).
+            Assert.Contains("neither safetensors nor GGUF", text);
+            Assert.DoesNotContain("event: ", text);
         }
     }
 }
