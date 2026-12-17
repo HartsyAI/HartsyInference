@@ -158,7 +158,7 @@ internal static class VideoProfileResolver
             return InvalidH3Plan(spec, request, recipe, issues);
         }
 
-        ValidateH3Structure(header.Descriptors, issues);
+        ValidateH3Structure(header.Descriptors, issues, header.DecodedWeights);
         string quantization = DetectFormat(header.Descriptors);
         componentPaths["transformer"] = checkpointPath;
         componentFormats["transformer"] = quantization;
@@ -1661,18 +1661,19 @@ internal static class VideoProfileResolver
     {
         CheckpointHeader header = CheckpointHeader.Read(path);
         // A grouped INT8 weight (the w6a8 DiT) is checked at the [N, K] shape its load decodes to, not its packed width.
-        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors = header.Format == HartsyInference.Core.Models.ModelFormat.SafeTensors
-            ? GroupedInt8HeaderView.Apply(path, header.Descriptors)
-            : header.Descriptors;
+        GroupedInt8Header grouped = GroupedInt8HeaderView.Apply(path, header);
         return new HeaderSnapshot(
-            new Dictionary<string, SafeTensorDescriptor>(descriptors, StringComparer.Ordinal),
-            new Dictionary<string, string>(header.Metadata, StringComparer.Ordinal));
+            new Dictionary<string, SafeTensorDescriptor>(grouped.Descriptors, StringComparer.Ordinal),
+            new Dictionary<string, string>(header.Metadata, StringComparer.Ordinal), grouped.DecodedWeights);
     }
 
+    /// <param name="decodedWeights">The <c>.weight</c> keys <see cref="GroupedInt8HeaderView"/> recognised as grouped INT8
+    /// layers, whose companions it checked; every other I8 weight needs a <c>weight_scale</c>.</param>
     internal static void ValidateH3Structure(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
-        List<VideoPlanIssue> issues)
+        List<VideoPlanIssue> issues, IReadOnlySet<string>? decodedWeights = null)
     {
         Dictionary<string, SafeTensorDescriptor> normalized = NormalizeDescriptors(descriptors);
+        HashSet<string> grouped = new((decodedWeights ?? (IEnumerable<string>)[]).Select(NormalizeKey), StringComparer.Ordinal);
         ValidateH3Shape(normalized, "video_patch_proj.weight", issues, 5376, 96);
         ValidateH3Shape(normalized, "video_patch_proj.bias", issues, 5376);
         ValidateH3Shape(normalized, "audio_patch_proj.weight", issues, 5376, 32);
@@ -1744,10 +1745,10 @@ internal static class VideoProfileResolver
                     $"MiniMax-H3 transformer tensor '{entry.Key}' uses unsupported U8 packed weights.",
                     nameof(ModelSpec.LocalPath)));
             }
-            // A grouped INT8 layer carries s_rel and s_channel instead of weight_scale; GroupedInt8HeaderView checked
-            // those when it gave the weight its logical shape, and a layer it did not recognise keeps a packed width that
-            // fails the shape checks above.
-            if (entry.Value.DType == DType.I8 && !normalized.ContainsKey(stem + ".weight_s_rel"))
+            // A grouped INT8 layer carries s_rel and s_channel instead of weight_scale, and GroupedInt8HeaderView checked
+            // them when it gave the weight its logical shape. Only a layer it recognised skips the weight_scale check: an
+            // s_rel key beside some other descriptor is still an int8_tensorwise layer that needs its scale.
+            if (entry.Value.DType == DType.I8 && !grouped.Contains(entry.Key))
             {
                 ValidateInt8Companions(normalized, stem, entry.Value, "video.checkpoint", nameof(ModelSpec.LocalPath),
                     issues);
@@ -2257,18 +2258,22 @@ internal static class VideoProfileResolver
         Dictionary<string, SafeTensorDescriptor> normalized = new Dictionary<string, SafeTensorDescriptor>(StringComparer.Ordinal);
         foreach (KeyValuePair<string, SafeTensorDescriptor> entry in descriptors)
         {
-            string key = entry.Key;
-            foreach (string prefix in new[] { "model.diffusion_model.", "diffusion_model.", "transformer." })
-            {
-                if (key.StartsWith(prefix, StringComparison.Ordinal))
-                {
-                    key = key[prefix.Length..];
-                    break;
-                }
-            }
-            normalized[key] = entry.Value;
+            normalized[NormalizeKey(entry.Key)] = entry.Value;
         }
         return normalized;
+    }
+
+    /// <summary>A transformer key without its bundle prefix, as <see cref="NormalizeDescriptors"/> keys it.</summary>
+    private static string NormalizeKey(string key)
+    {
+        foreach (string prefix in new[] { "model.diffusion_model.", "diffusion_model.", "transformer." })
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return key[prefix.Length..];
+            }
+        }
+        return key;
     }
 
     private static void ValidateH3Shape(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, string key,
@@ -3140,5 +3145,5 @@ internal static class VideoProfileResolver
         new VideoPlanIssue { Code = code, Severity = VideoPlanIssueSeverity.Warning, Message = message, Field = field };
 
     private sealed record HeaderSnapshot(IReadOnlyDictionary<string, SafeTensorDescriptor> Descriptors,
-        IReadOnlyDictionary<string, string> Metadata);
+        IReadOnlyDictionary<string, string> Metadata, IReadOnlySet<string> DecodedWeights);
 }

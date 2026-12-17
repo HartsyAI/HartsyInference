@@ -1,6 +1,7 @@
 using System.Text;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -20,13 +21,14 @@ public sealed class MiniMaxH3W6A8PlannerTests
     public void PublishedW6A8LayoutPassesTheH3StructureChecks()
     {
         Dictionary<string, SafeTensorDescriptor> raw = W6A8Header(out Dictionary<string, string> blobs);
-        IReadOnlyDictionary<string, SafeTensorDescriptor> view =
-            GroupedInt8HeaderView.Apply(raw, blob => Encoding.UTF8.GetBytes(blobs[blob.Name]), "w6a8");
+        GroupedInt8Header read = GroupedInt8HeaderView.Apply(raw, blob => Encoding.UTF8.GetBytes(blobs[blob.Name]), "w6a8");
+        IReadOnlyDictionary<string, SafeTensorDescriptor> view = read.Descriptors;
 
         List<VideoPlanIssue> issues = [];
-        VideoProfileResolver.ValidateH3Structure(view, issues);
+        VideoProfileResolver.ValidateH3Structure(view, issues, read.DecodedWeights);
 
         Assert.Empty(issues);
+        Assert.Equal(201, read.DecodedWeights.Count);
         Assert.Equal(new TensorShape(21504, 5376), view["blocks.49.attn.qkv_proj.weight"].Shape);
         Assert.Equal(new TensorShape(5376, 14336), view["blocks.0.mlp.fc2.weight"].Shape);
         Assert.Equal(new TensorShape(96, 5376), view["final_layer.video_out.weight"].Shape);
@@ -43,6 +45,53 @@ public sealed class MiniMaxH3W6A8PlannerTests
 
         Assert.Contains(issues, static i => i.Code == "video.checkpoint.tensor_shape_invalid"
             && i.Message.Contains("'blocks.0.attn.qkv_proj.weight' must be [21504,5376]", StringComparison.Ordinal));
+    }
+
+    /// <summary>An I8 layer with an <c>s_rel</c> key whose descriptor is not a grouped format is an ordinary int8 layer to the
+    /// view, so the planner still asks it for a weight_scale instead of skipping the check on the key alone.</summary>
+    [Fact]
+    public void AnSRelKeyBesideANonGroupedDescriptorStillNeedsItsWeightScale()
+    {
+        Dictionary<string, SafeTensorDescriptor> raw = W6A8Header(out Dictionary<string, string> blobs);
+        const string stem = "token_refiner.blocks.0.attn.qkv_proj";
+        raw.Remove(stem + ".weight_scale");
+        raw[stem + ".weight_s_rel"] = new SafeTensorDescriptor
+        {
+            Name = stem + ".weight_s_rel", DType = DType.F8E4M3, Shape = new TensorShape(21504, 168), DataOffset = 0,
+            ByteLength = 21504L * 168,
+        };
+        GroupedInt8Header read = GroupedInt8HeaderView.Apply(raw, blob => Encoding.UTF8.GetBytes(blobs[blob.Name]), "w6a8");
+
+        List<VideoPlanIssue> issues = [];
+        VideoProfileResolver.ValidateH3Structure(read.Descriptors, issues, read.DecodedWeights);
+
+        Assert.DoesNotContain(stem + ".weight", read.DecodedWeights);
+        VideoPlanIssue issue = Assert.Single(issues);
+        Assert.Equal("video.checkpoint.quant_companion_missing", issue.Code);
+        Assert.Contains(stem, issue.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The memory estimate counts the decoded grouped weights as owned host memory at their decoded N·K bytes, not as
+    /// mapped file pages at their packed size.</summary>
+    [Fact]
+    public void HostEstimateCountsDecodedGroupedWeightsAsOwned()
+    {
+        Dictionary<string, SafeTensorDescriptor> raw = W6A8Header(out Dictionary<string, string> blobs);
+        GroupedInt8Header read = GroupedInt8HeaderView.Apply(raw, blob => Encoding.UTF8.GetBytes(blobs[blob.Name]), "w6a8");
+        long decodedBytes = read.DecodedWeights.Sum(key => read.Descriptors[key].ByteLength);
+        long packedBytes = read.DecodedWeights.Sum(key => raw[key].ByteLength);
+
+        CheckpointWeightInventory packed = CheckpointWeightInventory.FromDescriptors(raw.Values);
+        CheckpointWeightInventory decoded = CheckpointWeightInventory.FromFiles(
+            [((IEnumerable<SafeTensorDescriptor>)read.Descriptors.Values, MemoryComponent.Denoiser, read.DecodedWeights)]);
+        (long packedOwned, long packedMapped) = packed.HostBytes(MemoryComponent.Denoiser, null, null, embeddingToF32: false);
+        (long owned, long mapped) = decoded.HostBytes(MemoryComponent.Denoiser, null, null, embeddingToF32: false);
+
+        Assert.Equal(19_268_100_096L, decodedBytes); // 50 blocks of 385,351,680 parameters plus the 96-row head, 1 byte each.
+        Assert.Equal(packedOwned + decodedBytes, owned);
+        Assert.Equal(packedMapped - packedBytes, mapped);
+        Assert.Equal(packed.ResidentBytes(MemoryComponent.Denoiser, _ => true) + decodedBytes - packedBytes,
+            decoded.ResidentBytes(MemoryComponent.Denoiser, _ => true));
     }
 
     [Fact]

@@ -73,7 +73,9 @@ public sealed class W6A8Int8LoadTests
         {
             SafeTensorsWriter.Save(path, source);
             CheckpointHeader header = CheckpointHeader.Read(path);
-            IReadOnlyDictionary<string, SafeTensorDescriptor> view = GroupedInt8HeaderView.Apply(path, header.Descriptors);
+            GroupedInt8Header read = GroupedInt8HeaderView.Apply(path, header);
+            IReadOnlyDictionary<string, SafeTensorDescriptor> view = read.Descriptors;
+            Assert.Equal(["blk.fc.weight"], read.DecodedWeights);
 
             Assert.Equal(new TensorShape(Rows, K * 3 / 4), header.Descriptors["blk.fc.weight"].Shape);
             SafeTensorDescriptor logical = view["blk.fc.weight"];
@@ -111,7 +113,9 @@ public sealed class W6A8Int8LoadTests
         {
             ["blk.fc.weight"] = Describe("blk.fc.weight", DType.I8, Rows, K),
         };
-        Assert.Same(descriptors, GroupedInt8HeaderView.Apply(descriptors, _ => throw new InvalidOperationException("no read"), "test"));
+        GroupedInt8Header read = GroupedInt8HeaderView.Apply(descriptors, _ => throw new InvalidOperationException("no read"), "test");
+        Assert.Same(descriptors, read.Descriptors);
+        Assert.Empty(read.DecodedWeights);
     }
 
     /// <summary>A 6-bit code per cell, covering 1..63 across the tensor.</summary>

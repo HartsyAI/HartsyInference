@@ -1,5 +1,7 @@
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 using Microsoft.Win32.SafeHandles;
 
@@ -13,21 +15,33 @@ namespace HartsyInference.ModelAssets.Quant;
 /// <c>group_size</c>, which lives in the layer's <c>.comfy_quant</c> blob, so this reads those blobs (tens of bytes each)
 /// and nothing else of the payload.</para>
 /// <para>A rewritten descriptor keeps its dtype (I8) and data offset; its <see cref="SafeTensorDescriptor.ByteLength"/> is
-/// the decoded grid's, N·K, so shape, dtype and length agree. It describes what the load holds, not where to read.</para></remarks>
+/// the decoded grid's, N·K, so shape, dtype and length agree. It describes what the load holds, not where to read. The load
+/// decodes those weights into owned host memory at open (<c>CheckpointSource</c>), which is why
+/// <see cref="GroupedInt8Header.DecodedWeights"/> names them: a memory estimate counts them as owned, not as mapped file
+/// pages.</para></remarks>
 public static class GroupedInt8HeaderView
 {
-    /// <summary>Returns <paramref name="descriptors"/> with every grouped INT8 weight at its logical shape, or the same
-    /// dictionary when the file has none.</summary>
+    /// <summary><see cref="Apply(string, IReadOnlyDictionary{string, SafeTensorDescriptor})"/> over a header already read from
+    /// <paramref name="path"/>; a GGUF header, which carries no ComfyUI descriptors, passes through.</summary>
+    public static GroupedInt8Header Apply(string path, CheckpointHeader header)
+    {
+        ArgumentNullException.ThrowIfNull(header);
+        return header.Format == ModelFormat.SafeTensors
+            ? Apply(path, header.Descriptors)
+            : new GroupedInt8Header(header.Descriptors, NoWeights);
+    }
+
+    /// <summary>Returns <paramref name="descriptors"/> with every grouped INT8 weight at its logical shape, and those weights'
+    /// keys; the same dictionary and no keys when the file has none.</summary>
     /// <exception cref="HartsyInferenceException">A layer declares a grouped format but its companions are missing or its
     /// packed width does not hold the declared codes.</exception>
-    public static IReadOnlyDictionary<string, SafeTensorDescriptor> Apply(string path,
-        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
+    public static GroupedInt8Header Apply(string path, IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(descriptors);
         // Only a header that has grouped scales is opened again, so every other file costs one key scan.
         if (!HasGroupedScales(descriptors))
-            return descriptors;
+            return new GroupedInt8Header(descriptors, NoWeights);
         using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         return Apply(descriptors, blob => ReadBlob(handle, blob, path), path);
     }
@@ -35,16 +49,16 @@ public static class GroupedInt8HeaderView
     /// <summary><see cref="Apply(string, IReadOnlyDictionary{string, SafeTensorDescriptor})"/> with the
     /// <c>.comfy_quant</c> bytes supplied by <paramref name="readBlob"/> rather than read from a file.</summary>
     /// <param name="source">Names the checkpoint in a refusal.</param>
-    public static IReadOnlyDictionary<string, SafeTensorDescriptor> Apply(
-        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, Func<SafeTensorDescriptor, byte[]> readBlob,
-        string source)
+    public static GroupedInt8Header Apply(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
+        Func<SafeTensorDescriptor, byte[]> readBlob, string source)
     {
         ArgumentNullException.ThrowIfNull(descriptors);
         ArgumentNullException.ThrowIfNull(readBlob);
         if (!HasGroupedScales(descriptors))
-            return descriptors;
+            return new GroupedInt8Header(descriptors, NoWeights);
 
         Dictionary<string, SafeTensorDescriptor>? result = null;
+        HashSet<string> decoded = new(StringComparer.Ordinal);
         foreach ((string key, SafeTensorDescriptor blob) in descriptors)
         {
             if (!key.EndsWith(ComfyQuantDescriptor.Suffix, StringComparison.Ordinal)
@@ -52,26 +66,21 @@ public static class GroupedInt8HeaderView
             {
                 continue;
             }
-            ComfyQuantDescriptor? quant = ComfyQuantDescriptor.TryParse(TrimPadding(readBlob(blob)));
+            ComfyQuantDescriptor? quant = ComfyQuantDescriptor.TryParsePadded(readBlob(blob));
             if (quant is null || !W4A8ConvRotCodec.IsFormat(quant.Format))
                 continue;
             string stem = key[..^ComfyQuantDescriptor.Suffix.Length];
             (result ??= new Dictionary<string, SafeTensorDescriptor>(descriptors, StringComparer.Ordinal))[stem + ".weight"] =
                 Logical(stem, quant, descriptors, source);
+            decoded.Add(stem + ".weight");
         }
-        return result ?? descriptors;
+        return new GroupedInt8Header(result ?? descriptors, decoded);
     }
+
+    private static readonly IReadOnlySet<string> NoWeights = new HashSet<string>(StringComparer.Ordinal);
 
     private static bool HasGroupedScales(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors) =>
         descriptors.Keys.Any(key => key.EndsWith(".weight_s_rel", StringComparison.Ordinal));
-
-    /// <summary>A fixed-width U8 blob can carry trailing NUL padding, as CheckpointConvertUtils.TryReadComfyQuant allows.</summary>
-    private static ReadOnlySpan<byte> TrimPadding(ReadOnlySpan<byte> bytes)
-    {
-        int end = bytes.Length;
-        while (end > 0 && bytes[end - 1] == 0) end--;
-        return bytes[..end];
-    }
 
     private static SafeTensorDescriptor Logical(string stem, ComfyQuantDescriptor quant,
         IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, string path)
@@ -83,8 +92,7 @@ public static class GroupedInt8HeaderView
             throw new HartsyInferenceException(
                 $"'{path}': '{stem}' declares {quant.Format} but lacks its weight, weight_s_rel or weight_s_channel.");
         }
-        // ComfyUI's default group, as CheckpointConvertUtils.DequantW4A8 decodes it.
-        int group = quant.GroupSize > 0 ? quant.GroupSize : 16;
+        int group = quant.EffectiveGroupSize;
         long rows = weight.Shape.Rank == 2 ? weight.Shape[0] : -1;
         long k = sRel.Shape.Rank == 2 ? sRel.Shape[1] * group : -1;
         int? bits = rows < 0 ? null : W4A8ConvRotCodec.TryBitsFor(weight.Shape[1], k);
@@ -121,3 +129,9 @@ public static class GroupedInt8HeaderView
         return bytes;
     }
 }
+
+/// <summary>A header as <see cref="GroupedInt8HeaderView"/> reads it.</summary>
+/// <param name="Descriptors">Every tensor, grouped INT8 weights at their logical <c>[N, K]</c> shape.</param>
+/// <param name="DecodedWeights">The <c>.weight</c> keys of the grouped layers the load decodes into owned memory.</param>
+public sealed record GroupedInt8Header(IReadOnlyDictionary<string, SafeTensorDescriptor> Descriptors,
+    IReadOnlySet<string> DecodedWeights);

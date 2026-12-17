@@ -772,10 +772,7 @@ public static unsafe class CheckpointConvertUtils
         ArgumentNullException.ThrowIfNull(blob);
         if (blob.DType != DType.U8 || blob.ElementCount is <= 0 or > 4096)
             return null;
-        ReadOnlySpan<byte> bytes = blob.AsReadOnlySpan<byte>();
-        int end = bytes.Length;
-        while (end > 0 && bytes[end - 1] == 0) end--;
-        return ComfyQuantDescriptor.TryParse(bytes[..end]);
+        return ComfyQuantDescriptor.TryParsePadded(blob.AsReadOnlySpan<byte>());
     }
 
     /// <summary>Decodes every ComfyUI <c>asym_w4a8_int8</c> (4- or 6-bit) and <c>w6a8_int8</c> layer (<see cref="W4A8ConvRotCodec"/>;
@@ -819,7 +816,7 @@ public static unsafe class CheckpointConvertUtils
                 }
                 result.TryGetValue(weightKey + "_codebook", out Tensor? codebook);
                 result.TryGetValue(weightKey + "_correction", out Tensor? correction);
-                int groupSize = descriptor.GroupSize > 0 ? descriptor.GroupSize : 16;
+                int groupSize = descriptor.EffectiveGroupSize;
                 int declaredBits = W4A8ConvRotCodec.DeclaredBits(descriptor.Format);
                 if (declaredBits > 0 && (packed.Shape.Rank != 2 || sRel.Shape.Rank != 2
                     || W4A8ConvRotCodec.TryBitsFor(packed.Shape[1], sRel.Shape[1] * groupSize) != declaredBits))
