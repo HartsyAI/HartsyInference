@@ -359,6 +359,7 @@ public sealed class Yue2LoraInt8CudaTests(ITestOutputHelper output) : IDisposabl
         float[][] second = ArLogits(cuda, ar.Lm);
         for (int i = 0; i < first.Length; i++)
         {
+            Assert.All(first[i], v => Assert.True(float.IsFinite(v)));
             Assert.Equal(first[i], second[i]);
         }
 
@@ -375,6 +376,7 @@ public sealed class Yue2LoraInt8CudaTests(ITestOutputHelper output) : IDisposabl
         cuda.PreloadWeights(acousticWeights);
         AssertFactors(cuda, acousticWeights, resident: true, "after preloading the acoustic stack again");
         float[] secondVelocity = Velocity(cuda, acoustic.Transformer, prefix, state);
+        Assert.All(firstVelocity, v => Assert.True(float.IsFinite(v), "the first velocity holds a value that is not finite"));
         Assert.Equal(firstVelocity, secondVelocity);
     }
 
