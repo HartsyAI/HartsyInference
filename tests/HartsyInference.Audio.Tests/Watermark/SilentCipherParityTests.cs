@@ -188,6 +188,41 @@ public sealed class SilentCipherParityTests(ITestOutputHelper output)
         output.WriteLine($"{device}: {seconds:F1} s of audio: embed {embed:F2} s ({embed / seconds:F2} s per audio second), detect {detect:F2} s ({detect / seconds:F2} s per audio second); managed heap {before / 1048576} MiB before");
     }
 
+    [CudaRealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
+    public void TmpProfile()
+    {
+        using SilentCipherModel model0 = SilentCipherModel.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_DIR")!);
+        using SafeTensorsLoader dump = new();
+        dump.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_REF")!);
+        Dictionary<string, Tensor> r = dump.GetAllTensors();
+        float[] carrier = Floats(r["carrier"]);
+        int frames = (int)r["carrier"].Shape[1];
+        int[] row = SilentCipherMessage.Encode(IrodoriPayload);
+        using CudaBackend cuda = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        using CpuBackend cpu = new();
+        float[] reference = model0.WithConvTileColumns(16).MessagePattern(cpu, carrier, frames, row);
+        foreach (int tile in new[] { 16, 64, 256 })
+        {
+            SilentCipherModel model = model0.WithConvTileColumns(tile);
+            _ = model.MessagePattern(cuda, carrier, frames, row);
+            SilentCipherLayer.TmpConv = SilentCipherLayer.TmpAct = SilentCipherLayer.TmpNorm = 0; SilentCipherLayer.TmpConvCalls = 0;
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            float[] p = model.MessagePattern(cuda, carrier, frames, row);
+            double all = sw.Elapsed.TotalSeconds;
+            sw.Restart();
+            _ = model.ReadSymbols(cuda, carrier, frames);
+            double read = sw.Elapsed.TotalSeconds;
+            output.WriteLine($"TMP tile {tile}: pattern {all:F2} s (conv {SilentCipherLayer.TmpConv:F2} s in {SilentCipherLayer.TmpConvCalls} calls, sigmoid+mul {SilentCipherLayer.TmpAct:F2} s, norm {SilentCipherLayer.TmpNorm:F2} s), readsymbols {read:F2} s, error vs CPU {RelativeError(p, reference):E2}");
+        }
+        float[] x = new float[(int)(frames * 2048)];
+        System.Diagnostics.Stopwatch sw2 = System.Diagnostics.Stopwatch.StartNew();
+        (float[] m, float[] ph, int f) = model0.Analyze(x);
+        output.WriteLine($"TMP analyze {sw2.Elapsed.TotalSeconds:F3} s");
+        sw2.Restart();
+        _ = model0.Synthesize(carrier, carrier, frames, x.Length - 1);
+        output.WriteLine($"TMP synthesize {sw2.Elapsed.TotalSeconds:F3} s");
+    }
+
     private static float[] Floats(Tensor t) => t.AsReadOnlySpan<float>().ToArray();
 
     private static int Misses(int[] actual, ReadOnlySpan<int> expected)

@@ -64,11 +64,17 @@ public sealed class SilentCipherModel : IAudioWatermarkEmbedder, IAudioWatermark
     /// <inheritdoc/>
     public int PayloadBytes => Config.PayloadBytes;
 
-    /// <summary>Frames the convolutions take at a time. Only the working memory depends on it, not the result.</summary>
+    /// <summary>Frames the convolutions take at a time on the CPU. Only the working memory depends on it, not the result.</summary>
     public int ConvTileColumns { get; private init; } = 16;
 
+    /// <summary>Frames the convolutions take at a time on a GPU backend. Each tile is a host round trip (the slice goes up, the result comes back), so the tile is as
+    /// wide as the card's working memory allows: a clip up to 256 frames (about 12 s) is one tile and the convolution, sigmoid and product stay on the device.</summary>
+    public int GpuConvTileColumns { get; private init; } = 256;
+
+    private int TileFor(IBackend backend) => backend.Device.IsGpu ? GpuConvTileColumns : ConvTileColumns;
+
     /// <summary>The same networks with another convolution tile (shares the weights; dispose only the original).</summary>
-    internal SilentCipherModel WithConvTileColumns(int tileColumns) => new(this) { ConvTileColumns = tileColumns };
+    internal SilentCipherModel WithConvTileColumns(int tileColumns) => new(this) { ConvTileColumns = tileColumns, GpuConvTileColumns = tileColumns };
 
     private SilentCipherModel(SilentCipherModel other)
     {
@@ -217,7 +223,7 @@ public sealed class SilentCipherModel : IAudioWatermarkEmbedder, IAudioWatermark
     /// the non-negative <c>[band, frames]</c> block that is subtracted (after the utterance scale) from the lowest rows.</summary>
     internal float[] MessagePattern(IBackend backend, float[] magnitude, int frames, int[] row)
     {
-        int band = Config.MessageBandSize, bins = Config.Bins, tile = ConvTileColumns;
+        int band = Config.MessageBandSize, bins = Config.Bins, tile = TileFor(backend);
         using Tensor carrier = new(new TensorShape(1, 1, bins, frames), DType.F32);
         magnitude.AsSpan(0, bins * frames).CopyTo(carrier.AsSpan<float>());
 
@@ -260,7 +266,7 @@ public sealed class SilentCipherModel : IAudioWatermarkEmbedder, IAudioWatermark
         using Tensor carrier = new(new TensorShape(1, 1, band, frames), DType.F32);
         magnitude.AsSpan(0, band * frames).CopyTo(carrier.AsSpan<float>());
 
-        using Tensor h = _messageDecoder!.Forward(backend, carrier, ConvTileColumns);   // [1, dim, band, frames]
+        using Tensor h = _messageDecoder!.Forward(backend, carrier, TileFor(backend));   // [1, dim, band, frames]
         ReadOnlySpan<float> hs = h.AsReadOnlySpan<float>();
         int[] symbols = new int[frames];
         for (int t = 0; t < frames; t++)

@@ -44,16 +44,21 @@ internal sealed class SilentCipherLayer
 
     /// <summary>Runs the layer on <paramref name="x"/> of shape <c>[1, in, H, W]</c>; the result is <c>[1, out, H, W]</c>.</summary>
     /// <param name="tileColumns">Columns (frames) the convolutions take at a time; only memory depends on it.</param>
+    public static double TmpConv, TmpAct, TmpNorm; public static int TmpConvCalls;
     public Tensor Forward(IBackend backend, Tensor x, int tileColumns)
     {
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
         Tensor conv = Convolve(backend, x, _convW, _convB, OutChannels, _pad, tileColumns);
         using (Tensor gate = Convolve(backend, x, _gateW, _gateB, OutChannels, _pad, tileColumns))
         {
+            TmpConv += sw.Elapsed.TotalSeconds; sw.Restart();
             backend.Sigmoid(gate, gate);
             backend.Mul(conv, conv, gate);
+            TmpAct += sw.Elapsed.TotalSeconds; sw.Restart();
         }
 
         Normalize(conv, _gamma, _beta);
+        TmpNorm += sw.Elapsed.TotalSeconds;
         return conv;
     }
 
@@ -91,6 +96,7 @@ internal sealed class SilentCipherLayer
         int tile = Math.Max(1, tileColumns);
         if (w <= tile)
         {
+            TmpConvCalls++;
             backend.Conv2D(output, x, weight, bias, 1, 1, pad, pad);
             return output;
         }
@@ -108,6 +114,7 @@ internal sealed class SilentCipherLayer
                 for (int r = 0; r < h; r++)
                     Buffer.MemoryCopy(src + ((long)c * h + r) * w + lo, s + ((long)c * h + r) * tw, tw * sizeof(float), tw * sizeof(float));
 
+            TmpConvCalls++;
             backend.Conv2D(part, slice, weight, bias, 1, 1, pad, pad);
             float* p = (float*)part.DataPointer;
             int keep = end - start, skip = start - lo;
