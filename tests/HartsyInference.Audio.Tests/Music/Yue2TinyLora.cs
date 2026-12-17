@@ -73,6 +73,25 @@ internal static class Yue2TinyLora
         return weight;
     }
 
+    /// <summary>Turns every attention and feed-forward projection of <paramref name="weights"/> into an int8_tensorwise one in place, the way the published int8 file ships them, and returns the new tensors so the caller can dispose them.</summary>
+    internal static List<Tensor> Int8Projections(Dictionary<string, Tensor> weights)
+    {
+        List<Tensor> packed = [];
+        foreach (string key in weights.Keys.ToArray())
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(key, @"\.(q|k|v|o|gate|up|down)_proj\.weight$"))
+            {
+                continue;
+            }
+            Tensor dense = weights[key];
+            Tensor int8 = Int8From(dense);
+            dense.Dispose();
+            weights[key] = int8;
+            packed.Add(int8);
+        }
+        return packed;
+    }
+
     private static float[] Values(int count, int seed)
     {
         float[] values = new float[count];

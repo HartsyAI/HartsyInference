@@ -128,7 +128,8 @@ public sealed class Yue2LoraLayoutRealFileTests(ITestOutputHelper output)
         stack.Add(file, strength, strength);
         int merged = stack.ApplyToWeights(cpu, transformerWeights: new Dictionary<string, Tensor>(), textEncoder2Weights: weights);
         Assert.Equal(7, merged);
-        return weights;
+        // The stack owns the merged tensors and frees them with itself, so the caller gets copies.
+        return weights.ToDictionary(entry => entry.Key, entry => Own(entry.Value));
     }
 
     [PresentFileFact(Checkpoint)]
