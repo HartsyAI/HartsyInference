@@ -76,7 +76,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         cancel.ThrowIfCancellationRequested();
         if (InContext) return GenerateInContext(request, settings, progress, cancel);
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
@@ -210,7 +210,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         }
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
@@ -308,5 +308,9 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         return (promptEmbeds, negativeEmbeds);
     }
 
-
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="WanVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 }

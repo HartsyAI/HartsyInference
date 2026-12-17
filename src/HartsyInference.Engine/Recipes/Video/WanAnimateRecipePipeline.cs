@@ -108,8 +108,7 @@ public sealed class WanAnimateRecipePipeline : IVideoRecipePipeline
 
         string prompt = request.Prompt;
         // Swarm sends an unset negative as "", not null, so upstream's falsy check is the one to mirror.
-        string negative = string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt
-            : request.NegativePrompt;
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         if (numFrames < 5)
@@ -358,4 +357,10 @@ public sealed class WanAnimateRecipePipeline : IVideoRecipePipeline
         // Last: the stack owns the merged weight tensors the transformer was serving.
         _loraStack?.Dispose();
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="WanVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 }

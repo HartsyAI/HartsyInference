@@ -47,7 +47,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
 
         /// <summary>Negative prompt.</summary>
         [CommandOption("-n|--negative")]
-        [Description("Negative prompt.")]
+        [Description("Negative prompt. Not given, or given empty, means the model's own default (upstream's), if it has one.")]
         public string Negative { get; init; } = "";
 
         /// <summary>Frame width in pixels; unset uses the family's native width.</summary>
