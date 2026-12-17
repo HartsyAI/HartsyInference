@@ -45,7 +45,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         int? steps = null, int? seed = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
         => Generate(textEmbeds, secondsTotal, onDecodePart: null, steps, seed, onProgress, cancel);
 
-    /// <summary>As the overload without it, and <paramref name="onDecodePart"/> gets (parts done, parts total) after each part of the VAE decode, which runs in
+    /// <summary>As the overload without it, and <paramref name="onDecodePart"/> gets (done, total), a fraction, after each part of the VAE decode, which runs in
     /// parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames and stops between parts when <paramref name="cancel"/> is set.</summary>
     public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
         Tensor textEmbeds, double secondsTotal, Action<int, int>? onDecodePart,
@@ -124,7 +124,7 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         => GenerateVPrediction(textEmbeds, secondsStart, secondsTotal, steps, cfgScale, onDecodePart: null, seed, sigmaMin, sigmaMax,
             onProgress, cancel);
 
-    /// <summary>As the overload without it, and <paramref name="onDecodePart"/> gets (parts done, parts total) after each part of the VAE decode, which runs in
+    /// <summary>As the overload without it, and <paramref name="onDecodePart"/> gets (done, total), a fraction, after each part of the VAE decode, which runs in
     /// parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames and stops between parts when <paramref name="cancel"/> is set.</summary>
     public (float[] Left, float[] Right, int SampleRate, int Seed) GenerateVPrediction(
         Tensor textEmbeds, double secondsStart, double secondsTotal, int steps, float cfgScale, Action<int, int>? onDecodePart, int? seed = null,

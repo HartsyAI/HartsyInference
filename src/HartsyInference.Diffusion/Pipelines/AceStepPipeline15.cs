@@ -106,7 +106,7 @@ public sealed unsafe class AceStepPipeline15 : DiffusionPipelineBase
         Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
         => GenerateCore(textHidden, lyricHidden, durationSeconds, opts, editPlan, timbreLatent, lmHints, onProgress, onDecodePart: null, cancel);
 
-    /// <summary>As the edit-plan overload, and <paramref name="onDecodePart"/> gets (parts done, parts total) after each part of the VAE decode. The decode runs in parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames, falls back to smaller ones when the device refuses a part, and stops between parts when <paramref name="cancel"/> is set.</summary>
+    /// <summary>As the edit-plan overload, and <paramref name="onDecodePart"/> gets (done, total), a fraction, after each part of the VAE decode. The decode runs in parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames, falls back to smaller ones when the device refuses a part, and stops between parts when <paramref name="cancel"/> is set.</summary>
     public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
         Tensor textHidden, Tensor? lyricHidden, double durationSeconds, AceStep15GenerateOptions opts,
         AceStep15EditPlan? editPlan, Action<int, int>? onDecodePart, Tensor? timbreLatent = null, Tensor? lmHints = null,
