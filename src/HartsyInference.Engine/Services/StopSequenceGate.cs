@@ -6,7 +6,8 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Cuts a reply's content at the first stop string. It sits between the reply parser and the chunk translator: content deltas
 /// pass through it, holding back only
 /// the tail that could still grow into a stop string, so no part of one is ever emitted. Reasoning and tool-call events pass through
-/// untouched, and are never searched.</summary>
+/// untouched, and are never searched; so does the text of a tool call the reply ended inside (a content delta with a call index), which
+/// the parser returns as content but which is the model's partial call, not its answer.</summary>
 /// <remarks>llama.cpp's server searches the whole decoded text, reasoning and tool-call markup included; here only the answer is
 /// searched, since a stop string inside a think
 /// block would otherwise end the reply before it began. A stop string spread over several deltas, or over a multi-byte character the
@@ -41,6 +42,14 @@ internal sealed class StopSequenceGate
     public void Handle(ParsedEvent e)
     {
         if (Matched) return;
+        if (e is { Kind: ParsedEventKind.ContentDelta, ToolCallIndex: >= 0 })
+        {
+            // A cut tool call's text is the model's partial call, not its answer: like a complete call, it is not searched, and it is kept whole.
+            Flush();
+            _text.Append(e.Text);
+            _downstream(e);
+            return;
+        }
         if (e.Kind != ParsedEventKind.ContentDelta || string.IsNullOrEmpty(e.Text))
         {
             // The content segment ended, so what was held cannot become a stop string: it goes out ahead of this event.
