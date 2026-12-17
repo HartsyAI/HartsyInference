@@ -57,7 +57,7 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
         Assert.True(status == response.StatusCode, $"{route}: {(int)response.StatusCode} {text}");
         if (request.Contains("\"loras\""))
         {
-            // Both routes refuse a checkpoint that is not a model at its header check, which reads the header and loads no weights.
+            // Both routes refuse a checkpoint that is not a model at its header check, which reads the header only (no tensor data).
             // The answer is the plain status with the checkpoint's message, and no stream was opened (no SSE event in the body).
             Assert.Contains("neither safetensors nor GGUF", text);
             Assert.DoesNotContain("event: ", text);

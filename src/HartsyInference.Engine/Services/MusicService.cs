@@ -95,12 +95,20 @@ public sealed class MusicService : IMusicService
         => Check(spec, request, scoreOnly ? "plan a score" : null);
 
     /// <inheritdoc/>
-    public void CheckCheckpoint(ModelSpec spec)
+    public void CheckCheckpoint(ModelSpec spec, MusicRequest request)
     {
-        string? path = AudioModelSelector.Parse(spec).LocalPath;
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Loras is not { Entries.Count: > 0 })
+            return;
+        AudioModelSelector selector = AudioModelSelector.Parse(spec);
+        IMusicRecipe recipe = ResolveRecipe(selector);
+        // A family that does not read LoRAs refuses them by name at its own check, so its checkpoint is not read here.
+        if (recipe.ConstraintsFor(VariantOf(selector, recipe)).Inputs is not { } inputs || !inputs.HasFlag(MusicInputs.Loras))
+            return;
+        string? path = selector.LocalPath;
         if (path is not { Length: > 0 } || !File.Exists(path))
             return;
-        using CheckpointSource _ = CheckpointSource.Open(path);
+        _ = CheckpointHeader.Read(path);
     }
 
     /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>

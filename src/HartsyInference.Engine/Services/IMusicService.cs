@@ -12,10 +12,11 @@ public interface IMusicService
     /// <exception cref="NotSupportedException">The family cannot honour an input the request sets, or plans no score.</exception>
     void Validate(ModelSpec spec, MusicRequest request, bool scoreOnly = false);
 
-    /// <summary>Opens the header of the checkpoint file <paramref name="spec"/> names, when that file exists, and closes it. Nothing is loaded. A caller that
-    /// starts a stream before the run calls it first, so a file that is not a checkpoint is refused as a plain status, before any stream opens.</summary>
+    /// <summary>For a request that names LoRAs on a family that accepts them, reads the header of the checkpoint file <paramref name="spec"/> names, so a file that
+    /// is not a checkpoint is refused as a plain status before a stream opens. Other requests, families, and folder or managed checkpoints are not read here.
+    /// Only the header is read: no tensor data is mapped or decoded, and quantization companions are not folded.</summary>
     /// <exception cref="HartsyInference.Core.Exceptions.UnsupportedModelException">The file is not a safetensors or GGUF checkpoint.</exception>
-    void CheckCheckpoint(ModelSpec spec) { }
+    void CheckCheckpoint(ModelSpec spec, MusicRequest request) { }
 
     /// <summary>Generates music for <paramref name="request"/>.</summary>
     Task<AudioResult> GenerateAsync(ModelSpec spec, MusicRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default);
