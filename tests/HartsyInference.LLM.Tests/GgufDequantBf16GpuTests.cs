@@ -122,13 +122,7 @@ public sealed class GgufDequantBf16GpuTests(ITestOutputHelper log)
         {
             if (!Served.Contains(tensor.DType) || tensor.ElementCount % 8 != 0) continue;
             long elements = tensor.ElementCount;
-            if (elements > int.MaxValue) continue;
-            byte[] packed = new byte[tensor.DType.ComputeByteCount(elements)];
-            unsafe
-            {
-                new ReadOnlySpan<byte>((void*)tensor.DataPointer, packed.Length).CopyTo(packed);
-            }
-            (long differing, long total) = Compare(backend, tensor.DType, packed, (int)elements);
+            (long differing, long total) = CompareTensor(backend, tensor, elements);
             Assert.True(differing == 0, $"{name} ({tensor.DType.Name}): {differing} of {total} bytes differ");
             (int count, long e, long b) = byType.GetValueOrDefault(tensor.DType.Name);
             byType[tensor.DType.Name] = (count + 1, e + elements, b + total);
@@ -140,28 +134,44 @@ public sealed class GgufDequantBf16GpuTests(ITestOutputHelper log)
         Assert.NotEmpty(byType);
     }
 
+    private static unsafe (long Differing, long Total) CompareTensor(CudaBackend backend, Tensor tensor, long elements) =>
+        Compare(backend, tensor.DType, (byte*)tensor.DataPointer, elements);
+
     /// <summary>Runs both routes on the same packed bytes and returns how many of the BF16 output bytes differ.</summary>
-    private static unsafe (long Differing, long Total) Compare(CudaBackend backend, DType dtype, byte[] packed, int elements)
+    private static unsafe (long Differing, long Total) Compare(CudaBackend backend, DType dtype, byte[] packed, long elements)
+    {
+        fixed (byte* p = packed) return Compare(backend, dtype, p, elements);
+    }
+
+    /// <summary>The same over packed bytes at <paramref name="packed"/>, in slices of whole quant blocks so a tensor of any size fits the buffers (a slice is 32 Mi elements at most).</summary>
+    private static unsafe (long Differing, long Total) Compare(CudaBackend backend, DType dtype, byte* packed, long elements)
     {
         CudaKernels kernels = backend.Kernels!;
         nint stream = backend.Stream.Handle;
-        long outBytes = (long)elements * 2;
-        ulong input = CudaMemory.Allocate((nuint)packed.Length);
-        ulong viaF16 = CudaMemory.Allocate((nuint)outBytes);
-        ulong fused = CudaMemory.Allocate((nuint)outBytes);
+        long block = dtype.BlockElementCount;
+        long slice = Math.Max(block, (32L << 20) / block * block);
+        long blockBytes = dtype.ComputeByteCount(dtype.BlockElementCount);
+        long differing = 0;
+        ulong input = CudaMemory.Allocate((nuint)(slice / block * blockBytes));
+        ulong viaF16 = CudaMemory.Allocate((nuint)(slice * 2));
+        ulong fused = CudaMemory.Allocate((nuint)(slice * 2));
+        byte[] a = new byte[slice * 2], b = new byte[slice * 2];
         try
         {
-            fixed (byte* p = packed) CudaMemory.CopyHostToDevice(input, p, (nuint)packed.Length);
-            kernels.LaunchGgufDequantToF16(dtype, viaF16, input, elements, stream);
-            kernels.LaunchCastF16ToBf16InPlace(viaF16, elements, stream);
-            Assert.True(kernels.TryLaunchGgufDequantToBf16(dtype, fused, input, elements, stream), $"{dtype.Name} was not served by the fused kernel");
-            backend.Stream.Synchronize();
-            byte[] a = new byte[outBytes], b = new byte[outBytes];
-            fixed (byte* pa = a) CudaMemory.CopyDeviceToHost(pa, viaF16, (nuint)outBytes);
-            fixed (byte* pb = b) CudaMemory.CopyDeviceToHost(pb, fused, (nuint)outBytes);
-            long differing = 0;
-            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) differing++;
-            return (differing, outBytes);
+            for (long start = 0; start < elements; start += slice)
+            {
+                int count = (int)Math.Min(slice, elements - start);
+                long outBytes = (long)count * 2;
+                CudaMemory.CopyHostToDevice(input, packed + start / block * blockBytes, (nuint)(count / block * blockBytes));
+                kernels.LaunchGgufDequantToF16(dtype, viaF16, input, count, stream);
+                kernels.LaunchCastF16ToBf16InPlace(viaF16, count, stream);
+                Assert.True(kernels.TryLaunchGgufDequantToBf16(dtype, fused, input, count, stream), $"{dtype.Name} was not served by the fused kernel");
+                backend.Stream.Synchronize();
+                fixed (byte* pa = a) CudaMemory.CopyDeviceToHost(pa, viaF16, (nuint)outBytes);
+                fixed (byte* pb = b) CudaMemory.CopyDeviceToHost(pb, fused, (nuint)outBytes);
+                for (long i = 0; i < outBytes; i++) if (a[i] != b[i]) differing++;
+            }
+            return (differing, elements * 2);
         }
         finally
         {
