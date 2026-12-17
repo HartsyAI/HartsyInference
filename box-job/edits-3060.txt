@@ -1,0 +1,7 @@
+edit-base|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/base.abc
+edit-tempo|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/tempo.abc
+edit-key|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/key.abc
+edit-chords|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/chords.abc
+edit-order|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/order.abc
+edit-nochords|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/nochords.abc
+edit-ins|150|short|warm folk rock, female vocal, acoustic guitar, piano, brushed drums, 96 bpm|831001|--abc @ABC/ins.abc
