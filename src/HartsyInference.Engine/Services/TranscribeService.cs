@@ -126,6 +126,11 @@ public sealed class TranscribeService : ITranscribeService
         ArgumentNullException.ThrowIfNull(request);
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
         IBackend backend = _engine.Backend;
+        // Both refusals come before the model is fetched: a speech model cannot write a score, and the score model needs a device the host may not have.
+        if (!descriptor.WritesScore)
+        {
+            throw new NotSupportedException($"'{repo}' transcribes speech, not music, so it cannot write a score. Use '{MusicScoreSteps.TranscriberId}'.");
+        }
         descriptor.RequireBackend?.Invoke(backend);
 
         return _engine.AudioRuntime.RunAsync(backend, Job(repo), async ct =>

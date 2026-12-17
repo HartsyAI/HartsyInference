@@ -32,6 +32,12 @@ public sealed partial class MusicService : IMusicService
     /// <summary>Creates the service bound to its owning engine.</summary>
     internal MusicService(InferenceEngine engine) => _engine = engine;
 
+    /// <summary>Replaces how a music runner is loaded, for a test that must see when a load happens and what is resident then; null loads through the family's descriptor.</summary>
+    internal Func<MusicModelDescriptor, MusicLoadContext, AudioModelSelector, CancellationToken, Task<IMusicRunner>>? RunnerLoader { get; set; }
+
+    private Task<IMusicRunner> LoadRunner(MusicModelDescriptor descriptor, MusicLoadContext loadContext, AudioModelSelector selector, CancellationToken token)
+        => RunnerLoader is { } loader ? loader(descriptor, loadContext, selector, token) : descriptor.LoadAsync(loadContext, selector, token);
+
     /// <summary>ACE-Step puts the style in genre and the lyrics in prompt, so either alone is enough. ControlFoley also scores a video
     /// or follows a reference clip with neither; no other model reads those inputs that way.</summary>
     internal static bool HasPromptOrConditioning(ModelSpec spec, MusicRequest request)
@@ -75,7 +81,7 @@ public sealed partial class MusicService : IMusicService
             if (!resident)
                 staged.Report(MusicStageNames.Loading, 0, 1);
             IMusicRunner runner = await _engine.AudioRuntime.Music
-                .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
+                .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             return Render(runner, backend, request, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes);
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
@@ -295,7 +301,7 @@ public sealed partial class MusicService : IMusicService
             if (!resident)
                 staged?.Report(MusicStageNames.Loading, 0, 1);
             IMusicRunner runner = await _engine.AudioRuntime.Music
-                .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
+                .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             long started = Environment.TickCount64;
             ScorePlanResult result = run(runner, backend, request, staged, ct)

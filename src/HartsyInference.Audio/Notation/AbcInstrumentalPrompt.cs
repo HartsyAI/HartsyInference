@@ -134,12 +134,38 @@ public static partial class AbcInstrumentalPrompt
         bool previousCased = false;
         foreach (char c in text)
         {
-            bool cased = char.IsUpper(c) || char.IsLower(c);
-            result.Append(cased ? (previousCased ? char.ToLowerInvariant(c) : char.ToUpperInvariant(c)) : c);
+            bool cased = char.IsUpper(c) || char.IsLower(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.TitlecaseLetter;
+            // Python's title() puts a digraph such as the Dz ligature in its titlecase form, not in capitals.
+            if (!cased) result.Append(c); else if (previousCased) result.Append(char.ToLowerInvariant(c)); else result.Append(TitleCase(c));
             previousCased = cased;
         }
         return result.ToString();
     }
+
+    private static string TitleCase(char c) => c switch
+    {
+        '\u01C4' or '\u01C5' or '\u01C6' => "\u01C5",
+        '\u01C7' or '\u01C8' or '\u01C9' => "\u01C8",
+        '\u01CA' or '\u01CB' or '\u01CC' => "\u01CB",
+        '\u01F1' or '\u01F2' or '\u01F3' => "\u01F2",
+        // The letters whose titlecase form is more than one character (Unicode SpecialCasing), as Python's title() writes them.
+        '\u00DF' => "Ss",
+        '\u0149' => "\u02BCN",
+        '\u01F0' => "J\u030C",
+        '\u0587' => "\u0535\u0582",
+        '\u1E96' => "H\u0331",
+        '\u1E97' => "T\u0308",
+        '\u1E98' => "W\u030A",
+        '\u1E99' => "Y\u030A",
+        '\u1E9A' => "A\u02BE",
+        '\uFB00' => "Ff",
+        '\uFB01' => "Fi",
+        '\uFB02' => "Fl",
+        '\uFB03' => "Ffi",
+        '\uFB04' => "Ffl",
+        '\uFB05' or '\uFB06' => "St",
+        _ => char.ToUpperInvariant(c).ToString(),
+    };
 
     [GeneratedRegex(@"^instrumental\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex StartsWithInstrumental();

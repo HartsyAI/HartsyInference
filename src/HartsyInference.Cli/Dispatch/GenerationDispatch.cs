@@ -704,6 +704,12 @@ public static class GenerationDispatch
     internal static async Task<GeneratedArtifact> TranscribeScoreAsync(IInferenceEngine engine, ModelSpec spec, AudioRequest request, string path, bool json, CancellationToken cancel)
     {
         ScoreTranscriptResult score = await engine.Transcribe.RunScoreAsync(spec, request, cancel).ConfigureAwait(false);
+        return ScoreArtifact(score, path, json);
+    }
+
+    /// <summary>The artifact of a finished score transcription of the recording at <paramref name="path"/>.</summary>
+    internal static GeneratedArtifact ScoreArtifact(ScoreTranscriptResult score, string path, bool json)
+    {
         UTF8Encoding utf8 = new(false);
         (string, byte[])[] scores = [("melody.abc", utf8.GetBytes(score.MelodyAbc))];
         GeneratedArtifact artifact = new GeneratedArtifact
@@ -711,6 +717,7 @@ public static class GenerationDispatch
             Kind = ArtifactKind.Text,
             Text = json ? ScoreJson(score) : score.FullAbc,
             Extension = json ? "json" : "abc",
+            SlugHint = Path.GetFileNameWithoutExtension(path),
             // The JSON run keeps both scores as files too: the full one is then a companion of the JSON.
             Companions = json ? [("abc", utf8.GetBytes(score.FullAbc)), .. scores] : scores,
         };

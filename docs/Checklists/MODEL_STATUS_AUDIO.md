@@ -178,6 +178,28 @@ the score and emits one semantic codec token per 25 Hz frame; a second stack of 
 weights flow-matches 64-channel acoustic latents while attending over the AR's per-layer KV cache; an Oobleck VAE
 decodes them. Despite the name it shares **no** architecture with YuE v1. See `docs/Research/YUE2_ARCHITECTURE.md`.
 
+**Covers from a recording.** `hartsy music --cover <audio> -g <style> "<lyrics>"` (the API field is `cover`) transcribes the
+recording into an ABC score with SheetSage2, then renders that score in the style and lyrics you give. The default is the
+melody-only score planned in `melody` mode; `--keep-harmony` (`keepHarmony`) keeps the chords and plans in `full` mode.
+`--duration` sets the length as for any song. The transcriber needs a GPU and is refused up front on a CPU engine. It is
+removed from the card and from memory before the music model loads, also after a failure or a cancel; a music model that is
+already resident stays unless memory is short. A transcription cut at the decoder's token limit goes on, and says so in the
+result notes (`transcriptionTruncated`, `transcriptionWarning`) next to the score that was rendered (`abc`) and the window
+count (`transcriptionWindows`). A cover is refused, naming the field to change, with `--abc` or with `--cot off`.
+`--score-only` with `--cover` writes the transcription and loads no music model. `hartsy transcribe <audio> -m sheetsage2`
+writes the whole score as `<name>-0001.abc` and `<name>-0001.melody.abc` (never over an earlier pair) and prints the window
+count and whether it was cut; `--json` prints all of it, and the API route `POST /v1/native/transcribe/score` returns it.
+**Not yet real-weight verified**: the order of events, the refusals and the release are pinned by CPU tests with fake runners;
+no cover has been rendered from a real recording. Time and peak VRAM of the transcription: `TODO-3060`.
+
+**Instrumentals.** `--instrumental` (`instrumental`) makes a song with no singing from the score you give, the cover's
+transcription, or one the model plans first on the same runner and seed. The vocal melody moves to the instrumental voice
+(chords are kept, except for a cover without `--keep-harmony`), the lyrics become exactly the section tags of that score, and
+the style words follow the reference (`Instrumental, <style>, no vocals, no singing, no choir, no spoken words.`). Sung words in
+the lyrics are dropped with one warning. A truncated or empty planned score is an error. ACE-Step, ACE Music V1 Flash and
+MiniMax Music 3 honour the flag with `[Instrumental]` lyrics; every other family refuses it by name. Planning time and peak
+VRAM on the 3060 for a covered and a planned instrumental: `TODO-3060`.
+
 **Quantized checkpoints.** Both published builds load: `yue2_3b_bf16.safetensors` and the `int8_convrot` repack,
 which stores 229 Linear weights as int8 with a per-output-row scale in a Hadamard-rotated basis (ConvRot group 256).
 On CUDA those stay packed at one byte per parameter and the int8 GEMM reads them directly; on a backend with no int8

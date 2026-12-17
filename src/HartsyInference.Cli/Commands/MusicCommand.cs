@@ -155,7 +155,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         /// <summary>No singing.</summary>
         [CommandOption("--instrumental")]
         [Description("A song with no singing. YuE2 moves the vocal melody of its score (the --abc score, the --cover transcription, or one the model plans first) to the instrumental voice and sends only the section tags as lyrics. "
-            + "ACE-Step, ACE Music V1 Flash and MiniMax Music 3 send [Instrumental] as the lyrics; other models refuse it.")]
+            + "ACE-Step, ACE Music V1 Flash and MiniMax Music 3 send the lyrics [[Instrumental]]; other models refuse it.")]
         public bool Instrumental { get; init; }
 
         /// <summary>Sample format of the saved WAV.</summary>

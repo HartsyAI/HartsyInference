@@ -89,7 +89,7 @@ public sealed partial class MusicService
                 if (!_engine.AudioRuntime.Music.IsResident(key))
                     staged.Report(MusicStageNames.Loading, 0, 1);
                 IMusicRunner runner = await _engine.AudioRuntime.Music
-                    .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
+                    .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 // Derived from the prepared request every time the work runs, so a retry after running out of memory plans again from the same start.
                 MusicRequest rendered = steps.PlansFirst ? PlanScoreFirst(runner, backend, prepared, staged, ct) : prepared;
@@ -130,7 +130,7 @@ public sealed partial class MusicService
                 if (!_engine.AudioRuntime.Music.IsResident(key))
                     staged?.Report(MusicStageNames.Loading, 0, 1);
                 IMusicRunner runner = await _engine.AudioRuntime.Music
-                    .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
+                    .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 MusicRequest rendered = steps.PlansFirst ? PlanScoreFirst(runner, backend, prepared, staged, ct) : prepared;
                 // The family's budget of the score as it will be rendered, which is not the score it planned.

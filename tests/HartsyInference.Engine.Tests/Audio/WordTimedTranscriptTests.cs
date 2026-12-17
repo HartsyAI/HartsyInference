@@ -17,7 +17,7 @@ public sealed class WordTimedTranscriptTests
 
         public IReadOnlyList<SttSegment>? TranscribeTimed(IBackend backend, float[] audioMono, AudioRequest request) => timed.Dequeue();
 
-        public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request) => null;
+        public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel = default, Action<int, int>? progress = null) => null;
 
         public void Dispose()
         {
