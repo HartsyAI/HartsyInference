@@ -55,6 +55,9 @@ public sealed class HaruPipeline : IDisposable
     /// <summary>Positions the model is loaded for.</summary>
     public int Capacity => _lm.Capacity;
 
+    /// <summary>The language model, for tests that feed it recorded rows.</summary>
+    internal HaruLm LanguageModel => _lm;
+
     /// <summary>Loads Haru-4B from the three files of the release. A <paramref name="precision"/> other than native converts the language
     /// model's matrices once into the cache at <paramref name="cachePath"/>. The weights are made resident on <paramref name="backend"/>
     /// where they fit.</summary>

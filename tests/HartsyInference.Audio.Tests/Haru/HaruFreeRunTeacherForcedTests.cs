@@ -2,6 +2,9 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Audio.Models.Haru;
+using HartsyInference.Core.Backends;
+using HartsyInference.Engine;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -28,16 +31,52 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
             return;
         }
         using HaruReferenceModel model = new(Path.Combine(weights, "model.safetensors"), Path.Combine(weights, "config.json"), capacity: 512);
+        Replay(model.Lm, model.Backend, model.Config, run, weights, output);
+    }
+
+    /// <summary>The same replay through the quantized route a product run takes: <c>HARU_PRECISION</c> (q8, q6, q5, q4) on <c>HARU_BACKEND</c>
+    /// (cuda), the weights made resident as the pipeline does. p(PAD) is what decides speaking or waiting, so it is printed per frame next to
+    /// upstream's.</summary>
+    [Fact]
+    public void QuantizedLanguageModel_FollowsUpstreamFrameByFrame_OnItsOwnFreeRun()
+    {
+        string? weights = Environment.GetEnvironmentVariable("HARU_REAL_DIR");
+        string? run = Environment.GetEnvironmentVariable("HARU_FREE_REF_DIR");
+        string? precisionName = Environment.GetEnvironmentVariable("HARU_PRECISION");
+        if (string.IsNullOrEmpty(weights) || string.IsNullOrEmpty(run) || string.IsNullOrEmpty(precisionName) || !File.Exists(Path.Combine(run, "rows.safetensors")))
+        {
+            Assert.False(Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1", "HARU_REAL_DIR, HARU_FREE_REF_DIR or HARU_PRECISION is not set.");
+            return;
+        }
+        Assert.True(HaruWeights.TryParsePrecision(precisionName, out HaruPrecision precision), $"unknown precision {precisionName}");
+        string cacheDir = Environment.GetEnvironmentVariable("HARU_CACHE_DIR") ?? Path.GetTempPath();
+        using IBackend backend = BackendFactory.Create(Environment.GetEnvironmentVariable("HARU_BACKEND") ?? "cuda");
+        HaruConfig config = HaruConfig.FromJson(File.ReadAllText(Path.Combine(weights, "config.json")));
+        HaruTextCodec text;
+        using (FileStream json = File.OpenRead(Path.Combine(weights, "tokenizer.json")))
+        {
+            text = HaruTextCodec.From(HaruTokenizer.Load(json, config));
+        }
+        HfQuantCheckpoint checkpoint = HfQuantCheckpoint.OpenFiles([Path.Combine(weights, "model.safetensors")]);
+        (IReadOnlyDictionary<string, Tensor> loaded, IDisposable owner) = HaruWeights.Load(checkpoint, precision, Path.Combine(cacheDir, $"haru-test-{precision}.gguf"));
+        using HaruPipeline pipeline = HaruPipeline.Build(backend, config, text, loaded, owner, capacity: 512);
+        Replay(pipeline.LanguageModel, backend, config, run, weights, output);
+    }
+
+    /// <summary>The replay of one upstream run through <paramref name="lm"/> on <paramref name="backend"/>: per frame the hidden row, the text
+    /// logits, the F32 PAD/EOP logits and p(PAD), p(EOP) of both sides. <c>HARU_FREE_FRAMES</c> limits the frames.</summary>
+    internal static void Replay(HaruLm lm, IBackend backend, HaruConfig config, string run, string weights, ITestOutputHelper output)
+    {
         using SafeTensorsLoader rows = new();
         rows.Load(Path.Combine(run, "rows.safetensors"));
         using JsonDocument meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(run, "frames.json")));
         JsonElement frames = meta.RootElement.GetProperty("frames");
-        int count = frames.GetArrayLength();
-        int d = model.Config.LatentDim;
-        int h = model.Config.Lm.HiddenSize;
-        int vocab = model.Config.Lm.VocabSize;
-        int pad = model.Config.PadTokenId;
-        int eop = model.Config.EopTokenId;
+        int count = Math.Min(frames.GetArrayLength(), int.TryParse(Environment.GetEnvironmentVariable("HARU_FREE_FRAMES"), out int limit) ? limit : int.MaxValue);
+        int d = config.LatentDim;
+        int h = config.Lm.HiddenSize;
+        int vocab = config.Lm.VocabSize;
+        int pad = config.PadTokenId;
+        int eop = config.EopTokenId;
 
         int[] promptTokens = HaruReferenceModel.ReadInts(rows.GetTensor("prompt.tokens"));
         float[] promptModel = HaruReferenceModel.Read(rows.GetTensor("prompt.model_latents"));
@@ -49,15 +88,14 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         float[] wantLogits = HaruReferenceModel.Read(rows.GetTensor("frames.text_logits"));
         float[] wantStream = HaruReferenceModel.Read(rows.GetTensor("frames.stream_logits"));
         int[] sampled = HaruReferenceModel.ReadInts(rows.GetTensor("frames.tokens"));
-        Assert.Equal(count, sampled.Length);
-        Assert.Equal(count - 1, stepTokens.Length);
+        Assert.True(sampled.Length >= count && stepTokens.Length >= count - 1);
 
         // The card's ids, from this engine's tokenizer, against the ids upstream fed (exact).
         string cardFile = Path.Combine(run, "card.txt");
         if (File.Exists(cardFile))
         {
             using FileStream tokenizerJson = File.OpenRead(Path.Combine(weights, "tokenizer.json"));
-            HaruTextCodec text = HaruTextCodec.From(HaruTokenizer.Load(tokenizerJson, model.Config));
+            HaruTextCodec text = HaruTextCodec.From(HaruTokenizer.Load(tokenizerJson, config));
             int[] cardIds = text.Encode($"<|im_start|>system\n{File.ReadAllText(cardFile).Trim()}<|im_end|>\n");
             Assert.True(promptTokens.AsSpan(0, cardIds.Length).SequenceEqual(cardIds), "the card's token ids differ from upstream's");
             Assert.True(promptTokens.AsSpan(cardIds.Length).ToArray().All(t => t == pad || t == eop), "after the card only PAD and EOP positions follow");
@@ -76,17 +114,17 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         float[] gotLogits = new float[count * vocab];
         float[] gotStream = new float[count * 2];
         int[] streamTokens = [pad, eop];
-        model.Lm.Reset();
-        using (Tensor embeds = model.Lm.Embed(model.Backend, promptTokens, promptModel, modelMask, promptUser, userMask))
-        using (Tensor states = model.Lm.Forward(model.Backend, embeds, promptTokens.Length))
+        lm.Reset();
+        using (Tensor embeds = lm.Embed(backend, promptTokens, promptModel, modelMask, promptUser, userMask))
+        using (Tensor states = lm.Forward(backend, embeds, promptTokens.Length))
         {
-            Capture(model, states, promptTokens.Length, 0, h, vocab, gotHidden, gotLogits, gotStream, streamTokens);
+            Capture(lm, backend, states, promptTokens.Length, 0, h, vocab, gotHidden, gotLogits, gotStream, streamTokens);
         }
         for (int k = 1; k < count; k++)
         {
-            using Tensor embeds = model.Lm.Embed(model.Backend, stepTokens.AsSpan(k - 1, 1), stepModel.AsSpan((k - 1) * d, d), [], stepUser.AsSpan((k - 1) * d, d), []);
-            using Tensor states = model.Lm.Forward(model.Backend, embeds, 1);
-            Capture(model, states, 1, k, h, vocab, gotHidden, gotLogits, gotStream, streamTokens);
+            using Tensor embeds = lm.Embed(backend, stepTokens.AsSpan(k - 1, 1), stepModel.AsSpan((k - 1) * d, d), [], stepUser.AsSpan((k - 1) * d, d), []);
+            using Tensor states = lm.Forward(backend, embeds, 1);
+            Capture(lm, backend, states, 1, k, h, vocab, gotHidden, gotLogits, gotStream, streamTokens);
         }
 
         StringBuilder table = new("frame token   pPad up/ours    pEop up/ours   hidden  logits  stream  dBFS  speaks\n");
@@ -247,12 +285,12 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         return true;
     }
 
-    private static void Capture(HaruReferenceModel model, Tensor states, int rows, int frame, int h, int vocab, float[] hidden, float[] logits, float[] stream, int[] streamTokens)
+    private static void Capture(HaruLm lm, IBackend backend, Tensor states, int rows, int frame, int h, int vocab, float[] hidden, float[] logits, float[] stream, int[] streamTokens)
     {
         HaruReferenceModel.Read(states).AsSpan((rows - 1) * h, h).CopyTo(hidden.AsSpan(frame * h, h));
-        using Tensor row = model.Lm.Logits(model.Backend, states, rows);
+        using Tensor row = lm.Logits(backend, states, rows);
         HaruReferenceModel.Read(row).AsSpan(0, vocab).CopyTo(logits.AsSpan(frame * vocab, vocab));
-        model.Lm.StreamLogits(states, rows - 1, streamTokens, stream.AsSpan(frame * 2, 2));
+        lm.StreamLogits(states, rows - 1, streamTokens, stream.AsSpan(frame * 2, 2));
     }
 
     /// <summary>The probabilities PAD and EOP get at temperature 1 from the text logits with the F32 stream logits put in, as upstream's
