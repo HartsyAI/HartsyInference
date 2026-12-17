@@ -25,7 +25,11 @@ internal static class Yue2TinyLora
     internal static float[] Up(string module, int outRows, int layer) => Values(outRows * Rank, module.Length * 3 + layer * 7 + 2);
 
     /// <summary>Writes the adapter for <paramref name="layer"/> of the language stack (<c>layers.N.self_attn…</c>) and/or the acoustic stack (<c>layers.N.nar_self_attn…</c>) and returns its path.</summary>
-    internal static string Write(string folder, string name, bool language, bool acoustic, int layer = 0)
+    internal static string Write(string folder, string name, bool language, bool acoustic, int layer = 0) =>
+        Write(folder, name, language, acoustic, layer, layer + 1);
+
+    /// <summary>The same adapter over the layers <paramref name="firstLayer"/> up to (not including) <paramref name="endLayer"/>.</summary>
+    internal static string Write(string folder, string name, bool language, bool acoustic, int firstLayer, int endLayer)
     {
         Qwen3Config c = TinyYue2.Body;
         Dictionary<string, Tensor> tensors = [];
@@ -35,11 +39,14 @@ internal static class Yue2TinyLora
             {
                 continue;
             }
-            foreach ((string module, int outRows, int inCols) in Modules(c))
+            for (int layer = firstLayer; layer < endLayer; layer++)
             {
-                string root = $"layers.{layer}.{module.Replace("self_attn", nar ? "nar_self_attn" : "self_attn").Replace("mlp.", nar ? "nar_mlp." : "mlp.")}";
-                tensors[root + ".lora_A"] = From(Down(module, inCols, layer), Rank, inCols);
-                tensors[root + ".lora_B"] = From(Up(module, outRows, layer), outRows, Rank);
+                foreach ((string module, int outRows, int inCols) in Modules(c))
+                {
+                    string root = $"layers.{layer}.{module.Replace("self_attn", nar ? "nar_self_attn" : "self_attn").Replace("mlp.", nar ? "nar_mlp." : "mlp.")}";
+                    tensors[root + ".lora_A"] = From(Down(module, inCols, layer), Rank, inCols);
+                    tensors[root + ".lora_B"] = From(Up(module, outRows, layer), outRows, Rank);
+                }
             }
         }
         string path = Path.Combine(folder, name + ".safetensors");
@@ -54,12 +61,18 @@ internal static class Yue2TinyLora
         /// <summary>An int8_tensorwise <c>[16, 16]</c> weight with per-row scales and no rotation, quantized here from a dense one the way a published build was.</summary>
     internal static Tensor Int8Weight()
     {
-        Tensor dense = From(Enumerable.Range(0, 256).Select(i => 0.4f * MathF.Cos(i * 0.37f)).ToArray(), 16, 16);
+        using Tensor dense = From(Enumerable.Range(0, 256).Select(i => 0.4f * MathF.Cos(i * 0.37f)).ToArray(), 16, 16);
+        return Int8From(dense);
+    }
+
+    /// <summary>An int8_tensorwise copy of <paramref name="dense"/> (per-row scales, no rotation); the caller keeps <paramref name="dense"/>.</summary>
+    internal static Tensor Int8From(Tensor dense)
+    {
         (Tensor weight, Tensor rowScale) = Int8ConvRotCodec.QuantizeFromF32(dense, 0);
-        dense.Dispose();
         weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = rowScale, ConvRotGroupSize = 0 };
         return weight;
     }
+
     private static float[] Values(int count, int seed)
     {
         float[] values = new float[count];

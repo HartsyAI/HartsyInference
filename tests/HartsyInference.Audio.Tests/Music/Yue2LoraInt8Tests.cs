@@ -31,7 +31,7 @@ public sealed class Yue2LoraInt8Tests : IDisposable
     };
 
     /// <summary>The expected output rows of <c>x · (W + s·B·A)ᵀ</c> worked out by hand from the dequantized weight.</summary>
-    private static float[] Expected(Tensor int8, float[] x, int rows, float strength)
+    internal static float[] Expected(Tensor int8, float[] x, int rows, float strength)
     {
         using Tensor dequantized = Int8ConvRotCodec.DequantToF32Exact(int8, int8.QuantInfo!.RowScale!);
         float[] down = Yue2TinyLora.Down("self_attn.q_proj", 16, 0);
