@@ -60,12 +60,14 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         HfQuantCheckpoint checkpoint = HfQuantCheckpoint.OpenFiles([Path.Combine(weights, "model.safetensors")]);
         (IReadOnlyDictionary<string, Tensor> loaded, IDisposable owner) = HaruWeights.Load(checkpoint, precision, Path.Combine(cacheDir, $"haru-test-{precision}.gguf"));
         using HaruPipeline pipeline = HaruPipeline.Build(backend, config, text, loaded, owner, capacity: 512);
-        Replay(pipeline.LanguageModel, backend, config, run, weights, output);
+        // Q8 rounds the weights: hidden rows and logits move by a few percent, and the first row (after the whole prompt) most. What must hold
+        // is that p(PAD) and p(EOP) stay close, since they decide speaking or waiting.
+        Replay(pipeline.LanguageModel, backend, config, run, weights, output, hiddenTolerance: 0.5f, probabilityTolerance: 0.15f);
     }
 
     /// <summary>The replay of one upstream run through <paramref name="lm"/> on <paramref name="backend"/>: per frame the hidden row, the text
     /// logits, the F32 PAD/EOP logits and p(PAD), p(EOP) of both sides. <c>HARU_FREE_FRAMES</c> limits the frames.</summary>
-    internal static void Replay(HaruLm lm, IBackend backend, HaruConfig config, string run, string weights, ITestOutputHelper output)
+    internal static void Replay(HaruLm lm, IBackend backend, HaruConfig config, string run, string weights, ITestOutputHelper output, float hiddenTolerance = 2e-3f, float probabilityTolerance = 5e-3f)
     {
         using SafeTensorsLoader rows = new();
         rows.Load(Path.Combine(run, "rows.safetensors"));
@@ -114,6 +116,7 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         float[] gotLogits = new float[count * vocab];
         float[] gotStream = new float[count * 2];
         int[] streamTokens = [pad, eop];
+        (float Token, float Model, float User)[] inputRms = new (float, float, float)[count];
         lm.Reset();
         using (Tensor embeds = lm.Embed(backend, promptTokens, promptModel, modelMask, promptUser, userMask))
         using (Tensor states = lm.Forward(backend, embeds, promptTokens.Length))
@@ -123,11 +126,12 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
         for (int k = 1; k < count; k++)
         {
             using Tensor embeds = lm.Embed(backend, stepTokens.AsSpan(k - 1, 1), stepModel.AsSpan((k - 1) * d, d), [], stepUser.AsSpan((k - 1) * d, d), []);
+            inputRms[k] = (lm.LastInputRms.Token, lm.LastInputRms.ModelStream, lm.LastInputRms.UserStream);
             using Tensor states = lm.Forward(backend, embeds, 1);
             Capture(lm, backend, states, 1, k, h, vocab, gotHidden, gotLogits, gotStream, streamTokens);
         }
 
-        StringBuilder table = new("frame token   pPad up/ours    pEop up/ours   hidden  logits  stream  dBFS  speaks\n");
+        StringBuilder table = new("frame token   pPad up/ours    pEop up/ours   hidden  logits  stream  dBFS  input RMS token/model/user (upstream rows)\n");
         float worstHidden = 0;
         float worstLogits = 0;
         float worstStream = 0;
@@ -148,13 +152,13 @@ public sealed class HaruFreeRunTeacherForcedTests(ITestOutputHelper output)
             worstP = MathF.Max(worstP, MathF.Max(MathF.Abs(ourPad - upPad), MathF.Abs(ourEop - upEop)));
             int token = f.GetProperty("token").GetInt32();
             table.Append(CultureInfo.InvariantCulture,
-                $"{k,5} {token,6} {upPad,7:F4}/{ourPad,7:F4} {upEop,7:F4}/{ourEop,7:F4} {hidden,7:E1} {logits,7:E1} {stream,7:E1} {f.GetProperty("audioDbfs").GetSingle(),5:F1}  {(token == pad || token == eop ? "" : "TEXT")}\n");
+                $"{k,5} {token,6} {upPad,7:F4}/{ourPad,7:F4} {upEop,7:F4}/{ourEop,7:F4} {hidden,7:E1} {logits,7:E1} {stream,7:E1} {f.GetProperty("audioDbfs").GetSingle(),5:F1}  {inputRms[k].Token,6:F3} {inputRms[k].Model,6:F3} {inputRms[k].User,6:F3}{(token == pad || token == eop ? "" : "  TEXT")}\n");
         }
         output.WriteLine(table.ToString());
         output.WriteLine($"worst over {count} frames: hidden {worstHidden:E2}, text logits {worstLogits:E2}, PAD/EOP logits {worstStream:E2}, |dp(PAD or EOP)| {worstP:E2}");
-        Assert.True(worstHidden < 2e-3f, $"hidden rows differ from upstream: {worstHidden:E2}");
-        Assert.True(worstLogits < 2e-3f, $"text logits differ from upstream: {worstLogits:E2}");
-        Assert.True(worstP < 5e-3f, $"p(PAD)/p(EOP) differ from upstream by {worstP:E2}");
+        Assert.True(worstHidden < hiddenTolerance, $"hidden rows differ from upstream: {worstHidden:E2}");
+        Assert.True(worstLogits < hiddenTolerance, $"text logits differ from upstream: {worstLogits:E2}");
+        Assert.True(worstP < probabilityTolerance, $"p(PAD)/p(EOP) differ from upstream by {worstP:E2}");
     }
 
     /// <summary>What the session builds, against what upstream built for the same card, voice and user audio: the prompt's ids and masks (exact),
