@@ -305,6 +305,16 @@ with its first consumer and is removed here once it ships.
 - [x] A BailingMoeV2 safetensors config factory for `GenericTransformer` + `MoeFeedForward` (the Ming-Image text
   encoder).
 
+### ACE Music V1 Flash: left out of the first version (`MODEL_STATUS_AUDIO.md`)
+
+- [ ] Covers, and a given or edited ABC score. The engine refuses both by name.
+- [ ] LoRAs, refused by name.
+- [ ] Streaming playback while the song is made.
+- [ ] The drafter (speculative decoding) that speeds up the language model.
+- [ ] Vulkan: an attention kernel for heads of 256. The tiny models are correct there, but a song is not usable.
+- [ ] General names for the midpoint solver, the Threefry noise and the pinned-tensor holder that YuE2 and this model share.
+- Cleanup of generated music: parked, see #1836.
+
 ## 14. Audio front ends
 
 - [ ] Universal Brain ([note](../Research/UNIVERSAL_BRAIN_ARCHITECTURE.md)): the MEG, iEEG, fMRI and fNIRS tokenizers, EDF and FIF readers, an electrode-name to position table, and a comparison with upstream's CUDA BF16 flash attention. EEG runs; the rest is refused by name.

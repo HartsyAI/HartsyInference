@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Rope;
@@ -308,6 +309,10 @@ public sealed record TransformerConfig
     /// Only a single prefill from an empty cache at position 0 is defined; graph decode and batched decode refuse it, and <see cref="GenericTransformer.ForwardEmbeds"/> refuses a
     /// chunked or continued call by name.</summary>
     public bool Bidirectional { get; init; }
+
+    /// <summary>The approximations the model grants its attention calls (<see cref="AttentionNumerics.F16Saturating"/> lets an unmasked prefill run on F16 tensor cores);
+    /// <see cref="AttentionNumerics.Exact"/>, F32 everywhere, by default. Granted per model, after its parity has been measured with it.</summary>
+    public AttentionNumerics AttentionNumerics { get; init; }
 
     /// <summary>Times the whole layer stack runs per token with the same weights (Nanbeige4.3-3B's <c>num_loops</c>); 1 (default) is an ordinary decoder. Each visit has its own
     /// key/value slot for every layer, so a cache holds <see cref="NumLayers"/> × <see cref="LoopCount"/> layers, and the stack's final norm runs after every visit unless

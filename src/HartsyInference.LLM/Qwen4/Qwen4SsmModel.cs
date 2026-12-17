@@ -272,6 +272,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         }
         if (kept == 0)
         {
+            // TODO(host-memory): call HostMemory.TrimAndLog when a held conversation is replaced, so glibc's per-thread arenas shrink without MALLOC_ARENA_MAX.
             ResetState();
             SizeForConversation(promptIds.Count, replyTokens);
         }

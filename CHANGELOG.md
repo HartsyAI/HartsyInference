@@ -3,6 +3,14 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.486
+
+- ACE Music V1 Flash (`acemusicflash`) writes songs with vocals, or instrumentals, up to ten minutes at 48 kHz stereo: `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`, and the music routes of the API. On an RTX 3060 a 30 s instrumental and one-minute vocal songs took about 1.1 to 1.7 minutes each, loading not counted, with 4.4 GiB of card memory in use at the peak. Every stage matches upstream on the released weights (BF16 and ComfyUI's INT8 file). The ABC score is an option, off by default (`--cot full`). Licence: show the credit "ACE Music" with a link to https://acemusic.ai; a service whose main purpose is making music from its users' prompts needs a separate written licence. Covers, a given score, LoRAs, streaming playback and songs on Vulkan are not supported; cleanup of generated music is parked.
+
+## alpha.485
+
+- A reply cut off inside a tool call by `max_tokens` now comes back as partial text with a warning (Qwen4 and the shared control-token parser) instead of an empty reply.
+
 ## alpha.484
 
 - Universal Brain base (Meta FAIR, research use, CC-BY-NC-4.0: non-commercial, not for a hosted service, not a medical device) turns an EEG recording into one 768-wide token per channel and half second: `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy`, `POST /v1/native/signal/embed`. EEG only: MEG, iEEG, fMRI and fNIRS are refused by name. Filtering, resampling and scaling follow the release's preprocessing (checked against MNE), every encoder stage and all 8 windows of a real 61 s recording match the upstream modules at F32 on the CPU, and on an RTX 3060 the recording's tokens match the CPU's to 7.2e-4 relative RMS (TF32), 55-103 ms per 8 s window at 1.3 GB of device memory; upstream's BF16 flash attention was not compared.
