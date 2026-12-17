@@ -109,6 +109,7 @@ internal sealed class CudnnConv : IDisposable
     {
         public nint Execution;
         public long WorkspaceBytes;
+        public bool TensorCoresLostToWorkspace;
     }
 
     public CudnnConv(nint stream)
@@ -169,17 +170,25 @@ internal sealed class CudnnConv : IDisposable
     /// for this layout: at 3×3, 256-512 channels and BF16 they run ~155-165 TFLOPS on a 4090, where the same conv over
     /// NCHW gets ~40. The dims arrays are in logical NC… order (<c>[N, C, spatial…]</c>, <c>[K, C, kernel…]</c>).</summary>
     public void ExecuteChannelsLast(ulong x, ulong w, ulong y, long[] xDim, long[] wDim, long[] yDim,
-        long[] strides, long[] pads, int dataType)
+        long[] strides, long[] pads, int dataType) =>
+        Run(ChannelsLastPlan(xDim, wDim, yDim, strides, pads, dataType), x, w, y);
+
+    /// <summary>Whether <see cref="ExecuteChannelsLast"/> would run this convolution without tensor cores because the engines that use them want more
+    /// than <see cref="MaxWorkspaceBytes"/> of workspace. F32 engines ask for a converted copy of the input, so a large 3-D convolution loses them:
+    /// the one left ran at 0.48 TMAC/s on an RTX 3060, against 2.7 for the same convolution split into 2-D ones.</summary>
+    public bool ChannelsLastLosesTensorCores(long[] xDim, long[] wDim, long[] yDim, long[] strides, long[] pads, int dataType) =>
+        ChannelsLastPlan(xDim, wDim, yDim, strides, pads, dataType).TensorCoresLostToWorkspace;
+
+    private Plan ChannelsLastPlan(long[] xDim, long[] wDim, long[] yDim, long[] strides, long[] pads, int dataType)
     {
         string key = $"cl|{string.Join(',', xDim)}|{string.Join(',', wDim)}|{string.Join(',', strides)}|{string.Join(',', pads)}|{dataType}";
-        Plan plan = _plans.GetOrAdd(key, _ =>
+        return _plans.GetOrAdd(key, _ =>
         {
             long[] dil = new long[strides.Length];
             Array.Fill(dil, 1L);
             return BuildPlanNd(backwardData: false, xDim, ChannelsLastStrides(xDim), wDim, ChannelsLastStrides(wDim),
                 yDim, ChannelsLastStrides(yDim), strides, pads, pads, dil, dataType, family: key, bucket: null);
         });
-        Run(plan, x, w, y);
     }
 
     /// <summary>Element strides of a channels-last buffer for logical dims <c>[N, C, s1, …, sd]</c>.</summary>
@@ -420,6 +429,7 @@ internal sealed class CudnnConv : IDisposable
             {
                 Execution = exec,
                 WorkspaceBytes = wsBytes,
+                TensorCoresLostToWorkspace = probe.TensorCoresLostToWorkspace,
             };
         }
         finally

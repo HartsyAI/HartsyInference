@@ -3527,7 +3527,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// NCHW. The input <c>[xBatch, C, xSpatial]</c> and the weight <c>[K, C, kernelSpatial]</c> are transposed into
     /// stream-ordered scratch, the conv runs, and the result <c>[outBatch, outSpatial, K]</c> is transposed back into the
     /// NC… output. False (nothing launched) when the knob is off, the input is below <see cref="ChannelsLastMinElements"/>,
-    /// the transpose PTX is missing, or scratch cannot be had — the caller then runs its NCHW route.</summary>
+    /// the transpose PTX is missing, cuDNN has no tensor-core engine left for the shape, or scratch cannot be had — the caller then runs its
+    /// NCHW route.</summary>
     private bool TryConvChannelsLast(ulong pInput, ulong pWeight, ulong pOutput, int xBatch, long c, long xSpatial,
         long k, long kernelSpatial, long outBatch, long outSpatial, long[] xDim, long[] wDim, long[] yDim,
         long[] strides, long[] pads, int dataType, int elementBytes)
@@ -3535,6 +3536,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (!ConvChannelsLast || !_kernels!.HasTransposeTiled || xBatch * c * xSpatial < ChannelsLastMinElements) return false;
         // Checked before any launch: a layout copy the driver rejects would fail after the cuDNN call (the caller's per-tap route serves it).
         if (!ChannelsLastLimits.ConvFits(xBatch, c, xSpatial, k, kernelSpatial, outBatch, outSpatial)) return false;
+        if (_cudnnConv!.ChannelsLastLosesTensorCores(xDim, wDim, yDim, strides, pads, dataType)) return false;
         ulong xCl = 0, wCl = 0, yCl = 0;
         try
         {
