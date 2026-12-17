@@ -67,7 +67,7 @@ public sealed class WanS2VRecipePipeline : IVideoRecipePipeline
         AudioBuffer drivingSpeech = AudioClipCodec.DecodeNative(speech);
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;

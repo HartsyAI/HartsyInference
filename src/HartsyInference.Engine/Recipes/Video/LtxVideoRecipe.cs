@@ -21,6 +21,9 @@ public sealed class LtxVideoRecipe : IVideoRecipe
     /// <summary>LTX's T5 context length (diffusers uses 128 tokens).</summary>
     internal const int TokenLength = 128;
 
+    /// <summary>Upstream's default negative prompt (Lightricks/LTX-Video <c>ltx_video/inference.py</c>, <c>negative_prompt</c> field).</summary>
+    internal const string DefaultNegativePrompt = "worst quality, inconsistent motion, blurry, jittery, distorted";
+
     /// <inheritdoc/>
     public string Name => "ltx-video";
 

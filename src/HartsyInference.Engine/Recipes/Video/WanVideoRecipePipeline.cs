@@ -76,7 +76,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         cancel.ThrowIfCancellationRequested();
         if (InContext) return GenerateInContext(request, settings, progress, cancel);
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
@@ -210,7 +210,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         }
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;

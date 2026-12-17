@@ -50,7 +50,7 @@ public sealed class LtxVideo2RecipePipeline : IVideoRecipePipeline
     {
         cancel.ThrowIfCancellationRequested();
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, LtxVideo2Recipe.DefaultNegativePrompt);
         int steps = settings.Steps;
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
         int numFrames = settings.Frames;

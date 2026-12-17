@@ -49,7 +49,7 @@ public sealed class Kandinsky5VideoRecipePipeline : IVideoRecipePipeline
     {
         cancel.ThrowIfCancellationRequested();
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, Kandinsky5VideoRecipe.DefaultNegativePrompt);
         float cfg = settings.CfgScale;
         bool useCfg = cfg > 1.0f;
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, multiple: 8);

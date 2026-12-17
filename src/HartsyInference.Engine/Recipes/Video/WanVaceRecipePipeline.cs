@@ -61,7 +61,7 @@ public sealed class WanVaceRecipePipeline : IVideoRecipePipeline
                 "Wan VACE needs a control image/video in VideoRequest.InitImage — that's the pose/depth/edge/sketch sequence the generation follows.");
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;

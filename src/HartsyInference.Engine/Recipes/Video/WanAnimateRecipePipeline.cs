@@ -108,8 +108,7 @@ public sealed class WanAnimateRecipePipeline : IVideoRecipePipeline
 
         string prompt = request.Prompt;
         // Swarm sends an unset negative as "", not null, so upstream's falsy check is the one to mirror.
-        string negative = string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt
-            : request.NegativePrompt;
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         if (numFrames < 5)

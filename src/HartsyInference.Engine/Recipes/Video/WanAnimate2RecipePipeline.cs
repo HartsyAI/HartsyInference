@@ -102,8 +102,7 @@ public sealed class WanAnimate2RecipePipeline : IVideoRecipePipeline
         // for every chunk (per-chunk resolution could mix dtypes as free VRAM shifts between chunks).
         bool bf16DrivingCache = PlanDrivingCache(width, height, chunkLen);
 
-        string negative = string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt
-            : request.NegativePrompt;
+        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
         string drivingPrompt = ResolveDrivingPrompt(request);
 
         // Three contexts, one batched encode: the generation stream's prompt, its negative, and the driving
