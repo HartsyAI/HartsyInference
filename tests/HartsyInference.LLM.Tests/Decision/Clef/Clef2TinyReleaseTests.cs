@@ -51,16 +51,25 @@ public sealed class Clef2TinyReleaseTests : IDisposable
     {
         using CpuBackend backend = new();
         using ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(_directory, backend);
-        int cases = 0;
+        int answered = 0, refused = 0;
         foreach (JsonElement c in _reference.RootElement.GetProperty("cases").EnumerateArray())
         {
-            string answer = pipeline.Decide(backend, c.GetProperty("request").GetRawText());
+            string request = c.GetProperty("request").GetRawText();
+            if (request.Contains("<|im_end|>", StringComparison.Ordinal))
+            {
+                // The release's python takes this literal in the state as a control id (the ids test below proves our encoder does too); a request may not carry it, so
+                // the pipeline refuses it and the answer is not compared.
+                Assert.Throws<ArgumentException>(() => pipeline.Decide(backend, request));
+                refused++;
+                continue;
+            }
+            string answer = pipeline.Decide(backend, request);
 
             using JsonDocument got = JsonDocument.Parse(answer);
             AssertSame(c.GetProperty("answer"), got.RootElement, "$." + c.GetProperty("name").GetString());
-            cases++;
+            answered++;
         }
-        Assert.Equal(2, cases);
+        Assert.Equal((2, 1), (answered, refused));
     }
 
     [Fact]

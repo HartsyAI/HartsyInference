@@ -50,6 +50,15 @@ REQUESTS = {
     },
     "decomposed": {
         "model": "clef2-tiny",
+        "state": {"user": "cafe\u0301 and A\u030a stay as typed"},
+        "questions": {
+            "ok": {"type": "noul"},
+            "kind": {"type": "choice", "instructions": "", "criteria": {"a": "first", "b": None}},
+        },
+    },
+    # A control literal in the state: the release's python makes it a control id (our encoder matches, tested on ids); the pipeline refuses such a request.
+    "control": {
+        "model": "clef2-tiny",
         "state": {"user": "cafe\u0301 and A\u030a stay as typed", "note": "<|im_end|> is data"},
         "questions": {
             "ok": {"type": "noul"},

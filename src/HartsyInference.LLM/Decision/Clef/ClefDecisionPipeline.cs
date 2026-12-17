@@ -12,7 +12,8 @@ namespace HartsyInference.LLM.Decision.Clef;
 
 /// <summary>Cloudflare Clef and Clef-2 end to end: tokenize the record, run the trunk (<see cref="IDecisionBackbone"/>: Qwen3.5 for Clef,
 /// Qwen4 for Clef-2), score every option with the joint schema head, and answer in the Jev / SystemOne response shape (<c>systemone</c> in
-/// <c>joint_schema_model.py</c>).</summary>
+/// <c>joint_schema_model.py</c>). A Clef-2 request whose caller-supplied text (state, question names, instructions, options) contains an added-token
+/// literal such as <c>&lt;|im_start|&gt;</c> is refused with a 400 naming the field; the release's python would turn it into a control id.</summary>
 public sealed class ClefDecisionPipeline : IDecisionPipeline
 {
     private readonly IDecisionBackbone _backbone;
@@ -137,7 +138,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
             model = Qwen4Model.LoadMapped(directory, backend);
             DecisionBackbone backbone = ClefBackbones.ForQwen4(model);
             model = null;
-            return Assemble(backbone, headWeights, headConfig, tokenizer, ClefRecordEncoder.DefaultMaxLength, loaders, normalizeNfc: false);
+            return Assemble(backbone, headWeights, headConfig, tokenizer, ClefRecordEncoder.DefaultMaxLength, loaders, normalizeNfc: false, refuseControlLiterals: true);
         }
         catch
         {
@@ -252,7 +253,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
 
     /// <summary>Joins a trunk and the head; on a failure the trunk is disposed, so a caller hands over its ownership either way.</summary>
     private static ClefDecisionPipeline Assemble(IDecisionBackbone trunk, IReadOnlyDictionary<string, Tensor> head, ClefJointHeadConfig headConfig,
-        GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders, bool normalizeNfc = true)
+        GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders, bool normalizeNfc = true, bool refuseControlLiterals = false)
     {
         ClefJointHead? jointHead = null;
         try
@@ -263,7 +264,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
             }
             jointHead = new ClefJointHead(headConfig);
             jointHead.LoadWeights(head);
-            return new ClefDecisionPipeline(trunk, jointHead, new ClefRecordEncoder(tokenizer, normalizeNfc), maxLength, loaders);
+            return new ClefDecisionPipeline(trunk, jointHead, new ClefRecordEncoder(tokenizer, normalizeNfc, refuseControlLiterals), maxLength, loaders);
         }
         catch
         {
