@@ -43,12 +43,13 @@ public sealed class NemotronDecisionTinyReleaseTests : IDisposable
         using NemotronDecisionPipeline pipeline = NemotronDecisionPipeline.Open(_directory);
         int scored = 0;
 
-        NotSupportedException ex = Assert.Throws<NotSupportedException>(() =>
+        ArgumentException ex = Assert.Throws<ArgumentException>(() =>
             pipeline.Decide(new CpuBackend(), Request("short", new string((char)120, Unscaled + 100)), CancellationToken.None, _ => scored++));
 
         Assert.Equal(0, scored);
         Assert.Contains("q1", ex.Message, StringComparison.Ordinal);
         Assert.Contains($"{Unscaled}", ex.Message, StringComparison.Ordinal);
+        Assert.Contains($"longer than {Unscaled}, the most this model reads", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
