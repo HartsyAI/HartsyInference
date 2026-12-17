@@ -15,10 +15,10 @@ public sealed class NemotronDecisionAnswersTests
         return doc.RootElement.Clone();
     }
 
-    private static NemotronDecisionQuestion Question(string type, string[] options, string[] descriptions) =>
+    private static SystemOneQuestion Question(string type, string[] options, string[] descriptions) =>
         new("q", type, Value("\"instruction\""), options, [.. descriptions.Select(d => Value(JsonSerializer.Serialize(d)))]);
 
-    private static JsonElement Answer(NemotronDecisionQuestion q, double[] probabilities)
+    private static JsonElement Answer(SystemOneQuestion q, double[] probabilities)
     {
         using MemoryStream stream = new();
         using (Utf8JsonWriter writer = new(stream))
@@ -79,7 +79,7 @@ public sealed class NemotronDecisionAnswersTests
     [Fact]
     public void ADescriptionThatIsNotAString_IsKeptAsWritten()
     {
-        NemotronDecisionQuestion q = new("q", "score", Value("\"i\""), ["0", "1"], [Value("{\"n\":1}"), Value("null")]);
+        SystemOneQuestion q = new("q", "score", Value("\"i\""), ["0", "1"], [Value("{\"n\":1}"), Value("null")]);
         JsonElement answer = Answer(q, [0.5, 0.5]);
         Assert.Equal(1, answer.GetProperty("legend").GetProperty("0").GetProperty("n").GetInt32());
         Assert.Equal(JsonValueKind.Null, answer.GetProperty("legend").GetProperty("1").ValueKind);

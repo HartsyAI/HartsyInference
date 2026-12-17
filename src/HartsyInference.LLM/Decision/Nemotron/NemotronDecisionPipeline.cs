@@ -97,7 +97,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         using JsonDocument doc = JsonDocument.Parse(requestJson);
         JsonElement request = doc.RootElement;
-        NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(request, _config, out JsonElement state);
+        SystemOneQuestion[] questions = SystemOneRequest.Parse(request, _config.SystemOneLimits, out JsonElement state);
         int[] stateIds = _prompt.StateIds(state, cancel);
 
         // Every question is rendered and measured before the first read, as upstream's prepare_decisions does, so a request that is too long fails at once and not after
@@ -107,7 +107,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
         int[][] reads = new int[questions.Length][];
         for (int i = 0; i < questions.Length; i++)
         {
-            NemotronDecisionQuestion q = questions[i];
+            SystemOneQuestion q = questions[i];
             int[] ids = [.. stateIds, .. _prompt.QuestionIds(q, cancel)];
             if (ids.Length > _config.MaxInputTokens)
                 throw new ArgumentException($"{q.Name}: {ids.Length} tokens exceed max_input_tokens={_config.MaxInputTokens}; input is not truncated");
@@ -122,7 +122,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             for (int i = 0; i < questions.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
-                NemotronDecisionQuestion q = questions[i];
+                SystemOneQuestion q = questions[i];
                 float[] logits = Score(backend, reads[i], q, cancel);
                 inputTokens += reads[i].Length;
                 writer.WritePropertyName(q.Name);
@@ -142,7 +142,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
     }
 
     /// <summary>Final hidden states of the last position of <paramref name="ids"/>, then the label rows of <c>lm_head</c> dotted with it.</summary>
-    internal float[] Score(IBackend backend, int[] ids, NemotronDecisionQuestion q, CancellationToken cancel = default)
+    internal float[] Score(IBackend backend, int[] ids, SystemOneQuestion q, CancellationToken cancel = default)
     {
         int hidden = _config.Trunk.HiddenSize;
         using Tensor embeds = new(new TensorShape(1, ids.Length, hidden), DType.F32);

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Cuda;
+using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Nemotron;
 using HartsyInference.ModelAssets.Checkpoints;
 using Xunit.Abstractions;
@@ -119,7 +120,7 @@ public sealed class NemotronDecisionParityTests
         double worst = 0;
         foreach (JsonElement c in reference.RootElement.GetProperty("cases").EnumerateArray())
         {
-            NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(c.GetProperty("request"), pipeline.Config, out _);
+            SystemOneQuestion[] questions = SystemOneRequest.Parse(c.GetProperty("request"), pipeline.Config.SystemOneLimits, out _);
             JsonElement[] saved = [.. c.GetProperty("questions").EnumerateArray()];
             for (int i = 0; i < questions.Length; i++)
             {

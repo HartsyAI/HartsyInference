@@ -48,6 +48,13 @@ public sealed record NemotronDecisionConfig
     /// <summary>The layout of <c>decision.json</c>'s default.</summary>
     public string AttentionLayout { get; init; } = OwnQuestionLayout;
 
+    /// <summary>The limits a request is validated against: one option per label of its type.</summary>
+    internal SystemOneLimits SystemOneLimits => new()
+    {
+        MaxQuestions = MaxQuestions, MaxCandidatesPerRead = MaxCandidatesPerRead, NoulOptions = NoulOptions, AttentionLayout = OwnQuestionLayout,
+        MaxOptions = Labels.ToDictionary(static kv => kv.Key, static kv => kv.Value.Length, StringComparer.Ordinal),
+    };
+
     /// <summary>Reads the two files' text.</summary>
     /// <exception cref="HartsyInferenceException">A field is missing, or the config is not a bidirectional Ministral-3 decision model.</exception>
     public static NemotronDecisionConfig FromJson(string configJson, string decisionJson)

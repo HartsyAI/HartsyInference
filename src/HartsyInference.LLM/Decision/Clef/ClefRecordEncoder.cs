@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using HartsyInference.ModelAssets.Json;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Decision.Clef;
