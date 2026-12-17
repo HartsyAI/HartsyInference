@@ -117,6 +117,11 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
 
     private static ClefDecisionPipeline OpenQwen4(string directory, IBackend backend)
     {
+        // The 35B trunk's experts do not fit a card; until the decision pipeline attaches MoeExpertOffload, a device backend would upload experts until it is full and never free them.
+        if (backend.Device != DeviceKind.Cpu)
+        {
+            throw new NotSupportedException($"Clef-2 runs on the CPU backend only for now: its 35B trunk has no expert offload on {backend.Device} yet, so a decision would fill the card.");
+        }
         string head = Path.Combine(directory, "joint_head.safetensors");
         string tokenizerPath = Path.Combine(directory, "tiktoken.model");
         if (!File.Exists(head) || !File.Exists(tokenizerPath))
@@ -129,17 +134,8 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         {
             (Dictionary<string, Tensor> headWeights, ClefJointHeadConfig headConfig) = LoadHead(directory, head, loaders);
             GgufTokenizer tokenizer = Qwen4ReleaseTokenizer.Load(directory, VocabSizeOf(Path.Combine(directory, "config.json")));
-            Dictionary<string, string> weightMap = Qwen4ReferenceModel.ReadWeightMap(directory);
-            if (!weightMap.TryGetValue("lm_head.weight", out string? lmHeadShard))
-            {
-                throw new HartsyInferenceException($"'{directory}' has no lm_head.weight, which the joint head reads as the options' embeddings.");
-            }
-            SafeTensorsLoader lmHeadLoader = new();
-            loaders.Add(lmHeadLoader);
-            lmHeadLoader.Load(Path.Combine(directory, lmHeadShard));
-            Tensor lmHead = lmHeadLoader.GetTensor("lm_head.weight");
             model = Qwen4Model.LoadMapped(directory, backend);
-            Qwen4DecisionBackbone backbone = new(model, lmHead);
+            DecisionBackbone backbone = ClefBackbones.ForQwen4(model);
             model = null;
             return Assemble(backbone, headWeights, headConfig, tokenizer, ClefRecordEncoder.DefaultMaxLength, loaders, normalizeNfc: false);
         }
@@ -210,7 +206,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         }
 
         ClefEncodedRecord record = _encoder.Encode(request, _maxLength);
-        float[] hidden = _backbone.ForwardHiddenStates(backend, record.InputIds);
+        float[] hidden = _backbone.ForwardHiddenStates(backend, record.InputIds, cancel);
         float[][] logits = _head.Forward(backend, hidden, record.InputIds.Length, record.InputIds, record.Questions, _backbone.OutputEmbeddingRow);
 
         return DecisionResponse.Write(model.GetString(), w =>
@@ -243,8 +239,15 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
     private static ClefDecisionPipeline Build(IReadOnlyDictionary<string, Tensor> backbone, IReadOnlyDictionary<string, Tensor> head,
         Qwen35HfConfig backboneConfig, ClefJointHeadConfig headConfig, GgufTokenizer tokenizer, int maxLength, IReadOnlyList<SafeTensorsLoader> loaders)
     {
+        // The head reads the output embedding table as the options' embeddings. A tied release has none of its own: it is the input table. Looked up before the trunk is built,
+        // so a release that has neither leaves nothing to dispose.
+        string lmHeadKey = backboneConfig.TieWordEmbeddings ? "model.language_model.embed_tokens.weight" : "lm_head.weight";
+        if (!backbone.TryGetValue(lmHeadKey, out Tensor? lmHead))
+        {
+            throw new HartsyInferenceException($"The release has no {lmHeadKey}, which the joint head reads as the options' embeddings.");
+        }
         Qwen35Model trunk = Qwen35Model.FromHuggingFace(backbone, backboneConfig, maxLength);
-        return Assemble(new Qwen35DecisionBackbone(trunk, backbone["lm_head.weight"], backboneConfig.HiddenSize), head, headConfig, tokenizer, maxLength, loaders);
+        return Assemble(ClefBackbones.ForQwen35(trunk, lmHead, backboneConfig.HiddenSize), head, headConfig, tokenizer, maxLength, loaders);
     }
 
     /// <summary>Joins a trunk and the head; on a failure the trunk is disposed, so a caller hands over its ownership either way.</summary>

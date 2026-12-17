@@ -127,7 +127,7 @@ def main(backbone_dir, ref_dir, out_dir):
             "name": name,
             "request": request,
             "input_ids": list(encoded.input_ids),
-            "questions": [{"id": q.question_id, "option_ids": list(q.option_ids)} for q in encoded.questions],
+            "questions": [{"id": q.question_id, "option_ids": list(q.option_ids), "question_span": list(q.question_span), "option_spans": [list(span) for span in q.option_spans]} for q in encoded.questions],
             "answer": answer,
         })
         print(name, json.dumps(answer["answers"])[:400])

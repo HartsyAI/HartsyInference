@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.Tests;
 using Xunit;

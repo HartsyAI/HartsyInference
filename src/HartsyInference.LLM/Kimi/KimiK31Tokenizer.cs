@@ -58,29 +58,8 @@ public static class KimiK31Tokenizer
     }
 
     /// <summary>The <c>added_tokens_decoder</c> of <c>tokenizer_config.json</c> as id to literal, empty when the file is absent.</summary>
-    private static Dictionary<int, string> ReadAddedTokens(string path)
-    {
-        Dictionary<int, string> named = [];
-        if (!File.Exists(path))
-            return named;
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
-            if (!document.RootElement.TryGetProperty("added_tokens_decoder", out JsonElement decoder))
-                return named;
-            foreach (JsonProperty entry in decoder.EnumerateObject())
-            {
-                if (!int.TryParse(entry.Name, NumberStyles.None, CultureInfo.InvariantCulture, out int id))
-                    throw new InvalidDataException($"'{path}' names a non-integer added token id '{entry.Name}'.");
-                if (!entry.Value.TryGetProperty("content", out JsonElement content) || content.ValueKind != JsonValueKind.String)
-                    throw new InvalidDataException($"'{path}' gives added token {id} no string content.");
-                named[id] = content.GetString()!;
-            }
-        }
-        catch (JsonException ex)
-        {
-            throw new InvalidDataException($"'{path}' is not valid JSON: {ex.Message}", ex);
-        }
-        return named;
-    }
+    private static Dictionary<int, string> ReadAddedTokens(string path) =>
+        File.Exists(path)
+            ? TiktokenFileTokenizer.ReadAddedTokens(File.ReadAllText(path), path, required: false).ToDictionary(static p => p.Key, static p => p.Value.Content)
+            : [];
 }

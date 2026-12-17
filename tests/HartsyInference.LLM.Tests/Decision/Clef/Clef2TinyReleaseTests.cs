@@ -1,7 +1,10 @@
+using System.Reflection;
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 
@@ -71,8 +74,12 @@ public sealed class Clef2TinyReleaseTests : IDisposable
             ClefEncodedRecord record = new ClefRecordEncoder(tokenizer, normalizeNfc: false).Encode(c.GetProperty("request"));
 
             Assert.Equal(expectedIds, record.InputIds);
-            string[] expectedQuestions = [.. c.GetProperty("questions").EnumerateArray().Select(static q => q.GetProperty("id").GetString() + ":" + string.Join(",", q.GetProperty("option_ids").EnumerateArray().Select(static o => o.GetString())))];
-            Assert.Equal(expectedQuestions, record.Questions.Select(static q => q.QuestionId + ":" + string.Join(",", q.OptionIds)));
+            JsonElement[] expectedQuestions = [.. c.GetProperty("questions").EnumerateArray()];
+            Assert.Equal(expectedQuestions.Length, record.Questions.Length);
+            for (int q = 0; q < expectedQuestions.Length; q++)
+            {
+                Clef2SpanAssert.Equal(expectedQuestions[q], record.Questions[q]);
+            }
         }
     }
 
@@ -86,6 +93,26 @@ public sealed class Clef2TinyReleaseTests : IDisposable
         ClefEncodedRecord normalised = new ClefRecordEncoder(tokenizer, normalizeNfc: true).Encode(decomposed.GetProperty("request"));
 
         Assert.NotEqual(decomposed.GetProperty("input_ids").EnumerateArray().Select(static e => e.GetInt32()), normalised.InputIds);
+    }
+
+    /// <summary>The 35B trunk has no expert offload yet, so a device backend would upload experts until the card is full: refused before any file is opened.</summary>
+    [Fact]
+    public void Open_OnADeviceBackend_IsRefusedBeforeAnyFileIsOpened()
+    {
+        IBackend device = DispatchProxy.Create<IBackend, DeviceBackendStub>();
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => ClefDecisionPipeline.Open(_directory, device));
+
+        Assert.Contains("CPU backend only", ex.Message, StringComparison.Ordinal);
+        Directory.Delete(_directory, recursive: true);
+        Assert.False(Directory.Exists(_directory));
+    }
+
+    /// <summary>Answers the device kind as CUDA and fails any other call: the refusal must not run a backend op.</summary>
+    public class DeviceBackendStub : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            targetMethod?.Name == "get_Device" ? DeviceKind.Cuda() : throw new InvalidOperationException($"backend call {targetMethod?.Name} before the refusal");
     }
 
     [Fact]

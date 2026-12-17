@@ -105,7 +105,8 @@ def main(ref, out):
         "reference": "Cloudflare/clef-2 0fe0dd34811ce7402715d7f37ea48ae3147394df; torch " + torch.__version__ + "; F32 CPU; hidden rows and embedding rows are the formulas of this script",
         "request": REQUEST,
         "input_ids": list(record.input_ids),
-        "questions": [{"id": q.question_id, "option_ids": list(q.option_ids), "logits": [float(x) for x in l.float()]} for q, l in zip(record.questions, logits)],
+        "questions": [{"id": q.question_id, "option_ids": list(q.option_ids), "question_span": list(q.question_span), "option_spans": [list(span) for span in q.option_spans],
+                       "logits": [float(x) for x in l.float()]} for q, l in zip(record.questions, logits)],
     }
     with open(out, "w", encoding="utf8") as f:
         json.dump(result, f, indent=1, ensure_ascii=True)

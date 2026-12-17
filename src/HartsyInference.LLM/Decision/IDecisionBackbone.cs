@@ -11,9 +11,11 @@ public interface IDecisionBackbone : IDisposable
     int HiddenSize { get; }
 
     /// <summary>Runs <paramref name="ids"/> from a fresh state and returns every position's final hidden state (after the last norm, before the
-    /// output projection), <c>[ids.Count, <see cref="HiddenSize"/>]</c> row-major.</summary>
+    /// output projection), <c>[ids.Count, <see cref="HiddenSize"/>]</c> row-major. The trunk stops at its next pass boundary once
+    /// <paramref name="cancel"/> is set and throws <see cref="OperationCanceledException"/>; a trunk that cannot be interrupted checks it before it starts.</summary>
     /// <exception cref="ArgumentException"><paramref name="ids"/> is empty.</exception>
-    float[] ForwardHiddenStates(IBackend backend, IReadOnlyList<int> ids);
+    /// <exception cref="OperationCanceledException"><paramref name="cancel"/> was set.</exception>
+    float[] ForwardHiddenStates(IBackend backend, IReadOnlyList<int> ids, CancellationToken cancel);
 
     /// <summary>The output embedding row (<c>lm_head</c>) of <paramref name="token"/> as <see cref="HiddenSize"/> floats.</summary>
     float[] OutputEmbeddingRow(int token);

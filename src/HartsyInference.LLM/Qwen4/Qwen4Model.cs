@@ -1497,7 +1497,18 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return yT.AsReadOnlySpan<float>().ToArray();
     }
 
-    private float[] Hidden(int[] ids, List<float[]>? streams)
+    /// <summary><see cref="Hidden(int[])"/> that stops at the next pass boundary when <paramref name="cancel"/> is set (the one-off state is dropped either way).</summary>
+    internal float[] Hidden(int[] ids, CancellationToken cancel) => Hidden(ids, null, cancel);
+
+    /// <summary>Row <paramref name="token"/> of <c>lm_head</c> (the output embedding) as F32 in <paramref name="destination"/>, <c>hidden</c> floats, decoded from the table as held.</summary>
+    internal void OutputEmbeddingRow(int token, Span<float> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (token < 0 || token >= _V) throw new ArgumentOutOfRangeException(nameof(token), $"token {token} is outside the vocabulary.");
+        EmbedRow(_m["lm_head.weight"], token, destination);
+    }
+
+    private float[] Hidden(int[] ids, List<float[]>? streams, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
@@ -1505,7 +1516,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         using Qwen4DecodeState fresh = NewState(reserve: false);
         try
         {
-            return Advance(fresh, ids, streams);
+            return Advance(fresh, ids, streams, cancel: cancel);
         }
         finally
         {

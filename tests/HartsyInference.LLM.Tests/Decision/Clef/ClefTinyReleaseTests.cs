@@ -88,6 +88,44 @@ public sealed class ClefTinyReleaseTests : IDisposable
         AssertAnswers(expected, answer);
     }
 
+    /// <summary>An untied release without an <c>lm_head.weight</c> is refused with a message, before a trunk is built, and nothing stays mapped (the folder can be deleted).</summary>
+    [Fact]
+    public void Open_WithoutLmHead_OnAnUntiedRelease_IsRefusedAndLeavesNoFileOpen()
+    {
+        string untied = Path.Combine(_directory, "..", "clef-untied-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(untied);
+        WriteRelease(untied, omitLmHead: true, tieWordEmbeddings: false);
+
+        HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => ClefDecisionPipeline.Open(untied));
+
+        Assert.Contains("lm_head.weight", ex.Message, StringComparison.Ordinal);
+        Directory.Delete(untied, recursive: true);
+        Assert.False(Directory.Exists(untied));
+    }
+
+    /// <summary>A tied release has no <c>lm_head.weight</c>: the head reads the input embedding table as the options' embeddings, and the decision runs.</summary>
+    [Fact]
+    public void Open_OnATiedRelease_ReadsTheInputEmbeddingTable_AndDecides()
+    {
+        string tied = Path.Combine(_directory, "..", "clef-tied-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tied);
+        try
+        {
+            WriteRelease(tied, omitLmHead: true, tieWordEmbeddings: true);
+            using CpuBackend backend = new();
+            using ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(tied);
+
+            string answer = pipeline.Decide(backend, Request);
+
+            using JsonDocument parsed = JsonDocument.Parse(answer);
+            Assert.True(parsed.RootElement.TryGetProperty("answers", out _) || parsed.RootElement.TryGetProperty("usage", out _));
+        }
+        finally
+        {
+            Directory.Delete(tied, recursive: true);
+        }
+    }
+
     [Fact]
     public void Open_WithACorruptHeadConfig_ThrowsAndLeavesNoFileOpen()
     {
@@ -262,10 +300,14 @@ public sealed class ClefTinyReleaseTests : IDisposable
 
     /// <summary>Writes the release into <paramref name="dir"/>; <paramref name="splitAndExtend"/> spreads the trunk over two shards, adds a
     /// vision tensor and stores the two exactly representable joint-head scales as BF16, leaving every value the model reads unchanged.</summary>
-    internal static void WriteRelease(string dir, bool splitAndExtend = false)
+    internal static void WriteRelease(string dir, bool splitAndExtend = false, bool omitLmHead = false, bool? tieWordEmbeddings = null)
     {
         JsonObject config = JsonNode.Parse(File.ReadAllText(Path.Combine(FixtureDir, "qwen35_tiny_config.json")))!.AsObject();
         config["text_config"]!["vocab_size"] = Vocab;
+        if (tieWordEmbeddings is bool tie)
+        {
+            config["text_config"]!["tie_word_embeddings"] = tie;
+        }
         config["architectures"] = new JsonArray("Qwen3_5ForConditionalGeneration");
         File.WriteAllText(Path.Combine(dir, "config.json"), config.ToJsonString());
         File.WriteAllText(Path.Combine(dir, "joint_head_config.json"),
@@ -292,7 +334,15 @@ public sealed class ClefTinyReleaseTests : IDisposable
                 }
             }
             trunk["model.language_model.embed_tokens.weight"] = Random(rng, 0.4, Vocab, Hidden);
-            trunk["lm_head.weight"] = Random(rng, 0.4, Vocab, Hidden);
+            Tensor lmHead = Random(rng, 0.4, Vocab, Hidden);
+            if (omitLmHead)
+            {
+                lmHead.Dispose();
+            }
+            else
+            {
+                trunk["lm_head.weight"] = lmHead;
+            }
             if (splitAndExtend)
             {
                 trunk["model.visual.patch_embed.proj.weight"] = Random(new Random(99), 0.4, 8, 8);

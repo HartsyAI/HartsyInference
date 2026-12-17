@@ -2,6 +2,7 @@ using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests;
 using Xunit;
@@ -62,7 +63,7 @@ public sealed class Clef2RealHeadParityTests(ITestOutputHelper output)
         double worst = 0;
         for (int q = 0; q < expected.Length; q++)
         {
-            Assert.Equal(expected[q].GetProperty("id").GetString(), record.Questions[q].QuestionId);
+            Clef2SpanAssert.Equal(expected[q], record.Questions[q]);
             double[] want = [.. expected[q].GetProperty("logits").EnumerateArray().Select(static e => e.GetDouble())];
             Assert.Equal(want.Length, logits[q].Length);
             for (int o = 0; o < want.Length; o++)
