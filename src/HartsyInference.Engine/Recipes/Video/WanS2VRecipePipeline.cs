@@ -71,7 +71,8 @@ public sealed class WanS2VRecipePipeline : IVideoRecipePipeline
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
-        (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
+        (int width, int height) = VideoRecipeUtils.ResolveResolution(settings,
+            VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
 
         (Tensor promptEmbeds, Tensor negEmbeds) = VideoRecipeUtils.EncodeWeightedWanPrompts(
             _backend, _umt5, _tokenizer, _config.TextDim, prompt, negative);

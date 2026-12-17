@@ -65,7 +65,8 @@ public sealed class WanVaceRecipePipeline : IVideoRecipePipeline
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
-        (int width, int height) = VideoRecipeUtils.ResolveI2VResolution(request, settings, control.Width, control.Height, _config.VaeSpatialCompression);
+        (int width, int height) = VideoRecipeUtils.ResolveI2VResolution(request, settings, control.Width, control.Height,
+            VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
 
         byte[] controlRgb = VideoRecipeUtils.ResizeRgb24(control, width, height);
         Tensor controlClip = VideoRecipeUtils.TileRgbToClip(controlRgb, width, height, numFrames);

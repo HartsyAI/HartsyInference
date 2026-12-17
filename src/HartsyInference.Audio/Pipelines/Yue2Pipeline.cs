@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.Codecs.Oobleck;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Audio.Dsp;
 using HartsyInference.LLM.Transformer;
@@ -65,6 +66,11 @@ public readonly record struct Yue2Budget(int ScoreTokens, int PrefixTokens, int 
 /// <c>prefix ‖ codec ‖ MUSIC_END</c>. That end token is appended <b>unconditionally</b> — the sampler stops
 /// <i>before</i> emitting it, and a run that hits its token budget never saw it at all, but the acoustic model was
 /// trained with it present either way.</para>
+/// <para>Where the weights live follows <see cref="LowVramPolicy"/>. Off leaves the backend alone entirely: weights are uploaded by their first use and stay,
+/// as they always did. On runs one stage's weights at a time (the language model for the score, the semantic tokens and each chunk's prefill, the acoustic stack
+/// for the flow, the VAE decoder for the waveform) and frees them as the stage ends. Auto measures the free memory once per run, against the weights plus the KV
+/// caches, the acoustic prefix buffers and a decode tile, and takes the resident path when they fit. A backend that reports no memory figure (the CPU backend) therefore
+/// runs one stage at a time under auto, and decodes in the small tile: the samples there agree with the large tile within float rounding, not bit for bit.</para>
 /// <para>Sampling draws from the engine's own RNG, so a seed reproduces our output but not the reference
 /// implementation's. Parity tests inject the reference's noise and run at temperature zero rather than trying to
 /// match torch's generator.</para></remarks>
@@ -75,6 +81,7 @@ public sealed class Yue2Pipeline : IDisposable
     private readonly Yue2ArLm _ar;
     private readonly Yue2AcousticTransformer _acoustic;
     private readonly OobleckVae _vae;
+    private readonly StageResidency _residency;
     private int _disposed;
 
     public Yue2Pipeline(Yue2Config config, Yue2Tokenizer tokenizer, Yue2ArLm ar, Yue2AcousticTransformer acoustic, OobleckVae vae)
@@ -85,6 +92,7 @@ public sealed class Yue2Pipeline : IDisposable
         ArgumentNullException.ThrowIfNull(acoustic);
         ArgumentNullException.ThrowIfNull(vae);
         _config = config; _tokenizer = tokenizer; _ar = ar; _acoustic = acoustic; _vae = vae;
+        _residency = new StageResidency(AllStageWeights, preloadResident: false);
     }
 
     public int SampleRate => _config.SampleRate;
@@ -100,6 +108,25 @@ public sealed class Yue2Pipeline : IDisposable
         int[] promptIds = _tokenizer.Encode(Yue2Protocol.PromptText(request.Cot, request.Style, request.Lyrics));
         int[] prefix = Yue2Protocol.TokenPrefix(request.Cot, promptIds, null);
         request.AbcSampling.Validate();
+        StagePlacement placement = Place(backend, () => (StageResidency.WeightBytes(ArWeights(planned: true)),
+            Yue2MemoryPlan.Estimate(_config, new Yue2MemoryInputs(prefix.Length, request.AbcSampling.MaxTokens, prefix.Length, 0, 0,
+                Yue2AcousticTransformer.PrefixDType(backend), 0)).ScoreCache));
+        try
+        {
+            return _residency.Run(backend, placement, ArWeights(planned: true),
+                () => PlanScoreStage(backend, request, prefix, onProgress, cancel));
+        }
+        catch (Exception ex)
+        {
+            _residency.Fail(backend, placement, ex);
+            throw;
+        }
+    }
+
+    /// <summary>The score pass itself, for a caller that already holds the language model's weights.</summary>
+    private (string Abc, int[] Ids, bool Truncated) PlanScoreStage(IBackend backend, Yue2Request request, int[] prefix,
+        Action<int, int>? onProgress, CancellationToken cancel)
+    {
         (List<int> ids, bool truncated) = Sample(backend, prefix, null, 1f, request.AbcSampling,
             Yue2Phase.Abc, legacyOff: false, request.Seed, onProgress, cancel);
         return (_tokenizer.Decode(ids), [.. ids], truncated);
@@ -142,50 +169,75 @@ public sealed class Yue2Pipeline : IDisposable
         Yue2Cot cot = request.Cot;
         int[] promptIds = _tokenizer.Encode(Yue2Protocol.PromptText(cot, request.Style, request.Lyrics));
         int[] instructionIds = _tokenizer.Encode(Yue2Protocol.Instruction(cot));
+        int[] suppliedAbc = cot != Yue2Cot.Off && !request.PlansScore ? _tokenizer.Encode(request.Abc) : [];
+        float cfgScale = request.CfgScale ?? Yue2Protocol.DefaultCfgScale(cot);
 
-        // ── 1. The score ──
+        StagePlacement placement = Place(backend, () => MeasureRun(backend, request, promptIds, instructionIds, suppliedAbc, cfgScale));
+        try
+        {
+            return GenerateIn(backend, request, promptIds, instructionIds, suppliedAbc, cfgScale, placement, onProgress, cancel);
+        }
+        catch (Exception ex)
+        {
+            _residency.Fail(backend, placement, ex);
+            throw;
+        }
+    }
+
+    private Yue2Result GenerateIn(IBackend backend, Yue2Request request, int[] promptIds, int[] instructionIds, int[] suppliedAbc,
+        float cfgScale, StagePlacement placement, Action<string, int, int>? onProgress, CancellationToken cancel)
+    {
+        Yue2Cot cot = request.Cot;
+
+        // ── 1. The score and 2. the semantic codec tokens: one stretch on the language model ──
         string? abcText = null;
         int[] abcIds = [];
         bool abcTruncated = false;
-        if (cot != Yue2Cot.Off)
+        int[] prefix = [];
+        int budget = 0;
+        List<int> semantic = [];
+        bool semanticTruncated = false;
+        _residency.Run(backend, placement, ArWeights(planned: request.PlansScore), () =>
         {
-            if (!request.PlansScore)
+            if (cot != Yue2Cot.Off)
             {
-                abcText = request.Abc;
-                abcIds = _tokenizer.Encode(request.Abc);
+                if (!request.PlansScore)
+                {
+                    abcText = request.Abc;
+                    abcIds = suppliedAbc;
+                }
+                else
+                {
+                    // Through the same score pass as PlanScore rather than a second copy of it, so a score asked for on its own and a score
+                    // planned on the way to audio can never drift apart.
+                    (abcText, abcIds, bool truncated) = PlanScoreStage(backend, request,
+                        Yue2Protocol.TokenPrefix(cot, promptIds, null),
+                        onProgress is null ? null : (done, total) => onProgress("plan", done, total), cancel);
+                    abcTruncated = truncated;
+                }
             }
-            else
+
+            prefix = Yue2Protocol.TokenPrefix(cot, promptIds, cot == Yue2Cot.Off ? null : abcIds);
+            int[]? negative = cfgScale == 1f ? null
+                : Yue2Protocol.NegativePrefix(cot, instructionIds, cot == Yue2Cot.Off ? null : abcIds);
+
+            // What was asked for, then what the context can actually hold behind this prefix. Both branches of a guided
+            // run are prefilled into their own cache, so the longer of the two is what binds.
+            int requested = Math.Min(request.SemanticSampling.MaxTokens, Yue2Protocol.TokensForSeconds(request.MaxDurationSeconds));
+            budget = Yue2Protocol.BudgetForPrefix(requested, prefix.Length, negative?.Length ?? 0);
+            if (budget < 1)
             {
-                // Through PlanScore rather than a second copy of it, so a score asked for on its own and a score
-                // planned on the way to audio can never drift apart.
-                (abcText, abcIds, bool truncated) = PlanScore(backend, request,
-                    onProgress is null ? null : (done, total) => onProgress("plan", done, total), cancel);
-                abcTruncated = truncated;
+                throw new InvalidOperationException(
+                    $"YuE2's prompt and score fill the {Yue2Protocol.Context}-token context "
+                    + $"({Math.Max(prefix.Length, negative?.Length ?? 0)} tokens) and leave no room for music. "
+                    + "Shorten the lyrics or the score.");
             }
-        }
-
-        // ── 2. Semantic codec tokens ──
-        int[] prefix = Yue2Protocol.TokenPrefix(cot, promptIds, cot == Yue2Cot.Off ? null : abcIds);
-        float cfgScale = request.CfgScale ?? Yue2Protocol.DefaultCfgScale(cot);
-        int[]? negative = cfgScale == 1f ? null
-            : Yue2Protocol.NegativePrefix(cot, instructionIds, cot == Yue2Cot.Off ? null : abcIds);
-
-        // What was asked for, then what the context can actually hold behind this prefix. Both branches of a guided
-        // run are prefilled into their own cache, so the longer of the two is what binds.
-        int requested = Math.Min(request.SemanticSampling.MaxTokens, Yue2Protocol.TokensForSeconds(request.MaxDurationSeconds));
-        int budget = Yue2Protocol.BudgetForPrefix(requested, prefix.Length, negative?.Length ?? 0);
-        if (budget < 1)
-        {
-            throw new InvalidOperationException(
-                $"YuE2's prompt and score fill the {Yue2Protocol.Context}-token context "
-                + $"({Math.Max(prefix.Length, negative?.Length ?? 0)} tokens) and leave no room for music. "
-                + "Shorten the lyrics or the score.");
-        }
-        Yue2Sampling semanticSampling = request.SemanticSampling with { MaxTokens = budget };
-        semanticSampling = semanticSampling with { MinTokens = Math.Min(semanticSampling.MinTokens, budget) };
-        (List<int> semantic, bool semanticTruncated) = Sample(backend, prefix, negative, cfgScale, semanticSampling,
-            Yue2Phase.Semantic, cot == Yue2Cot.Off, request.Seed,
-            onProgress is null ? null : (done, total) => onProgress("semantic", done, total), cancel);
+            Yue2Sampling semanticSampling = request.SemanticSampling with { MaxTokens = budget };
+            semanticSampling = semanticSampling with { MinTokens = Math.Min(semanticSampling.MinTokens, budget) };
+            (semantic, semanticTruncated) = Sample(backend, prefix, negative, cfgScale, semanticSampling,
+                Yue2Phase.Semantic, cot == Yue2Cot.Off, request.Seed,
+                onProgress is null ? null : (done, total) => onProgress("semantic", done, total), cancel);
+        });
         if (semantic.Count == 0)
             throw new InvalidOperationException("YuE2 produced no codec tokens; try a longer duration or a different seed.");
 
@@ -193,12 +245,70 @@ public sealed class Yue2Pipeline : IDisposable
         for (int i = 0; i < codec.Length; i++) codec[i] = semantic[i] - Yue2Protocol.CodecOffset;
 
         // ── 3. Acoustic flow ──
-        float[] latents = Synthesize(backend, prefix, codec, request, onProgress, cancel);
+        float[] latents = Synthesize(backend, prefix, codec, request, placement, onProgress, cancel);
 
         // ── 4. Waveform ──
-        (float[] left, float[] right) = Decode(backend, latents, codec.Length, onProgress, cancel);
+        (float[] left, float[] right) = Decode(backend, latents, codec.Length, placement, onProgress, cancel);
         return new Yue2Result(left, right, SampleRate, abcText, abcTruncated, semanticTruncated,
             budget / (double)Yue2Protocol.FramesPerSecond);
+    }
+
+    /// <summary>Decides where this run's stage weights live: the request the low-VRAM policy makes, and under auto the weights and working set <paramref name="measure"/>
+    /// reports. Nothing is measured, and the backend is not touched, for the other requests.</summary>
+    private StagePlacement Place(IBackend backend, Func<(long Weights, long Working)> measure)
+    {
+        StageResidencyRequest request = StageResidency.RequestFor(LowVramPolicy.Resolve(backend));
+        (long weights, long working) = request == StageResidencyRequest.Auto ? measure() : (0, 0);
+        return _residency.Plan(backend, request, weights, working);
+    }
+
+    /// <summary>The language model's weights for a pass, each held once. The full head is needed only to plan a score: the semantic pass reads its own slice of it.</summary>
+    private IEnumerable<Tensor> ArWeights(bool planned) => _ar.EnumerateWeights(includeFullHead: planned, includeRedundantSplits: false);
+
+    /// <summary>Every stage's weights, in the form a residency free takes.</summary>
+    private IEnumerable<IEnumerable<Tensor>> AllStageWeights()
+    {
+        yield return _ar.EnumerateWeights();
+        yield return _acoustic.EnumerateWeights();
+        yield return _vae.EnumerateDecoderWeights();
+    }
+
+    /// <summary>The weights a run touches and the most it adds beside them at once, for the fit test.</summary>
+    private (long Weights, long Working) MeasureRun(IBackend backend, Yue2Request request, int[] promptIds, int[] instructionIds,
+        int[] suppliedAbc, float cfgScale)
+    {
+        long weights = StageResidency.WeightBytes(ArWeights(request.PlansScore)) + StageResidency.WeightBytes(_acoustic.EnumerateWeights())
+            + StageResidency.WeightBytes(_vae.EnumerateDecoderWeights());
+        return (weights, EstimateRun(backend, request, promptIds, instructionIds, suppliedAbc, cfgScale).ResidentWorking);
+    }
+
+    /// <summary>The caches and buffers a run can hold beside its weights, at their largest: a planned score is taken at its token budget.</summary>
+    private Yue2MemoryEstimate EstimateRun(IBackend backend, Yue2Request request, int[] promptIds, int[] instructionIds,
+        int[] suppliedAbc, float cfgScale)
+    {
+        Yue2Cot cot = request.Cot;
+        int[] score = cot == Yue2Cot.Off ? [] : new int[request.PlansScore ? request.AbcSampling.MaxTokens : suppliedAbc.Length];
+        int promptPrefix = Yue2Protocol.TokenPrefix(cot, promptIds, null).Length;
+        int prefix = Yue2Protocol.TokenPrefix(cot, promptIds, cot == Yue2Cot.Off ? null : score).Length;
+        int negative = cfgScale == 1f ? 0
+            : Yue2Protocol.NegativePrefix(cot, instructionIds, cot == Yue2Cot.Off ? null : score).Length;
+        int requested = Math.Min(request.SemanticSampling.MaxTokens, Yue2Protocol.TokensForSeconds(request.MaxDurationSeconds));
+        int budget = Yue2Protocol.BudgetForPrefix(requested, prefix, negative);
+        long tile = _vae.TileActivationBytes(budget, OobleckVae.CoreFramesFor(false), OobleckVae.DefaultHaloFrames);
+        return Yue2MemoryPlan.Estimate(_config, new Yue2MemoryInputs(promptPrefix, request.PlansScore ? score.Length : 0, prefix, negative,
+            requested, Yue2AcousticTransformer.PrefixDType(backend), tile));
+    }
+
+    /// <summary>What <see cref="Generate"/> would weigh <paramref name="request"/> against free memory: the weights it touches and the caches and buffers beside them.</summary>
+    internal (long Weights, Yue2MemoryEstimate Estimate) EstimateMemory(IBackend backend, Yue2Request request)
+    {
+        ThrowIfDisposed();
+        int[] promptIds = _tokenizer.Encode(Yue2Protocol.PromptText(request.Cot, request.Style, request.Lyrics));
+        int[] instructionIds = _tokenizer.Encode(Yue2Protocol.Instruction(request.Cot));
+        int[] suppliedAbc = request.Cot != Yue2Cot.Off && !request.PlansScore ? _tokenizer.Encode(request.Abc) : [];
+        float cfgScale = request.CfgScale ?? Yue2Protocol.DefaultCfgScale(request.Cot);
+        (long weights, _) = MeasureRun(backend, request, promptIds, instructionIds, suppliedAbc, cfgScale);
+        return (weights, EstimateRun(backend, request, promptIds, instructionIds, suppliedAbc, cfgScale));
     }
 
     /// <summary>Runs one autoregressive pass, optionally under classifier-free guidance.</summary>
@@ -258,7 +368,7 @@ public sealed class Yue2Pipeline : IDisposable
     }
 
     /// <summary>Flow-matches every acoustic chunk, returning frame-major <c>[frames, 64]</c> latents.</summary>
-    private float[] Synthesize(IBackend backend, int[] prefix, int[] codec, Yue2Request request,
+    private float[] Synthesize(IBackend backend, int[] prefix, int[] codec, Yue2Request request, StagePlacement placement,
         Action<string, int, int>? onProgress, CancellationToken cancel)
     {
         int latentDim = _config.LatentDim;
@@ -288,14 +398,17 @@ public sealed class Yue2Pipeline : IDisposable
             // Sized to EXACTLY the prefix length: the cache hands back its whole capacity buffer, and the acoustic
             // stack concatenates it onto its own keys, so any unpopulated tail would be attended over.
             using IKvCache cache = _ar.CreateCache(arTokens.Length);
-            _ar.Forward(backend, arTokens, posStart: 0, cache, logits, Yue2Phase.Semantic, cancel);
+            _residency.Run(backend, placement, ArWeights(planned: false),
+                () => _ar.Forward(backend, arTokens, posStart: 0, cache, logits, Yue2Phase.Semantic, cancel));
             (Tensor Key, Tensor Value)[] arPrefix = _ar.ExportPrefix(cache);
 
             int offset = start * latentDim, length = (end - start) * latentDim;
             int baseStep = stepsDone;
-            float[] chunk = Yue2FlowSolver.Solve(backend, _acoustic, noise.AsSpan(offset, length),
-                arPrefix, arTokens.Length, request.OdeSteps,
-                onProgress is null ? null : (done, _) => onProgress("acoustic", baseStep + done, stepsTotal), cancel);
+            // The solve copies each layer of the cache, widened, into its own buffers before the first step and reads only those afterwards, so the cache
+            // gives a layer back as soon as it is copied rather than at the end of the chunk.
+            float[] chunk = _residency.Run(backend, placement, _acoustic.EnumerateWeights(), () => Yue2FlowSolver.Solve(backend, _acoustic,
+                noise.AsSpan(offset, length), arPrefix, arTokens.Length, request.OdeSteps,
+                onProgress is null ? null : (done, _) => onProgress("acoustic", baseStep + done, stepsTotal), cancel, cache.ReleaseLayer));
             chunk.CopyTo(latents, offset);
             stepsDone += request.OdeSteps;
         }
@@ -303,7 +416,7 @@ public sealed class Yue2Pipeline : IDisposable
     }
 
     /// <summary>Decodes frame-major latents to stereo channels.</summary>
-    private (float[] Left, float[] Right) Decode(IBackend backend, float[] latents, int frames,
+    private (float[] Left, float[] Right) Decode(IBackend backend, float[] latents, int frames, StagePlacement placement,
         Action<string, int, int>? onProgress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -315,10 +428,13 @@ public sealed class Yue2Pipeline : IDisposable
             for (int c = 0; c < latentDim; c++) destination[c * frames + f] = latents[f * latentDim + c];
         }
 
-        // Tiled, as the release decodes by default: exact cores, so the samples are identical to a whole-song
-        // decode, but the decoder's activations are bounded by a tile instead of growing with the song.
-        using Tensor audio = _vae.DecodeTiled(backend, input, OobleckVae.DefaultCoreFrames, OobleckVae.DefaultHaloFrames, cancel,
-            onProgress is null ? null : (done, total) => onProgress("decode", done, total));
+        // Tiled, as the release decodes by default: every core keeps its halo of context, so the samples match a whole-song decode within float rounding,
+        // and the decoder's activations are bounded by a tile instead of growing with the song.
+        // A run that keeps one stage at a time takes the smaller tile, whose samples agree with the larger one within rounding too.
+        int core = OobleckVae.CoreFramesFor(placement == StagePlacement.Sequential);
+        using Tensor audio = _residency.Run(backend, placement, _vae.EnumerateDecoderWeights(),
+            () => _vae.DecodeTiled(backend, input, core, OobleckVae.DefaultHaloFrames, cancel,
+                onProgress is null ? null : (done, total) => onProgress("decode", done, total)));
         int samples = (int)audio.Shape[audio.Shape.Rank - 1];
         ReadOnlySpan<float> decoded = audio.AsReadOnlySpan<float>();
         float[] left = new float[samples], right = new float[samples];
@@ -369,6 +485,8 @@ public sealed class Yue2Pipeline : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // First: freeing what a resident run left behind reads the stacks' weights.
+        _residency.Release();
         _ar.Dispose();
         _acoustic.Dispose();
         _vae.Dispose();
