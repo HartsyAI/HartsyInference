@@ -2567,8 +2567,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // temp — the dominant decode cost. k is always a multiple of 256 for Q4_K. Larger m (prefill)
             // falls through to the cuBLAS GEMM, which is efficient at m≥ a few hundred.
             // !rowRange: every fused GEMV below hands the kernel the un-offset pWeight and returns, so a row range
-            // would silently read from row 0. They are decode-shaped (m<=8) and no row-range caller is, so forcing
-            // the general GEMM costs nothing rather than needing an offset threaded through each launcher.
+            // would silently read from row 0. A row range of a dense 16-bit weight takes the GEMV after this block,
+            // on offset pointers; the quantized ones go to the general GEMM.
             if (!rowRange && m <= 8 && input.DType == DType.F32 && output.DType == DType.F32)
             {
                 // dp4a int8-activation paths (standard profile, kill-switch numerics.dp4aOn=false): quantize the
