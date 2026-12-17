@@ -66,6 +66,11 @@ public static class AbcScoreWriter
             }
             if (!AbcKeySignatures.IsKey(spec.Key)) throw new ArgumentException($"Bar {i + 1}: unsupported key '{spec.Key}'.", nameof(bars));
             // The reference refuses a label outside its list; a score read from text may carry any, and the writer keeps it as written.
+            // A label is written on its own "% " comment line, so a line break in it would inject score lines: it is refused here.
+            if (spec.Section is not null && spec.Section.AsSpan().IndexOfAny('\r', '\n') >= 0)
+            {
+                throw new ArgumentException($"Bar {i + 1}: a section label cannot contain a line break.", nameof(bars));
+            }
             section = spec.Section ?? section;
             long end = checked(total + (long)spec.Numerator * (AbcTime.TicksPerWholeNote / spec.Denominator));
             plan.Add(new BarPlan(total, end, spec.Numerator, spec.Denominator, spec.Key, section));
@@ -81,7 +86,8 @@ public static class AbcScoreWriter
         {
             ScoreNote note = sorted[i];
             if (note.Pitch < 0 || note.Pitch > 127) throw new ArgumentException($"Note {i + 1}: pitch must be a MIDI number from 0 to 127.", nameof(notes));
-            if (note.Start < 0 || note.Duration <= 0 || note.Start + note.Duration > total)
+            // Written as a comparison against the remaining length, so a huge duration cannot overflow the sum and slip past the check.
+            if (note.Start < 0 || note.Duration <= 0 || note.Start > total || note.Duration > total - note.Start)
             {
                 throw new ArgumentException($"Note {i + 1}: onset and duration are outside the score.", nameof(notes));
             }
