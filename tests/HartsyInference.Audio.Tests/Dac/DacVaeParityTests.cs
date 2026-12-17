@@ -23,7 +23,7 @@ public sealed class DacVaeParityTests(ITestOutputHelper output)
     private const float EncoderBound = 2.5e-6f;   // measured 1.9e-6 (CPU, F32, Semantic-DACVAE-Japanese-32dim, a 4.0 s and a 3.9 s ja clip, 2026-12-16)
     private const float DecoderBound = 2.2e-6f;   // measured 1.65e-6
     // CUDA (cuDNN F32 convolutions on an RTX 3060, 2026-12-17): the same stages differ from the CPU numbers by 1e3 more, still far below anything audible.
-    private const float CudaEncoderBound = 2.2e-3f;   // measured 1.81e-3
+    private const float CudaEncoderBound = 2.2e-3f;   // measured 1.81e-3 on a speech clip, 0.93e-3 on the synthetic one
     private const float CudaDecoderBound = 7.5e-4f;   // measured 6.14e-4
 
     [RealWeightsFact("HARTSY_DACVAE_WEIGHTS", "HARTSY_DACVAE_REF")]

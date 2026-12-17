@@ -23,8 +23,8 @@ public sealed class SilentCipherParityTests(ITestOutputHelper output)
 {
     private const float PatternBound = 2e-6f;
     private const float MarkedBound = 5e-7f;
-    private const float CudaPatternBound = 1e-3f;   // measured 6.9e-4 (RTX 3060, cuDNN F32, 2026-12-17)
-    private const float CudaMarkedBound = 1e-2f;    // provisional: set from the first CUDA run
+    private const float CudaPatternBound = 1e-3f;   // measured 6.9e-4 and 8.1e-4 (RTX 3060 on two clips, cuDNN F32, 2026-12-17)
+    private const float CudaMarkedBound = 5e-6f;    // measured 2.6e-6 (RTX 3060, cuDNN F32, synthetic 5 s clip, 2026-12-17)
     private static readonly byte[] IrodoriPayload = [73, 82, 68, 84, 83];
 
     [RealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
