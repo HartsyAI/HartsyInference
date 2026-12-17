@@ -54,15 +54,15 @@ public sealed class MusicStageTablesTests
     }
 
     [Theory]
-    [InlineData(null, 1)]
-    [InlineData("none", 1)]
-    [InlineData("0.6b", 2)]
-    [InlineData("disabled", 1)]
-    [InlineData("DISABLED", 1)]
-    [InlineData("  ", 1)]
-    public void AceStepListsThePlannerOnlyWhenOneIsSelected(string? planner, int count)
+    [InlineData(null, new[] { "denoise", "decode" })]
+    [InlineData("none", new[] { "denoise", "decode" })]
+    [InlineData("0.6b", new[] { "score", "denoise", "decode" })]
+    [InlineData("disabled", new[] { "denoise", "decode" })]
+    [InlineData("DISABLED", new[] { "denoise", "decode" })]
+    [InlineData("  ", new[] { "denoise", "decode" })]
+    public void AceStepListsThePlannerOnlyWhenOneIsSelected(string? planner, string[] expected)
     {
-        Assert.Equal(count, MusicCatalog.Resolve("acestep").Stages(Request("acestep", new MusicRequest { Prompt = "la", LmModel = planner })).Count);
+        Assert.Equal(expected, MusicCatalog.Resolve("acestep").Stages(Request("acestep", new MusicRequest { Prompt = "la", LmModel = planner })).Select(s => s.Name));
     }
 
     [Theory]

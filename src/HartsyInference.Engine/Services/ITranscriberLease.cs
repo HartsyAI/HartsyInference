@@ -26,7 +26,7 @@ public interface ITranscriberLease : IDisposable
 
     /// <summary>Transcribes <paramref name="pcm"/> like <see cref="Transcribe"/> and times every word, in seconds from the
     /// start of <paramref name="pcm"/>; word timestamps are always on, and diarization is refused. Throws
-    /// <see cref="NotSupportedException"/> for a model that cannot time words (only the Whisper family can) or a lease
+    /// <see cref="NotSupportedException"/> for a model that cannot time words (the Whisper family and Cohere Transcribe can) or a lease
     /// implementation that does not expose timing.</summary>
     IReadOnlyList<WordSegment> TranscribeWords(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options) =>
         throw new NotSupportedException("This transcriber lease does not time words.");

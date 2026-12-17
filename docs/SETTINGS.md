@@ -110,7 +110,7 @@ there.
 Each top-level folder has its own setting. `paths.folder.llm`, `paths.folder.audio`, `paths.folder.textEncoders` and
 the rest of the `paths.folder.*` family name the folder on disk for one model type. Unset, each uses the name SwarmUI
 uses by default (`llm`, `audio`, `Stable-Diffusion`, `VAE`, `text_encoders`, `clip_vision`, `controlnet`, `Lora`,
-`Embedding`, `ipadapter`, `Vision`, `Decision`, `Video`, `diffusion_models`, `grounding-dino`, `sam2`, `rtdetr`,
+`Embedding`, `ipadapter`, `Vision`, `Decision`, `Signal`, `Video`, `diffusion_models`, `grounding-dino`, `sam2`, `rtdetr`,
 `clipseg`). The catalog keeps its logical names (`LLM/…`, `Audio/…`): only the first path segment is mapped, so a
 model's own subfolder (`LLM/nanbeige43/`) sits under whichever folder the setting names.
 

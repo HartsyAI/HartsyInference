@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Models.Haru;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -30,7 +31,7 @@ internal sealed unsafe class HaruReferenceModel : IDisposable
         Codec = new HaruCodecSession(HaruCodec.Create(Config.Codec, Tensors), Backend, Config.LatentDim, Config.Codec.FixStd);
     }
 
-    internal static float[] Read(Tensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, (int)t.ElementCount).ToArray();
+    internal static float[] Read(Tensor t) => t.AsReadOnlySpan<float>().ToArray();
 
     internal static int[] ReadInts(Tensor t) => new ReadOnlySpan<int>((void*)t.DataPointer, (int)t.ElementCount).ToArray();
 
@@ -61,7 +62,7 @@ internal sealed unsafe class HaruReferenceModel : IDisposable
         CompareLanguageModel(Lm, Config, Backend, expectedPath);
 
     /// <summary>The same comparison over any language model, so a trunk loaded another way (the GGUF release) answers to the same file.</summary>
-    internal static (float Hidden, float Logits, float Stream) CompareLanguageModel(HaruLm lm, HaruConfig config, CpuBackend backend, string expectedPath)
+    internal static (float Hidden, float Logits, float Stream) CompareLanguageModel(HaruLm lm, HaruConfig config, IBackend backend, string expectedPath)
     {
         using SafeTensorsLoader expected = new();
         expected.Load(expectedPath);

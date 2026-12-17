@@ -3,6 +3,26 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.488
+
+- Magenta RealTime 3 (`magenta-rt3`, Google, CC-BY-4.0: credit "Magenta RealTime by Google") streams 48 kHz stereo music: text-to-music with live style changes; audio input and audio style prompts are not part of this version. `hartsy live-music "disco funk" --seconds 60 --then 30:"a jazz piano trio"` writes a WAV, the engine's LiveMusic service opens a stream, and `GET /v1/native/live-music/ws` streams it over a WebSocket that takes style and sampling changes while it plays. On an RTX 3060 with the F32 checkpoint a 60 s stream took 84.4 ms per 40 ms frame (real-time factor 2.11, 11.22 of 12.9 GB at the peak), so the 3060 does not reach real time; nobody has listened to the output yet. Vulkan, the 4090 and a BF16 checkpoint were not run.
+
+## alpha.487
+
+- Cohere Transcribe 2 (`coheretranscribe`, 2B, and `coheretranscribe:nano`, Apache-2.0, 14 languages) transcribes through `hartsy transcribe -m coheretranscribe`, the Transcribe service and the OpenAI-style endpoint; `--timestamps` gives one start and end per word from the model's two alignment heads, `--align-text` times a script or lyrics you already have (it assumes the text is in the audio, and the clip fits one 35 s chunk), and audio over 35 s is cut at the quietest point and joined. On an RTX 3060 28 test clips in 14 languages gave 56 of 56 transcripts and every word time equal to the official code's except 5 Japanese and Chinese words one frame (0.01 s) off (word error rate 9.25 %, 0.078 real-time factor, peak card use 6.2 GB), and a 62 s clip through two chunks matched it to the word and the hundredth of a second. The nano is built and matches stage by stage, but its own word times were not compared.
+
+## alpha.486
+
+- ACE Music V1 Flash (`acemusicflash`) writes songs with vocals, or instrumentals, up to ten minutes at 48 kHz stereo: `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`, and the music routes of the API. On an RTX 3060 a 30 s instrumental and one-minute vocal songs took about 1.1 to 1.7 minutes each, loading not counted, with 4.4 GiB of card memory in use at the peak. Every stage matches upstream on the released weights (BF16 and ComfyUI's INT8 file). The ABC score is an option, off by default (`--cot full`). Licence: show the credit "ACE Music" with a link to https://acemusic.ai; a service whose main purpose is making music from its users' prompts needs a separate written licence. Covers, a given score, LoRAs, streaming playback and songs on Vulkan are not supported; cleanup of generated music is parked.
+
+## alpha.485
+
+- A reply cut off inside a tool call by `max_tokens` now comes back as partial text with a warning (Qwen4 and the shared control-token parser) instead of an empty reply.
+
+## alpha.484
+
+- Universal Brain base (Meta FAIR, research use, CC-BY-NC-4.0: non-commercial, not for a hosted service, not a medical device) turns an EEG recording into one 768-wide token per channel and half second: `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy`, `POST /v1/native/signal/embed`. EEG only: MEG, iEEG, fMRI and fNIRS are refused by name. Filtering, resampling and scaling follow the release's preprocessing (checked against MNE), every encoder stage and all 8 windows of a real 61 s recording match the upstream modules at F32 on the CPU, and on an RTX 3060 the recording's tokens match the CPU's to 7.2e-4 relative RMS (TF32), 55-103 ms per 8 s window at 1.3 GB of device memory; upstream's BF16 flash attention was not compared.
+
 ## alpha.483
 
 - Unlimited-SVG (`unlimited-svg`, Baidu, MIT) turns one picture into SVG text: `hartsy text -m unlimited-svg --image pic.png` writes a `.svg`, and `POST /v1/chat/completions` takes one `image_url` part. On an RTX 3060 a picture took about 30 s and peaked at 8.34 GiB; shapes and large text come out close to exact, but circles in logos can bend, "&" can become "S" and a shape can take its neighbour's colour. Against a float32 reference its 263-token reply matched at every position; speed against upstream and Vulkan end to end were not run. The SVG is text and is never run.

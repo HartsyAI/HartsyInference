@@ -1,3 +1,4 @@
+using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 
@@ -20,6 +21,36 @@ public static unsafe class VideoRgbFrames
         long work = (long)frames.Length * rgb.Shape[3] * rgb.Shape[4] * 3 * 4;
         CpuParallel.For(frames.Length, work, i => frames[i] = ExtractFrame(rgb, i));
         return frames;
+    }
+
+    /// <summary>Every frame of a clip in a model's normalized OKLab, <c>[1, 3, F, H, W]</c>, as interleaved RGB24: denormalized, converted to encoded
+    /// sRGB, clipped to 0..1, times 255 and rounded half to even. The clip is read to the host before the workers start, as in <see cref="ExtractAllFrames"/>.</summary>
+    public static byte[][] FromOkLab(Tensor clip, in OkLabNormalization normalization)
+    {
+        ArgumentNullException.ThrowIfNull(clip);
+        if (clip.DType != DType.F32 || clip.Shape.Rank != 5 || clip.Shape[0] != 1 || clip.Shape[1] != 3)
+            throw new ArgumentException($"An OKLab clip is F32 [1, 3, F, H, W]; got {clip.DType} {clip.Shape}.", nameof(clip));
+        _ = clip.DataPointer;
+        int pixels = checked((int)(clip.Shape[3] * clip.Shape[4]));
+        byte[][] frames = new byte[(int)clip.Shape[2]][];
+        OkLabNormalization colours = normalization;
+        // Three cube powers and three transfer functions a pixel: about 50 simple operations.
+        CpuParallel.For(frames.Length, 50L * frames.Length * pixels, f => frames[f] = OkLabFrame(clip, f, pixels, colours));
+        return frames;
+    }
+
+    private static byte[] OkLabFrame(Tensor clip, int frame, int pixels, in OkLabNormalization normalization)
+    {
+        ReadOnlySpan<float> source = clip.AsReadOnlySpan<float>();
+        long frameCount = clip.Shape[2];
+        float[] planes = new float[3 * pixels];
+        for (int c = 0; c < 3; c++) source.Slice(checked((int)((c * frameCount + frame) * pixels)), pixels).CopyTo(planes.AsSpan(c * pixels, pixels));
+        normalization.Denormalize(planes, pixels);
+        OkLab.ToSrgbPlanar(planes, planes, pixels);
+        byte[] rgb = new byte[3 * pixels];
+        for (int i = 0; i < pixels; i++)
+            for (int c = 0; c < 3; c++) rgb[3 * i + c] = (byte)MathF.Round(planes[c * pixels + i] * 255f);
+        return rgb;
     }
 
     /// <summary>Extracts frame <paramref name="frameIndex"/> as interleaved RGB bytes (channels beyond the tensor's C fill 0).</summary>

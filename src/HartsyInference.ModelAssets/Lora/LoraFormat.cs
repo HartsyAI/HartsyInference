@@ -79,4 +79,10 @@ public enum LoraFormat
     /// <c>lora_unet_</c> — recognized by the modules only FLUX.2 has or by the MLP-ratio-3 shapes of the BFL block modules it shares with
     /// FLUX.1. Adapters on the weights the converter splits are cut by the same rows.</summary>
     Flux2,
+
+    /// <summary>YuE2 in its native spelling (<c>layers.N.self_attn.q_proj.lora_A</c>, with <c>nar_self_attn</c> / <c>nar_mlp</c> and
+    /// <c>vae2llm</c> for the acoustic stack) or the ComfyUI one (<c>text_encoders.model.layers.N.self_attn.qkv_proj</c> and
+    /// <c>diffusion_model.model.layers.N.mlp.gate_up_proj</c>, fused like the repack). Recognized by those modules and the bare
+    /// <c>.lora_A</c> suffix, never by the common <c>layers.N.self_attn.q_proj</c> name alone.</summary>
+    Yue2,
 }

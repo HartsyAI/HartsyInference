@@ -46,6 +46,66 @@ public record OobleckConfig
         return length;
     }
 
+    /// <summary>The decoder's per-stage upsampling strides: the reversed <see cref="DownsamplingRatios"/>.</summary>
+    public int[] DecoderStrides()
+    {
+        int[] strides = [.. DownsamplingRatios];
+        Array.Reverse(strides);
+        return strides;
+    }
+
+    /// <summary>The decoder's channel width before each stage and after the last: <c>DecoderChannels</c> times the leading 1 and <see cref="ChannelMultiples"/>, walked from the widest down.
+    /// One more entry than there are stages.</summary>
+    public int[] DecoderWidths()
+    {
+        int n = DownsamplingRatios.Length;
+        int[] multiples = [1, .. ChannelMultiples];
+        int[] widths = new int[n + 1];
+        for (int i = 0; i <= n; i++) widths[i] = DecoderChannels * multiples[n - i];
+        return widths;
+    }
+
+    /// <summary>Upper bound, in bytes, on the F32 activations one <c>Decode</c> of <paramref name="frames"/> latent frames holds on the device at once. It counts the
+    /// tensors alive together at each point of the decoder's own code: an upsample holds its input and its output, a residual unit holds its input and two
+    /// intermediates, the last convolution holds its input and the PCM. The weights are not included.</summary>
+    public long DecodeActivationBytes(long frames, int batch = 1)
+    {
+        int[] strides = DecoderStrides();
+        int[] widths = DecoderWidths();
+        long time = frames;
+        long peak = (long)batch * (DecoderInputChannels + widths[0]) * time;
+        for (int i = 0; i < strides.Length; i++)
+        {
+            int padding = (strides[i] + 1) / 2;
+            long up = (time - 1) * strides[i] + 2L * strides[i] - 2L * padding;
+            long upsample = (long)batch * (widths[i] * time + (long)widths[i + 1] * up);
+            long unit = 3L * batch * widths[i + 1] * up;
+            peak = Math.Max(peak, Math.Max(upsample, unit));
+            time = up;
+        }
+        peak = Math.Max(peak, (long)batch * (widths[^1] + AudioChannels) * time);
+        return peak * sizeof(float);
+    }
+
+    /// <summary>Latent frames of context a decoded part needs beside its core for the core's samples to equal a whole decode's: the reach of the
+    /// stem, every block's residual units and transpose convolution, and the output convolution, walked back from the output at each edge of the core.</summary>
+    /// <remarks>A transpose conv sends input <c>i</c> to outputs <c>i·s − p … i·s + 2s − 1 − p</c>, so a core edge needing <c>m</c> samples beyond it needs
+    /// <c>⌊(m − p + 2s − 1)/s⌋</c> frames to its left and <c>⌊(m + p − 1)/s⌋ + 1</c> to its right. The larger edge is returned.</remarks>
+    public int DecodeReachFrames()
+    {
+        int unitReach = 0;
+        foreach (int dilation in OobleckResidualUnit.Dilations) unitReach += (OobleckResidualUnit.Kernel - 1) / 2 * dilation;
+        long left = OobleckDecoder.EdgePadding, right = left;
+        int[] strides = DecoderStrides();
+        for (int i = strides.Length - 1; i >= 0; i--)
+        {
+            int stride = strides[i], padding = (stride + 1) / 2;
+            left = (left + unitReach - padding + 2 * stride - 1) / stride;
+            right = (right + unitReach + padding - 1) / stride + 1;
+        }
+        return checked((int)Math.Max(left, right) + OobleckDecoder.EdgePadding);
+    }
+
     /// <summary>Samples per latent frame = product of <see cref="DownsamplingRatios"/>. This is the tiling and
     /// alignment ratio; for an exact output length use <see cref="DecodedLength"/>.</summary>
     public int HopLength

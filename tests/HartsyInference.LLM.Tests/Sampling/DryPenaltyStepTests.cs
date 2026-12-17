@@ -50,6 +50,25 @@ public sealed class DryPenaltyStepTests
     }
 
     [Fact]
+    public void ARepeatSeparatedByPadAndEop_PenalizesTheNextWordAndNeverThePaddingTokens()
+    {
+        // PAD = 0, EOP = 1, EOS = 2 are exempt, as Haru's session passes them. The words 7, 8 are said, silence follows, then 7 again: the
+        // silent frames do not break the match, 8 would extend the repeat, and none of the three silent tokens may move (the session
+        // replaces PAD and EOP with their F32 logits after DRY, and relies on DRY leaving them alone).
+        float[] logits = new float[12];
+        logits[0] = 5f;
+        logits[1] = 4f;
+        logits[2] = 3f;
+        DryOptions options = new() { Multiplier = 0.8f, Base = 1.75f, AllowedLength = 1, Lookback = 1024, MaxMatchLength = 32, MaxPenalty = 32f };
+
+        new DryPenaltyStep(options, [0, 1, 2]).Apply(logits, [7, 0, 0, 8, 1, 0, 0, 7]);
+
+        Assert.Equal(-0.8f, logits[8], 5);
+        Assert.Equal([5f, 4f, 3f], logits[..3]);
+        Assert.Equal(0f, logits[7]);
+    }
+
+    [Fact]
     public void FromSteps_AppliesTheStepsInOrderBeforeTheDraw()
     {
         // Token 3 follows the repeated 5 5 5: DRY must push it below token 4, which greedy then takes.

@@ -147,12 +147,15 @@ public static class Yue2Protocol
         return [.. ids];
     }
 
+    /// <summary>The most latent frames one acoustic chunk can hold behind a prefix of <paramref name="prefixTokens"/>; zero or less means the prefix leaves no room.</summary>
+    public static int ChunkSize(int prefixTokens, int context = Context) => Math.Min((context - prefixTokens - 3) / 2, Context);
+
     /// <summary>Splits <paramref name="frames"/> latent frames into the chunks one AR prefill can condition. Each
     /// chunk costs its own prefix plus two tokens per frame (the AR codec token and the NAR latent position), so the
     /// budget is halved. With a typical prefix this is ~12k frames, comfortably past the 360-second maximum.</summary>
     public static (int Start, int End)[] ChunkRanges(int frames, int prefixTokens, int context = Context)
     {
-        int size = Math.Min((context - prefixTokens - 3) / 2, Context);
+        int size = ChunkSize(prefixTokens, context);
         if (frames < 1 || size < 1)
             throw new ArgumentOutOfRangeException(nameof(frames), "Empty codec or an oversized prefix leaves no acoustic context.");
         List<(int, int)> ranges = [];

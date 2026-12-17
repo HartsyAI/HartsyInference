@@ -50,4 +50,8 @@ public enum Modality
 
     /// <summary>Brain-signal encoders: an EEG recording to one token per channel and time patch (Universal Brain). Research use; CLI, API and library.</summary>
     Signal,
+
+    /// <summary>Music made frame by frame for as long as it plays, steered by style changes while it runs (Magenta RT). CLI, API (WebSocket)
+    /// and library.</summary>
+    LiveMusic,
 }

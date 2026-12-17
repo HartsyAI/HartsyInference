@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using HartsyInference.Audio.Text;
 
 namespace HartsyInference.Audio.Models.Qwen3Asr;
 
@@ -346,9 +347,7 @@ public static class Qwen3AsrText
             or UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber;
     }
 
-    private static bool IsCjk(int code) =>
-        code is >= 0x4E00 and <= 0x9FFF or >= 0x3400 and <= 0x4DBF or >= 0x20000 and <= 0x2A6DF or >= 0x2A700 and <= 0x2B73F
-            or >= 0x2B740 and <= 0x2B81F or >= 0x2B820 and <= 0x2CEAF or >= 0xF900 and <= 0xFAFF;
+    private static bool IsCjk(int code) => WritingScripts.IsHan(code);
 
     private static IEnumerable<string> SplitWhitespace(string text)
     {

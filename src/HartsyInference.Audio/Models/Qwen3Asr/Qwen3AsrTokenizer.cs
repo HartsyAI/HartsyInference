@@ -76,21 +76,8 @@ public sealed class Qwen3AsrTokenizer : IQwen3AsrPrompts, IDisposable
     }
 
     /// <summary>The <c>added_tokens_decoder</c> table of a <c>tokenizer_config.json</c>.</summary>
-    public static IReadOnlyDictionary<int, (string Content, bool Special)> ReadAddedTokens(string tokenizerConfigJson)
-    {
-        using JsonDocument document = JsonDocument.Parse(tokenizerConfigJson);
-        if (!document.RootElement.TryGetProperty("added_tokens_decoder", out JsonElement table) || table.ValueKind != JsonValueKind.Object)
-            throw new InvalidDataException("tokenizer_config.json has no added_tokens_decoder table.");
-        Dictionary<int, (string, bool)> added = [];
-        foreach (JsonProperty entry in table.EnumerateObject())
-        {
-            string content = entry.Value.GetProperty("content").GetString()
-                ?? throw new InvalidDataException($"Added token {entry.Name} has no content.");
-            bool special = entry.Value.TryGetProperty("special", out JsonElement s) && s.ValueKind == JsonValueKind.True;
-            added[int.Parse(entry.Name, System.Globalization.CultureInfo.InvariantCulture)] = (content, special);
-        }
-        return added;
-    }
+    public static IReadOnlyDictionary<int, (string Content, bool Special)> ReadAddedTokens(string tokenizerConfigJson) =>
+        TiktokenFileTokenizer.ReadAddedTokens(tokenizerConfigJson, "tokenizer_config.json", required: true);
 
     /// <summary>The ids of <paramref name="text"/>, added-token literals first.</summary>
     public int[] Encode(string text)

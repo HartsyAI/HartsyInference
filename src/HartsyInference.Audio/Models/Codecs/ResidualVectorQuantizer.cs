@@ -19,7 +19,7 @@ namespace HartsyInference.Audio.Models.Codecs;
 /// XCodec, and several other Section 4 codecs. The L2-norm variant is enabled via the
 /// <see cref="L2Normalize"/> flag at construction.</para>
 /// </remarks>
-internal sealed unsafe class ResidualVectorQuantizer
+internal sealed unsafe class ResidualVectorQuantizer : IDisposable
 {
     public int MaxCodebooks { get; }
     public int CodebookSize { get; }
@@ -27,6 +27,7 @@ internal sealed unsafe class ResidualVectorQuantizer
     public bool L2Normalize { get; }
 
     private readonly Tensor?[] _codebooks;
+    private bool _ownsCodebooks;
 
     public ResidualVectorQuantizer(int maxCodebooks, int codebookSize, int dim, bool l2Normalize = false)
     {
@@ -47,6 +48,50 @@ internal sealed unsafe class ResidualVectorQuantizer
             _codebooks[q] = WhisperOps.EnsureF32(w[$"{prefix}.vq.layers.{q}._codebook.embed"]);
             if ((int)_codebooks[q]!.Shape[0] != CodebookSize || (int)_codebooks[q]!.Shape[1] != Dim)
                 throw new InvalidDataException($"Codebook {q} shape mismatch: expected [{CodebookSize}, {Dim}], got {_codebooks[q]!.Shape}.");
+        }
+    }
+
+    /// <summary>Loads the first <see cref="MaxCodebooks"/> levels of one stacked table <c>[levels, K, D]</c> (any float
+    /// dtype), as Flax and JAX checkpoints store a quantizer, into owned F32 codebooks.</summary>
+    public void LoadStacked(Tensor embedding)
+    {
+        ArgumentNullException.ThrowIfNull(embedding);
+        if (embedding.Shape.Rank != 3 || embedding.Shape[0] < MaxCodebooks || embedding.Shape[1] != CodebookSize
+            || embedding.Shape[2] != Dim)
+        {
+            throw new InvalidDataException(
+                $"The stacked codebooks are [>= {MaxCodebooks}, {CodebookSize}, {Dim}], not {embedding.Shape}.");
+        }
+        if (_codebooks[0] is not null) throw new InvalidOperationException("ResidualVectorQuantizer weights are already loaded.");
+        for (int q = 0; q < MaxCodebooks; q++)
+        {
+            using Tensor rows = embedding.SliceRows(q, 1);
+            _codebooks[q] = rows.CastTo(DType.F32).IntoShape(new TensorShape(CodebookSize, Dim));
+        }
+        _ownsCodebooks = true;
+    }
+
+    /// <summary>Sums the chosen codewords level by level, in level order, for frame-major codes <c>[frames, levels]</c>
+    /// into <paramref name="output"/> <c>[frames, Dim]</c> on the host.</summary>
+    public void DecodeFrameMajor(ReadOnlySpan<int> codes, int frames, int levels, Span<float> output)
+    {
+        if (_codebooks[0] is null) throw new InvalidOperationException("ResidualVectorQuantizer weights not loaded.");
+        if (levels <= 0 || levels > MaxCodebooks)
+            throw new ArgumentOutOfRangeException(nameof(levels), levels, $"levels must be in [1, {MaxCodebooks}].");
+        if (codes.Length != frames * levels) throw new ArgumentException($"Expected {frames * levels} codes, got {codes.Length}.", nameof(codes));
+        if (output.Length != frames * Dim) throw new ArgumentException($"Expected {frames * Dim} outputs, got {output.Length}.", nameof(output));
+        output.Clear();
+        for (int t = 0; t < frames; t++)
+        {
+            Span<float> row = output.Slice(t * Dim, Dim);
+            for (int q = 0; q < levels; q++)
+            {
+                int index = codes[t * levels + q];
+                if ((uint)index >= (uint)CodebookSize)
+                    throw new ArgumentOutOfRangeException(nameof(codes), index, $"Code at frame {t}, level {q} is outside [0, {CodebookSize}).");
+                ReadOnlySpan<float> word = _codebooks[q]!.AsReadOnlySpan<float>().Slice(index * Dim, Dim);
+                for (int d = 0; d < Dim; d++) row[d] += word[d];
+            }
         }
     }
 
@@ -148,6 +193,20 @@ internal sealed unsafe class ResidualVectorQuantizer
             }
         }
         return bestIdx;
+    }
+
+    /// <summary>Frees codebooks this instance made (<see cref="LoadStacked"/>); ones borrowed through
+    /// <see cref="LoadWeights"/> stay with their owner.</summary>
+    public void Dispose()
+    {
+        if (!_ownsCodebooks)
+            return;
+        _ownsCodebooks = false;
+        for (int q = 0; q < MaxCodebooks; q++)
+        {
+            _codebooks[q]?.Dispose();
+            _codebooks[q] = null;
+        }
     }
 
     private static void NormalizeInPlace(Span<float> v)

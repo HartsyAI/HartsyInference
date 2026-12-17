@@ -48,7 +48,7 @@ public sealed class CohereAsrTranscriptTests(ITestOutputHelper output)
             string language = sample.GetProperty("language").GetString()!;
             string name = Path.GetFileName(sample.GetProperty("audio").GetString()!);
             string reference = sample.GetProperty("reference").GetString()!;
-            float[] audio = ReadWav16k(Path.Combine(Path.GetDirectoryName(samplesPath)!, "audio", name));
+            float[] audio = TestWav.Read16k(Path.Combine(Path.GetDirectoryName(samplesPath)!, "audio", name));
             double seconds = audio.Length / 16000.0;
             foreach (string mode in new[] { "verbatim", "clean" })
             {
@@ -130,28 +130,6 @@ public sealed class CohereAsrTranscriptTests(ITestOutputHelper output)
             previous = current;
         }
         return (previous[r.Length], r.Length);
-    }
-
-    private static float[] ReadWav16k(string path)
-    {
-        byte[] bytes = File.ReadAllBytes(path);
-        int position = 12;
-        while (position + 8 <= bytes.Length)
-        {
-            string id = Encoding.ASCII.GetString(bytes, position, 4);
-            int size = BitConverter.ToInt32(bytes, position + 4);
-            if (id == "data")
-            {
-                float[] samples = new float[size / 2];
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = BitConverter.ToInt16(bytes, position + 8 + 2 * i) / 32768f;
-                }
-                return samples;
-            }
-            position += 8 + size + (size & 1);
-        }
-        throw new InvalidDataException($"{path} has no data chunk.");
     }
 
     [Theory]

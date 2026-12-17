@@ -44,6 +44,22 @@ public sealed class HaruPipelineTests(ITestOutputHelper output) : IDisposable
         return [.. tokens];
     }
 
+    [Theory]
+    [InlineData(HaruPrecision.Q8_0)]
+    [InlineData(HaruPrecision.Q4_K)]
+    public void Load_AQuantizedPrecisionOnTheCpu_IsRefusedBeforeAnyCacheIsWritten(HaruPrecision precision)
+    {
+        using CpuBackend backend = new();
+        string cache = Path.Combine(_cache, $"refused-{precision}.gguf");
+
+        // The tokenizer path does not exist: the refusal must come before it is read, and before the several-GB cache is made.
+        NotSupportedException refusal = Assert.Throws<NotSupportedException>(() => HaruPipeline.Load(backend, Path.Combine(Dir, "config.json"),
+            Path.Combine(Dir, "no-tokenizer.json"), Path.Combine(Dir, "haru_tiny.safetensors"), precision, cache));
+
+        Assert.Contains("native", refusal.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(cache));
+    }
+
     [Fact]
     public void OnlyOneConversationIsOpenAtATimeAndTheNextOneStartsClean()
     {

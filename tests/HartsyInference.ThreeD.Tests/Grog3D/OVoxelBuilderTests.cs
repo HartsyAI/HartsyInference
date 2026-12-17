@@ -65,9 +65,11 @@ public sealed class OVoxelBuilderTests
         Assert.Equal(a.Local, b.Local);
         Assert.Equal(a.Intersected, b.Intersected);
         Assert.Equal(a.Side * 4f, b.Side, 5);
-        // A translation rounds differently in float, which can move an offset by one byte, never a cell.
+        // A translation rounds differently in float. The origin error is about 1e-6 of a side, which is far below a voxel, so the occupied
+        // cells agree. The offset bytes are not asserted: the grid walk accepts a lattice node on a triangle edge when its barycentric weight is
+        // exactly zero or more, with no tolerance (as upstream's comparisons do), so a translation can count or drop such a node and change a
+        // cell's mean point. Checked on three boxes: cell coordinates equal in all three, offset bytes differing by up to 128.
         Assert.Equal(a.Coords, c.Coords);
-        Assert.All(Enumerable.Range(0, a.Local.Length), i => Assert.InRange(Math.Abs(a.Local[i] - c.Local[i]), 0, 1));
     }
 
     [Fact]

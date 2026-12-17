@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Layers;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
@@ -51,11 +52,14 @@ public sealed record ConvPixelHeadWeights(Tensor BottleneckWeight, Tensor? Bottl
 public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 {
     private const int FrameAxis = 2;
+    // What a backend holds beside the tensors of a step, fitted to the measurements in FramesPerChunk: a second copy of each, and a constant.
+    private const int WorkspaceFactor = 2;
+    private const long WorkspaceFixedBytes = 1280L << 20;
     private readonly int _inputDim;
     private readonly CausalConv3d _bottleneck;
     private readonly List<UpBlock> _blocks = [];
     private readonly CausalConv3d _output;
-    private readonly int _framesPerChunk;
+    private int _framesPerChunk;
     private int _disposed;
 
     /// <summary>Validates the weight shapes against <paramref name="inputDim"/> and builds the head, with its own F32 copies of the weights.</summary>
@@ -111,15 +115,40 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     /// <para>The last up block sets the memory: its convolution holds its input, a padded copy of it and its output at full size, and a
     /// backend adds its own copies and workspace. For 21 frames of 480x832 with the 1.3B model's widths, CUDA used 2.9 GiB above the weights
     /// with 1 frame a chunk, 4.5 GiB with 3 and 5.4 GiB with 6 (RTX 3060, F32). The whole clip at once was not measured; those three
-    /// tensors alone are 10.4 GiB.</para></summary>
+    /// tensors alone are 10.4 GiB. <see cref="ChunkFramesFor"/> picks a size from the free memory. Do not change it during a forward.</para></summary>
     public int FramesPerChunk
     {
         get => _framesPerChunk;
-        init
+        set
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
             _framesPerChunk = value;
         }
+    }
+
+    /// <summary>The device memory one chunk of <paramref name="frames"/> frames needs above the weights, for a token grid of
+    /// <paramref name="gridHeight"/> x <paramref name="gridWidth"/>: the largest up block's convolution (its input, the copy padded with two frames
+    /// of history, its output), with the backend's share. An upper estimate: it is 3.0, 4.9 and 7.7 GiB where 2.9, 4.5 and 5.4 GiB were measured.</summary>
+    public long WorkspaceBytes(int gridHeight, int gridWidth, int frames)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frames);
+        long largest = 0, pixels = (long)gridHeight * gridWidth;
+        foreach (UpBlock block in _blocks)
+        {
+            pixels *= 4;
+            long padded = block.Up.Channels * (2L * frames + 2), output = (long)block.Conv.OutChannels * frames;
+            largest = Math.Max(largest, (padded + output) * pixels * sizeof(float));
+        }
+        return WorkspaceFactor * largest + WorkspaceFixedBytes;
+    }
+
+    /// <summary>The largest <see cref="FramesPerChunk"/> whose <see cref="WorkspaceBytes"/> is inside <paramref name="budgetBytes"/>, at least 1;
+    /// 0 when the whole clip of <paramref name="frames"/> frames fits at once.</summary>
+    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes)
+    {
+        long history = WorkspaceBytes(gridHeight, gridWidth, 0);
+        int chunk = ChunkPlanner.FramesThatFit(budgetBytes, WorkspaceBytes(gridHeight, gridWidth, 1) - history, frames, history);
+        return chunk == frames && WorkspaceBytes(gridHeight, gridWidth, frames) <= budgetBytes ? 0 : chunk;
     }
 
     /// <inheritdoc/>
@@ -129,6 +158,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     public Tensor Forward(IBackend backend, Tensor hidden, Tensor timestepEmbedding, (int T, int H, int W) grid)
     {
         Validate(backend, hidden, timestepEmbedding, grid);
+        using StageProfiler.Scope _ = StageProfiler.Begin(backend, "pixelHead", "forward");
         if (_framesPerChunk == 0 || grid.T <= _framesPerChunk)
             return Render(backend, hidden, timestepEmbedding, grid, 0, grid.T, null);
 
@@ -167,8 +197,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
         foreach (Tensor tensor in _bottleneck.EnumerateWeights()) yield return tensor;
         foreach (UpBlock block in _blocks)
         {
-            yield return block.Weight;
-            if (block.Bias is not null) yield return block.Bias;
+            foreach (Tensor tensor in block.Up.EnumerateWeights()) yield return tensor;
             foreach (Tensor tensor in block.Conv.EnumerateWeights()) yield return tensor;
         }
         foreach (Tensor tensor in _output.EnumerateWeights()) yield return tensor;
@@ -198,7 +227,7 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
         current = ConsumingOps.Silu(backend, current);
         for (int i = 0; i < _blocks.Count; i++)
         {
-            current = TransposeFrames(backend, current, _blocks[i].Weight, _blocks[i].Bias, frames, height, width);
+            current = TransposeFrames(backend, current, _blocks[i].Up, frames, height, width);
             WanVideoDebugDump.Dump($"head.up.{i}", current);
             height *= 2;
             width *= 2;
@@ -274,24 +303,12 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 
     // [1, C, T, h, w] -> a 2x2 stride-2 transposed convolution on every frame -> [1, Cmid, T, 2h, 2w]. The frames ride the
     // batch dimension of the 2-D op, so the layout is permuted to [T, C, h, w] and back.
-    private static Tensor TransposeFrames(IBackend backend, Tensor input, Tensor weight, Tensor? bias, int frames, int height, int width)
+    private static Tensor TransposeFrames(IBackend backend, Tensor input, SubpixelConvTranspose2d up, int frames, int height, int width)
     {
-        int inChannels = (int)weight.Shape[0], midChannels = (int)weight.Shape[1];
+        int inChannels = (int)input.Shape[1], midChannels = up.Channels;
         Tensor perFrame = SwapLeadingAxes(backend, input, new TensorShape([(long)frames, inChannels, height, width]), inChannels, frames, height * width);
         Tensor convolved;
-        using (perFrame)
-        {
-            convolved = new Tensor(new TensorShape([(long)frames, midChannels, 2 * height, 2 * width]), DType.F32);
-            try
-            {
-                backend.ConvTranspose2d(convolved, perFrame, weight, bias, 2, 2, 0, 0);
-            }
-            catch
-            {
-                convolved.Dispose();
-                throw;
-            }
-        }
+        using (perFrame) convolved = up.Forward(backend, perFrame);
         return SwapLeadingAxes(backend, convolved, new TensorShape([1L, midChannels, frames, 2 * height, 2 * width]), frames, midChannels, 4 * height * width);
     }
 
@@ -331,29 +348,27 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     }
 
     // One up block's own copies of its weights.
-    private sealed record UpBlock(Tensor Weight, Tensor? Bias, CausalConv3d Conv) : IDisposable
+    private sealed record UpBlock(SubpixelConvTranspose2d Up, CausalConv3d Conv) : IDisposable
     {
         public static UpBlock CopyOf(ConvPixelUpBlockWeights weights)
         {
-            Tensor? weight = null, bias = null;
+            using Tensor weight = SpatialWeight(weights.TransposeWeight);
+            using Tensor? bias = weights.TransposeBias?.CastTo(DType.F32);
+            SubpixelConvTranspose2d up = new(weight, bias, 2, 2, 0, 0);
             try
             {
-                weight = SpatialWeight(weights.TransposeWeight);
-                bias = weights.TransposeBias?.CastTo(DType.F32);
-                return new UpBlock(weight, bias, new CausalConv3d(weights.ConvWeight, weights.ConvBias, padT: 1, padH: 1, padW: 1));
+                return new UpBlock(up, new CausalConv3d(weights.ConvWeight, weights.ConvBias, padT: 1, padH: 1, padW: 1));
             }
             catch
             {
-                weight?.Dispose();
-                bias?.Dispose();
+                up.Dispose();
                 throw;
             }
         }
 
         public void Dispose()
         {
-            Weight.Dispose();
-            Bias?.Dispose();
+            Up.Dispose();
             Conv.Dispose();
         }
     }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Audio.Frontends;
 
@@ -65,7 +66,7 @@ public static class ChatterboxTextNormalizer
         {
             return EmptyTextPrompt;
         }
-        string s = CollapseWhitespace(CapitalizeFirst(text));
+        string s = PythonTextClean.CollapseWhitespace(CapitalizeFirst(text));
         foreach ((string oldValue, string newValue) in PunctuationReplacements)
         {
             s = s.Replace(oldValue, newValue, StringComparison.Ordinal);
@@ -95,29 +96,5 @@ public static class ChatterboxTextNormalizer
             upper = mapped.ToString();
         }
         return string.Concat(upper, text.AsSpan(first.Utf16SequenceLength));
-    }
-
-    // Python's str.split() also splits on the ASCII file/group/record/unit separators, which .NET does not call space.
-    private static bool IsPythonWhitespace(char c) => char.IsWhiteSpace(c) || c is >= '\x1C' and <= '\x1F';
-
-    private static string CollapseWhitespace(string text)
-    {
-        StringBuilder sb = new(text.Length);
-        bool pendingSpace = false;
-        foreach (char c in text)
-        {
-            if (IsPythonWhitespace(c))
-            {
-                pendingSpace = sb.Length > 0;
-                continue;
-            }
-            if (pendingSpace)
-            {
-                sb.Append(' ');
-                pendingSpace = false;
-            }
-            sb.Append(c);
-        }
-        return sb.ToString();
     }
 }
