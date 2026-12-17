@@ -26,6 +26,9 @@ internal sealed class PlanBuildProbe
     /// for the shape at finalize time).</summary>
     public bool RuntimeCompiled;
 
+    /// <summary>Whether the chosen engine uses no tensor cores although a candidate that does was skipped for wanting more workspace than allowed.</summary>
+    public bool TensorCoresLostToWorkspace;
+
     /// <summary>Set by a caller that will plan other shapes from this build's choice: read the knob choices too.</summary>
     public bool CaptureKnobs;
 
@@ -111,6 +114,8 @@ internal static class CudnnPlanSearch
         | (1 << CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION) | (1 << CUDNN_NUMERICAL_NOTE_FFT) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD)
         | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_4x4) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_6x6) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_13x13);
 
+    private static bool UsesTensorCores(nint cfg) => (ReadNotes(cfg, out _) & (1 << CUDNN_NUMERICAL_NOTE_TENSOR_CORE)) != 0;
+
     private static bool IsReducedPrecision(nint cfg) => (ReadNotes(cfg, out _) & ExactExcludedNotes) != 0;
 
     /// <summary>Logs once per (<paramref name="what"/>, engine, shape) the first time this process sees a
@@ -136,6 +141,7 @@ internal static class CudnnPlanSearch
     {
         string shapeOrUnknown = shape ?? "unknown-shape";
         bool deterministic = EngineKnobs.CudnnDeterministic.Value;
+        bool skippedTensorCores = false;
         foreach (int mode in new[] { CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK })
         {
             long heuristicStart = Stopwatch.GetTimestamp();
@@ -188,6 +194,7 @@ internal static class CudnnPlanSearch
                         }
                         if (ok && ws > maxWorkspaceBytes)
                         {
+                            skippedTensorCores |= !exactFloat && UsesTensorCores(cfgs[i]);
                             cudnnBackendDestroyDescriptor(exec);
                             ok = false;
                         }
@@ -212,7 +219,10 @@ internal static class CudnnPlanSearch
                         if (ok)
                         {
                             if (probe is not null)
+                            {
                                 DescribeEngine(cfgs[i], probe);
+                                probe.TensorCoresLostToWorkspace = skippedTensorCores && !UsesTensorCores(cfgs[i]);
+                            }
                             for (int j = 0; j < maxCfgs; j++)
                             {
                                 if (!destroyed[j]) { cudnnBackendDestroyDescriptor(cfgs[j]); destroyed[j] = true; }

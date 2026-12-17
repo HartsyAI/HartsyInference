@@ -155,6 +155,42 @@ public sealed class MusicStreamRouteTests : IAsyncLifetime
         Assert.Same(cancelled.Task, await Task.WhenAny(cancelled.Task, Task.Delay(TimeSpan.FromSeconds(15))));
     }
 
+    [Fact]
+    public async Task ALocalFileWithoutLorasOpensTheStreamWithoutAnyCheckpointCheck()
+    {
+        // The check is for LoRA requests only: a family that never reads its local file must not be refused here, even when the file is no checkpoint.
+        int checks = 0;
+        _music.Check = (_, _) => { checks++; throw new HartsyInference.Core.Exceptions.UnsupportedModelException("not a checkpoint"); };
+        _music.Generate = (_, _, _) => Task.FromResult(new AudioResult { Data = [1, 2, 3], DurationSeconds = 1, SampleRate = 8000 });
+
+        HttpResponseMessage response = await _http.PostAsync("/v1/native/music/stream", Body());
+        string body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(["complete"], EventNames(body));
+        Assert.Equal(0, checks);
+    }
+
+    [Fact]
+    public async Task ALoraRequestWhoseFileIsNoCheckpointIsRefusedBeforeAnyStreamOpens()
+    {
+        _music.Check = (_, _) => throw new HartsyInference.Core.Exceptions.UnsupportedModelException("Checkpoint is neither safetensors nor GGUF");
+        using StringContent lora = new(JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["model"] = "yue2",
+            ["modelPath"] = _model,
+            ["save"] = false,
+            ["request"] = new Dictionary<string, object> { ["prompt"] = "la", ["loras"] = new Dictionary<string, object> { ["entries"] = new[] { new Dictionary<string, object> { ["model"] = "x", ["weight"] = 1 } } } },
+        }), Encoding.UTF8, "application/json");
+
+        HttpResponseMessage response = await _http.PostAsync("/v1/native/music/stream", lora);
+        string text = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("neither safetensors nor GGUF", text);
+        Assert.DoesNotContain("event: ", text);
+    }
+
     [Theory]
     [InlineData("/v1/native/music")]
     [InlineData("/v1/native/music/stream")]
@@ -194,6 +230,10 @@ public sealed class MusicStreamRouteTests : IAsyncLifetime
         public Func<MusicRequest, IProgress<StepPreview>?, CancellationToken, Task<AudioResult>> Generate { get; set; } = null!;
 
         public Func<Task<ScorePlanResult>> Plan { get; set; } = null!;
+
+        public Action<ModelSpec, MusicRequest> Check { get; set; } = (_, _) => { };
+
+        public void CheckCheckpoint(ModelSpec spec, MusicRequest request) => Check(spec, request);
 
         public Task<AudioResult> GenerateAsync(ModelSpec spec, MusicRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
             => Generate(request, progress, cancel);

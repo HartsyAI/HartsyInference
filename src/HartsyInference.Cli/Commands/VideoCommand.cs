@@ -47,7 +47,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
 
         /// <summary>Negative prompt.</summary>
         [CommandOption("-n|--negative")]
-        [Description("Negative prompt.")]
+        [Description("Negative prompt. Not given, or given empty, means the model's own default (upstream's), if it has one.")]
         public string Negative { get; init; } = "";
 
         /// <summary>Frame width in pixels; unset uses the family's native width.</summary>
@@ -514,13 +514,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         parameters.PutIfSet("video-vae", settings.VideoVae);
         parameters.PutIfSet("audio-vae", settings.AudioVae);
         parameters.PutIfSet("sparse-attention", settings.SparseAttention);
-        if (settings.Loras is { Length: > 0 })
-        {
-            parameters.Put("loras", string.Join('\n', settings.Loras));
-            parameters.Put("lora-weights", string.Join('\n',
-                settings.Loras.Select((_, i) => (settings.LoraWeights is not null && i < settings.LoraWeights.Length
-                    ? settings.LoraWeights[i] : 1.0).ToString(CultureInfo.InvariantCulture))));
-        }
+        parameters.PutLoras(settings.Loras, settings.LoraWeights);
         parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
         if (settings.Restore.IsSet)
         {

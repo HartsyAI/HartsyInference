@@ -96,19 +96,27 @@ public sealed unsafe class AceStepPipeline15 : DiffusionPipelineBase
     public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
         Tensor textHidden, Tensor? lyricHidden, double durationSeconds, AceStep15GenerateOptions opts,
         Tensor? timbreLatent = null, Tensor? lmHints = null, Action<GenerationProgress>? onProgress = null)
-        => GenerateCore(textHidden, lyricHidden, durationSeconds, opts, editPlan: null, timbreLatent, lmHints, onProgress, CancellationToken.None);
+        => GenerateCore(textHidden, lyricHidden, durationSeconds, opts, editPlan: null, timbreLatent, lmHints, onProgress,
+            onDecodePart: null, CancellationToken.None);
 
     /// <summary>Audio-conditioned generation: <paramref name="editPlan"/> supplies the <c>src_latents</c> slot, the per-frame chunk mask (1 = generate, 0 = preserve) and the schedule entry point, which together drive continuation, repaint and cover. Preserved frames are re-asserted from the source after every step (the standard repaint re-noise), so they survive rather than merely conditioning. A null plan is byte-identical to the plain text-to-music path. <b>Parity-pending: no part of this path is verified against real weights.</b> Two deliberate divergences: the reference preserves purely through the context (it always runs the full schedule from noise and never re-asserts the source), and the reference's cover strength blends a cover-instruction and a text2music-instruction velocity per step instead of moving the schedule entry point. Cover here also feeds raw 25 Hz Oobleck latents where upstream feeds FSQ-detokenized 5 Hz hints (that tokenizer is not ported). The mask polarity follows upstream's boolean <c>ones()</c> mask.</summary>
     public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
         Tensor textHidden, Tensor? lyricHidden, double durationSeconds, AceStep15GenerateOptions opts,
         AceStep15EditPlan? editPlan, Tensor? timbreLatent = null, Tensor? lmHints = null,
         Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
-        => GenerateCore(textHidden, lyricHidden, durationSeconds, opts, editPlan, timbreLatent, lmHints, onProgress, cancel);
+        => GenerateCore(textHidden, lyricHidden, durationSeconds, opts, editPlan, timbreLatent, lmHints, onProgress, onDecodePart: null, cancel);
+
+    /// <summary>As the edit-plan overload, and <paramref name="onDecodePart"/> gets (done, total), a fraction, after each part of the VAE decode. The decode runs in parts of at most <see cref="IAudioLatentDecoder.DefaultPartFrames"/> latent frames, falls back to smaller ones when the device refuses a part, and stops between parts when <paramref name="cancel"/> is set.</summary>
+    public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
+        Tensor textHidden, Tensor? lyricHidden, double durationSeconds, AceStep15GenerateOptions opts,
+        AceStep15EditPlan? editPlan, Action<int, int>? onDecodePart, Tensor? timbreLatent = null, Tensor? lmHints = null,
+        Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
+        => GenerateCore(textHidden, lyricHidden, durationSeconds, opts, editPlan, timbreLatent, lmHints, onProgress, onDecodePart, cancel);
 
     private (float[] Left, float[] Right, int SampleRate, int Seed) GenerateCore(
         Tensor textHidden, Tensor? lyricHidden, double durationSeconds, AceStep15GenerateOptions opts,
         AceStep15EditPlan? editPlan, Tensor? timbreLatent, Tensor? lmHints,
-        Action<GenerationProgress>? onProgress, CancellationToken cancel)
+        Action<GenerationProgress>? onProgress, Action<int, int>? onDecodePart, CancellationToken cancel)
     {
         ThrowIfDisposed();
         if (durationSeconds < 1 || durationSeconds > 600)
@@ -280,22 +288,8 @@ public sealed unsafe class AceStepPipeline15 : DiffusionPipelineBase
         Backend.Sync();
         Backend.FreeWeights(_dit.EnumerateWeights());
 
-        Tensor latentCf = new Tensor(new TensorShape(1, _config.LatentChannels, frames), DType.F32);
-        Backend.Transpose2D(latentCf, z, frames, _config.LatentChannels);
-        z.Dispose();
-        Backend.PreloadWeights(_vae.EnumerateWeights());
-        Tensor wav = _vae.Decode(Backend, latentCf);
-        latentCf.Dispose();
-        Backend.Sync();
-        Backend.FreeWeights(_vae.EnumerateWeights());
-
-        int channelSamples = (int)wav.Shape[2];
-        float[] left = new float[channelSamples];
-        float[] right = new float[channelSamples];
-        float* wp = (float*)wav.DataPointer;
-        new ReadOnlySpan<float>(wp, channelSamples).CopyTo(left);
-        new ReadOnlySpan<float>(wp + (wav.Shape[1] > 1 ? channelSamples : 0), channelSamples).CopyTo(right);
-        wav.Dispose();
+        (float[] left, float[] right) = DecodeLatents(z, frames, onDecodePart, cancel);
+        int channelSamples = left.Length;
 
         // Peak-normalize to -1 dBFS — upstream's enable_normalization default (audio_utils.normalize_audio).
         float peak = 0f;
@@ -308,6 +302,34 @@ public sealed unsafe class AceStepPipeline15 : DiffusionPipelineBase
 
         Logs.Info($"ACE-Step 1.5 complete: {channelSamples / (double)_config.SampleRate:0.0}s stereo, seed={actualSeed}");
         return (left, right, _config.SampleRate, actualSeed);
+    }
+
+    /// <summary>Decodes the frame-major latent <paramref name="z"/> <c>[1, frames, C]</c>, which this takes over, to one array per channel. The VAE weights are
+    /// on the device only for the decode and leave it on every path, and nothing it allocated outlives a failure.</summary>
+    internal (float[] Left, float[] Right) DecodeLatents(Tensor z, int frames, Action<int, int>? onPart, CancellationToken cancel)
+    {
+        using Tensor owned = z;
+        using Tensor latentCf = new(new TensorShape(1, _config.LatentChannels, frames), DType.F32);
+        Backend.Transpose2D(latentCf, owned, frames, _config.LatentChannels);
+        Tensor? wav = null;
+        try
+        {
+            Backend.PreloadWeights(_vae.EnumerateWeights());
+            wav = _vae.DecodeInParts(Backend, latentCf, IAudioLatentDecoder.DefaultPartFrames, cancel, onPart);
+            Backend.Sync();
+            int channelSamples = (int)wav.Shape[2];
+            float[] left = new float[channelSamples];
+            float[] right = new float[channelSamples];
+            float* wp = (float*)wav.DataPointer;
+            new ReadOnlySpan<float>(wp, channelSamples).CopyTo(left);
+            new ReadOnlySpan<float>(wp + (wav.Shape[1] > 1 ? channelSamples : 0), channelSamples).CopyTo(right);
+            return (left, right);
+        }
+        finally
+        {
+            wav?.Dispose();
+            Backend.FreeWeights(_vae.EnumerateWeights());
+        }
     }
 
     /// <summary>Builds <c>context_latents [1, T, 128]</c> = src ‖ chunk-mask per frame: src = <paramref name="srcLatents"/> (LM hints or an edit plan's source) when given, else the silence latent tiled; mask = <paramref name="chunkMask"/> when given, else 1.0 everywhere (upstream's full-generation bool ones() mask — its "auto" 2.0 assign clamps to True=1.0). With <paramref name="silenceMaskedFrames"/> the src row of every generate-masked frame becomes the tiled silence latent, which is upstream's repaint rule and also gives a continuation's appended tail a src row.</summary>

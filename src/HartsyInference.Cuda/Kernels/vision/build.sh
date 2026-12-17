@@ -5,6 +5,7 @@ THIS_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 KERNELS=(
     "msda"
+    "oklab_gamut"
     "resample2d"
 )
 

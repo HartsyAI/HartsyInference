@@ -206,6 +206,8 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
 - [ ] T5/seq2seq generation in TextService; implementation inside a model is not catalog/CLI reachability.
 - [ ] Audit catalog assets, hashes, and real consumer-path coverage against per-model evidence; avoid stale entry counts.
 - [ ] Per-provider audio unload endpoint.
+- [ ] Typed decisions (`POST /v1/systemone`, Clef and Nemotron 3.5 Decision): take `DeviceGate` and evict a cached decision model when another model loads (`DecisionService` keeps its own cache and has neither).
+- [ ] Nemotron Decision: the packed layouts (`state_sees_no_questions`, `state_sees_all_questions`), reads past 16,384 tokens (`llama_4_scaling_beta`), and a measured native-FP8 run on SM 8.9+ (its 99 FP8 projections are kept off that route until then).
 
 ## 10. Release / production hardening
 
@@ -303,8 +305,31 @@ with its first consumer and is removed here once it ships.
 - [x] A BailingMoeV2 safetensors config factory for `GenericTransformer` + `MoeFeedForward` (the Ming-Image text
   encoder).
 
+### ACE Music V1 Flash: left out of the first version (`MODEL_STATUS_AUDIO.md`)
+
+- [ ] Covers, and a given or edited ABC score. The engine refuses both by name.
+- [ ] LoRAs, refused by name.
+- [ ] Streaming playback while the song is made.
+- [ ] The drafter (speculative decoding) that speeds up the language model.
+- [ ] Vulkan: an attention kernel for heads of 256. The tiny models are correct there, but a song is not usable.
+- [ ] General names for the midpoint solver, the Threefry noise and the pinned-tensor holder that YuE2 and this model share.
+- Cleanup of generated music: parked, see #1836.
+
+### Magenta RealTime 3: left out of the first version (`MODEL_STATUS_AUDIO.md`)
+
+- [ ] Audio input: the SpectroStream encoder and MusicCoCa's audio tower (`music_encoder.tflite`), for audio style prompts, prefill from a
+  recording and playing along.
+- [ ] Real time on a 12 GB card: a BF16 depthformer file (made ahead with the existing repacker and published; needs the user's yes), and
+  fewer kernel launches per frame. The F32 checkpoint takes 84.4 ms per 40 ms frame on an RTX 3060.
+- [ ] Vulkan, the 4090 and a listening check.
+- [ ] One pacer for the live music and duplex speech WebSocket routes.
+
 ## 14. Audio front ends
 
+- [ ] Cohere Transcribe 2 follow-ups: compare the nano's word times with upstream's nano output; run the 2B stages on CPU and on Vulkan; Thai/Lao/Khmer windows;
+  the aligner against real torchaudio; move pre-emphasis, dither and per-bin standardisation into the shared mel config; put IndexTts on the shared `ConformerLayer`.
+
+- [ ] Universal Brain ([note](../Research/UNIVERSAL_BRAIN_ARCHITECTURE.md)): the MEG, iEEG, fMRI and fNIRS tokenizers, EDF and FIF readers, an electrode-name to position table, and a comparison with upstream's CUDA BF16 flash attention. EEG runs; the rest is refused by name.
 - [ ] Re-run Chatterbox and IndexTTS-2 reference-conditioning parity on real weights. Their recorded `soxr_hq` stand-in figures ([PARITY_VERIFICATION](PARITY_VERIFICATION.md))
   predate the 2026-11-26 filter, which was measured at the resampler only ([KIM_VOCAL2_SEPARATOR](../Research/KIM_VOCAL2_SEPARATOR.md)). The parity tests and dump
   scripts they cite are no longer in the tree. `AudioClipCodec.DecodeStereoSoxrHq`, the separator's input resampling from any source rate, uses the same filter and

@@ -37,10 +37,15 @@ public sealed class DuoCliTests
     }
 
     [Fact]
-    public void ARunWithoutDuoOptionsKeepsItsDefaultNegativeAndNoExtras()
+    public void ARunWithoutDuoOptionsHasNoExtrasAndLeavesTheNegativeToTheRecipe()
     {
+        // The CLI used to fill in an English negative of its own, which no family's upstream uses; null lets each recipe
+        // apply its upstream default (or none).
         Assert.Empty(GenerationDispatch.BuildVideoExtra(Parameters()));
-        Assert.Equal("blurry, low quality, distorted, watermark", GenerationDispatch.VideoNegativePrompt(Parameters()));
+        Assert.Null(GenerationDispatch.VideoNegativePrompt(Parameters()));
+        ParamState empty = Parameters();
+        empty.Put("negative", "");
+        Assert.Null(GenerationDispatch.VideoNegativePrompt(empty));
     }
 
     [Fact]

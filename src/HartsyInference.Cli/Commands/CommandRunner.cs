@@ -163,6 +163,18 @@ public static class CommandRunner
         }
     }
 
+    /// <summary>Forwards the repeatable <c>--lora</c> names and their positionally matched <c>--lora-weight</c> strengths (a missing entry is 1.0), for every command that takes LoRAs.</summary>
+    internal static void PutLoras(this ParamState parameters, string[]? loras, double[]? weights)
+    {
+        if (loras is not { Length: > 0 })
+        {
+            return;
+        }
+        parameters.Put("loras", string.Join('\n', loras));
+        parameters.Put("lora-weights", string.Join('\n',
+            loras.Select((_, i) => (weights is not null && i < weights.Length ? weights[i] : 1.0).ToString(CultureInfo.InvariantCulture))));
+    }
+
     private sealed class CancelKeyBinding : IDisposable
     {
         private readonly ConsoleCancelEventHandler _handler;

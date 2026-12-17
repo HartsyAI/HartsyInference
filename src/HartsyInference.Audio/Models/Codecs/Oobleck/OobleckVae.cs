@@ -1,4 +1,7 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
 
@@ -77,10 +80,24 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
 
     /// <summary>Frames of latent <see cref="DecodeTiled"/> finishes per tile, and the context it keeps either side.
     /// Both match the release's own <c>decode_core_frames</c> / <c>decode_halo_frames</c>.</summary>
-    public const int DefaultCoreFrames = 1024;
+    public const int DefaultCoreFrames = IAudioLatentDecoder.DefaultPartFrames;
+
+    /// <summary>The smallest core a decode falls back to when the device refuses a larger part.</summary>
+    public const int MinCoreFrames = 128;
 
     /// <summary><inheritdoc cref="DefaultCoreFrames" path="/summary"/></summary>
     public const int DefaultHaloFrames = 16;
+
+    /// <summary>Frames per tile for a decode that wants to keep the device working set small. A tile of different length sums its convolutions in a different order, so the samples agree with the larger tile within float rounding, not bit for bit.</summary>
+    public const int LowMemoryCoreFrames = 512;
+
+    /// <summary>The tile core to decode with: <see cref="LowMemoryCoreFrames"/> when <paramref name="lowMemory"/>, else <see cref="DefaultCoreFrames"/>.</summary>
+    public static int CoreFramesFor(bool lowMemory) => lowMemory ? LowMemoryCoreFrames : DefaultCoreFrames;
+
+    /// <summary>Upper bound on the device activation bytes decoding <paramref name="frames"/> latent frames at <paramref name="coreFrames"/> and
+    /// <paramref name="haloFrames"/> holds at once: one full tile, or the whole song when it is no longer than a core. The weights are not included.</summary>
+    public long TileActivationBytes(long frames, int coreFrames, int haloFrames)
+        => _config.DecodeActivationBytes(frames <= coreFrames ? frames : Math.Min(frames, coreFrames + 2L * haloFrames));
 
     /// <summary>Decodes in bounded tiles — same result as <see cref="Decode"/>, but peak activation memory is set by
     /// the tile rather than by the song. The overload with a cancel token checks it before each tile;
@@ -103,7 +120,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
         => DecodeTiled(backend, latent, coreFrames, haloFrames, cancel, onTile: null);
 
     /// <inheritdoc cref="DecodeTiled(IBackend, Tensor, int, int, CancellationToken)"/>
-    /// <param name="onTile">Gets (tiles done, tiles total) after each tile.</param>
+    /// <param name="onTile">Gets (tiles done, tiles total) after each tile; once the core has been made smaller, (frames done, frames total), so the fraction never goes back.</param>
     public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int coreFrames, int haloFrames, CancellationToken cancel,
         Action<int, int>? onTile)
     {
@@ -118,56 +135,78 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
             throw new ArgumentOutOfRangeException(nameof(haloFrames), haloFrames, "A tile halo cannot be negative.");
 
         int batch = (int)latent.Shape[0], latentDim = _config.DecoderInputChannels, frames = (int)latent.Shape[2];
+        int core = coreFrames;
         // A single tile would cover everything; decode straight through rather than paying for two extra copies.
-        if (frames <= coreFrames)
+        while (frames <= core)
         {
-            Tensor whole = Decode(backend, latent);
-            onTile?.Invoke(1, 1);
-            return whole;
+            try
+            {
+                Tensor whole = Decode(backend, latent);
+                onTile?.Invoke(1, 1);
+                return whole;
+            }
+            catch (Exception ex) when (StageResidency.IsOutOfVram(ex))
+            {
+                core = SmallerCore(backend, ex, core, frames, 0);
+            }
         }
 
         int hop = _config.HopLength, channels = _config.AudioChannels;
         int total = checked((int)_config.DecodedLength(frames));
-        int tiles = (frames + coreFrames - 1) / coreFrames;
         Tensor audio = new(new TensorShape(batch, channels, total), DType.F32);
         try
         {
             float* destination = (float*)audio.DataPointer;
             float* source = (float*)latent.DataPointer;
-            for (int start = 0; start < frames; start += coreFrames)
+            int start = 0, done = 0;
+            bool fellBack = core != coreFrames;
+            while (start < frames)
             {
                 cancel.ThrowIfCancellationRequested();
-                int end = Math.Min(frames, start + coreFrames);
-                int left = Math.Max(0, start - haloFrames), right = Math.Min(frames, end + haloFrames);
-                int span = right - left;
+                int end = Math.Min(frames, start + core);
+                try
+                {
+                    int left = Math.Max(0, start - haloFrames), right = Math.Min(frames, end + haloFrames);
+                    int span = right - left;
 
-                using Tensor tile = new(new TensorShape(batch, latentDim, span), DType.F32);
-                float* tileData = (float*)tile.DataPointer;
-                for (int row = 0; row < batch * latentDim; row++)
-                {
-                    Buffer.MemoryCopy(source + (long)row * frames + left, tileData + (long)row * span,
-                        (long)span * sizeof(float), (long)span * sizeof(float));
-                }
+                    using Tensor tile = new(new TensorShape(batch, latentDim, span), DType.F32);
+                    float* tileData = (float*)tile.DataPointer;
+                    for (int row = 0; row < batch * latentDim; row++)
+                    {
+                        Buffer.MemoryCopy(source + (long)row * frames + left, tileData + (long)row * span,
+                            (long)span * sizeof(float), (long)span * sizeof(float));
+                    }
 
-                using Tensor decoded = Decode(backend, tile);
-                int tileSamples = (int)decoded.Shape[2];
-                // The final core runs to the end of the song, which the stack's edge loss leaves short of end·hop.
-                int outStart = start * hop, outEnd = Math.Min(end * hop, total);
-                int coreSamples = outEnd - outStart, cropStart = (start - left) * hop;
-                if (cropStart + coreSamples > tileSamples)
-                {
-                    throw new InvalidOperationException(
-                        $"An Oobleck tile of {span} frames decoded to {tileSamples} samples, too few to cover its "
-                        + $"{coreSamples}-sample core at offset {cropStart}. Raise the halo.");
+                    using Tensor decoded = Decode(backend, tile);
+                    int tileSamples = (int)decoded.Shape[2];
+                    // The final core runs to the end of the song, which the stack's edge loss leaves short of end·hop.
+                    int outStart = start * hop, outEnd = Math.Min(end * hop, total);
+                    int coreSamples = outEnd - outStart, cropStart = (start - left) * hop;
+                    if (cropStart + coreSamples > tileSamples)
+                    {
+                        throw new InvalidOperationException(
+                            $"An Oobleck tile of {span} frames decoded to {tileSamples} samples, too few to cover its "
+                            + $"{coreSamples}-sample core at offset {cropStart}. Raise the halo.");
+                    }
+                    float* decodedData = (float*)decoded.DataPointer;
+                    for (int row = 0; row < batch * channels; row++)
+                    {
+                        Buffer.MemoryCopy(decodedData + (long)row * tileSamples + cropStart,
+                            destination + (long)row * total + outStart,
+                            (long)coreSamples * sizeof(float), (long)coreSamples * sizeof(float));
+                    }
                 }
-                float* decodedData = (float*)decoded.DataPointer;
-                for (int row = 0; row < batch * channels; row++)
+                catch (Exception ex) when (StageResidency.IsOutOfVram(ex))
                 {
-                    Buffer.MemoryCopy(decodedData + (long)row * tileSamples + cropStart,
-                        destination + (long)row * total + outStart,
-                        (long)coreSamples * sizeof(float), (long)coreSamples * sizeof(float));
+                    core = SmallerCore(backend, ex, core, frames, start);
+                    fellBack = true;
+                    continue;
                 }
-                onTile?.Invoke(start / coreFrames + 1, tiles);
+                start = end;
+                done++;
+                // After a smaller core the tile count changes meaning, so count frames: the fraction never goes back.
+                if (fellBack) onTile?.Invoke(start, frames);
+                else onTile?.Invoke(done, done + (frames - start + core - 1) / core);
             }
             return audio;
         }
@@ -176,6 +215,35 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
             audio.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Decodes in parts of at most <paramref name="coreFrames"/> frames, each with the context its samples need, so the result matches a whole
+    /// decode while the device holds one part. When the device refuses a part, the finished parts stay and the rest continues with half the core down to
+    /// <see cref="MinCoreFrames"/>; refused there too, it throws an <see cref="OutOfVramException"/> that <see cref="OutOfVramException.RetryCannotHelp"/> marks.</summary>
+    /// <param name="coreFrames">The core size to start with.</param>
+    public Tensor DecodeInParts(IBackend backend, Tensor latent, int coreFrames, CancellationToken cancel, Action<int, int>? onPart)
+        => DecodeTiled(backend, latent, coreFrames, Math.Max(DefaultHaloFrames, _config.DecodeReachFrames()), cancel, onPart);
+
+    /// <summary>The core to go on with after the device refused a part of <paramref name="core"/> frames: half of it, handed back its pool memory; or the
+    /// error that ends the decode when the part, or the whole song if that is shorter, was already no larger than the smallest.</summary>
+    /// <param name="frames">Frames in the song, so a whole-song attempt halves toward a part that tiles.</param>
+    /// <param name="from">The frame the next part starts at, for the log.</param>
+    private static int SmallerCore(IBackend backend, Exception refused, int core, int frames, int from)
+    {
+        int refusedFrames = Math.Min(core, frames);
+        if (refusedFrames <= MinCoreFrames)
+        {
+            throw new OutOfVramException(
+                $"The decode stage ran out of VRAM on a part of {refusedFrames} latent frames; it uses none smaller than {MinCoreFrames} ({refused.Message}). "
+                + "Free GPU memory or unload other models, then run it again, or make the song shorter.", refused)
+            {
+                RetryCannotHelp = true,
+            };
+        }
+        backend.TrimMemoryPool();
+        int smaller = Math.Max(MinCoreFrames, Math.Min(core, frames - 1) / 2);
+        Logs.Warning($"[Oobleck] The device refused a decode part of {core} latent frames ({refused.Message}); continuing from frame {from} with parts of {smaller}.");
+        return smaller;
     }
 
     /// <summary>Encodes PCM <c>[B, audio_channels, T]</c> (T a multiple of <see cref="HopLength"/>) to the deterministic latent mean <c>[B, latent_dim, T / hop]</c> — diffusers' <c>latent_dist.mode()</c>, the convention ACE-Step and Stable Audio use for conditioning.</summary>
@@ -218,6 +286,13 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
         foreach (Tensor t in _decoder.EnumerateWeights()) yield return t;
         if (_encoder is not null)
             foreach (Tensor t in _encoder.EnumerateWeights()) yield return t;
+    }
+
+    /// <summary>The weights a <see cref="Decode"/> reads, without the encoder's: a decode stage uploads only these.</summary>
+    public IEnumerable<Tensor> EnumerateDecoderWeights()
+    {
+        ThrowIfDisposed();
+        return _decoder.EnumerateWeights();
     }
 
     /// <summary>The tensors this VAE built, for lifetime tests; they are disposed once <see cref="Dispose"/> ran.</summary>

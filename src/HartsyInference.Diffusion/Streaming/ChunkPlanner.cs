@@ -1,3 +1,6 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+
 namespace HartsyInference.Diffusion.Streaming;
 
 /// <summary>Cuts a causal frame sequence into chunks for chunk-by-chunk generation. A bounded plan knows its total and
@@ -69,6 +72,26 @@ public sealed class ChunkPlanner
 
     /// <summary>Whether <paramref name="index"/> is the last chunk of a bounded plan; always false for an unbounded stream.</summary>
     public bool IsLast(int index) => _boundaries is not null && index == _boundaries.Length - 2;
+
+    /// <summary>The most frames a chunk can have inside <paramref name="budgetBytes"/>, from 1 to <paramref name="maxFrames"/>. One frame is
+    /// the floor also when it does not fit: a pass cannot run on less.</summary>
+    /// <param name="bytesPerFrame">What one more frame adds to the pass's memory.</param>
+    /// <param name="fixedBytes">What the pass holds whatever the chunk's length (history frames, a backend's workspace).</param>
+    public static int FramesThatFit(long budgetBytes, long bytesPerFrame, int maxFrames, long fixedBytes = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxFrames, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(fixedBytes);
+        return (int)Math.Clamp((budgetBytes - fixedBytes) / Math.Max(1L, bytesPerFrame), 1L, maxFrames);
+    }
+
+    /// <summary>The free device memory a chunk's workspace may be sized from. On Windows that is <c>vram.preloadHeadroomMb</c> less than the card
+    /// reports: the driver pages a process out past about 8 GiB while it still reports gigabytes free.</summary>
+    public static long SpendableBytes(IBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        long free = backend.FreeMemoryBytes();
+        return OperatingSystem.IsWindows() ? free - (Math.Max(0, EngineKnobs.PreloadHeadroomMb.Value) << 20) : free;
+    }
 
     /// <summary>Chunk boundaries <c>[0, c1, …, total]</c> of a bounded sequence.</summary>
     /// <exception cref="ArgumentException">The total is shorter than one base chunk under

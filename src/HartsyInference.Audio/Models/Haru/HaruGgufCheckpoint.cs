@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Ssm;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Audio.Models.Haru;
@@ -62,6 +63,9 @@ internal sealed class HaruGgufCheckpoint : IDisposable
             throw;
         }
     }
+
+    /// <summary>The trunk's GGUF metadata (its tokenizer among it); valid until the trunk is taken.</summary>
+    internal GgufMetadata Metadata => (_trunk ?? throw new InvalidOperationException("The trunk was already taken.")).Metadata;
 
     /// <summary>The trunk, handed to the language model that disposes it. Taken once.</summary>
     internal Qwen35Model TakeTrunk()

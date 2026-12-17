@@ -66,21 +66,14 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <summary>Reads the config from the GGUF header and refuses an unrunnable placement before the weights are read.</summary>
     private static Qwen4SsmModel Open(string path, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options, int? vocabSize)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
-        LlmPlacement placement = placementFor(cfg.NumLayers);
-        Qwen4Model.RequirePlacement(placement, options, cfg.NumLayers);
-        Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
+        Qwen4Model model = Qwen4GgufTrunk.Load(path, placementFor, options, vocabSize, out GgufMetadata metadata);
         try
         {
-            Qwen4Model model = Qwen4Model.FromWeights(placement, loaded, options);
-            model.ContextLimit = Qwen4GgufConfig.ContextLength(metadata);
             return new Qwen4SsmModel(model, metadata);
         }
         catch
         {
-            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
-            for (int i = loaded.Owned.Count - 1; i >= 0; i--) loaded.Owned[i].Dispose();
+            model.Dispose();
             throw;
         }
     }
@@ -88,16 +81,6 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// <summary>Test hook: a model over a trunk built in memory (no GGUF), so a test can drive <see cref="ReusePrefix"/> on a trunk whose
     /// decode steps capture graphs. The model owns <paramref name="trunk"/>.</summary>
     internal static Qwen4SsmModel ForTrunkForTest(Qwen4Model trunk) => new(trunk, new GgufMetadata());
-
-    private static Qwen4Config ReadConfig(string path, int? vocabSize, out GgufMetadata metadata)
-    {
-        ArgumentException.ThrowIfNullOrEmpty(path);
-        using GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path);
-        metadata = probe.Metadata;
-        int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
-            ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
-        return Qwen4GgufConfig.Read(metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
-    }
 
     /// <inheritdoc />
     public void ResetState()
@@ -272,6 +255,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         }
         if (kept == 0)
         {
+            // TODO(host-memory): call HostMemory.TrimAndLog when a held conversation is replaced, so glibc's per-thread arenas shrink without MALLOC_ARENA_MAX.
             ResetState();
             SizeForConversation(promptIds.Count, replyTokens);
         }

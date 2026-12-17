@@ -125,34 +125,16 @@ def _load(package: str, name: str, path: Path) -> types.ModuleType:
     return module
 
 
-def tiny_weights(titan, transformer, projections, pos_embedding, dim: int, heads: int, depth: int, seed: int) -> dict[str, torch.Tensor]:
-    """Random weights for the encoder at a small width, under the release checkpoint's key names, built by the upstream modules."""
-    torch.manual_seed(seed)
-    weights: dict[str, torch.Tensor] = {}
-    cnn = projections.ConvStackPatchCnn().build(input_size=100, output_size=dim)
-    encoder = titan.Transformer(transformer.TitanTransformer(heads=heads, depth=depth, causal=False, pos_embed="none"), dim)
-    for prefix, module in (("tokenizers.eeg.input_proj.module.", cnn), ("encoder.", encoder)):
-        for name, tensor in module.state_dict().items():
-            if tensor.dtype.is_floating_point:
-                # 0.1 around the default for the gains and biases, a width-scaled normal for the matrices
-                noise = torch.randn(tensor.shape) / (tensor.shape[-1] ** 0.5 if tensor.dim() >= 2 else 10.0)
-                tensor = noise if tensor.dim() >= 2 else tensor + 0.1 * noise
-            weights[prefix + name] = tensor.clone()
-    space = pos_embedding.ChannelPositionEmbeddings(coordinate_scale=5.0, min_frequency=1.0, max_frequency=32.0, unknown_position=True).build(dim)
-    time = pos_embedding.TimeInSeconds(base=640.0, max_frequency=10.0, token_time="center", max_seq_len=4096).build(dim, token_frequency=2.0, source_frequency=200.0)
-    e = "tokenizers.eeg.encoder_pos_embeds."
-    weights[e + "space.frequencies"] = space.frequencies.clone()
-    weights[e + "space.unknown"] = torch.randn(dim)
-    weights[e + "time.omega"] = time.omega.clone()
-    weights["tokenizers.eeg.encoder_modality_embed"] = torch.randn(dim)
-    weights["register_tokens"] = torch.randn(4, dim)
-    return weights
+class Upstream(tp.NamedTuple):
+    named: types.ModuleType
+    pos_embedding: types.ModuleType
+    patching: types.ModuleType
+    projections: types.ModuleType
+    titan: types.ModuleType
+    transformer: types.ModuleType
 
 
-def main() -> None:
-    upstream, out = Path(sys.argv[1]), Path(sys.argv[3])
-    is_tiny = sys.argv[2] == "tiny"
-    dim, heads, depth = (48, 3, 2) if is_tiny else (768, 12, 12)
+def load_upstream(upstream: Path) -> Upstream:
     _install_stubs()
     _module("ubref")
     named = _load("ubref", "named", upstream / "named.py")
@@ -171,27 +153,14 @@ def main() -> None:
     titan = _load("ubref", "_titan", upstream / "_titan.py")
     transformer = sys.modules["ubref.transformer"]
 
-    if is_tiny:
-        weights = tiny_weights(titan, transformer, projections, pos_embedding, dim, heads, depth, int(sys.argv[4]) if len(sys.argv) > 4 else 3)
-    else:
-        weights = load_file(str(sys.argv[2]))
-    torch.manual_seed(0)
+    return Upstream(named, pos_embedding, patching, projections, titan, transformer)
 
-    # --- inputs: 6 channels (one without a known position, one padding), 1650 samples; tiny: 3 channels, 250 samples ---
-    channels, samples = (3, 250) if is_tiny else (6, 1650)
-    x = (torch.randn(1, channels, samples) * 2.0).clamp(-20, 20)
-    x[0, 2, 300:400] = 0.0  # a zero patch inside a live channel stays a valid token
-    positions = (torch.rand(1, channels, 3) - 0.5) * 0.18
-    if is_tiny:
-        x[0, 1, 100:200] = 0.0
-        x[0, 2] = 0.0  # padding channel
-        positions[0, 1] = 0.0  # unknown position -> learned embedding
-        positions[0, 2] = INVALID_VALUE
-    else:
-        x[0, 5] = 0.0  # padding channel
-        positions[0, 3] = 0.0  # unknown position -> learned embedding
-        positions[0, 5] = INVALID_VALUE  # padding channel
 
+def encode(up: Upstream, weights: dict, x: torch.Tensor, positions: torch.Tensor, dim: int = 768, heads: int = 12, depth: int = 12) -> tuple:
+    """One window: x (1, channels, samples) and positions (1, channels, 3) through the upstream modules. Returns the stage dict, the output tokens, the encoder output, the valid mask and the patch count."""
+    named, pos_embedding, patching, projections = up.named, up.pos_embedding, up.patching, up.projections
+    titan, transformer = up.titan, up.transformer
+    channels, samples = x.shape[1], x.shape[2]
     # --- patchify (upstream NonOverlapping, applied as TokenizerModule.patchify does) ---
     pad = (-samples) % 100
     x_padded = torch.nn.functional.pad(x, (0, pad))
@@ -294,6 +263,60 @@ def main() -> None:
         "registers": encoded[:, -4:],
         "omega": theirs["omega"].clone(),
     }
+    return result, out_tokens, encoded, valid_flat, n_time
+
+
+def tiny_weights(up: Upstream, dim: int, heads: int, depth: int, seed: int) -> dict[str, torch.Tensor]:
+    """Random weights for the encoder at a small width, under the release checkpoint's key names, built by the upstream modules."""
+    torch.manual_seed(seed)
+    weights: dict[str, torch.Tensor] = {}
+    cnn = up.projections.ConvStackPatchCnn().build(input_size=100, output_size=dim)
+    encoder = up.titan.Transformer(up.transformer.TitanTransformer(heads=heads, depth=depth, causal=False, pos_embed="none"), dim)
+    for prefix, module in (("tokenizers.eeg.input_proj.module.", cnn), ("encoder.", encoder)):
+        for name, tensor in module.state_dict().items():
+            if tensor.dtype.is_floating_point:
+                # 0.1 around the default for the gains and biases, a width-scaled normal for the matrices
+                noise = torch.randn(tensor.shape) / (tensor.shape[-1] ** 0.5 if tensor.dim() >= 2 else 10.0)
+                tensor = noise if tensor.dim() >= 2 else tensor + 0.1 * noise
+            weights[prefix + name] = tensor.clone()
+    space = up.pos_embedding.ChannelPositionEmbeddings(coordinate_scale=5.0, min_frequency=1.0, max_frequency=32.0, unknown_position=True).build(dim)
+    time = up.pos_embedding.TimeInSeconds(base=640.0, max_frequency=10.0, token_time="center", max_seq_len=4096).build(dim, token_frequency=2.0, source_frequency=200.0)
+    e = "tokenizers.eeg.encoder_pos_embeds."
+    weights[e + "space.frequencies"] = space.frequencies.clone()
+    weights[e + "space.unknown"] = torch.randn(dim)
+    weights[e + "time.omega"] = time.omega.clone()
+    weights["tokenizers.eeg.encoder_modality_embed"] = torch.randn(dim)
+    weights["register_tokens"] = torch.randn(4, dim)
+    return weights
+
+
+def main() -> None:
+    upstream, out = Path(sys.argv[1]), Path(sys.argv[3])
+    is_tiny = sys.argv[2] == "tiny"
+    dim, heads, depth = (48, 3, 2) if is_tiny else (768, 12, 12)
+    up = load_upstream(upstream)
+    if is_tiny:
+        weights = tiny_weights(up, dim, heads, depth, int(sys.argv[4]) if len(sys.argv) > 4 else 3)
+    else:
+        weights = load_file(str(sys.argv[2]))
+    torch.manual_seed(0)
+
+    # --- inputs: 6 channels (one without a known position, one padding), 1650 samples; tiny: 3 channels, 250 samples ---
+    channels, samples = (3, 250) if is_tiny else (6, 1650)
+    x = (torch.randn(1, channels, samples) * 2.0).clamp(-20, 20)
+    x[0, 2, 300:400] = 0.0  # a zero patch inside a live channel stays a valid token
+    positions = (torch.rand(1, channels, 3) - 0.5) * 0.18
+    if is_tiny:
+        x[0, 1, 100:200] = 0.0
+        x[0, 2] = 0.0  # padding channel
+        positions[0, 1] = 0.0  # unknown position -> learned embedding
+        positions[0, 2] = INVALID_VALUE
+    else:
+        x[0, 5] = 0.0  # padding channel
+        positions[0, 3] = 0.0  # unknown position -> learned embedding
+        positions[0, 5] = INVALID_VALUE  # padding channel
+
+    result, out_tokens, encoded, valid_flat, n_time = encode(up, weights, x, positions, dim, heads, depth)
     if is_tiny:
         result.update({"w." + k: v.clone() for k, v in weights.items()})
     save_file({k: v.detach().contiguous().float() for k, v in result.items()}, str(out))

@@ -61,11 +61,12 @@ public sealed class WanVaceRecipePipeline : IVideoRecipePipeline
                 "Wan VACE needs a control image/video in VideoRequest.InitImage — that's the pose/depth/edge/sketch sequence the generation follows.");
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
-        (int width, int height) = VideoRecipeUtils.ResolveI2VResolution(request, settings, control.Width, control.Height, _config.VaeSpatialCompression);
+        (int width, int height) = VideoRecipeUtils.ResolveI2VResolution(request, settings, control.Width, control.Height,
+            VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
 
         byte[] controlRgb = VideoRecipeUtils.ResizeRgb24(control, width, height);
         Tensor controlClip = VideoRecipeUtils.TileRgbToClip(controlRgb, width, height, numFrames);
@@ -123,4 +124,10 @@ public sealed class WanVaceRecipePipeline : IVideoRecipePipeline
         // Last: the stack owns the merged weight tensors the transformer was serving.
         _loraStack?.Dispose();
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="WanVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 }

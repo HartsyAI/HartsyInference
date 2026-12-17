@@ -41,6 +41,15 @@ public sealed class SentencePieceByteFallbackTokenizer
     /// <summary>The id of the <c>&lt;0x00&gt;</c> piece; byte <c>b</c> is id <c>FirstBytePieceId + b</c>.</summary>
     public int FirstBytePieceId { get; }
 
+    /// <summary>The id of the unknown piece.</summary>
+    public int UnknownId => _tokenizer.UnknownId;
+
+    /// <summary>True for the id of one of the 256 byte pieces.</summary>
+    public bool IsBytePiece(int id) => (uint)(id - FirstBytePieceId) < ByteCount;
+
+    /// <summary>The id of the piece spelled <paramref name="piece"/>, if the vocabulary has it.</summary>
+    public bool TryGetPieceId(string piece, out int id) => _tokenizer.Vocabulary.TryGetValue(piece, out id);
+
     /// <summary>Loads a SentencePiece <c>.model</c> file. No BOS or EOS is added.</summary>
     /// <exception cref="InvalidDataException">The model is not a unigram model with a contiguous run of 256 byte
     /// pieces.</exception>
@@ -121,7 +130,7 @@ public sealed class SentencePieceByteFallbackTokenizer
         List<byte> utf8 = [];
         foreach (int id in ids)
         {
-            if ((uint)(id - FirstBytePieceId) < ByteCount)
+            if (IsBytePiece(id))
             {
                 utf8.Add((byte)(id - FirstBytePieceId));
             }

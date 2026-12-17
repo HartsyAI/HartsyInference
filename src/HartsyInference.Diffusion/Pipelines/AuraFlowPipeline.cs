@@ -109,7 +109,8 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         Action<GenerationProgress>? onProgress = null,
         float[]? promptWeights = null,
         float[]? negativeWeights = null,
-        int[]? emptyTokenIdsT5 = null)
+        int[]? emptyTokenIdsT5 = null,
+        int[]? emptyAttentionMaskT5 = null)
     {
         ThrowIfDisposed();
         RequireRowCount(promptWeights, promptTokenIdsT5, nameof(promptWeights));
@@ -177,20 +178,23 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
 
             int[][] batchT5 = [promptTokenIdsT5];
             int[][]? batchMask = promptAttentionMaskT5 is not null ? [promptAttentionMaskT5] : null;
-            condContext = _t5.Encode(Backend, batchT5, batchMask);
+            condContext = ZeroPaddingRows(_t5.Encode(Backend, batchT5, batchMask), promptAttentionMaskT5);
 
             uncondContext = null;
             if (useCfg)
             {
                 int[][] negBatchT5 = [negativePromptTokenIdsT5];
                 int[][]? negBatchMask = negativeAttentionMaskT5 is not null ? [negativeAttentionMaskT5] : null;
-                uncondContext = _t5.Encode(Backend, negBatchT5, negBatchMask);
+                uncondContext = ZeroPaddingRows(_t5.Encode(Backend, negBatchT5, negBatchMask),
+                    negativeAttentionMaskT5);
             }
             if (needEmpty)
             {
                 // The recipe owns the tokenizer, so it supplies the empty batch; it must carry the SAME padding
                 // the prompt got, which is the whole reason the baseline is subtractable row by row.
-                _cachedEmpty = _t5.Encode(Backend, [emptyTokenIdsT5!], null);
+                int[][]? emptyBatchMask = emptyAttentionMaskT5 is not null ? [emptyAttentionMaskT5] : null;
+                _cachedEmpty = ZeroPaddingRows(_t5.Encode(Backend, [emptyTokenIdsT5!], emptyBatchMask),
+                    emptyAttentionMaskT5);
                 unsafe { _ = (nint)_cachedEmpty.DataPointer; }
             }
             Backend.FreeWeights(_t5.EnumerateWeights());
@@ -228,6 +232,8 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         TensorShape latentShape = new TensorShape(1, _config.InChannels, latentH, latentW);
         (Tensor latent, Tensor? sourceLatent) =
             BuildInitialLatent(request, scheduler, latentShape, seed, startStep, keepSourceLatent: isMaskedInpaint);
+        // The starting noise, so a reference run (diffusers' `latents=`) can start from the same one.
+        AuraFlowDebugDump.Dump("initial_latent", latent);
         Tensor? latentMask = null;
         if (isMaskedInpaint)
         {
@@ -461,6 +467,18 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         Logs.Info($"AuraFlow {opMode} complete in {sw.ElapsedMilliseconds}ms (seed={seed})");
 
         return (rgbData, width, height, seed);
+    }
+
+    /// <summary>The reference multiplies the text states by their mask (diffusers <c>pipeline_aura_flow.py</c>
+    /// <c>prompt_embeds * prompt_attention_mask</c>; ComfyUI <c>aura_t5.py</c> <c>zero_out_masked=True</c>): the
+    /// denoiser attends to all rows, so padding rows must reach it as zeros.</summary>
+    private static Tensor ZeroPaddingRows(Tensor states, int[]? mask)
+    {
+        if (mask is not null)
+        {
+            EncoderPaddingRows.Zero(states, mask);
+        }
+        return states;
     }
 
     /// <summary>Compares token/mask arrays for the prompt-embedding cache key (null-tolerant: two nulls match).</summary>

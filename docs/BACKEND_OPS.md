@@ -594,6 +594,17 @@ The host reference (`SelectiveScanReference`) is the only implementation. It ref
 channel, the size of the on-stack state it keeps per channel. A CUDA kernel is the next step: one thread per row and channel with
 the state in registers, as the Metal kernel in the upstream `scan.py` does.
 
+## ClipOkLabGamut
+
+```
+out = normalize(okLab(clamp(linearSrgb(denormalize(x)), 0, 1)))        x planar: [3, ...] or [1, 3, ...]
+```
+
+Reference: `OkLabGamutReference.Apply`. Moves every pixel of a normalized OKLab tensor into the sRGB gamut: a pixel-space video
+model clips its clean sample this way on every step. The mean and standard deviation belong to the model (`OkLabNormalization`).
+The clip is per linear sRGB channel; clipping the encoded channel gives the same colour. F32, output of the input's shape and
+not overlapping it. Cube roots follow each backend's math library, so the kernels are held to a tolerance.
+
 ## Execution requirements
 
 Every implementation of these ops:
@@ -626,6 +637,7 @@ Every implementation of these ops:
 | `GatherRows`, `ScatterAddRows`, `GatherAddRows` | reference | `row_index.ptx` (`gather_rows_f32`, `scatter_add_rows_f32`, `gather_add_rows_f32`) | reference (`TryGatherRowsResident` copies resident rows) |
 | `GridScatter`, `GridGather` | reference | `grid_scatter_f32`, `grid_gather_f32` | reference |
 | `InterpolateBilinear2D`, `GridSample2D` | reference | `resample2d.ptx` (`interpolate_bilinear2d_f32`, `grid_sample2d_f32`) | reference |
+| `ClipOkLabGamut` | reference | `oklab_gamut.ptx` (`oklab_clip_gamut_f32`) | `oklab_clip_gamut` |
 | `NeighborhoodAttention` | reference | `neighborhood_attention.ptx` (`neighborhood_attention_f32`, `_tiled8x8_f32`, `_tiled4x8_f32`) | reference |
 | `BlockSparseAttention` | reference | `block_sparse_attention.ptx` (`bsa_means_f32/bf16`, `bsa_select`, `bsa_attend_<f32\|bf16>_d16/32/64/128`) | `block_sparse_means_f32/bf16`, `block_sparse_select`, `block_sparse_attend_*` |
 | `FakeQuantizeUniform` | reference | `point_ops.ptx` (`fake_quantize_uniform_f32`) | reference |

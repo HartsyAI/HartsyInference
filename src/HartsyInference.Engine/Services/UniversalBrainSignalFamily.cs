@@ -10,9 +10,6 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Universal Brain on <see cref="SignalService"/>: the checkpoint is <c>model.safetensors</c> of <c>facebook/universal-brain-base</c>, with <c>config.json</c> beside it when present.</summary>
 internal sealed class UniversalBrainSignalFamily : ISignalModelFamily
 {
-    /// <summary>What every result of this family carries: a research encoder, and non-commercial weights.</summary>
-    internal const string Notice = "Research encoder, not a medical device and not for diagnosis. The weights are CC-BY-NC-4.0 (non-commercial).";
-
     /// <inheritdoc/>
     public void RequireDevice(string device) => UniversalBrainDevices.RequireEeg(device);
 
@@ -66,7 +63,7 @@ internal sealed class UniversalBrainSignalFamily : ISignalModelFamily
             return new SignalEmbedResult
             {
                 Device = UniversalBrainDevices.Eeg,
-                Notice = Notice,
+                Notice = UniversalBrainPipeline.Notice,
                 Windows = embedding.Windows,
                 Channels = embedding.Channels,
                 Patches = embedding.Patches,

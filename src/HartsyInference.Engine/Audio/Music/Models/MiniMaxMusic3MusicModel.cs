@@ -135,7 +135,12 @@ internal static class MiniMaxMusic3MusicModel
             MiniMaxMusic3WeightPolicy.PrepareDepthDecoder(depthWeights, repo, depthQuant, out IDisposable? depthQuantCache);
         IReadOnlyDictionary<string, Tensor> preparedDit =
             MiniMaxMusic3WeightPolicy.PrepareTransformer(ditWeights, repo, quant, out IDisposable? ditCast);
-        ModelAssets.Lora.LoraStack? loras = ApplyLoras(context, ref preparedLanguage, ref preparedDit);
+        // Copies first, so the checkpoint dictionaries are not patched. As before, every Transformer layer is tried on the flow transformer and on the language model.
+        Dictionary<string, Tensor> languageCopy = new(preparedLanguage, StringComparer.Ordinal);
+        Dictionary<string, Tensor> ditCopy = new(preparedDit, StringComparer.Ordinal);
+        ModelAssets.Lora.LoraStack? loras = MusicLoras.Merge(context, "MiniMaxMusic3", null, ditCopy, [languageCopy]);
+        preparedLanguage = languageCopy;
+        preparedDit = ditCopy;
 
         // The quantized variants are the small-card path, where an F32 KV cache is the difference between
         // a five-minute song fitting and not.
@@ -251,36 +256,5 @@ internal static class MiniMaxMusic3MusicModel
             .. languageLoaders, .. depthLoaders, .. conditionLoaders, .. ditLoaders, .. vocoderLoaders,
         ];
         return new MusicRunner(vocoder.SampleRate, Synth, keep);
-    }
-
-    /// <summary>Merges the request's LoRAs into the language model and the transformer before either is loaded, the same weight-space merge the diffusion pipelines use. Both dictionaries are offered to the stack under <see cref="ModelAssets.Lora.LoraTarget.Transformer"/> and each layer lands wherever its key exists — no MiniMax Music 3 LoRAs have been published yet, so which component a real one targets is not yet known.</summary>
-    private static ModelAssets.Lora.LoraStack? ApplyLoras(MusicLoadContext context,
-        ref IReadOnlyDictionary<string, Tensor> languageWeights, ref IReadOnlyDictionary<string, Tensor> ditWeights)
-    {
-        if (context.Loras is null or { Entries.Count: 0 })
-        {
-            return null;
-        }
-        ModelAssets.Lora.LoraStack stack = new ModelAssets.Lora.LoraStack();
-        foreach (LoraEntry lora in context.Loras.Entries)
-        {
-            stack.AddFromPath(lora.Model, (float)lora.Weight);
-        }
-        Dictionary<string, Tensor> language = new Dictionary<string, Tensor>(languageWeights, StringComparer.Ordinal);
-        Dictionary<string, Tensor> transformer = new Dictionary<string, Tensor>(ditWeights, StringComparer.Ordinal);
-        int merged = stack.ApplyTo(language, ModelAssets.Lora.LoraTarget.Transformer, context.Backend)
-            + stack.ApplyTo(transformer, ModelAssets.Lora.LoraTarget.Transformer, context.Backend);
-        if (merged == 0)
-        {
-            Logs.Warning($"[Audio][MiniMaxMusic3] None of the {context.Loras.Entries.Count} supplied LoRA(s) matched a weight "
-                + "in the language model or the transformer — the generation will be unchanged.");
-        }
-        else
-        {
-            Logs.Info($"[Audio][MiniMaxMusic3] Merged {merged} weight(s) from {context.Loras.Entries.Count} LoRA(s).");
-        }
-        languageWeights = language;
-        ditWeights = transformer;
-        return stack;
     }
 }

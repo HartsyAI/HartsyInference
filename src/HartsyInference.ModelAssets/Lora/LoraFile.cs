@@ -2,6 +2,7 @@ using System.Globalization;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Lora.Mappers;
 using HartsyInference.ModelAssets.MiniMaxH3;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -88,6 +89,7 @@ public sealed class LoraFile : IDisposable
                     LoraFormat.AiToolkitMiniMaxH3 => MiniMaxH3AiToolkitLoraMapper.ParseLayers(loader),
                     LoraFormat.Idol => IdolLoraMapper.ParseLayers(loader),
                     LoraFormat.LongCat => LongCatLoraMapper.ParseLayers(loader, ownedTensors),
+                    LoraFormat.Yue2 => Yue2LoraMapper.ParseLayers(loader, Yue2Geometry.Released, out fullWeightDiffs),
                     LoraFormat.KohyaGeneric => KohyaGenericMapper.ParseLayers(loader),
                     _ => throw new NotSupportedException($"LoRA format {format} parsing not implemented."),
                 };

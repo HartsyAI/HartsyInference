@@ -113,6 +113,7 @@ public sealed class InferenceEngine : IInferenceEngine
     private readonly Lazy<EmbeddingService> _embeddings;
     private readonly Lazy<DecisionService> _decisions;
     private readonly Lazy<SignalService> _signals;
+    private readonly Lazy<LiveMusicService> _liveMusic;
 
     /// <summary>Creates an engine that lazily constructs the backend named by <paramref name="backendSelector"/>
     /// (<c>auto</c>/<c>cpu</c>/<c>cuda</c>/<c>vulkan</c>, optionally with a <c>:{ordinal}</c> device suffix) on first use.</summary>
@@ -141,6 +142,7 @@ public sealed class InferenceEngine : IInferenceEngine
         _embeddings = new Lazy<EmbeddingService>(() => new EmbeddingService(this));
         _decisions = new Lazy<DecisionService>(() => new DecisionService(this));
         _signals = new Lazy<SignalService>(() => new SignalService(this));
+        _liveMusic = new Lazy<LiveMusicService>(() => new LiveMusicService(this));
     }
 
     /// <summary>Creates an engine on a specific device, for hosts that carry the backend name and the GPU id as separate settings.</summary>
@@ -276,6 +278,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public ISignalService Signals => _signals.Value;
+
+    /// <inheritdoc/>
+    public ILiveMusicService LiveMusic => _liveMusic.Value;
 
     /// <inheritdoc/>
     public void SetBackend(string selector)
@@ -439,6 +444,15 @@ public sealed class InferenceEngine : IInferenceEngine
             }
             return new LeasedRecipe(pipeline, AcquireLeaseUnderLock(key));
         }
+    }
+
+    /// <summary>Runs <paramref name="work"/> with the device gate of every backend this engine owns held, as a generation does, and nothing else: no sweep, no eviction.</summary>
+    /// <remarks>For a call that must not run inside another job's op but has no business freeing what other models hold (a typed decision: <c>FreeAllDeviceMemory</c> goes through
+    /// the residency cache's activations too, which a running sequence's K/V is not safe from). The caller takes <see cref="Backend"/> first, so a backend built by the call is gated.</remarks>
+    internal T RunUnderDeviceGate<T>(Func<T> work)
+    {
+        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
+        return work();
     }
 
     /// <summary>Runs a generation and, when it fails for lack of VRAM, releases every device buffer the engine holds

@@ -9,6 +9,9 @@ namespace HartsyInference.Audio.Models.UniversalBrain;
 /// A research tool, not a medical device.</summary>
 public sealed class UniversalBrainPipeline(UniversalBrainEncoder encoder, UniversalBrainConfig config)
 {
+    /// <summary>What every result of this model says about its use and its licence.</summary>
+    public const string Notice = "Research encoder, not a medical device and not for diagnosis. The weights are CC-BY-NC-4.0 (non-commercial).";
+
     /// <summary>The most values (float32) the tokens and registers of one recording may hold: 256 Mi values, 1 GiB. A hop of a few milliseconds over a long recording would
     /// otherwise ask for tens of gigabytes from one call.</summary>
     public const long MaxOutputValues = 1L << 28;

@@ -49,7 +49,7 @@ public sealed class Kandinsky5VideoRecipePipeline : IVideoRecipePipeline
     {
         cancel.ThrowIfCancellationRequested();
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         float cfg = settings.CfgScale;
         bool useCfg = cfg > 1.0f;
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, multiple: 8);
@@ -137,4 +137,10 @@ public sealed class Kandinsky5VideoRecipePipeline : IVideoRecipePipeline
         // Last: the stack owns the merged weight tensors the transformer was serving.
         _loraStack?.Dispose();
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="Kandinsky5VideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, Kandinsky5VideoRecipe.DefaultNegativePrompt);
 }
