@@ -444,6 +444,15 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>Runs <paramref name="work"/> with the device gate of every backend this engine owns held, as a generation does, and nothing else: no sweep, no eviction.</summary>
+    /// <remarks>For a call that must not run inside another job's op but has no business freeing what other models hold (a typed decision: <c>FreeAllDeviceMemory</c> goes through
+    /// the residency cache's activations too, which a running sequence's K/V is not safe from). The caller takes <see cref="Backend"/> first, so a backend built by the call is gated.</remarks>
+    internal T RunUnderDeviceGate<T>(Func<T> work)
+    {
+        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
+        return work();
+    }
+
     /// <summary>Runs a generation and, when it fails for lack of VRAM, releases every device buffer the engine holds
     /// before rethrowing — so the failure costs one request, not the process.</summary>
     /// <remarks>A pipeline uploads its components phase by phase (text encoder, then DiT, then VAE) and only frees them

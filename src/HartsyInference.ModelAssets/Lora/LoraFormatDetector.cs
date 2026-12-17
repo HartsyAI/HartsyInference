@@ -36,9 +36,16 @@ public static class LoraFormatDetector
         bool hasIdol = false;
         bool hasLongCat = false;
         bool hasKohyaGeneric = false;
+        bool hasYue2 = false;
 
         foreach (string key in descriptors.Keys)
         {
+            // YuE2's fused ComfyUI modules, its nar_ and vae2llm names, and the bare .lora_A suffix: the bare-root arm below would otherwise claim
+            // the text_encoders. spelling, and the others have no arm at all.
+            if (Yue2LoraMapper.IsDistinctive(key))
+            {
+                hasYue2 = true;
+            }
             // FLUX.3 in any spelling. Its joint stack shares Flux's `single_blocks` / `single_transformer_blocks`
             // roots and wrappers, so the arms below would route it to a Flux mapper whose names it does not have;
             // its own modules (per-mode blocks, stream modulations, embedders) are what claim it, ahead of all of them.
@@ -202,6 +209,7 @@ public static class LoraFormatDetector
         }
 
         if (hasLongCat) return LoraFormat.LongCat;
+        if (hasYue2) return LoraFormat.Yue2;
         if (hasFlux3) return LoraFormat.Flux3;
         // FLUX.2 shares FLUX.1's wrappers and most of its names; the Flux arms below would cut its 9·H linear1 as FLUX.1's 7·H.
         if (Flux2LoraMapper.IsFlux2(descriptors)) return LoraFormat.Flux2;

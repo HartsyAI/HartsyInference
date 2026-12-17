@@ -104,7 +104,8 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
     /// <summary>The umT5 embedding of <paramref name="prompt"/>, zero-padded to 512 rows as upstream's <c>embed_text</c> does.</summary>
     private Tensor EncodePrompt(string prompt)
     {
-        int[] tokens = _tokenizer.Encode(PromptTagFlattening.Flatten(prompt));
+        // Upstream cleans the prompt (ftfy, HTML unescape, whitespace) before tokenizing.
+        int[] tokens = _tokenizer.Encode(PythonTextClean.PromptClean(PromptTagFlattening.Flatten(prompt)));
         _textBackend.PreloadWeights(_umt5.EnumerateWeights());
         Tensor[] embeds = VideoRecipeUtils.EncodeWanPromptBatch(_textBackend, _umt5, FastFramesRecipe.TextDim, tokens);
         return embeds[0];

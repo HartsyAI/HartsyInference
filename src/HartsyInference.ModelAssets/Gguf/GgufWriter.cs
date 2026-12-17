@@ -254,6 +254,7 @@ public sealed class GgufWriter : IDisposable
             case int[] ints: WriteArray(w, 5, ints.Length, () => { foreach (int v in ints) w.Write(v); }); break;
             case uint[] uints: WriteArray(w, 4, uints.Length, () => { foreach (uint v in uints) w.Write(v); }); break;
             case float[] floats: WriteArray(w, 6, floats.Length, () => { foreach (float v in floats) w.Write(v); }); break;
+            case long[] longs: WriteArray(w, 11, longs.Length, () => { foreach (long v in longs) w.Write(v); }); break;
             case ulong ul: w.Write((uint)10); w.Write(ul); break;
             case long l: w.Write((uint)11); w.Write(l); break;
             case double d: w.Write((uint)12); w.Write(d); break;

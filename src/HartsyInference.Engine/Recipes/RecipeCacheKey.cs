@@ -67,6 +67,14 @@ public static class RecipeCacheKey
         return key;
     }
 
+    /// <summary>The LoRA part of a key alone, for a family whose request carries no component overrides: empty when the stack names nothing that
+    /// changes the weights, otherwise the entries and the partial-application policy, as the image key spells them.</summary>
+    public static string DescribeLoras(LoraStack? loras)
+    {
+        string key = Describe(loras, null);
+        return key.Length == 0 ? "" : key + PartialPolicyKey();
+    }
+
     private static string Describe(LoraStack? loras, ComponentOverrides? components)
     {
         StringBuilder builder = new StringBuilder();

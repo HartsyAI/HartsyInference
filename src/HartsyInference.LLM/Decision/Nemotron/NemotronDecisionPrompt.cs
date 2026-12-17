@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.ModelAssets.Json;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Decision.Nemotron;
@@ -45,7 +46,7 @@ internal sealed class NemotronDecisionPrompt
 
     /// <summary>The tokens that follow the state: the question and its options, then the assistant turn ending at the readout token.</summary>
     /// <exception cref="InvalidDataException">The rendering does not end in exactly one readout token.</exception>
-    internal int[] QuestionIds(NemotronDecisionQuestion q, CancellationToken cancel = default)
+    internal int[] QuestionIds(SystemOneQuestion q, CancellationToken cancel = default)
     {
         StringBuilder fields = new();
         fields.Append("{\"question\": ").Append(PythonJson.Dumps(q.Instructions)).Append(", \"options\": [");

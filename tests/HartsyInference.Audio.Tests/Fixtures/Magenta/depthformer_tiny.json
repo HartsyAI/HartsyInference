@@ -1,0 +1,475 @@
+{
+ "channels": 9,
+ "depth": {
+  "dim_per_head": 8,
+  "dropout_prob": 0.0,
+  "ffn_use_gated_activation": false,
+  "hidden_dims": 36,
+  "model_dims": 24,
+  "num_heads": 2,
+  "num_layers": 2,
+  "use_mqa": false,
+  "use_repeat_layers": false
+ },
+ "encoder": {
+  "dim_per_head": 8,
+  "dropout_prob": 0.0,
+  "ffn_use_gated_activation": false,
+  "hidden_dims": 56,
+  "model_dims": 40,
+  "num_heads": 3,
+  "num_layers": 2,
+  "use_mqa": false,
+  "use_repeat_layers": false
+ },
+ "horizons": [
+  3,
+  2,
+  4
+ ],
+ "input_audio": {
+  "cfg_min": -1.0,
+  "cfg_scale_keys": null,
+  "codebook_size": 9,
+  "dropout_prob": 0.15,
+  "embedding_size": -1,
+  "frame_rate": 25,
+  "key": "input_soundstream_tokens",
+  "num_extra_tokens": 6,
+  "quantizer": null,
+  "rvq_levels": 64,
+  "rvq_truncation_level": 2,
+  "step": null
+ },
+ "jax": "0.12.1",
+ "musiccoca": {
+  "cfg_min": -1.0,
+  "cfg_scale_keys": null,
+  "codebook_size": 9,
+  "dropout_prob": 0.15,
+  "embedding_size": 10,
+  "frame_rate": 25,
+  "key": "mulan_tokens_25hz",
+  "num_extra_tokens": 6,
+  "quantizer": null,
+  "rvq_levels": 4,
+  "rvq_truncation_level": 3,
+  "step": null
+ },
+ "output": {
+  "cfg_min": -1.0,
+  "cfg_scale_keys": null,
+  "codebook_size": 11,
+  "dropout_prob": null,
+  "embedding_size": -1,
+  "frame_rate": 25,
+  "key": "spectrostream_tokens",
+  "num_extra_tokens": 6,
+  "quantizer": null,
+  "rvq_levels": 64,
+  "rvq_truncation_level": 4,
+  "step": null
+ },
+ "regular_embedder_rows": 256,
+ "seed": 1234,
+ "steps": 9,
+ "temporal": {
+  "dim_per_head": 8,
+  "dropout_prob": 0.0,
+  "ffn_use_gated_activation": false,
+  "hidden_dims": 56,
+  "model_dims": 40,
+  "num_heads": 3,
+  "num_layers": 2,
+  "use_mqa": false,
+  "use_repeat_layers": false
+ },
+ "upstream": "2adbefaa4d312f8f795deb201d239560e58370eb",
+ "weights": {
+  "params/depthformer/decoder/decoder_embedding/embedding/embedding": [
+   50,
+   40
+  ],
+  "params/depthformer/decoder/depth_body/depth_input_adapter/kernel": [
+   40,
+   24
+  ],
+  "params/depthformer/decoder/depth_body/final_ln/bias": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/final_ln/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/to_logits/bias": [
+   50
+  ],
+  "params/depthformer/decoder/depth_body/to_logits/kernel": [
+   24,
+   50
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/ffn/ffn_layer1/bias": [
+   36
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/ffn/ffn_layer1/kernel": [
+   24,
+   36
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/ffn/ffn_layer2/bias": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/ffn/ffn_layer2/kernel": [
+   36,
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/ffn/post_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/ffn/pre_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/self_attention/attention/key_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/self_attention/attention/query_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/self_attention/attention/value_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/self_attention/output_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/self_attention/post_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_0/self_attention/pre_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/ffn/ffn_layer1/bias": [
+   36
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/ffn/ffn_layer1/kernel": [
+   24,
+   36
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/ffn/ffn_layer2/bias": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/ffn/ffn_layer2/kernel": [
+   36,
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/ffn/post_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/ffn/pre_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/self_attention/attention/key_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/self_attention/attention/query_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/self_attention/attention/value_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/self_attention/output_projection/kernel": [
+   24,
+   2,
+   8
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/self_attention/post_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/depth_body/transformer/x_layers_1/self_attention/pre_norm/scale": [
+   24
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/attention/key_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/attention/query_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/attention/sink_scalars": [
+   3
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/attention/value_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/output_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/cross_attention/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/ffn/ffn_layer1/bias": [
+   56
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/ffn/ffn_layer1/kernel": [
+   40,
+   56
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/ffn/ffn_layer2/bias": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/ffn/ffn_layer2/kernel": [
+   56,
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/ffn/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/ffn/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/attention/key_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/attention/query_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/attention/sink_scalars": [
+   3
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/attention/value_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/output_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_0/self_attention/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/attention/key_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/attention/query_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/attention/sink_scalars": [
+   3
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/attention/value_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/output_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/cross_attention/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/ffn/ffn_layer1/bias": [
+   56
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/ffn/ffn_layer1/kernel": [
+   40,
+   56
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/ffn/ffn_layer2/bias": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/ffn/ffn_layer2/kernel": [
+   56,
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/ffn/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/ffn/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/attention/key_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/attention/query_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/attention/sink_scalars": [
+   3
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/attention/value_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/output_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/decoder/temporal_body/transformer/x_layers_1/self_attention/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/encoder_ln/bias": [
+   40
+  ],
+  "params/depthformer/encoder/body/encoder_ln/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/layers_1/branched_mulan_embedder/mulan_embedder/depth_input_adapter/kernel": [
+   10,
+   40
+  ],
+  "params/depthformer/encoder/body/layers_1/branched_mulan_embedder/mulan_embedder/mulan_dequantizer/embedding": [
+   64,
+   10
+  ],
+  "params/depthformer/encoder/body/layers_1/branched_regular_embedder/regular_embedder/embedding": [
+   256,
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/ffn/ffn_layer1/bias": [
+   56
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/ffn/ffn_layer1/kernel": [
+   40,
+   56
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/ffn/ffn_layer2/bias": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/ffn/ffn_layer2/kernel": [
+   56,
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/ffn/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/ffn/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/attention/key_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/attention/query_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/attention/sink_scalars": [
+   3
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/attention/value_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/output_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_0/self_attention/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/ffn/ffn_layer1/bias": [
+   56
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/ffn/ffn_layer1/kernel": [
+   40,
+   56
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/ffn/ffn_layer2/bias": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/ffn/ffn_layer2/kernel": [
+   56,
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/ffn/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/ffn/pre_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/attention/key_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/attention/query_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/attention/sink_scalars": [
+   3
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/attention/value_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/output_projection/kernel": [
+   40,
+   3,
+   8
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/post_norm/scale": [
+   40
+  ],
+  "params/depthformer/encoder/body/transformer/x_layers_1/self_attention/pre_norm/scale": [
+   40
+  ]
+ }
+}

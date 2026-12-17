@@ -428,12 +428,12 @@ public sealed class Yue2Pipeline : IDisposable
             for (int c = 0; c < latentDim; c++) destination[c * frames + f] = latents[f * latentDim + c];
         }
 
-        // Tiled, as the release decodes by default: every core keeps its halo of context, so the samples match a whole-song decode within float rounding,
+        // In parts, as the release decodes by default: every core keeps its context, so the samples match a whole-song decode within float rounding,
         // and the decoder's activations are bounded by a tile instead of growing with the song.
         // A run that keeps one stage at a time takes the smaller tile, whose samples agree with the larger one within rounding too.
         int core = OobleckVae.CoreFramesFor(placement == StagePlacement.Sequential);
         using Tensor audio = _residency.Run(backend, placement, _vae.EnumerateDecoderWeights(),
-            () => _vae.DecodeTiled(backend, input, core, OobleckVae.DefaultHaloFrames, cancel,
+            () => _vae.DecodeInParts(backend, input, core, cancel,
                 onProgress is null ? null : (done, total) => onProgress("decode", done, total)));
         int samples = (int)audio.Shape[audio.Shape.Rank - 1];
         ReadOnlySpan<float> decoded = audio.AsReadOnlySpan<float>();

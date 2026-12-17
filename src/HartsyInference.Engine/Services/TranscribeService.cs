@@ -65,16 +65,20 @@ public sealed class TranscribeService : ITranscribeService
             }
             else
             {
+                string? timedText = null;
                 if (timed)
                 {
-                    segments = runner.TranscribeTimed(backend, audio, request);
+                    (string? Text, IReadOnlyList<SttSegment> Segments)? decoded = runner.TranscribeTimedWithText(backend, audio, request, ct);
+                    segments = decoded?.Segments;
+                    timedText = decoded?.Text;
                     WarnIfUntimed(repo, segments, request);
                 }
                 ct.ThrowIfCancellationRequested();
 
-                // A timestamped decode already produced the text; re-running the plain decode would double the cost.
-                text = segments is { Count: > 0 } ? SttSegment.Join(segments)
-                    : runner.Transcribe(backend, audio, request, ct);
+                // A timestamped decode already produced the text (the model's own, which the spans may not spell back); re-running the plain decode would double the cost.
+                // The model's own text is used as it is, silence (empty) included: a decode that returned a result is not decoded again.
+                text = timedText
+                    ?? (segments is { Count: > 0 } ? SttSegment.Join(segments) : runner.Transcribe(backend, audio, request, ct));
             }
             ct.ThrowIfCancellationRequested();
             Logs.Verbose($"[Audio][STT] Transcribed {seconds:0.0}s in {windows.Count} window(s) "
@@ -201,7 +205,7 @@ public sealed class TranscribeService : ITranscribeService
         if (segments is null)
         {
             Logs.Warning($"[Audio][STT] '{repo}' emits no timestamp tokens — returning Words = null. "
-                + "Only the Whisper family (whisper / distilwhisper / whisperstreaming) can time a transcript.");
+                + "Only the Whisper family (whisper / distilwhisper / whisperstreaming) and Cohere Transcribe can time a transcript.");
         }
         else if (segments.Count == 0)
         {

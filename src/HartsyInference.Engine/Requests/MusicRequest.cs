@@ -136,7 +136,7 @@ public sealed record MusicRequest
     /// stops a song ending a fraction of a second in.</summary>
     public int? Yue2MinTokens { get; init; }
 
-    /// <summary>LoRAs to merge into the model's weights before loading, the same stack the image and video requests take. Changing the set reloads the model, so it is part of the runner cache key. Only MiniMax Music 3 consumes these today.</summary>
+    /// <summary>LoRAs to merge into the model's weights before loading, the same stack the image and video requests take. Changing the set reloads the model, so it is part of the runner cache key. YuE2 and MiniMax Music 3 consume these; the other families refuse them.</summary>
     public LoraStack? Loras { get; init; }
 
     /// <summary>Continuation seed audio: extend this clip forward. Null for none.</summary>

@@ -30,7 +30,7 @@ public sealed class Yue2MusicRecipe : IMusicRecipe
         MaxDurationSeconds = Yue2Protocol.MaxDurationSeconds,
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Temperature | MusicInputs.TopK
             | MusicInputs.TopP | MusicInputs.RepetitionPenalty | MusicInputs.ScorePlanning | MusicInputs.ScoreAlone
-            | MusicInputs.SamplerWindows | MusicInputs.ScoreCover | MusicInputs.ScoreInstrumental,
+            | MusicInputs.SamplerWindows | MusicInputs.ScoreCover | MusicInputs.ScoreInstrumental | MusicInputs.Loras,
     };
 
     /// <inheritdoc/>

@@ -8,7 +8,7 @@ internal static class NemotronDecisionAnswers
 {
     /// <summary>Writes the answer object of <paramref name="q"/>: a boolean gives the probability of <c>true</c>; a choice its best option, a confidence rescaled so
     /// uniform is 0, and every probability; a score the expected level, the levels' descriptions, a confidence from the distance to the best level, and every probability.</summary>
-    internal static void Write(Utf8JsonWriter w, NemotronDecisionQuestion q, double[] probabilities)
+    internal static void Write(Utf8JsonWriter w, SystemOneQuestion q, double[] probabilities)
     {
         int n = probabilities.Length;
         int best = 0;

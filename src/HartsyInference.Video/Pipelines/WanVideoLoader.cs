@@ -146,9 +146,10 @@ public sealed class WanVideoLoader : IDisposable
         Dictionary<string, Tensor> umt5W = CheckpointConvertUtils.ApplyFp8ScaledDequant(umt5Loader.GetAllTensors());
         using T5TextEncoder umt5 = new(T5TextEncoderConfig.Umt5Xxl);
         umt5.LoadWeights(umt5W);
-        using T5Tokenizer tokenizer = T5Tokenizer.CreateUmt5(maxLength: 512);
-        int[] promptTokens = tokenizer.Encode(prompt);
-        int[] negTokens = tokenizer.Encode(negativePrompt);
+        // As Wan upstream: prompt_clean on both prompts, then the Hugging Face tokenizer.json ids.
+        using T5Tokenizer tokenizer = T5Tokenizer.CreateUmt5(512, SentencePieceIdOptions.HuggingFaceFast);
+        int[] promptTokens = tokenizer.Encode(PythonTextClean.PromptClean(prompt));
+        int[] negTokens = tokenizer.Encode(PythonTextClean.PromptClean(negativePrompt));
         Tensor batch = umt5.Encode(_backend, [promptTokens, negTokens],
             [T5Tokenizer.CreateAttentionMask(promptTokens), T5Tokenizer.CreateAttentionMask(negTokens)]);
         try

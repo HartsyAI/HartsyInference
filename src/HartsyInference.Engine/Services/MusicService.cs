@@ -7,6 +7,7 @@ using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
 
@@ -121,6 +122,23 @@ public sealed partial class MusicService : IMusicService
         {
             _engine.TranscribeInternal.RequireBackend(MusicScoreSteps.TranscriberSpec);
         }
+    }
+
+    /// <inheritdoc/>
+    public void CheckCheckpoint(ModelSpec spec, MusicRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Loras is not { Entries.Count: > 0 })
+            return;
+        AudioModelSelector selector = AudioModelSelector.Parse(spec);
+        IMusicRecipe recipe = ResolveRecipe(selector);
+        // A family that does not read LoRAs refuses them by name at its own check, so its checkpoint is not read here.
+        if (recipe.ConstraintsFor(VariantOf(selector, recipe)).Inputs is not { } inputs || !inputs.HasFlag(MusicInputs.Loras))
+            return;
+        string? path = selector.LocalPath;
+        if (path is not { Length: > 0 } || !File.Exists(path))
+            return;
+        _ = CheckpointHeader.Read(path);
     }
 
     /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>
@@ -329,7 +347,7 @@ public sealed partial class MusicService : IMusicService
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>
-    private MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request)
+    internal MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request)
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
         bool sharded = shardDevices.Count >= 2;
