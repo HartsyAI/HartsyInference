@@ -19,6 +19,9 @@ public sealed class DecisionService : IDecisionService, IDisposable
 
     internal DecisionService(InferenceEngine engine) => _engine = engine;
 
+    /// <summary>Opens the pipeline of a release directory; a test replaces it.</summary>
+    internal Func<string, IBackend, IDecisionPipeline> Opener { get; set; } = Load;
+
     /// <inheritdoc/>
     public Task<string> DecideAsync(ModelSpec spec, string requestJson, CancellationToken cancel = default)
     {
@@ -30,19 +33,27 @@ public sealed class DecisionService : IDecisionService, IDisposable
         }
         string dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path)!;
         cancel.ThrowIfCancellationRequested();
+        IDecisionPipeline model = Open(dir);
+        // Under the device gate, like a generation, so a decision never runs inside another job's op. A card that is full answers OutOfVramException (a 503) and nothing is swept
+        // or evicted: other models' device buffers include state that does not come back from a checkpoint, and the caller can try again when the card has room.
+        IBackend backend = _engine.Backend;
+        return Task.FromResult(_engine.RunUnderDeviceGate(() => model.Decide(backend, requestJson, cancel)));
+    }
+
+    /// <summary>The cached pipeline of <paramref name="dir"/>.</summary>
+    private IDecisionPipeline Open(string dir)
+    {
         // One load per directory, even when two requests arrive together; a load that fails is not kept, so the next request tries again.
-        Lazy<IDecisionPipeline> entry = _models.GetOrAdd(dir, d => new Lazy<IDecisionPipeline>(() => Load(d, _engine.Backend), LazyThreadSafetyMode.ExecutionAndPublication));
-        IDecisionPipeline model;
+        Lazy<IDecisionPipeline> entry = _models.GetOrAdd(dir, d => new Lazy<IDecisionPipeline>(() => Opener(d, _engine.Backend), LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
-            model = entry.Value;
+            return entry.Value;
         }
         catch
         {
             _models.TryRemove(new KeyValuePair<string, Lazy<IDecisionPipeline>>(dir, entry));
             throw;
         }
-        return Task.FromResult(model.Decide(_engine.Backend, requestJson, cancel));
     }
 
     /// <summary>Releases every cached pipeline and the checkpoint mappings behind it.</summary>

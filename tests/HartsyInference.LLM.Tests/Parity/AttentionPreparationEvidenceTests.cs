@@ -371,6 +371,100 @@ public sealed class AttentionPreparationEvidenceTests
         Assert.Equal(Bytes(output), Assert.Single(Of(events, AttentionEvidenceKind.Cast, "vulkan.permute.bf16.output")).Bytes);
     }
 
+    private static AttentionCall BidirectionalCall(Tensor output, Tensor q, Tensor k, Tensor v, int rows, AttentionNumerics numerics) =>
+        AttentionCall.FromFlashAttention(output, q, k, v, rows, causal: false, qOffset: 0, scale: 0.125f, softcap: 0f,
+            sink: null, slidingWindow: 0, alibiSlopes: null) with { Numerics = numerics };
+
+    [CudaFact]
+    public void CudaUnmaskedPrefillRunsOnCudnnOnlyWhenTheCallGrantsF16AndKeepsTheF32KernelOtherwise()
+    {
+        const int heads = 4, kvHeads = 2, rows = 24, dim = 64;
+        using IDisposable policy = Policy(cudnn: true).Push();
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Tensor q = new(new TensorShape(1, heads, rows, dim), DType.F32);
+        using Tensor k = new(new TensorShape(1, kvHeads, rows, dim), DType.F32);
+        using Tensor v = new(k.Shape, DType.F32);
+        using Tensor output = new(q.Shape, DType.F32);
+
+        // Every other unmasked call (an encoder that grants nothing) keeps the scalar F32 kernel it always had.
+        AttentionCall exact = BidirectionalCall(output, q, k, v, rows, AttentionNumerics.Exact);
+        Assert.Equal("flash.decode", backend.PlanAttention(in exact).RowId);
+
+        // A call that refuses F16 outright (a model whose values exceed its range) keeps it too, whatever else it grants.
+        AttentionCall refused = BidirectionalCall(output, q, k, v, rows, AttentionNumerics.WideRange(bf16Storage: false));
+        Assert.Equal("flash.decode", backend.PlanAttention(in refused).RowId);
+
+        // A key buffer longer than the keys in use cannot go to cuDNN as one tensor: it keeps the F32 kernel.
+        using Tensor longer = new(new TensorShape(1, kvHeads, rows + 8, dim), DType.F32);
+        using Tensor longerV = new(longer.Shape, DType.F32);
+        AttentionCall padded = BidirectionalCall(output, q, longer, longerV, rows, AttentionNumerics.F16Saturating);
+        Assert.Equal("flash.decode", backend.PlanAttention(in padded).RowId);
+
+        using AttentionEvidenceSession evidence = AttentionEvidence.Begin(64);
+        AttentionCall granted = BidirectionalCall(output, q, k, v, rows, AttentionNumerics.F16Saturating);
+        backend.Attention(in granted);
+        backend.Sync();
+        AttentionEvidenceEvent[] events = evidence.Snapshot();
+
+        Assert.Equal("cudnn.bidirectional", Ran(events));
+        AssertStatedPreparationRan(backend, in granted, events);
+        Assert.Equal((q.ElementCount + k.ElementCount + v.ElementCount) * sizeof(ushort) + Bytes(output),
+            events.Where(e => e.Kind == AttentionEvidenceKind.Cast).Sum(e => e.Bytes));
+
+        // The grant does not widen the route: a causal call is F.2's, a windowed one the scalar kernel's.
+        AttentionCall causal = AttentionCall.FromFlashAttention(output, q, k, v, rows, causal: true, qOffset: 0, scale: 0.125f, softcap: 0f,
+            sink: null, slidingWindow: 0, alibiSlopes: null) with { Numerics = AttentionNumerics.F16Saturating };
+        Assert.Equal("cudnn.causal", backend.PlanAttention(in causal).RowId);
+        AttentionCall windowed = AttentionCall.FromFlashAttention(output, q, k, v, rows, causal: false, qOffset: 0, scale: 0.125f, softcap: 0f,
+            sink: null, slidingWindow: 8, alibiSlopes: null) with { Numerics = AttentionNumerics.F16Saturating };
+        Assert.Equal("flash.decode", backend.PlanAttention(in windowed).RowId);
+
+        // HighPrecisionGemm (ExactGemmScope) is exact F32 attention: the grant is not honoured under it.
+        using (new ExactGemmScope(backend))
+            Assert.Equal("flash.decode", backend.PlanAttention(in granted).RowId);
+    }
+
+    [CudaFact]
+    public void CudaUnmaskedPrefillOnCudnnStaysWithinF16RoundingOfTheF32Kernel()
+    {
+        const int heads = 8, kvHeads = 2, rows = 700, dim = 128;
+        using IDisposable policy = Policy(cudnn: true).Push();
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Tensor q = new(new TensorShape(1, heads, rows, dim), DType.F32);
+        using Tensor k = new(new TensorShape(1, kvHeads, rows, dim), DType.F32);
+        using Tensor v = new(k.Shape, DType.F32);
+        Random random = new(1234);
+        foreach (Tensor t in new[] { q, k, v })
+        {
+            Span<float> data = t.AsSpan<float>();
+            for (int i = 0; i < data.Length; i++) data[i] = (float)(random.NextDouble() * 2.0 - 1.0) * 1.5f;
+        }
+        using Tensor exactOut = new(q.Shape, DType.F32);
+        using Tensor grantedOut = new(q.Shape, DType.F32);
+        float scale = 1f / MathF.Sqrt(dim);
+        AttentionCall exact = AttentionCall.FromFlashAttention(exactOut, q, k, v, rows, causal: false, qOffset: 0, scale: scale, softcap: 0f,
+            sink: null, slidingWindow: 0, alibiSlopes: null);
+        AttentionCall granted = AttentionCall.FromFlashAttention(grantedOut, q, k, v, rows, causal: false, qOffset: 0, scale: scale, softcap: 0f,
+            sink: null, slidingWindow: 0, alibiSlopes: null) with { Numerics = AttentionNumerics.F16Saturating };
+        Assert.Equal("flash.decode", backend.PlanAttention(in exact).RowId);
+        Assert.Equal("cudnn.bidirectional", backend.PlanAttention(in granted).RowId);
+        backend.Attention(in exact);
+        backend.Attention(in granted);
+        backend.Sync();
+
+        ReadOnlySpan<float> a = exactOut.AsReadOnlySpan<float>(), b = grantedOut.AsReadOnlySpan<float>();
+        double sumSquares = 0, sumDiff = 0, worst = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            double d = Math.Abs(a[i] - b[i]);
+            sumSquares += (double)a[i] * a[i];
+            sumDiff += d * d;
+            worst = Math.Max(worst, d);
+        }
+        double relative = Math.Sqrt(sumDiff / sumSquares);
+        Assert.True(relative < 2e-3, $"relative RMS {relative:E2} between the F32 kernel and the F16 cuDNN row (worst {worst:E2}).");
+    }
+
     [VulkanFact]
     public void VulkanHostReferenceRowRecordsTheTensorsThatCrossToTheHost()
     {

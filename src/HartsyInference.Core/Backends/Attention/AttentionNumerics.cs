@@ -72,6 +72,10 @@ public readonly record struct AttentionNumerics
     /// range, so this is a precision permission, not a range one.</summary>
     public static AttentionNumerics Bf16Storage => new() { QueryKey = AttentionFormats.Bf16, ProbValue = AttentionFormats.Bf16 };
 
+    /// <summary>Q, K, P and V may be stored and multiplied in F16, with values past its range clipped to it; scores, softmax and
+    /// accumulation stay F32. A model whose Q, K and V have been measured to stay inside F16's range grants it.</summary>
+    public static AttentionNumerics F16Saturating => new() { QueryKey = AttentionFormats.F16, ProbValue = AttentionFormats.F16, Saturation = true };
+
     /// <summary>The permissions a legacy entry point's <c>allowF16</c> carried.</summary>
     public static AttentionNumerics FromLegacy(bool allowF16) => new() { LegacyAssertedBounded = allowF16 };
 

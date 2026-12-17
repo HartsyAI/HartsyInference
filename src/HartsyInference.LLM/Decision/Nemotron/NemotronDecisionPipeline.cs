@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Ssm;
@@ -115,6 +116,23 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
                 throw new NotSupportedException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the position where Ministral 3 starts scaling its queries (llama_4_scaling_beta), which this runtime does not apply yet.");
             reads[i] = ids;
         }
+        // A read is scored in one pass and keeps no K/V (NoKvCache). Say now, from the device's free memory, how long a read can be, and not after minutes of work.
+        if (reads.Length > 0)
+        {
+            // A read that could never fit this card, even empty, is the request's fault: refuse it before anything is uploaded.
+            int longest = reads.Max(static r => r.Length);
+            PrefillMemory.RequireEverFits(backend, _config.Trunk, longest, retainsKv: false, "Nemotron Decision", _trunk.EnumerateWeights());
+            // Upload the weights first (idempotent: what is on the device is skipped): the first forward would do it anyway, and the free memory read after it is the room the read really has.
+            // A card too small for the weights refuses here, naming the allocation, instead of deep inside the read. Weights a backend still leaves off the device (a lazy preload)
+            // come out of the room the read has.
+            backend.PreloadWeights(_trunk.EnumerateWeights());
+            long pending = PrefillMemory.NotResidentBytes(backend, _trunk.EnumerateWeights());
+            if (pending > 0)
+            {
+                Logs.Info($"[Nemotron Decision] {pending >> 20} MiB of weights are not on the device yet ({backend.GetDeviceMemoryUsage().Describe()}); the first read uploads them.");
+            }
+            PrefillMemory.Require(backend, _config.Trunk, longest, retainsKv: false, "Nemotron Decision", pending);
+        }
         string? model = request.TryGetProperty("model", out JsonElement m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
         return DecisionResponse.Write(model, writer =>
         {
@@ -151,7 +169,8 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             if ((uint)ids[s] >= (uint)_config.Trunk.VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[s]} is outside the vocabulary.");
             Qwen35Model.CopyEmbeddingRow(_embedding, ids[s], hidden, (float*)embeds.DataPointer + (long)s * hidden);
         }
-        using KvCache cache = new(_config.Trunk.NumLayers, 1, _config.Trunk.NumKvHeads, _config.Trunk.HeadDim);
+        // One read that is never continued: no K/V is kept per layer (4.5 GB at 16,384 tokens).
+        using NoKvCache cache = new(_config.Trunk.NumLayers);
         using Tensor states = _trunk.ForwardEmbeds(backend, embeds, ids.Length, 0, cache, applyFinalNorm: true, cancel: cancel);
         ReadOnlySpan<float> last = states.AsReadOnlySpan<float>().Slice((ids.Length - 1) * hidden, hidden);
         int[] codes = _prompt.Labels(q.Type);

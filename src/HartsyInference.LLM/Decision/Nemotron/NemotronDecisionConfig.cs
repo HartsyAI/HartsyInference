@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Attention;
 using System.Text.Json;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Rope;
@@ -99,6 +100,7 @@ public sealed record NemotronDecisionConfig
             TieWordEmbeddings = c.Bool("tie_word_embeddings", false),
             QkNorm = false,
             Bidirectional = true,
+            AttentionNumerics = AttentionNumerics.F16Saturating,
             RopeScaling = new RopeScaling
             {
                 Type = RopeScalingType.Yarn, Factor = factor, OriginalContextLength = original,
