@@ -15,7 +15,7 @@ namespace HartsyInference.Audio.Models.Codecs.SpectroStream;
 /// channel group with shared weights, an output convolution to (real, imaginary) per audio channel, the decoder
 /// lookahead, and an inverse STFT with DC kept and Nyquist zero. Output is interleaved, a token frame at a time.</summary>
 /// <remarks>Weights are the Flax checkpoint's (<c>params/decoder/...</c>, HWIO kernels) converted once to F32 at load.
-/// Decoding a stream in any split of its frames gives the same bits on a given backend.</remarks>
+/// On the CPU backend, decoding a stream in any split of its frames gives the same bits.</remarks>
 public sealed class SpectroStreamDecoder : IDisposable
 {
     /// <summary>Key prefix of the decoder in <c>resources/spectrostream/decoder.safetensors</c>.</summary>

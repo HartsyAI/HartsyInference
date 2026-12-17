@@ -6,8 +6,8 @@ namespace HartsyInference.Audio.Layers;
 
 /// <summary>Moves on frame-major sequences: F32 <c>[frames · lanes, channels, 1, width]</c>, one NCHW image row per time
 /// step, lane-minor. Lanes are independent streams sharing weights (channel groups run as a batch); width is the
-/// non-time axis, such as frequency bins. Each time step is a batch item, so every backend op computes a step the
-/// same way whatever the chunk length, and a stream decoded in pieces is bit-identical to one decoded whole.</summary>
+/// non-time axis, such as frequency bins. Each time step is a batch item, so the CPU backend computes a step the
+/// same way whatever the chunk length, and a stream decoded in pieces there is bit-identical to one decoded whole.</summary>
 internal static class FrameMajor
 {
     /// <summary>Checks <paramref name="sequence"/> is a frame-major F32 tensor of <paramref name="lanes"/> lanes and

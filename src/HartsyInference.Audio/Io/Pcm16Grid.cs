@@ -13,7 +13,8 @@ public static class Pcm16Grid
         for (int i = 0; i < samples.Length; i++)
         {
             float s = Math.Clamp(gain * samples[i], -1f, 1f);
-            float q = MathF.Round(32767.5f * s - 0.5f, MidpointRounding.ToEven);
+            // Through short, as the export stores it: a rounded -0 reads back as +0.
+            short q = (short)MathF.Round(32767.5f * s - 0.5f, MidpointRounding.ToEven);
             samples[i] = q / 32768f;
         }
     }

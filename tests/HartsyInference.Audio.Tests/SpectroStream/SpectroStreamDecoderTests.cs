@@ -61,6 +61,29 @@ public sealed class SpectroStreamDecoderTests
         AssertStateMatches(SpectroStreamDecoder.DescribeState(SpectroStreamConfig.MagentaRt3), upstream);
     }
 
+    [Fact]
+    public void CreateStream_AllocatesTheDescribedState()
+    {
+        CpuBackend backend = new();
+        using SpectroStreamDecoder decoder = SpectroStreamDecoder.Load(SpectroStreamFixtures.Tiny, SpectroStreamFixtures.TinyWeights);
+        using SpectroStreamDecoderStream stream = decoder.CreateStream(backend);
+        int history = 0, tail = 0;
+
+        foreach ((string name, int[] shape) in SpectroStreamDecoder.DescribeState(SpectroStreamFixtures.Tiny))
+        {
+            Tensor? buffer = name.EndsWith("history", StringComparison.Ordinal) ? stream.Histories[history++]
+                : name.EndsWith("tail", StringComparison.Ordinal) ? stream.Tails[tail++]
+                : null;
+            if (buffer is null)
+                continue;
+            // Engine layout [frames · lanes, channels, 1, width] against upstream's [lanes, frames, width, channels].
+            Assert.Equal(new TensorShape((long)shape[0] * shape[1], shape[3], 1, shape[2]), buffer.Shape);
+        }
+        Assert.Equal(stream.Histories.Length, history);
+        Assert.Equal(stream.Tails.Length, tail);
+        Assert.Equal(SpectroStreamFixtures.Tiny.TimeStride, stream.LookaheadRemaining);
+    }
+
     /// <summary>Upstream keeps a <c>[lanes, frames]</c> BOOL validity mask after every convolution history, which the engine
     /// needs no copy of: a semicausal step mask is the current frame's, so only the lookahead ever masks, and that is
     /// the countdown. Everything else must line up entry for entry, upstream's <c>[lanes, frames, width, channels]</c>.</summary>
@@ -96,8 +119,8 @@ public sealed class SpectroStreamDecoderTests
         Assert.Equal(32767f / 32768f, samples[0]);
         Assert.Equal(-1f, samples[1]);
         // round_half_even(-0.5) is -0: the grid has no offset at silence.
-        Assert.Equal(0f, samples[2]);
-        Assert.Equal(0f, samples[3]);
+        Assert.Equal(0, BitConverter.SingleToInt32Bits(samples[2]));
+        Assert.Equal(0, BitConverter.SingleToInt32Bits(samples[3]));
         Assert.Equal(MathF.Round(32767.5f * 0.125f - 0.5f, MidpointRounding.ToEven) / 32768f, samples[4]);
     }
 

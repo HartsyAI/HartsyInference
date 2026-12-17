@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text.Json;
+using HartsyInference.Audio.Io;
 using HartsyInference.Audio.Models.Codecs.SpectroStream;
 using HartsyInference.Audio.Tests.SpectroStream;
 using HartsyInference.Core.Backends.Cpu;
@@ -45,11 +47,18 @@ public sealed class SpectroStreamDecoderParityTests
         foreach (string name in new[] { "silent", "random" })
         {
             SpectroStreamFixtures.Case reference = SpectroStreamFixtures.Load("spectrostream_real_reference.safetensors", name);
+            int frames = reference.Codes.Length / reference.Levels;
+            Stopwatch clock = Stopwatch.StartNew();
             float[] wave = SpectroStreamFixtures.Decode(backend, decoder, reference.Codes, reference.Levels, 1, raw: true);
-            float[] pcm = SpectroStreamFixtures.Decode(backend, decoder, reference.Codes, reference.Levels, 3, raw: false);
+            _output.WriteLine($"{name}: {clock.Elapsed.TotalSeconds / frames:F2} s per token frame, one frame per call");
+            float[] chunked = SpectroStreamFixtures.Decode(backend, decoder, reference.Codes, reference.Levels, 3, raw: true);
+            float[] pcm = (float[])wave.Clone();
+            Pcm16Grid.Apply(pcm, SpectroStreamConfig.MagentaRt3.OutputPcm16Gain!.Value);
 
+            Assert.True(wave.AsSpan().SequenceEqual(chunked), $"{name}: chunks of 3 differ from single frames.");
             Assert.True(SpectroStreamFixtures.MaxAbs(wave, reference.Wave, $"{name} wave", _output) < WaveTolerance);
             Assert.True(SpectroStreamFixtures.MaxAbs(pcm, reference.Pcm, $"{name} pcm", _output) <= PcmTolerance);
+            _output.WriteLine($"{name}: pcm samples that differ: {pcm.Zip(reference.Pcm).Count(p => p.First != p.Second)}");
         }
     }
 

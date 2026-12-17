@@ -9,8 +9,8 @@ Two modes, both run through magenta_rt.jax.spectrostream with sequence-layers:
         tokens, 12 RVQ levels as Magenta RT 3 decodes them.
 
 Every output is decoded twice: `step` one token frame at a time, as the streaming system runs it, and `layer` over the
-whole sequence. The step output is what the engine reproduces; `layer` is kept to show the two agree after the
-lookahead delay. `pcm` is the step output through upstream's own _float_samples_to_int16 (gain 0.5), divided by
+whole sequence. The step output is what the engine reproduces; `layer` shows the two agree after the lookahead
+delay (stored for the tiny codec, reported for the real one). `pcm` is the step output through upstream's own _float_samples_to_int16 (gain 0.5), divided by
 32768 as the system does. Run with --network none, weights mounted read-only.
 """
 import argparse
@@ -131,7 +131,8 @@ def run(module, variables, codes, name, tensors, report):
   wave_layer = decode_layer(module, variables, codes)
   tensors[f'{name}.codes'] = np.asarray(codes[0], np.int32)
   tensors[f'{name}.wave_step'] = wave_step[0].astype(np.float32)
-  tensors[f'{name}.wave_layer'] = wave_layer[0].astype(np.float32)
+  if name == 'tiny':  # The real file stays small: the engine compares the step output only.
+    tensors[f'{name}.wave_layer'] = wave_layer[0].astype(np.float32)
   tensors[f'{name}.pcm'] = to_pcm(wave_step)[0]
   delay = wave_step.shape[1] - wave_layer.shape[1]
   report[name] = {
