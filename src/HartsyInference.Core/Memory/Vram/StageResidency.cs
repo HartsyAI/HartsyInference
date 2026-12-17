@@ -176,11 +176,11 @@ public sealed class StageResidency
     /// <summary>True when device usage is below what the pipeline alone believes it holds resident, meaning an external sweep freed at least that much.</summary>
     public static bool WasSweptExternally(long usedBytes, long residentBytes) => usedBytes < residentBytes;
 
-    /// <summary>Total device bytes <paramref name="weights"/> would occupy, element count times dtype size.</summary>
+    /// <summary>Total device bytes <paramref name="weights"/> would occupy, element count times dtype size, with the factors of any LoRA adjunct they carry.</summary>
     public static long WeightBytes(IEnumerable<Tensor> weights)
     {
         long total = 0;
-        foreach (Tensor w in weights) total += Tensor.ComputeByteSize(w.Shape, w.DType);
+        foreach (Tensor w in LowRankAdjunct.ExpandWeights(weights)) total += Tensor.ComputeByteSize(w.Shape, w.DType);
         return total;
     }
 

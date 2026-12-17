@@ -655,6 +655,7 @@ public static class GenerationDispatch
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
             WavFormat = ParseWavFormat(parameters.Get("wav-format")),
+            Loras = BuildLoraStack(parameters),
         };
     }
 

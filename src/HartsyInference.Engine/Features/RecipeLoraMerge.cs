@@ -27,17 +27,19 @@ public static class RecipeLoraMerge
     /// <summary>Applies <paramref name="context"/>'s LoRA stack to <paramref name="targets"/>, or returns null when the request carries none.</summary>
     /// <param name="logTag">Recipe name for the log lines, e.g. <c>Flux1Recipe</c>.</param>
     /// <param name="gated">LoRAs switched by their own gates, such as a reference adapter. They are applied with the request's LoRAs.</param>
+    /// <param name="int8Policy">What happens to an int8 target: requantized after the merge (the default), or kept as it is with the delta carried beside it.</param>
     public static MergedLoraStack? Apply(RecipeContext context, LoraMergeTargets targets, string logTag,
-        IReadOnlyList<GatedLora>? gated = null)
+        IReadOnlyList<GatedLora>? gated = null, LoraInt8Policy int8Policy = LoraInt8Policy.MergeAndRequantize)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(targets);
-        return Apply(LoraResolver.Resolve(context.Loras), context.Backend, targets, logTag, gated);
+        return Apply(LoraResolver.Resolve(context.Loras), context.Backend, targets, logTag, gated, int8Policy);
     }
 
     /// <summary>Same as <see cref="Apply(RecipeContext, LoraMergeTargets, string, IReadOnlyList{GatedLora}?)"/> for a recipe that resolved (and possibly filtered) the specs itself — MiniMax-H3 splits acceleration adapters out during planning.</summary>
     public static MergedLoraStack? Apply(IReadOnlyList<LoraResolver.LoraSpec>? loras, IBackend backend,
-        LoraMergeTargets targets, string logTag, IReadOnlyList<GatedLora>? gated = null)
+        LoraMergeTargets targets, string logTag, IReadOnlyList<GatedLora>? gated = null,
+        LoraInt8Policy int8Policy = LoraInt8Policy.MergeAndRequantize)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(targets);
@@ -46,7 +48,7 @@ public static class RecipeLoraMerge
         {
             return null;
         }
-        MergedLoraStack stack = new MergedLoraStack { PartialPolicy = PartialPolicyFromKnob() };
+        MergedLoraStack stack = new MergedLoraStack { PartialPolicy = PartialPolicyFromKnob(), Int8Policy = int8Policy };
         try
         {
             foreach (LoraResolver.LoraSpec spec in loras ?? [])
@@ -68,6 +70,10 @@ public static class RecipeLoraMerge
                 clipGWeights: targets.ClipG,
                 textEncoder2Weights: targets.TextEncoder2,
                 transformerNativeNames: targets.TransformerNativeNames);
+            foreach (IDictionary<string, Tensor> more in targets.MoreTransformers ?? [])
+            {
+                merged += stack.ApplyTo(more, ModelAssets.Lora.LoraTarget.Transformer, backend, targets.TransformerNativeNames);
+            }
             // A LoRA whose only matches are at zero strength did match: zero means no effect, so it is not refused for that.
             if (merged == 0 && stack.Report.ZeroStrengthMatched == 0)
             {

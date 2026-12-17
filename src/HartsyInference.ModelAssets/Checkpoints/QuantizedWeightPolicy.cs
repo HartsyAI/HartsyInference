@@ -84,6 +84,8 @@ public static class QuantizedWeightPolicy
                 if (matrix && supportsResidentQuant(weight))
                     continue;
                 Tensor wide = Widen(weight, key, wideDType);
+                // The adjunct is indexed by the rows and columns the widened copy keeps, and a GEMM on it must still add the LoRA.
+                wide.LowRankAdjunct = weight.LowRankAdjunct;
                 created.Add(wide);
                 weights[key] = wide;
                 (widenedKeys ??= new List<string>()).Add(key);
