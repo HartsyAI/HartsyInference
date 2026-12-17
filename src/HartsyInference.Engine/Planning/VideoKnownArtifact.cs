@@ -45,6 +45,20 @@ internal sealed record VideoKnownArtifact
     /// <summary>Reason an artifact may not execute, for <see cref="VideoProfileArtifactRole.Rejected"/> entries.</summary>
     public string? RejectionReason { get; init; }
 
+    /// <summary>Plan issue code a <see cref="VideoProfileArtifactRole.Rejected"/> entry raises: a layout the engine cannot
+    /// read, or a build that loads correctly but is known not to produce usable output.</summary>
+    public string RejectionCode { get; init; } = VideoRejectionCodes.IncompatibleLayout;
+
     /// <summary>Artifact provenance page.</summary>
     public string? ProvenanceUrl { get; init; }
+}
+
+/// <summary>Plan issue codes for rejected video artifacts.</summary>
+internal static class VideoRejectionCodes
+{
+    /// <summary>The stored layout does not match any contract the engine reads.</summary>
+    public const string IncompatibleLayout = "video.checkpoint.incompatible_layout";
+
+    /// <summary>The build loads and decodes correctly but is known to generate unusable output.</summary>
+    public const string UnusableBuild = "video.checkpoint.unusable_build";
 }

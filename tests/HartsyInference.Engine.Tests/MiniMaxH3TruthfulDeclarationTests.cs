@@ -95,6 +95,49 @@ public sealed class MiniMaxH3TruthfulDeclarationTests
         }
     }
 
+    /// <summary>The unsloth FL2VA Q2_K build loads and decodes as gguf-py does but renders a lattice, so its exact bytes plan as a
+    /// rejected build with an error naming why, not as an unverified base build.</summary>
+    [Fact]
+    public async Task TheQ2KBuildPlansAsAnUnusableBuildError()
+    {
+        const string q2kSha256 = "696866a3c98ea0bb7e96b8a273aafb7c588ca8e6fb669303956eb270cedb68aa";
+        string folder = Path.Combine(Path.GetTempPath(), "h3-q2k-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string file = Path.Combine(folder, "minimax_h3_fl2va_pruned-Q2_K.safetensors");
+        try
+        {
+            SafeTensorsStreamWriter.Write(file, [new SafeTensorsStreamWriter.Entry("x", DType.F32, new TensorShape(4),
+                () => (new Tensor(new TensorShape(4), DType.F32), true))]);
+            // The real file is 6.7 GB; seed the hash cache with its published sha256 for this stand-in's exact file state.
+            await VideoCheckpointHashCache.RecordVerifiedSha256Async(file, q2kSha256);
+            MiniMaxH3Recipe recipe = new MiniMaxH3Recipe();
+            ModelSpec spec = new ModelSpec { Requested = "minimax-h3", Modality = Modality.Video, LocalPath = file };
+            VideoPlan plan = await VideoProfileResolver.ResolveAsync(spec, new VideoRequest { Prompt = "a fox" },
+                VideoRecipeDeclaration.For(recipe, "minimax-h3", null, recipe.Supports), default);
+
+            VideoPlanIssue issue = Assert.Single(plan.Issues, static i => i.Code == VideoRejectionCodes.UnusableBuild);
+            Assert.Equal(VideoPlanIssueSeverity.Error, issue.Severity);
+            Assert.Contains("Q4_K", issue.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(plan.Issues, static i => i.Code == VideoRejectionCodes.IncompatibleLayout);
+            Assert.True(VideoProfileManifest.TryGetById("minimax-h3-fl2va-base-q2-k-gguf", out VideoKnownArtifact? known));
+            Assert.Equal(VideoProfileArtifactRole.Rejected, known!.Role);
+        }
+        finally
+        {
+            VideoCheckpointHashCache.RemovePersistent(file);
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>The layout rejections keep their original code.</summary>
+    [Fact]
+    public void InputMajorConvRotStaysAnIncompatibleLayout()
+    {
+        Assert.True(VideoProfileManifest.TryGetByHash("1dfe28c517a937fb9876f0975f224fd6e7ecb8744219f89bb8ba954403e10dc3",
+            out VideoKnownArtifact? known));
+        Assert.Equal(VideoRejectionCodes.IncompatibleLayout, known!.RejectionCode);
+    }
+
     [Fact]
     public async Task PlanWithoutACheckpointCarriesItsErrorNotTheUnverifiedWarning()
     {
