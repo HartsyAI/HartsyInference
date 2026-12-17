@@ -433,21 +433,28 @@ public static class GenerationDispatch
         if (removed is { Count: > 0 })
             artifact.Meta["svg_removed"] = string.Join("; ", removed);
         if (usage is { } u)
-        {
-            artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
-            artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
-            if (u.CachedPromptTokens > 0) artifact.Meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
-            if (u.PrefillMilliseconds > 0)
-            {
-                // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
-                artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
-                artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
-            }
-            if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
-        }
+            AddUsageMeta(artifact.Meta, u);
         if (!artifact.Meta.ContainsKey("decode_tok_s") && pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
             artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
         return artifact;
+    }
+
+    /// <summary>The lines a text run prints after its answer for <paramref name="u"/>: token counts, rates, and a reply cut inside a tool
+    /// call.</summary>
+    internal static void AddUsageMeta(Dictionary<string, string> meta, TextUsage u)
+    {
+        meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
+        meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+        if (u.CachedPromptTokens > 0) meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
+        if (u.PrefillMilliseconds > 0)
+        {
+            // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
+            meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
+            meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        }
+        if (u.DecodeMilliseconds > 0) meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        // The reply ended inside a tool call: its text is the end of the answer printed above, not a call.
+        if (u.ToolCallTruncated) meta["tool_call_truncated"] = "true";
     }
 
     /// <summary>Text-to-speech through <see cref="ISpeechService"/>; cloning models read an optional <c>reference</c> path.</summary>
@@ -648,6 +655,7 @@ public static class GenerationDispatch
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
             WavFormat = ParseWavFormat(parameters.Get("wav-format")),
+            Loras = BuildLoraStack(parameters),
         };
     }
 
@@ -670,6 +678,7 @@ public static class GenerationDispatch
             Language = parameters.Get("language") is { Length: > 0 } language ? language : "en",
             Translate = parameters.GetBool("translate", false),
             WordTimestamps = parameters.GetBool("timestamps", false),
+            AlignText = await KnownTextAsync(parameters.Get("align-text"), cancel).ConfigureAwait(false),
         };
         TranscriptResult result = await engine.Transcribe.RunAsync(spec, request, cancel).ConfigureAwait(false);
 
@@ -705,6 +714,22 @@ public static class GenerationDispatch
               .Append(w.End.ToString("F3", CultureInfo.InvariantCulture)).Append("s]  ").Append(word).Append('\n');
         }
         return sb.ToString().TrimEnd('\n');
+    }
+
+    /// <summary>The text of <c>--align-text</c>: the value itself, or the contents of the file when it starts with <c>@</c>; null when not given.</summary>
+    private static async Task<string?> KnownTextAsync(string? value, CancellationToken cancel)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        if (!value.StartsWith('@'))
+        {
+            return value;
+        }
+        string path = value[1..];
+        return File.Exists(path) ? await File.ReadAllTextAsync(path, cancel).ConfigureAwait(false)
+            : throw new FileNotFoundException($"The --align-text file was not found: {path}");
     }
 
     /// <summary>Embed / detect / segment through <see cref="IVisionService"/>; the CLI's "prompt" is the image path.</summary>
@@ -1095,17 +1120,11 @@ public static class GenerationDispatch
         return extra;
     }
 
-    /// <summary>The negative prompt of a video run: the caller's, else a general one. A Duo run reads no prompt, so it gets none unless the
-    /// caller typed one, which the recipe then refuses by name.</summary>
-    internal static string? VideoNegativePrompt(ParamState parameters)
-    {
-        if (parameters.Get("negative") is { Length: > 0 } negative)
-        {
-            return negative;
-        }
-        bool duo = parameters.GetStringOrNull("duo-run-folder") is not null || parameters.GetIntOrNull("duo-window-frames") is not null;
-        return duo ? null : "blurry, low quality, distorted, watermark";
-    }
+    /// <summary>The negative prompt of a video run: the caller's, or null when none was typed (an empty <c>-n ""</c> included), so
+    /// the recipe applies its family's upstream default. A Duo run reads no prompt, and a typed negative reaches its recipe, which
+    /// refuses it by name.</summary>
+    internal static string? VideoNegativePrompt(ParamState parameters) =>
+        parameters.Get("negative") is { Length: > 0 } negative ? negative : null;
 
     /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
     /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies

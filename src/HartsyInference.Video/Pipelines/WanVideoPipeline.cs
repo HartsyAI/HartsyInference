@@ -223,8 +223,7 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
         seed = request.Seed ?? SeedGenerator.RandomSeed();
         int width = request.Width, height = request.Height;
         int sp = _config.VaeSpatialCompression, tp = _config.VaeTemporalCompression;
-        if (width % sp != 0 || height % sp != 0)
-            throw new ArgumentException($"Width/height must be divisible by {sp} for Wan-Video.");
+        RequireWholePatches(width, height, _config, "Wan-Video");
         if (numFrames < 1 || (numFrames - 1) % tp != 0)
             throw new ArgumentException($"num_frames must satisfy (num_frames-1) % {tp} == 0; got {numFrames}.");
 
@@ -655,8 +654,7 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
         if (_config.HasImageConditioning && imageEmbeds is null)
             throw new ArgumentException("This variant has CLIP image conditioning — imageEmbeds is required.", nameof(imageEmbeds));
         int width = request.Width, height = request.Height;
-        if (width % sp != 0 || height % sp != 0)
-            throw new ArgumentException($"Width/height must be divisible by {sp} for Wan-Video.");
+        RequireWholePatches(width, height, _config, "Wan-Video");
         if (numFrames < 1 || (numFrames - 1) % tp != 0)
             throw new ArgumentException($"num_frames must satisfy (num_frames-1) % {tp} == 0; got {numFrames}.");
 
@@ -802,8 +800,7 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
 
         int sp = _config.VaeSpatialCompression, tp = _config.VaeTemporalCompression;
         int pixT = (int)rgbClip.Shape[2], pixH = (int)rgbClip.Shape[3], pixW = (int)rgbClip.Shape[4];
-        if (pixH % sp != 0 || pixW % sp != 0)
-            throw new ArgumentException($"clip H/W must be divisible by {sp}.");
+        RequireWholePatches(pixW, pixH, _config, "Wan-Video");
         if ((pixT - 1) % tp != 0)
             throw new ArgumentException($"clip frame count must satisfy (T-1) % {tp} == 0; got {pixT}.");
         strength = Math.Clamp(strength, 0f, 1f);
@@ -1028,6 +1025,14 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
         // numerics.wanF16 and numerics.ditF16 hold for a whole generation, the CFG worker included, so every forward agrees with this.
         DType act = transformer.BranchActivation(backend, eligible);
         return cfgParallel is { } second && transformer.BranchActivation(second, eligible) != act ? DType.F32 : act;
+    }
+
+    /// <summary>Refuses a pixel size whose latent is not a whole number of patches. The recipes round to such a size before they get here.</summary>
+    internal static void RequireWholePatches(int width, int height, WanVideoConfig config, string family)
+    {
+        int multipleW = config.VaeSpatialCompression * config.PatchSize.W, multipleH = config.VaeSpatialCompression * config.PatchSize.H;
+        if (width < multipleW || height < multipleH || width % multipleW != 0 || height % multipleH != 0)
+            throw new ArgumentException($"{family} needs a width that is a multiple of {multipleW} and a height that is a multiple of {multipleH}; got {width}x{height}.");
     }
 
     /// <summary>Bytes the denoise phase needs beside the weights, so the resident/streamed decision and the block window budget against the same number.</summary>

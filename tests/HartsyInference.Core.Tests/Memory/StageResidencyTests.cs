@@ -264,6 +264,21 @@ public sealed class StageResidencyTests : IDisposable
         Assert.Equal(StagePlacement.Sequential, residency.Plan(_recorder.Backend, StageResidencyRequest.Auto, 100));
     }
 
+    /// <summary>A stage that failed at its smallest plan gets more room in the next run only when this one was resident, so only then is a repeat worth it.</summary>
+    [Theory]
+    [InlineData(StagePlacement.Resident, false)]
+    [InlineData(StagePlacement.Sequential, true)]
+    [InlineData(StagePlacement.Unmanaged, true)]
+    public void AFailedResidentRunSaysThatARepeatCanHelp(StagePlacement placement, bool cannotHelp)
+    {
+        StageResidency residency = Residency(preloadResident: false);
+        OutOfVramException final = new("the smallest part was refused") { RetryCannotHelp = true };
+
+        residency.Fail(_recorder.Backend, placement, new AggregateException(new InvalidOperationException("x", final)));
+
+        Assert.Equal(cannotHelp, final.RetryCannotHelp);
+    }
+
     [Fact]
     public void AFailureFreesEveryStageAndZeroesTheCount()
     {

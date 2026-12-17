@@ -67,11 +67,12 @@ public sealed class WanS2VRecipePipeline : IVideoRecipePipeline
         AudioBuffer drivingSpeech = AudioClipCodec.DecodeNative(speech);
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
-        (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
+        (int width, int height) = VideoRecipeUtils.ResolveResolution(settings,
+            VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
 
         (Tensor promptEmbeds, Tensor negEmbeds) = VideoRecipeUtils.EncodeWeightedWanPrompts(
             _backend, _umt5, _tokenizer, _config.TextDim, prompt, negative);
@@ -160,4 +161,10 @@ public sealed class WanS2VRecipePipeline : IVideoRecipePipeline
         // Last: the stack owns the merged weight tensors the transformer was serving.
         _loraStack?.Dispose();
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="WanVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 }

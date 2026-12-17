@@ -71,7 +71,6 @@ public sealed class MusicRequestChecksTests
     [InlineData("yue2", nameof(MusicRequest.ReferenceVocal))]
     [InlineData("yue2", nameof(MusicRequest.ReferenceInstrumental))]
     [InlineData("stableaudio", nameof(MusicRequest.Video))]
-    [InlineData("yue2", nameof(MusicRequest.Loras))]
     [InlineData("acestep", nameof(MusicRequest.Loras))]
     public void AnInputTheFamilyCannotHonourIsRefusedByNameWithTheModel(string family, string input)
     {
@@ -124,6 +123,7 @@ public sealed class MusicRequestChecksTests
         MusicRequest loras = new() { Prompt = "a song", Loras = new LoraStack { Entries = [new LoraEntry { Model = "x", Weight = 1 }] } };
 
         Assert.Empty(MusicRequestValidator.CheckInputs("minimaxmusic3", Recipe("minimaxmusic3").Constraints, loras));
+        Assert.Empty(MusicRequestValidator.CheckInputs("yue2", Recipe("yue2").Constraints, loras));
         Assert.Empty(MusicRequestValidator.CheckInputs("acestep", Recipe("acestep").Constraints, new MusicRequest { Prompt = "a", Cover = Clip }));
     }
 

@@ -59,7 +59,7 @@ public sealed class LtxVideoRecipePipeline : IVideoRecipePipeline
     {
         cancel.ThrowIfCancellationRequested();
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
         int numFrames = settings.Frames;
@@ -188,4 +188,10 @@ public sealed class LtxVideoRecipePipeline : IVideoRecipePipeline
             return CfgHelper.SliceBatchElementPrefix(full, 0, fullLen, realLen, _config.CaptionChannels);
         }
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="LtxVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, LtxVideoRecipe.DefaultNegativePrompt);
 }

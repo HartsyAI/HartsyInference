@@ -98,7 +98,9 @@ public partial interface IBackend
     void ConvTranspose1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int stride, int padLeft, int padRight, int dilation, int groups);
 
-    /// <summary>2D transposed convolution (YOLO seg's Proto mask upsample); weight is <c>[C_in,C_out,kH,kW]</c> — input channels first.</summary>
+    /// <summary>2D transposed convolution (YOLO seg's Proto mask upsample); weight is <c>[C_in,C_out,kH,kW]</c> — input channels first.
+    /// The output extent is the output tensor's: <paramref name="padH"/>/<paramref name="padW"/> crop the start, and a smaller output
+    /// crops the end, so asymmetric ('same', causal) crops need no extra copy.</summary>
     unsafe void ConvTranspose2d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int strideH, int strideW, int padH, int padW)
     {

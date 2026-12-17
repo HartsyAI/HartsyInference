@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -9,39 +10,29 @@ namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 /// reuses them verbatim instead of duplicating.</summary>
 public static unsafe class WanDitOps
 {
-    /// <summary>Non-overlapping Conv3d patchify as a linear: latent <c>[1, inC, T, H, W]</c> → tokens <c>[S, dim]</c>
-    /// with patch-vector order <c>(ic, kt, kh, kw)</c> matching the Conv3d weight layout.</summary>
+    /// <summary>Non-overlapping Conv3d patchify as a linear: an F32 latent <c>[1, inC, T, H, W]</c>, whose sizes are multiples of the patch, →
+    /// tokens <c>[S, dim]</c> with patch-vector order <c>(ic, kt, kh, kw)</c> matching the Conv3d weight layout. The pixels move on the
+    /// backend, so a latent that lives on the device is not read back.</summary>
     public static Tensor Patchify(IBackend backend, Tensor latent, int inC, int innerDim,
         (int T, int H, int W) patch, Tensor patchW2d, Tensor? patchB)
     {
         (int pt, int ph, int pw) = patch;
-        int t = (int)latent.Shape[2], hh = (int)latent.Shape[3], ww = (int)latent.Shape[4];
-        int gt = t / pt, gh = hh / ph, gw = ww / pw;
+        int gt = (int)latent.Shape[2] / pt, gh = (int)latent.Shape[3] / ph, gw = (int)latent.Shape[4] / pw;
         int s = gt * gh * gw;
-        int patchVec = inC * pt * ph * pw;
-        Tensor patches = new Tensor(new TensorShape(s, patchVec), DType.F32);
-        float* lp = (float*)latent.DataPointer;
-        float* pp = (float*)patches.DataPointer;
-        for (int ti = 0; ti < gt; ti++)
-            for (int ho = 0; ho < gh; ho++)
-                for (int wo = 0; wo < gw; wo++)
-                {
-                    long token = ((long)ti * gh + ho) * gw + wo;
-                    long pBase = token * patchVec;
-                    int d = 0;
-                    for (int ic = 0; ic < inC; ic++)
-                        for (int kt = 0; kt < pt; kt++)
-                            for (int kh = 0; kh < ph; kh++)
-                                for (int kw = 0; kw < pw; kw++)
-                                {
-                                    long src = (((long)ic * t + (ti * pt + kt)) * hh + (ho * ph + kh)) * ww + (wo * pw + kw);
-                                    pp[pBase + d++] = lp[src];
-                                }
-                }
+        using Tensor patches = new Tensor(new TensorShape(s, inC * pt * ph * pw), DType.F32);
+        PixelShuffles.SpaceToDepth(backend, patches, latent,
+            new ShuffleSpec(ShuffleLayout.Tokens, ShuffleLayout.ChannelsFirst, 1, gt, gh, gw, inC, pt, ph, pw, ChannelOrder.CTHW));
         Tensor outT = new Tensor(new TensorShape(s, innerDim), DType.F32);
-        backend.Linear(outT, patches, patchW2d, patchB);
-        patches.Dispose();
-        return outT;
+        try
+        {
+            backend.Linear(outT, patches, patchW2d, patchB);
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Inverse of the patchify projection layout: rows <c>[S, oc·pt·ph·pw]</c> → latent <c>[1, oc, T, H, W]</c>.</summary>

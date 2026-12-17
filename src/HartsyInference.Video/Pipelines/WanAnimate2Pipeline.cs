@@ -184,8 +184,7 @@ public sealed unsafe class WanAnimate2Pipeline : DiffusionPipelineBase
         int pixT = (int)drivingRgbClip.Shape[2], pixH = (int)drivingRgbClip.Shape[3], pixW = (int)drivingRgbClip.Shape[4];
         if (referenceRgb.Shape[3] != pixH || referenceRgb.Shape[4] != pixW)
             throw new ArgumentException($"referenceRgb must be {pixW}x{pixH} to share the driving stream's token grid.", nameof(referenceRgb));
-        if (pixH % sp != 0 || pixW % sp != 0)
-            throw new ArgumentException($"driving H/W must be divisible by {sp}.", nameof(drivingRgbClip));
+        WanVideoPipeline.RequireWholePatches(pixW, pixH, _config, "Wan-Animate-2");
         if ((pixT - 1) % tp != 0)
             throw new ArgumentException($"driving frame count must satisfy (T-1) % {tp} == 0; got {pixT}.", nameof(drivingRgbClip));
         if (carriedRgbFrame is not null && (carriedRgbFrame.Shape.Rank != 5 || carriedRgbFrame.Shape[2] != 1

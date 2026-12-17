@@ -1,0 +1,272 @@
+{
+ "source": "models/mrt3_base/mrt3_base_state.safetensors of google/magenta-realtime-3 @ d432ee58, header only",
+ "note": "The SpectroStream decoder's slice of the generation state, in upstream order.",
+ "entries": [
+  {
+   "key": "state_187",
+   "dtype": "F32",
+   "shape": [
+    1,
+    2,
+    5,
+    512
+   ]
+  },
+  {
+   "key": "state_188",
+   "dtype": "BOOL",
+   "shape": [
+    1,
+    2
+   ]
+  },
+  {
+   "key": "state_189",
+   "dtype": "F32",
+   "shape": [
+    1,
+    2,
+    5,
+    512
+   ]
+  },
+  {
+   "key": "state_190",
+   "dtype": "BOOL",
+   "shape": [
+    1,
+    2
+   ]
+  },
+  {
+   "key": "state_191",
+   "dtype": "F32",
+   "shape": [
+    1,
+    2,
+    5,
+    1024
+   ]
+  },
+  {
+   "key": "state_192",
+   "dtype": "F32",
+   "shape": [
+    1,
+    2,
+    5,
+    1024
+   ]
+  },
+  {
+   "key": "state_193",
+   "dtype": "BOOL",
+   "shape": [
+    1,
+    2
+   ]
+  },
+  {
+   "key": "state_194",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    10,
+    256
+   ]
+  },
+  {
+   "key": "state_195",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    10,
+    256
+   ]
+  },
+  {
+   "key": "state_196",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    2
+   ]
+  },
+  {
+   "key": "state_197",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    20,
+    256
+   ]
+  },
+  {
+   "key": "state_198",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    20,
+    256
+   ]
+  },
+  {
+   "key": "state_199",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    2
+   ]
+  },
+  {
+   "key": "state_200",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    40,
+    256
+   ]
+  },
+  {
+   "key": "state_201",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    40,
+    256
+   ]
+  },
+  {
+   "key": "state_202",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    2
+   ]
+  },
+  {
+   "key": "state_203",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    120,
+    128
+   ]
+  },
+  {
+   "key": "state_204",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    120,
+    128
+   ]
+  },
+  {
+   "key": "state_205",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    2
+   ]
+  },
+  {
+   "key": "state_206",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    240,
+    128
+   ]
+  },
+  {
+   "key": "state_207",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    240,
+    128
+   ]
+  },
+  {
+   "key": "state_208",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    2
+   ]
+  },
+  {
+   "key": "state_209",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    480,
+    64
+   ]
+  },
+  {
+   "key": "state_210",
+   "dtype": "F32",
+   "shape": [
+    2,
+    2,
+    480,
+    64
+   ]
+  },
+  {
+   "key": "state_211",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    2
+   ]
+  },
+  {
+   "key": "state_212",
+   "dtype": "F32",
+   "shape": [
+    2,
+    6,
+    480,
+    64
+   ]
+  },
+  {
+   "key": "state_213",
+   "dtype": "BOOL",
+   "shape": [
+    2,
+    6
+   ]
+  },
+  {
+   "key": "state_214",
+   "dtype": "I32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "key": "state_215",
+   "dtype": "F32",
+   "shape": [
+    1,
+    480,
+    2
+   ]
+  }
+ ]
+}

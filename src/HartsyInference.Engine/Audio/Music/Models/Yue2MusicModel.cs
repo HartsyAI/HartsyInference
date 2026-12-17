@@ -84,6 +84,16 @@ internal static class Yue2MusicModel
                 + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
         }
         Yue2Weights weights = scope.Add(Yue2CheckpointConverter.Convert(source.Weights));
+        return Build(context, scope, source, weights, Yue2Config.V1, OobleckConfig.Yue2);
+    }
+
+    /// <summary>Merges the request's LoRAs into the converted stacks, prepares them for the backend, builds the model and hands every part to the runner. The scope frees what was built if any step fails.</summary>
+    /// <param name="source">What the weights borrow from; the runner disposes it with the rest.</param>
+    internal static IMusicRunner Build(MusicLoadContext context, LoadScope scope, IDisposable? source, Yue2Weights weights,
+        Yue2Config config, OobleckConfig vaeConfig)
+    {
+        // Before the preparation: a dense weight is patched in place, and an int8 one keeps its bytes and carries the delta, which a widening copy keeps.
+        ModelAssets.Lora.LoraStack? loras = scope.Add(MusicLoras.Merge(context, "YuE2", weights.Ar, weights.Nar));
 
         // Both stacks run on the primary backend — YuE2 reads no ShardStages — so any quant it has no packed-weight
         // kernel for widens here rather than failing inside the first GEMM, minutes into a song.
@@ -92,16 +102,15 @@ internal static class Yue2MusicModel
         QuantizedWeightPolicy.PreparedWeights preparedNar =
             scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights.Nar, context.Backend));
 
-        Yue2Config config = Yue2Config.V1;
         Yue2Tokenizer tokenizer = new Yue2Tokenizer(weights.TokenizerJson);
         Yue2ArLm ar = scope.Add(new Yue2ArLm(config));
         ar.LoadWeights(weights.Ar);
         Yue2AcousticTransformer acoustic = scope.Add(new Yue2AcousticTransformer(config));
         acoustic.LoadWeights(weights.Nar);
-        OobleckVae vae = scope.Add(new OobleckVae(OobleckConfig.Yue2));
+        OobleckVae vae = scope.Add(new OobleckVae(vaeConfig));
         vae.LoadWeights(weights.Vae);
         Yue2Pipeline pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
-        IDisposable held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
+        IDisposable held = new CompositeDisposable(loras, preparedAr, preparedNar, weights, source);
         scope.Commit();
 
         MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
@@ -170,7 +179,7 @@ internal static class Yue2MusicModel
             };
         }
 
-        return new MusicRunner(Yue2Config.V1.SampleRate, Synth, pipeline, held)
+        return new MusicRunner(config.SampleRate, Synth, pipeline, held)
         {
             Planner = Plan,
             Budgeter = Budget,

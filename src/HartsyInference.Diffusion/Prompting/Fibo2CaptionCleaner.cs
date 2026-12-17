@@ -1,3 +1,5 @@
+using HartsyInference.ModelAssets.Json;
+
 namespace HartsyInference.Diffusion.Prompting;
 
 /// <summary>ComfyUI's <c>parse_prompt</c> for Fibo 2.0 (<c>comfy/text_encoders/fibo2.py</c>, commit 87ed5a066d9c): the caption as
