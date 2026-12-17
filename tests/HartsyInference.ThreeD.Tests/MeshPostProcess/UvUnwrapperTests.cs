@@ -144,10 +144,18 @@ public sealed class UvUnwrapperTests
     }
 
     [Fact]
+    public void AChartConeOfNinetyDegrees_IsAccepted_AsTheReleasesChartDefault()
+    {
+        UvUnwrapResult result = UvUnwrapper.Unwrap(SyntheticMeshes.Grid(2), new UvUnwrapOptions { ConeHalfAngleDegrees = 90 });
+        Assert.True(result.ChartCount >= 1);
+    }
+
+    [Fact]
     public void RejectsInvalidOptions()
     {
         Mesh grid = SyntheticMeshes.Grid(2);
         Assert.Throws<ArgumentOutOfRangeException>(() => UvUnwrapper.Unwrap(grid, new UvUnwrapOptions { ConeHalfAngleDegrees = 95 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => UvUnwrapper.Unwrap(grid, new UvUnwrapOptions { ConeHalfAngleDegrees = 90.5 }));
         Assert.Throws<ArgumentException>(() => UvUnwrapper.Unwrap(new Mesh { Vertices = [], Indices = [] }));
     }
 
