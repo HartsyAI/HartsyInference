@@ -28,6 +28,7 @@ public sealed class MiniMaxMusic3MusicRecipe : IMusicRecipe
     /// <inheritdoc/>
     public MusicConstraints Constraints { get; } = new MusicConstraints
     {
+        Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Loras,
         MaxDurationSeconds = MiniMaxMusic3ArPipeline.MaxAudioFrames / MiniMaxMusic3ArPipeline.FrameRate,
     };
 }

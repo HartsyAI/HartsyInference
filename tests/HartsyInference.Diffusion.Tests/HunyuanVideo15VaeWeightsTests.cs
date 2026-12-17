@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;

@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.Json;
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Audio.Models.Music;
+using HartsyInference.Audio.Notation;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using Xunit;
 
@@ -25,12 +27,13 @@ public sealed class AceFlashSongWriterTests
         foreach (JsonElement c in Cases("prompts"))
         {
             string lyrics = Text(c, "lyrics")!;
-            Assert.Equal(Text(c, "chat"), AceFlashPrompt.Chat(Text(c, "caption")!, lyrics));
+            Assert.Equal(Text(c, "chat"), AceFlashPrompt.Chat(Text(c, "caption")!, lyrics, score: false));
+            Assert.Equal(Text(c, "chat_score"), AceFlashPrompt.Chat(Text(c, "caption")!, lyrics, score: true));
             Assert.Equal(c.GetProperty("instrumental").GetBoolean(), AceFlashPrompt.IsInstrumental(lyrics));
         }
         Assert.False(AceFlashPrompt.IsCut("A song", "la"));
         Assert.True(AceFlashPrompt.IsCut("A song", new string('a', AceFlashPrompt.MaxUserCharacters)));
-        Assert.Throws<ArgumentException>(() => AceFlashPrompt.Chat(" \n", "la"));
+        Assert.Throws<ArgumentException>(() => AceFlashPrompt.Chat(" \n", "la", score: false));
     }
 
     [Fact]
@@ -69,6 +72,47 @@ public sealed class AceFlashSongWriterTests
         Assert.Equal("'no'", AceFlashPlan.FormatLanguage("no"));
         Assert.Equal("en", AceFlashPlan.FormatLanguage("en"));
         Assert.Equal("12.5", AceFlashPlan.FormatNumber(12.5));
+    }
+
+    [Fact]
+    public void AScoreThatStops_KeepsTheBarsUpstreamKeeps()
+    {
+        foreach (JsonElement c in Cases("scores")) Assert.Equal(Text(c, "bars"), AbcNotation.ThroughLastBar(Text(c, "text")!) ?? "");
+    }
+
+    [Fact]
+    public void StageSettings_AreUpstreams()
+    {
+        JsonElement sampling = Reference.GetProperty("sampling");
+        (string, AceFlashSampling)[] ours = [("plan", AceFlashSampling.Plan), ("abc", AceFlashSampling.Score), ("music", AceFlashSampling.Music)];
+        foreach ((string stage, AceFlashSampling settings) in ours)
+        {
+            JsonElement want = sampling.GetProperty(stage);
+            Assert.Equal(want.GetProperty("temperature").GetSingle(), settings.Temperature);
+            Assert.Equal(want.GetProperty("top_k").GetInt32(), settings.TopK);
+            Assert.Equal(want.GetProperty("top_p").GetSingle(), settings.TopP);
+            Assert.Equal(want.GetProperty("penalty").GetSingle(), settings.RepetitionPenalty);
+            Assert.Equal(want.GetProperty("window").GetInt32(), settings.PenaltyWindow);
+            settings.Validate();
+        }
+    }
+
+    /// <summary>The ids a stage may write: the plan all but music, the score only text, the music stage music and the two that end it.</summary>
+    [Fact]
+    public void Stages_WriteOnlyTheirOwnTokens()
+    {
+        AceFlashVocabulary vocabulary = new(0x3000, 0x3002, 0x3005, 0x3010);
+        Assert.Equal((0, 0x3010), vocabulary.Window(AceFlashStage.Plan));
+        Assert.Equal((0, 0x3000), vocabulary.Window(AceFlashStage.Score));
+        foreach (AceFlashStage stage in Enum.GetValues<AceFlashStage>())
+        {
+            (int first, int count) = vocabulary.Window(stage);
+            float[] logits = new float[count];
+            vocabulary.Allow(stage, logits);
+            int[] allowed = [.. Enumerable.Range(first, count).Where(id => float.IsFinite(logits[id - first]))];
+            if (stage != AceFlashStage.Music) Assert.Equal(count, allowed.Length);
+            else Assert.Equal([0x3000, 0x3002, .. Enumerable.Range(0x3010, AceFlashVocabulary.MusicTokens)], allowed);
+        }
     }
 
     [Fact]
@@ -114,13 +158,16 @@ public sealed class AceFlashSongWriterTests
                 Duration = options.TryGetProperty("duration", out JsonElement seconds) ? seconds.GetDouble() : null,
                 Bpm = options.TryGetProperty("bpm", out JsonElement bpm) ? bpm.GetInt32() : null,
                 KeyScale = Text(options, "keyscale"), TimeSignature = Text(options, "timesignature"), Language = Text(options, "language"),
+                WriteScore = options.TryGetProperty("abc", out JsonElement score) && score.GetBoolean(),
             };
             AceFlashSong song = new AceFlashSongWriter(model, vocabulary).Write(request, (_, _, limit) => model.Limit = limit);
             Assert.Equal(Text(c, "plan"), song.Plan.Text);
+            Assert.Equal(Text(c, "score"), song.Score);
+            Assert.Equal(name is "a score that ends too soon" or "a score without an end" or "a score without a bar", song.ScoreTruncated);
             Assert.Equal(c.GetProperty("duration").GetDouble(), song.Duration);
             Assert.Equal(c.GetProperty("codes").EnumerateArray().Select(v => v.GetInt32()), song.Codes);
             List<(AceFlashStage, string, long, int)> want = [.. c.GetProperty("calls").EnumerateArray().Select(call =>
-                (Text(call, "stage") == "plan" ? AceFlashStage.Plan : AceFlashStage.Music, Text(call, "prefix")!, call.GetProperty("seed").GetInt64(),
+                (Text(call, "stage") switch { "plan" => AceFlashStage.Plan, "abc" => AceFlashStage.Score, _ => AceFlashStage.Music }, Text(call, "prefix")!, call.GetProperty("seed").GetInt64(),
                 call.GetProperty("limit").GetInt32()))];
             Assert.True(want.SequenceEqual(model.Calls), $"{name}: asked\n{string.Join('\n', model.Calls)}\nupstream asks\n{string.Join('\n', want)}");
         }
@@ -139,6 +186,31 @@ public sealed class AceFlashSongWriterTests
         Assert.Throws<OperationCanceledException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary)
             .Write(request, (stage, written, _) => { if (stage == AceFlashStage.Music && written == 3) cancel.Cancel(); }, cancel.Token));
         Assert.Throws<ArgumentOutOfRangeException>(() => new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request with { Duration = 601 }));
+    }
+
+    /// <summary>A score shares the model's context with the music, so a long one can end a long song early.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AScoreThatTakesTheMusicsRoom_WarnsOnce(bool score)
+    {
+        AceFlashVocabulary vocabulary = new(0x3000, 0x3002, 0x3005, 0x3010);
+        string notes = $"X:1\nK:C\n{string.Concat(Enumerable.Repeat("C|", 4200))}";
+        object[] script = score ? ["<think>\nduration: 600\n</think>", notes, new[] { 0x3011 }] : ["<think>\nduration: 600\n</think>", new[] { 0x3011 }];
+        JsonElement[] replies = [.. JsonSerializer.SerializeToElement(script).EnumerateArray()];
+        AceFlashSongRequest request = new() { Caption = "A style", Lyrics = new string('a', 2000), Duration = 600, WriteScore = score };
+        List<string> warnings = [];
+        Logs.SetLogger((level, message) => { if (level == LogLevel.Warning) lock (warnings) warnings.Add(message); });
+        try
+        {
+            AceFlashSong song = new AceFlashSongWriter(new Script(vocabulary, replies), vocabulary).Write(request);
+            Assert.Equal((score, 600), (song.ScoreTruncated, song.Duration));
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+        Assert.Equal(score ? 1 : 0, warnings.Count(message => message.Contains("ends early", StringComparison.Ordinal)));
     }
 
     [Fact]

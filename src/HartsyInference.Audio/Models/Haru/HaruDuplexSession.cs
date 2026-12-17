@@ -37,6 +37,7 @@ public sealed unsafe class HaruDuplexSession : IDisposable
     private bool _done;
     private bool _timed;
     private float[]? _logits;
+    private HaruInputRms _inputRms;
 
     /// <summary>Creates a session; <paramref name="noise"/> defaults to a generator seeded with <see cref="HaruDuplexOptions.Seed"/>.</summary>
     internal HaruDuplexSession(HaruConfig config, HaruLm lm, HaruMeanFlowHead head, HaruCodecSession codec, HaruTextCodec text,
@@ -154,6 +155,7 @@ public sealed unsafe class HaruDuplexSession : IDisposable
         float[] userLatent = _codec.Sample(_codec.EncodeFrame(userFrame), _noise);
         Stages.Lap(0);
         using Tensor embeds = _lm.Embed(_backend, [_token], _latent, [], userLatent, []);
+        _inputRms = _lm.LastInputRms;
         Stages.Lap(1);
         using Tensor hidden = _lm.Forward(_backend, embeds, 1);
         using Tensor row = LastRow(hidden, 1);
@@ -204,7 +206,37 @@ public sealed unsafe class HaruDuplexSession : IDisposable
         string text = _detokenizer!.Push(token);
         int index = _index++;
         _done = _index >= _options.MaxFrames || _lm.Position + 1 >= _lm.Capacity;
-        return new HaruFrame(audio, token, text, index, Stopwatch.GetElapsedTime(started).TotalSeconds, _done);
+        return new HaruFrame(audio, token, text, index, Stopwatch.GetElapsedTime(started).TotalSeconds, _done)
+        {
+            TokenEmbeddingRms = _inputRms.Token,
+            ModelStreamRms = _inputRms.ModelStream,
+            UserStreamRms = _inputRms.UserStream,
+            PadLogit = logits[_config.PadTokenId],
+            EopLogit = logits[_config.EopTokenId],
+            TopLogits = _options.TopLogits > 0 ? TopTokens(logits, _options.TopLogits) : [],
+        };
+    }
+
+    private static (int Token, float Logit)[] TopTokens(float[] logits, int count)
+    {
+        (int Token, float Logit)[] best = new (int, float)[count];
+        int filled = 0;
+        for (int t = 0; t < logits.Length; t++)
+        {
+            float v = logits[t];
+            if (filled == count && v <= best[count - 1].Logit)
+            {
+                continue;
+            }
+            int at = filled < count ? filled++ : count - 1;
+            while (at > 0 && best[at - 1].Logit < v)
+            {
+                best[at] = best[at - 1];
+                at--;
+            }
+            best[at] = (t, v);
+        }
+        return best[..filled];
     }
 
     /// <summary>The text logits of a hidden row, with the PAD and EOP logits taken in F32, the EOP bias added and, for the first frame of a

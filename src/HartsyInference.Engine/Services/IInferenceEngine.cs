@@ -109,4 +109,7 @@ public interface IInferenceEngine : IDisposable
 
     /// <summary>Typed decisions over a state and a schema of questions (Cloudflare Clef).</summary>
     IDecisionService Decisions { get; }
+
+    /// <summary>Brain-signal encoders: a recording to tokens (Universal Brain, EEG).</summary>
+    ISignalService Signals { get; }
 }

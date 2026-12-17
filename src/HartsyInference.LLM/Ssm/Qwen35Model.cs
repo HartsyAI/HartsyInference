@@ -357,13 +357,17 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     }
 
     /// <summary>Maps one qwen35moe layer's raw GGUF MoE tensors to the HF-style names <see cref="MoeFeedForward.LoadWeights"/> expects, splitting the stacked experts into per-expert quant views (reuses the same [E·out, in] flatten + byte-range slice as the transformer path).</summary>
-    private static Dictionary<string, Tensor> BuildMoeLayerWeights(IReadOnlyDictionary<string, Tensor> w, int li, int e, int inter, int hidden)
+    private static Dictionary<string, Tensor> BuildMoeLayerWeights(IReadOnlyDictionary<string, Tensor> w, int li, int e, int inter, int hidden,
+        GgufOutputScales outputScales)
     {
         string b = $"blk.{li}";
         Dictionary<string, Tensor> lw = new(StringComparer.Ordinal) { [$"{b}.mlp.gate.weight"] = w[$"{b}.ffn_gate_inp.weight"] };
-        SplitExpertsInto(lw, w, $"{b}.ffn_gate_exps.weight", $"{b}.mlp.experts.{{0}}.gate_proj.weight", e, inter, hidden);
-        SplitExpertsInto(lw, w, $"{b}.ffn_up_exps.weight", $"{b}.mlp.experts.{{0}}.up_proj.weight", e, inter, hidden);
-        SplitExpertsInto(lw, w, $"{b}.ffn_down_exps.weight", $"{b}.mlp.experts.{{0}}.down_proj.weight", e, hidden, inter);
+        // A trained per-expert bias (a llama.cpp router patch writes it as exp_probs_b) steers which experts are picked, never their weights.
+        if (w.TryGetValue($"{b}.exp_probs_b.bias", out Tensor? selectionBias))
+            lw[$"{b}.mlp.gate.e_score_correction_bias"] = selectionBias;
+        SplitExpertsInto(lw, w, $"{b}.ffn_gate_exps.weight", $"{b}.mlp.experts.{{0}}.gate_proj.weight", e, inter, hidden, outputScales);
+        SplitExpertsInto(lw, w, $"{b}.ffn_up_exps.weight", $"{b}.mlp.experts.{{0}}.up_proj.weight", e, inter, hidden, outputScales);
+        SplitExpertsInto(lw, w, $"{b}.ffn_down_exps.weight", $"{b}.mlp.experts.{{0}}.down_proj.weight", e, hidden, inter, outputScales);
         if (w.ContainsKey($"{b}.ffn_up_shexp.weight"))
         {
             lw[$"{b}.mlp.shared_expert.gate_proj.weight"] = w[$"{b}.ffn_gate_shexp.weight"];
@@ -377,11 +381,22 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return lw;
     }
 
+    /// <summary>The output head matrix <c>[vocab, DModel]</c>: <c>output.weight</c> when the file has an untied head, else the token embedding.</summary>
+    public Tensor HeadTable => HeadWeight;
+
+    /// <summary>True when the output head is its own matrix (<c>output.weight</c>) rather than the token embedding.</summary>
+    public bool HasUntiedHead => !_headless && Has("output.weight");
+
+    /// <summary>True when every routed layer picks its experts on a trained selection bias (and not on the router scores alone).</summary>
+    public bool RoutesWithSelectionBias => _moe.Length > 0 && _moe.All(static ff => ff is not null && ff.HasSelectionBias);
+
     /// <summary>Splits one stacked GGUF expert tensor into per-expert views (<see cref="StackedExperts.Split"/>); the stacked source stays in <paramref name="w"/>.</summary>
     private static void SplitExpertsInto(Dictionary<string, Tensor> dst, IReadOnlyDictionary<string, Tensor> w,
-        string stackedKey, string targetFormat, int e, int outDim, int inDim)
+        string stackedKey, string targetFormat, int e, int outDim, int inDim, GgufOutputScales outputScales)
     {
-        if (w.TryGetValue(stackedKey, out Tensor? stacked)) StackedExperts.Split(dst, stacked, targetFormat, e, outDim, inDim);
+        if (!w.TryGetValue(stackedKey, out Tensor? stacked)) return;
+        StackedExperts.Split(dst, stacked, targetFormat, e, outDim, inDim);
+        if (outputScales.TakeStack(stackedKey, e) is { } perExpert) StackedExperts.ScaleViews(dst, targetFormat, perExpert);
     }
 
     /// <param name="maxSequenceLength">Tokens the full-attention KV caches hold; the default is the fixed 8192 every earlier caller got.</param>
@@ -397,6 +412,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(ggufPath);
         // The F32 copies made by the expansion are owned by the model (disposed with it), and freed here if the load fails.
         List<Tensor> expanded = [];
+        List<Tensor> converted = [];
         try
         {
             Dictionary<string, Tensor> w = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
@@ -410,6 +426,9 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                     w[key] = f32;
                 }
             }
+            // Per-tensor output scales of an NVFP4 file (llama.cpp 66a3b01b writes one beside every weight it repacks, and multiplies that
+            // weight's product by it) fold into the F32 expansion; a weight that stays packed carries its scale (a per-expert one on each expert's view).
+            GgufOutputScales outputScales = GgufOutputScales.Fold(w, expanded);
             // Host-consumed / non-Linear tensors must be F32:
             //  - every rank-1 tensor (norm weights, ssm_a, ssm_dt.bias — RmsNorm and the host SSM
             //    math read them as float*),
@@ -440,7 +459,9 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             Tensor embQ = w["token_embd.weight"];
             bool gatherQuantizedRows = embQ.DType.IsQuantized
                 && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
-            if (!gatherQuantizedRows)
+            // An F16 or BF16 table is read row by row as it is, as on the Hugging Face route: no F32 copy (2.8 GiB for a 248 K-token, 3072-wide table).
+            bool gatherStoredRows = embQ.DType == DType.F16 || embQ.DType == DType.BF16;
+            if (!gatherQuantizedRows && !gatherStoredRows)
             {
                 Tensor embF32 = embQ.DType == DType.F32 ? embQ
                     : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
@@ -483,38 +504,12 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             int expertCount = (int)m.GetUInt32($"{arch}.expert_count", 0u);
             if (expertCount > 0 && arch == SenseNovaLoopArchitecture)
                 throw new NotSupportedException("A SenseNova-Loop GGUF with routed experts is not supported (the dense Loop trunk only).");
-            if (expertCount > 0)
-            {
-                int expertFfn = (int)m.GetUInt32($"{arch}.expert_feed_forward_length", 0u);
-                if (expertFfn == 0 && w.TryGetValue("blk.0.ffn_up_exps.weight", out Tensor? ux0) && ux0.Shape.Rank == 3)
-                    expertFfn = (int)ux0.Shape[1];
-                MoeConfig moeCfg = new MoeConfig
-                {
-                    NumExperts = expertCount,
-                    NumExpertsPerTok = (int)m.GetUInt32($"{arch}.expert_used_count", 8u),
-                    MoeIntermediateSize = expertFfn,
-                    SharedExpertIntermediateSize = (int)m.GetUInt32($"{arch}.expert_shared_feed_forward_length", 0u),
-                    Scoring = MoeScoring.Softmax,
-                    NormTopKProb = true,
-                    FirstDenseLayers = 0,
-                    ExpertGroupCount = 0,
-                    ExpertGroupUsedCount = 0,
-                    RoutedScalingFactor = 1f,
-                    Activation = ActivationKind.Silu,
-                };
-                for (int li = 0; li < layers; li++)
-                {
-                    MoeFeedForward ff = new MoeFeedForward(moeCfg, dModel, lowVram: false);
-                    ff.LoadWeights(BuildMoeLayerWeights(w, li, expertCount, expertFfn, dModel), $"blk.{li}");
-                    moe[li] = ff;
-                }
-            }
 
             // SenseNova-Loop: execution slots with shared weights, hyper-connection routers, tiled value heads and fused projections.
-            // Plain qwen35 files load exactly as before: no RoPE scaling is applied to them.
+            // Plain qwen35 / qwen35moe files get the same value-head untile and fused-projection split below (llama.cpp's converter writes both for them
+            // too); no RoPE scaling is applied to them.
             SenseNovaLoopConfig? loop = null;
             Dictionary<int, MhcRouterWeights>? routers = null;
-            List<Tensor> converted = [];
             RopeScaling ropeScaling = RopeScaling.None;
             bool[]? slotRecr = recrOverride;
             if (arch == SenseNovaLoopArchitecture)
@@ -532,6 +527,46 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
                 ropeScaling = ReadGgufRopeScaling(m, arch);
             }
+            else
+            {
+                PreparePlainLinearAttention(w, handle.Weights, layers, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
+            }
+
+            // After the untile, which replaces the tensors it moves: a scale set earlier would stay on the superseded view.
+            outputScales.ApplyToTensors(w, converted);
+            if (expertCount > 0)
+            {
+                int expertFfn = (int)m.GetUInt32($"{arch}.expert_feed_forward_length", 0u);
+                if (expertFfn == 0 && w.TryGetValue("blk.0.ffn_up_exps.weight", out Tensor? ux0) && ux0.Shape.Rank == 3)
+                    expertFfn = (int)ux0.Shape[1];
+                // The router bias is per file, not per arch: a plain Qwen3.5-MoE has none and routes on the softmax probabilities.
+                int biasedLayers = 0;
+                for (int li = 0; li < layers; li++) if (w.ContainsKey($"blk.{li}.exp_probs_b.bias")) biasedLayers++;
+                if (biasedLayers != 0 && biasedLayers != layers)
+                    throw new InvalidDataException($"{biasedLayers} of {layers} layers carry a router selection bias (exp_probs_b); it must be all of them or none.");
+                bool selectionBias = biasedLayers == layers;
+                MoeConfig moeCfg = new MoeConfig
+                {
+                    NumExperts = expertCount,
+                    NumExpertsPerTok = (int)m.GetUInt32($"{arch}.expert_used_count", 8u),
+                    MoeIntermediateSize = expertFfn,
+                    SharedExpertIntermediateSize = (int)m.GetUInt32($"{arch}.expert_shared_feed_forward_length", 0u),
+                    Scoring = selectionBias ? MoeScoring.SoftmaxLogitAdd : MoeScoring.Softmax,
+                    NormTopKProb = true,
+                    FirstDenseLayers = 0,
+                    ExpertGroupCount = 0,
+                    ExpertGroupUsedCount = 0,
+                    RoutedScalingFactor = 1f,
+                    Activation = ActivationKind.Silu,
+                };
+                for (int li = 0; li < layers; li++)
+                {
+                    MoeFeedForward ff = new MoeFeedForward(moeCfg, dModel, lowVram: false);
+                    ff.LoadWeights(BuildMoeLayerWeights(w, li, expertCount, expertFfn, dModel, outputScales), $"blk.{li}");
+                    moe[li] = ff;
+                }
+            }
+            outputScales.EnsureAllApplied();
 
             Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
                 numHeads, numKvHeads, attnHeadDim, rotaryDim, ropeTheta,
@@ -546,7 +581,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             model.ContextLimit = (int)Math.Min(int.MaxValue / 2, m.GetUInt32($"{arch}.context_length", uint.MaxValue));
             return model;
         }
-        catch { foreach (Tensor t in expanded) t.Dispose(); handle.Dispose(); throw; }
+        catch { foreach (Tensor t in expanded) t.Dispose(); foreach (Tensor t in converted) t.Dispose(); handle.Dispose(); throw; }
     }
 
     private Tensor W(string key) => _w[key];

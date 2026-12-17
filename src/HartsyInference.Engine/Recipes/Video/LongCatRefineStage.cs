@@ -38,7 +38,7 @@ internal static class LongCatRefineStage
         Logs.Info($"[LongCatRefineStage] {frames.Length} frames {width}x{height} to {plan.UpsampledFrames} at {outWidth}x{outHeight}: "
             + $"{latentFrames} latent frames ({plan.CondLatents} conditioning).");
 
-        (float[] latent, float[]? condition) = LongCatRecipeSupport.WithWeightsPlaced(parts.Encoder.EnumerateWeights(),
+        (float[] latent, float[]? condition) = WeightPlacement.Run(parts.Encoder.EnumerateWeights(),
             backend.PreloadWeights, backend.FreeWeights, () =>
             {
                 float[] encoded;

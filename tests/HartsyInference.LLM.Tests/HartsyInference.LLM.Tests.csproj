@@ -35,6 +35,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <Compile Include="..\Shared\NemotronTinyRelease.cs" Link="Shared\NemotronTinyRelease.cs" />
+    <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
     <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />

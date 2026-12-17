@@ -28,6 +28,13 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         Check(cpu, frames, 5e-5);   // upstream's own F32 is 2.5e-5 from its F64 on the 9 frames
     }
 
+    [Fact]
+    public void Windows_OnCpu_MatchUpstream()
+    {
+        using CpuBackend cpu = new();
+        CheckWindows(cpu, 5e-5);
+    }
+
     /// <summary>The ComfyUI file names the tensors otherwise and stores the output projection turned.</summary>
     [Fact]
     public void ComfyLayout_GivesTheSameModel()
@@ -73,6 +80,7 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         using IDisposable? exact = exactGemm ? new ExactGemmScope(cuda) : null;
         Check(cuda, 12, bound);
         Check(cuda, 9, bound);
+        CheckWindows(cuda, bound);
     }
 
     [VulkanDeviceFact]
@@ -82,6 +90,7 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
         using VulkanBackend vulkan = new();
         Check(vulkan, 12, 5e-2);
         Check(vulkan, 9, 5e-2);
+        CheckWindows(vulkan, 5e-2);
     }
 
     /// <summary>A sweep drops device copies without reading them back, so what a song and the solver keep between operations has to be pinned. A CPU run cannot show that.</summary>
@@ -179,6 +188,21 @@ public sealed class AceFlashFlowParityTests(ITestOutputHelper output)
             quantized[name] = packed;
             Assert.Throws<NotSupportedException>(() => AceFlashFlowModel.Load(quantized));
         }
+    }
+
+    private void CheckWindows(IBackend backend, double bound)
+    {
+        using CheckpointSource weights = Open("ace_flash_flow_tiny.safetensors"), expected = Open("ace_flash_flow_tiny_expected.safetensors");
+        using AceFlashFlowModel model = AceFlashFlowModel.Load(weights.Weights);
+        backend.PreloadWeights(model.EnumerateWeights());
+        int[] codes = expected.Weights["codes_windows"].AsReadOnlySpan<int>().ToArray();
+        List<(int Done, int All)> told = [];
+        using Tensor song = AceFlashWindows.Render(backend, model, codes, expected.Weights["prompt"], expected.Weights["lyric"], seed: 7,
+            steps: 3, (12, 6, 2), progress: (done, all) => told.Add((done, all)));
+        double distance = Distance(backend, song, expected.Weights["latents_windows"]);
+        output.WriteLine($"windows: relRMS {distance:E2}");
+        Assert.True(distance < bound, $"windows: relRMS {distance:E2}");
+        Assert.Equal(Enumerable.Range(1, 9).Select(i => (i, 9)), told);
     }
 
     private static CheckpointSource Open(string name) => CheckpointSource.Open(Fixture(name), new CheckpointOpenOptions());

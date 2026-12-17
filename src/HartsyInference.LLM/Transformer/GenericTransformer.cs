@@ -508,6 +508,44 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         }
     }
 
+    /// <summary>Runs the whole stack <see cref="TransformerConfig.LoopCount"/> times over <paramref name="embeds"/> with the same weights and returns the final <c>[1, T, hidden]</c> hidden state:
+    /// visit <c>k</c> reads and writes the key/value slots <c>[k × NumLayers, (k + 1) × NumLayers)</c> of <paramref name="cache"/>, the final norm runs after every visit (after the last only with
+    /// <see cref="TransformerConfig.SkipLoopFinalNorm"/>) and feeds the next, and the cache advances once.</summary>
+    /// <remarks>The cache must hold <see cref="TransformerConfig.NumLayers"/> × <see cref="TransformerConfig.LoopCount"/> layers. Positions are the same on every visit. Standard attention only.</remarks>
+    public Tensor ForwardLooped(IBackend backend, Tensor embeds, int t, int posStart, IKvCache cache, CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        int loops = _cfg.LoopCount;
+        if (loops < 2) throw new InvalidOperationException("ForwardLooped needs TransformerConfig.LoopCount above 1; run a single-visit stack through ForwardEmbeds.");
+        if (_cfg.Mla is not null || _cfg.Indexer is not null || _cfg.Bidirectional || _cfg.PerLayerEmbeddingDim > 0 || _cfg.CrossAttnLayers.Count > 0
+            || _cfg.AbsolutePositionEmbeddings || _cfg.EmbeddingLayerNorm)
+            throw new NotSupportedException("A looped stack runs standard causal attention over plain token embeddings only (no absolute position embeddings, no embedding norm).");
+        int layers = _layers.Length;
+        if (cache.NumLayers < layers * loops)
+            throw new ArgumentException($"A {loops}-visit stack of {layers} layers needs a cache of {layers * loops} layers; it has {cache.NumLayers}.", nameof(cache));
+        Tensor current = embeds;
+        bool ownsCurrent = false;
+        try
+        {
+            for (int k = 0; k < loops; k++)
+            {
+                bool norm = !_cfg.SkipLoopFinalNorm || k == loops - 1;
+                using LayerWindowKvCache visit = new(cache, k * layers, layers);
+                Tensor next = ForwardEmbedsVisit(backend, current, t, posStart, visit, norm, 0, null, null, 0, default, advanceCache: false, cancel, null, null, null, null);
+                if (ownsCurrent) current.Dispose();
+                current = next;
+                ownsCurrent = true;
+            }
+            cache.AdvanceLength(t);
+            return current;
+        }
+        catch
+        {
+            if (ownsCurrent) current.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Embedding-in path: runs decoder layers <c>[startLayer, endLayer)</c> (default the full stack) and returns the <c>[1, T, hidden]</c> hidden state, final-normed when <paramref name="applyFinalNorm"/> is true.</summary>
     /// <remarks>The cache advances once per call (after the layers run) UNLESS <paramref name="advanceCache"/> is false: a staged (layer-split) driver calls this once per stage over ONE shared cache, and only the final stage may advance, or the write cursor moves stages× per token. <paramref name="tokenIds"/> is required when <see cref="TransformerConfig.PerLayerEmbeddingDim"/> is set (Gemma-4), whose per-layer embedding mixing needs the actual token ids, not just their embedding — every other architecture ignores it.
     /// <para><paramref name="layerTap"/>, when set, is invoked as <c>(layerIndex, hidden)</c> with every executed layer's RAW output (before the final norm, so it matches HF <c>output_hidden_states[i + 1]</c> for layers before the last); the last layer's tap is also raw, and the final-normed value is the returned tensor. The tensor is borrowed: it is disposed when the next layer finishes, so the tap must consume or copy it before returning and must not retain it. A null tap leaves the forward unchanged.</para>
@@ -520,6 +558,18 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         int crossLen = 0, ReadOnlySpan<int> tokenIds = default, bool advanceCache = true, CancellationToken cancel = default,
         Action<int, Tensor>? layerTap = null, MultimodalRope? rope = null, Multimodal.CrossKvCache? crossKv = null,
         IReadOnlyList<Tensor?>? layerAddends = null)
+    {
+        RefuseLoopedStack("Forward");
+        return ForwardEmbedsVisit(backend, embeds, t, posStart, cache, applyFinalNorm, startLayer, endLayer, crossStates, crossLen, tokenIds, advanceCache, cancel,
+            layerTap, rope, crossKv, layerAddends);
+    }
+
+    /// <summary>The body of <see cref="ForwardEmbeds"/>: one visit of layers <c>[startLayer, endLayer)</c>. <see cref="ForwardLooped"/> calls it once per loop; every public entry point goes through <see cref="ForwardEmbeds"/>, which refuses a looped stack.</summary>
+    private Tensor ForwardEmbedsVisit(IBackend backend, Tensor embeds, int t, int posStart, IKvCache cache,
+        bool applyFinalNorm, int startLayer, int? endLayer, Tensor? crossStates,
+        int crossLen, ReadOnlySpan<int> tokenIds, bool advanceCache, CancellationToken cancel,
+        Action<int, Tensor>? layerTap, MultimodalRope? rope, Multimodal.CrossKvCache? crossKv,
+        IReadOnlyList<Tensor?>? layerAddends)
     {
         ThrowIfDisposed();
         if (_cfg.Bidirectional)
@@ -868,7 +918,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     /// <summary>Every graph-decode condition except the sliding window and soft-cap, which <see cref="SupportsGraphDecodeCore"/> checks against the backend.</summary>
     private bool GraphShapeSupported(IBackend backend) =>
-        backend.LlmGraphDecodeSupported && _cfg.Mla is null && _cfg.Indexer is null && MoeGraphReady(backend) && _cfg.CrossAttnLayers.Count == 0
+        backend.LlmGraphDecodeSupported && _cfg.LoopCount == 1 && _cfg.Mla is null && _cfg.Indexer is null && MoeGraphReady(backend) && _cfg.CrossAttnLayers.Count == 0
         // Sliding-window, attention soft-cap, and dual local/global RoPE (the Gemma-2/3 trio) are CUDA graph-supported
         // as of 2026-07-22: the split-K decode-attention kernel handles window/softcap with a device position,
         // FlashAttentionDev plumbs them through as per-layer capture constants, and ForwardGraphDecodeStep
@@ -996,6 +1046,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     {
         ThrowIfDisposed();
         RefuseBidirectional("Graph decode");
+        RefuseLoopedStack("Graph decode");
         bool applyRepPenalty = repetitionPenalty != 1.0f && history != 0 && historyCount != 0;
         if (applyRepPenalty) backend.AppendTokenHistoryStep(history, historyCount, deviceTokenId);
 
@@ -1100,6 +1151,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     {
         ThrowIfDisposed();
         RefuseBidirectional("Graph decode");
+        RefuseLoopedStack("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1124,6 +1176,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     {
         ThrowIfDisposed();
         RefuseBidirectional("Graph decode");
+        RefuseLoopedStack("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1140,6 +1193,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     {
         ThrowIfDisposed();
         RefuseBidirectional("Batched decode");
+        RefuseLoopedStack("Batched decode");
         if (_cfg.Indexer is not null) throw new NotSupportedException("Batched decode does not run sparse-attention indexer models.");
         int b = (int)embeds.Shape[1];
         if (positions.Length != b || caches.Length != b)
@@ -1314,6 +1368,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     {
         if (_cfg.Bidirectional)
             throw new NotSupportedException($"{path} is causal; a bidirectional model (TransformerConfig.Bidirectional) runs only through ForwardEmbeds prefill.");
+    }
+
+    /// <summary>Refuses an entry point that would run a looped stack (<see cref="TransformerConfig.LoopCount"/> above 1) once: only <see cref="ForwardLooped"/> runs every visit.</summary>
+    private void RefuseLoopedStack(string path)
+    {
+        if (_cfg.LoopCount > 1)
+            throw new NotSupportedException($"{path} would run the layer stack once, but this model runs it {_cfg.LoopCount} times per token (TransformerConfig.LoopCount); use ForwardLooped, through LoopedStackModel.");
     }
 
     private void ThrowIfDisposed()

@@ -71,6 +71,9 @@ public sealed record Trellis2FlowConfig
     /// <summary>Whether every block adds <c>proj_linear(proj)</c> to its cross-attention output.</summary>
     public bool HasProjection => ImageAttentionMode == ProjectionAttentionMode;
 
+    /// <summary>The additions of a multi-view, point-conditioned flow (a per-view camera embedding and the per-voxel point branch), or null for a plain TRELLIS.2 or Pixal3D flow.</summary>
+    public Trellis2PointConditioningConfig? PointConditioning { get; init; }
+
     /// <summary>Key scope (below <c>blocks.N</c>) of the cross-attention tensors: the projection flows nest them in <c>cross_attn_block</c>.</summary>
     public string CrossAttentionScope => HasProjection ? "cross_attn.cross_attn_block" : "cross_attn";
 
@@ -102,6 +105,14 @@ public sealed record Trellis2FlowConfig
             throw new NotSupportedException($"Flow position encoding '{PositionEncoding}' is not implemented; only rope is.");
         if (!ShareModulation)
             throw new NotSupportedException("Flows without shared modulation (share_mod=false) are not implemented.");
+        if (PointConditioning is not null)
+        {
+            PointConditioning.Validate();
+            if (HasProjection)
+                throw new NotSupportedException("A point-conditioned flow has no projection branch.");
+            if (PointConditioning.ResidualBlocks > NumBlocks)
+                throw new ArgumentException($"{PointConditioning.ResidualBlocks} point adapters for {NumBlocks} blocks.");
+        }
     }
 
     /// <summary>Parses the checkpoint sidecar JSON (<c>{"name": ..., "args": {...}}</c>) and validates it.</summary>

@@ -20,5 +20,11 @@ public sealed class YueMusicRecipe : IMusicRecipe
     };
 
     /// <inheritdoc/>
-    public MusicConstraints Constraints { get; } = new MusicConstraints { MaxDurationSeconds = 300 };
+    public MusicConstraints Constraints { get; } = new MusicConstraints
+    {
+        MaxDurationSeconds = 300,
+        Inputs = MusicInputs.Genre | MusicInputs.Guidance | MusicInputs.Temperature | MusicInputs.TopK | MusicInputs.TopP
+            | MusicInputs.RepetitionPenalty | MusicInputs.ReferenceAudio | MusicInputs.ReferenceVocal
+            | MusicInputs.ReferenceInstrumental,
+    };
 }

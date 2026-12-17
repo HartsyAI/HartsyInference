@@ -26,6 +26,7 @@ public static class ModelResolver
         [Modality.Embedding] = "Embedding",
         [Modality.Restore] = "Video",
         [Modality.Decision] = "Decision",
+        [Modality.Signal] = "Signal",
     };
 
     /// <summary>Resolves a model selection for <paramref name="modality"/>. <paramref name="modelArg"/> may be a catalog id, a local path, or an HF repo id; <paramref name="modelPathArg"/> is an explicit override that wins.</summary>
@@ -105,7 +106,7 @@ public static class ModelResolver
         if (catalog is { Assets.Count: > 0 } && ModelDownloader.PrimaryAsset(catalog) is ModelAsset asset
             && (ModelDownloader.FindExisting(asset, ignoreCase) ?? ModelDownloader.FindRepacked(asset)) is string primary)
         {
-            return Path.GetFullPath(primary);
+            return Path.GetFullPath(ModelDownloader.CheckpointLocation(catalog, primary)!);
         }
 
         string subdir = ModalitySubdir.TryGetValue(modality, out string? s) ? s : "";

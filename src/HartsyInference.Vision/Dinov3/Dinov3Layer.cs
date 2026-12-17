@@ -6,23 +6,28 @@ namespace HartsyInference.Vision.Dinov3;
 
 /// <summary>One DINOv3 transformer block: pre-norm RoPE self-attention and an MLP (plain GELU, or SwiGLU when the checkpoint
 /// carries <c>mlp.gate_proj</c>, as the ViT-H+ does), each scaled by a learned per-channel LayerScale before its residual add.
-/// The key projection has no bias (the reference masks the k-bias).</summary>
+/// The key projection has no bias (the reference masks the k-bias). Blocks of multi-view networks built on this layer add a per-head LayerNorm on Q and K before the rotation
+/// (<c>attention.q_norm</c>, <c>attention.k_norm</c>) and some run without a rotation at all.</summary>
 internal sealed class Dinov3Layer
 {
     private readonly int _hidden, _numHeads, _headDim, _inter;
     private readonly float _eps;
-    private readonly bool _gated, _qvBias;
+    private readonly bool _gated, _qvBias, _qkNorm;
     private readonly Dinov3AttentionPrecision _attention;
     private Tensor? _n1W, _n1B, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2;
     private Tensor? _gateW, _gateB;   // SwiGLU only: silu(gate_proj(x)) * up_proj(x)
     private AttentionLayer? _attn;
     private AttentionLayer? _attnHalf;   // the same weights with a 16-bit attention permission; used on CUDA only
     private Tensor? _qW, _qB, _kW, _vW, _vB, _oW, _oB;
+    private Tensor? _qNormW, _qNormB, _kNormW, _kNormB;   // per-head LayerNorm of Q and K, when the block has one
 
     /// <param name="qvBias">Whether the query and value projections carry a bias (every <c>facebook/dinov3</c> checkpoint). False reads none and
     /// refuses a checkpoint that has one, as <paramref name="gated"/> does for the MLP.</param>
-    public Dinov3Layer(int hidden, int numHeads, int inter, float eps, bool gated, bool qvBias = true, Dinov3AttentionPrecision attention = Dinov3AttentionPrecision.Exact)
+    /// <param name="qkNorm">Whether Q and K go through a per-head LayerNorm (weight and bias over the head's dims, epsilon <paramref name="eps"/>) before the rotation.</param>
+    public Dinov3Layer(int hidden, int numHeads, int inter, float eps, bool gated, bool qvBias = true, Dinov3AttentionPrecision attention = Dinov3AttentionPrecision.Exact,
+        bool qkNorm = false)
     {
+        _qkNorm = qkNorm;
         _attention = attention;
         _hidden = hidden; _numHeads = numHeads; _headDim = hidden / numHeads; _inter = inter; _eps = eps; _gated = gated; _qvBias = qvBias;
     }
@@ -54,6 +59,17 @@ internal sealed class Dinov3Layer
         {
             _qB = _vB = null;
         }
+        if (_qkNorm)
+        {
+            _qNormW = Take("attention.q_norm.weight", _headDim);
+            _qNormB = Take("attention.q_norm.bias", _headDim);
+            _kNormW = Take("attention.k_norm.weight", _headDim);
+            _kNormB = Take("attention.k_norm.bias", _headDim);
+        }
+        else if (w.ContainsKey($"{prefix}.attention.q_norm.weight"))
+        {
+            throw new NotSupportedException($"'{prefix}.attention' has a q/k norm but the block was built without one.");
+        }
         _oW = Take("attention.o_proj.weight", h, h);
         _oB = Take("attention.o_proj.bias", h);
         _ls1 = Take("layer_scale1.lambda1", h);
@@ -74,15 +90,18 @@ internal sealed class Dinov3Layer
         AttentionLayerWeights attentionWeights = new()
         {
             Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = null, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,
+            QueryNorm = _qNormW, QueryNormBias = _qNormB, KeyNorm = _kNormW, KeyNormBias = _kNormB,
+            QueryNormEps = _qkNorm ? _eps : 0f, KeyNormEps = _qkNorm ? _eps : 0f,
         };
+        AttentionQkNorm norm = _qkNorm ? AttentionQkNorm.PerHeadLayerNorm : AttentionQkNorm.None;
         _attn = new AttentionLayer(
-            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32 }, attentionWeights);
+            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32, QkNorm = norm }, attentionWeights);
         // A 16-bit permission lets CUDA use cuDNN's fused attention; Vulkan and the CPU keep F32 (Vulkan's flash row would take the same permission and
         // move the F32 bound), so the permissioned layer is only used where the backend is CUDA.
         _attnHalf = _attention == Dinov3AttentionPrecision.Exact ? null : new AttentionLayer(
             new AttentionLayerConfig
             {
-                Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32,
+                Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32, QkNorm = norm,
                 AllowF16 = _attention == Dinov3AttentionPrecision.F16, AllowBf16 = _attention == Dinov3AttentionPrecision.Bf16,
             }, attentionWeights);
     }
@@ -92,26 +111,29 @@ internal sealed class Dinov3Layer
     {
         _n1W = _n1B = _ls1 = _n2W = _n2B = _fc1W = _fc1B = _fc2W = _fc2B = _ls2 = _gateW = _gateB = null;
         _qW = _qB = _kW = _vW = _vB = _oW = _oB = null;
+        _qNormW = _qNormB = _kNormW = _kNormB = null;
         _attn = null;
         _attnHalf = null;
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
     {
-        Tensor?[] all = [_n1W, _n1B, _qW, _kW, _vW, _vB, _qB, _oW, _oB, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2, _gateW, _gateB];
+        Tensor?[] all = [_n1W, _n1B, _qW, _kW, _vW, _vB, _qB, _oW, _oB, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2, _gateW, _gateB, _qNormW, _qNormB, _kNormW, _kNormB];
         foreach (Tensor? t in all) if (t is not null) yield return t;
     }
 
     /// <summary><paramref name="x"/> <c>[B, S, hidden]</c> through the block; <paramref name="cos"/> and <paramref name="sin"/>
-    /// are the <c>[B, S, headDim]</c> RoPE tables, borrowed for the call.</summary>
-    public Tensor Forward(IBackend backend, Tensor x, Tensor cos, Tensor sin)
+    /// are the <c>[B, S, headDim]</c> RoPE tables, borrowed for the call. Pass neither for a block without a rotation.</summary>
+    public Tensor Forward(IBackend backend, Tensor x, Tensor? cos, Tensor? sin)
     {
+        if ((cos is null) != (sin is null)) throw new ArgumentException("Give both RoPE tables or neither.", nameof(cos));
         int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
         TensorShape shape = new(batch, seq, _hidden);
-        QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin, seq);
+        AttentionCallContext context = cos is null ? new AttentionCallContext()
+            : new AttentionCallContext { QueryRotation = new QkRotation(QkRotationKind.RotateHalf, cos, sin!, seq), KeyRotation = new QkRotation(QkRotationKind.RotateHalf, cos, sin!, seq) };
 
         Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        Tensor attn = AttentionFor(backend).Forward(backend, n1, n1, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
+        Tensor attn = AttentionFor(backend).Forward(backend, n1, n1, context);
         n1.Dispose();
         Tensor attnScaled = LayerScale(backend, attn, _ls1!);
         Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attnScaled); attnScaled.Dispose();

@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Cache;
+using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Audio;
 
@@ -18,4 +19,7 @@ internal sealed class MusicModelDescriptor
 
     /// <summary>Loads the model into a runner. The context carries the primary backend (pipelines that bind to a device at construction — ACE-Step) plus the shard/quant placement the big-LM families (YuE) consume; the others ignore it.</summary>
     internal required Func<MusicLoadContext, AudioModelSelector, CancellationToken, Task<IMusicRunner>> LoadAsync { get; init; }
+
+    /// <summary>The stages a run of this family reports, in order, with their relative cost; may depend on the request (YuE2 plans a score only when none is supplied). Only stages the pipeline really ticks belong in it, so the stage count a host sees is the count it gets.</summary>
+    internal required Func<MusicRequest, IReadOnlyList<(string Name, double Weight)>> Stages { get; init; }
 }

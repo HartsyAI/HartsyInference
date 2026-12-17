@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Io;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 
@@ -30,7 +31,7 @@ public sealed record MusicRequest
     /// <summary>Sampling temperature (HeartMuLa); null uses the pipeline default.</summary>
     public double? Temperature { get; init; }
 
-    /// <summary>Top-K sampling cutoff (HeartMuLa); null uses the pipeline default.</summary>
+    /// <summary>Top-K sampling cutoff (HeartMuLa); null uses the pipeline default. YuE2: 0 keeps the model default; a negative value is refused.</summary>
     public int? TopK { get; init; }
 
     /// <summary>Nucleus sampling threshold (YuE); null uses the pipeline default.</summary>
@@ -38,6 +39,10 @@ public sealed record MusicRequest
 
     /// <summary>Repetition penalty (YuE); null uses the pipeline default. Below 1 it would reward repetition — YuE loops into instrumental phrases without it, so the loader floors it at 1.</summary>
     public double? RepetitionPenalty { get; init; }
+
+    /// <summary>Renders the audio latents in one piece instead of in overlapping windows (ACE Music V1 Flash). Memory then grows with the
+    /// song.</summary>
+    public bool WholeSong { get; init; }
 
     /// <summary>BPM meta (ACE-Step prompt template); null = "N/A".</summary>
     public int? Bpm { get; init; }
@@ -94,7 +99,8 @@ public sealed record MusicRequest
     public string? LmNegativePrompt { get; init; }
 
     /// <summary>YuE2's symbolic-planning mode: <c>full</c> (melody and chords), <c>melody</c> (melody only,
-    /// recommended for covers), or <c>off</c> (straight to audio). Null takes <c>full</c>.</summary>
+    /// recommended for covers), or <c>off</c> (straight to audio). Null takes <c>full</c>. ACE Music V1 Flash takes <c>off</c> (its
+    /// default) and <c>full</c> for its own score, and the score's sampling fields below.</summary>
     public string? Yue2Cot { get; init; }
 
     /// <summary>YuE2: an externally supplied or edited ABC score. When set, the planning pass is skipped and this
@@ -108,14 +114,14 @@ public sealed record MusicRequest
     /// <summary>YuE2: nucleus threshold for the score planner (release default 0.9).</summary>
     public double? Yue2AbcTopP { get; init; }
 
-    /// <summary>YuE2: top-k for the score planner (release default 30).</summary>
+    /// <summary>YuE2: top-k for the score planner (release default 30); 0 keeps the default, a negative value is refused.</summary>
     public int? Yue2AbcTopK { get; init; }
 
     /// <summary>YuE2: repetition penalty for the score planner (release default 1.005 — far gentler than the
     /// semantic pass's 1.2, because a score repeats by design).</summary>
     public double? Yue2AbcRepetitionPenalty { get; init; }
 
-    /// <summary>YuE2: token budget for the score planner (release default 4096).</summary>
+    /// <summary>YuE2: token budget for the score planner (release default 4096); 0 keeps the default, a negative value is refused.</summary>
     public int? Yue2AbcMaxTokens { get; init; }
 
     /// <summary>YuE2: how many recently emitted ids the score planner's repetition penalty counts over (release
@@ -174,6 +180,9 @@ public sealed record MusicRequest
 
     /// <summary>ControlFoley: ignore the video's CLIP stream (the official <c>--mask_away_clip</c>).</summary>
     public bool MaskAwayClip { get; init; }
+
+    /// <summary>How the WAV in the result stores its samples; null is 16-bit PCM. Every family honours it, so it is never reported as an ignored input.</summary>
+    public WavSampleFormat? WavFormat { get; init; }
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }

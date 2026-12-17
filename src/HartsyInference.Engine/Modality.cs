@@ -47,4 +47,7 @@ public enum Modality
     /// <summary>Typed decisions: a state plus a schema of choice / score / true-false questions answered in one pass
     /// (Cloudflare Clef). API only, through the Jev / SystemOne <c>/v1/systemone</c> route.</summary>
     Decision,
+
+    /// <summary>Brain-signal encoders: an EEG recording to one token per channel and time patch (Universal Brain). Research use; CLI, API and library.</summary>
+    Signal,
 }

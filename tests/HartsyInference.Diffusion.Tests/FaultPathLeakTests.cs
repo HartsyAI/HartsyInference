@@ -275,7 +275,7 @@ public sealed class FaultPathLeakTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>Runs <paramref name="lifecycle"/> once clean (it must leave nothing behind), then fails each of its allocation events.</summary>
-    private static void SweepEveryEvent(Action lifecycle, int minEvents)
+    internal static void SweepEveryEvent(Action lifecycle, int minEvents)
     {
         int events;
         using (TensorFaultProbe counter = new())

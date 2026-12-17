@@ -1,0 +1,7 @@
+{
+  "id": "t10_multistep_shop",
+  "title": "Multi-step change across the shop package",
+  "ticket": "SHOP-4721",
+  "prompt": "Several changes to the `shop` package, all in one go:\n\n1. Rename `fmt_price` in `shop/helpers.py` to `format_price` and update every place that uses it. When you are done, the name `fmt_price` must not appear anywhere in the project, including `README.md`.\n2. `format_price` must also handle negative amounts: `format_price(-150)` is `\"-$1.50\"` (today it gives a wrong result).\n3. Add a new module `shop/currency.py` with `to_cents(text)`, which turns a price string into integer cents without using floats: `\"12.5\"` -> 1250, `\"12.50\"` -> 1250, `\"$3\"` -> 300, `\"0.07\"` -> 7, `\" 4.20 \"` -> 420. It raises ValueError for anything else, for example `\"12.345\"`, `\"abc\"`, `\"\"`, `\"-1\"`, `\"1.2.3\"`, `\"$\"`.\n4. Make `Cart.add` in `shop/cart.py` use `to_cents` instead of its own float parsing (three items at `\"0.10\"` must total exactly 30 cents).\n5. Update `README.md` to describe `format_price` and `to_cents`.\n\nRun the tests at the end.",
+  "grading": {"kind": "unittest"}
+}

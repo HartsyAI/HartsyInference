@@ -57,8 +57,18 @@ public sealed record TextRequest
     /// tool-call text are not searched. Empty strings are ignored.</summary>
     public IReadOnlyList<string>? StopSequences { get; init; }
 
-    /// <summary>Maximum tokens to generate.</summary>
-    public int MaxTokens { get; init; } = 4096;
+    /// <summary>Maximum tokens to generate. A request that never set it reads <see cref="DefaultMaxTokens"/>; a model whose replies are long by nature
+    /// (an image-to-SVG page) fills in its own limit then, see <see cref="HasMaxTokens"/>.</summary>
+    public int MaxTokens { get => _maxTokens ?? DefaultMaxTokens; init => _maxTokens = value; }
+
+    /// <summary>The limit a request that sets no <see cref="MaxTokens"/> gets.</summary>
+    public const int DefaultMaxTokens = 4096;
+
+    /// <summary>True when the caller set <see cref="MaxTokens"/>, so an engine default for the model must not override it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool HasMaxTokens => _maxTokens is not null;
+
+    private int? _maxTokens;
 
     /// <summary>Sampling seed; negative means a random seed per request.</summary>
     public long Seed { get; init; } = -1;

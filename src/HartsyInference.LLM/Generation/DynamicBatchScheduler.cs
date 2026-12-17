@@ -106,7 +106,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     public DynamicBatchScheduler(GenericTransformer model, ILlmTokenizer tokenizer, IBackend backend,
         PagedKvPool? pool, IChatTemplate? template = null, Func<Action, Task>? gpuGate = null,
         int maxQueued = DefaultMaxQueued, int maxActiveSequences = int.MaxValue)
-        : this(new GenericTransformerModel(model, backend), tokenizer, pool, template, gpuGate, maxQueued, maxActiveSequences)
+        : this(GenerationModels.For(model, backend), tokenizer, pool, template, gpuGate, maxQueued, maxActiveSequences)
     {
     }
 

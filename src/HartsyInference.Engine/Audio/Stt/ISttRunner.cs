@@ -10,6 +10,10 @@ internal interface ISttRunner : IDisposable
     /// <summary>Transcribes <paramref name="audioMono"/> under the request's language/task options.</summary>
     string Transcribe(IBackend backend, float[] audioMono, AudioRequest request);
 
+    /// <summary>Transcribes like <see cref="Transcribe(IBackend, float[], AudioRequest)"/> and stops at the next safe point when <paramref name="cancel"/> fires; a runner
+    /// with no such point finishes the decode.</summary>
+    string Transcribe(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel) => Transcribe(backend, audioMono, request);
+
     /// <summary>Transcribes into timestamped spans, or returns null when the architecture has no timestamp mechanism (Moonshine and Kyutai emit no timestamp tokens, so they always return null here).</summary>
     IReadOnlyList<SttSegment>? TranscribeTimed(IBackend backend, float[] audioMono, AudioRequest request);
 
