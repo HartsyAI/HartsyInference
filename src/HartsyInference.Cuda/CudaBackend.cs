@@ -8020,6 +8020,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
             return;
         }
+        if (srcDtype.IsQuantized && dstDtype == DType.BF16 && _kernels!.TryLaunchGgufDequantToBf16(srcDtype, output, input, count, _stream.Handle))
+        {
+            // Dequantize and round to BF16 in one pass (the F16 rounding in between is kept, so the bytes equal the two-kernel route below).
+            return;
+        }
         if (srcDtype.IsQuantized && dstDtype == DType.BF16 && _kernels!.HasCastF16ToBf16InPlace)
         {
             // Dequantize to F16 straight into the destination (same byte size as BF16), then convert in place: no staging buffers.
