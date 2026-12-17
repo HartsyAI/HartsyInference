@@ -80,7 +80,7 @@ internal static partial class BerniniRequestRules
 
     /// <summary>The negative prompt a request runs with: its own, or the model's default when it gives none.</summary>
     internal static string NegativePrompt(VideoRequest request) =>
-        string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt : request.NegativePrompt;
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 
     /// <summary>Refuses one expert of the A14B pair on its own: it denoises only its half of the steps.</summary>
     internal static void RequireBothExperts(int innerDim, string checkpointPath, string? lowNoisePath)

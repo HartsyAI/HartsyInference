@@ -18,6 +18,11 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// <summary>Kandinsky 5.0 T2V-Lite recipe (kandinskylab, ~2B video DiT): the checkpoint is the diffusers <c>Kandinsky-5.0-T2V-Lite-*-Diffusers</c> folder — a <c>transformer/</c> shard directory plus a bundled <c>vae/</c> shard that is the shared <see cref="HunyuanVideoVaeDecoder"/> in diffusers naming (per <c>Kandinsky5VideoGenerationTests</c>) — while the dual text stack (Qwen2.5-VL-7B sequence embeddings via <see cref="SideModels.Qwen2_5_VL_7B"/> + CLIP-L pooled via <see cref="SideModels.ClipL"/>) resolves as side models, reusing the exact live-encode path <see cref="Image.Kandinsky5Recipe"/> verified for T2I (<see cref="Kandinsky5TextEncoding"/>). Unlike the T2I checkpoint test's pre-computed embeddings, this recipe encodes the request's own prompt live.</summary>
 public sealed class Kandinsky5VideoRecipe : IVideoRecipe
 {
+    /// <summary>Upstream's default negative caption (kandinskylab/kandinsky-5 <c>kandinsky/t2v_pipeline.py</c>
+    /// <c>negative_caption</c>). Read only when the CFG scale is above 1.</summary>
+    internal const string DefaultNegativePrompt =
+        "Static, 2D cartoon, cartoon, 2d animation, paintings, images, worst quality, low quality, ugly, deformed, walking backwards";
+
     /// <inheritdoc/>
     public string Name => "kandinsky5-video";
 
