@@ -97,7 +97,6 @@ public sealed class ChunkPlanner
     /// <summary>The VRAM a streamed run keeps free beside its placement on every platform: <c>vram.preloadHeadroomMb</c> in bytes. The
     /// placement reserves it, so the pixel head's budget (<see cref="SpendableBytes"/>) is always inside what the placement left.</summary>
     public static long PreloadCushionBytes => Math.Max(0, EngineKnobs.PreloadHeadroomMb.Value) << 20;
-    
 
     /// <summary>Chunk boundaries <c>[0, c1, …, total]</c> of a bounded sequence.</summary>
     /// <exception cref="ArgumentException">The total is shorter than one base chunk under

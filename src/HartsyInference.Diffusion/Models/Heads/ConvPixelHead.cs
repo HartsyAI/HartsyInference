@@ -133,10 +133,12 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 
     /// <summary>The largest <see cref="FramesPerChunk"/> whose <see cref="WorkspaceBytes"/> is inside <paramref name="budgetBytes"/>; 0 when the
     /// whole clip of <paramref name="frames"/> frames fits at once.</summary>
-    /// <exception cref="OutOfMemoryException">Not even one frame fits in <paramref name="budgetBytes"/>. A pass cannot run on less, so the
-    /// head refuses rather than run over the budget.</exception>
-    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes) =>
-        ChunkFramesFor(BlockWidths(), gridHeight, gridWidth, frames, budgetBytes);
+    /// <param name="refuseBelowOneFrame">True for a streamed run: when not even one frame fits <paramref name="budgetBytes"/>, the head refuses
+    /// rather than run over the budget. False for a preloaded run (Vulkan, or a policy that forbids streaming): the head renders one frame,
+    /// as it always did.</param>
+    /// <exception cref="OutOfMemoryException">Not even one frame fits, and <paramref name="refuseBelowOneFrame"/> is true.</exception>
+    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes, bool refuseBelowOneFrame = true) =>
+        ChunkFramesFor(BlockWidths(), gridHeight, gridWidth, frames, budgetBytes, refuseBelowOneFrame);
 
     /// <summary>The workspace of a head whose up blocks have the given widths, as <see cref="WorkspaceBytes(int, int, int)"/>.</summary>
     /// <param name="blocks">Per up block, its transposed convolution's output channels and its convolution's output channels.</param>
@@ -154,11 +156,13 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
     }
 
     /// <summary><see cref="ChunkFramesFor(int, int, int, long)"/> for a head of the given widths.</summary>
-    internal static int ChunkFramesFor(IReadOnlyList<(int Mid, int Out)> blocks, int gridHeight, int gridWidth, int frames, long budgetBytes)
+    internal static int ChunkFramesFor(IReadOnlyList<(int Mid, int Out)> blocks, int gridHeight, int gridWidth, int frames, long budgetBytes,
+        bool refuseBelowOneFrame = true)
     {
         long history = WorkspaceBytes(blocks, gridHeight, gridWidth, 0), one = WorkspaceBytes(blocks, gridHeight, gridWidth, 1);
         if (one > budgetBytes)
         {
+            if (!refuseBelowOneFrame) return 1;
             throw new OutOfMemoryException(
                 $"The pixel head needs {one >> 20} MB for one frame at a {gridHeight}x{gridWidth} grid, and {Math.Max(0, budgetBytes) >> 20} MB is free for it.");
         }

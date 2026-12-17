@@ -187,7 +187,7 @@ public static partial class EngineKnobs
     /// Every platform also keeps this much free in a streamed video placement and in the pixel head's budget (<c>ChunkPlanner.PreloadCushionBytes</c>).</summary>
     public static readonly Knob<long> PreloadHeadroomMb =
         Long("vram.preloadHeadroomMb", 2048L, KnobScope.Runtime, KnobDomain.Vram,
-            "Windows: VRAM headroom in MB that PreloadWeights leaves free; weights past it stream per op instead of becoming resident (0 = unconditional).");
+            "VRAM headroom in MB kept free: on Windows PreloadWeights leaves it free, and every platform keeps it free in a streamed video placement and the pixel head (0 = unconditional).");
 
     /// <summary>Device memory in MB an explicit preload gives back when the card reports no free memory while the weights go on: the pool
     /// and the activations of the forward that follows need that room, and without it the process stalls instead of failing. Windows only;

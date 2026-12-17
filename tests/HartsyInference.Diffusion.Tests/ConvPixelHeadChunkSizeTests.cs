@@ -70,6 +70,17 @@ public sealed class ConvPixelHeadChunkSizeTests
         Assert.Equal(1, ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame));
     }
 
+    /// <summary>A preloaded run (Vulkan, or a policy that forbids streaming) renders one frame when the budget is short, as main did.</summary>
+    [Fact]
+    public void APreloadedRunRendersOneFrameBelowTheBudgetInsteadOfRefusing()
+    {
+        IReadOnlyList<(int Mid, int Out)> blocks = [(5120, 4096), (4096, 1024), (1024, 256), (256, 64), (64, 64)];
+        long oneFrame = ConvPixelHead.WorkspaceBytes(blocks, 30, 52, 1);
+
+        Assert.Equal(1, ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, oneFrame - 1, refuseBelowOneFrame: false));
+        Assert.Equal(1, ConvPixelHead.ChunkFramesFor(blocks, 30, 52, 21, 0, refuseBelowOneFrame: false));
+    }
+
     /// <summary>The 14B 480p head at its real widths, the same rule at a smaller grid.</summary>
     [Fact]
     public void A480pHeadWithLessThanOneFrameFreeIsRefused()

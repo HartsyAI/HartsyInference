@@ -128,7 +128,7 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             {
                 // The cache fills in the first step, so its memory still counts as free here.
                 SizeHead(gridHeight, gridWidth, frames,
-                    held + (textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation)));
+                    held + (textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation)), placed.Streaming);
                 sampler.Reset(shape);
                 for (int step = 0; step < request.Steps; step++)
                 {
@@ -200,7 +200,7 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     }
 
     // Gives the head the memory that is left beside the placed transformer: with more frames a chunk, fewer are convolved twice.
-    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved)
+    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved, bool streamed)
     {
         // The placement's freed buffers are pooled again.
         Backend.TrimMemoryPool();
@@ -212,7 +212,8 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             return;
         }
         long budget = ChunkPlanner.SpendableBytes(Backend) - reserved;
-        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
+        // A preloaded run (no streaming: Vulkan, or a policy that forbids it) renders one frame when the budget is short, as main did; a streamed run refuses.
+        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget, refuseBelowOneFrame: streamed);
         Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
             + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");
     }
