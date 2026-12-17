@@ -92,6 +92,9 @@ public static class Program
             config.AddCommand<SignalCommand>("signal")
                 .WithDescription("Encode an EEG recording (.npy, channels x samples) into Universal Brain tokens. Research use, not a medical device; CC-BY-NC-4.0 weights.")
                 .WithExample("signal", "eeg.npy", "--sample-rate", "256", "--positions", "positions.npy", "-o", "out");
+            config.AddCommand<LiveMusicCommand>("live-music")
+                .WithDescription("Render live text-to-music to a WAV, with style changes while it plays (Magenta RealTime 3; CC-BY-4.0 weights, credit Google).")
+                .WithExample("live-music", "\"disco funk\"", "--seconds", "60", "--then", "30:\"a jazz piano trio\"", "-o", "out");
             config.AddCommand<SpeechCommand>("speak")
                 .WithDescription("Synthesize speech from text with Piper (saves a WAV).")
                 .WithExample("speak", "\"Hello world\"", "-m", "en_US-lessac-medium");

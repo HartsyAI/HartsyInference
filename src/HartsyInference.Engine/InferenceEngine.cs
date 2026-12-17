@@ -113,6 +113,7 @@ public sealed class InferenceEngine : IInferenceEngine
     private readonly Lazy<EmbeddingService> _embeddings;
     private readonly Lazy<DecisionService> _decisions;
     private readonly Lazy<SignalService> _signals;
+    private readonly Lazy<LiveMusicService> _liveMusic;
 
     /// <summary>Creates an engine that lazily constructs the backend named by <paramref name="backendSelector"/>
     /// (<c>auto</c>/<c>cpu</c>/<c>cuda</c>/<c>vulkan</c>, optionally with a <c>:{ordinal}</c> device suffix) on first use.</summary>
@@ -141,6 +142,7 @@ public sealed class InferenceEngine : IInferenceEngine
         _embeddings = new Lazy<EmbeddingService>(() => new EmbeddingService(this));
         _decisions = new Lazy<DecisionService>(() => new DecisionService(this));
         _signals = new Lazy<SignalService>(() => new SignalService(this));
+        _liveMusic = new Lazy<LiveMusicService>(() => new LiveMusicService(this));
     }
 
     /// <summary>Creates an engine on a specific device, for hosts that carry the backend name and the GPU id as separate settings.</summary>
@@ -276,6 +278,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public ISignalService Signals => _signals.Value;
+
+    /// <inheritdoc/>
+    public ILiveMusicService LiveMusic => _liveMusic.Value;
 
     /// <inheritdoc/>
     public void SetBackend(string selector)

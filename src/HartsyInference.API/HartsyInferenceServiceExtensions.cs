@@ -312,6 +312,7 @@ public static class HartsyInferenceServiceExtensions
         app.MapWorldEndpoints();
         app.MapRealtimeEndpoints();
         app.MapDuplexEndpoints();
+        app.MapLiveMusicEndpoints();
         app.MapDuoEndpoints();
         app.MapDuoLiveEndpoints();
         app.MapCompatEndpoints();
