@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Models.Dexter1;
@@ -10,7 +11,7 @@ public sealed class DexterPromptTokenizer
     private const string VisionEndToken = "<|vision_end|>";
 
     private readonly ILlmTokenizer _tokenizer;
-    private readonly Dictionary<string, int[]> _markers = [];
+    private readonly ConcurrentDictionary<string, int[]> _markers = new(StringComparer.Ordinal);
 
     /// <param name="tokenizer">A byte-level BPE tokenizer that knows the two vision marker tokens.</param>
     /// <exception cref="InvalidDataException">The tokenizer has no <c>&lt;|vision_start|&gt;</c> or <c>&lt;|vision_end|&gt;</c> token.</exception>
