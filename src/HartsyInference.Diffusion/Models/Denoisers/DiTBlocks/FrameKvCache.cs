@@ -7,8 +7,8 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
 /// <summary>The per-layer self-attention keys and values of an autoregressive video model that denoises one latent frame at a
-/// time, kept frame by frame: a slot holds the frame's already normalized and rotated K and V as the attention layer produced
-/// them. A frame's pass stores its own slot (<see cref="RewriteFor"/>) and attends over slots 0 through the frame, so the same
+/// time, kept frame by frame: a slot holds the frame's normalized K and V as its writer gives them, rotated or not (<see cref="RewriteFor"/>
+/// stores them rotated). A frame's pass stores its own slot (<see cref="RewriteFor"/>) and attends over slots 0 through the frame, so the same
 /// code serves the first frame, a later frame and a re-pass at timestep 0. A model that replaces a finished frame's entries (a
 /// refinement network) writes the slot again with <see cref="Set"/>.</summary>
 /// <remarks><para>A resident cache keeps each layer's keys and values in one buffer of <c>maxFrames · S</c> rows, allocated on the
@@ -145,6 +145,38 @@ public sealed partial class FrameKvCache : IDisposable
             keys.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Forgets <paramref name="count"/> frames from slot <paramref name="first"/> on, in every layer: the frames behind them move down to
+    /// take their slots, and the slots that leaves free are empty. Only a resident cache slides.</summary>
+    public void DropFrames(int first, int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(first);
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(count, MaxFrames - first);
+        if (_host is not null)
+            throw new NotSupportedException("An offloaded frame cache does not slide.");
+        for (int layer = 0; layer < Layers; layer++)
+        {
+            LayerRows rows = Rows(layer);
+            if (rows.Keys is not null)
+            {
+                MoveFrames(rows.Keys, first + count, first);
+                MoveFrames(rows.Values!, first + count, first);
+            }
+            rows.DropLast(_backend);
+            rows.DropRead();
+            Array.Copy(rows.Written, first + count, rows.Written, first, MaxFrames - first - count);
+            Array.Clear(rows.Written, MaxFrames - count, count);
+        }
+    }
+
+    // Copies every slot from `from` on down to `to`, through a copy of its own because the two ranges may overlap.
+    private void MoveFrames(Tensor buffer, int from, int to)
+    {
+        if (from == MaxFrames) return;
+        using Tensor moved = CopyRows(buffer, (long)from * _tokens, (long)(MaxFrames - from) * _tokens);
+        StridedCopies.ScatterAxis(_backend, buffer, moved, axis: 0, (long)to * _tokens);
     }
 
     /// <summary>The attention rewrite of one block's pass over frame <paramref name="frame"/>: it stores the live keys and values

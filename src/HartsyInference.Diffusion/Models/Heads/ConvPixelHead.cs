@@ -48,7 +48,7 @@ public sealed record ConvPixelHeadWeights(Tensor BottleneckWeight, Tensor? Bottl
 /// mention the SiLU after the bottleneck.</para>
 /// <para>Runs in F32. The activations of the last up block dominate its memory, so <see cref="FramesPerChunk"/> renders a clip a few
 /// frames at a time with the convolutions' history carried over, which gives the same result.</para></summary>
-public sealed class ConvPixelHead : IDitOutputHead, IDisposable
+public sealed class ConvPixelHead : IStreamingDitOutputHead, IDisposable
 {
     private const int FrameAxis = 2;
     private readonly int _inputDim;
@@ -150,14 +150,13 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
         }
     }
 
-    /// <summary>Renders the next frames of a stream: <see cref="Forward"/> for frames that follow the ones <paramref name="cache"/> has seen.
-    /// The new history is staged; the caller commits or discards it.</summary>
-    /// <param name="cache">A cache over frame axis 2, used by this head alone.</param>
-    public Tensor ForwardStreaming(IBackend backend, Tensor hidden, Tensor timestepEmbedding, (int T, int H, int W) grid, CausalStreamCache cache)
+    /// <inheritdoc/>
+    public Tensor ForwardStreaming(IBackend backend, Tensor hidden, Tensor timestepEmbedding, (int T, int H, int W) grid, CausalStreamCache cache,
+        int? contextFrames = null)
     {
         ArgumentNullException.ThrowIfNull(cache);
         Validate(backend, hidden, timestepEmbedding, grid);
-        cache.BeginPass();
+        cache.BeginPass(contextFrames);
         return Render(backend, hidden, timestepEmbedding, grid, 0, grid.T, cache);
     }
 

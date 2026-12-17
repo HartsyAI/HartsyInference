@@ -129,6 +129,8 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
     /// self-attention input (the Animate-2 driving prepass, which is otherwise an ordinary block forward).
     /// <paramref name="selfAttnKvRewrite"/> trades the local K/V for the full sequence's (context parallel).
     /// <paramref name="textKv"/> keeps the text cross-attention K/V across forwards; it is used only without an image context.
+    /// <paramref name="selfAttention"/> replaces the self-attention: it gets the block's self-attention layer and its modulated input <c>[S, dim]</c>,
+    /// which stays the block's, and returns the projected output.
     /// <para>The residual stream <paramref name="hidden"/> is F32. <paramref name="branchDType"/> F16 runs the attention, the
     /// cross-attention and the FFN in F16 for the plain single-group forward: each norm writes its branch input in F16 and each
     /// branch output is added back to the F32 stream; the modulation, the norm weights and the RoPE tables stay F32.</para></summary>
@@ -136,7 +138,7 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         Action<Tensor>? postCrossAttnHook = null, Tensor? selfAttnMask = null, int imageContextLen = 0, string? dbg = null,
         Action<Tensor>? postSelfAttnHook = null, IKvRewrite? selfAttnKvRewrite = null,
         WanAnimate2SelfAttnContext? animate2 = null, WanAnimate2KvCapture? selfAttnKvCapture = null, ICachedKv? textKv = null,
-        DType? branchDType = null)
+        DType? branchDType = null, Func<IBackend, AttentionLayer, Tensor, Tensor>? selfAttention = null)
     {
         int s = (int)hidden.Shape[0];
         DType branch = branchDType ?? DType.F32;
@@ -145,9 +147,11 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         // A K/V rewrite is allowed: context parallel's exchange is the same rewrite for F16 rows as for F32.
         if (branch != DType.F32 && (branch != DType.F16 || tokensPerGroup != s || temb.Shape[0] != 1 || imageContextLen != 0
             || postCrossAttnHook is not null || selfAttnMask is not null || postSelfAttnHook is not null
-            || animate2 is not null || selfAttnKvCapture is not null || CrossAttnResidualNormed))
+            || animate2 is not null || selfAttnKvCapture is not null || CrossAttnResidualNormed || selfAttention is not null))
             throw new NotSupportedException(
-                $"{branch} Wan branches run one timestep group with no image context, mask, hook or Animate-2 splice.");
+                $"{branch} Wan branches run one timestep group with no image context, mask, hook, Animate-2 splice or self-attention of the caller's.");
+        if (selfAttention is not null && (selfAttnMask is not null || selfAttnKvRewrite is not null || animate2 is not null || selfAttnKvCapture is not null))
+            throw new ArgumentException("A self-attention of the caller's takes no mask, K/V rewrite, K/V capture or Animate-2 splice.", nameof(selfAttention));
         bool f16Branches = branch == DType.F16;
         // The dump wants the raw scale rows, and so does the fused F16 norm, which adds the 1 itself.
         bool scalePlusOne = !f16Branches && tokensPerGroup == s && temb.Shape[0] == 1 && !WanVideoDebugDump.Enabled;
@@ -160,7 +164,8 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_n1", n1);
         Tensor attn1;
         using (StageProfiler.Begin(backend, WanStageLabels.Block, WanStageLabels.SelfAttention))
-            attn1 = SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture);
+            attn1 = selfAttention is not null ? selfAttention(backend, _selfAttention!, n1)
+                : SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn1", attn1);
         n1.Dispose();
         Tensor h1 = GatedAdd(backend, hidden, attn1, gateMsa, s, tokensPerGroup);

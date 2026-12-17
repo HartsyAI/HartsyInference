@@ -34,6 +34,27 @@ public sealed class FrameTailCacheTests
         Assert.Equal(expected, FrameIndices(tail.Current!, tokensPerFrame: 2));
     }
 
+    /// <summary>A chunk whose later frames run again in the next pass leaves only its first ones behind.</summary>
+    [Theory]
+    [InlineData(1, new[] { 1, 2 })]
+    [InlineData(2, new[] { 2, 3 })]
+    [InlineData(null, new[] { 3, 4 })]
+    public void Tail_LeavesOutTheFramesAfterTheContext(int? contextFrames, int[] expected)
+    {
+        using CpuBackend cpu = new();
+        using FrameTailCache tail = new(cpu, tailFrames: 2, axis: 0, positionsPerFrame: 2);
+        using Tensor first = Frames(0, 2, tokensPerFrame: 2), second = Frames(2, 3, tokensPerFrame: 2);
+        tail.Stage(first);
+        tail.Commit();
+
+        tail.Stage(second, contextFrames);
+        tail.Commit();
+
+        Assert.Equal(expected, FrameIndices(tail.Current!, tokensPerFrame: 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => tail.Stage(second, 4));
+        Assert.Throws<ArgumentOutOfRangeException>(() => tail.Stage(second, 0));
+    }
+
     [Fact]
     public void Tail_JoinsOnlyAtCommit_AndDiscardKeepsTheCommittedTail()
     {

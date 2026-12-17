@@ -364,7 +364,7 @@ public sealed unsafe class CausalConv3d : IVaeModule
         Tensor output = Forward(backend, input, _replicateFirstPad ? replicated : tail.Current);
         try
         {
-            tail.Stage(input);
+            tail.Stage(input, cache.ContextFrames);
             return output;
         }
         catch

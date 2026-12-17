@@ -29,10 +29,17 @@ public sealed class CausalStreamCache : IStreamingState
     /// <summary>Passes committed since the stream started or was last reset.</summary>
     public int CommittedPasses { get; private set; }
 
+    /// <summary>How many of this pass's frames, from the first, the next pass follows; null for all of them. It counts an operator's input frames, so it
+    /// suits passes whose operators all keep the frame count.</summary>
+    public int? ContextFrames { get; private set; }
+
     /// <summary>Rewinds to the first operator; call at the start of every forward pass.</summary>
-    public void BeginPass()
+    /// <param name="contextFrames">The value of <see cref="ContextFrames"/> for this pass.</param>
+    public void BeginPass(int? contextFrames = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (contextFrames is int frames) ArgumentOutOfRangeException.ThrowIfLessThan(frames, 1, nameof(contextFrames));
+        ContextFrames = contextFrames;
         _tailIndex = 0;
         _flagIndex = 0;
     }

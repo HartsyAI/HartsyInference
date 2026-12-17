@@ -6,6 +6,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.Denoisers.UNetBlocks;
 using HartsyInference.Diffusion.Models.Heads;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
@@ -444,6 +445,65 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, 1, gh, gw, _config.PatchSize);
         projected.Dispose();
         return new FrameForward(velocity, cur, temb);
+    }
+
+    /// <summary>The next frames of a camera-controlled stream, for a model whose attention slides over <paramref name="window"/> and whose output head keeps
+    /// its own history (PixVid's world model). <paramref name="frames"/> is <c>[1, inChannels, F, H, W]</c>, usually one frame, or a finished frame
+    /// at timestep 0 followed by a new one, so that the finished frame's keys are written for good in the same pass. Each frame attends to the frames
+    /// before it in the window and to itself.</summary>
+    /// <param name="timesteps">One per frame.</param>
+    /// <param name="firstFrame">The index of the first frame in the stream. A frame of an earlier pass may run again and replaces its keys.</param>
+    /// <param name="cameras">One per frame.</param>
+    /// <param name="headHistory">The output head's history over frame axis 2. This pass stages the history the next frame needs; the caller commits it
+    /// once the frame is final.</param>
+    /// <param name="headContextFrames">How many of these frames the next pass's head follows; null for all.</param>
+    /// <returns>The head's output for every frame; the caller owns it.</returns>
+    public Tensor ForwardCameraWindow(IBackend backend, Tensor frames, Tensor encoder, float[] timesteps, int firstFrame, IReadOnlyList<FrameCamera> cameras,
+        CameraFrameWindow window, CausalStreamCache headHistory, int? headContextFrames = null)
+    {
+        ArgumentNullException.ThrowIfNull(timesteps);
+        ArgumentNullException.ThrowIfNull(cameras);
+        ArgumentNullException.ThrowIfNull(window);
+        ArgumentNullException.ThrowIfNull(headHistory);
+        (int pt, int ph, int pw) = _config.PatchSize;
+        if (OutputHead is not IStreamingDitOutputHead head)
+            throw new NotSupportedException("A camera window forward needs an output head that renders a stream.");
+        if (frames.Shape.Rank != 5 || frames.Shape[0] != 1 || frames.Shape[1] != _config.InChannels || pt != 1 || frames.Shape[3] % ph != 0 || frames.Shape[4] % pw != 0)
+            throw new ArgumentException($"The frames are [1, {_config.InChannels}, F, H, W] on the patch grid {_config.PatchSize}, with a temporal patch of 1; got {frames.Shape}.", nameof(frames));
+        int count = (int)frames.Shape[2], gh = (int)frames.Shape[3] / ph, gw = (int)frames.Shape[4] / pw, dim = _config.InnerDim;
+        if (timesteps.Length != count || cameras.Count != count)
+            throw new ArgumentException($"{count} frames need as many timesteps and cameras; got {timesteps.Length} and {cameras.Count}.", nameof(timesteps));
+        if (window.Keys.Layers != _blocks.Length)
+            throw new ArgumentException($"The window spans {window.Keys.Layers} layers; the model has {_blocks.Length}.", nameof(window));
+
+        using CameraWindowAttention attention = new(backend, window, _rope, firstFrame, cameras, gh, gw, _config.NumHeads, _config.HeadDim);
+        (Tensor cos, Tensor sin) = attention.QueryTables;
+        Tensor cur = WanDitOps.Patchify(backend, frames, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchB);
+        Tensor? temb = null, timestepProj = null;
+        try
+        {
+            (temb, timestepProj) = WanDitOps.ConditionTimeGroups(backend, timesteps, _config.FreqDim, dim, _timeEmb1W!, _timeEmb1B, _timeEmb2W!, _timeEmb2B,
+                _timeProjW!, _timeProjB);
+            (Tensor context, _) = GetOrBuildContext(backend, encoder, null, dim);
+            ConstantKvCache[]? textKv = _textKv is { } scope && scope.Activation == DType.F32 ? scope.Caches : null;
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                int layer = i;
+                BeforeBlockForward?.Invoke(i);
+                Tensor next = _blocks[i].Forward(backend, cur, context, timestepProj, _rope, cos, sin, gh * gw, textKv: textKv?[i], branchDType: DType.F32,
+                    selfAttention: (b, projections, input) => attention.Forward(b, projections, input, layer));
+                cur.Dispose();
+                cur = next;
+                WanVideoDebugDump.Dump($"blocks.{i}", cur);
+            }
+            return head.ForwardStreaming(backend, cur, temb, (count, gh, gw), headHistory, headContextFrames);
+        }
+        finally
+        {
+            cur.Dispose();
+            temb?.Dispose();
+            timestepProj?.Dispose();
+        }
     }
 
     /// <summary>The whole clip <paramref name="latent"/> <c>[1, C, F, H, W]</c> in one forward under a frame-causal self-attention mask,

@@ -171,7 +171,7 @@ internal sealed class PixVidReference : IDisposable
     }
 
     // [1, C, T, H, W] -> upstream's [1, T, C, H, W].
-    private static float[] FramesFirst(Tensor channelFirst)
+    internal static float[] FramesFirst(Tensor channelFirst)
     {
         int channels = (int)channelFirst.Shape[1], frames = (int)channelFirst.Shape[2], plane = (int)(channelFirst.Shape[3] * channelFirst.Shape[4]);
         ReadOnlySpan<float> from = channelFirst.AsReadOnlySpan<float>();
@@ -221,7 +221,7 @@ internal sealed class PixVidReference : IDisposable
 
     private static string DumpPath(string dir, string name) => Path.Combine(dir, "layers", $"{name}.bin");
 
-    private static float[] ReadDump(string dir, string name)
+    internal static float[] ReadDump(string dir, string name)
     {
         byte[] bytes = File.ReadAllBytes(DumpPath(dir, name));
         float[] values = new float[bytes.Length / sizeof(float)];

@@ -53,10 +53,19 @@ public sealed class FrameTailCache : IStreamingState
     public Tensor? Current => _slot.Current;
 
     /// <summary>Stages the tail after <paramref name="chunk"/>: its newest frames, behind the newest frames of the committed tail
-    /// when the chunk alone is too short.</summary>
-    public void Stage(Tensor chunk)
+    /// when the chunk alone is too short. With <paramref name="contextFrames"/> the chunk's frames after that many are left out, as if the chunk
+    /// had ended there.</summary>
+    public void Stage(Tensor chunk, int? contextFrames = null)
     {
         ArgumentNullException.ThrowIfNull(chunk);
+        if (contextFrames is int kept && _axis < chunk.Shape.Rank && kept != chunk.Shape[_axis] / _positionsPerFrame)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(kept, 1, nameof(contextFrames));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(kept, chunk.Shape[_axis] / _positionsPerFrame, nameof(contextFrames));
+            using Tensor leading = StreamingTensors.Slice(_backend, chunk, _axis, 0, (long)kept * _positionsPerFrame);
+            Stage(leading);
+            return;
+        }
         if (_axis >= chunk.Shape.Rank || chunk.Shape[_axis] % _positionsPerFrame != 0 || chunk.Shape[_axis] == 0)
             throw new ArgumentException($"{chunk.Shape} does not hold whole frames of {_positionsPerFrame} positions on axis {_axis}.",
                 nameof(chunk));
