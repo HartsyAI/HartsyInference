@@ -203,6 +203,13 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     {
         // The placement's freed buffers are pooled again.
         Backend.TrimMemoryPool();
+        // A backend with no device memory of its own (the CPU reports none) has no budget to size from: it renders one frame at a time, as before.
+        if (Backend.GetVramInfo().TotalBytes <= 0)
+        {
+            _head.FramesPerChunk = 1;
+            Logs.Info($"{_config.Name}: the pixel head renders 1 frame(s) at a time (the backend reports no device memory).");
+            return;
+        }
         long budget = ChunkPlanner.SpendableBytes(Backend) - reserved;
         _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
         Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
