@@ -17,10 +17,11 @@ public static class Qwen4MtpLayout
     /// <exception cref="InvalidDataException">The draft blocks are as many as the file's blocks, or <c>block_count</c> is missing.</exception>
     public static int TrunkLayers(GgufMetadata metadata)
     {
-        int blocks = metadata.GetInteger($"{Qwen4GgufArchitecture.Of(metadata)}.block_count");
+        string architecture = Qwen4GgufArchitecture.Of(metadata);
+        int blocks = metadata.GetInteger($"{architecture}.block_count");
         int trunk = blocks - DraftLayers(metadata);
         if (blocks < 1 || trunk < 1)
-            throw new InvalidDataException($"The qwen4exp GGUF has block_count {blocks} and nextn_predict_layers {DraftLayers(metadata)}; the trunk needs at least one block.");
+            throw new InvalidDataException($"The {architecture} GGUF has block_count {blocks} and nextn_predict_layers {DraftLayers(metadata)}; the trunk needs at least one block.");
         return trunk;
     }
 

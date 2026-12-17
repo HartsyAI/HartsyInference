@@ -68,6 +68,18 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
         Assert.Contains("qwen4exp", ex.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>A <c>clef2</c> file that lacks its block count is refused under its own name, so the prefix <see cref="Qwen4GgufArchitecture.Of"/> picked is what the message says.</summary>
+    [Fact]
+    public void AClef2FileWithoutABlockCount_IsRefusedAsAClef2File()
+    {
+        string clef = Rewrite("clef2", skipKey: "block_count");
+        using GgufModelLoader.LoadedGgufModel model = GgufModelLoader.Load(clef);
+
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => Qwen4GgufConfig.Read(model.Metadata, 512, 0));
+
+        Assert.Contains("The clef2 GGUF has block_count 0", ex.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>The PLE layer index base, on the real Clef-2 GGUF header: the file's <c>clef2.ple.layers</c> are layer indices, the release's <c>ple_layer_ids</c> are index + 1
     /// (2 there, 1 here), and the two configs agree on the rest of the trunk.</summary>
     [RealWeightsFact(EnvGguf, EnvConfig)]
@@ -101,9 +113,9 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
     }
 
     /// <summary>The tiny PLE GGUF written again with every <c>qwen4exp.</c> key under <paramref name="arch"/> and <c>general.architecture</c> set to it.</summary>
-    private string Rewrite(string arch)
+    private string Rewrite(string arch, string? skipKey = null)
     {
-        string path = Path.Combine(_dir, arch + ".gguf");
+        string path = Path.Combine(_dir, arch + (skipKey is null ? "" : "-no-" + skipKey) + ".gguf");
         using GgufLoader source = new();
         source.Load(TinyPle);
         System.Reflection.FieldInfo field = typeof(GgufMetadata).GetField("_values", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
@@ -113,6 +125,10 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
             foreach (KeyValuePair<string, object> kv in values)
             {
                 string key = kv.Key.StartsWith("qwen4exp.", StringComparison.Ordinal) ? arch + kv.Key["qwen4exp".Length..] : kv.Key;
+                if (skipKey is not null && key == arch + "." + skipKey)
+                {
+                    continue;
+                }
                 writer.SetMetadata(key, kv.Key == "general.architecture" ? arch : kv.Value);
             }
             foreach (GgufTensorDescriptor desc in source.Descriptors.Values)

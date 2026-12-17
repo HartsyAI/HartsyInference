@@ -10,7 +10,7 @@ namespace HartsyInference.Engine.Tests.Services;
 /// <summary>Real-checkpoint runs of the decision service on a named device, for a machine that has the weights and the card. Both tests go through <see cref="InferenceEngine.Decisions"/>
 /// (the path <c>/v1/systemone</c> takes) and print what they measured; neither asserts a probability, only that a request that must answer does and one that must be refused is refused
 /// with its text printed. Environment: <c>HARTSY_DECISION_MODEL</c> names the checkpoint file (Nemotron Decision's <c>model.safetensors</c> next to its <c>config.json</c> and
-/// <c>decision.json</c>, or a <c>.gguf</c>), <c>HARTSY_DECISION_DEVICE</c> the backend selector (<c>cuda:0</c>); <c>HARTSY_DECISION_REQUESTS</c> optionally names a JSON file of requests
+/// <c>decision.json</c>, or a <c>.gguf</c>), <c>HARTSY_DECISION_DEVICE</c> the backend selector (default <c>cuda:0</c>); <c>HARTSY_DECISION_REQUESTS</c> optionally names a JSON file of requests
 /// (a <c>cases</c> array of <c>name</c> and <c>request</c>, or one object with a <c>request</c>), by default the three saved Nemotron requests.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
@@ -24,7 +24,7 @@ public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
 
     private static string Device()
     {
-        string device = Environment.GetEnvironmentVariable(DeviceVariable) ?? "";
+        string device = Environment.GetEnvironmentVariable(DeviceVariable) is { Length: > 0 } named ? named : "cuda:0";
         Assert.True(device.StartsWith("cuda", StringComparison.OrdinalIgnoreCase), $"{DeviceVariable} must name a CUDA device such as cuda:0 (it is '{device}')");
         return device;
     }
