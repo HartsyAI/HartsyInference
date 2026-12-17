@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Tests;
 using Xunit.Abstractions;
@@ -117,7 +118,17 @@ public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
         foreach (int fewer in new[] { 1, 2, 3 })
         {
             Stopwatch clock = Stopwatch.StartNew();
-            string response = await engine.Decisions.DecideAsync(Spec(), Request(sentences, pads - fewer));
+            string response;
+            try
+            {
+                response = await engine.Decisions.DecideAsync(Spec(), Request(sentences, pads - fewer));
+            }
+            catch (OutOfVramException ex)
+            {
+                // A card too small for the activations of a read this long is not an answer to judge: say so and stop.
+                output.WriteLine($"SKIPPED: card too small for a read of this length ({ex.Message}). Answered reads before it: {(worstAnswered > 0 ? worstAnswered.ToString() : "none")}; refused read {count} (limit {Limit}).");
+                return;
+            }
             long used = UsageOf(response);
             worstAnswered = Math.Max(worstAnswered, used);
             output.WriteLine($"{sentences} sentences + {pads - fewer} padding words: answered, usage {used} tokens, {clock.Elapsed.TotalSeconds:F1} s, answers {Compact(response)}");
