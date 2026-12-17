@@ -20,51 +20,8 @@ public static unsafe class SafeTensorsStreamWriter
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(entries);
 
-        using MemoryStream headerStream = new();
-        using (Utf8JsonWriter header = new(headerStream))
-        {
-            header.WriteStartObject();
-            if (metadata is { Count: > 0 })
-            {
-                header.WritePropertyName("__metadata__");
-                header.WriteStartObject();
-                foreach (KeyValuePair<string, string> entry in metadata)
-                {
-                    header.WriteString(entry.Key, entry.Value);
-                }
-                header.WriteEndObject();
-            }
-            long offset = 0;
-            foreach (Entry entry in entries)
-            {
-                long bytes = entry.DType.ComputeByteCount(entry.Shape.ElementCount);
-                header.WritePropertyName(entry.Name);
-                header.WriteStartObject();
-                header.WriteString("dtype", SafeTensorName(entry.DType));
-                header.WritePropertyName("shape");
-                header.WriteStartArray();
-                for (int d = 0; d < entry.Shape.Rank; d++)
-                {
-                    header.WriteNumberValue(entry.Shape[d]);
-                }
-                header.WriteEndArray();
-                header.WritePropertyName("data_offsets");
-                header.WriteStartArray();
-                header.WriteNumberValue(offset);
-                header.WriteNumberValue(offset + bytes);
-                header.WriteEndArray();
-                header.WriteEndObject();
-                offset += bytes;
-            }
-            header.WriteEndObject();
-        }
-
-        // The header is padded with spaces to an 8-byte boundary, as the safetensors format expects.
-        byte[] headerBytes = headerStream.ToArray();
-        int padded = (headerBytes.Length + 7) & ~7;
-        byte[] header8 = new byte[padded];
-        Array.Fill(header8, (byte)' ');
-        Buffer.BlockCopy(headerBytes, 0, header8, 0, headerBytes.Length);
+        byte[] header8 = BuildHeader([.. entries.Select(entry => (entry.Name, entry.DType, entry.Shape))], metadata);
+        int padded = header8.Length;
 
         string staging = $"{path}.{Guid.NewGuid():N}.staging";
         try
@@ -110,6 +67,54 @@ public static unsafe class SafeTensorsStreamWriter
                 File.Delete(staging);
             }
         }
+    }
+
+    /// <summary>The JSON header for <paramref name="tensors"/> laid out back to back in order, padded with spaces to an 8-byte boundary as the safetensors format expects.</summary>
+    internal static byte[] BuildHeader(IReadOnlyList<(string Name, DType DType, TensorShape Shape)> tensors, IReadOnlyDictionary<string, string>? metadata)
+    {
+        using MemoryStream headerStream = new();
+        using (Utf8JsonWriter header = new(headerStream))
+        {
+            header.WriteStartObject();
+            if (metadata is { Count: > 0 })
+            {
+                header.WritePropertyName("__metadata__");
+                header.WriteStartObject();
+                foreach (KeyValuePair<string, string> entry in metadata)
+                {
+                    header.WriteString(entry.Key, entry.Value);
+                }
+                header.WriteEndObject();
+            }
+            long offset = 0;
+            foreach ((string name, DType dtype, TensorShape shape) in tensors)
+            {
+                long bytes = dtype.ComputeByteCount(shape.ElementCount);
+                header.WritePropertyName(name);
+                header.WriteStartObject();
+                header.WriteString("dtype", SafeTensorName(dtype));
+                header.WritePropertyName("shape");
+                header.WriteStartArray();
+                for (int d = 0; d < shape.Rank; d++)
+                {
+                    header.WriteNumberValue(shape[d]);
+                }
+                header.WriteEndArray();
+                header.WritePropertyName("data_offsets");
+                header.WriteStartArray();
+                header.WriteNumberValue(offset);
+                header.WriteNumberValue(offset + bytes);
+                header.WriteEndArray();
+                header.WriteEndObject();
+                offset += bytes;
+            }
+            header.WriteEndObject();
+        }
+        byte[] headerBytes = headerStream.ToArray();
+        byte[] padded = new byte[(headerBytes.Length + 7) & ~7];
+        Array.Fill(padded, (byte)' ');
+        Buffer.BlockCopy(headerBytes, 0, padded, 0, headerBytes.Length);
+        return padded;
     }
 
     private static string SafeTensorName(DType dtype) => dtype.IsQuantized
