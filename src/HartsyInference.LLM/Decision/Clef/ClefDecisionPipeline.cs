@@ -248,7 +248,7 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
             throw new HartsyInferenceException($"The release has no {lmHeadKey}, which the joint head reads as the options' embeddings.");
         }
         Qwen35Model trunk = Qwen35Model.FromHuggingFace(backbone, backboneConfig, maxLength);
-        return Assemble(ClefBackbones.ForQwen35(trunk, lmHead, backboneConfig.HiddenSize), head, headConfig, tokenizer, maxLength, loaders);
+        return Assemble(ClefBackbones.ForQwen35(trunk, lmHead, backboneConfig.HiddenSize), head, headConfig, tokenizer, maxLength, loaders, refuseControlLiterals: true);
     }
 
     /// <summary>Joins a trunk and the head; on a failure the trunk is disposed, so a caller hands over its ownership either way.</summary>
