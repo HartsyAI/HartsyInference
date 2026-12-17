@@ -72,35 +72,29 @@ public sealed class Grog3DTextureStage
             throw new ArgumentException($"The shape latent must hold one (batch, x, y, z) cell per row; got {shape.Coords.Length} values for {shape.Count} rows.", nameof(shape));
         cancellationToken.ThrowIfCancellationRequested();
         int channels = (int)(shape.Feats.Shape.ElementCount / shape.Count);
+        // SampleFlow owns the conditioning: prepare hands it back and SampleFlow disposes it once, after the flow.
         Grog3DFlowConditioning? conditioning = null;
-        try
-        {
-            return Trellis2TextureFlowStage.SampleFlow(
-                backend,
-                () => _open(cancellationToken),
-                _label,
-                shape,
-                s => new TorchCompatibleNoise.Stream(seed).Randn(s),
-                parameters,
-                step =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    onStep?.Invoke(step);
-                },
-                new float[channels],
-                Ones(channels),
-                _mean,
-                _std,
-                requireProjection: false,
-                [squareTokens, cameraTokens],
-                (flow, x, shapeLatent, tModel, conditional) => flow.Forward(
-                    backend, x, shapeLatent, shape.Coords, tModel, conditional ? conditioning!.Context : conditioning!.NullContext, null, conditioning.Residuals),
-                weights => conditioning = Grog3DFlowConditioning.Create(backend, weights, squareTokens, cameraTokens, points, shape.Coords, cancellationToken));
-        }
-        finally
-        {
-            conditioning?.Dispose();
-        }
+        return Trellis2TextureFlowStage.SampleFlow(
+            backend,
+            () => _open(cancellationToken),
+            _label,
+            shape,
+            s => new TorchCompatibleNoise.Stream(seed).Randn(s),
+            parameters,
+            step =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                onStep?.Invoke(step);
+            },
+            new float[channels],
+            Ones(channels),
+            _mean,
+            _std,
+            requireProjection: false,
+            [squareTokens, cameraTokens],
+            (flow, x, shapeLatent, tModel, conditional) => flow.Forward(
+                backend, x, shapeLatent, shape.Coords, tModel, conditional ? conditioning!.Context : conditioning!.NullContext, null, conditioning.Residuals),
+            weights => conditioning = Grog3DFlowConditioning.Create(backend, weights, squareTokens, cameraTokens, points, shape.Coords, cancellationToken));
     }
 
     private static float[] Ones(int count)

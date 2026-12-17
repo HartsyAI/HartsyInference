@@ -124,4 +124,51 @@ public sealed class Grog3DTextureStageParityTests
         Assert.False(opened);
         Assert.Throws<ArgumentException>(() => new Grog3DTextureStage("x", _ => throw new InvalidOperationException(), [0f], [1f, 2f]));
     }
+
+    /// <summary>Counts tensors disposed again after they were already disposed, on this thread only.</summary>
+    private sealed class RepeatedDisposeCounter : TensorLifetimeProbe
+    {
+        private readonly int _thread = Environment.CurrentManagedThreadId;
+
+        public int Repeats { get; private set; }
+
+        public override void OnCreated(Tensor tensor)
+        {
+        }
+
+        public override void OnMaterializing(Tensor tensor)
+        {
+        }
+
+        public override void OnDisposed(Tensor tensor, bool alreadyDisposed)
+        {
+            if (alreadyDisposed && Environment.CurrentManagedThreadId == _thread)
+            {
+                Repeats++;
+            }
+        }
+    }
+
+    [Fact]
+    public void TheStage_DisposesEachTensorOnce_AndTheConditioningOnce()
+    {
+        using Grog3DFixtureFile f = Grog3DFixtureFile.Open("grog3d_stage_tiny.safetensors");
+        using Grog3DFlowParityTests.Fixture tex = Grog3DFlowParityTests.Fixture.Open("tex");
+        using Tensor tokens = f.Tensor("tex.scene.cond"), camera = f.Tensor("tex.scene.camera_tokens");
+        using CpuBackend backend = new();
+        SparseTensor shape = Shape(f);
+        RepeatedDisposeCounter counter = new();
+        Tensor.LifetimeProbe = counter;
+        try
+        {
+            SparseTensor sample = Stage(tex).Sample(backend, shape, tokens, camera, Points(f), Seed, Sampler());
+            sample.Feats.Dispose();
+        }
+        finally
+        {
+            Tensor.LifetimeProbe = null;
+        }
+
+        Assert.Equal(0, counter.Repeats);
+    }
 }
