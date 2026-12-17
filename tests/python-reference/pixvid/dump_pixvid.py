@@ -43,6 +43,7 @@ SCALE, MEAN, STD = 3.782557725906372, (0.5012582540512085, 0.0017895993078127503
     (0.2590807378292084, 0.03746064752340317, 0.05287377908825874)
 # Uniform, distinct per frame (the last one under the 0.05 floor), and uniform under the floor.
 TINY_TIMESTEPS = {"uniform": (600, 600, 600, 600), "frames": (900, 400, 600, 20), "low": (20, 20, 20, 20)}
+DTYPES = {"f32": torch.float32, "bf16": torch.bfloat16}
 REAL_TIMESTEPS = (999, 400, 20)
 
 
@@ -183,7 +184,7 @@ def encode_context(model, stored, text, dtype):
     return context
 
 
-def real(weights: Path, out: Path, name: str, timesteps: list[int]) -> None:
+def real(weights: Path, out: Path, name: str, timesteps: list[int], dtypes: list[str]) -> None:
     out.mkdir(parents=True, exist_ok=True)
     rng = torch.Generator().manual_seed(20261216)
     config = MODELS[name]
@@ -196,7 +197,8 @@ def real(weights: Path, out: Path, name: str, timesteps: list[int]) -> None:
     store = {"text": text}
 
     with torch.no_grad():
-        for dtype, prefix in ((torch.float32, "f32"), (torch.bfloat16, "bf16")):
+        for prefix in dtypes:
+            dtype = DTYPES[prefix]
             widen = set_dtype(model, stored, dtype)
             context = encode_context(model, stored, text, dtype)
             for step in timesteps:
@@ -209,13 +211,14 @@ def real(weights: Path, out: Path, name: str, timesteps: list[int]) -> None:
                 for handle in handles:
                     handle.remove()
                 print(prefix, step, float(store[f"{prefix}.{step}.v"].float().square().mean().sqrt()), f"{time.time() - began:.0f} s", flush=True)
+                # After every step: a 14B pass takes 15 minutes on a CPU in F32 and over an hour in BF16, so a run that is stopped keeps the rest.
+                save_file({k: v.detach().float().clone().contiguous() for k, v in store.items()}, str(out / f"pixvid_{name}_reference.safetensors"))
             for handle in widen:
                 handle.remove()
-    for step in timesteps:
+    for step in timesteps if len(dtypes) == 2 else []:
         for stage in ("block.0", f"block.{config.num_layers - 1}", "x0", "v"):
             a, b = store[f"bf16.{step}.{stage}"].float(), store[f"f32.{step}.{stage}"].float()
             print(f"upstream BF16 against its F32, t={step} {stage}: relative RMS {float((a - b).norm() / b.norm()):.3e}")
-    save_file({k: v.detach().float().clone().contiguous() for k, v in store.items()}, str(out / f"pixvid_{name}_reference.safetensors"))
 
 
 def main() -> None:
@@ -225,8 +228,9 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model", choices=MODELS, default="t2v-1p3b-480p")
     parser.add_argument("--timesteps", type=int, nargs="+", default=REAL_TIMESTEPS)
+    parser.add_argument("--dtypes", choices=DTYPES, nargs="+", default=list(DTYPES))
     args = parser.parse_args()
-    tiny(args.out) if args.mode == "tiny" else real(args.weights, args.out, args.model, args.timesteps)
+    tiny(args.out) if args.mode == "tiny" else real(args.weights, args.out, args.model, args.timesteps, args.dtypes)
 
 
 if __name__ == "__main__":
