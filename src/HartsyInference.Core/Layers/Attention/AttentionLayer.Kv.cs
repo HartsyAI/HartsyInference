@@ -16,6 +16,8 @@ public sealed partial class AttentionLayer
         int layer, int kvLayer, in KvAttentionCall call, OperandOwnership consume = OperandOwnership.All)
     {
         using AttentionEvidenceContext evidence = AttentionEvidence.Context("attention.kv", layer);
+        // A source that keeps nothing is attended over without being appended to: the call reads its own operands, as with no source.
+        if (source is { RetainsKv: false }) source = null;
         bool ownQ = (consume & OperandOwnership.Query) != 0;
         bool ownK = kMh is not null && (consume & OperandOwnership.Key) != 0;
         bool ownV = vMh is not null && (consume & OperandOwnership.Value) != 0;
@@ -65,7 +67,7 @@ public sealed partial class AttentionLayer
                 throw new ArgumentException($"{call.KvLength} keys do not fit buffers of {keys.Shape[2]} and {values.Shape[2]} rows.", nameof(call));
             attn ??= new Tensor(new TensorShape(qMh.Shape[0], _config.Heads, qMh.Shape[2], _config.HeadDim), _config.ComputeDType ?? qMh.DType);
             AttentionCall flash = AttentionCall.FromFlashAttention(attn, qMh, keys, values, call.KvLength, !call.Bidirectional,
-                call.QueryOffset, _config.EffectiveScale, call.Softcap, call.Sinks, call.SlidingWindow, call.AlibiSlopes);
+                call.QueryOffset, _config.EffectiveScale, call.Softcap, call.Sinks, call.SlidingWindow, call.AlibiSlopes) with { Numerics = call.Numerics };
             using Tensor? widened = call.Bias is null ? null : WidenToKeyRows(call.Bias, keys.Shape[2]);
             if (call.Bias is not null) flash = flash with { Mask = flash.Mask with { Bias = widened ?? call.Bias } };
             backend.Attention(in flash);

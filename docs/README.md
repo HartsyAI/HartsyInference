@@ -30,6 +30,7 @@ git preserves removed history.
 | Hunyuan3D Paint (texturing): pins, hashes, licence, 2.5D UNet, renderer and bake, reuse map | [Research/HUNYUAN3D_PAINT_ARCHITECTURE.md](Research/HUNYUAN3D_PAINT_ARCHITECTURE.md) |
 | Hunyuan3D Part (P3-SAM segmentation, X-Part decomposition): pins, weights, licence, reuse map | [Research/HUNYUAN3D_PART_ARCHITECTURE.md](Research/HUNYUAN3D_PART_ARCHITECTURE.md) |
 | FLUX.3 Image Klein: architecture, gap analysis against BFL code, licence and gating, file sizes, real-weight results | [Research/FLUX3_KLEIN_ARCHITECTURE.md](Research/FLUX3_KLEIN_ARCHITECTURE.md) |
+| ACE Music V1 Flash (songs from a description and lyrics): stages, licence limits and credit, options, known static, what is missing | [Checklists/MODEL_STATUS_AUDIO.md](Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash) |
 | Unlimited-SVG (image to SVG text): pins, licence, tower and decoder shape, reference method, evidence, what the pictures show, limits | [Research/UNLIMITED_SVG_ARCHITECTURE.md](Research/UNLIMITED_SVG_ARCHITECTURE.md) |
 | Haru-4B and Haru-122B (full-duplex speech-to-speech): pins, constants, frame loop, codec key map, reuse map, the NVFP4 mixture-of-experts trunk, evidence | [Research/HARU_ARCHITECTURE.md](Research/HARU_ARCHITECTURE.md) |
 | Bernini-R (ByteDance, Wan 2.1 1.3B and Wan 2.2 A14B fine-tunes): pins, what differs from plain Wan, guidance modes, memory | [Research/BERNINI_R_ARCHITECTURE.md](Research/BERNINI_R_ARCHITECTURE.md) |

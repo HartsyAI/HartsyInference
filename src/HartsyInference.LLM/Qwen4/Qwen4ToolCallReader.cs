@@ -72,6 +72,15 @@ public sealed partial class Qwen4ToolCallReader
         return true;
     }
 
+    /// <summary>The function name at the start of a call body that never closed, once its <c>&lt;function=…&gt;</c> header was written in
+    /// full; null before.</summary>
+    public static string? ReadOpenCallName(string body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        Match header = HeaderRegex().Match(body);
+        return header.Success && header.Groups["name"].Value.Length > 0 ? header.Groups["name"].Value : null;
+    }
+
     private static bool TryParseJson(string raw, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out JsonDocument? doc)
     {
         doc = null;
@@ -90,6 +99,9 @@ public sealed partial class Qwen4ToolCallReader
     // The reference full-matches "<tool_call>" + body + "</tool_call>"; the markers are control ids here, so the body alone is matched.
     [GeneratedRegex(@"\A\r?\n<function=(?<name>.*?)>\r?\n(?<body>.*?)</function>\r?\n\z", RegexOptions.Singleline | RegexOptions.CultureInvariant)]
     private static partial Regex CallRegex();
+
+    [GeneratedRegex(@"\A\r?\n<function=(?<name>[^>\r\n]*)>", RegexOptions.CultureInvariant)]
+    private static partial Regex HeaderRegex();
 
     [GeneratedRegex(@"(?:\A|\r?\n)<parameter=(?<key>.*?)>\r?\n(?<value>.*?)\r?\n</parameter>", RegexOptions.Singleline | RegexOptions.CultureInvariant)]
     private static partial Regex ParameterRegex();

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace HartsyInference.Engine.Requests;
 
 /// <summary>Token accounting of a finished text request; the draft counts are zero when speculative decoding was off.</summary>
@@ -11,6 +13,11 @@ public readonly record struct TextUsage(
 
     /// <summary>Decode wall time in milliseconds (the tokens after the first); 0 when the path did not time it.</summary>
     public double DecodeMilliseconds { get; init; }
+
+    /// <summary>True when the reply ended inside a tool call that never closed (the token limit cut it): that call's text was returned as the end of
+    /// the answer, not as a call. The request log and the API's <c>timings</c> name it <c>tool_call_truncated</c>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ToolCallTruncated { get; init; }
 
     /// <summary>Prompt tokens the prefill ran: the prompt less the tokens a reused prefix supplied (<see cref="CachedPromptTokens"/>).</summary>
     public int EvaluatedPromptTokens => Math.Max(0, PromptTokens - CachedPromptTokens);

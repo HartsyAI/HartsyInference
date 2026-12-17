@@ -48,8 +48,7 @@ public sealed unsafe class WanVacePipeline : DiffusionPipelineBase
         ThrowIfDisposed();
         int sp = _config.VaeSpatialCompression, tp = _config.VaeTemporalCompression;
         int pixT = (int)controlRgbClip.Shape[2], pixH = (int)controlRgbClip.Shape[3], pixW = (int)controlRgbClip.Shape[4];
-        if (pixH % sp != 0 || pixW % sp != 0)
-            throw new ArgumentException($"control H/W must be divisible by {sp}.");
+        WanVideoPipeline.RequireWholePatches(pixW, pixH, _config, "Wan-VACE");
         if ((pixT - 1) % tp != 0)
             throw new ArgumentException($"control frame count must satisfy (T-1) % {tp} == 0; got {pixT}.");
         if (controlMask is not null &&

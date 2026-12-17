@@ -51,8 +51,7 @@ public sealed unsafe partial class WanVideoPipeline
         ArgumentNullException.ThrowIfNull(request);
         int seed = request.Seed ?? SeedGenerator.RandomSeed();
         int sp = _config.VaeSpatialCompression, tp = _config.VaeTemporalCompression;
-        if (request.Width % (sp * _config.PatchSize.W) != 0 || request.Height % (sp * _config.PatchSize.H) != 0)
-            throw new ArgumentException($"Width and height must be multiples of {sp * _config.PatchSize.W}; got {request.Width}x{request.Height}.", nameof(request));
+        RequireWholePatches(request.Width, request.Height, _config, "Wan-Video");
         if (numFrames < 1 || (numFrames - 1) % tp != 0)
             throw new ArgumentException($"num_frames must satisfy (num_frames-1) % {tp} == 0; got {numFrames}.", nameof(numFrames));
 
