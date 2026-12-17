@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
@@ -13,11 +14,17 @@ internal sealed class MusicRunner(
     /// <summary>Optional score-planning delegate; left null by models that render straight from the prompt.</summary>
     internal Func<IBackend, MusicRequest, StagedProgress?, CancellationToken, ScorePlanResult>? Planner { get; init; }
 
+    /// <summary>The checkpoint identity a stage bundle records; null for a family that saves no stages.</summary>
+    internal CheckpointIdentity? Identity { get; init; }
+
     /// <summary>Optional context-budget delegate; left null by models with no token budget to report.</summary>
     internal Func<MusicRequest, ScorePlanResult>? Budgeter { get; init; }
 
     /// <inheritdoc/>
     public int SampleRate => sampleRate;
+
+    /// <inheritdoc/>
+    public CheckpointIdentity? StageIdentity => Identity;
 
     /// <inheritdoc/>
     public MusicAudio Synthesize(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken cancel)

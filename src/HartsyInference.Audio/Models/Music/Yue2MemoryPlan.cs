@@ -35,6 +35,13 @@ internal readonly record struct Yue2MemoryEstimate(long ScoreCache, long Semanti
     /// ends, so the language model's caches are still held when the acoustic stage allocates its own; measured resident peaks sit with the two added, not the larger one.</summary>
     public long ResidentWorking => Math.Max(ArWorking + AcousticWorking, DecodeTile);
 
+    /// <summary>The estimate of a run that starts at <paramref name="from"/>: the caches of the stages it skips are not held.</summary>
+    public Yue2MemoryEstimate Resumed(Yue2Stage from) => this with
+    {
+        ScoreCache = from >= Yue2Stage.Semantic ? 0 : ScoreCache,
+        SemanticCaches = from >= Yue2Stage.Acoustic ? 0 : SemanticCaches,
+    };
+
     /// <summary>The peak of a run that holds one stage's weights at a time.</summary>
     public long SequentialPeak(long arWeights, long acousticWeights, long vaeWeights)
         => Math.Max(Math.Max(arWeights + ArWorking, acousticWeights + AcousticWorking), vaeWeights + DecodeTile);

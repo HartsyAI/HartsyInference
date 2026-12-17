@@ -20,9 +20,9 @@ internal static class TinyOobleck
     };
 
     /// <summary>The decoder's weights in <paramref name="dtype"/>; <paramref name="omit"/> leaves one key out.</summary>
-    internal static Dictionary<string, Tensor> Weights(DType dtype, string? omit = null, int channels = 4, int inputChannels = 4)
+    internal static Dictionary<string, Tensor> Weights(DType dtype, string? omit = null, int channels = 4, int inputChannels = 4, int seed = 7)
     {
-        Random random = new(7);
+        Random random = new(seed);
         Dictionary<string, Tensor> w = [];
         void Add(string key, params long[] dims)
         {

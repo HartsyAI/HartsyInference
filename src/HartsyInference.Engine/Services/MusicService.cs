@@ -75,7 +75,7 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, FootprintOf(descriptor, request)), ct => FlushOnFailure(throttle, async () =>
         {
             bool resident = _engine.AudioRuntime.Music.IsResident(key);
             StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
@@ -84,13 +84,15 @@ public sealed partial class MusicService : IMusicService
             IMusicRunner runner = await _engine.AudioRuntime.Music
                 .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            return Render(runner, backend, request, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes);
+            MusicRequest run = await WithDecoderAsync(descriptor, checkedRequest.DecoderName, request, ct).ConfigureAwait(false);
+            return Render(runner, backend, run, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes, descriptor.StageSchema);
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
     /// <summary>Synthesizes <paramref name="request"/> on the loaded runner and wraps the audio as the result: the one render every music run ends in, with or without the score steps.</summary>
     private static AudioResult Render(IMusicRunner runner, IBackend backend, MusicRequest request, StagedProgress staged, CancellationToken ct, string key,
-        WavSampleFormat wavFormat, IReadOnlyList<string> ignored, IReadOnlyList<string> scoreWarnings, IReadOnlyDictionary<string, string>? stepNotes)
+        WavSampleFormat wavFormat, IReadOnlyList<string> ignored, IReadOnlyList<string> scoreWarnings, IReadOnlyDictionary<string, string>? stepNotes,
+        StageSchema? stageSchema = null)
     {
         long started = Environment.TickCount64;
         MusicAudio audio = runner.Synthesize(backend, request, staged, ct);
@@ -103,7 +105,7 @@ public sealed partial class MusicService : IMusicService
             + $"({(audio.Right is null ? "mono" : "stereo")}) in {Environment.TickCount64 - started}ms.");
         byte[] wav = AudioClipCodec.EncodeWav(audio.Left, audio.Right, runner.SampleRate, wavFormat);
         staged.Complete();
-        return new AudioResult
+        AudioResult result = new AudioResult
         {
             Data = wav,
             Format = "wav",
@@ -111,6 +113,7 @@ public sealed partial class MusicService : IMusicService
             SampleRate = runner.SampleRate,
             Meta = BuildMeta(key, request.Seed, audio, ignored, wavFormat, scoreWarnings, stepNotes),
         };
+        return WithStages(result, stageSchema, runner, request, audio);
     }
 
     /// <inheritdoc/>
@@ -143,7 +146,7 @@ public sealed partial class MusicService : IMusicService
 
     /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>
     private readonly record struct CheckedRequest(AudioModelSelector Selector, MusicRequest Request, IReadOnlyList<string> Ignored,
-        IReadOnlyList<string> ScoreWarnings, ScoreSteps Steps);
+        IReadOnlyList<string> ScoreWarnings, ScoreSteps Steps, StageResume? Resume = null, string? DecoderName = null);
 
     /// <summary>The one request check behind <see cref="Validate"/>, <see cref="GenerateAsync"/>, <see cref="PlanScoreAsync"/> and <see cref="BudgetAsync"/>: it resolves the
     /// family, its limits and inputs, and the defaults, and opens no backend, loads nothing and logs nothing. <paramref name="scoreWhat"/> is set for a score pass, which a family with no score planning refuses.</summary>
@@ -151,7 +154,7 @@ public sealed partial class MusicService : IMusicService
     {
         ArgumentNullException.ThrowIfNull(request);
         // An instrumental song needs no lyrics, and a style is optional too: the steps have words of their own for both.
-        if (scoreWhat is null && !request.Instrumental && !HasPromptOrConditioning(spec, request))
+        if (scoreWhat is null && request.ResumeFrom is null && !request.Instrumental && !HasPromptOrConditioning(spec, request))
         {
             throw new ArgumentException("No prompt, genre, video or reference audio supplied to generate music.", nameof(request));
         }
@@ -174,14 +177,15 @@ public sealed partial class MusicService : IMusicService
         }
         ValidateEditingModes(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
-        ScoreSteps steps = MusicScoreSteps.Decide(constraints, request);
+        (StageResume? resume, string? decoderName) = CheckStages(spec, selector, constraints, scoreWhat, ref request, ref ignored);
+        ScoreSteps steps = resume is null ? MusicScoreSteps.Decide(constraints, request) : ScoreSteps.None;
         if (steps.Instrumental && !steps.Transcribe && !steps.PlansFirst)
         {
             // A score the caller wrote that cannot be made instrumental is refused here, with everything else, before anything is fetched.
             MusicScoreSteps.Instrumentalize(request, MusicScoreSteps.ScoreOrigin.Given, keepChords: true, callerMode: MusicScoreSteps.CallerMode(request));
         }
         request = WithRecipeDefaults(selector, recipe, variant, constraints, request);
-        return new CheckedRequest(selector, request, ignored, ScoreProblems(constraints, request), steps);
+        return new CheckedRequest(selector, request, ignored, ScoreProblems(constraints, request), steps, resume, decoderName);
     }
 
     /// <summary>The problems and warnings of a score the request brings, for a family that takes one. The score is still used exactly as written;
@@ -327,6 +331,10 @@ public sealed partial class MusicService : IMusicService
             Logs.Verbose($"[Audio][Music] {what} for {key} in {Environment.TickCount64 - started}ms "
                 + $"({result.ScoreTokens} score tokens, {result.BudgetSeconds:0.0}s of audio budget).");
             staged?.Complete();
+            if (plansScore && request.SaveStages && descriptor.StageSchema is { } stageSchema)
+            {
+                result = result with { StageBundle = MusicStageRun.Bundle(stageSchema, runner.StageIdentity, request, result.Outputs), Outputs = null };
+            }
             if (ignored.Count > 0) result = result with { IgnoredInputs = ignored };
             return scoreWarnings.Count == 0 ? result : result with { ScoreWarnings = scoreWarnings };
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
@@ -335,7 +343,7 @@ public sealed partial class MusicService : IMusicService
     /// <summary>The runtime job for <paramref name="key"/>'s runner, its weights sized from what the descriptor's
     /// <paramref name="checkpointKey"/> names before any <c>|</c>: a placed checkpoint file or folder, or a downloaded
     /// repo. A layer-split load spreads its weights over several devices, so the whole checkpoint is no one device's need.</summary>
-    private AudioJob Job(string key, string checkpointKey, MusicLoadContext loadContext)
+    private AudioJob Job(string key, string checkpointKey, MusicLoadContext loadContext, long? footprint = null)
     {
         if (loadContext.IsSharded)
         {
@@ -343,7 +351,7 @@ public sealed partial class MusicService : IMusicService
         }
         int bar = checkpointKey.IndexOf('|');
         string weights = bar < 0 ? checkpointKey : checkpointKey[..bar];
-        return new AudioJob(_engine.AudioRuntime.Music, key, () => AudioWeightFootprint.Estimate(weights, "music"));
+        return new AudioJob(_engine.AudioRuntime.Music, key, () => footprint ?? AudioWeightFootprint.Estimate(weights, "music"));
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>

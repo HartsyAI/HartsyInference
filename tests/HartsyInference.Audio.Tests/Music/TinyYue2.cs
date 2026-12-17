@@ -78,9 +78,9 @@ internal static class TinyYue2
 
     /// <summary>A whole pipeline over fresh weights with its stages exposed.</summary>
     /// <param name="mergedDelta">Added to every query projection of both stacks before they load, as a merged LoRA would be; zero leaves the weights alone.</param>
-    internal static YuePartsOf Parts(float mergedDelta = 0f)
+    internal static YuePartsOf Parts(float mergedDelta = 0f, Yue2Config? custom = null, int vaeSeed = 7)
     {
-        Yue2Config config = Config;
+        Yue2Config config = custom ?? Config;
         Yue2ArLm ar = new(config);
         Dictionary<string, Tensor> arWeights = ArWeights(config.Ar);
         Dictionary<string, Tensor> acousticWeights = AcousticWeights(config);
@@ -90,7 +90,7 @@ internal static class TinyYue2
         Yue2AcousticTransformer acoustic = new(config);
         acoustic.LoadWeights(acousticWeights);
         OobleckVae vae = new(TinyOobleck.ConfigWith(4, config.LatentDim));
-        vae.LoadWeights(TinyOobleck.Weights(DType.F32, inputChannels: config.LatentDim));
+        vae.LoadWeights(TinyOobleck.Weights(DType.F32, inputChannels: config.LatentDim, seed: vaeSeed));
         return new YuePartsOf(config, ar, acoustic, vae, new Yue2Pipeline(config, new Yue2Tokenizer(TokenizerJson()), ar, acoustic, vae),
             arWeights, acousticWeights);
     }
