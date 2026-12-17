@@ -286,6 +286,7 @@ public static class AudioEndpoints
         SampleRate = result.SampleRate,
         Turns = result.Turns,
         Meta = result.Meta,
+        StageBundle = result.StageBundle,
         SavedPath = savedPath,
     };
 
