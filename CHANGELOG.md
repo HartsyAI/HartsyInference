@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.485
+## alpha.487
 
 - Cohere Transcribe 2 (`coheretranscribe`, 2B, and `coheretranscribe:nano`, Apache-2.0, 14 languages) transcribes through `hartsy transcribe -m coheretranscribe`, the Transcribe service and the OpenAI-style endpoint; `--timestamps` gives one start and end per word from the model's two alignment heads, `--align-text` times a script or lyrics you already have, and audio over 35 s is cut at the quietest point and joined. On an RTX 3060 28 test clips in 14 languages gave 56 of 56 transcripts and every word time equal to the official code's (word error rate 9.25 %, 0.078 real-time factor, peak card use 6.2 GB), and a 62 s clip through two chunks matched it to the word and the hundredth of a second. The nano is built and matches stage by stage, but its own word times were not compared.
+
+## alpha.485
+
+- A reply cut off inside a tool call by `max_tokens` now comes back as partial text with a warning (Qwen4 and the shared control-token parser) instead of an empty reply.
 
 ## alpha.484
 
