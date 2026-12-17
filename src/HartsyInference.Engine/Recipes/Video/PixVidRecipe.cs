@@ -56,6 +56,14 @@ public sealed class PixVidRecipe : IVideoRecipe
     };
 
     /// <inheritdoc/>
+    public ModelVariantCatalog? Variants => PixVidVariants.Catalog;
+
+    /// <inheritdoc/>
+    /// <remarks>The 960p model was trained on 960x1664 clips only.</remarks>
+    public VideoDefaults DefaultsFor(ResolvedModelVariant? variant) =>
+        variant?.Is(PixVidVariants.P960) == true ? Defaults with { Width = 1664, Height = 960 } : Defaults;
+
+    /// <inheritdoc/>
     /// <remarks>A token frame is one video frame, so every count up to the trained length is on the grid.</remarks>
     public VideoConstraints Constraints { get; } = new() { Frames = FrameGrid.StepPlusOne(1, FrameNormalization.SnapNearest, MaxFrames) };
 
@@ -80,7 +88,8 @@ public sealed class PixVidRecipe : IVideoRecipe
         List<IDisposable> loaders = [];
         try
         {
-            CheckpointSource source = CheckpointSource.Open(context.CheckpointPath, CheckpointOpenOptions.ForResidentNvfp4(context.TransformerBackends));
+            CheckpointSource source = CheckpointSource.OpenShards(HfCheckpointDirectory.CheckpointFiles(context.CheckpointPath),
+                CheckpointOpenOptions.ForResidentNvfp4(context.TransformerBackends));
             loaders.Add(source);
             Dictionary<string, Tensor> weights = WanVideoCheckpointConverter.Convert(source.Weights, source.Header.Metadata).Transformer;
             WanVideoConfig dit = WanConfigDetector.Detect(weights);
@@ -112,9 +121,10 @@ public sealed class PixVidRecipe : IVideoRecipe
         }
     }
 
-    /// <summary>The pipeline's config from the release and the colour statistics and calibration stored with the weights.</summary>
+    /// <summary>The pipeline's config from the release and the colour statistics and calibration stored with the weights. The release's pooling
+    /// multiplies the calibration.</summary>
     internal static PixelVideoConfig ConfigFor(PixVidRelease release, IReadOnlyDictionary<string, Tensor> weights) =>
-        new(release.Name, new SnrCalibration(weights["lift.scale"].AsReadOnlySpan<float>()[0]),
+        new(release.Name, new SnrCalibration(release.Pool).Compose(new SnrCalibration(weights["lift.scale"].AsReadOnlySpan<float>()[0])),
             new OkLabNormalization(weights["lift.mean"].AsReadOnlySpan<float>(), weights["lift.std"].AsReadOnlySpan<float>()),
             release.Shift, SigmaMax, release.SigmaFloor);
 
