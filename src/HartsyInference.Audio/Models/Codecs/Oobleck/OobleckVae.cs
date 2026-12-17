@@ -189,7 +189,7 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
     /// part, the finished parts stay and the rest continues with half the core down to <see cref="MinCoreFrames"/>; refused there too, it throws an
     /// <see cref="OutOfVramException"/> that <see cref="OutOfVramException.RetryCannotHelp"/> marks.</summary>
     /// <param name="cancel">Checked before each part.</param>
-    /// <param name="onPart">Gets (parts done, parts total) after each part; once a core was made smaller, (frames done, frames total).</param>
+    /// <param name="onPart">Gets (done, total) after each part, a fraction whose unit is the encoder's own: parts until a part is refused, frames after.</param>
     public unsafe Tensor EncodeInParts(IBackend backend, Tensor pcm, int coreFrames, CancellationToken cancel, Action<int, int>? onPart)
     {
         CheckEncodeInput(pcm);

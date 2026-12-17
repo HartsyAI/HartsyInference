@@ -20,7 +20,7 @@ public interface IAudioLatentEncoder
 
     /// <summary>Encodes like <see cref="EncodeMode"/> but in parts of at most <paramref name="coreFrames"/> latent frames when the encoder can, so the device
     /// holds one part's activations rather than the song's. The default is one part. <paramref name="cancel"/> is checked before each part;
-    /// <paramref name="onPart"/> gets (parts done, parts total) after each.</summary>
+    /// <paramref name="onPart"/> gets (done, total) after each. The two make a fraction: the unit is the encoder's own and may change when a part is refused.</summary>
     Tensor EncodeInParts(IBackend backend, Tensor pcm, int coreFrames, CancellationToken cancel, Action<int, int>? onPart)
     {
         cancel.ThrowIfCancellationRequested();

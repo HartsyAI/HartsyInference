@@ -20,7 +20,7 @@ internal static class OobleckParts
     /// <param name="whole">Does the whole song in one go.</param>
     /// <param name="allocate">Makes the result a part writes into; freed if the run fails.</param>
     /// <param name="part">Does the frames [start, end) into the result.</param>
-    /// <param name="onPart">Gets (parts done, parts total) after each part; once a core was made smaller, (frames done, frames total), so the fraction never goes back.</param>
+    /// <param name="onPart">Gets (done, total) after each part, a fraction whose unit is the loop's own: parts until a part is refused, frames after, so the fraction never goes back.</param>
     internal static Tensor Run(IBackend backend, string stage, int frames, int coreFrames, CancellationToken cancel, Action<int, int>? onPart,
         Func<Tensor> whole, Func<Tensor> allocate, Action<Tensor, int, int> part)
     {
