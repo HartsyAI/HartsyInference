@@ -179,6 +179,10 @@ public sealed class SpectroStreamDecoder : IDisposable
         if (frames == 0)
             return 0;
 
+        // Upstream decodes in float32. CUDA's default TF32 put the real decoder 5.9e-4 from it on an RTX 3060, and the tiny
+        // one 4.8e-4 from the CPU on an RTX 4090. Exact F32 is 1.5e-5 from upstream at the same real-time factor on the
+        // 3060 (0.424 against 0.435 with TF32).
+        using ExactGemmScope exact = new(backend);
         Tensor x = new(new TensorShape(frames, _config.NumFeatures, 1, 1), DType.F32);
         try
         {

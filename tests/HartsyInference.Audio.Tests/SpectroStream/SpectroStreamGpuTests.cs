@@ -15,6 +15,9 @@ public sealed class SpectroStreamGpuTests
     // Same op sequence as the CPU; GPU GEMM and conv kernels sum in a different order.
     private const double CpuTolerance = 1e-4;
 
+    // The decoder runs exact F32 on CUDA: 1.5e-5 from upstream on an RTX 3060, where TF32 convolutions gave 5.9e-4.
+    private const double RealTolerance = 1e-4;
+
     private readonly ITestOutputHelper _output;
 
     public SpectroStreamGpuTests(ITestOutputHelper output) => _output = output;
@@ -50,7 +53,7 @@ public sealed class SpectroStreamGpuTests
         {
             SpectroStreamFixtures.Case reference = SpectroStreamFixtures.Load("spectrostream_real_reference.safetensors", name);
             float[] wave = SpectroStreamFixtures.Decode(backend, decoder, reference.Codes, reference.Levels, 1, raw: true);
-            Assert.True(SpectroStreamFixtures.MaxAbs(wave, reference.Wave, $"cuda {name} wave", _output) < 1e-3);
+            Assert.True(SpectroStreamFixtures.MaxAbs(wave, reference.Wave, $"cuda {name} wave", _output) < RealTolerance);
         }
     }
 
