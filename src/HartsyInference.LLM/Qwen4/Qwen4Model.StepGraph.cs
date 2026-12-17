@@ -12,6 +12,10 @@ namespace HartsyInference.LLM.Qwen4;
 // The decode step (one text token) as captured device work. Every attention layer reads its position from a device buffer and appends at it,
 // and rotates by a resident table, so a step's device work is the same whatever the position; the stream between the host parts (the
 // embedding, the n-gram layer, a stage boundary, the final rows) is split into segments, each captured once into a graph and replayed.
+// TODO(qwen4): decode is 1-11% behind llama.cpp on means and 0.6-2.4% on medians (2 x RTX 4090, 7.5-9.0 ms per token at 512-32k, after #1821). Find the next
+// per-token cost in the captured segments (the profile in docs/Research/PROFILING_METHODOLOGY.md) and close it without changing the bits.
+// TODO(qwen4): the first capture of a cold model logs CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (benign: the step runs eagerly, the next captures). Find what first-touches
+// inside the capture despite the eager warm-up step and move it into a pre-warm so the log line goes away.
 public sealed partial class Qwen4Model
 {
     // Rows of the first resident rotary table; it doubles when a step passes it.

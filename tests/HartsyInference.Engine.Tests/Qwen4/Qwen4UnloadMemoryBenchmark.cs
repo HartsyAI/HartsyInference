@@ -123,6 +123,8 @@ public sealed partial class Qwen4UnloadMemoryBenchmark(ITestOutputHelper output)
         string report = Report(log.ToString(), records);
         output.WriteLine(report);
         if (Environment.GetEnvironmentVariable("QWEN4_UNLOAD_OUT") is { Length: > 0 } outPath) File.WriteAllText(outPath, report);
+        // TODO(qwen4): this fails when the GPU lacks the free memory for the load; it should skip with a message naming the free and needed bytes, as the
+        // real-weight facts skip without a file. Tell a refused-for-memory load (an expected skip) from a real failure.
         if (failure is not null) throw new InvalidOperationException($"A cycle failed: {failure.Message}", failure);
         if (Environment.GetEnvironmentVariable("QWEN4_UNLOAD_MAX_GROWTH_MB") is { Length: > 0 } limitText)
         {
