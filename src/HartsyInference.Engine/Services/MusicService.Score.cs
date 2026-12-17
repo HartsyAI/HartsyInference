@@ -82,7 +82,7 @@ public sealed partial class MusicService
         return FlushOnFailure(throttle, async () =>
         {
             ScoreWork work = new ScoreWork(checkedRequest);
-            StagedProgress staged = new StagedProgress(ScoreStages(steps, descriptor, request, _engine.AudioRuntime.Music.IsResident(key)), throttle);
+            StagedProgress staged = new StagedProgress(ScoreStages(steps, descriptor, request, ResidentAtStart(steps, key)), throttle);
             MusicRequest prepared = await PrepareScoreAsync(checkedRequest, work, staged, cancel).ConfigureAwait(false);
             return await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
             {
@@ -118,7 +118,7 @@ public sealed partial class MusicService
         {
             ScoreWork work = new ScoreWork(checkedRequest);
             StagedProgress? staged = throttle is null ? null
-                : new StagedProgress(Compose(steps, steps.PlansFirst ? [(MusicStageNames.Score, PlanWeight)] : [], _engine.AudioRuntime.Music.IsResident(key)), throttle);
+                : new StagedProgress(Compose(steps, steps.PlansFirst ? [(MusicStageNames.Score, PlanWeight)] : [], ResidentAtStart(steps, key)), throttle);
             MusicRequest prepared = await PrepareScoreAsync(checkedRequest, work, staged, cancel).ConfigureAwait(false);
             if (!needsModel)
             {
@@ -149,6 +149,26 @@ public sealed partial class MusicService
         return warnings.Count == 0 ? result : result with { ScoreWarnings = warnings };
     }
 
+    /// <summary>The warning for an instrumental request whose lyrics hold sung words, which no instrumental song sings; null when it holds none. Logs it once, here.</summary>
+    private static string? DroppedWordsNotice(MusicRequest request)
+    {
+        if (!request.Instrumental || !AbcInstrumentalPrompt.HasSungWords(request.Prompt))
+        {
+            return null;
+        }
+        const string dropped = "The lyrics hold sung words; an instrumental song has none, so the words were dropped.";
+        Logs.Warning($"{LogTag} {dropped}");
+        return dropped;
+    }
+
+    /// <summary>The result notes of a run with no score step: only the dropped words of a family that makes its own instrumental song.</summary>
+    private static IReadOnlyDictionary<string, string>? PlainNotes(MusicRequest request)
+        => DroppedWordsNotice(request) is null ? null : new Dictionary<string, string> { [InstrumentalLyricsDroppedKey] = "true" };
+
+    /// <summary>Whether the stage table counts the music model as loaded. A run that transcribes first cannot know: making room for the transcriber may evict the music model, so
+    /// the table keeps its loading stage and a model that stayed simply skips it.</summary>
+    private bool ResidentAtStart(ScoreSteps steps, string key) => !steps.Transcribe && _engine.AudioRuntime.Music.IsResident(key);
+
     /// <summary>Refuses the CPU for a cover before anything is fetched or loaded: the transcriber of a recording needs a GPU.</summary>
     private void RequireTranscriberDevice(ScoreSteps steps)
     {
@@ -161,10 +181,8 @@ public sealed partial class MusicService
     {
         ScoreSteps steps = checkedRequest.Steps;
         MusicRequest request = checkedRequest.Request;
-        if (steps.Instrumental && AbcInstrumentalPrompt.HasSungWords(request.Prompt))
+        if (DroppedWordsNotice(request) is { } dropped)
         {
-            const string dropped = "The lyrics hold sung words; an instrumental song is sent only the section tags of its score, so the words were dropped.";
-            Logs.Warning($"{LogTag} {dropped}");
             work.Notes[InstrumentalLyricsDroppedKey] = "true";
             work.Notices.Add(dropped);
         }

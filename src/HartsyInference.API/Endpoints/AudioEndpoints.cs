@@ -206,6 +206,21 @@ public static class AudioEndpoints
             }
         });
 
+        // The whole score of a recording, for reading and editing: both renderings, the seconds, the window count and whether it was cut. The model must write scores (sheetsage2).
+        app.MapPost("/v1/native/transcribe/score", async (NativeTranscribeRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
+        {
+            ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Transcribe);
+            try
+            {
+                ScoreTranscriptResult result = await queue.EnqueueAsync(() => engine.Transcribe.RunScoreAsync(spec, req.Request, ct), ct);
+                return Results.Ok(result);
+            }
+            catch (Exception ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
+        });
+
         app.MapPost("/v1/native/voice-convert", async (NativeVoiceConvertRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
         {
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.VoiceConvert);

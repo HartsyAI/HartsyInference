@@ -1,0 +1,251 @@
+{
+ "styles": [
+  {
+   "input": null,
+   "output": "Instrumental, Expressive instrumental music, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "",
+   "output": "Instrumental, Expressive instrumental music, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Pop",
+   "output": "Instrumental, Pop, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "pop, upbeat.",
+   "output": "Instrumental, pop, upbeat, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Instrumental",
+   "output": "Instrumental, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "instrumental jazz",
+   "output": "instrumental jazz, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "INSTRUMENTAL, lush strings,",
+   "output": "INSTRUMENTAL, lush strings, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Instrumentally rich",
+   "output": "Instrumental, Instrumentally rich, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "instrumental-ish piano",
+   "output": "instrumental-ish piano, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Jazz, no vocals",
+   "output": "Instrumental, Jazz, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Jazz, NO SINGING, No Choir",
+   "output": "Instrumental, Jazz, NO SINGING, No Choir, no vocals, no spoken words."
+  },
+  {
+   "input": "ambient. no spoken words",
+   "output": "Instrumental, ambient. no spoken words, no vocals, no singing, no choir."
+  },
+  {
+   "input": "  lofi hip hop  ",
+   "output": "Instrumental, lofi hip hop, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "rock...",
+   "output": "Instrumental, rock, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "rock,.,.",
+   "output": "Instrumental, rock, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Instrumental, no vocals, no singing, no choir, no spoken words.",
+   "output": "Instrumental, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "piano, no vocals, no singing, no choir, no spoken words",
+   "output": "Instrumental, piano, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Instrumental.",
+   "output": "Instrumental, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": ",",
+   "output": "Instrumental, , no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": ".",
+   "output": "Instrumental, , no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Éclectic piano",
+   "output": "Instrumental, Éclectic piano, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "ünderscore",
+   "output": "Instrumental, ünderscore, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "instrumental\tpiano",
+   "output": "instrumental\tpiano, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "instrumental_piano",
+   "output": "Instrumental, instrumental_piano, no vocals, no singing, no choir, no spoken words."
+  },
+  {
+   "input": "Instrumental; strings",
+   "output": "Instrumental; strings, no vocals, no singing, no choir, no spoken words."
+  }
+ ],
+ "defaultStyle": "Instrumental, Expressive instrumental music, no vocals, no singing, no choir, no spoken words.",
+ "planningStyle": "Instrumental, warm lyrical acoustic piano, no vocals, no singing, no choir",
+ "planningLyrics": "[Intro]\n\n[Verse]\n\n[Chorus]\n\n[Outro]\n",
+ "lyricTags": [
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% intro\n% verse\n% chorus\n% outro\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Intro]\n\n[Verse]\n\n[Chorus]\n\n[Outro]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% pre-chorus\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Pre-Chorus]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\n% pre-chorus\n% chorus\n% bridge\n% interlude\n% instrumental\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse]\n\n[Pre-Chorus]\n\n[Chorus]\n\n[Bridge]\n\n[Interlude]\n\n[Instrumental]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": ""
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\n% verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse]\n\n[Verse]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% zzz\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Zzz]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% éclair\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Éclair]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% hello world\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Hello World]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% a1b2c\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[A1B2C]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% it's\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[It'S]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% ǆ\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[ǅ]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% ß\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Ss]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% VERSE\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% ver-se\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Ver-Se]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% x_y\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[X_Y]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% ΑΣ\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Ας]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n%verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": ""
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse \nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse ]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% \nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[]\n"
+  },
+  {
+   "abc": "X:1\r\nT:\r\nM:4/4\r\nL:1/32\r\nQ:1/4=96\r\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\r\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\r\nK:C\r\n% verse\r\nV: Vocal\r\nZ|\r\nV: Ins\r\nC32|\r\n",
+   "tags": "[Verse]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse V: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse]\n"
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\u000bV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "tags": "[Verse]\n"
+  }
+ ],
+ "sections": [
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": false
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% intro\n% verse\n% chorus\n% outro\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": false
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% pre-chorus\n% chorus\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": false
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\n% verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% zzz\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% Verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse\n% chorus\n% verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": false
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% chorus\n% chorus\n% verse\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": false
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% verse \n% chorus\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% instrumental\n% instrumental\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  },
+  {
+   "abc": "X:1\nT:\nM:4/4\nL:1/32\nQ:1/4=96\nV: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"\nV: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"\nK:C\n% intro\n% intro\n% intro\nV: Vocal\nZ|\nV: Ins\nC32|\n",
+   "refused": true
+  }
+ ]
+}

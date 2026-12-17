@@ -27,5 +27,8 @@ internal sealed class SttModelDescriptor
     internal Func<string, string?>? ResolveRevision { get; init; }
 
     /// <summary>Refuses a backend the model cannot run on, before anything is fetched or loaded; null for a model that runs anywhere. The load path calls the same check, so a runner is never built that its device could not use.</summary>
+    /// <summary>The model writes a score of music rather than text of speech, so its full result is a <see cref="Requests.ScoreTranscriptResult"/>.</summary>
+    internal bool WritesScore { get; init; }
+
     internal Action<IBackend>? RequireBackend { get; init; }
 }

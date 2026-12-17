@@ -66,6 +66,7 @@ public sealed partial class MusicService : IMusicService
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
+        IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
         return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
         {
@@ -76,7 +77,7 @@ public sealed partial class MusicService : IMusicService
             IMusicRunner runner = await _engine.AudioRuntime.Music
                 .GetOrLoadAsync(key, token => descriptor.LoadAsync(loadContext, selector, token), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            return Render(runner, backend, request, staged, ct, key, wavFormat, ignored, scoreWarnings, stepNotes: null);
+            return Render(runner, backend, request, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes);
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
@@ -150,6 +151,11 @@ public sealed partial class MusicService : IMusicService
         ValidateEditingModes(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
         ScoreSteps steps = MusicScoreSteps.Decide(constraints, request);
+        if (steps.Instrumental && !steps.Transcribe && !steps.PlansFirst)
+        {
+            // A score the caller wrote that cannot be made instrumental is refused here, with everything else, before anything is fetched.
+            MusicScoreSteps.Instrumentalize(request, MusicScoreSteps.ScoreOrigin.Given, keepChords: true, callerMode: MusicScoreSteps.CallerMode(request));
+        }
         request = WithRecipeDefaults(selector, recipe, variant, constraints, request);
         return new CheckedRequest(selector, request, ignored, ScoreProblems(constraints, request), steps);
     }

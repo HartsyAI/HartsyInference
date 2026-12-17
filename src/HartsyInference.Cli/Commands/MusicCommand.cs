@@ -14,8 +14,8 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
     public sealed class Settings : PlacementCliSettings
     {
         /// <summary>The music description.</summary>
-        [CommandArgument(0, "<prompt>")]
-        [Description("The music description (e.g. \"upbeat electronic dance music\").")]
+        [CommandArgument(0, "[prompt]")]
+        [Description("The music description (e.g. \"upbeat electronic dance music\"); for the song models the lyrics. May be left out with --instrumental.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id, optionally with a variant (e.g. acestep:turbo, yue:en-cot).</summary>
@@ -137,8 +137,26 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         public int? MinTokens { get; init; }
 
         [CommandOption("--score-only")]
-        [Description("YuE2: write the ABC score and stop, without rendering audio. Seconds rather than minutes — edit the score, then pass it back with --abc.")]
+        [Description("YuE2: write the ABC score and stop, without rendering audio. Seconds rather than minutes — edit the score, then pass it back with --abc. "
+            + "With --cover it writes the score transcribed from the recording (melody only, or with its chords with --keep-harmony) and loads no music model; with --instrumental, the instrumental version of the score.")]
         public bool ScoreOnly { get; init; }
+
+        /// <summary>A recording to cover.</summary>
+        [CommandOption("--cover")]
+        [Description("YuE2: a recording to cover. It is transcribed into a melody score on the GPU, then rendered in the style of --genre with your lyrics; --duration sets the length as for any song. "
+            + "Not with --abc. The transcriber needs a GPU and leaves it before the music model loads.")]
+        public string Cover { get; init; } = "";
+
+        /// <summary>Keep the recording's chords in a cover.</summary>
+        [CommandOption("--keep-harmony")]
+        [Description("YuE2 with --cover: keep the chords of the recording (full planning) instead of the melody alone. Without --cover it is ignored.")]
+        public bool KeepHarmony { get; init; }
+
+        /// <summary>No singing.</summary>
+        [CommandOption("--instrumental")]
+        [Description("A song with no singing. YuE2 moves the vocal melody of its score (the --abc score, the --cover transcription, or one the model plans first) to the instrumental voice and sends only the section tags as lyrics. "
+            + "ACE-Step, ACE Music V1 Flash and MiniMax Music 3 send [Instrumental] as the lyrics; other models refuse it.")]
+        public bool Instrumental { get; init; }
 
         /// <summary>Sample format of the saved WAV.</summary>
         [CommandOption("--wav-format")]
@@ -154,7 +172,9 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
-        if (!CommandRunner.RequireNonEmpty(settings.Prompt, "A prompt is required.", out int exitCode))
+        int exitCode = 0;
+        // An instrumental song needs no lyrics, and its style has a default of its own.
+        if (!settings.Instrumental && !CommandRunner.RequireNonEmpty(settings.Prompt, "A prompt is required.", out exitCode))
             return exitCode;
 
         // --model-path is an override for a local checkpoint (or a user-placed ACE-Step/YuE folder); it is NOT
@@ -186,6 +206,9 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         PutIfSet(parameters, "penalty-window", settings.PenaltyWindow);
         PutIfSet(parameters, "min-tokens", settings.MinTokens);
         parameters.Put("score-only", settings.ScoreOnly ? "true" : "false");
+        parameters.Put("cover", settings.Cover);
+        parameters.Put("keep-harmony", settings.KeepHarmony ? "true" : "false");
+        parameters.Put("instrumental", settings.Instrumental ? "true" : "false");
         parameters.Put("wav-format", settings.WavFormat);
 
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
@@ -193,7 +216,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         (int? gpu, EngineOptions? engineOptions) = PlacementCli.Build(settings, settings.Backend,
             HartsyInference.Engine.Modality.Music, PlacementCli.TryModelBytes(settings.Model));
-        return CommandRunner.Run(Modality.Music, spec, settings.Prompt, parameters, settings.Backend, settings.Quiet,
+        return CommandRunner.Run(Modality.Music, spec, settings.Prompt ?? "", parameters, settings.Backend, settings.Quiet,
             settings.Output, label, showResponseRule: false, gpu, engineOptions);
     }
 

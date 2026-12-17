@@ -45,7 +45,7 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
         MaxDurationSeconds = 600,
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Shift | MusicInputs.Solver
             | MusicInputs.GuidanceType | MusicInputs.CfgInterval | MusicInputs.Metas | MusicInputs.VocalLanguage
-            | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint | MusicInputs.Cover,
+            | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint | MusicInputs.Cover | MusicInputs.Instrumental,
         Refused = MusicInputs.Erg,
         LengthFromSource = MusicInputs.Cover | MusicInputs.Repaint,
     };
@@ -55,7 +55,7 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
     {
         MaxDurationSeconds = V1MaxDurationSeconds,
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Solver | MusicInputs.GuidanceType
-            | MusicInputs.Erg | MusicInputs.VocalLanguage,
+            | MusicInputs.Erg | MusicInputs.VocalLanguage | MusicInputs.Instrumental,
         Refused = MusicInputs.LmPlanner,
     };
 

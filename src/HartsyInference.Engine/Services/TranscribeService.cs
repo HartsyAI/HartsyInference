@@ -117,6 +117,9 @@ public sealed class TranscribeService : ITranscribeService
         descriptor.RequireBackend?.Invoke(_engine.Backend);
     }
 
+    /// <inheritdoc/>
+    public bool WritesScore(ModelSpec spec) => ResolveTarget(spec).Descriptor.WritesScore;
+
     /// <summary>The score transcription of <see cref="RunScoreAsync(ModelSpec, AudioRequest, CancellationToken)"/> with its progress and its release.</summary>
     internal Task<ScoreTranscriptResult> RunScoreAsync(ModelSpec spec, AudioRequest request, ScoreRun run, CancellationToken cancel)
     {
@@ -150,7 +153,7 @@ public sealed class TranscribeService : ITranscribeService
             {
                 if (run.ReleaseAfter)
                 {
-                    _engine.AudioRuntime.Release(_engine.AudioRuntime.Stt, repo, backend);
+                    _engine.AudioRuntime.Release(_engine.AudioRuntime.Stt, repo, backend, runner => runner.Weights);
                 }
             }
         }, cancel);

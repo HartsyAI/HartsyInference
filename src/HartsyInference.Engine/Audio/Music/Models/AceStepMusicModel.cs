@@ -226,7 +226,7 @@ internal static class AceStepMusicModel
             Tensor textHidden = EncodeQwenText(device, TokenizeWithEos(textPrompt, tail: "\n"));
             // Upstream _format_lyrics; "[Instrumental]" is the upstream convention for no vocals.
             string language = string.IsNullOrWhiteSpace(request.VocalLanguage) ? "en" : request.VocalLanguage;
-            string lyrics = string.IsNullOrWhiteSpace(request.Prompt) ? "[Instrumental]" : request.Prompt;
+            string lyrics = request.Instrumental || string.IsNullOrWhiteSpace(request.Prompt) ? "[Instrumental]" : request.Prompt;
             Tensor lyricHidden = EmbedQwenLyrics(TokenizeWithEos($"# Languages\n{language}\n\n# Lyric\n{lyrics}"));
             device.Sync();
             device.FreeWeights(qwen.EnumerateWeights());

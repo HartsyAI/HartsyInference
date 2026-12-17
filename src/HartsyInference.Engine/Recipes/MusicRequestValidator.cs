@@ -51,7 +51,8 @@ internal static class MusicRequestValidator
         new(MusicInputs.Continuation, nameof(MusicRequest.Continuation), r => Present(r.Continuation), Refuse: true),
         new(MusicInputs.Repaint, nameof(MusicRequest.Repaint), r => Present(r.Repaint), Refuse: true),
         new(MusicInputs.Cover | MusicInputs.ScoreCover, nameof(MusicRequest.Cover), r => Present(r.Cover), Refuse: true),
-        new(MusicInputs.Cover, nameof(MusicRequest.CoverStrength), r => r.CoverStrength is not null),
+        // Only with a cover: a client may send the strength with every request (AudioLab does), and then it says nothing about the cover.
+        new(MusicInputs.Cover, nameof(MusicRequest.CoverStrength), r => r.CoverStrength is not null && Present(r.Cover)),
         new(MusicInputs.ScoreCover, nameof(MusicRequest.KeepHarmony), r => r.KeepHarmony, Unread: r => !Present(r.Cover)),
         new(MusicInputs.Instrumental | MusicInputs.ScoreInstrumental, nameof(MusicRequest.Instrumental), r => r.Instrumental, Refuse: true),
         new(MusicInputs.ReferenceAudio, nameof(MusicRequest.ReferenceAudio), r => Present(r.ReferenceAudio), Refuse: true),

@@ -152,6 +152,9 @@ public sealed class SheetSage2Pipeline : IDisposable
             duration, plan.Count, truncated);
     }
 
+    /// <summary>Every loaded weight of the encoder and the decoder, for a caller that frees them from the device.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => _encoder.EnumerateWeights().Concat(_decoder.EnumerateWeights());
+
     /// <inheritdoc/>
     public void Dispose()
     {

@@ -53,7 +53,7 @@ public static class CommandRunner
             string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: outputDir is not null);
             if (saved is not null)
                 AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape(saved)}[/]");
-            if (saved is not null && artifact.Kind == ArtifactKind.Audio)
+            if (saved is not null && artifact.Companions.Count > 0)
             {
                 string stem = Path.Combine(Path.GetDirectoryName(saved)!, Path.GetFileNameWithoutExtension(saved));
                 foreach ((string suffix, _) in artifact.Companions)
