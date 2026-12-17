@@ -55,5 +55,20 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
 
         string text = await response.Content.ReadAsStringAsync();
         Assert.True(status == response.StatusCode, $"{route}: {(int)response.StatusCode} {text}");
+        if (request.Contains("\"loras\""))
+        {
+            if (route.EndsWith("/stream", StringComparison.Ordinal))
+            {
+                // The stream opens and reaches its loading stage; the checkpoint format check fails there, and the error event is generic.
+                // This row does not show that no model loads: it shows that the stream reaches loading.
+                Assert.Contains("\"stage\":\"loading\"", text);
+                Assert.Contains("event: error", text);
+            }
+            else
+            {
+                // The music route answers before any load: the checkpoint format check, which reads only the header, is the answer.
+                Assert.Contains("neither safetensors nor GGUF", text);
+            }
+        }
     }
 }
