@@ -3,10 +3,10 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Gguf;
 using Xunit;
 
-namespace HartsyInference.ModelAssets.Tests;
+namespace HartsyInference.ModelAssets.Tests.Parity;
 
 /// <summary>The Q2_K decode against gguf-py 0.17.1's <c>gguf.quants.dequantize</c>, a decoder outside this codebase.</summary>
-public sealed class GgufQ2KReferenceDecodeTests
+public sealed class GgufQ2KReferenceParityTests
 {
     /// <summary>Seven blocks: the first two of <c>blocks.0.attn.out_proj.weight</c> in unsloth's
     /// <c>minimax_h3_fl2va_pruned-Q2_K.gguf</c> (sha256 <c>696866a3…</c>), then five random blocks whose scales are zero, an F16

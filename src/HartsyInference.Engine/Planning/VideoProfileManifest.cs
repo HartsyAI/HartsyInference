@@ -64,15 +64,13 @@ internal static class VideoProfileManifest
             Rejected("5ca6696fe1cd9a8f254594ac67ee541f151b2377735dea3557364bd868270463",
                 "minimax-h3-ref2va-pulpcut-input-major", "PulpCut Ref2VA input-major ConvRot",
                 "This input-major ConvRot layout is incompatible with Hartsy's output-major int8 linear contract."),
-            // Every Q2_K weight of blocks 0 and 25 decodes on the CPU codec bit for bit as gguf-py 0.17.1 decodes it,
-            // and sits at 0.28 relative RMS from the Q4_K sibling's. The Ref2VA Q2_K and UD-Q2_K_XL builds were never
-            // run and stay unrecognized.
+            // Evidence in PARITY_VERIFICATION.md. The Ref2VA Q2_K and UD-Q2_K_XL builds were never run, so stay unknown.
             Rejected("696866a3c98ea0bb7e96b8a273aafb7c588ca8e6fb669303956eb270cedb68aa",
                 "minimax-h3-fl2va-base-q2-k-gguf", "MiniMax-H3 FL2VA pruned Q2_K GGUF",
                 "This Q2_K build renders a dark repeating lattice with no subject at settings where the Q4_K build "
                 + "from the same repack renders the scene. Hartsy decodes its weights bit for bit as the GGUF reference "
-                + "decoder does, and they sit at 0.28 relative RMS from the Q4_K build's, so the loss is most likely "
-                + "the 2-bit quantization itself. Use the Q4_K build instead.",
+                + "decoder does, and they stay close to the Q4_K build's, so the loss is most likely the 2-bit "
+                + "quantization itself. Use the Q4_K build instead.",
                 VideoRejectionCodes.UnusableBuild),
 
             Adapter("5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",

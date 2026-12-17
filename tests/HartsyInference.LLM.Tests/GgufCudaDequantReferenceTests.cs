@@ -6,7 +6,7 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests;
 
-/// <summary>The CUDA GGUF dequant kernels against the CPU codecs, which <c>GgufQ2KReferenceDecodeTests</c> ties to gguf-py for Q2_K.
+/// <summary>The CUDA GGUF dequant kernels against the CPU codecs, which <c>GgufQ2KReferenceParityTests</c> ties to gguf-py for Q2_K.
 /// The kernel writes F16 from an F32 expression the compiler may contract into a fused multiply-add, so each value may sit one F16
 /// step from the CPU decode rounded to F16, and no further.</summary>
 [Trait("Category", "GpuIntegration")]
@@ -34,12 +34,13 @@ public sealed class GgufCudaDequantReferenceTests
         ReadOnlySpan<float> got = gpu.AsReadOnlySpan<float>();
         Assert.Equal(want.Length, got.Length);
         for (int i = 0; i < want.Length; i++)
-        {
-            short expected = BitConverter.HalfToInt16Bits((Half)want[i]);
-            short actual = BitConverter.HalfToInt16Bits((Half)got[i]);
-            // Same sign and at most one F16 code apart.
-            Assert.True(expected == actual || ((expected ^ actual) >= 0 && Math.Abs(expected - actual) <= 1),
-                $"{name}[{i}]: GPU {got[i]} against CPU {want[i]}");
-        }
+            Assert.True(Math.Abs(OrderedHalf(want[i]) - OrderedHalf(got[i])) <= 1, $"{name}[{i}]: GPU {got[i]} against CPU {want[i]}");
+    }
+
+    /// <summary>F16 code of a value on a signed integer line where adjacent F16 values differ by one and both zeros map to 0.</summary>
+    private static int OrderedHalf(float value)
+    {
+        short bits = BitConverter.HalfToInt16Bits((Half)value);
+        return bits < 0 ? -(bits & 0x7FFF) : bits;
     }
 }
