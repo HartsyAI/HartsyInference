@@ -10,7 +10,7 @@ using HartsyInference.ModelAssets.Checkpoints;
 namespace HartsyInference.Engine.Services;
 
 /// <summary>Typed decisions behind <c>/v1/systemone</c>. A checkpoint is a Hugging Face directory; one pipeline is cached per directory. Cloudflare Clef
-/// is a sharded backbone with <c>joint_head.safetensors</c> and <c>tokenizer.json</c>; NVIDIA Nemotron Decision is one <c>model.safetensors</c> whose
+/// is a sharded backbone with <c>joint_head.safetensors</c> and <c>tokenizer.json</c> (Qwen3.5), Clef-2 the same with a Qwen4 backbone (<c>model_type</c> <c>qwen4_moe</c>, <c>tiktoken.model</c>); NVIDIA Nemotron Decision is one <c>model.safetensors</c> whose
 /// <c>config.json</c> names <c>NemotronForDecision</c>, with <c>decision.json</c>.</summary>
 public sealed class DecisionService : IDecisionService, IDisposable
 {
@@ -80,6 +80,6 @@ public sealed class DecisionService : IDecisionService, IDisposable
             CheckpointOpenOptions options = backend.Device == DeviceKind.Cpu ? new CheckpointOpenOptions() : CheckpointOpenOptions.ForResidentNvfp4([backend]);
             return NemotronDecisionPipeline.Open(dir, options);
         }
-        return ClefDecisionPipeline.Open(dir);
+        return ClefDecisionPipeline.Open(dir, backend);
     }
 }
