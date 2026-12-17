@@ -7,6 +7,9 @@ namespace HartsyInference.Engine.Audio.LiveMusic;
 /// weights are, and how to build it.</summary>
 internal interface ILiveMusicModelFamily
 {
+    /// <summary>Whether this family serves <paramref name="spec"/>: its catalogue row, or a bare path.</summary>
+    bool Handles(ModelSpec spec);
+
     /// <summary>The model folder <paramref name="spec"/> names; it is also the runner's cache key.</summary>
     string ResolveFolder(ModelSpec spec);
 

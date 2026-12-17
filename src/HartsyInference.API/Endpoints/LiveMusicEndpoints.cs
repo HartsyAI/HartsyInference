@@ -24,10 +24,16 @@ namespace HartsyInference.API.Endpoints;
 /// <c>{"type":"stats",...}</c> every few seconds and at the end, and <c>{"type":"error","message":"..."}</c>.</para>
 /// <para><b>Control.</b> The client sends text: <c>{"type":"style","prompt":"a jazz piano trio"}</c> or <c>{"type":"style","tokens":[...]}</c>
 /// (an empty prompt and no tokens mask the style), <c>{"type":"sampling","temperature":1.0,"topK":30}</c>, and <c>{"type":"close"}</c>. A change
-/// lands at the first frame that starts after it; the frames already sent stay as they are. Binary messages are ignored.</para>
+/// applies from the acknowledgement's <c>frame</c>, or the one after if a frame was being made; the frames already sent stay as they are.
+/// Binary messages are ignored.</para>
+/// <para><b>End.</b> On <c>close</c> the frames already made are sent, then the final stats and a normal close. If the stream fails, or the
+/// engine releases the model under it, the frames made so far are sent, then an error event, the final stats and a close with
+/// <c>InternalServerError</c> or <c>EndpointUnavailable</c>.</para>
 /// <para><b>Pacing.</b> The server runs at most <c>leadFrames</c> ahead of playback, counted from the ready message, so a change is heard about
 /// that many frames later. A device that cannot keep up sends frames as fast as it makes them, and the stats count the frames that came late.
-/// Only the open runs in the long-running queue; the stream holds the model, not a queue slot, until it closes.</para></remarks>
+/// Only the open runs in the long-running queue; the stream holds the model, not a queue slot, until it closes. One stream is open at a
+/// time, as each one keeps its own state on the device and two already halve the speed; a second open is refused with an error.</para>
+/// </remarks>
 public static class LiveMusicEndpoints
 {
     private const string Route = "/v1/native/live-music/ws";
@@ -35,15 +41,24 @@ public static class LiveMusicEndpoints
     /// <summary>Frames between statistics events (5 s at 40 ms frames).</summary>
     private const int StatsEveryFrames = 125;
 
+    /// <summary>Streams open at once.</summary>
+    private const int MaxStreams = 1;
+
+    /// <summary>How long the last messages of a stream may take to go out.</summary>
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(10);
+
+    private static int _open;
+
     /// <summary>Maps <c>/v1/native/live-music/ws</c>.</summary>
     public static void MapLiveMusicEndpoints(this WebApplication app)
     {
-        app.MapGet(Route, async (HttpContext ctx, IInferenceEngine engine, [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue) =>
+        app.MapGet(Route, async (HttpContext ctx, IInferenceEngine engine,
+            [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue) =>
         {
             if (!ctx.WebSockets.IsWebSocketRequest)
             {
-                await HartsyInferenceServiceExtensions.WriteErrorAsync(
-                    ctx, StatusCodes.Status400BadRequest, "This route is a WebSocket: connect with ws:// or wss:// and send the open message first.", "invalid_request_error");
+                await HartsyInferenceServiceExtensions.WriteErrorAsync(ctx, StatusCodes.Status400BadRequest,
+                    "This route is a WebSocket: connect with ws:// or wss:// and send the open message first.", "invalid_request_error");
                 return;
             }
             using WebSocket socket = await ctx.WebSockets.AcceptWebSocketAsync();
@@ -68,11 +83,17 @@ public static class LiveMusicEndpoints
         ILiveMusicSession? session = null;
         WebSocketCloseStatus status = WebSocketCloseStatus.NormalClosure;
         Counters counters = new();
+        bool counted = false;
         try
         {
             NativeLiveMusicOpenRequest open = await ReadOpenAsync(socket, json, aborted);
             bool pcm16 = ParseFormat(open.Format);
             ModelSpec spec = ModelResolver.Resolve(open.Model, open.ModelPath, Modality.LiveMusic);
+            counted = true;
+            if (Interlocked.Increment(ref _open) > MaxStreams)
+            {
+                throw new InvalidOperationException("A live music stream is already open on this server; close it first.");
+            }
             session = await queue.EnqueueAsync(() => engine.LiveMusic.OpenAsync(spec, open.Request, aborted), aborted);
             double frameMs = session.FrameSamples * 1000.0 / session.SampleRate;
             await WebSocketMessaging.SendJsonAsync(socket, json, new
@@ -86,32 +107,36 @@ public static class LiveMusicEndpoints
                 format = pcm16 ? "pcm16" : "f32",
             }, aborted);
 
-            // The reader has its own token: cancelling a pending read aborts the socket, which would lose the last messages.
+            // Only the generator is stopped by a token. The sender drains the outbox until the generator completes it, and the reader
+            // has its own token: cancelling a pending send or read aborts the socket, which would lose the last messages.
             using CancellationTokenSource work = CancellationTokenSource.CreateLinkedTokenSource(aborted);
             using CancellationTokenSource listen = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+            using CancellationTokenSource sending = CancellationTokenSource.CreateLinkedTokenSource(aborted);
             Channel<Outgoing> outbox = Channel.CreateBounded<Outgoing>(new BoundedChannelOptions(64) { SingleReader = true });
-            Task send = SendAsync(socket, json, outbox.Reader, work.Token);
-            Task generate = Task.Factory.StartNew(() => GenerateAsync(session, open.LeadFrames, pcm16, outbox.Writer, counters, work.Token),
-                work.Token, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+            Task send = SendAsync(socket, json, outbox.Reader, sending.Token);
+            Task generate = Task.Run(() => GenerateAsync(session, open.LeadFrames, pcm16, outbox.Writer, counters, work.Token), work.Token);
             Task receive = ReceiveAsync(socket, session, outbox.Writer, listen.Token);
             Task first = await Task.WhenAny(receive, generate, send);
-            if (first == generate)
-            {
-                // The generator completed the outbox; the frames it made before it stopped still go out, then the error.
-                await WebSocketMessaging.Swallow(send);
-            }
             await work.CancelAsync();
-            Exception? failure = first != receive && first.IsFaulted ? first.Exception!.GetBaseException() : null;
-            await WebSocketMessaging.Swallow(generate);
-            await WebSocketMessaging.Swallow(send);
-            if (failure is not null && failure is not (WebSocketException or OperationCanceledException or ObjectDisposedException))
+            await Settle(generate);
+            // A client that stopped reading would hold the last sends forever; past this wait they are cut off.
+            Task drained = Settle(send);
+            if (await Task.WhenAny(drained, Task.Delay(DrainTimeout)) != drained)
             {
-                Logs.Warning($"[LiveMusic] A stream ended with an error: {failure.Message}");
-                await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "error", message = failure.Message }, CancellationToken.None);
-                status = WebSocketCloseStatus.InternalServerError;
+                await sending.CancelAsync();
+                await Settle(send);
             }
-            await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "stats", final = true, stats = Stats(counters, frameMs) },
-                CancellationToken.None);
+            if (first == generate && !aborted.IsCancellationRequested && Failure(generate) is { } failure)
+            {
+                // The generator stopped by itself: a failure, or the engine released the model (a closed lease or a cancelled gate).
+                bool released = failure is ObjectDisposedException or OperationCanceledException;
+                string message = released ? "The stream was closed: the engine released the model." : failure.Message;
+                Logs.Warning($"[LiveMusic] A stream ended with an error: {message}");
+                await SendLastAsync(socket, json, new { type = "error", message });
+                status = released ? WebSocketCloseStatus.EndpointUnavailable : WebSocketCloseStatus.InternalServerError;
+            }
+            Release();
+            await SendLastAsync(socket, json, new { type = "stats", final = true, stats = Stats(counters, frameMs) });
             if (first != receive)
             {
                 await WebSocketMessaging.CloseOutputAsync(socket, status, "stream ended");
@@ -130,7 +155,7 @@ public static class LiveMusicEndpoints
         catch (Exception ex) when (ex is not WebSocketException)
         {
             Logs.Warning($"[LiveMusic] A stream ended with an error: {ex.Message}");
-            await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "error", message = ex.Message }, CancellationToken.None);
+            await SendLastAsync(socket, json, new { type = "error", message = ex.Message });
             status = WebSocketCloseStatus.InternalServerError;
         }
         catch (WebSocketException)
@@ -139,10 +164,39 @@ public static class LiveMusicEndpoints
         }
         finally
         {
-            session?.Dispose();
+            Release();
             await WebSocketMessaging.CloseAsync(socket, status, "stream ended");
         }
+
+        // Frees the model and the stream's place before the close goes out, so a client may open the next stream as soon as it sees it.
+        void Release()
+        {
+            session?.Dispose();
+            session = null;
+            if (counted)
+            {
+                counted = false;
+                Interlocked.Decrement(ref _open);
+            }
+        }
     }
+
+    private static async Task SendLastAsync(WebSocket socket, JsonSerializerOptions json, object message)
+    {
+        using CancellationTokenSource timeout = new(DrainTimeout);
+        await WebSocketMessaging.Swallow(WebSocketMessaging.SendJsonAsync(socket, json, message, timeout.Token));
+    }
+
+    /// <summary>Waits for <paramref name="task"/> to end, whatever its outcome; <see cref="Failure"/> reads the outcome.</summary>
+    private static Task Settle(Task task) =>
+        task.ContinueWith(static _ => { }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    private static Exception? Failure(Task task) => task.Status switch
+    {
+        TaskStatus.Faulted => task.Exception!.GetBaseException(),
+        TaskStatus.Canceled => new OperationCanceledException(),
+        _ => null,
+    };
 
     private static async Task<NativeLiveMusicOpenRequest> ReadOpenAsync(WebSocket socket, JsonSerializerOptions json, CancellationToken ct)
     {
@@ -254,33 +308,46 @@ public static class LiveMusicEndpoints
                 {
                     reply = new { type = "error", message = ex.Message };
                 }
-                // Never waits: once the stream stops nobody drains the outbox, and an acknowledgement is not worth a hang.
-                if (reply is not null)
+                // Waits for room, so a slow reader does not lose an acknowledgement; once the stream has stopped the outbox is complete.
+                if (reply is not null && !await TryReplyAsync(outbox, reply, ct))
                 {
-                    outbox.TryWrite(new Outgoing(null, reply));
+                    return;
                 }
             }
         }
     }
 
-    /// <summary>Applies <c>{"type":"style","prompt":...}</c> or <c>{"type":"style","tokens":[...]}</c>.</summary>
+    private static async Task<bool> TryReplyAsync(ChannelWriter<Outgoing> outbox, object reply, CancellationToken ct)
+    {
+        try
+        {
+            await outbox.WriteAsync(new Outgoing(null, reply), ct);
+            return true;
+        }
+        catch (ChannelClosedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Applies <c>{"type":"style","prompt":...}</c> or <c>{"type":"style","tokens":[...]}</c>. The frame is read after the change,
+    /// since a text style takes MusicCoCa some frames to embed.</summary>
     internal static object ApplyStyle(ILiveMusicSession session, JsonElement message)
     {
-        long frame = session.FramesGenerated;
         if (message.TryGetProperty("tokens", out JsonElement tokens) && tokens.ValueKind == JsonValueKind.Array)
         {
             int[] values = [.. tokens.EnumerateArray().Select(t => t.GetInt32())];
             session.SetStyleTokens(values);
-            return new { type = "style", frame, tokens = values };
+            return new { type = "style", frame = session.FramesGenerated, tokens = values };
         }
         string? prompt = message.TryGetProperty("prompt", out JsonElement p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
         if (string.IsNullOrWhiteSpace(prompt))
         {
             session.SetStyleTokens(null);
-            return new { type = "style", frame, tokens = Array.Empty<int>() };
+            return new { type = "style", frame = session.FramesGenerated, tokens = Array.Empty<int>() };
         }
         IReadOnlyList<int> set = session.SetStyle(prompt);
-        return new { type = "style", frame, prompt, tokens = set };
+        return new { type = "style", frame = session.FramesGenerated, prompt, tokens = set };
     }
 
     /// <summary>Applies <c>{"type":"sampling","temperature":t,"topK":k}</c>.</summary>
@@ -316,7 +383,8 @@ public static class LiveMusicEndpoints
         {
             if (pcm16)
             {
-                BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(i * 2, 2), (short)Math.Clamp((int)MathF.Round(frame[i] * 32767f), -32768, 32767));
+                short sample = (short)Math.Clamp((int)MathF.Round(frame[i] * 32767f), -32768, 32767);
+                BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(i * 2, 2), sample);
             }
             else
             {

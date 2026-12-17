@@ -53,6 +53,8 @@ public sealed class LiveMusicCliTests
 
         Assert.Throws<ArgumentException>(() => LiveMusicCommand.Parameters(new LiveMusicCommand.Settings { Then = ["soon:b"] }));
         Assert.Throws<ArgumentException>(() => LiveMusicCommand.Parameters(new LiveMusicCommand.Settings { Seconds = 0 }));
+        Assert.Throws<ArgumentException>(() => LiveMusicCommand.Parameters(new LiveMusicCommand.Settings { Seconds = 3601 }));
+        Assert.Throws<ArgumentException>(() => LiveMusicCommand.Parameters(new LiveMusicCommand.Settings { Then = ["1:a\n2:b"] }));
     }
 
     [Fact]
@@ -62,7 +64,7 @@ public sealed class LiveMusicCliTests
         IInferenceEngine engine = FakeEngine.Create(stream);
         ParamState parameters = LiveMusicCommand.Parameters(new LiveMusicCommand.Settings
         {
-            Style = "disco funk", Seconds = 1, Then = ["0.5:a jazz piano trio", "0.1:ambient"], Seed = 9,
+            Style = "disco funk", Seconds = 1, Then = ["0.5:a jazz piano trio", "0.1:ambient", "5:too late"], Seed = 9,
         });
         ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic, LocalPath = "x" };
 
@@ -78,7 +80,7 @@ public sealed class LiveMusicCliTests
         WavFile.DecodedAudio wav = WavFile.Read(new MemoryStream(artifact.FileBytes!));
         Assert.Equal((Rate, 2, 25 * FrameSamples), (wav.SampleRate, wav.Channels.Length, wav.Channels[0].Length));
         Assert.Equal("25", artifact.Meta["frames"]);
-        Assert.Contains("2 style change(s)", artifact.Text);
+        Assert.Contains("2 style change(s); 1 change(s) after the end were not applied", artifact.Text);
     }
 
     private sealed class FakeStream : ILiveMusicSession

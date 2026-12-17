@@ -205,6 +205,51 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
         Assert.True(_stream.Disposed);
     }
 
+    [Fact]
+    public async Task AnEngineReleaseMidStream_IsAnErrorEventAndAnUnavailableClose_NotANormalEnd()
+    {
+        _stream.ReleaseAtFrame = 3;
+        using ClientWebSocket socket = await ConnectAsync();
+        await SendTextAsync(socket, new { model = "magenta-rt3", modelPath = Path.GetTempPath() });
+        (JsonElement error, int frames) = await UntilAsync(socket, "error");
+        Assert.Contains("released", error.GetProperty("message").GetString());
+        Assert.Equal(2, frames);
+        (JsonElement stats, _) = await UntilAsync(socket, "stats");
+        Assert.True(stats.GetProperty("final").GetBoolean());
+        WebSocketReceiveResult closed;
+        byte[] buffer = new byte[8192];
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(15));
+        do
+        {
+            closed = await socket.ReceiveAsync(buffer, cts.Token);
+        }
+        while (closed.MessageType != WebSocketMessageType.Close);
+        Assert.Equal(WebSocketCloseStatus.EndpointUnavailable, closed.CloseStatus);
+    }
+
+    [Fact]
+    public async Task ASecondStream_IsRefusedWhileOneIsOpen_AndOpensOnceItCloses()
+    {
+        using ClientWebSocket first = await ConnectAsync();
+        await SendTextAsync(first, new { model = "magenta-rt3", modelPath = Path.GetTempPath() });
+        (WebSocketMessageType _, byte[] ready) = await ReceiveAsync(first);
+        Assert.Equal("ready", Json(ready).GetProperty("type").GetString());
+
+        using ClientWebSocket second = await ConnectAsync();
+        await SendTextAsync(second, new { model = "magenta-rt3", modelPath = Path.GetTempPath() });
+        (JsonElement refused, _) = await UntilAsync(second, "error");
+        Assert.Contains("already open", refused.GetProperty("message").GetString());
+
+        await SendTextAsync(first, new { type = "close" });
+        (_, _) = await UntilAsync(first, "stats");
+        using ClientWebSocket third = await ConnectAsync();
+        await SendTextAsync(third, new { model = "magenta-rt3", modelPath = Path.GetTempPath() });
+        (JsonElement next, _) = await UntilAsync(third, "ready");
+        Assert.Equal(2, next.GetProperty("channels").GetInt32());
+        await SendTextAsync(third, new { type = "close" });
+        (_, _) = await UntilAsync(third, "stats");
+    }
+
     private sealed class FakeStream : ILiveMusicSession
     {
         private long _frames;
@@ -213,6 +258,7 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
         public IReadOnlyList<int>? Tokens { get; private set; }
         public (float Temperature, int TopK) Sampling { get; private set; }
         public int ThrowAtFrame { get; set; }
+        public int ReleaseAtFrame { get; set; }
         public bool Disposed { get; private set; }
         public int SampleRate => 24000;
         public int Channels => 2;
@@ -237,6 +283,10 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
             if (ThrowAtFrame > 0 && FramesGenerated + 1 == ThrowAtFrame)
             {
                 throw new InvalidOperationException("the model broke");
+            }
+            if (ReleaseAtFrame > 0 && FramesGenerated + 1 == ReleaseAtFrame)
+            {
+                throw new ObjectDisposedException("lease");
             }
             audio[..(frames * Frame * 2)].Fill(0.5f);
             Interlocked.Add(ref _frames, frames);

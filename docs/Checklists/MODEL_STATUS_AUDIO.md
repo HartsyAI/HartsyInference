@@ -230,7 +230,8 @@ Google's live music model (`google/magenta-realtime-3` @ `d432ee58`, CC-BY-4.0: 
 text-to-music with live style changes; audio input and audio style prompts are not part of this version.
 A style prompt becomes 12 tokens through MusicCoCa (text encoder, mapper at seed 0 as upstream's `embed_style`, quantizer; on the CPU), the
 depthformer makes 12 codes per 40 ms frame from the style and the previous frames, and the SpectroStream decoder streams them to 1920 stereo
-samples at 48 kHz. A style change takes effect at the next frame.
+samples at 48 kHz. A style change applies from the next frame the model makes; the decoder holds one frame back, so it is heard 40 ms
+later than that.
 
 - CLI: `hartsy live-music "disco funk" --seconds 60 --then 30:"a jazz piano trio" -o out` writes a WAV. `--then SECONDS:prompt` may repeat;
   `--temperature` (1.0), `--top-k` (30), `--style-guidance` (1.4) and `--seed` (0) set the sampling.
@@ -239,7 +240,8 @@ samples at 48 kHz. A style change takes effect at the next frame.
 - API: `GET /v1/native/live-music/ws`. The first message opens the stream (`model`, `modelPath`, `request`, `leadFrames` 1 to 50, default 4,
   `format` `pcm16` or `f32`); the server replies `ready`, then sends one binary message per frame, paced to stay at most `leadFrames` ahead
   of playback. The client sends `{"type":"style","prompt":...}` or `{"type":"style","tokens":[...]}`, `{"type":"sampling",...}` and
-  `{"type":"close"}`; stats arrive every 5 s and at the end, with the count of frames that came late.
+  `{"type":"close"}`; stats arrive every 5 s and at the end, with the count of frames that came late. One stream is open per server at a
+  time; a failure or an engine release mid-stream ends with an error event, the final stats and a close.
 - Files: the six files of the repository layout (`checkpoints/mrt3_base.safetensors`, the SpectroStream decoder and the four MusicCoCa files),
   each pinned by sha256 in the catalogue. `--model-path` takes the folder or the checkpoint file.
 

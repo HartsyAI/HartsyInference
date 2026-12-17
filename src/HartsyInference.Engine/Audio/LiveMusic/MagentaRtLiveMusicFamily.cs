@@ -16,6 +16,10 @@ internal sealed class MagentaRtLiveMusicFamily : ILiveMusicModelFamily
     private const string MusicCoca = "resources/musiccoca";
 
     /// <inheritdoc/>
+    public bool Handles(ModelSpec spec) =>
+        spec.Catalog is null || string.Equals(spec.Catalog.Id, Registry.MagentaRtCatalog.Id, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc/>
     public string ResolveFolder(ModelSpec spec)
     {
         ArgumentNullException.ThrowIfNull(spec);

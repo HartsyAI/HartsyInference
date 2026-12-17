@@ -15,6 +15,9 @@ internal static class LiveMusicDispatch
     /// <summary>Seconds rendered when <c>--seconds</c> is not given.</summary>
     internal const double DefaultSeconds = 30;
 
+    /// <summary>The longest render: the whole render is held in memory, about 3.5 GB for an hour with its copies and the WAV.</summary>
+    internal const double MaxSeconds = 3600;
+
     /// <summary>Joins the <c>--then</c> entries in the parameter bag; a prompt cannot hold a line break.</summary>
     internal const char ScheduleSeparator = '\n';
 
@@ -27,11 +30,21 @@ internal static class LiveMusicDispatch
         ArgumentNullException.ThrowIfNull(entry);
         int colon = entry.IndexOf(':');
         if (colon <= 0 || !double.TryParse(entry.AsSpan(0, colon), NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds)
-            || !(seconds >= 0) || double.IsInfinity(seconds) || string.IsNullOrWhiteSpace(entry[(colon + 1)..]))
+            || !(seconds >= 0) || double.IsInfinity(seconds) || string.IsNullOrWhiteSpace(entry[(colon + 1)..])
+            || entry.Contains(ScheduleSeparator, StringComparison.Ordinal))
         {
             throw new ArgumentException($"'{entry}' is not a style change: write SECONDS:prompt, such as 15:a jazz piano trio.");
         }
         return new StyleChange(seconds, entry[(colon + 1)..].Trim());
+    }
+
+    /// <summary>Refuses a length that is not positive or is over <see cref="MaxSeconds"/>.</summary>
+    internal static void CheckSeconds(double seconds)
+    {
+        if (!(seconds > 0) || seconds > MaxSeconds)
+        {
+            throw new ArgumentException($"--seconds must be above 0 and at most {MaxSeconds:F0}.");
+        }
     }
 
     /// <summary>The schedule in the parameter bag, in time order.</summary>
@@ -46,10 +59,7 @@ internal static class LiveMusicDispatch
         bool quiet, CancellationToken cancel)
     {
         double seconds = parameters.GetDoubleOrNull("seconds") ?? DefaultSeconds;
-        if (!(seconds > 0) || double.IsInfinity(seconds))
-        {
-            throw new ArgumentException("--seconds must be positive.");
-        }
+        CheckSeconds(seconds);
         IReadOnlyList<StyleChange> schedule = Schedule(parameters);
         LiveMusicRequest request = new()
         {
@@ -80,7 +90,7 @@ internal static class LiveMusicDispatch
                     session.SetStyle(schedule[next].Prompt);
                     next++;
                 }
-                session.Generate(1, audio.AsSpan(f * perFrame, perFrame));
+                session.Generate(1, audio.AsSpan((int)((long)f * perFrame), perFrame));
                 progress?.Report(new StepPreview { Step = f + 1, TotalSteps = frames });
             }
         }
@@ -100,7 +110,8 @@ internal static class LiveMusicDispatch
             SlugHint = request.Prompt,
             Text = string.Create(CultureInfo.InvariantCulture,
                 $"{frames * frameSeconds:F1}s at {session.SampleRate} Hz, {frames} frames, {perFrameMs:F1} ms per "
-                + $"{frameSeconds * 1000:F0} ms frame (real-time factor {realTime:F2}; open {openSeconds:F1} s), {next} style change(s)"),
+                + $"{frameSeconds * 1000:F0} ms frame (real-time factor {realTime:F2}; open {openSeconds:F1} s), {next} style change(s)")
+                + (next < schedule.Count ? $"; {schedule.Count - next} change(s) after the end were not applied" : ""),
         };
         artifact.Meta["seconds"] = (frames * frameSeconds).ToString("F2", CultureInfo.InvariantCulture);
         artifact.Meta["sample_rate"] = session.SampleRate.ToString(CultureInfo.InvariantCulture);

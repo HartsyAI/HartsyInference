@@ -11,13 +11,16 @@ namespace HartsyInference.Engine.Services;
 /// <see cref="ILiveMusicModelFamily"/> and <see cref="ILiveMusicRunner"/>.</summary>
 public sealed class LiveMusicService : ILiveMusicService
 {
-    private readonly InferenceEngine _engine;
-    private readonly ILiveMusicModelFamily _family;
+    /// <summary>The families the engine knows, tried in order; a new live music model adds its family here.</summary>
+    private static readonly ILiveMusicModelFamily[] KnownFamilies = [new MagentaRtLiveMusicFamily()];
 
-    internal LiveMusicService(InferenceEngine engine, ILiveMusicModelFamily? family = null)
+    private readonly InferenceEngine _engine;
+    private readonly ILiveMusicModelFamily[] _families;
+
+    internal LiveMusicService(InferenceEngine engine, params ILiveMusicModelFamily[] families)
     {
         _engine = engine;
-        _family = family ?? new MagentaRtLiveMusicFamily();
+        _families = families.Length > 0 ? families : KnownFamilies;
     }
 
     /// <inheritdoc/>
@@ -25,11 +28,13 @@ public sealed class LiveMusicService : ILiveMusicService
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
-        string folder = _family.ResolveFolder(spec);
+        ILiveMusicModelFamily family = _families.FirstOrDefault(f => f.Handles(spec))
+            ?? throw new NotSupportedException($"'{spec.Requested}' is not a live music model.");
+        string folder = family.ResolveFolder(spec);
         AudioRuntime runtime = _engine.AudioRuntime;
         IBackend backend = _engine.Backend;
         return await runtime.OpenLeaseAsync(backend, runtime.LiveMusic, folder,
-            ct => Task.Run(() => _family.Load(folder, backend), ct),
+            ct => Task.Run(() => family.Load(folder, backend), ct),
             runner =>
             {
                 ILiveMusicSession inner = runner.Open(backend, request);
@@ -43,6 +48,6 @@ public sealed class LiveMusicService : ILiveMusicService
                     throw;
                 }
             },
-            cancel, estimateWeightBytes: () => _family.EstimateWeightBytes(folder)).ConfigureAwait(false);
+            cancel, estimateWeightBytes: () => family.EstimateWeightBytes(folder)).ConfigureAwait(false);
     }
 }

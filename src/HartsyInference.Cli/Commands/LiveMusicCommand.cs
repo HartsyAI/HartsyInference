@@ -96,9 +96,9 @@ public sealed class LiveMusicCommand : Command<LiveMusicCommand.Settings>
     internal static ParamState Parameters(Settings settings)
     {
         ParamState parameters = new(Modality.LiveMusic) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
-        if (settings.Seconds is double seconds && !(seconds > 0))
+        if (settings.Seconds is double seconds)
         {
-            throw new ArgumentException("--seconds must be positive.");
+            LiveMusicDispatch.CheckSeconds(seconds);
         }
         foreach (string entry in settings.Then)
         {

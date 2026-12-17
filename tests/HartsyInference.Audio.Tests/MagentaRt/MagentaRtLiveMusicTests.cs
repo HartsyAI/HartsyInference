@@ -34,6 +34,8 @@ public sealed class MagentaRtLiveMusicTests : IDisposable
     {
         public int Loads { get; private set; }
 
+        public bool Handles(ModelSpec spec) => true;
+
         public string ResolveFolder(ModelSpec spec) => spec.LocalPath!;
 
         public long EstimateWeightBytes(string folder) => 0;
