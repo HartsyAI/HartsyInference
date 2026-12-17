@@ -73,6 +73,18 @@ internal static class Yue2TinyLora
         return weight;
     }
 
+    /// <summary>Casts every F32 tensor left in <paramref name="weights"/> to BF16 in place: the norms, the vae-to-LM projection and the positions, the way the published int8 file ships them.</summary>
+    internal static void RestToBf16(Dictionary<string, Tensor> weights)
+    {
+        foreach (string key in weights.Keys.ToArray())
+        {
+            Tensor tensor = weights[key];
+            if (tensor.DType != DType.F32) continue;
+            weights[key] = tensor.CastTo(DType.BF16);
+            tensor.Dispose();
+        }
+    }
+
     /// <summary>Turns every attention and feed-forward projection of <paramref name="weights"/> into an int8_tensorwise one in place, the way the published int8 file ships them, and returns the new tensors so the caller can dispose them.</summary>
     internal static List<Tensor> Int8Projections(Dictionary<string, Tensor> weights)
     {

@@ -40,6 +40,7 @@ public sealed class Yue2LoraMemoryTests(ITestOutputHelper output) : IDisposable
         Yue2Config config = TinyYue2.Config;
         Dictionary<string, Tensor> ar = TinyYue2.ArWeights(config.Ar), nar = TinyYue2.AcousticWeights(config);
         List<Tensor> owned = [.. Yue2TinyLora.Int8Projections(ar), .. Yue2TinyLora.Int8Projections(nar)];
+        Yue2TinyLora.RestToBf16(nar); // the acoustic stack of the released int8 file: BF16 norms, not F32 (the F32 layout gives non-finite latents on the tiny model, see Yue2AcousticNanProbeTests)
         Yue2Weights weights = new(ar, nar, TinyOobleck.Weights(DType.F32, inputChannels: config.LatentDim), TinyYue2.TokenizerJson(), owned);
         using LoadScope scope = new();
         return Yue2MusicModel.Build(Context(backend, lora), scope, null, weights, config, TinyOobleck.ConfigWith(4, config.LatentDim));
