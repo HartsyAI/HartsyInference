@@ -1,37 +1,38 @@
-using System.Runtime.InteropServices;
-using System.Text;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.ThreeD.Pipelines;
 
-/// <summary>A folder where the stages of a Grog3D reconstruction keep their results (one file per stage), so a later run starts at the first stage whose file is missing: a failure in the
-/// shape decoder does not cost the flows again, and the same files can go to a bigger card. A stage file holds named <see cref="float"/> and <see cref="int"/> arrays. Files are written
-/// to a temporary name and renamed, so a file that exists is whole.
-/// <para>The stage files are scratch data of one scene and one seed: they are not versioned, and a folder is not shared between scenes.</para></summary>
+/// <summary>The results of a Grog3D run's stages in a scratch folder, one safetensors file per stage (<c>meta</c>, <c>scene</c>, <c>tokens</c>, <c>structure</c>, <c>geometry</c>), written through
+/// <see cref="SafeTensorsStreamWriter"/> (staged file, then move). Every file records the digest and the readable settings of the run that made it in its <c>__metadata__</c>
+/// (<see cref="Grog3DStageKey"/>); a file of another run, a file that is not one of ours and a file that is cut short are refused with a message that says which.</summary>
 public sealed class Grog3DStageStore
 {
-    /// <summary>The scene's cube, photo count, confident pixels and seed.</summary>
+    /// <summary>Cube, view count, confident points and seed.</summary>
     public const string Meta = "meta";
 
-    /// <summary>The points of both lattices and the camera tokens.</summary>
+    /// <summary>The points packed per voxel of both lattices and the camera tokens.</summary>
     public const string Scene = "scene";
 
-    /// <summary>The DINOv3 tokens of every view.</summary>
+    /// <summary>The DINOv3 tokens of the photos.</summary>
     public const string Tokens = "tokens";
 
-    /// <summary>The sampled structure latent and the occupied cells it decoded to.</summary>
+    /// <summary>The sampled structure latent and its occupied cells.</summary>
     public const string Structure = "structure";
 
-    /// <summary>The sampled shape latent over the occupied cells.</summary>
+    /// <summary>The sampled shape latent.</summary>
     public const string Geometry = "geometry";
 
-    private const uint Magic = 0x41533348;   // "H3SA"
-    private const byte Floats = 0, Ints = 1;
+    /// <summary>The file layout; part of every digest, so a change of layout refuses the old files.</summary>
+    public const int Format = 1;
 
-    /// <summary>The folder, created when the store is.</summary>
+    private const string DigestKey = "grog3d.digest", SettingsKey = "grog3d.settings", FormatKey = "grog3d.format";
+
+    /// <summary>The folder, created if missing.</summary>
     public string Folder { get; }
 
-    /// <summary>A store in <paramref name="folder"/>, which is created when missing.</summary>
+    /// <summary>A store over <paramref name="folder"/>.</summary>
     public Grog3DStageStore(string folder)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folder);
@@ -40,49 +41,94 @@ public sealed class Grog3DStageStore
     }
 
     /// <summary>The file of <paramref name="stage"/>.</summary>
-    public string PathOf(string stage) => Path.Combine(Folder, stage + ".h3sa");
+    public string PathOf(string stage) => Path.Combine(Folder, stage + ".safetensors");
 
-    /// <summary>Whether <paramref name="stage"/> has a result.</summary>
+    /// <summary>Whether <paramref name="stage"/> has a file.</summary>
     public bool Has(string stage) => File.Exists(PathOf(stage));
 
-    /// <summary>Writes the arrays of <paramref name="stage"/>, replacing an earlier result.</summary>
-    /// <param name="arrays">Each value is a <see cref="float"/> or an <see cref="int"/> array.</param>
-    public void Save(string stage, IReadOnlyDictionary<string, Array> arrays)
+    /// <summary>Writes <paramref name="arrays"/> (<c>float[]</c> and <c>int[]</c> only) as the result of <paramref name="stage"/>, replacing an earlier one. The file appears whole or not at all.</summary>
+    public void Save(string stage, IReadOnlyDictionary<string, Array> arrays, Grog3DStageKey key)
     {
         ArgumentNullException.ThrowIfNull(arrays);
-        string path = PathOf(stage), temporary = path + ".tmp";
-        using (FileStream stream = File.Create(temporary))
-        using (BinaryWriter writer = new(stream, Encoding.UTF8))
+        List<SafeTensorsStreamWriter.Entry> entries = [];
+        foreach ((string name, Array array) in arrays)
         {
-            writer.Write(Magic);
-            writer.Write(arrays.Count);
-            foreach ((string name, Array array) in arrays)
+            DType type = array switch
             {
-                writer.Write(name);
-                switch (array)
-                {
-                    case float[] floats:
-                        writer.Write(Floats);
-                        writer.Write((long)floats.Length);
-                        writer.Write(MemoryMarshal.AsBytes<float>(floats));
-                        break;
-                    case int[] ints:
-                        writer.Write(Ints);
-                        writer.Write((long)ints.Length);
-                        writer.Write(MemoryMarshal.AsBytes<int>(ints));
-                        break;
-                    default:
-                        throw new ArgumentException($"Stage array '{name}' is a {array.GetType().Name}; only float[] and int[] are stored.", nameof(arrays));
-                }
+                float[] => DType.F32,
+                int[] => DType.I32,
+                _ => throw new ArgumentException($"Stage array '{name}' is a {array.GetType().Name}; only float[] and int[] are stored.", nameof(arrays)),
+            };
+            if (array.Length == 0)
+            {
+                throw new ArgumentException($"Stage array '{name}' is empty; a stage file holds no empty array.", nameof(arrays));
             }
+
+            Array source = array;
+            entries.Add(new SafeTensorsStreamWriter.Entry(name, type, new TensorShape(source.Length), () =>
+            {
+                Tensor tensor = new(new TensorShape(source.Length), type);
+                if (source is float[] floats)
+                {
+                    floats.CopyTo(tensor.AsSpan<float>());
+                }
+                else
+                {
+                    ((int[])source).CopyTo(tensor.AsSpan<int>());
+                }
+
+                return (tensor, true);
+            }));
         }
 
-        File.Move(temporary, path, overwrite: true);
+        SafeTensorsStreamWriter.Write(PathOf(stage), entries, new Dictionary<string, string>
+        {
+            [FormatKey] = Format.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            [DigestKey] = key.Digest,
+            [SettingsKey] = key.Settings,
+        });
     }
 
-    /// <summary>The arrays of <paramref name="stage"/>.</summary>
-    /// <exception cref="HartsyInferenceException">The stage has no result, or its file is not a stage file.</exception>
-    public Dictionary<string, Array> Load(string stage)
+    /// <summary>Refuses the file of <paramref name="stage"/> unless it is ours and was made from <paramref name="key"/>; reads the header only.</summary>
+    public void Check(string stage, Grog3DStageKey key) => ReadHeader(stage, key);
+
+    /// <summary>The arrays of <paramref name="stage"/>, refused unless the file was made from <paramref name="key"/>.</summary>
+    /// <exception cref="HartsyInferenceException">No such file, not a Grog3D stage file, cut short or damaged, or made from other inputs.</exception>
+    public Dictionary<string, Array> Load(string stage, Grog3DStageKey key)
+    {
+        SafeTensorHeader header = ReadHeader(stage, key);
+        string path = PathOf(stage);
+        try
+        {
+            using SafeTensorsLoader loader = new();
+            loader.Load(path);
+            Dictionary<string, Array> arrays = new(header.Tensors.Count);
+            foreach ((string name, SafeTensorDescriptor descriptor) in header.Tensors)
+            {
+                using Tensor tensor = loader.GetTensor(name);
+                if (descriptor.DType == DType.F32)
+                {
+                    arrays[name] = tensor.AsReadOnlySpan<float>().ToArray();
+                }
+                else if (descriptor.DType == DType.I32)
+                {
+                    arrays[name] = tensor.AsReadOnlySpan<int>().ToArray();
+                }
+                else
+                {
+                    throw new HartsyInferenceException($"'{path}' holds '{name}' as {descriptor.DType}; a stage file holds float32 and int32 only.");
+                }
+            }
+
+            return arrays;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            throw new HartsyInferenceException($"'{path}' is damaged ({exception.GetType().Name}: {exception.Message}); delete it to run the stage again.", exception);
+        }
+    }
+
+    private SafeTensorHeader ReadHeader(string stage, Grog3DStageKey key)
     {
         string path = PathOf(stage);
         if (!File.Exists(path))
@@ -90,31 +136,29 @@ public sealed class Grog3DStageStore
             throw new HartsyInferenceException($"The stage store '{Folder}' has no '{stage}' result.");
         }
 
-        using FileStream stream = File.OpenRead(path);
-        using BinaryReader reader = new(stream, Encoding.UTF8);
-        if (stream.Length < 8 || reader.ReadUInt32() != Magic)
+        SafeTensorHeader header;
+        try
         {
-            throw new HartsyInferenceException($"'{path}' is not a Grog3D stage file.");
+            header = SafeTensorHeaderReader.Read(path);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            throw new HartsyInferenceException($"'{path}' is not a whole Grog3D stage file ({exception.GetType().Name}: {exception.Message}).", exception);
         }
 
-        int count = reader.ReadInt32();
-        Dictionary<string, Array> arrays = new(count);
-        for (int i = 0; i < count; i++)
+        IReadOnlyDictionary<string, string>? metadata = header.Metadata;
+        if (metadata is null || !metadata.TryGetValue(DigestKey, out string? digest) || !metadata.TryGetValue(FormatKey, out string? format))
         {
-            string name = reader.ReadString();
-            byte kind = reader.ReadByte();
-            long length = reader.ReadInt64();
-            if (length < 0 || length > int.MaxValue || length * 4 > stream.Length - stream.Position)
-            {
-                throw new HartsyInferenceException($"'{path}' is cut short or damaged at '{name}'.");
-            }
-
-            Array array = kind == Floats ? new float[length] : kind == Ints ? new int[length] : throw new HartsyInferenceException($"'{path}' holds an unknown array kind at '{name}'.");
-            Span<byte> bytes = kind == Floats ? MemoryMarshal.AsBytes(((float[])array).AsSpan()) : MemoryMarshal.AsBytes(((int[])array).AsSpan());
-            stream.ReadExactly(bytes);
-            arrays[name] = array;
+            throw new HartsyInferenceException($"'{path}' is not a Grog3D stage file: it records no run digest.");
         }
 
-        return arrays;
+        if (format != Format.ToString(System.Globalization.CultureInfo.InvariantCulture) || digest != key.Digest)
+        {
+            string made = metadata.TryGetValue(SettingsKey, out string? settings) ? settings : "unknown settings";
+            throw new HartsyInferenceException(
+                $"The stage file '{path}' was made by another run ({made}); this run is ({key.Settings}). Use an empty folder for a new run, or the same photos, seed, steps and weights.");
+        }
+
+        return header;
     }
 }

@@ -27,16 +27,35 @@ public sealed class Grog3DViewPixelsTests
     }
 
     [Fact]
-    public void TheSquareCase_IsTheSameAsTheGeneralOne()
+    public void TheSquareOverload_GivesASquareInput_WithTheColoursInPlace()
     {
+        // left half pure red, right half pure blue: a resize keeps each side's colour at its far edge, and the planes are R, G, B in that order
         byte[] rgb = new byte[10 * 10 * 3];
-        for (int i = 0; i < rgb.Length; i++)
+        for (int y = 0; y < 10; y++)
         {
-            rgb[i] = (byte)(i * 7);
+            for (int x = 0; x < 10; x++)
+            {
+                int i = (y * 10 + x) * 3;
+                if (x < 5)
+                {
+                    rgb[i] = 255;
+                }
+                else
+                {
+                    rgb[i + 2] = 255;
+                }
+            }
         }
 
         using Tensor square = Dinov3ImageConditioner.Pixels(rgb, 10, 10, 16);
-        using Tensor general = Dinov3ImageConditioner.Pixels(rgb, 10, 10, 16, 16);
-        Assert.True(square.AsReadOnlySpan<float>().SequenceEqual(general.AsReadOnlySpan<float>()));
+
+        Assert.Equal(new TensorShape(1, 3, 16, 16), square.Shape);
+        ReadOnlySpan<float> data = square.AsReadOnlySpan<float>();
+        int plane = 16 * 16, left = 8 * 16, right = 8 * 16 + 15;
+        Assert.Equal((1f - 0.485f) / 0.229f, data[left], 1e-3f);
+        Assert.Equal((0f - 0.456f) / 0.224f, data[plane + left], 1e-3f);
+        Assert.Equal((0f - 0.406f) / 0.225f, data[2 * plane + left], 1e-3f);
+        Assert.Equal((0f - 0.485f) / 0.229f, data[right], 1e-3f);
+        Assert.Equal((1f - 0.406f) / 0.225f, data[2 * plane + right], 1e-3f);
     }
 }

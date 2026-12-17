@@ -15,8 +15,11 @@ public sealed record Grog3DScenePoints(PaddedCube Cube, Grog3DPackedPoints Struc
     /// <see cref="Grog3DRelease.ConfidenceThreshold"/>, fits the cube and packs both lattices. Single cube, no gravity frame and no point filters: the release's default run.</summary>
     /// <param name="prediction">VGGT-Omega's output for the photos.</param>
     /// <param name="pixels"><c>[views, 3, height, width]</c> floats in <c>[0, 1]</c>: the colours of the points (the photos as VGGT-Omega read them).</param>
+    /// <param name="cancellationToken">Stops the work.</param>
+    /// <param name="shuffle">The order a crowded voxel's points are thinned in, per lattice (<see cref="Grog3DPointPacker.Pack"/>); null draws it from the engine's seeded generator. The
+    /// release draws it from <c>torch.randperm</c>, so a comparison with upstream passes the permutations upstream drew.</param>
     /// <exception cref="ArgumentException">The pixels do not match the prediction, or no pixel is confident.</exception>
-    public static Grog3DScenePoints Build(VggtOmegaPrediction prediction, ReadOnlySpan<float> pixels, CancellationToken cancellationToken = default)
+    public static Grog3DScenePoints Build(VggtOmegaPrediction prediction, ReadOnlySpan<float> pixels, CancellationToken cancellationToken = default, Func<int, int[]>? shuffle = null)
     {
         ArgumentNullException.ThrowIfNull(prediction);
         int views = prediction.Views, height = prediction.Height, width = prediction.Width;
@@ -55,8 +58,8 @@ public sealed record Grog3DScenePoints(PaddedCube Cube, Grog3DPackedPoints Struc
             }
         }
 
-        Grog3DPackedPoints structure = Grog3DPointPacker.Pack(points, confidence, rgb, cube, Grog3DRelease.StructureResolution, cancellationToken: cancellationToken);
-        Grog3DPackedPoints geometry = Grog3DPointPacker.Pack(points, confidence, rgb, cube, Grog3DRelease.GeometryResolution, cancellationToken: cancellationToken);
+        Grog3DPackedPoints structure = Grog3DPointPacker.Pack(points, confidence, rgb, cube, Grog3DRelease.StructureResolution, shuffle: shuffle, cancellationToken: cancellationToken);
+        Grog3DPackedPoints geometry = Grog3DPointPacker.Pack(points, confidence, rgb, cube, Grog3DRelease.GeometryResolution, shuffle: shuffle, cancellationToken: cancellationToken);
         return new Grog3DScenePoints(cube, structure, geometry, confident);
     }
 }

@@ -65,7 +65,7 @@ public sealed class VggtOmegaModel : IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            tokens = _aggregator.Encode(backend, pixels);
+            tokens = _aggregator.Encode(backend, pixels, cancellationToken: cancellationToken);
         }
         finally
         {

@@ -89,15 +89,59 @@ public sealed class ShapeVaeLevelHookTests
     }
 
     [Fact]
-    public void TheBound_CountsTheBlockOrTheUpsampleStep_WhicheverIsBigger()
+    public void TheBound_AddsTheLevelsWeights_AndCoversWhatTheReviewMeasuredAsMissed()
     {
-        // 1000 voxels, 64 channels, next level 128, two blocks: a block holds (3 + 2 * 4) * 64 = 704 features per voxel; the upsample step holds 64 + 2 * 8 * 128 + 8 = 2120.
-        long bound = ShapeVaeMemory.LevelUpperBound(new ShapeVaeLevel(0, 1000, 64, 128, 2, 16));
-        Assert.Equal(1000L * (2120 * 4 + 27 * 4), bound);
+        ShapeVaeLevel plain = new(3, 1000, 128, 64, 8, 256);
+        ShapeVaeLevel weighted = plain with { WeightBytes = 1_000_000_000 };
+        Assert.Equal(1_000_000_000, ShapeVaeMemory.LevelUpperBound(weighted) - ShapeVaeMemory.LevelUpperBound(plain));
 
-        // The last level has no upsample step: only its blocks count, and none means only the neighbour table.
-        Assert.Equal(1000L * (11 * 64 * 4 + 27 * 4), ShapeVaeMemory.LevelUpperBound(new ShapeVaeLevel(4, 1000, 64, 0, 4, 512)));
-        Assert.Equal(1000L * 27 * 4, ShapeVaeMemory.LevelUpperBound(new ShapeVaeLevel(4, 1000, 64, 0, 0, 512)));
+        // The upsample step of a 128 to 64 level holds, per voxel, the biased convolution output, its input, the skip and the activated copy at eight children each: well over 17 * 64 floats.
+        Assert.True(ShapeVaeMemory.LevelUpperBound(plain) - ShapeVaeMemory.ConvolutionWorkspaceBytes >= 1000L * 17 * 64 * 4);
+
+        // The last level (64 wide, no blocks) holds its input, the normed copy and the seven-wide head: at least 284 bytes per voxel, not the 108 of the neighbour table alone.
+        ShapeVaeLevel last = new(4, 1000, 64, 0, 0, 512, 0, 7);
+        Assert.True(ShapeVaeMemory.LevelUpperBound(last) - ShapeVaeMemory.ConvolutionWorkspaceBytes >= 1000L * 284);
+
+        // A level with blocks holds the ConvNeXt block's eleven C floats per voxel, and a wider level more.
+        Assert.True(ShapeVaeMemory.LevelUpperBound(new ShapeVaeLevel(0, 1000, 256, 0, 4, 64)) > ShapeVaeMemory.LevelUpperBound(new ShapeVaeLevel(0, 1000, 128, 0, 4, 64)));
+        Assert.True(ShapeVaeMemory.LevelUpperBound(new ShapeVaeLevel(0, 1000, 128, 0, 4, 64)) - ShapeVaeMemory.ConvolutionWorkspaceBytes >= 1000L * 11 * 128 * 4);
+    }
+
+    [Fact]
+    public void TheWeightBytesOfALevel_AreWhatItsCheckpointTensorsHold()
+    {
+        ShapeVaeDecoderConfig config = ShapeVaeTestData.Decoder();
+        (_, Dictionary<string, Tensor> weights) = ShapeVaeTestData.RandomPair(ShapeVaeTestData.Encoder(), config, seed: 3);
+        long[] expected = new long[config.ModelChannels.Length];
+        foreach ((string key, Tensor tensor) in weights)
+        {
+            string[] parts = key.Split('.');
+            int level = parts[0] switch
+            {
+                "blocks" => int.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
+                "from_latent" => 0,
+                "output_layer" => expected.Length - 1,
+                _ => throw new InvalidOperationException($"unexpected decoder key {key}"),
+            };
+            expected[level] += tensor.Shape.ElementCount * sizeof(float);
+        }
+
+        Assert.Equal(expected, ShapeVaeMemory.LevelWeightBytes(config));
+        Assert.All(expected, bytes => Assert.True(bytes > 0));
+    }
+
+    [Fact]
+    public void EveryReportedLevel_CarriesItsWeightBytes_AndTheLastOneItsHead()
+    {
+        (ShapeVaeDecoder decoder, SparseTensor latent) = Build(24);
+        using ShapeVaeDecoder owned = decoder;
+        List<ShapeVaeLevel> seen = [];
+
+        decoder.Decode(new CpuBackend(), latent, null, seen.Add).Feats.Dispose();
+
+        Assert.Equal(ShapeVaeMemory.LevelWeightBytes(ShapeVaeTestData.Decoder()), seen.Select(l => l.WeightBytes));
+        Assert.Equal(new[] { 0, 0, ShapeVaeTestData.Decoder().OutputChannels }, seen.Select(l => l.OutputChannels));
+        latent.Feats.Dispose();
     }
 
     [Fact]

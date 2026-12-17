@@ -45,10 +45,23 @@ public static class Grog3DMeshRepair
         return CeilDiv(resolution, step) * step;
     }
 
+    /// <summary>The most faces a target may name: the first decimation aims at three times the target, which must stay an <see cref="int"/>.</summary>
+    public const int MaxTargetFaces = int.MaxValue / 3;
+
+    /// <summary>Refuses a target outside [1, <see cref="MaxTargetFaces"/>].</summary>
+    public static void RequireTargetFaces(int targetFaces)
+    {
+        if (targetFaces < 1 || targetFaces > MaxTargetFaces)
+        {
+            throw new ArgumentOutOfRangeException(nameof(targetFaces), targetFaces, $"The target face count must be within [1, {MaxTargetFaces}].");
+        }
+    }
+
     /// <summary>Repairs <paramref name="mesh"/> (vertices in the cube) at <paramref name="resolution"/> voxels across, simplified to about <paramref name="targetFaces"/> faces.
     /// As upstream's remesh does, the result keeps both sheets of the narrow band (an outer and an inner surface, each closed, pulled back onto the input); with
     /// <paramref name="outerShellOnly"/> the inner sheets are dropped, which halves the faces.</summary>
     /// <exception cref="ArgumentException">The mesh has no triangles.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="targetFaces"/> is not within [1, <see cref="MaxTargetFaces"/>].</exception>
     public static Mesh Repair(Mesh mesh, int resolution, int targetFaces, bool outerShellOnly = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(mesh);
@@ -57,10 +70,7 @@ public static class Grog3DMeshRepair
             throw new ArgumentException("The mesh has no triangles.", nameof(mesh));
         }
 
-        if (targetFaces < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(targetFaces), "The target face count must be positive.");
-        }
+        RequireTargetFaces(targetFaces);
 
         resolution = Math.Min(resolution, MaxRemeshResolution);
         Mesh m = MeshCleaner.FillHoles(mesh, InitialHolePerimeter);

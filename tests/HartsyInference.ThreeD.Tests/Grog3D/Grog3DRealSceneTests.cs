@@ -44,14 +44,14 @@ public sealed class Grog3DRealSceneTests
     }
 
     /// <summary>The occupied cells of the sampled structure seen from the front (x, y) and from the side (z, y), one square per cell of the 32³ lattice: a wrong release config shows here before any mesh.</summary>
-    private static void WriteStructurePicture(Grog3DStageStore store, string path, Action<string> note)
+    private static void WriteStructurePicture(Grog3DStageStore store, Grog3DStageKey stageKey, string path, Action<string> note)
     {
         if (!store.Has(Grog3DStageStore.Structure))
         {
             return;
         }
 
-        int[] cells = (int[])store.Load(Grog3DStageStore.Structure)["cells"];
+        int[] cells = store.LoadCells(stageKey);
         int n = cells.Length / 4, side = Grog3DRelease.GeometryResolution, scale = 12, gap = 24;
         HashSet<int> front = [], flank = [];
         int[] low = [side, side, side], high = [-1, -1, -1];
@@ -95,7 +95,8 @@ public sealed class Grog3DRealSceneTests
         string outFolder = Environment.GetEnvironmentVariable("GROG3D_OUT") ?? Path.Combine(Path.GetTempPath(), "grog3d-real");
         Directory.CreateDirectory(outFolder);
         string logPath = Path.Combine(outFolder, "stages.log");
-        Grog3DStageStore store = new(Path.Combine(outFolder, "stage-files-" + (Environment.GetEnvironmentVariable("GROG3D_REAL_STEPS") ?? "release")));
+        long seed = long.TryParse(Environment.GetEnvironmentVariable("GROG3D_REAL_SEED"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long seedValue) ? seedValue : 0;
+        Grog3DStageStore store = new(Path.Combine(outFolder, $"stage-files-{Environment.GetEnvironmentVariable("GROG3D_REAL_STEPS") ?? "release"}-seed{seed}"));
         int? steps = int.TryParse(Environment.GetEnvironmentVariable("GROG3D_REAL_STEPS"), out int s) ? s : null;
 
         List<Grog3DPhoto> photos = [];
@@ -158,10 +159,12 @@ public sealed class Grog3DRealSceneTests
         Note($"{photos.Count} photos {photos[0].Width}x{photos[0].Height}; models {models}; backend {Environment.GetEnvironmentVariable("GROG3D_REAL_BACKEND") ?? "cpu"}; steps {steps?.ToString(CultureInfo.InvariantCulture) ?? "release"}");
         using IBackend backend = OpenBackend();
         Grog3DPipeline pipeline = Grog3DPipeline.LoadFromPath(backend, models);
+        Grog3DOptions options = new() { Seed = seed, StructureSteps = steps, GeometrySteps = steps, Store = store, Log = Note };
+        Grog3DRunKey runKey = Grog3DRunKey.Create(photos, Grog3DModelFiles.Resolve(models), options, options.StructureSampler(), options.GeometrySampler());
         Grog3DResult result;
         try
         {
-            result = pipeline.Reconstruct(photos, new Grog3DOptions { StructureSteps = steps, GeometrySteps = steps, Store = store, Log = Note }, progress =>
+            result = pipeline.Reconstruct(photos, options, progress =>
             {
                 currentStage = progress.Stage ?? "?";
                 if (progress.StageStep >= progress.StageSteps)
@@ -179,7 +182,7 @@ public sealed class Grog3DRealSceneTests
         {
             stop.Cancel();
             sampler.Wait();
-            WriteStructurePicture(store, Path.Combine(outFolder, "structure.svg"), Note);
+            WriteStructurePicture(store, runKey.Structure, Path.Combine(outFolder, "structure.svg"), Note);
         }
 
         Note($"total {clock.Elapsed.TotalSeconds:F1} s; cells {result.GeometryCells}; confident points {result.ConfidentPoints}; raw mesh {result.Raw.VertexCount} v / {result.Raw.TriangleCount} t; mesh {result.Mesh.VertexCount} v / {result.Mesh.TriangleCount} t");

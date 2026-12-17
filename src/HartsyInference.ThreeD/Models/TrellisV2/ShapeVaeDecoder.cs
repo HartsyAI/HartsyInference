@@ -16,6 +16,7 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
     private readonly int _levels, _firstChannels, _latentChannels, _outputChannels;
     private readonly bool _predictsSubdivision;
     private readonly int[] _channels, _blockCounts;
+    private readonly long[] _weightBytes;
     private readonly Tensor _fromLatentW, _fromLatentB, _outputW, _outputB;
     private readonly ShapeVaeConvNeXtBlock[][] _blocks;
     private readonly ShapeVaeChannelToSpatialBlock?[] _ups;
@@ -33,6 +34,7 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
         _levels = channels.Length;
         _channels = channels;
         _blockCounts = config.NumBlocks;
+        _weightBytes = ShapeVaeMemory.LevelWeightBytes(config);
         _firstChannels = channels[0];
         _latentChannels = config.LatentChannels;
         _outputChannels = config.OutputChannels;
@@ -144,7 +146,8 @@ public sealed unsafe class ShapeVaeDecoder : IDisposable
         {
             for (int i = 0; i < levels; i++)
             {
-                onLevel?.Invoke(new ShapeVaeLevel(i, cur.Count, _channels[i], i < _levels - 1 ? _channels[i + 1] : 0, _blockCounts[i], latent.Resolution << i));
+                onLevel?.Invoke(new ShapeVaeLevel(
+                    i, cur.Count, _channels[i], i < _levels - 1 ? _channels[i + 1] : 0, _blockCounts[i], latent.Resolution << i, _weightBytes[i], i == _levels - 1 ? _outputChannels : 0));
                 foreach (ShapeVaeConvNeXtBlock block in _blocks[i]) cur = ShapeVaeOps.Advance(cur, block.Forward(backend, cur));
                 if (i < _levels - 1)
                     cur = ShapeVaeOps.Advance(cur, _ups[i]!.Forward(backend, cur, guides, i, record));

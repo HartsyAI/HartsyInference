@@ -33,6 +33,18 @@ public sealed record Grog3DOptions
     /// <summary>Receives a line for each decision worth reading in a log: stages taken from the store, the shape decoder's per-level sizes and bounds.</summary>
     public Action<string>? Log { get; init; }
 
+    /// <summary>Refuses a setting the run would only trip over after its stages: a step count below one, a target face count outside what the repair takes.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">A step count or the target face count is out of range.</exception>
+    public void Validate()
+    {
+        _ = StructureSampler();
+        _ = GeometrySampler();
+        if (Repair)
+        {
+            Grog3DMeshRepair.RequireTargetFaces(TargetFaces);
+        }
+    }
+
     /// <summary>The structure flow's sampler, with <see cref="StructureSteps"/> applied.</summary>
     public FlowSamplerParams StructureSampler() => WithSteps(Grog3DRelease.StructureSampler, StructureSteps);
 
