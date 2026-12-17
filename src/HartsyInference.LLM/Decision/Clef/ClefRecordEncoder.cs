@@ -17,11 +17,16 @@ public sealed class ClefRecordEncoder
     private static readonly string[] NoulKeys = ["true", "false"];
 
     private readonly GgufTokenizer _tokenizer;
+    private readonly bool _normalizeNfc;
 
-    public ClefRecordEncoder(GgufTokenizer tokenizer)
+    /// <param name="tokenizer">The release's tokenizer.</param>
+    /// <param name="normalizeNfc">Whether text is put in Unicode normal form C before it is tokenized: Clef's Qwen3.5 tokenizer normalises
+    /// (its <c>tokenizer.json</c> has an NFC normaliser); Clef-2's tiktoken tokenizer does not.</param>
+    public ClefRecordEncoder(GgufTokenizer tokenizer, bool normalizeNfc = true)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         _tokenizer = tokenizer;
+        _normalizeNfc = normalizeNfc;
     }
 
     /// <summary>Encodes a request body (<c>state</c> plus <c>questions</c>).</summary>
@@ -178,5 +183,5 @@ public sealed class ClefRecordEncoder
         return sb.ToString();
     }
 
-    private List<int> Tokens(string text) => [.. _tokenizer.Encode(text.Normalize(NormalizationForm.FormC), addSpecial: true)];
+    private List<int> Tokens(string text) => [.. _tokenizer.Encode(_normalizeNfc ? text.Normalize(NormalizationForm.FormC) : text, addSpecial: true)];
 }
