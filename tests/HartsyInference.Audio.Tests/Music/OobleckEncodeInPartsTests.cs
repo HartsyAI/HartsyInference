@@ -364,4 +364,37 @@ public sealed class OobleckEncodeInPartsTests(ITestOutputHelper output) : IDispo
             return new Tensor(new TensorShape(1, 4, 2), DType.F32);
         }
     }
+
+    /// <summary>The encode's raw copies go through <see cref="OobleckParts.CopyRows"/>. A copy that would start or end outside its row (the wrong offset a part
+    /// slice would make at the last part) must throw before it writes, not read or write past the tensor.</summary>
+    [Fact]
+    public unsafe void ACopyThatReachesPastItsRowThrowsBeforeAnyByteIsWritten()
+    {
+        using Tensor source = new(new TensorShape(2, 8), DType.F32);
+        using Tensor destination = new(new TensorShape(2, 8), DType.F32);
+        source.AsSpan<float>().Fill(1f);
+        destination.AsSpan<float>().Fill(7f);
+        float* s = (float*)source.DataPointer, d = (float*)destination.DataPointer;
+
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => OobleckParts.CopyRows(s, 8, 5, d, 8, 0, 2, 4, "test"));
+
+        Assert.Contains("out of range", error.Message);
+        Assert.All(destination.AsReadOnlySpan<float>().ToArray(), value => Assert.Equal(7f, value));
+    }
+
+    [Fact]
+    public unsafe void ACopyInsideItsRowsMovesEveryRow()
+    {
+        using Tensor source = new(new TensorShape(2, 8), DType.F32);
+        using Tensor destination = new(new TensorShape(2, 8), DType.F32);
+        for (int i = 0; i < 16; i++) source.AsSpan<float>()[i] = i;
+        destination.AsSpan<float>().Fill(-1f);
+        float* s = (float*)source.DataPointer, d = (float*)destination.DataPointer;
+
+        OobleckParts.CopyRows(s, 8, 2, d, 8, 4, 2, 3, "test");
+
+        float[] moved = destination.AsReadOnlySpan<float>().ToArray();
+        Assert.Equal(new float[] { -1, -1, -1, -1, 2, 3, 4, -1 }, moved[..8]);
+        Assert.Equal(new float[] { -1, -1, -1, -1, 10, 11, 12, -1 }, moved[8..]);
+    }
 }

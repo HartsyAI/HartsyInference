@@ -208,28 +208,17 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
                 int left = Math.Max(0, start - halo), right = Math.Min(frames, end + halo);
                 int span = (right - left) * hop;
                 using Tensor slice = new(new TensorShape(batch, channels, span), DType.F32);
-                float* source = (float*)pcm.DataPointer;
-                float* sliceData = (float*)slice.DataPointer;
-                for (int row = 0; row < batch * channels; row++)
-                {
-                    Buffer.MemoryCopy(source + (long)row * samples + (long)left * hop, sliceData + (long)row * span,
-                        (long)span * sizeof(float), (long)span * sizeof(float));
-                }
+                OobleckParts.CopyRows((float*)pcm.DataPointer, samples, (long)left * hop, (float*)slice.DataPointer, span, 0, (long)batch * channels, span,
+                    "encode source");
 
                 using Tensor parameters = _encoder!.Forward(backend, slice, batch, span);
                 int partFrames = (int)parameters.Shape[2], count = end - start, offset = start - left;
                 if (partFrames != right - left)
                     throw new InvalidOperationException($"An Oobleck part of {right - left} frames encoded to {partFrames}.");
-                float* parameterData = (float*)parameters.DataPointer;
-                float* destination = (float*)latent.DataPointer;
                 for (int b = 0; b < batch; b++)
                 {
-                    for (int channel = 0; channel < half; channel++)
-                    {
-                        Buffer.MemoryCopy(parameterData + ((long)b * parameters.Shape[1] + channel) * partFrames + offset,
-                            destination + ((long)b * half + channel) * frames + start,
-                            (long)count * sizeof(float), (long)count * sizeof(float));
-                    }
+                    OobleckParts.CopyRows((float*)parameters.DataPointer + (long)b * parameters.Shape[1] * partFrames, partFrames, offset,
+                        (float*)latent.DataPointer + (long)b * half * frames, frames, start, half, count, "encode parameters");
                 }
             });
     }

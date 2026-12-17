@@ -95,4 +95,24 @@ internal static class OobleckParts
         Logs.Warning($"[Oobleck] The device refused a {stage} part of {core} latent frames ({refused.Message}); continuing from frame {from} with parts of {smaller}.");
         return smaller;
     }
+
+    /// <summary>Copies <paramref name="rows"/> rows of <paramref name="count"/> floats from <paramref name="source"/> to <paramref name="destination"/>. Row <c>r</c> of each side
+    /// starts at <c>r * rowLength</c>; the copy starts at <paramref name="sourceStart"/> (resp. <paramref name="destinationStart"/>) inside its row. A copy that would leave its row throws
+    /// before any byte is written: the encode path's raw copies reach this, so a wrong offset is a clean error, not a read or write past the end of a tensor.</summary>
+    internal static unsafe void CopyRows(float* source, long sourceRowLength, long sourceStart, float* destination, long destinationRowLength, long destinationStart,
+        long rows, long count, string what)
+    {
+        if (rows < 0 || count < 0 || sourceStart < 0 || destinationStart < 0
+            || sourceStart + count > sourceRowLength || destinationStart + count > destinationRowLength)
+        {
+            throw new InvalidOperationException($"{what}: a copy of {count} values from {sourceStart} in rows of {sourceRowLength} to {destinationStart} in rows of "
+                + $"{destinationRowLength} is out of range for {rows} rows.");
+        }
+
+        for (long row = 0; row < rows; row++)
+        {
+            Buffer.MemoryCopy(source + row * sourceRowLength + sourceStart, destination + row * destinationRowLength + destinationStart,
+                count * sizeof(float), count * sizeof(float));
+        }
+    }
 }
