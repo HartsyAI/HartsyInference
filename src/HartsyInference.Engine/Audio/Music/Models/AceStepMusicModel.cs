@@ -53,8 +53,8 @@ internal static class AceStepMusicModel
     /// <summary>The 5 Hz planner runs only on 1.5, when a planner is selected; the sampler always runs.</summary>
     private static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
         => MusicRequestValidator.PlannerSelected(request.LmModel)
-            ? [(MusicStageNames.Score, 30), (MusicStageNames.Denoise, 70)]
-            : [(MusicStageNames.Denoise, 1)];
+            ? [(MusicStageNames.Score, 30), (MusicStageNames.Denoise, 65), (MusicStageNames.Decode, 5)]
+            : [(MusicStageNames.Denoise, 95), (MusicStageNames.Decode, 5)];
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -275,7 +275,9 @@ internal static class AceStepMusicModel
                 try
                 {
                     (float[] left, float[] right, int _, int _) =
-                        pipeline.Generate(textHidden, lyricHidden, duration, options, editPlan, lmHints: lmHints,
+                        pipeline.Generate(textHidden, lyricHidden, duration, options, editPlan,
+                        onDecodePart: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total),
+                        lmHints: lmHints,
                         onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps), cancel: ct);
                     return MusicAudio.Stereo(left, right);
                 }
@@ -615,6 +617,7 @@ internal static class AceStepMusicModel
                     ergTextEmbeds: ergTextEmbeds,
                     useErgLyric: ergLyric,
                     useErgDiffusion: ergDiffusion,
+                    onDecodePart: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total),
                     onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps));
                 return MusicAudio.Stereo(left, right);
             }
