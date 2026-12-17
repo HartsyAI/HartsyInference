@@ -22,9 +22,9 @@ public sealed class DacVaeParityTests(ITestOutputHelper output)
     // Measured 2026-12-16 on the CPU backend against the dumps (torch 2.6, float32, CPU); relative L2 error per stage.
     private const float EncoderBound = 2.5e-6f;   // measured 1.9e-6 (CPU, F32, Semantic-DACVAE-Japanese-32dim, a 4.0 s and a 3.9 s ja clip, 2026-12-16)
     private const float DecoderBound = 2.2e-6f;   // measured 1.65e-6
-    // CUDA bounds: provisional until the first CUDA hold measures them (set loose so the first run reports numbers).
-    private const float CudaEncoderBound = 1e-2f;
-    private const float CudaDecoderBound = 1e-2f;
+    // CUDA (cuDNN F32 convolutions on an RTX 3060, 2026-12-17): the same stages differ from the CPU numbers by 1e3 more, still far below anything audible.
+    private const float CudaEncoderBound = 2.2e-3f;   // measured 1.81e-3
+    private const float CudaDecoderBound = 7.5e-4f;   // measured 6.14e-4
 
     [RealWeightsFact("HARTSY_DACVAE_WEIGHTS", "HARTSY_DACVAE_REF")]
     public void WholeFrames_MatchUpstream_OnCpu()
