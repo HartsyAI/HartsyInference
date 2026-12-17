@@ -24,7 +24,8 @@ public sealed class SamplerSeedRealModelTests(ITestOutputHelper output)
             return;
         }
         int runs = int.TryParse(Environment.GetEnvironmentVariable("SAMPLER_SEED_RUNS"), out int n) ? n : 200;
-        using GgufLanguageModel model = GgufLanguageModel.Load(path);
+        // The CPU backend reads only F32 weights; widen the quantized file (needs about 14 GB of free RAM for a 3B model).
+        using GgufLanguageModel model = GgufLanguageModel.Load(path, dequantizeToF32: true);
         using CpuBackend backend = new();
         TextGenerationPipeline pipeline = new(model.Transformer, model.Tokenizer, backend, model.Template);
 
