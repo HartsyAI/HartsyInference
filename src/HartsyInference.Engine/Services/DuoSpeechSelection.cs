@@ -83,7 +83,7 @@ public sealed record DuoSpeechSelection
     /// <summary>Whether <paramref name="reference"/> is a Whisper id (a word-timing family before an optional <c>:variant</c>) rather than a
     /// folder.</summary>
     public static bool IsWhisperId(string reference) =>
-        !string.IsNullOrWhiteSpace(reference) && !Path.IsPathRooted(reference) && SttCatalog.TimesWords(ModelSelector.Parse(reference).Id);
+        !string.IsNullOrWhiteSpace(reference) && !Path.IsPathRooted(reference) && SttCatalog.IsWhisperFamily(ModelSelector.Parse(reference).Id);
 
     /// <summary>Resolves <paramref name="reference"/> for <paramref name="engine"/> (null takes <see cref="Whisper"/>) and checks its files are
     /// on disk. <paramref name="device"/> places Qwen3-ASR: one device for both models, or the recogniser's and the aligner's separated by a

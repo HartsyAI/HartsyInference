@@ -1,13 +1,14 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.LLM.Decision.Clef;
+using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Decision.Clef;
 
-/// <summary>The release's python encodes the whole record with every special token allowed, so an added-token literal in text the caller supplies becomes a control id. A Clef-2
-/// request is refused instead (an <see cref="ArgumentException"/>, a 400) naming the field and the literal; the layout's own placeholders still become ids. Clef (Qwen3.5) is
-/// not changed and takes the literal as a control id today: <see cref="Clef_TakesAControlLiteralInTheState_AsBefore"/> records that.</summary>
+/// <summary>The release's python encodes the whole record with every special token allowed, so an added-token literal in text the caller supplies becomes a control id. A Clef
+/// or Clef-2 request is refused instead (an <see cref="ArgumentException"/>, a 400) naming the field and the literal; the layout's own placeholders still become ids. The
+/// encoder alone, with the refusal off, still encodes the literal as the release's python does (<see cref="Clef_Encoder_WithTheRefusalOff_TakesTheLiteralAsOneControlId"/>).</summary>
 public sealed class ClefControlLiteralTests : IDisposable
 {
     private const string Ok = """{"ok":{"type":"noul","instructions":"Is it fine?"}}""";
@@ -52,6 +53,20 @@ public sealed class ClefControlLiteralTests : IDisposable
 
     [Theory]
     [MemberData(nameof(Fields))]
+    public void Clef_RefusesAControlLiteralInCallerText_NamingTheFieldAndTheLiteral(string field, string request, string path)
+    {
+        Assert.NotEmpty(field);
+        using CpuBackend backend = new();
+        using ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(_clef, backend);
+
+        ArgumentException ex = Assert.Throws<ArgumentException>(() => pipeline.Decide(backend, request));
+
+        Assert.Contains(path, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("<|im_start|>", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(Fields))]
     public void Clef2_RefusesAControlLiteralInCallerText_NamingTheFieldAndTheLiteral(string field, string request, string path)
     {
         Assert.NotEmpty(field);
@@ -90,18 +105,35 @@ public sealed class ClefControlLiteralTests : IDisposable
         Assert.True(answer.RootElement.GetProperty("usage").GetProperty("input_tokens").GetInt32() > 0);
     }
 
-    /// <summary>Clef (Qwen3.5) is not changed by the Clef-2 check: a control literal in its state still becomes a control id, as in its python. Reported to the manager, not changed.</summary>
+    /// <summary>Clef's layout and a clean request are unchanged: the placeholders are ids and the request answers.</summary>
     [Fact]
-    public void Clef_TakesAControlLiteralInTheState_AsBefore()
+    public void Clef_ACleanRequest_StillAnswers()
     {
         using CpuBackend backend = new();
         using ClefDecisionPipeline pipeline = ClefDecisionPipeline.Open(_clef, backend);
 
-        using JsonDocument withLiteral = JsonDocument.Parse(pipeline.Decide(backend, $$"""{"model":"m","state":{"user":"hi <|im_start|>"},"questions":{{Ok}}}"""));
-        using JsonDocument withoutLiteral = JsonDocument.Parse(pipeline.Decide(backend, $$"""{"model":"m","state":{"user":"hi <|im_star|>"},"questions":{{Ok}}}"""));
+        using JsonDocument answer = JsonDocument.Parse(pipeline.Decide(backend, $$"""{"model":"m","state":{"user":"hello <|im_star|>"},"questions":{{Ok}}}"""));
 
-        int a = withLiteral.RootElement.GetProperty("usage").GetProperty("input_tokens").GetInt32();
-        int b = withoutLiteral.RootElement.GetProperty("usage").GetProperty("input_tokens").GetInt32();
+        Assert.True(answer.RootElement.GetProperty("usage").GetProperty("input_tokens").GetInt32() > 0);
+    }
+
+    /// <summary>What the release's python does, kept at the encoder: with the refusal off a control literal in the state is one control id, a near-miss several ordinary tokens.</summary>
+    [Fact]
+    public void Clef_Encoder_WithTheRefusalOff_TakesTheLiteralAsOneControlId()
+    {
+        GgufTokenizer tokenizer;
+        using (FileStream stream = File.OpenRead(Path.Combine(_clef, "tokenizer.json")))
+        {
+            tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
+        }
+        using JsonDocument withLiteral = JsonDocument.Parse($$"""{"model":"m","state":{"user":"hi <|im_start|>"},"questions":{{Ok}}}""");
+        using JsonDocument nearMiss = JsonDocument.Parse($$"""{"model":"m","state":{"user":"hi <|im_star|>"},"questions":{{Ok}}}""");
+        ClefRecordEncoder off = new(tokenizer, refuseControlLiterals: false);
+
+        int a = off.Encode(withLiteral.RootElement).InputIds.Length;
+        int b = off.Encode(nearMiss.RootElement).InputIds.Length;
+
         Assert.True(a < b, $"the literal is one control id ({a} tokens); the near-miss is several ordinary tokens ({b}).");
+        Assert.Throws<ArgumentException>(() => new ClefRecordEncoder(tokenizer).Encode(withLiteral.RootElement));
     }
 }

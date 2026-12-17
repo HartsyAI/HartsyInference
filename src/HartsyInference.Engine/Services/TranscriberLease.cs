@@ -100,7 +100,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
                 segments = windows.Count > 1
                     ? LongFormTranscription.Transcribe(_runner, _backend, audio, _inputSampleRate, windows, timed,
                         timed: true, Closing).Segments
-                    : _runner.TranscribeTimed(_backend, audio, timed);
+                    : _runner.TranscribeTimedWithText(_backend, audio, timed, Closing)?.Segments;
             }
             catch (OperationCanceledException) when (Closing.IsCancellationRequested)
             {
@@ -111,7 +111,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         if (segments is null)
         {
             throw new NotSupportedException($"'{ModelKey}' emits no timestamp tokens, so it cannot time words; "
-                + "only the Whisper family can.");
+                + "only the Whisper family and Cohere Transcribe can.");
         }
         List<WordSegment> words = new List<WordSegment>(segments.Count);
         foreach (SttSegment segment in segments)
