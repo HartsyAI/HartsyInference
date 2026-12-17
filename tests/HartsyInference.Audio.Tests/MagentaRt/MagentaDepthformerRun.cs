@@ -17,10 +17,14 @@ internal static class MagentaDepthformerRun
     internal readonly record struct Differences(float TemporalInput, float TemporalOutput, float Logits, float Window,
         (float[] TemporalOutput, float[] Logits) Values);
 
-    public static Differences Run(IBackend backend, MagentaTinyDepthformer tiny, bool widen)
+    public static Differences Run(IBackend backend, MagentaTinyDepthformer tiny, bool widen) =>
+        Run(backend, tiny, tiny.Model(widen));
+
+    /// <summary>Runs <paramref name="model"/>, which this disposes, over the tiny run's frames.</summary>
+    public static Differences Run(IBackend backend, MagentaTinyDepthformer tiny, MagentaDepthformer model)
     {
         MagentaDepthformerConfig c = tiny.Config;
-        using MagentaDepthformer model = tiny.Model(widen);
+        using MagentaDepthformer owned = model;
         backend.PreloadWeights(model.EnumerateWeights().ToList());
         using MagentaDepthformerSession session = model.CreateSession();
         float inputDiff = 0, outputDiff = 0, logitDiff = 0, windowDiff = 0;

@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Layers;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Tensors;
 
@@ -46,6 +47,19 @@ internal sealed class MagentaWeightReader
         Tensor widened = WhisperOps.EnsureF32(stored);
         return ReferenceEquals(widened, stored) ? stored : Own(widened);
     }
+
+    /// <summary>The attention sublayer under <paramref name="prefix"/>, with its sink logits when <paramref name="sinks"/>.</summary>
+    public SandwichNormAttention Attention(string prefix, MagentaStackSpec spec, float eps, bool sinks) =>
+        new(new SandwichNormAttention.Weights(Float(prefix + "pre_norm/scale"), Float(prefix + "post_norm/scale"),
+            Kernel(prefix + "attention/query_projection/kernel"), Kernel(prefix + "attention/key_projection/kernel"),
+            Kernel(prefix + "attention/value_projection/kernel"), OutputKernel(prefix + "output_projection/kernel"),
+            sinks ? Float(prefix + "attention/sink_scalars") : null), spec.Heads, spec.HeadDim, eps);
+
+    /// <summary>The feed-forward sublayer under <paramref name="prefix"/>.</summary>
+    public SandwichNormFeedForward FeedForward(string prefix, MagentaStackSpec spec, float eps) =>
+        new(new SandwichNormFeedForward.Weights(Float(prefix + "pre_norm/scale"), Float(prefix + "post_norm/scale"),
+            Kernel(prefix + "ffn_layer1/kernel"), Float(prefix + "ffn_layer1/bias"), Kernel(prefix + "ffn_layer2/kernel"),
+            Float(prefix + "ffn_layer2/bias")), spec.Hidden, eps);
 
     private Tensor Read(string name)
     {

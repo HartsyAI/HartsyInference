@@ -41,6 +41,14 @@ public sealed class MagentaDepthformerParityTests : IDisposable
     }
 
     [Fact]
+    public void TheModelOpenedFromItsFileMatchesUpstream()
+    {
+        MagentaDepthformerRun.Differences d =
+            MagentaDepthformerRun.Run(_backend, _tiny, MagentaDepthformer.Open(_tiny.WeightsPath, _tiny.Config));
+        Assert.True(d.TemporalOutput < Bf16Tolerance && d.Logits < Bf16Tolerance, $"output {d.TemporalOutput}, logits {d.Logits}");
+    }
+
+    [Fact]
     public void WindowedLogitsEqualTheSliceOfTheFullLogits()
     {
         MagentaDepthformerRun.Differences d = MagentaDepthformerRun.Run(_backend, _tiny, widen: true);

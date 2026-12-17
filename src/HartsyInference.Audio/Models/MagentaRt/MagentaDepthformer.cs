@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -19,8 +20,8 @@ public sealed class MagentaDepthformer : IDisposable
     private readonly SafeTensorsLoader? _file;
     private readonly Tensor _styleTable, _styleProjection, _regularTable, _encoderNormScale, _encoderNormBias;
     private readonly Tensor _decoderTable, _depthAdapter, _depthNormScale, _depthNormBias, _logitsWeight, _logitsBias;
-    private readonly MagentaAttentionSublayer[] _encoderAttention, _temporalSelf, _temporalCross, _depthAttention;
-    private readonly MagentaFeedForwardSublayer[] _encoderFeedForward, _temporalFeedForward, _depthFeedForward;
+    private readonly SandwichNormAttention[] _encoderAttention, _temporalSelf, _temporalCross, _depthAttention;
+    private readonly SandwichNormFeedForward[] _encoderFeedForward, _temporalFeedForward, _depthFeedForward;
     private bool _disposed;
 
     private MagentaDepthformer(MagentaDepthformerConfig config, Func<string, Tensor> source, SafeTensorsLoader? file)
@@ -42,19 +43,19 @@ public sealed class MagentaDepthformer : IDisposable
             _depthNormBias = reader.Float(Ckpt.DepthBody + "final_ln/bias");
             _logitsWeight = reader.Kernel(Ckpt.DepthBody + "to_logits/kernel");
             _logitsBias = reader.Float(Ckpt.DepthBody + "to_logits/bias");
-            _encoderAttention = Build(config.Encoder.Layers, i => new MagentaAttentionSublayer(reader,
+            _encoderAttention = Build(config.Encoder.Layers, i => reader.Attention(
                 Ckpt.EncoderLayer(i) + "self_attention/", config.Encoder, eps, sinks: true));
-            _encoderFeedForward = Build(config.Encoder.Layers, i => new MagentaFeedForwardSublayer(reader,
+            _encoderFeedForward = Build(config.Encoder.Layers, i => reader.FeedForward(
                 Ckpt.EncoderLayer(i) + "ffn/", config.Encoder, eps));
-            _temporalSelf = Build(config.Temporal.Layers, i => new MagentaAttentionSublayer(reader,
+            _temporalSelf = Build(config.Temporal.Layers, i => reader.Attention(
                 Ckpt.TemporalLayer(i) + "self_attention/", config.Temporal, eps, sinks: true));
-            _temporalCross = Build(config.Temporal.Layers, i => new MagentaAttentionSublayer(reader,
+            _temporalCross = Build(config.Temporal.Layers, i => reader.Attention(
                 Ckpt.TemporalLayer(i) + "cross_attention/", config.Temporal, eps, sinks: true));
-            _temporalFeedForward = Build(config.Temporal.Layers, i => new MagentaFeedForwardSublayer(reader,
+            _temporalFeedForward = Build(config.Temporal.Layers, i => reader.FeedForward(
                 Ckpt.TemporalLayer(i) + "ffn/", config.Temporal, eps));
-            _depthAttention = Build(config.Depth.Layers, i => new MagentaAttentionSublayer(reader,
+            _depthAttention = Build(config.Depth.Layers, i => reader.Attention(
                 Ckpt.DepthLayer(i) + "self_attention/", config.Depth, eps, sinks: false));
-            _depthFeedForward = Build(config.Depth.Layers, i => new MagentaFeedForwardSublayer(reader,
+            _depthFeedForward = Build(config.Depth.Layers, i => reader.FeedForward(
                 Ckpt.DepthLayer(i) + "ffn/", config.Depth, eps));
         }
         catch
@@ -107,8 +108,8 @@ public sealed class MagentaDepthformer : IDisposable
         Tensor[] top = [_styleProjection, _encoderNormScale, _encoderNormBias, _depthAdapter, _depthNormScale, _depthNormBias,
             _logitsWeight, _logitsBias];
         IEnumerable<Tensor> layers = _encoderAttention.Concat(_temporalSelf).Concat(_temporalCross).Concat(_depthAttention)
-            .SelectMany(static a => a.Weights)
-            .Concat(_encoderFeedForward.Concat(_temporalFeedForward).Concat(_depthFeedForward).SelectMany(static f => f.Weights));
+            .SelectMany(static a => a.Tensors)
+            .Concat(_encoderFeedForward.Concat(_temporalFeedForward).Concat(_depthFeedForward).SelectMany(static f => f.Tensors));
         return top.Concat(layers);
     }
 
@@ -172,7 +173,7 @@ public sealed class MagentaDepthformer : IDisposable
         backend.Linear(x, style, _styleProjection, null);
         backend.Add(x, x, regular);
         backend.Scale(x, x, 0.5f);
-        RingKvCacheStep encoderStep = new(c.Encoder, session.Encoder.Steps, c.RopeWavelength);
+        RotaryStep encoderStep = new(c.Encoder, session.Encoder.Steps, c.RopeWavelength);
         using (encoderStep)
         {
             for (int layer = 0; layer < c.Encoder.Layers; layer++)
@@ -216,8 +217,8 @@ public sealed class MagentaDepthformer : IDisposable
         MagentaDepthformerConfig c = Config;
         // The caller keeps the input; every later activation is this step's own.
         Tensor x = input;
-        using RingKvCacheStep self = new(c.Temporal, session.Temporal.Steps, c.RopeWavelength);
-        using RingKvCacheStep cross = new(c.Temporal, session.Cross.Steps, c.RopeWavelength);
+        using RotaryStep self = new(c.Temporal, session.Temporal.Steps, c.RopeWavelength);
+        using RotaryStep cross = new(c.Temporal, session.Cross.Steps, c.RopeWavelength);
         for (int layer = 0; layer < c.Temporal.Layers; layer++)
         {
             Tensor attended = _temporalSelf[layer].SelfStep(backend, x, session.Temporal, layer, self.Cos, self.Sin, session.Weighting);
@@ -249,7 +250,7 @@ public sealed class MagentaDepthformer : IDisposable
             throw new InvalidOperationException($"A frame has {c.Codebooks} depth steps; call BeginDepth for the next frame.");
         Tensor x = new(new TensorShape(1, c.Depth.Width), DType.F32);
         backend.Linear(x, input, _depthAdapter, null);
-        using (RingKvCacheStep step = new(c.Depth, session.Depth.Steps, c.RopeWavelength))
+        using (RotaryStep step = new(c.Depth, session.Depth.Steps, c.RopeWavelength))
         {
             for (int layer = 0; layer < c.Depth.Layers; layer++)
             {
@@ -339,11 +340,11 @@ public sealed class MagentaDepthformer : IDisposable
     }
 
     /// <summary>The rotary tables of one stack at one position, freed after the step.</summary>
-    private sealed class RingKvCacheStep : IDisposable
+    private sealed class RotaryStep : IDisposable
     {
-        public RingKvCacheStep(MagentaStackSpec spec, long position, float wavelength)
+        public RotaryStep(MagentaStackSpec spec, long position, float wavelength)
         {
-            (Cos, Sin) = MagentaRope.At(spec.HeadDim, checked((int)position), wavelength);
+            (Cos, Sin) = SinglePrecisionRope.At(spec.HeadDim, checked((int)position), wavelength);
         }
 
         public Tensor Cos { get; }

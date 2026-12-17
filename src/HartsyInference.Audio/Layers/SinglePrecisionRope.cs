@@ -1,13 +1,15 @@
 using HartsyInference.Core.Tensors;
 
-namespace HartsyInference.Audio.Models.MagentaRt;
+namespace HartsyInference.Audio.Layers;
 
-/// <summary>Half-split rotary tables for one position, <c>[1, headDim]</c> with entry <c>i</c> and <c>i + half</c> equal.</summary>
-/// <remarks>The angle is formed in single precision, <c>position / wavelength^(2i/headDim)</c>, as upstream forms it: the
-/// position grows without bound in streaming, and at thousands of frames a double-precision angle already differs from
-/// the one the model was trained with.</remarks>
-internal static class MagentaRope
+/// <summary>Half-split rotary tables for one position, <c>[1, headDim]</c> with entries <c>i</c> and <c>i + half</c> equal, with
+/// the angle formed in single precision, <c>position / wavelength^(2i/headDim)</c>, as JAX and MLX models form it.</summary>
+/// <remarks>The shared double-precision builder (<c>RopeFrequencyBuilder</c>) is not used: in streaming the position grows
+/// without bound, and at thousands of steps a double-precision angle already differs from the one the model was trained
+/// with.</remarks>
+internal static class SinglePrecisionRope
 {
+    /// <summary>The cosine and sine tables of <paramref name="position"/>; the caller disposes them.</summary>
     public static (Tensor Cos, Tensor Sin) At(int headDim, int position, float wavelength)
     {
         int half = headDim / 2;

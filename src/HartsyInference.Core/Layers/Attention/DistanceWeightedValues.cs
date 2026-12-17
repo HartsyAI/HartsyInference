@@ -9,7 +9,8 @@ namespace HartsyInference.Core.Layers.Attention;
 /// attention over the values with row <c>j</c> scaled by <c>w(d_j)</c> is exact on every backend's existing kernels. The weight
 /// of a sink column does not matter: a sink has no value.</summary>
 /// <remarks>The gates for every possible newest slot are built once, <c>[capacity, kvHeads · capacity]</c>; a step reads its row
-/// through the <see cref="GroupScaleSpec.GateOffset"/>, so nothing is uploaded per step.</remarks>
+/// through the <see cref="GroupScaleSpec.GateOffset"/>, so no gate is computed per step. A GPU backend that copies host
+/// tensors per call still copies this table each step; that is the backend's caching, not a per-step rebuild.</remarks>
 public sealed class DistanceWeightedValues : IDisposable
 {
     private readonly int _kvHeads;

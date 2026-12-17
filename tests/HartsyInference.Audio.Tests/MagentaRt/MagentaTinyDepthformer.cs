@@ -44,7 +44,8 @@ internal sealed class MagentaTinyDepthformer : IDisposable
             CodebookSize = output.GetProperty("codebook_size").GetInt32(),
         };
         Steps = root.GetProperty("steps").GetInt32();
-        _weights.Load(Path.Combine(directory, "depthformer_tiny.safetensors"));
+        WeightsPath = Path.Combine(directory, "depthformer_tiny.safetensors");
+        _weights.Load(WeightsPath);
         _reference.Load(Path.Combine(directory, "depthformer_tiny_reference.safetensors"));
         Frames = Ints("frames");
         Forced = Ints("forced");
@@ -54,6 +55,9 @@ internal sealed class MagentaTinyDepthformer : IDisposable
     }
 
     public MagentaDepthformerConfig Config { get; }
+
+    /// <summary>The weights file, for <see cref="MagentaDepthformer.Open"/>.</summary>
+    public string WeightsPath { get; }
 
     public int Steps { get; }
 
