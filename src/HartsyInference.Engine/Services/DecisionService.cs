@@ -2,9 +2,13 @@ using System.Collections.Concurrent;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Cuda;
+using HartsyInference.Engine.Placement;
 using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Decision.Nemotron;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
@@ -31,7 +35,8 @@ public sealed class DecisionService : IDecisionService, IDisposable
         {
             throw new HartsyInferenceException($"No checkpoint found for model '{spec.Requested}'. Pass the release directory via the model spec.");
         }
-        string dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path)!;
+        // A GGUF file is the checkpoint itself; any other file names the directory it sits in.
+        string dir = Directory.Exists(path) || IsGguf(path) ? path : Path.GetDirectoryName(path)!;
         cancel.ThrowIfCancellationRequested();
         IDecisionPipeline model = Open(dir);
         // Under the device gate, like a generation, so a decision never runs inside another job's op. A card that is full answers OutOfVramException (a 503) and nothing is swept
@@ -70,6 +75,10 @@ public sealed class DecisionService : IDecisionService, IDisposable
     /// <c>joint_head.safetensors</c> is Clef; any other directory is refused, naming its architecture.</summary>
     private static IDecisionPipeline Load(string dir, IBackend backend)
     {
+        if (IsGguf(dir))
+        {
+            return LoadGguf(dir, backend);
+        }
         string configPath = Path.Combine(dir, "config.json");
         string[] architectures = File.Exists(configPath) ? HfCheckpointDirectory.ReadArchitectures(File.ReadAllText(configPath)) : [];
         if (architectures.Contains(NemotronDecisionConfig.Architecture, StringComparer.Ordinal))
@@ -81,5 +90,24 @@ public sealed class DecisionService : IDecisionService, IDisposable
             return NemotronDecisionPipeline.Open(dir, options);
         }
         return ClefDecisionPipeline.Open(dir, backend);
+    }
+
+    private static bool IsGguf(string path) => path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path);
+
+    /// <summary>Opens a <c>clef2</c> GGUF. The trunk's routed experts do not fit a card, so on CUDA the load keeps the dense weights resident and attaches the same expert
+    /// offload a Qwen4 chat load does (a device cache of what the card has left, the rest on the host); a device that cannot hold it, and the CPU, run the packed file as it is.
+    /// The host RAM the file needs is checked first.</summary>
+    private static IDecisionPipeline LoadGguf(string path, IBackend backend)
+    {
+        TextService.EnsureRamHeadroomForQwen4Load(path, backend);
+        if (backend is not CudaBackend)
+        {
+            return ClefDecisionPipeline.OpenGguf(path, backend);
+        }
+        return ClefDecisionPipeline.OpenGguf(path, backend, new Qwen4LoadOptions(), trunk =>
+        {
+            long budget = TextService.Qwen4ExpertCacheBudget(trunk.ExpertOffloadBudgetBytes(), EngineKnobs.Qwen4ExpertCacheMb.Value);
+            return ExpertOffloadSetup.Attach(backend, trunk, trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[Decision]");
+        });
     }
 }

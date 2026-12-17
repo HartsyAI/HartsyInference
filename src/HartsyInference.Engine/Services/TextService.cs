@@ -3055,6 +3055,14 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static IEnumerable<GgufTensorDescriptor> Qwen4TrunkDescriptors(IEnumerable<GgufTensorDescriptor> tensors, int trunkLayers) =>
         tensors.Where(d => !Qwen4MtpLayout.IsDraftTensor(d.Name, trunkLayers));
 
+    /// <summary>The host-RAM refusal of a Qwen4 GGUF load on <paramref name="backend"/> that is not a text chat: a device that reads packed weights keeps them mapped
+    /// (<see cref="EnsureRamHeadroomForQwen4(string)"/>), the CPU expands every quantized weight to F32 (the same check the SSM route makes). The decision service uses it for a clef2 file.</summary>
+    internal static void EnsureRamHeadroomForQwen4Load(string path, IBackend backend)
+    {
+        if (backend.Capabilities.SupportsQuantized) EnsureRamHeadroomForQwen4(path);
+        else EnsureRamHeadroomFor(path, dequantizesEverything: false, expandQuantizedToF32: true);
+    }
+
     /// <summary>Refuses a qwen4exp CUDA load that would not fit the host's free RAM (<see cref="Qwen4HostRamBytes"/>). The packed size is summed across
     /// every shard, so the message reports the whole checkpoint rather than the first shard alone.</summary>
     private static void EnsureRamHeadroomForQwen4(string path)
