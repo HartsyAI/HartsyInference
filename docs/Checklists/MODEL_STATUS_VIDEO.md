@@ -14,6 +14,7 @@ Concise status for every video-generation (T2V / I2V) model. Open work is in the
 | **SeedVR2-7B (restoration)** | **✅ v1 NaDiT ported + real-weight smoke (2026-08-02).** The smoke run of 2026-08-01 had surfaced that `configs_7b/main.yaml` builds `models.dit.nadit` (**v1**), NOT the `models/dit_v2` tree the 3B uses — key names coincide, so it loaded and silently produced mud (GT SSIM 0.71; `Detect` then threw on the plain-MLP+no-tail signature). ([details](#seedvr2-7b-restoration)) |
 | **Wan 2.1/2.2 mainstream family** (TI2V-5B, T2V-1.3B fp16, T2V-14B fp8, I2V-14B CLIP fp8, I2V-A14B MoE, T2V-A14B MoE, FLF2V) | **All validated e2e on real weights (2026-07-01/02, 4090): coherent output.** The backbone is numerically de-risked: a Python layer-diff (faithful `comfy/ldm/wan/model.py` port, fp8-dequantized weights) proved the C# transformer matches end-to-end — patch_embed exact, all 40 blocks ~1e-3 (teacher-forced), autoregressive output relL2 4e-3 = the fp8 noise floor (memory `wan-14b-fp8-divergence`). ([details](#wan-2122-mainstream-family)) |
 | **Bernini-R 1.3B** (ByteDance; text, picture, video and reference tasks on Wan 2.1 weights) | **Real clips on an RTX 3060 (2026-12-10)**, every block checked against ByteDance's transformer. The Wan 2.2 A14B pair is below, under validation-pending. ([details](#bernini-r)) |
+| **PixVid 1.3B 480p** (Roblox, Apache-2.0; text to video in pixel space, no VAE) | **Real clip on an RTX 3060 (2026-12-16)**: 832x480, 21 frames, 50 steps. Transformer and sampler checked against upstream's code. The 14B models and the 5B world model are not supported yet. ([details](#pixvid)) |
 | **Wan-Animate-2** (14B, pose/reference-driven animation) | **Generates correct video** — a length-dependent quality issue was root-caused to a settings mismatch, not a code bug (base checkpoint sampled with distillation settings); fixed with a build/settings-mismatch warning. 720p reached with the BF16 driving cache. Open: `continue_motion` chunk washout unfixed. LoRA merges into the int8-convrot checkpoint through `LoraStack` (dequant, merge, requant); no real-weight LoRA run on it yet. Full investigation: `WAN_ANIMATE2_PARITY_PLAN.md`. The face pathway (head rendering) is separately broken — pre-existing, not a resolution/settings issue. |
 | **Wan 2.1 VACE-1.3B** (control video) | **Real-weight coherent control-conditioned output confirmed (2026-07-02, 4090):** `wan2.1_vace_1.3B_fp16.safetensors`, 25f 480×320, 20 steps, moving-square control clip → coherent prompt-styled clip (`WanVace_Gpu_E2E`). ([details](#wan-21-vace-13b)) |
 | **HunyuanVideo 13B (T2V, 720p)** | **Real-weight coherent output confirmed (2026-07-02, 4090); production config is now the fp8 checkpoint at 2.15 s/step, full clip in 1m26s** (25f 512×320, 20 steps, embedded-guidance 6.0; day-one arc was ~20 min). ([details](#hunyuanvideo-13b-t2v-720p)) |
@@ -485,6 +486,37 @@ room the plan really leaves. Host memory was not read while the experts loaded. 
 
 **Not done:** comparing the released pair with ByteDance's code, putting one video into another on real weights, Vulkan, the reference's separate sentence for motion edits, its prompt
 enhancer, and a SwarmUI class.
+
+### PixVid
+
+Catalog id `pixvid-t2v-1p3b-480p`, family `pixvid`. A Wan 2.1 transformer with 16x16 pixel patches and a convolutional head that predicts the
+clean frames in OKLab; there is no VAE. The recipe reads the release's `config.json` beside the weights, so keep the two files together.
+It refuses the 5B world model and the 14B 960p model by name. The 14B 480p model has the layout it accepts, but has not been run.
+
+**Defaults:** 832x480, 21 frames (the longest clip the model was trained on) at 16 fps, 50 Euler steps, guidance 4, shift from the release's config.
+
+**Real clip, RTX 3060 12 GB (Windows), CUDA, seed 42, 2026-12-16:** "A red fox runs through fresh snow at sunrise, cinematic lighting.", with
+upstream's negative prompt. 2,271 s in all on a PC that also ran builds, median step 40.3 s, peak 12.0 GB on the whole card. Looked at by
+eye: one fox, steady from frame to frame, runs through the snow with the sun behind the trees.
+
+**Speed against upstream** (its PyTorch in BF16, same card, 21 frames at 832x480, two forwards a step):
+
+| | Engine, CUDA | Upstream |
+|---|---|---|
+| Step after the first | 37.2 and 37.8 s | 39.8 s |
+| First step | 75 s | 40 s |
+| Blocks, per forward | about 14 s | 18.9 s |
+| Pixel head, per forward | 5.8 s | 0.98 s |
+| Peak on the card | 11.4 GB | 11.3 GB |
+
+**Differs from upstream:** upstream rounds every sigma to BF16, and its first step then changes nothing. The engine keeps exact sigmas and an
+F32 residual stream, so its first step counts. The text features come from the fp8 umT5-XXL of the Wan models; upstream uses the BF16 file, and the two
+were not compared ([parity](PARITY_VERIFICATION.md)).
+
+**Negative prompt:** without one the recipe uses upstream's own (Wan's Chinese list). `hartsy video` without `-n` sends the CLI's English text
+instead.
+
+**Not done:** the 14B models, the world model, a SwarmUI class, preview pictures while it samples, AMD and Intel cards.
 
 ### Wan 2.1 VACE-1.3B
 

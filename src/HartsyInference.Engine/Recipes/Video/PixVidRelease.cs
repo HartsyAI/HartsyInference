@@ -49,7 +49,7 @@ internal sealed record PixVidRelease(string Name, double Shift, float SigmaFloor
         int pool = config.GetProperty("pool").GetInt32();
         if (pool != 1)
         {
-            throw new NotSupportedException($"'{name}' pools its input {pool}x{pool} before the transformer, which this recipe does not do yet.");
+            throw new NotSupportedException($"'{name}' has a noise calibration for {pool}x{pool} pooled pixels, which this recipe does not apply yet.");
         }
         return new PixVidRelease(name, config.GetProperty("shift").GetDouble(), config.GetProperty("sigma_min").GetSingle(),
             config.GetProperty("width").GetInt32(), config.GetProperty("height").GetInt32(), config.GetProperty("num_frames").GetInt32());
