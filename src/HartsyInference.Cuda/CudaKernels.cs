@@ -1034,6 +1034,7 @@ public sealed partial class CudaKernels : IDisposable
         BindGgufDequant(DType.IQ3_S, "dequant_iq3_s_to_f16", threadsPerBlock: 256);
         BindGgufDequant(DType.IQ1_S, "dequant_iq1_s_to_f16", threadsPerBlock: 256);
         BindGgufDequant(DType.IQ1_M, "dequant_iq1_m_to_f16", threadsPerBlock: 256);
+        BindGgufDequantBf16();
 
         _mulMatVecQ4KModule = LoadOwnedModule(Ptx("mul_mat_vec_q4k_f32"));
         _mulMatVecQ4KF32 = _mulMatVecQ4KModule.GetFunction("mul_mat_vec_q4k_f32");
