@@ -115,6 +115,42 @@ public sealed class SilentCipherParityTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>Audio at another rate than the model's (48 kHz, a codec's output rate) goes through the engine's resampler on the way in and out: the mark must still read, at 48 kHz and after a 16-bit WAV.</summary>
+    [RealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
+    public void Embed_At48kHz_ThenDetect_ReadsThePayload_AndLeavesTheAudioAlone()
+    {
+        using SilentCipherModel model = SilentCipherModel.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_DIR")!);
+        using SafeTensorsLoader dump = new();
+        dump.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_REF")!);
+        float[] input44 = Floats(dump.GetAllTensors()["input"]);
+        float[] input = SincResampler.Resample(input44, 44_100, 48_000);
+        using CpuBackend backend = new();
+
+        float[] marked = model.Embed(backend, input, 48_000, IrodoriPayload);
+
+        Assert.Equal(input.Length, marked.Length);
+        WatermarkReading reading = model.Detect(backend, marked, 48_000);
+        float[] rounded = [.. marked.Select(static v => MathF.Round(Math.Clamp(v, -1f, 1f) * 32767f) / 32767f)];
+        WatermarkReading after16 = model.Detect(backend, rounded, 48_000);
+        output.WriteLine($"48 kHz: mark {Sdr(input, marked):F2} dB below the input; detect {string.Join(",", reading.Payload)} confidence {reading.Confidence:F6}; after 16-bit rounding {string.Join(",", after16.Payload)} confidence {after16.Confidence:F6}; unmarked input found: {model.Detect(backend, input, 48_000).Found}");
+        Assert.Equal(IrodoriPayload, reading.Payload);
+        Assert.Equal(IrodoriPayload, after16.Payload);
+        Assert.False(model.Detect(backend, input, 48_000).Found);
+        Assert.True(Sdr(input, marked) > 35f, "the mark must stay well below the audio");
+    }
+
+    [RealWeightsFact("HARTSY_SILENTCIPHER_DIR")]
+    public void PinnedDigests_MatchTheFilesOnDisk()
+    {
+        string folder = Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_DIR")!;
+        foreach (HartsyInference.Audio.Cache.AudioModelFile file in SilentCipherAssets.Files())
+        {
+            using FileStream stream = File.OpenRead(Path.Combine(folder, Path.GetFileName(file.Name)));
+            Assert.Equal(file.Sha256, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)).ToLowerInvariant());
+        }
+        SilentCipherAssets.RequireFiles(folder, embedder: true, detector: true);
+    }
+
     [RealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
     public void Cost_PerSecondOfAudio_OnCpu()
     {
