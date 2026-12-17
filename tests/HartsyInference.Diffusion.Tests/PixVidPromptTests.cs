@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
@@ -48,7 +49,9 @@ public sealed class PixVidPromptTests
         using Tensor features = new(new TensorShape(WanVideoRecipe.TokenLength, 2), DType.F32);
         features.AsSpan<float>().Fill(1f);
 
-        VideoRecipeUtils.ZeroPaddedRows(features, PixVidRecipe.Tokenize(tokenizer, prompt.GetProperty("text").GetString()), 2);
+        // The attention mask is 1 where a token is real and 0 on padding (id 0), as the encoder's own mask is.
+        int[] tokens = PixVidRecipe.Tokenize(tokenizer, prompt.GetProperty("text").GetString());
+        EncoderPaddingRows.Zero(features, Array.ConvertAll(tokens, id => id == 0 ? 0 : 1));
 
         Assert.All(features.AsReadOnlySpan<float>()[..(2 * count)].ToArray(), value => Assert.Equal(1f, value));
         Assert.All(features.AsReadOnlySpan<float>()[(2 * count)..].ToArray(), value => Assert.Equal(0f, value));

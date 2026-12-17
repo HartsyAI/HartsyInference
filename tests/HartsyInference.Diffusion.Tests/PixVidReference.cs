@@ -1,8 +1,10 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Heads;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Sampling;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.CheckpointConverters;
@@ -21,12 +23,13 @@ internal sealed class PixVidReference : IDisposable
     private readonly SafeTensorsLoader _reference = new();
     private readonly Dictionary<string, Tensor> _weights;
 
-    public PixVidReference(string weightsPath, string referencePath)
+    /// <param name="pool">The release's <c>pool</c>, which multiplies the calibration.</param>
+    public PixVidReference(string weightsPath, string referencePath, int pool = 1)
     {
-        _source = CheckpointSource.Open(weightsPath);
+        _source = CheckpointSource.OpenShards(HfCheckpointDirectory.CheckpointFiles(weightsPath));
         _weights = WanVideoCheckpointConverter.Convert(_source.Weights, _source.Header.Metadata).Transformer;
         _reference.Load(referencePath);
-        Calibration = new SnrCalibration(_weights["lift.scale"].AsReadOnlySpan<float>()[0]);
+        Calibration = new SnrCalibration(pool).Compose(new SnrCalibration(_weights["lift.scale"].AsReadOnlySpan<float>()[0]));
         Config = WanConfigDetector.Detect(_weights);
     }
 
@@ -90,14 +93,17 @@ internal sealed class PixVidReference : IDisposable
         using (prediction.Cond) return FramesFirst(prediction.Cond);
     }
 
-    /// <summary>The model's clean-frame prediction <c>[1, C, T, H, W]</c>, with the weights preloaded as a generation does.</summary>
+    /// <summary>The model's clean-frame prediction <c>[1, C, T, H, W]</c>, with the weights placed as a generation places them: all on the device, or
+    /// the blocks that do not fit streamed.</summary>
     public Tensor Forward(IBackend backend, Tensor modelInput, Tensor text, float[] timesteps, int framesPerChunk)
     {
         using ConvPixelHead head = new(Config.InnerDim, ConvPixelHeadWeights.FromCheckpoint(_weights)) { FramesPerChunk = framesPerChunk };
         using WanVideoTransformer transformer = new(Config) { OutputHead = head };
         transformer.LoadWeights(_weights);
         List<Tensor> loaded = [.. transformer.EnumerateWeights()];
-        backend.PreloadWeights(loaded);
+        DenoiserPlacement placement = new(backend, transformer, transformer.EnumerateWeights, "PixVid reference");
+        int height = (int)(modelInput.Shape[3] / Config.PatchSize.H), width = (int)(modelInput.Shape[4] / Config.PatchSize.W), frames = (int)modelInput.Shape[2];
+        BlockStreamingScope placed = placement.Open((2L << 30) + head.WorkspaceBytes(height, width, frames), (long)frames * height * width);
         try
         {
             Tensor output = transformer.Forward(backend, modelInput, text, [.. timesteps.Select(t => Calibration.Sigma(t / 1000f) * 1000f)]);
@@ -106,6 +112,7 @@ internal sealed class PixVidReference : IDisposable
         }
         finally
         {
+            placement.Close(placed, failed: true);
             // A convolution may have moved to its per-tap slices during the forward.
             backend.FreeWeights([.. loaded.Union(transformer.EnumerateWeights())]);
         }

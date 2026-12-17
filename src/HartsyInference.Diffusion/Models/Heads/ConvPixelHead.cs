@@ -128,28 +128,50 @@ public sealed class ConvPixelHead : IDitOutputHead, IDisposable
 
     /// <summary>The device memory one chunk of <paramref name="frames"/> frames needs above the weights, for a token grid of
     /// <paramref name="gridHeight"/> x <paramref name="gridWidth"/>: the largest up block's convolution (its input, the copy padded with two frames
-    /// of history, its output), with the backend's share. An upper estimate: it is 3.0, 4.9 and 7.7 GiB where 2.9, 4.5 and 5.4 GiB were measured.</summary>
-    public long WorkspaceBytes(int gridHeight, int gridWidth, int frames)
+    /// of history, its output), with the backend's share. An upper estimate of the CUDA use measured in <c>TheEstimateCoversWhatCudaUsed</c>.</summary>
+    public long WorkspaceBytes(int gridHeight, int gridWidth, int frames) => WorkspaceBytes(BlockWidths(), gridHeight, gridWidth, frames);
+
+    /// <summary>The largest <see cref="FramesPerChunk"/> whose <see cref="WorkspaceBytes"/> is inside <paramref name="budgetBytes"/>; 0 when the
+    /// whole clip of <paramref name="frames"/> frames fits at once.</summary>
+    /// <param name="refuseBelowOneFrame">True for a streamed run: when not even one frame fits <paramref name="budgetBytes"/>, the head refuses
+    /// rather than run over the budget. False, the default, for a preloaded run (Vulkan, or a policy that forbids streaming): the head renders
+    /// one frame, as main did.</param>
+    /// <exception cref="OutOfMemoryException">Not even one frame fits, and <paramref name="refuseBelowOneFrame"/> is true.</exception>
+    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes, bool refuseBelowOneFrame = false) =>
+        ChunkFramesFor(BlockWidths(), gridHeight, gridWidth, frames, budgetBytes, refuseBelowOneFrame);
+
+    /// <summary>The workspace of a head whose up blocks have the given widths, as <see cref="WorkspaceBytes(int, int, int)"/>.</summary>
+    /// <param name="blocks">Per up block, its transposed convolution's output channels and its convolution's output channels.</param>
+    internal static long WorkspaceBytes(IReadOnlyList<(int Mid, int Out)> blocks, int gridHeight, int gridWidth, int frames)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frames);
         long largest = 0, pixels = (long)gridHeight * gridWidth;
-        foreach (UpBlock block in _blocks)
+        foreach ((int mid, int output) in blocks)
         {
             pixels *= 4;
-            long padded = block.Up.Channels * (2L * frames + 2), output = (long)block.Conv.OutChannels * frames;
-            largest = Math.Max(largest, (padded + output) * pixels * sizeof(float));
+            long padded = mid * (2L * frames + 2), outputs = (long)output * frames;
+            largest = Math.Max(largest, (padded + outputs) * pixels * sizeof(float));
         }
         return WorkspaceFactor * largest + WorkspaceFixedBytes;
     }
 
-    /// <summary>The largest <see cref="FramesPerChunk"/> whose <see cref="WorkspaceBytes"/> is inside <paramref name="budgetBytes"/>, at least 1;
-    /// 0 when the whole clip of <paramref name="frames"/> frames fits at once.</summary>
-    public int ChunkFramesFor(int gridHeight, int gridWidth, int frames, long budgetBytes)
+    /// <summary><see cref="ChunkFramesFor(int, int, int, long)"/> for a head of the given widths.</summary>
+    internal static int ChunkFramesFor(IReadOnlyList<(int Mid, int Out)> blocks, int gridHeight, int gridWidth, int frames, long budgetBytes,
+        bool refuseBelowOneFrame = false)
     {
-        long history = WorkspaceBytes(gridHeight, gridWidth, 0);
-        int chunk = ChunkPlanner.FramesThatFit(budgetBytes, WorkspaceBytes(gridHeight, gridWidth, 1) - history, frames, history);
-        return chunk == frames && WorkspaceBytes(gridHeight, gridWidth, frames) <= budgetBytes ? 0 : chunk;
+        long history = WorkspaceBytes(blocks, gridHeight, gridWidth, 0), one = WorkspaceBytes(blocks, gridHeight, gridWidth, 1);
+        if (one > budgetBytes)
+        {
+            if (!refuseBelowOneFrame) return 1;
+            throw new OutOfMemoryException(
+                $"The pixel head needs {one >> 20} MB for one frame at a {gridHeight}x{gridWidth} grid, and {Math.Max(0, budgetBytes) >> 20} MB is free for it.");
+        }
+        int chunk = ChunkPlanner.FramesThatFit(budgetBytes, one - history, frames, history);
+        return chunk == frames && WorkspaceBytes(blocks, gridHeight, gridWidth, frames) <= budgetBytes ? 0 : chunk;
     }
+
+    private IReadOnlyList<(int Mid, int Out)> BlockWidths() =>
+        [.. _blocks.Select(block => (Mid: block.Up.Channels, Out: block.Conv.OutChannels))];
 
     /// <inheritdoc/>
     public (int T, int H, int W) Upsample => (1, 1 << UpBlockCount, 1 << UpBlockCount);

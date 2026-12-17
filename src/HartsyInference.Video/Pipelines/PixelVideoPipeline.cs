@@ -116,7 +116,8 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             DType activation = WanVideoPipeline.DenoiseActivation(_transformer, Backend, cfgParallel: null, stepCache: false, singleGroup: true);
             long tokens = (long)(frames / _dit.PatchSize.T) * gridHeight * gridWidth, held = ClipsHeldByAStep * shape.ElementCount * sizeof(float);
             // The blocks' activations and the head's are never live together.
-            long headroom = held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
+            // The cushion is in the headroom too, so the placement leaves it free for the head's budget, which is free less the cushion.
+            long headroom = ChunkPlanner.PreloadCushionBytes + held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
                 _head.WorkspaceBytes(gridHeight, gridWidth, 1));
             // The pool still holds the text encoder's buffers, or those of the clip before, and pooled memory does not count as free.
             Backend.TrimMemoryPool();
@@ -127,7 +128,7 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             {
                 // The cache fills in the first step, so its memory still counts as free here.
                 SizeHead(gridHeight, gridWidth, frames,
-                    held + (textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation)));
+                    held + (textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation)), placed.Streaming);
                 sampler.Reset(shape);
                 for (int step = 0; step < request.Steps; step++)
                 {
@@ -199,12 +200,20 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     }
 
     // Gives the head the memory that is left beside the placed transformer: with more frames a chunk, fewer are convolved twice.
-    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved)
+    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved, bool streamed)
     {
         // The placement's freed buffers are pooled again.
         Backend.TrimMemoryPool();
+        // A backend with no device memory of its own (the CPU reports none) has no budget to size from: it renders one frame at a time, as before.
+        if (Backend.GetVramInfo().TotalBytes <= 0)
+        {
+            _head.FramesPerChunk = 1;
+            Logs.Info($"{_config.Name}: the pixel head renders 1 frame(s) at a time (the backend reports no device memory).");
+            return;
+        }
         long budget = ChunkPlanner.SpendableBytes(Backend) - reserved;
-        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget);
+        // A preloaded run (no streaming: Vulkan, or a policy that forbids it) renders one frame when the budget is short, as main did; a streamed run refuses.
+        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget, refuseBelowOneFrame: streamed);
         Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
             + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");
     }

@@ -84,14 +84,19 @@ public sealed class ChunkPlanner
         return (int)Math.Clamp((budgetBytes - fixedBytes) / Math.Max(1L, bytesPerFrame), 1L, maxFrames);
     }
 
-    /// <summary>The free device memory a chunk's workspace may be sized from. On Windows that is <c>vram.preloadHeadroomMb</c> less than the card
-    /// reports: the driver pages a process out past about 8 GiB while it still reports gigabytes free.</summary>
+    /// <summary>The free device memory a chunk's workspace may be sized from: <c>vram.preloadHeadroomMb</c> less than the card reports, on every
+    /// platform. On Windows the driver pages a process out past about 8 GiB while it still reports gigabytes free. On Linux the card reports
+    /// what it has, but other processes on the card and the allocations outside the planner (cuDNN and cuBLAS workspaces, the context) take the
+    /// same memory, and a planner that sizes to the last byte overcommits (the 4090 runs of 14B PixVid).</summary>
     public static long SpendableBytes(IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        long free = backend.FreeMemoryBytes();
-        return OperatingSystem.IsWindows() ? free - (Math.Max(0, EngineKnobs.PreloadHeadroomMb.Value) << 20) : free;
+        return backend.FreeMemoryBytes() - PreloadCushionBytes;
     }
+
+    /// <summary>The VRAM a streamed run keeps free beside its placement on every platform: <c>vram.preloadHeadroomMb</c> in bytes. The
+    /// placement reserves it, so the pixel head's budget (<see cref="SpendableBytes"/>) is always inside what the placement left.</summary>
+    public static long PreloadCushionBytes => Math.Max(0, EngineKnobs.PreloadHeadroomMb.Value) << 20;
 
     /// <summary>Chunk boundaries <c>[0, c1, …, total]</c> of a bounded sequence.</summary>
     /// <exception cref="ArgumentException">The total is shorter than one base chunk under

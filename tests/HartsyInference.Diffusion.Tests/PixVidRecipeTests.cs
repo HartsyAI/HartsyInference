@@ -1,8 +1,11 @@
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Variants;
+using HartsyInference.ModelAssets.Checkpoints;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
@@ -24,8 +27,54 @@ public sealed class PixVidRecipeTests
         Assert.Contains("pixvid-next", Assert.Throws<NotSupportedException>(() => Construct(Config("pixvid-next", "x"))).Message);
 
     [Fact]
-    public void AModelThatPoolsItsInputIsRefused() =>
-        Assert.Contains("2x2", Assert.Throws<NotSupportedException>(() => Construct(Config("pixvid-t2v", "t2v-14b-960p", pool: 2))).Message);
+    public void ThePoolingOfThe960pModelMultipliesItsCalibration()
+    {
+        PixVidRelease? release = null;
+        InFolder(Config("pixvid-t2v", "t2v-14b-960p", pool: 2), path => release = PixVidRelease.ReadBeside(path));
+        using Tensor scale = Values(2.85f), mean = Values(0, 0, 0), std = Values(1, 1, 1);
+        Dictionary<string, Tensor> weights = new() { ["lift.scale"] = scale, ["lift.mean"] = mean, ["lift.std"] = std };
+
+        Assert.Equal(2, release!.Pool);
+        Assert.Equal(5.7f, PixVidRecipe.ConfigFor(release, weights).Calibration.Scale, 5);
+        Assert.Equal(2.85f, PixVidRecipe.ConfigFor(release with { Pool = 1 }, weights).Calibration.Scale, 5);
+    }
+
+    [Fact]
+    public void AConfigWithoutPoolingIsRefused() =>
+        Assert.Throws<InvalidDataException>(() => Construct(Config("pixvid-t2v", "x", pool: 0)));
+
+    [Theory]
+    [InlineData(5120, 32, 1664, 960)]
+    [InlineData(5120, 16, 832, 480)]
+    [InlineData(1536, 16, 832, 480)]
+    [InlineData(3072, 32, 832, 480)]   // the world model, which the config refuses
+    public void ThePatchSizePicksTheDefaultSize(int inner, int patch, int width, int height)
+    {
+        CheckpointProbe probe = CheckpointProbe.Empty with
+        {
+            Shapes = new Dictionary<string, TensorShape> { ["w_x.weight"] = new([inner, 3, 1, patch, patch]) },
+        };
+        PixVidRecipe recipe = new();
+
+        VideoDefaults defaults = recipe.DefaultsFor(ModelVariantResolver.Classify(recipe.Variants!, probe, ["pixvid-t2v-14b-480p"]));
+
+        Assert.Equal((width, height), (defaults.Width, defaults.Height));
+    }
+
+    [Theory]
+    [InlineData("pixvid-t2v-14b-480p")]
+    [InlineData("pixvid-t2v-14b-960p")]
+    public void AShardedReleaseDownloadsEveryShardItsIndexAndItsConfig(string id)
+    {
+        HartsyInference.Engine.CatalogEntry row = ModelCatalog.Find(id)!;
+
+        Assert.IsType<PixVidRecipe>(VideoRecipeRegistry.Resolve(row.Id));
+        Assert.Equal(7, row.Assets.Count(asset => asset.Role == "transformer"));
+        Assert.Contains(row.Assets, asset => asset.TargetName == PixVidRelease.FileName);
+        Assert.Contains(row.Assets, asset => asset.TargetName == HfCheckpointDirectory.IndexFileName);
+        Assert.Single(row.Assets.Select(asset => asset.TargetSubdir).Distinct());
+        Assert.All(row.Assets, asset => Assert.Equal(64, asset.Sha256!.Length));
+    }
 
     [Fact]
     public void AMissingConfigIsNamed() =>
@@ -64,6 +113,13 @@ public sealed class PixVidRecipeTests
 
         PixVidRecipePipeline.CheckSize(Settings(832, 480), release, 16);
         Assert.Throws<NotSupportedException>(() => PixVidRecipePipeline.CheckSize(Settings(840, 480), release, 16));
+    }
+
+    private static Tensor Values(params float[] values)
+    {
+        Tensor tensor = new(new TensorShape(values.Length), DType.F32);
+        values.CopyTo(tensor.AsSpan<float>());
+        return tensor;
     }
 
     private static string Config(string type, string name, int pool = 1) =>

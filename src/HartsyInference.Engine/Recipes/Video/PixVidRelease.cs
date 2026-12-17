@@ -4,7 +4,9 @@ namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>The fields of a PixVid release's <c>config.json</c> a text-to-video run needs. The tensors do not say them: the world model has the
 /// text-to-video model's tensor names, and the schedule shift is nowhere else.</summary>
-internal sealed record PixVidRelease(string Name, double Shift, float SigmaFloor, int Width, int Height, int Frames)
+/// <param name="Pool">The side of the pixel squares whose mean the noise calibration is for: 2 on the 960p model. Upstream pools nothing;
+/// the value only multiplies the calibration scale.</param>
+internal sealed record PixVidRelease(string Name, double Shift, float SigmaFloor, int Width, int Height, int Frames, int Pool = 1)
 {
     /// <summary>The file beside the weights.</summary>
     internal const string FileName = "config.json";
@@ -16,7 +18,7 @@ internal sealed record PixVidRelease(string Name, double Shift, float SigmaFloor
     /// <exception cref="NotSupportedException">The release is not a text-to-video model this engine runs.</exception>
     internal static PixVidRelease ReadBeside(string checkpointPath)
     {
-        string folder = Path.GetDirectoryName(Path.GetFullPath(checkpointPath))
+        string folder = (Directory.Exists(checkpointPath) ? checkpointPath : Path.GetDirectoryName(Path.GetFullPath(checkpointPath)))
             ?? throw new ArgumentException($"The checkpoint path '{checkpointPath}' has no folder.", nameof(checkpointPath));
         string path = Path.Combine(folder, FileName);
         if (!File.Exists(path))
@@ -47,11 +49,11 @@ internal sealed record PixVidRelease(string Name, double Shift, float SigmaFloor
         }
         JsonElement config = root.GetProperty("config");
         int pool = config.GetProperty("pool").GetInt32();
-        if (pool != 1)
+        if (pool < 1)
         {
-            throw new NotSupportedException($"'{name}' has a noise calibration for {pool}x{pool} pooled pixels, which this recipe does not apply yet.");
+            throw new FormatException($"'pool' is {pool}, and it must be at least 1.");
         }
         return new PixVidRelease(name, config.GetProperty("shift").GetDouble(), config.GetProperty("sigma_min").GetSingle(),
-            config.GetProperty("width").GetInt32(), config.GetProperty("height").GetInt32(), config.GetProperty("num_frames").GetInt32());
+            config.GetProperty("width").GetInt32(), config.GetProperty("height").GetInt32(), config.GetProperty("num_frames").GetInt32(), pool);
     }
 }
