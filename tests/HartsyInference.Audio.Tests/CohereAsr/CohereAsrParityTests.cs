@@ -31,15 +31,16 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
     ];
 
     /// <summary>What a backend may differ from the reference by, as relative L2 error per stage (<c>|ours - theirs| / |theirs|</c>).</summary>
-    private sealed record Bounds(float Features, float EncoderLayers, float EncoderOut, float DecoderLogits);
+    private sealed record Bounds(float Features, float EncoderLayers, float EncoderOut, float DecoderLogits, float WordTimestampHead, float WordBoundaryHead);
 
     // Measured 2026-12-16 against the official dumps (see the PR text); a change that moves one of these must say why.
-    private static readonly Bounds CpuNano = new(6e-6f, 1.5e-5f, 9e-6f, 1e-6f);
-    private static readonly Bounds CudaNano = new(6e-6f, 5e-3f, 3e-3f, 1e-6f);
+    private static readonly Bounds CpuNano = new(6e-6f, 1.5e-5f, 9e-6f, 1e-6f, 6e-7f, 6e-7f);
+    private static readonly Bounds CudaNano = new(6e-6f, 5e-3f, 3e-3f, 1e-6f, 6e-7f, 1.5e-4f);
     // The same nano run with the cuDNN convolution knobs off (HARTSY_COHERE_ASR_EXACT_CONV=1): the conformer convolutions then stop using TF32 and the encoder
     // lands where the CPU does (layers 1.2e-5, output 7.9e-6, measured 2026-12-16 on the RTX 3060); the wide CudaNano/CudaFull bounds are the default cuDNN arithmetic.
-    private static readonly Bounds CudaNanoExactConv = new(6e-6f, 1.5e-5f, 1e-5f, 1e-6f);
-    private static readonly Bounds CudaFull = new(6e-6f, 1.3e-2f, 1.7e-2f, 1e-6f);
+    // The boundary head was not measured with exact convolutions, so it keeps the default bound.
+    private static readonly Bounds CudaNanoExactConv = new(6e-6f, 1.5e-5f, 1e-5f, 1e-6f, 6e-7f, 1.5e-4f);
+    private static readonly Bounds CudaFull = new(6e-6f, 1.3e-2f, 1.7e-2f, 1e-6f, 6e-7f, 1.5e-4f);
 
     [RealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_NANO_REF_DIR")]
     public void Nano_EveryStage_MatchesUpstream_OnCpu()
@@ -111,7 +112,7 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
             int melBins = asr.Config.MelBins;
             float[] expectedMel = Floats(expected["mel"])[..(valid * melBins)];
 
-            float[] samples = ReadWav16k(Path.Combine(model, "tests", "audio", wav + ".wav"));
+            float[] samples = TestWav.Read16k(Path.Combine(model, "tests", "audio", wav + ".wav"));
             // The reference ran with the dither off (the processor's default is 1e-5, seeded by the clip length: that path is checked against torch in CohereAsrFrontEndTests),
             // so the comparison runs the same front end with the dither off too.
             using Tensor features = new CohereAsrFeatureExtractor(asr.Config with { Dither = 0f }).Compute(samples);
@@ -133,6 +134,26 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
                 Check(name, $"encoder {key}", taps[layer], Rows(expected[key], taps[layer].Length), bounds.EncoderLayers);
             }
             Check(name, "encoder output", Floats(encoded), Rows(expected["encoder_out"], Floats(encoded).Length), bounds.EncoderOut);
+
+            // The alignment heads read the reference's own layer outputs (the dump holds the layers it tapped), so only the heads' error shows.
+            if (asr.AlignmentHead is { } head)
+            {
+                int ctcLayer = asr.Config.WordTimestampLayer;
+                int boundaryLayer = asr.Config.WordBoundaryLayer;
+                Assert.True(expected.ContainsKey($"layer{ctcLayer}") && expected.ContainsKey($"layer{boundaryLayer}") && expected.ContainsKey("ctc_logits")
+                    && expected.ContainsKey("boundary_logits"), $"{name}: the dump holds no alignment head outputs (layers {ctcLayer} and {boundaryLayer}, ctc_logits, boundary_logits)");
+                using (Tensor states = Matrix(expected[$"layer{ctcLayer}"]))
+                {
+                    float[] ours = head.CtcLogProbabilities(backend, states);
+                    Check(name, "word timestamp head", ours, LogSoftmaxRows(Floats(expected["ctc_logits"]), asr.Config.AlignmentVocabSize), bounds.WordTimestampHead);
+                }
+                using (Tensor states = Matrix(expected[$"layer{boundaryLayer}"]))
+                {
+                    float[] ours = head.BoundaryScores(backend, states, referenceMel);
+                    Assert.Equal(valid * 2, ours.Length);
+                    Check(name, "word boundary head", ours, Rows(expected["boundary_logits"], valid * 2), bounds.WordBoundaryHead);
+                }
+            }
 
             // The decoder reads the reference's encoder output and its tokens, so only its own error shows. logits[i] is the output after ids[i].
             using Tensor referenceEncoded = Matrix(expected["encoder_out"]);
@@ -188,44 +209,28 @@ public sealed class CohereAsrParityTests(ITestOutputHelper output)
     /// <summary>The first <paramref name="count"/> values of a dump: the reference's padded rows beyond the valid ones are not compared.</summary>
     private static float[] Rows(Tensor tensor, int count) => Floats(tensor)[..count];
 
-    private static float[] ReadWav16k(string path)
+    private static float[] LogSoftmaxRows(float[] logits, int columns)
     {
-        using FileStream stream = File.OpenRead(path);
-        using BinaryReader reader = new(stream);
-        reader.ReadBytes(12);
-        int sampleRate = 0, channels = 0, bits = 0;
-        while (stream.Position + 8 <= stream.Length)
+        float[] result = new float[logits.Length];
+        for (int row = 0; row < logits.Length / columns; row++)
         {
-            string id = new(reader.ReadChars(4));
-            int size = reader.ReadInt32();
-            if (id == "fmt ")
+            double max = double.NegativeInfinity;
+            for (int c = 0; c < columns; c++)
             {
-                reader.ReadInt16();
-                channels = reader.ReadInt16();
-                sampleRate = reader.ReadInt32();
-                reader.ReadInt32();
-                reader.ReadInt16();
-                bits = reader.ReadInt16();
-                reader.ReadBytes(size - 16);
+                max = Math.Max(max, logits[row * columns + c]);
             }
-            else if (id == "data")
+            double sum = 0;
+            for (int c = 0; c < columns; c++)
             {
-                Assert.Equal(16_000, sampleRate);
-                Assert.Equal(1, channels);
-                Assert.Equal(16, bits);
-                float[] samples = new float[size / 2];
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = reader.ReadInt16() / 32768f;
-                }
-                return samples;
+                sum += Math.Exp(logits[row * columns + c] - max);
             }
-            else
+            double log = max + Math.Log(sum);
+            for (int c = 0; c < columns; c++)
             {
-                reader.ReadBytes(size);
+                result[row * columns + c] = (float)(logits[row * columns + c] - log);
             }
         }
-        throw new InvalidDataException($"{path} has no data chunk.");
+        return result;
     }
 
     private static float[] Floats(Tensor tensor)

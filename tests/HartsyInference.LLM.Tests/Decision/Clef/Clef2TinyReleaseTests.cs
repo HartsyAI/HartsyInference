@@ -80,7 +80,7 @@ public sealed class Clef2TinyReleaseTests : IDisposable
         {
             int[] expectedIds = [.. c.GetProperty("input_ids").EnumerateArray().Select(static e => e.GetInt32())];
 
-            ClefEncodedRecord record = new ClefRecordEncoder(tokenizer, normalizeNfc: false).Encode(c.GetProperty("request"));
+            ClefEncodedRecord record = new ClefRecordEncoder(tokenizer, normalizeNfc: false, refuseControlLiterals: false).Encode(c.GetProperty("request"));
 
             Assert.Equal(expectedIds, record.InputIds);
             JsonElement[] expectedQuestions = [.. c.GetProperty("questions").EnumerateArray()];

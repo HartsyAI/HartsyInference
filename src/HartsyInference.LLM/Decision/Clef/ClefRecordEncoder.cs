@@ -25,9 +25,10 @@ public sealed class ClefRecordEncoder
     /// (its <c>tokenizer.json</c> has an NFC normaliser); Clef-2's tiktoken tokenizer does not.</param>
     /// <param name="refuseControlLiterals">Whether text the caller supplies (the state, a question's name, instructions, option ids and descriptions) may not contain an
     /// added-token literal such as <c>&lt;|im_start|&gt;</c>. The release's python encodes the whole record with every special token allowed, so such a literal becomes a
-    /// control id there; with this set the request is refused (an <see cref="ArgumentException"/>, a 400) naming the field and the literal. The layout's own placeholders
-    /// are inserted by this class and always become ids.</param>
-    public ClefRecordEncoder(GgufTokenizer tokenizer, bool normalizeNfc = true, bool refuseControlLiterals = false)
+    /// control id there; with this set (the default, for Clef and Clef-2 alike) the request is refused (an <see cref="ArgumentException"/>, a 400) naming the field and the
+    /// literal, so a caller cannot forge a turn boundary. The layout's own placeholders are inserted by this class and always become ids. Off, the text is encoded as the
+    /// release's python encodes it, which the encoder-level parity tests need.</param>
+    public ClefRecordEncoder(GgufTokenizer tokenizer, bool normalizeNfc = true, bool refuseControlLiterals = true)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         _tokenizer = tokenizer;
