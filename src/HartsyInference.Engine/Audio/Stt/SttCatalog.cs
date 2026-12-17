@@ -58,15 +58,18 @@ internal static class SttCatalog
             return id.Contains('/', StringComparison.Ordinal) ? id : "Comfy-Org/YuE2";
         },
         ResolveFiles = (_, _) => Task.FromResult(SheetSage2Pipeline.ModelFiles),
+        // The encoder attends over a fixed 7,500 tokens in every one of 24 layers. On the host that is not a slower
+        // transcription, it is one that does not come back, so say so rather than start it.
+        RequireBackend = RequireSheetSage2Device,
         LoadAsync = async (repo, cancel) =>
         {
             SheetSage2Pipeline pipeline = await SheetSage2Pipeline.LoadAsync(repo, cancel).ConfigureAwait(false);
             return new SttRunner(
-                (backend, audio, _) => RequireDevice(backend).Transcribe(backend, audio).FullAbc, pipeline)
+                (backend, audio, _) => ScoreOn(pipeline, backend, audio, default, null).FullAbc, pipeline)
             {
-                Scored = (backend, audio, _) =>
+                Scored = (backend, audio, _, token, progress) =>
                 {
-                    ScoreTranscription score = RequireDevice(backend).Transcribe(backend, audio);
+                    ScoreTranscription score = ScoreOn(pipeline, backend, audio, token, progress);
                     return new ScoreTranscriptResult
                     {
                         FullAbc = score.FullAbc,
@@ -77,22 +80,25 @@ internal static class SttCatalog
                     };
                 },
             };
-
-            SheetSage2Pipeline RequireDevice(IBackend backend)
-            {
-                // The encoder attends over a fixed 7,500 tokens in every one of 24 layers. On the host that is
-                // not a slower transcription, it is one that does not come back, so say so rather than start it.
-                if (backend.Device.IsCpu)
-                {
-                    throw new NotSupportedException(
-                        "SheetSage2 needs a GPU: its encoder attends over 7,500 tokens in each of 24 layers, "
-                        + "which the CPU backend cannot finish in a usable time. Transcribe with 'whisper' instead, "
-                        + "or run the engine on a CUDA device.");
-                }
-                return pipeline;
-            }
         },
     };
+
+    private static ScoreTranscription ScoreOn(SheetSage2Pipeline pipeline, IBackend backend, float[] audio, CancellationToken cancel, Action<int, int>? progress)
+    {
+        RequireSheetSage2Device(backend);
+        return pipeline.Transcribe(backend, audio, cancel, progress);
+    }
+
+    private static void RequireSheetSage2Device(IBackend backend)
+    {
+        if (backend.Device.IsCpu)
+        {
+            throw new NotSupportedException(
+                "SheetSage2 needs a GPU: its encoder attends over 7,500 tokens in each of 24 layers, "
+                + "which the CPU backend cannot finish in a usable time. Transcribe with 'whisper' instead, "
+                + "or run the engine on a CUDA device.");
+        }
+    }
 
     /// <summary>Cohere Transcribe 2 — a 48-layer Conformer encoder and an 8-layer decoder over 14 languages, Apache-2.0. <c>coheretranscribe</c> is the 2B model and
     /// <c>coheretranscribe:nano</c> the small one; a full repo id or a local folder passes through. The request's language is a code of the 14 the model was

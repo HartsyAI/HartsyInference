@@ -21,8 +21,10 @@ internal interface ISttRunner : IDisposable
     double? MaxInputSeconds { get; }
 
     /// <summary>Transcribes music into a symbolic score, or returns null for the speech models, which have no
-    /// notion of one. Only SheetSage2 implements this.</summary>
-    ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request);
+    /// notion of one. Only SheetSage2 implements this. It stops at the next safe point when <paramref name="cancel"/> fires and reports
+    /// (done, total) ticks to <paramref name="progress"/>.</summary>
+    ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel = default,
+        Action<int, int>? progress = null);
 
     /// <summary>The weights a decode places on the device, for a caller that places them ahead of it; empty when the model does not list them.</summary>
     IEnumerable<Tensor> Weights => [];

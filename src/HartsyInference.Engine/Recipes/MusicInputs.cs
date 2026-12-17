@@ -92,4 +92,15 @@ public enum MusicInputs
 
     /// <summary>The score pass and the budget pass: the family can return its score, or its context budget, without audio.</summary>
     ScoreAlone = 1 << 27,
+
+    /// <summary>Cover source audio the service transcribes into a score and the family renders from it, with KeepHarmony. It says nothing about the
+    /// family's own audio cover, which is <see cref="Cover"/>.</summary>
+    ScoreCover = 1 << 28,
+
+    /// <summary>Instrumental, read by the family's own mapping.</summary>
+    Instrumental = 1 << 29,
+
+    /// <summary>Instrumental, through the family's score: the service moves the vocal melody to the instrumental voice and sends only section tags as lyrics.
+    /// Needs <see cref="ScorePlanning"/> and <see cref="ScoreAlone"/>, because the service plans a missing score through the same runner.</summary>
+    ScoreInstrumental = 1 << 30,
 }

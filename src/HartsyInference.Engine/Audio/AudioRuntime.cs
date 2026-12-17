@@ -401,6 +401,30 @@ internal sealed class AudioRuntime
             }
         }
         // The one place the collect is load-bearing: see the summary.
+        ReturnDeviceMemory(backend);
+        return evicted;
+    }
+
+    /// <summary>Drops the runner under <paramref name="key"/> from <paramref name="cache"/> and forces its device memory back, for a job that must have
+    /// its model gone before the next job loads another (the transcriber of a cover, which must not sit on the card beside the music model). Call it from
+    /// inside the job's work, which holds the generation lock. A runner a caller pinned stays. Reports whether one was dropped.</summary>
+    internal bool Release<TRunner>(AudioRunnerCache<TRunner> cache, string key, IBackend backend)
+        where TRunner : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        ArgumentNullException.ThrowIfNull(backend);
+        if (!cache.Unload(key))
+        {
+            return false;
+        }
+        ReturnDeviceMemory(backend);
+        Logs.Debug($"[Audio] Released '{cache.Category}:{key}' and its device memory.");
+        return true;
+    }
+
+    /// <summary>Collects what still holds device copies of the weights just dropped, then frees the device's pool.</summary>
+    private static void ReturnDeviceMemory(IBackend backend)
+    {
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -412,7 +436,6 @@ internal sealed class AudioRuntime
         {
             Logs.Warning($"[Audio] Releasing device memory on eviction failed: {ex.Message}");
         }
-        return evicted;
     }
 
     /// <summary>Whether <paramref name="error"/> is an out-of-VRAM failure that nobody cancelled: what earns the one retry, and what a

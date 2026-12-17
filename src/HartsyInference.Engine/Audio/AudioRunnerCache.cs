@@ -66,21 +66,43 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
                 Logs.Debug($"[Audio] Keeping pinned {Category} model '{key}' resident through eviction.");
                 continue;
             }
-            if (!_entries.TryRemove(key, out TRunner? runner))
+            if (!Drop(key))
             {
                 continue;
             }
             (dropped ??= []).Add(key);
-            try
-            {
-                runner.Dispose();
-            }
-            catch (Exception ex)
-            {
-                Logs.Warning($"[Audio] Unloading resident model '{key}' failed: {ex.Message}");
-            }
         }
         return dropped ?? [];
+    }
+
+    /// <summary>Drops the runner for <paramref name="key"/> unless a <see cref="Pin"/> holds it, and reports whether one was dropped. For a caller that
+    /// must have a model gone before the next one loads; the sweep of <see cref="UnloadAllExcept"/> is for memory pressure.</summary>
+    internal bool Unload(string key)
+    {
+        if (IsPinned(key))
+        {
+            Logs.Debug($"[Audio] Keeping pinned {Category} model '{key}' resident.");
+            return false;
+        }
+        return Drop(key);
+    }
+
+    /// <summary>Removes the entry and disposes its runner; false when there was none.</summary>
+    private bool Drop(string key)
+    {
+        if (!_entries.TryRemove(key, out TRunner? runner))
+        {
+            return false;
+        }
+        try
+        {
+            runner.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logs.Warning($"[Audio] Unloading resident model '{key}' failed: {ex.Message}");
+        }
+        return true;
     }
 
     /// <summary>Releases one hold on <paramref name="key"/>, removing the entry at zero so <see cref="IsPinned"/> stays a plain lookup.</summary>

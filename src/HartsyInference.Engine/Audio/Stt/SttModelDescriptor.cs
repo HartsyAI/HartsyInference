@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Cache;
+using HartsyInference.Core.Backends;
 
 namespace HartsyInference.Engine.Audio;
 
@@ -24,4 +25,7 @@ internal sealed class SttModelDescriptor
 
     /// <summary>The git revision a variant is pinned to, for the prefetch to fetch what the load path fetches; null (or a null result) means the default branch.</summary>
     internal Func<string, string?>? ResolveRevision { get; init; }
+
+    /// <summary>Refuses a backend the model cannot run on, before anything is fetched or loaded; null for a model that runs anywhere. The load path calls the same check, so a runner is never built that its device could not use.</summary>
+    internal Action<IBackend>? RequireBackend { get; init; }
 }

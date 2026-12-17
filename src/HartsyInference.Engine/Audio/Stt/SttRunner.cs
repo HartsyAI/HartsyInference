@@ -17,7 +17,7 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
     internal Func<IBackend, float[], AudioRequest, IReadOnlyList<SttSegment>>? Timed { get; init; }
 
     /// <summary>Optional score-transcription delegate; left null by every model but SheetSage2.</summary>
-    internal Func<IBackend, float[], AudioRequest, ScoreTranscriptResult>? Scored { get; init; }
+    internal Func<IBackend, float[], AudioRequest, CancellationToken, Action<int, int>?, ScoreTranscriptResult>? Scored { get; init; }
 
     /// <summary>Lists the model's device weights; null for a model that does not list them.</summary>
     internal Func<IEnumerable<Tensor>>? WeightSource { get; init; }
@@ -37,8 +37,9 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
         => Timed?.Invoke(backend, audioMono, request);
 
     /// <inheritdoc/>
-    public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request)
-        => Scored?.Invoke(backend, audioMono, request);
+    public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel = default,
+        Action<int, int>? progress = null)
+        => Scored?.Invoke(backend, audioMono, request, cancel, progress);
 
     /// <inheritdoc/>
     public void Dispose()

@@ -90,8 +90,13 @@ public sealed class SheetSage2Pipeline : IDisposable
         }
     }
 
+    /// <summary>The unit <see cref="Transcribe"/> counts its progress in: a window is this many ticks, so a window in the middle of its decode is a fraction of one.</summary>
+    public const int TicksPerWindow = 1000;
+
     /// <summary>Transcribes a mono clip already at <see cref="SampleRate"/> into both renderings of its score.</summary>
-    public ScoreTranscription Transcribe(IBackend backend, float[] audioMono)
+    /// <param name="cancel">Checked before every window and before every decode step, so a stop request ends the run within a step.</param>
+    /// <param name="progress">Receives (ticks done, ticks in all), <see cref="TicksPerWindow"/> ticks to the window; the last call is (all, all).</param>
+    public ScoreTranscription Transcribe(IBackend backend, float[] audioMono, CancellationToken cancel = default, Action<int, int>? progress = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(audioMono);
@@ -100,8 +105,13 @@ public sealed class SheetSage2Pipeline : IDisposable
         List<StitchedScoreEvent> stitched = [];
         bool truncated = false;
 
+        int total = plan.Count * TicksPerWindow;
+        progress?.Invoke(0, total);
+        int windowIndex = 0;
         foreach (SheetSage2Window window in plan)
         {
+            cancel.ThrowIfCancellationRequested();
+            int before = windowIndex++ * TicksPerWindow;
             (List<int>? prefix, int subbeatBase) = _stitcher.OverlapPrefix(stitched, window);
             // The prompt and the transcription share one budget, so a long dense overlap can leave no room at
             // all. The released decode refuses that rather than returning a score that silently stops early.
@@ -118,12 +128,15 @@ public sealed class SheetSage2Pipeline : IDisposable
             // runs, so a window's worth left undisposed is retained for the life of the backend, not the call.
             using Tensor memory = _encoder.Encode(backend, audioMono.AsSpan(from, to - from));
             double stop = window.GenerationStop ?? Math.Min(duration - window.Start, SlidingWindowPlan.WindowSeconds);
-            List<int> tokens = _decoder.GenerateTokens(backend, memory, stop, prefix is null ? default : CollectionsMarshal.AsSpan(prefix));
+            cancel.ThrowIfCancellationRequested();
+            List<int> tokens = _decoder.GenerateTokens(backend, memory, stop, prefix is null ? default : CollectionsMarshal.AsSpan(prefix),
+                cancel: cancel, onTime: progress is null ? null : fraction => progress(before + (int)(fraction * (TicksPerWindow - 1)), total));
             truncated |= tokens.Count >= _decoder.Config.MaxTokens;
 
             IReadOnlyList<ScoreEvent> decoded = _codec.DecodeSequence(tokens);
             SubbeatTimeMap times = new(decoded);
             stitched.AddRange(_stitcher.WindowEvents(decoded, times, window, duration, subbeatBase));
+            progress?.Invoke(before + TicksPerWindow, total);
         }
 
         // A window's time map is not guaranteed monotonic, so without this the finished stream can walk

@@ -6,6 +6,9 @@ internal static class MusicStageNames
     /// <summary>Loading the model; reported before a run only when the model is not already resident.</summary>
     public const string Loading = "loading";
 
+    /// <summary>Writing a score from a recording (a cover that goes through a score), before the music model loads.</summary>
+    public const string Transcribe = "transcribe";
+
     /// <summary>A symbolic plan (YuE2's ABC score, ACE-Step's 5 Hz planner).</summary>
     public const string Score = "score";
 

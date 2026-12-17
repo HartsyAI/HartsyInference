@@ -157,6 +157,16 @@ public sealed record MusicRequest
     /// <summary>Cover conditioning strength (0 keeps the source, 1 fully re-renders); null takes the family's recipe default.</summary>
     public double? CoverStrength { get; init; }
 
+    /// <summary>A cover that goes through a score (a family that declares <see cref="Recipes.MusicInputs.ScoreCover"/>) keeps the recording's chords: the full
+    /// transcription is rendered with chord-annotated planning. Unset, the melody alone is rendered and the family arranges the accompaniment itself.
+    /// A family that covers another way, or a request with no <see cref="Cover"/>, reports it as ignored.</summary>
+    public bool KeepHarmony { get; init; }
+
+    /// <summary>Renders the song with no singing. A family that declares <see cref="Recipes.MusicInputs.ScoreInstrumental"/> moves the vocal melody of its score to the
+    /// instrumental voice and sends only the section tags as lyrics; a family that declares <see cref="Recipes.MusicInputs.Instrumental"/> reads it in its own mapping;
+    /// every other family refuses it by name, because a song with vocals would be the wrong answer.</summary>
+    public bool Instrumental { get; init; }
+
     /// <summary>Reference audio for in-context learning: the generation continues this clip's style/voice rather than starting cold (YuE's <c>--use_audio_prompt</c>). Encoded to codec tokens and spliced into the first segment's prompt. Ignored when <see cref="ReferenceVocal"/> and <see cref="ReferenceInstrumental"/> are both set — a dual-track reference wins, matching upstream's branch order. Null for none.</summary>
     public AudioClip? ReferenceAudio { get; init; }
 
