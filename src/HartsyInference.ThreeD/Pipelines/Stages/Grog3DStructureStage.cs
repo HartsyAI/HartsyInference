@@ -43,13 +43,15 @@ public sealed class Grog3DStructureStage : IDisposable
 
     /// <summary>The occupied cells of the geometry lattice, <c>[N * 4]</c> as batch, x, y, z.</summary>
     /// <param name="noise">The scene's noise.</param>
+    /// <param name="onLatent">Receives the sampled <c>[1, 8, 16, 16, 16]</c> latent before the decoder reads it (the caller must not keep or dispose it): the place to save or compare the structure.</param>
     /// <exception cref="HartsyInference.Core.Exceptions.HartsyInferenceException">The sampled structure is empty.</exception>
     public int[] Sample(
         IBackend backend, Grog3DSceneInput scene, Grog3DSceneNoise noise, FlowSamplerParams parameters, Action<int>? onStep = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action<Tensor>? onLatent = null)
     {
         using Tensor latent = SampleLatent(backend, () => Trellis2FlowWeights.LoadPickle(_flowPath, _config, cancellationToken: cancellationToken),
             scene, noise, parameters, onStep, cancellationToken);
+        onLatent?.Invoke(latent);
         return _decoder.Decode(backend, latent, Grog3DRelease.GeometryResolution);
     }
 

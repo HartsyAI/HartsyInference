@@ -33,6 +33,15 @@ public static class MeshStageNames
     /// <summary>TRELLIS.2: the 1024 shape flow of the cascade.</summary>
     public const string ShapeFlow1024 = "Shape flow 1024";
 
+    /// <summary>Grog3D: VGGT-Omega's depth and cameras, and the packing of the scene's points.</summary>
+    public const string SceneGeometry = "Scene geometry";
+
+    /// <summary>Grog3D: the structure flow's decode to occupied cells.</summary>
+    public const string StructureDecode = "Structure decode";
+
+    /// <summary>Grog3D: the repair of the decoded mesh.</summary>
+    public const string MeshRepair = "Mesh repair";
+
     /// <summary>The shape VAE decode.</summary>
     public const string ShapeDecode = "Shape decode";
 
