@@ -54,6 +54,43 @@ public sealed class SpectroStreamGpuTests
         }
     }
 
+    /// <summary>The real-time factor of the streaming decoder on CUDA, one 40 ms frame per call as the live session
+    /// feeds it. Logged, not asserted: the number goes in the docs.</summary>
+    [CudaPresentFileFact(SpectroStreamFixtures.DecoderProbe)]
+    public void Cuda_RealDecoder_RealTimeFactor()
+    {
+        const int Frames = 50;
+        using IBackend backend = GpuDevices.OpenCuda();
+        using SpectroStreamDecoder decoder = SpectroStreamDecoder.Load(SpectroStreamConfig.MagentaRt3, SpectroStreamFixtures.DecoderProbe);
+        backend.PreloadWeights([.. decoder.EnumerateWeights()]);
+        SpectroStreamFixtures.Case reference = SpectroStreamFixtures.Load("spectrostream_real_reference.safetensors", "random");
+        int levels = reference.Levels;
+        int available = reference.Codes.Length / levels;
+        int[] codes = new int[Frames * levels];
+        for (int f = 0; f < Frames; f++)
+        {
+            Array.Copy(reference.Codes, (f % available) * levels, codes, f * levels, levels);
+        }
+        int perFrame = decoder.Config.SamplesPerFrame * decoder.Config.AudioChannels;
+        float[] output = new float[perFrame];
+        using SpectroStreamDecoderStream stream = decoder.CreateStream(backend);
+        for (int f = 0; f < 3; f++)
+        {
+            decoder.Decode(backend, stream, codes.AsSpan(f * levels, levels), levels, output, raw: true);
+        }
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        for (int f = 3; f < Frames; f++)
+        {
+            decoder.Decode(backend, stream, codes.AsSpan(f * levels, levels), levels, output, raw: true);
+        }
+        watch.Stop();
+        double perFrameSeconds = watch.Elapsed.TotalSeconds / (Frames - 3);
+        double audioSeconds = (double)decoder.Config.SamplesPerFrame / decoder.Config.SampleRate;
+        _output.WriteLine($"cuda decode {perFrameSeconds * 1000:F2} ms per {audioSeconds * 1000:F0} ms frame, " +
+            $"real-time factor {perFrameSeconds / audioSeconds:F3}");
+        Assert.All(output, value => Assert.True(float.IsFinite(value)));
+    }
+
     private void AssertTinyMatchesCpu(IBackend backend, string label)
     {
         using SpectroStreamDecoder decoder = SpectroStreamDecoder.Load(SpectroStreamFixtures.Tiny, SpectroStreamFixtures.TinyWeights);
