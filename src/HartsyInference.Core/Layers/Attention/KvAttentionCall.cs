@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Layers.Attention;
@@ -25,6 +26,9 @@ public readonly record struct KvAttentionCall
 
     /// <summary>Per-head ALiBi slopes.</summary>
     public Tensor? AlibiSlopes { get; init; }
+
+    /// <summary>The approximations the call permits; <see cref="AttentionNumerics.Exact"/> (F32 everywhere) unless the model grants more.</summary>
+    public AttentionNumerics Numerics { get; init; }
 
     /// <summary>Additive F32 bias broadcastable to <c>[1, heads, Sq, KvLength]</c>, where −∞ removes a key (MiniMax's block selection); it is widened with −∞ to the cache buffer's rows. The caller keeps ownership.</summary>
     public Tensor? Bias { get; init; }

@@ -4,7 +4,7 @@ using HartsyInference.Engine.Dispatch;
 
 namespace HartsyInference.Engine.Tests.Services;
 
-/// <summary>The decision service reads a release directory as Nemotron Decision or as Clef from the files it holds, not from the model name.</summary>
+/// <summary>The decision service reads a release directory as Nemotron Decision, Clef or Clef-2 from the files it holds, not from the model name.</summary>
 public sealed class DecisionServiceRoutingTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "decision-routing-" + Guid.NewGuid().ToString("N"));
@@ -39,6 +39,16 @@ public sealed class DecisionServiceRoutingTests : IDisposable
         HartsyInferenceException ex = await Assert.ThrowsAsync<HartsyInferenceException>(Decide);
 
         Assert.Contains("not a Clef release", ex.Message);
+    }
+
+    [Fact]
+    public async Task AQwen4Directory_IsReadAsAClef2Release()
+    {
+        File.WriteAllText(Path.Combine(_directory, "config.json"), """{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}""");
+
+        HartsyInferenceException ex = await Assert.ThrowsAsync<HartsyInferenceException>(Decide);
+
+        Assert.Contains("not a Clef-2 release", ex.Message);
     }
 
     [Fact]

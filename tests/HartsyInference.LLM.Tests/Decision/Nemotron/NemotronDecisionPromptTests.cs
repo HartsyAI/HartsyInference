@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Nemotron;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
@@ -77,7 +78,7 @@ public sealed class NemotronDecisionPromptTests
         return doc.RootElement.Clone();
     }
 
-    private static NemotronDecisionQuestion Choice(string instructions, string description) =>
+    private static SystemOneQuestion Choice(string instructions, string description) =>
         new("team", "choice", Json(JsonSerializer.Serialize(instructions)), ["billing", "ops"], [Json(JsonSerializer.Serialize(description)), Json("null")]);
 
     private static string Text(int[] ids) => new ControlTokenizer().Decode(ids);
@@ -185,7 +186,7 @@ public sealed class NemotronDecisionPromptTests
         using JsonDocument reference = JsonDocument.Parse(File.ReadAllText(Path.Combine(Fixtures, "nemotron_decision_reference.json")));
         foreach (JsonElement c in reference.RootElement.GetProperty("cases").EnumerateArray())
         {
-            NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(c.GetProperty("request"), Config, out JsonElement state);
+            SystemOneQuestion[] questions = SystemOneRequest.Parse(c.GetProperty("request"), Config.SystemOneLimits, out JsonElement state);
             int[] stateIds = prompt.StateIds(state);
             JsonElement[] expected = [.. c.GetProperty("questions").EnumerateArray()];
             Assert.Equal(expected.Length, questions.Length);
@@ -215,7 +216,7 @@ public sealed class NemotronDecisionPromptTests
         foreach (JsonElement c in requests.RootElement.EnumerateArray())
         {
             string name = c.GetProperty("name").GetString()!;
-            NemotronDecisionQuestion[] questions = NemotronDecisionRequest.Parse(c.GetProperty("request"), Config, out JsonElement state);
+            SystemOneQuestion[] questions = SystemOneRequest.Parse(c.GetProperty("request"), Config.SystemOneLimits, out JsonElement state);
             int[] stateIds = prompt.StateIds(state);
             JsonElement[] want = [.. expected.RootElement.GetProperty(name).GetProperty("ids").EnumerateArray()];
             Assert.Equal(want.Length, questions.Length);

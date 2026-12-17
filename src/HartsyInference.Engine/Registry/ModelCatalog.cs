@@ -2301,9 +2301,10 @@ public static class ModelCatalog
             E("moonshine", stt, "Moonshine", "encoder-decoder", ok, cli: true),
             new CatalogEntry
             {
-                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = vp,
+                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = ok,
                 // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
-                // Word timestamps and language detection are a later part of the series, so the entry transcribes text only for now.
+                // Word timestamps (--timestamps, and aligning a known text with --align-text, which takes one 35 s chunk and assumes the text is in the audio) come from two alignment heads in the checkpoint; the model does not report the language it detected.
+                // Verified 2026-12-16 (RTX 3060, exact GEMMs): 56/56 transcripts and every word time equal upstream's (except 5 ja/zh words one frame off) on 28 clips in 14 languages, a 62 s clip through two chunks equal to the word; see MODEL_STATUS_AUDIO.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
@@ -2313,6 +2314,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "coheretranscribenano", Modality = stt, DisplayName = "Cohere Transcribe 2 nano", Architecture = "Conformer encoder + decoder", Status = vp,
+                // Stays ValidationPending: transcripts (28/28) and every stage including both alignment heads match upstream, but the nano's own word times were not compared with upstream's nano output.
                 // The 0.9 GB sibling of coheretranscribe, with its own entry so that neither downloads the other. `-m coheretranscribe:nano` is the same model.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
