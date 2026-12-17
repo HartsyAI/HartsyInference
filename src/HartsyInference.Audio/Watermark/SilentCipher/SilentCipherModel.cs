@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Dsp.Spectral;
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Audio.Io;
 using HartsyInference.Audio.Models.Vocoders;
@@ -282,14 +283,13 @@ public sealed class SilentCipherModel : IAudioWatermarkEmbedder, IAudioWatermark
     /// <summary><c>torch.stft(x, 4096, 2048, 4096, hann)</c> of a clip already padded to a whole number of windows: magnitude and phase, both <c>[bins, frames]</c>.</summary>
     internal (float[] Magnitude, float[] Phase, int Frames) Analyze(float[] x)
     {
-        using Tensor spectrum = NsfVocoderDsp.ForwardStftRealImag(x, Config.NFft, Config.HopLength);
-        int bins = Config.Bins, frames = (int)spectrum.Shape[2];
-        ReadOnlySpan<float> s = spectrum.AsReadOnlySpan<float>();
+        int frames = TorchStft.Forward(x, Config.NFft, Config.HopLength, out float[] real, out float[] imag);
+        int bins = Config.Bins;
         float[] magnitude = new float[bins * frames], phase = new float[bins * frames];
-        for (int b = 0; b < bins; b++)
-            for (int t = 0; t < frames; t++)
+        for (int t = 0; t < frames; t++)
+            for (int b = 0; b < bins; b++)
             {
-                float re = s[b * frames + t], im = s[(bins + b) * frames + t];
+                float re = real[t * bins + b], im = imag[t * bins + b];
                 magnitude[b * frames + t] = MathF.Sqrt(re * re + im * im);
                 phase[b * frames + t] = MathF.Atan2(im, re);
             }

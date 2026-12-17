@@ -1,7 +1,10 @@
+using HartsyInference.Audio.Io;
 using HartsyInference.Audio.Watermark;
 using HartsyInference.Audio.Tests.VoiceIsolator;
 using HartsyInference.Audio.Watermark.SilentCipher;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Cuda;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -18,8 +21,8 @@ namespace HartsyInference.Audio.Tests.Watermark;
 /// <c>HARTSY_SILENTCIPHER_REF</c> is the dump.</para></summary>
 public sealed class SilentCipherParityTests(ITestOutputHelper output)
 {
-    private const float PatternBound = 1f;
-    private const float MarkedBound = 1f;
+    private const float PatternBound = 2e-6f;
+    private const float MarkedBound = 5e-7f;
     private static readonly byte[] IrodoriPayload = [73, 82, 68, 84, 83];
 
     [RealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
@@ -84,6 +87,69 @@ public sealed class SilentCipherParityTests(ITestOutputHelper output)
         Assert.Equal(upstreamConfidence, onTheirs.Confidence, 5);
         Assert.Equal(IrodoriPayload, onOurs.Payload);
         Assert.False(model.Detect(backend, input, 44_100).Found, "the unmarked input must read as unmarked");
+
+        // Stage 5: the files a caller gets. Through a 16-bit WAV (the format the CLI and API return) the mark must still read, with ours and, when
+        // HARTSY_SILENTCIPHER_OUT names a folder, with upstream's decoder: the test leaves the 32-bit float and 16-bit files there for silentcipher_ref.py decode.
+        string wav16 = Path.Combine(Path.GetTempPath(), $"silentcipher-{Guid.NewGuid():N}.wav");
+        try
+        {
+            WavFile.WriteMono16(wav16, ours, 44_100);
+            WavFile.DecodedAudio reread = WavFile.Read(wav16);
+            WatermarkReading after16 = model.Detect(backend, reread.ToMono(), reread.SampleRate);
+            output.WriteLine($"detect after a 16-bit WAV: {string.Join(",", after16.Payload)} confidence {after16.Confidence:F6}");
+            Assert.True(after16.Found);
+            Assert.Equal(IrodoriPayload, after16.Payload);
+
+            string? keep = Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_OUT");
+            if (!string.IsNullOrEmpty(keep))
+            {
+                Directory.CreateDirectory(keep);
+                File.Copy(wav16, Path.Combine(keep, "marked16.wav"), overwrite: true);
+                using FileStream stream = File.Create(Path.Combine(keep, "markedf32.wav"));
+                WavFile.Write(stream, ours, 44_100, WavSampleFormat.Float32);
+            }
+        }
+        finally
+        {
+            File.Delete(wav16);
+        }
+    }
+
+    [RealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
+    public void Cost_PerSecondOfAudio_OnCpu()
+    {
+        using CpuBackend backend = new();
+        Measure(backend, "CPU");
+    }
+
+    [CudaRealWeightsFact("HARTSY_SILENTCIPHER_DIR", "HARTSY_SILENTCIPHER_REF")]
+    public void Cost_PerSecondOfAudio_OnCuda()
+    {
+        using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        Measure(backend, "CUDA");
+    }
+
+    /// <summary>Embeds and detects the dump's 5 s clip (a warm-up pass first on a device) and reports seconds of work per second of audio, and the extra memory.</summary>
+    private void Measure(IBackend backend, string device)
+    {
+        using SilentCipherModel model = SilentCipherModel.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_DIR")!);
+        using SafeTensorsLoader dump = new();
+        dump.Load(Environment.GetEnvironmentVariable("HARTSY_SILENTCIPHER_REF")!);
+        float[] input = Floats(dump.GetAllTensors()["input"]);
+        double seconds = input.Length / 44_100.0;
+        if (device != "CPU")
+        {
+            _ = model.Embed(backend, input, 44_100, IrodoriPayload);
+        }
+        long before = GC.GetTotalMemory(forceFullCollection: true);
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        float[] marked = model.Embed(backend, input, 44_100, IrodoriPayload);
+        double embed = clock.Elapsed.TotalSeconds;
+        clock.Restart();
+        WatermarkReading reading = model.Detect(backend, marked, 44_100);
+        double detect = clock.Elapsed.TotalSeconds;
+        Assert.Equal(IrodoriPayload, reading.Payload);
+        output.WriteLine($"{device}: {seconds:F1} s of audio: embed {embed:F2} s ({embed / seconds:F2} s per audio second), detect {detect:F2} s ({detect / seconds:F2} s per audio second); managed heap {before / 1048576} MiB before");
     }
 
     private static float[] Floats(Tensor t) => t.AsReadOnlySpan<float>().ToArray();
