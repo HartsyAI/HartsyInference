@@ -48,6 +48,19 @@ public sealed class TextStreamFailureTests
         }
     }
 
+    /// <summary>A text run with companion files and no <c>-o</c> stays print-only: only a kept score (SavesWithoutOutputDir) is written to the default
+    /// folder. Before this fix any companion forced a save, so a plain text run wrote a .txt next to the default output.</summary>
+    [Fact]
+    public void ATextRunWithCompanionsAndNoOutputFolderIsNotSaved()
+    {
+        GeneratedArtifact plain = new() { Kind = ArtifactKind.Text, Text = "hi", Extension = "txt", Companions = [("raw.txt", [1])] };
+        GeneratedArtifact kept = new() { Kind = ArtifactKind.Text, Text = "hi", Extension = "txt", Companions = [("raw.txt", [1])], SavesWithoutOutputDir = true };
+
+        Assert.False(ArtifactWriter.SaveTextResult(plain, outputDir: null));
+        Assert.True(ArtifactWriter.SaveTextResult(plain, outputDir: "some-folder"));
+        Assert.True(ArtifactWriter.SaveTextResult(kept, outputDir: null));
+    }
+
     [Fact]
     public void ACancelledStop_ThrowsCancellation() =>
         Assert.Throws<OperationCanceledException>(() => GenerationDispatch.ThrowIfFailed(StopReason.Cancelled, null));

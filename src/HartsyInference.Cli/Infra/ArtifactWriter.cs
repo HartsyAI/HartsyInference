@@ -6,6 +6,10 @@ namespace HartsyInference.Cli.Infra;
 /// <summary>Persists a <see cref="GeneratedArtifact"/> to disk with an auto-numbered, prompt-derived filename.</summary>
 public static class ArtifactWriter
 {
+    /// <summary>Whether a text result without file bytes is saved: when a folder was named with <c>-o</c>, or when the result is one the user keeps by default
+    /// (a transcription score). A companion file alone does not save a text result.</summary>
+    public static bool SaveTextResult(GeneratedArtifact artifact, string? outputDir) => outputDir is not null || artifact.SavesWithoutOutputDir;
+
     /// <summary>Writes <paramref name="artifact"/> under <paramref name="outputDir"/> (or the default output root).</summary>
     /// <remarks>Text with no file bytes is only written when <paramref name="force"/> is set.</remarks>
     /// <returns>The written path, or null when nothing was written.</returns>
