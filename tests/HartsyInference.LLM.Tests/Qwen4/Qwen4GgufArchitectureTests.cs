@@ -15,7 +15,7 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
 {
     private static readonly string Root = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4");
     private static readonly string TinyPle = Path.Combine(Root, "tiny_gguf", "tiny_ple_qwen4exp_f32.gguf");
-    private const string EnvGguf = "CLEF2_GGUF", EnvRelease = "CLEF2_RELEASE_DIR";
+    private const string EnvGguf = "CLEF2_GGUF", EnvConfig = "CLEF2_RELEASE_CONFIG";
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "q4arch-" + Guid.NewGuid().ToString("N"));
 
@@ -70,11 +70,11 @@ public sealed class Qwen4GgufArchitectureTests : IDisposable
 
     /// <summary>The PLE layer index base, on the real Clef-2 GGUF header: the file's <c>clef2.ple.layers</c> are layer indices, the release's <c>ple_layer_ids</c> are index + 1
     /// (2 there, 1 here), and the two configs agree on the rest of the trunk.</summary>
-    [RealWeightsFact(EnvGguf, EnvRelease)]
+    [RealWeightsFact(EnvGguf, EnvConfig)]
     public void TheRealClef2Header_GivesTheConfigOfTheHuggingFaceRelease()
     {
-        string release = Environment.GetEnvironmentVariable(EnvRelease)!;
-        Qwen4Config hf = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(release, "config.json")));
+        string config = Environment.GetEnvironmentVariable(EnvConfig)!;
+        Qwen4Config hf = Qwen4Config.FromJson(File.ReadAllText(config));
         using GgufModelLoader.LoadedGgufModel gguf = GgufModelLoader.Load(Environment.GetEnvironmentVariable(EnvGguf)!);
         Assert.Equal("clef2", Qwen4GgufArchitecture.Of(gguf.Metadata));
         Assert.Equal(new[] { 1 }, gguf.Metadata.GetIntArray("clef2.ple.layers")!);
