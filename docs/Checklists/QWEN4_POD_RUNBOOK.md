@@ -143,6 +143,8 @@ Pins: GGUF `ggml-org/Qwen4-35B-A3B-GGUF` @ `a13293c9b6e09d4a3d767b3f5cad8e0b8491
 hashes are in the script. llama.cpp is not pinned in advance (`master` at run time, commit recorded): it must be a build that loads
 `qwen4exp`.
 
+**Long API sessions on Linux.** Run the server with `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`. The host resident set of a long Qwen4 session grows because glibc keeps freed memory in per-thread arenas (about 64 MB anonymous mappings), not because anything leaks: the managed heap stays flat. In a 3-hour soak (898 requests) the resident set grew +97 MiB/h with the defaults and +25 MiB/h with these two variables.
+
 ## 5. Gates, fixed before the run
 
 Every comparison is at identical contexts: the engine and the Hugging Face run are teacher-forced on llama.cpp's greedy continuation.
