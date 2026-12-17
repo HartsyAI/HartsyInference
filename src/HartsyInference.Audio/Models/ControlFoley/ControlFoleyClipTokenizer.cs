@@ -8,7 +8,8 @@ namespace HartsyInference.Audio.Models.ControlFoley;
 /// <summary>open_clip <c>SimpleTokenizer</c> as built by <c>get_tokenizer('ViT-H-14-378-quickgelu')</c>: ftfy-style text
 /// cleaning, whitespace collapse, lowercase, byte-level BPE with <c>&lt;/w&gt;</c> words, <c>&lt;start_of_text&gt;</c> and
 /// <c>&lt;end_of_text&gt;</c> markers, zero padding (not EOT padding) and truncation that forces the last id to EOT.</summary>
-/// <remarks>The ftfy encoding-repair (mojibake) heuristics are not reproduced; every other default ftfy fix is.</remarks>
+/// <remarks>The cleaning is <see cref="PythonTextClean.PromptClean"/>; its remarks list which ftfy fixes it
+/// reproduces.</remarks>
 public sealed class ControlFoleyClipTokenizer
 {
     /// <summary>Context length of every CLIP text tower.</summary>
@@ -66,7 +67,7 @@ public sealed class ControlFoleyClipTokenizer
     {
         ArgumentNullException.ThrowIfNull(text);
         List<int> ids = [StartOfTextId];
-        foreach (Match match in Pattern.Matches(PromptTextCleaner.Clean(text).ToLowerInvariant()))
+        foreach (Match match in Pattern.Matches(PythonTextClean.PromptClean(text).ToLowerInvariant()))
         {
             StringBuilder mapped = new();
             foreach (byte b in Encoding.UTF8.GetBytes(match.Value))

@@ -119,7 +119,7 @@ public sealed class PixVidRecipe : IVideoRecipe
             release.Shift, SigmaMax, release.SigmaFloor);
 
     /// <summary>The umT5 tokens of a prompt, padded to 512: SwarmUI's tags come off without leaving weight syntax in the text, then upstream's
-    /// cleaning (<see cref="PromptTextCleaner"/>) runs, which the Wan recipes do not do.</summary>
+    /// cleaning (<see cref="PythonTextClean.PromptClean"/>) runs.</summary>
     internal static int[] Tokenize(T5Tokenizer tokenizer, string? prompt) =>
-        tokenizer.Encode(PromptTextCleaner.Clean(PromptTagFlattening.Flatten(prompt, weightsAsParens: false)));
+        tokenizer.Encode(PythonTextClean.PromptClean(PromptTagFlattening.Flatten(prompt, weightsAsParens: false)));
 }

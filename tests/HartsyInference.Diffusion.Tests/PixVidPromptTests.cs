@@ -23,11 +23,11 @@ public sealed class PixVidPromptTests
     {
         JsonElement recorded = Recorded(), prompt = Prompt(recorded, name);
         string text = prompt.GetProperty("text").GetString()!;
-        using T5Tokenizer tokenizer = T5Tokenizer.CreateUmt5(maxLength: WanVideoRecipe.TokenLength);
+        using T5Tokenizer tokenizer = Umt5();
 
         int[] tokens = PixVidRecipe.Tokenize(tokenizer, text);
 
-        Assert.Equal(prompt.GetProperty("cleaned").GetString(), PromptTextCleaner.Clean(text));
+        Assert.Equal(prompt.GetProperty("cleaned").GetString(), PythonTextClean.PromptClean(text));
         Assert.Equal(recorded.GetProperty("length").GetInt32(), tokens.Length);
         int[] expected = [.. prompt.GetProperty("ids").EnumerateArray().Select(id => id.GetInt32())];
         Assert.Equal(expected, tokens[..expected.Length]);
@@ -44,7 +44,7 @@ public sealed class PixVidPromptTests
     {
         JsonElement prompt = Prompt(Recorded(), "plain");
         int count = prompt.GetProperty("ids").GetArrayLength();
-        using T5Tokenizer tokenizer = T5Tokenizer.CreateUmt5(maxLength: WanVideoRecipe.TokenLength);
+        using T5Tokenizer tokenizer = Umt5();
         using Tensor features = new(new TensorShape(WanVideoRecipe.TokenLength, 2), DType.F32);
         features.AsSpan<float>().Fill(1f);
 
@@ -57,10 +57,13 @@ public sealed class PixVidPromptTests
     [Fact]
     public void ATagLeavesNoWeightSyntaxInTheText()
     {
-        using T5Tokenizer tokenizer = T5Tokenizer.CreateUmt5(maxLength: WanVideoRecipe.TokenLength);
+        using T5Tokenizer tokenizer = Umt5();
 
         Assert.Equal(PixVidRecipe.Tokenize(tokenizer, "a red fox"), PixVidRecipe.Tokenize(tokenizer, "a <weight[1.5]:red> fox"));
     }
+
+    // The ids VideoRecipeUtils.LoadUmt5 asks for: upstream loads the tokenizer with AutoTokenizer.
+    private static T5Tokenizer Umt5() => T5Tokenizer.CreateUmt5(WanVideoRecipe.TokenLength, SentencePieceIdOptions.HuggingFaceFast);
 
     private static JsonElement Prompt(JsonElement recorded, string name) =>
         recorded.GetProperty("prompts").EnumerateArray().Single(prompt => prompt.GetProperty("name").GetString() == name);
