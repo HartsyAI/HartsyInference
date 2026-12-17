@@ -74,6 +74,9 @@ public static class LiveMusicEndpoints
         public long Frames;
         public long Late;
         public double ComputeSeconds;
+
+        /// <summary>Why the generator stopped by itself, before anyone asked it to; set before it completes the outbox.</summary>
+        public Exception? Failure;
     }
 
     private static async Task ServeAsync(WebSocket socket, HttpContext ctx, IInferenceEngine engine, InferenceQueue queue)
@@ -126,7 +129,9 @@ public static class LiveMusicEndpoints
                 await sending.CancelAsync();
                 await Settle(send);
             }
-            if (first == generate && !aborted.IsCancellationRequested && Failure(generate) is { } failure)
+            // Read from the generator, not from which task ended first: completing the outbox can end the sender before the
+            // generator's own task is marked done.
+            if (first != receive && !aborted.IsCancellationRequested && counters.Failure is { } failure)
             {
                 // The generator stopped by itself: a failure, or the engine released the model (a closed lease or a cancelled gate).
                 bool released = failure is ObjectDisposedException or OperationCanceledException;
@@ -187,16 +192,9 @@ public static class LiveMusicEndpoints
         await WebSocketMessaging.Swallow(WebSocketMessaging.SendJsonAsync(socket, json, message, timeout.Token));
     }
 
-    /// <summary>Waits for <paramref name="task"/> to end, whatever its outcome; <see cref="Failure"/> reads the outcome.</summary>
+    /// <summary>Waits for <paramref name="task"/> to end, whatever its outcome.</summary>
     private static Task Settle(Task task) =>
         task.ContinueWith(static _ => { }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-
-    private static Exception? Failure(Task task) => task.Status switch
-    {
-        TaskStatus.Faulted => task.Exception!.GetBaseException(),
-        TaskStatus.Canceled => new OperationCanceledException(),
-        _ => null,
-    };
 
     private static async Task<NativeLiveMusicOpenRequest> ReadOpenAsync(WebSocket socket, JsonSerializerOptions json, CancellationToken ct)
     {
@@ -235,6 +233,12 @@ public static class LiveMusicEndpoints
         try
         {
             await RunFramesAsync(session, lead, pcm16, outbox, counters, clock, elapsed, frame, frameMs, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // A closed lease (ObjectDisposedException) or a cancelled device gate means the engine released the model.
+            counters.Failure = ex;
+            throw;
         }
         finally
         {
