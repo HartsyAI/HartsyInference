@@ -81,6 +81,18 @@ internal sealed class VulkanMemoryBlock : IDisposable
         FreeList.Add((0, size));
     }
 
+    /// <summary>The size of the smallest free span that holds the request; ulong.MaxValue when none does.</summary>
+    public ulong TightestSpan(ulong size, ulong alignment)
+    {
+        ulong tightest = ulong.MaxValue;
+        foreach ((ulong off, ulong sz) in FreeList)
+        {
+            ulong padding = ((off + alignment - 1) & ~(alignment - 1)) - off;
+            if (sz >= padding + size && sz < tightest) tightest = sz;
+        }
+        return tightest;
+    }
+
     /// <summary>First-fit allocation. Returns offset on success; ulong.MaxValue when no fit.</summary>
     public ulong TryAllocate(ulong size, ulong alignment)
     {
@@ -153,9 +165,10 @@ internal sealed class VulkanMemoryBlock : IDisposable
 /// <summary>Two-tier slab allocator. Sub-allocates buffer regions from large pre-allocated device-memory blocks.</summary>
 /// <remarks>Blocks are 64 MB for big tensors/weights, 8 MB for small temporaries; allocations at or above
 /// <see cref="DedicatedThreshold"/> get their own block sized exactly to the request. Dedicated blocks are
-/// POOLED exactly like slab blocks — once a block exists (of either kind), any request that fits in its
-/// free-list is served from it via <see cref="VulkanMemoryBlock.TryAllocate"/> instead of allocating a new
-/// one, and a block is only destroyed under memory pressure via <see cref="ReleaseEmptySlabs"/>. This
+/// POOLED like slab blocks: a request goes to the block whose free span fits it most tightly instead of to a
+/// new one, and a block is only destroyed under memory pressure via <see cref="ReleaseEmptySlabs"/>. A request
+/// below <see cref="DedicatedThreshold"/> goes to a dedicated block only when the driver has no memory left for
+/// another slab: one small buffer that lives on there keeps the whole block from being released. Pooling
 /// matters: a large activation buffer is freed and re-allocated at the SAME size every dispatch in a hot
 /// loop (e.g. every <c>Silu</c>/<c>RmsNorm</c> call), and a real <c>vkAllocateMemory</c>/<c>vkFreeMemory</c>
 /// pair per call costs far more than reusing a pooled block. Not thread-safe — the engine uses one allocator
@@ -215,17 +228,28 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
         uint typeIdx = VulkanMemoryHelpers.FindMemoryType(in _memProps, memoryTypeBitsMask, required, preferred);
 
         // Pooled blocks first, then whatever the stream can hand back, before the driver is asked for a new block.
-        VulkanAllocation pooled = TryAllocatePooled(size, alignment, typeIdx);
+        bool dedicated = size >= DedicatedThreshold;
+        VulkanAllocation pooled = TryAllocatePooled(size, alignment, typeIdx, dedicated);
         while (pooled.IsEmpty && OnNeedSpace is not null && OnNeedSpace(size, typeIdx))
-            pooled = TryAllocatePooled(size, alignment, typeIdx);
+            pooled = TryAllocatePooled(size, alignment, typeIdx, dedicated);
         if (!pooled.IsEmpty) return pooled;
 
         // No existing block has room. Large (>= DedicatedThreshold) requests get a new block sized
         // exactly to fit; smaller ones share a slab.
-        if (size >= DedicatedThreshold) return AllocateDedicated(size, typeIdx, required);
+        if (dedicated) return AllocateDedicated(size, typeIdx, required);
 
         ulong blockSize = size > SlabSmall ? SlabLarge : SlabSmall;
-        VulkanMemoryBlock newBlock = AllocateBlock(blockSize, typeIdx, required, dedicated: false);
+        VulkanMemoryBlock newBlock;
+        try
+        {
+            newBlock = AllocateBlock(blockSize, typeIdx, required, dedicated: false);
+        }
+        catch (VulkanException ex) when (ex.ErrorCode == (int)VkResult.ErrorOutOfDeviceMemory)
+        {
+            pooled = TryAllocatePooled(size, alignment, typeIdx, useDedicated: true);
+            if (pooled.IsEmpty) throw;
+            return pooled;
+        }
         _blocks.Add(newBlock);
         ulong newOff = newBlock.TryAllocate(size, alignment);
         if (newOff == ulong.MaxValue)
@@ -235,22 +259,23 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
             typeIdx, newBlock.BlockId);
     }
 
-    /// <summary>Serves the request from an existing block of the type, or returns an empty allocation.</summary>
-    private VulkanAllocation TryAllocatePooled(ulong size, ulong alignment, uint typeIdx)
+    /// <summary>Serves the request from the block of the type whose free span fits it most tightly, or returns an empty allocation.</summary>
+    private VulkanAllocation TryAllocatePooled(ulong size, ulong alignment, uint typeIdx, bool useDedicated)
     {
-        for (int i = 0; i < _blocks.Count; i++)
+        VulkanMemoryBlock? best = null;
+        ulong tightest = ulong.MaxValue;
+        foreach (VulkanMemoryBlock b in _blocks)
         {
-            VulkanMemoryBlock b = _blocks[i];
-            if (b.MemoryTypeIndex != typeIdx) continue;
-            ulong off = b.TryAllocate(size, alignment);
-            if (off != ulong.MaxValue)
-            {
-                return new VulkanAllocation(b.DeviceMemory, off, size,
-                    b.MappedPointer == 0 ? 0 : b.MappedPointer + (nint)off,
-                    typeIdx, b.BlockId);
-            }
+            if (b.MemoryTypeIndex != typeIdx || (b.IsDedicated && !useDedicated)) continue;
+            ulong span = b.TightestSpan(size, alignment);
+            if (span >= tightest) continue;
+            best = b;
+            tightest = span;
         }
-        return default;
+        if (best is null) return default;
+        ulong off = best.TryAllocate(size, alignment);
+        return new VulkanAllocation(best.DeviceMemory, off, size,
+            best.MappedPointer == 0 ? 0 : best.MappedPointer + (nint)off, typeIdx, best.BlockId);
     }
 
     private VulkanAllocation AllocateDedicated(ulong size, uint typeIdx, VkMemoryPropertyFlags required)
