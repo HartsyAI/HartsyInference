@@ -494,6 +494,19 @@ public sealed class MusicScoreStepsTests : IDisposable
     }
 
     [Fact]
+    public async Task An_instrumental_cover_without_keep_harmony_drops_chords_even_when_the_transcription_has_some()
+    {
+        ModelSpec spec = await Spec();
+        await SeedTranscriber();
+        Transcript = Transcript with { MelodyAbc = Full };
+
+        await _engine.Music.GenerateAsync(spec, Cover(r => r with { Instrumental = true }));
+
+        Assert.DoesNotContain("\"C\"", Rendered!.Yue2Abc);
+        Assert.Equal("melody", Rendered.Yue2Cot);
+    }
+
+    [Fact]
     public async Task A_score_only_cover_returns_the_transcription_without_loading_the_music_model()
     {
         ModelSpec spec = await Spec();

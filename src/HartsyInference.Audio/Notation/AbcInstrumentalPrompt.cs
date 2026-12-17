@@ -132,15 +132,22 @@ public static partial class AbcInstrumentalPrompt
     {
         StringBuilder result = new(text.Length);
         bool previousCased = false;
-        foreach (char c in text)
+        for (int i = 0; i < text.Length; i++)
         {
-            bool cased = char.IsUpper(c) || char.IsLower(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.TitlecaseLetter;
-            // Python's title() puts a digraph such as the Dz ligature in its titlecase form, not in capitals.
-            if (!cased) result.Append(c); else if (previousCased) result.Append(char.ToLowerInvariant(c)); else result.Append(TitleCase(c));
+            char c = text[i];
+            bool cased = IsCased(c);
+            if (!cased) result.Append(c);
+            else if (!previousCased) result.Append(TitleCase(c));
+            // A capital sigma at the end of a word is the final sigma, as in Python's str.lower().
+            else if (c == '\u03A3' && !(i + 1 < text.Length && IsCased(text[i + 1]))) result.Append('\u03C2');
+            else result.Append(char.ToLowerInvariant(c));
             previousCased = cased;
         }
         return result.ToString();
     }
+
+    private static bool IsCased(char c)
+        => char.IsUpper(c) || char.IsLower(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.TitlecaseLetter;
 
     private static string TitleCase(char c) => c switch
     {
