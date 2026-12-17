@@ -1,19 +1,20 @@
 using System.Text.Json;
+using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Nemotron;
 using Xunit;
 
-namespace HartsyInference.LLM.Tests.Decision.Nemotron;
+namespace HartsyInference.LLM.Tests.Decision;
 
-public sealed class NemotronDecisionRequestTests
+public sealed class SystemOneRequestTests
 {
     private static readonly NemotronDecisionConfig Config = NemotronDecisionConfig.FromJson(
         File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Nemotron", "config.json")),
         File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Nemotron", "decision.json")));
 
-    private static NemotronDecisionQuestion[] Parse(string json, out JsonElement state)
+    private static SystemOneQuestion[] Parse(string json, out JsonElement state)
     {
         using JsonDocument doc = JsonDocument.Parse(json);
-        return NemotronDecisionRequest.Parse(doc.RootElement.Clone(), Config, out state);
+        return SystemOneRequest.Parse(doc.RootElement.Clone(), Config.SystemOneLimits, out state);
     }
 
     private static string Message(string json) => Assert.Throws<ArgumentException>(() => Parse(json, out _)).Message;
@@ -21,7 +22,7 @@ public sealed class NemotronDecisionRequestTests
     [Fact]
     public void AllThreeTypes_ParseInRequestOrder()
     {
-        NemotronDecisionQuestion[] questions = Parse("""
+        SystemOneQuestion[] questions = Parse("""
             {"model":"m","state":{"a":1},"questions":{
               "z":{"type":"score","instructions":"i","criteria":["low","high"]},
               "a":{"type":"choice","instructions":"i","criteria":{"x":"X","y":null}},

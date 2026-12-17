@@ -23,7 +23,11 @@ namespace HartsyInference.Audio.Models.Codecs.Oobleck;
 /// <c>{prefix}.layers.2.{alpha,beta}</c>, <c>{prefix}.layers.3.{weight_g,weight_v,bias}</c>.</para></remarks>
 internal sealed class OobleckResidualUnit(string prefix, int dim, int dilation)
 {
-    private const int Kernel = 7;
+    /// <summary>Taps of the dilated convolution.</summary>
+    internal const int Kernel = 7;
+
+    /// <summary>The dilations of the units in a block, in order.</summary>
+    internal static readonly int[] Dilations = [1, 3, 9];
 
     private readonly string _prefix = prefix;
     private readonly int _dim = dim;
@@ -50,28 +54,39 @@ internal sealed class OobleckResidualUnit(string prefix, int dim, int dilation)
     {
         if (_conv1W is null) throw new InvalidOperationException($"OobleckResidualUnit '{_prefix}' weights not loaded.");
 
-        Tensor a1 = new(x.Shape, DType.F32);
-        backend.Snake(a1, x, _snake1Alpha!, _snake1Beta);
+        // A refused op leaves nothing behind: the tensors in flight are freed before the failure goes up.
+        Tensor? first = null, second = null;
+        try
+        {
+            first = new(x.Shape, DType.F32);
+            backend.Snake(first, x, _snake1Alpha!, _snake1Beta);
 
-        // Symmetric padding (k-1)*d/2 keeps T unchanged (k=7 → (k-1)*d even for any d).
-        int pad = (Kernel - 1) * _dilation / 2;
-        Tensor mid = new(new TensorShape(batch, _dim, t), DType.F32);
-        backend.Conv1d(mid, a1, _conv1W!, _conv1B,
-            stride: 1, padLeft: pad, padRight: pad, dilation: _dilation, groups: 1);
-        a1.Dispose();
+            // Symmetric padding (k-1)*d/2 keeps T unchanged (k=7 → (k-1)*d even for any d).
+            int pad = (Kernel - 1) * _dilation / 2;
+            second = new(new TensorShape(batch, _dim, t), DType.F32);
+            backend.Conv1d(second, first, _conv1W!, _conv1B,
+                stride: 1, padLeft: pad, padRight: pad, dilation: _dilation, groups: 1);
+            first.Dispose();
 
-        Tensor a2 = new(mid.Shape, DType.F32);
-        backend.Snake(a2, mid, _snake2Alpha!, _snake2Beta);
-        mid.Dispose();
+            first = new(second.Shape, DType.F32);
+            backend.Snake(first, second, _snake2Alpha!, _snake2Beta);
+            second.Dispose();
 
-        Tensor proj = new(new TensorShape(batch, _dim, t), DType.F32);
-        backend.Conv1d(proj, a2, _conv2W!, _conv2B, stride: 1, padLeft: 0, padRight: 0, dilation: 1, groups: 1);
-        a2.Dispose();
+            second = new(new TensorShape(batch, _dim, t), DType.F32);
+            backend.Conv1d(second, first, _conv2W!, _conv2B, stride: 1, padLeft: 0, padRight: 0, dilation: 1, groups: 1);
+            first.Dispose();
 
-        Tensor result = new(proj.Shape, DType.F32);
-        backend.Add(result, x, proj);
-        proj.Dispose();
-        return result;
+            first = new(second.Shape, DType.F32);
+            backend.Add(first, x, second);
+            second.Dispose();
+            return first;
+        }
+        catch
+        {
+            first?.Dispose();
+            second?.Dispose();
+            throw;
+        }
     }
 
     public IEnumerable<Tensor> EnumerateWeights()

@@ -1,5 +1,6 @@
 """Normalizer and encoding cases for the Cohere alignment tokenizer (SentencePiece charsmap + BPE), made by the `tokenizers` library of the
-hartsy-ref:cpu image on `alignment_tokenizer/tokenizer.json`: for each string, `normalize_str` and `encode(...).ids`.
+hartsy-ref:cpu image (`tokenizers` 0.23.3 with `transformers` 5.25.1, the versions the fixture was made with; the
+Python 3.12 on the PC has 0.19.1, which cannot read this file) on `alignment_tokenizer/tokenizer.json`: for each string, `normalize_str` and `encode(...).ids`.
 
 usage (in the container): python make_charsmap_cases.py <tokenizer.json> <out.json>
 """

@@ -27,6 +27,7 @@ public sealed unsafe class HaruDuplexSession : IDisposable
     private readonly int[] _bannedTokens;
     private readonly List<int> _history = [];
     private SamplerChain? _sampler;
+    private DryPenaltyStep? _dry;
     private HaruStreamDetokenizer? _detokenizer;
     private float[]? _latent;
     private int _token;
@@ -101,6 +102,7 @@ public sealed unsafe class HaruDuplexSession : IDisposable
         _latent = null; // a Start that fails below leaves no conversation to Step
         _done = false;
         _history.Clear();
+        _dry = _options.Dry is null ? null : new DryPenaltyStep(_options.Dry, _bannedTokens);
         _sampler = BuildSampler();
         _detokenizer = new HaruStreamDetokenizer(_text.Decode, _config.PadTokenId, _config.EopTokenId);
         _forceText = _options.SpeakFirst ? 1 : 0;
@@ -248,6 +250,8 @@ public sealed unsafe class HaruDuplexSession : IDisposable
         // 18 frames or so.
         float[] logits = _logits ??= new float[_lm.VocabSize];
         new ReadOnlySpan<float>((void*)all.DataPointer, _lm.VocabSize).CopyTo(logits);
+        // Upstream's order (_emit): DRY on the raw logits first, then the F32 PAD/EOP logits, the EOP bias and the ban replace theirs.
+        _dry?.Apply(logits, _history);
         Span<float> exact = stackalloc float[2];
         _lm.StreamLogits(row, 0, _silentTokens, exact);
         logits[_config.PadTokenId] = exact[0];
@@ -267,15 +271,11 @@ public sealed unsafe class HaruDuplexSession : IDisposable
         return logits;
     }
 
-    /// <summary>DRY first, on the raw logits, then temperature, top-k and top-p: upstream applies the penalty in <c>_emit</c> before
-    /// <c>sample_token</c> divides by the temperature, so a penalty is not scaled by it. The silent and end tokens are exempt.</summary>
+    /// <summary>Temperature, top-k and top-p. The DRY penalty is not in this chain: upstream applies it in <c>_emit</c>, on the raw logits and
+    /// before the PAD/EOP logits are replaced, so a penalty is not scaled by the temperature (see <see cref="TextLogits"/>).</summary>
     private SamplerChain BuildSampler()
     {
         List<ISamplerStep> steps = [];
-        if (_options.Dry is not null)
-        {
-            steps.Add(new DryPenaltyStep(_options.Dry, _bannedTokens));
-        }
         if (_options.Temperature > 0f && _options.Temperature != 1f)
         {
             steps.Add(new TemperatureStep(_options.Temperature));

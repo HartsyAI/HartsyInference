@@ -1,7 +1,7 @@
 using HartsyInference.Audio.Cache;
+using HartsyInference.Audio.Models.CohereAsr;
 using HartsyInference.Audio.Models.Kyutai;
 using HartsyInference.Audio.Pipelines;
-using HartsyInference.Audio.Models.CohereAsr;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
@@ -125,13 +125,14 @@ internal static class SttCatalog
             {
                 TranscribeCancellable = (backend, audio, request, token) => RunCohere(pipeline, backend, audio, request, token),
                 WeightSource = pipeline.EnumerateWeights,
+                TimedWithText = (backend, audio, request, token) => TimedCohere(pipeline, backend, audio, request, token),
+                Timed = (backend, audio, request) => TimedCohere(pipeline, backend, audio, request, CancellationToken.None).Segments,
             };
         },
     };
 
-    /// <summary>One Cohere decode. The model windows long audio itself (so the runner declares no window), which means the request length limit is
-    /// checked here, and a request to translate is refused because the model only transcribes.</summary>
-    private static string RunCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request, CancellationToken cancel)
+    /// <summary>The request checks both Cohere decodes share: the model only transcribes, and the audio must fit the request length limit.</summary>
+    private static void CheckCohereRequest(float[] audio, AudioRequest request)
     {
         if (request.Translate)
         {
@@ -143,7 +144,50 @@ internal static class SttCatalog
         {
             throw new ArgumentException($"The audio is {seconds:0} s; this model transcribes up to {limit} s per request (vram.transcribeMaxSeconds).", nameof(request));
         }
+    }
+
+    /// <summary>One Cohere decode. The model windows long audio itself (so the runner declares no window), which means the request length limit is
+    /// checked here, and a request to translate is refused because the model only transcribes.</summary>
+    private static string RunCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request, CancellationToken cancel)
+    {
+        CheckCohereRequest(audio, request);
         return pipeline.Transcribe(backend, audio, CohereLanguage(request.Language), cancel: cancel);
+    }
+
+    /// <summary>Cohere Transcribe's timed decode: one span per word from the two alignment heads (chunk by chunk for long audio), aligning the request's known
+    /// text when it has one (only for a request for word timestamps: a diarization-only request decodes the audio). The words carry the separator the model chose
+    /// before them (a space, none inside Chinese and Japanese chunks) and any punctuation of their own; the transcript text comes back beside them, because a word
+    /// the alignment could not time has no span. Known text is taken to be in the audio: the heads lay it over the clip and cannot say that it is not there, so a
+    /// text that is not spoken still comes back timed. Known text that cannot be laid over the audio at all (more labels than the clip has frames) is refused with
+    /// the reason, as an <see cref="ArgumentException"/> (the caller's text and clip do not fit), not replaced by a fresh decode.</summary>
+    private static (string Text, IReadOnlyList<SttSegment> Segments) TimedCohere(CohereAsrPipeline pipeline, IBackend backend, float[] audio, AudioRequest request,
+        CancellationToken cancel)
+    {
+        CheckCohereRequest(audio, request);
+        string? language = CohereLanguage(request.Language);
+        string? known = request.WordTimestamps && !string.IsNullOrWhiteSpace(request.AlignText) ? request.AlignText.Trim() : null;
+        return CohereTimedResult(pipeline.TranscribeWithWords(backend, audio, language, text: known, cancel: cancel), known is not null);
+    }
+
+    /// <summary>The engine's timed result for a Cohere transcript: one word span each, a word's text carrying the separator the model put before it, and known text
+    /// that left words with no frames refused with the reason as an <see cref="ArgumentException"/> (400 at the API).</summary>
+    internal static (string Text, IReadOnlyList<SttSegment> Segments) CohereTimedResult(CohereAsrTranscript transcript, bool knownText)
+    {
+        if (knownText && transcript.Unaligned.Count > 0)
+        {
+            throw new ArgumentException(
+                $"The known text could not be aligned to the audio: {transcript.AlignmentError ?? $"{transcript.Unaligned.Count} words found no frames"}", "request");
+        }
+        List<SttSegment> segments = new(transcript.Words.Count);
+        foreach (CohereAsrWord word in transcript.Words)
+        {
+            segments.Add(new SttSegment { Text = segments.Count > 0 ? word.Separator + word.Text : word.Text, Start = word.Start, End = word.End, IsWord = true });
+        }
+        if (transcript.AlignmentError is not null)
+        {
+            Logs.Warning($"[Audio][STT] Cohere Transcribe: {transcript.AlignmentError}");
+        }
+        return (transcript.Text, segments);
     }
 
     /// <summary>Cohere Transcribe variant → repo: the nano for <c>nano</c>, a full repo id or an existing folder as given, else the 2B model.</summary>
@@ -313,9 +357,9 @@ internal static class SttCatalog
         WeightSource = pipeline.EnumerateWeights,
     };
 
-    /// <summary>Whether <paramref name="id"/> is a catalog family that times words (Whisper and distil-whisper), so it can hear a Duo
-    /// conversation.</summary>
-    internal static bool TimesWords(string id) =>
+    /// <summary>Whether <paramref name="id"/> is the Whisper or distil-whisper family, the one a Duo conversation can hear through its own Whisper loader
+    /// (Cohere Transcribe also times words but loads another way).</summary>
+    internal static bool IsWhisperFamily(string id) =>
         Registry.TryGetValue(id ?? string.Empty, out SttModelDescriptor? descriptor) && (descriptor == Whisper || descriptor == DistilWhisper);
 
     /// <summary>The Whisper family's timed decode: one span per word, aligned through cross-attention, when the

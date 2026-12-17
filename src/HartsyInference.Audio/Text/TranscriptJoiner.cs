@@ -49,25 +49,8 @@ public static class TranscriptJoiner
         return !(WritesWithoutSpaces(last) && WritesWithoutSpaces(first));
     }
 
-    /// <summary>Whether <paramref name="rune"/> belongs to a script whose words are not separated by spaces.</summary>
-    public static bool WritesWithoutSpaces(Rune rune)
-    {
-        int code = rune.Value;
-        return code is >= 0x2E80 and <= 0x303F       // CJK radicals, Kangxi, ideographic punctuation
-            or >= 0x3040 and <= 0x30FF               // Hiragana, Katakana
-            or >= 0x31F0 and <= 0x31FF               // Katakana phonetic extensions
-            or >= 0x3400 and <= 0x4DBF               // CJK extension A
-            or >= 0x4E00 and <= 0x9FFF               // CJK unified ideographs
-            or >= 0xF900 and <= 0xFAFF               // CJK compatibility ideographs
-            or >= 0xFF00 and <= 0xFF65               // full-width forms, up to the half-width ideographic stop
-            or >= 0xFF66 and <= 0xFF9F               // half-width Katakana
-            or >= 0x20000 and <= 0x3134F             // CJK extensions B to G
-            or >= 0x0E00 and <= 0x0E7F               // Thai
-            or >= 0x0E80 and <= 0x0EFF               // Lao
-            or >= 0x1000 and <= 0x109F               // Myanmar
-            or >= 0x1780 and <= 0x17FF               // Khmer
-            or >= 0x19E0 and <= 0x19FF;              // Khmer symbols
-    }
+    /// <summary>Whether <paramref name="rune"/> belongs to a script whose words are not separated by spaces (<see cref="WritingScripts.WritesWithoutSpaces"/>).</summary>
+    public static bool WritesWithoutSpaces(Rune rune) => WritingScripts.WritesWithoutSpaces(rune);
 
     private static Rune LastRune(string text)
     {

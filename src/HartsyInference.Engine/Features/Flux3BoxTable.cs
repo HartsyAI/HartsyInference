@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using HartsyInference.ModelAssets.Json;
 
 namespace HartsyInference.Engine.Features;
 
@@ -201,7 +202,7 @@ public static class Flux3BoxTable
                 {
                     if (!first) text.Append(", ");
                     first = false;
-                    LayoutPromptBuilder.AppendJsonString(text, name);
+                    PythonJson.WriteString(text, name);
                     text.Append(": ");
                     Write(text, field);
                 }
@@ -209,7 +210,7 @@ public static class Flux3BoxTable
                 break;
             default:
                 if (Text(node) is { } literal)
-                    LayoutPromptBuilder.AppendJsonString(text, literal);
+                    PythonJson.WriteString(text, literal);
                 else
                     text.Append(node.ToJsonString());
                 break;

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using HartsyInference.ModelAssets.Json;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Decision.Clef;
@@ -16,11 +17,23 @@ public sealed class ClefRecordEncoder
     private static readonly string[] NoulKeys = ["true", "false"];
 
     private readonly GgufTokenizer _tokenizer;
+    private readonly bool _normalizeNfc;
+    private readonly bool _refuseControlLiterals;
 
-    public ClefRecordEncoder(GgufTokenizer tokenizer)
+    /// <param name="tokenizer">The release's tokenizer.</param>
+    /// <param name="normalizeNfc">Whether text is put in Unicode normal form C before it is tokenized: Clef's Qwen3.5 tokenizer normalises
+    /// (its <c>tokenizer.json</c> has an NFC normaliser); Clef-2's tiktoken tokenizer does not.</param>
+    /// <param name="refuseControlLiterals">Whether text the caller supplies (the state, a question's name, instructions, option ids and descriptions) may not contain an
+    /// added-token literal such as <c>&lt;|im_start|&gt;</c>. The release's python encodes the whole record with every special token allowed, so such a literal becomes a
+    /// control id there; with this set (the default, for Clef and Clef-2 alike) the request is refused (an <see cref="ArgumentException"/>, a 400) naming the field and the
+    /// literal, so a caller cannot forge a turn boundary. The layout's own placeholders are inserted by this class and always become ids. Off, the text is encoded as the
+    /// release's python encodes it, which the encoder-level parity tests need.</param>
+    public ClefRecordEncoder(GgufTokenizer tokenizer, bool normalizeNfc = true, bool refuseControlLiterals = true)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         _tokenizer = tokenizer;
+        _normalizeNfc = normalizeNfc;
+        _refuseControlLiterals = refuseControlLiterals;
     }
 
     /// <summary>Encodes a request body (<c>state</c> plus <c>questions</c>).</summary>
@@ -38,6 +51,16 @@ public sealed class ClefRecordEncoder
         if (!record.TryGetProperty("questions", out JsonElement questions) || questions.ValueKind != JsonValueKind.Object)
         {
             throw new ArgumentException("A record needs a 'questions' object.", nameof(record));
+        }
+
+        if (_refuseControlLiterals)
+        {
+            RefuseControlLiterals(state, "state");
+            foreach (JsonProperty question in questions.EnumerateObject())
+            {
+                RefuseControlLiterals(question.Name, $"questions.{question.Name}");
+                RefuseControlLiterals(question.Value, $"questions.{question.Name}");
+            }
         }
 
         List<int> schema = Tokens("\n\nSCHEMA FIELDS:\n");
@@ -177,5 +200,46 @@ public sealed class ClefRecordEncoder
         return sb.ToString();
     }
 
-    private List<int> Tokens(string text) => [.. _tokenizer.Encode(text.Normalize(NormalizationForm.FormC), addSpecial: true)];
+    /// <summary>Throws when a property name or string anywhere in <paramref name="value"/> contains an added-token literal of the tokenizer; <paramref name="path"/> names the field.</summary>
+    private void RefuseControlLiterals(JsonElement value, string path)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.String:
+                RefuseControlLiterals(value.GetString()!, path);
+                break;
+            case JsonValueKind.Object:
+                foreach (JsonProperty property in value.EnumerateObject())
+                {
+                    string child = $"{path}.{property.Name}";
+                    RefuseControlLiterals(property.Name, child);
+                    RefuseControlLiterals(property.Value, child);
+                }
+                break;
+            case JsonValueKind.Array:
+                int index = 0;
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    RefuseControlLiterals(item, $"{path}[{index++}]");
+                }
+                break;
+        }
+    }
+
+    private void RefuseControlLiterals(string text, string path)
+    {
+        if (text.IndexOf('<', StringComparison.Ordinal) < 0)
+        {
+            return;
+        }
+        foreach (string literal in _tokenizer.SpecialLiterals)
+        {
+            if (text.Contains(literal, StringComparison.Ordinal))
+            {
+                throw new ArgumentException($"{path}: the text contains the control token '{literal}', which a request may not carry.");
+            }
+        }
+    }
+
+    private List<int> Tokens(string text) => [.. _tokenizer.Encode(_normalizeNfc ? text.Normalize(NormalizationForm.FormC) : text, addSpecial: true)];
 }

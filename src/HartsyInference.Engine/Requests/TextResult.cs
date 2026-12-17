@@ -43,10 +43,18 @@ public sealed record TextResult
     /// <summary>Prompt tokens a reused prefix (the prompt cache) supplied, so the prefill did not run them; 0 when nothing was reused.</summary>
     public int CachedPromptTokens { get; init; }
 
+    /// <summary>True when the reply ended inside a tool call that never closed (the token limit cut it while the model wrote the call):
+    /// what the model
+    /// wrote for that call, from its open marker on, is the end of <see cref="Text"/>, and the call is not in <see cref="ToolCalls"/>.
+    /// <see cref="Stop"/>
+    /// keeps its reason (<see cref="StopReason.Length"/> for a token-limit cut; <see cref="StopReason.ToolCall"/> when earlier calls
+    /// completed).</summary>
+    public bool ToolCallTruncated { get; init; }
+
     /// <summary>The token counts and timings as a <see cref="TextUsage"/>, which defines the rates.</summary>
     public TextUsage Usage => new(PromptTokens, CompletionTokens, CachedPromptTokens)
     {
-        PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds,
+        PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds, ToolCallTruncated = ToolCallTruncated,
     };
 
     /// <summary>One entry per completion token when <see cref="TextRequest.ReturnTokenScores"/> or <see cref="TextRequest.ForcedTokenIds"/>
