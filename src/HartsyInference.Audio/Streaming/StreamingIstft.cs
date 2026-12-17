@@ -44,6 +44,7 @@ public sealed class StreamingIstft
     private readonly FftPlan? _plan;
     private readonly int _nFft;
     private readonly int _hopLength;
+    private readonly bool _normalizeOverlap;
     private int _accumHead;
     private long _framesConsumed;
 
@@ -70,6 +71,16 @@ public sealed class StreamingIstft
     /// normalization below is a no-op there rather than a second correction — which is why this stays general
     /// instead of special-casing the window.</para></summary>
     public StreamingIstft(int nFft, int hopLength, float[]? window = null)
+        : this(nFft, hopLength, window, normalizeOverlap: true)
+    {
+    }
+
+    /// <summary>Creates a synthesizer that either divides each sample by its running squared-window sum
+    /// (<paramref name="normalizeOverlap"/>, as the other constructor does), or applies <paramref name="window"/> as a
+    /// finished synthesis window and plainly overlap-adds, as <c>tf.signal.inverse_stft</c> and sequence-layers'
+    /// <c>InverseSTFT</c> do with <see cref="OverlapCompensatedWindow"/>. The two differ only in the first
+    /// <c>nFft - hop</c> samples of a stream.</summary>
+    public StreamingIstft(int nFft, int hopLength, float[]? window, bool normalizeOverlap)
     {
         if (nFft <= 0) throw new ArgumentOutOfRangeException(nameof(nFft), nFft, "nFft must be > 0");
         if (hopLength <= 0 || hopLength > nFft)
@@ -83,6 +94,7 @@ public sealed class StreamingIstft
         _fullIm = new float[nFft];
         _accum = new float[nFft];
         _windowSq = new float[nFft];
+        _normalizeOverlap = normalizeOverlap;
         // Planned only where Fft.Transform would take Bluestein, which allocates on every call. Every other size
         // keeps Fft's own path, and its output.
         _plan = Fft.UsesBluestein(nFft) && FftPlan.IsSupported(nFft) ? new FftPlan(nFft) : null;
@@ -130,7 +142,8 @@ public sealed class StreamingIstft
             int slot = _accumHead + j;
             if (slot >= _nFft) slot -= _nFft;
             float norm = _windowSq[slot];
-            output[j] = norm > WindowSumFloor ? _accum[slot] / norm : 0f;
+            if (!_normalizeOverlap) output[j] = _accum[slot];
+            else output[j] = norm > WindowSumFloor ? _accum[slot] / norm : 0f;
             // Cleared now so the slot is already zeroed when the accumulator wraps onto it.
             _accum[slot] = 0f;
             _windowSq[slot] = 0f;
@@ -139,6 +152,25 @@ public sealed class StreamingIstft
         _accumHead += _hopLength;
         if (_accumHead >= _nFft) _accumHead -= _nFft;
         _framesConsumed++;
+    }
+
+    /// <summary>The synthesis window <c>tf.signal.inverse_stft_window_fn</c> builds (Griffin and Lim, eq. 7): the analysis
+    /// window divided by the sum of its squares over every frame that overlaps a sample, zero where that sum is zero.
+    /// A new array; <paramref name="window"/> is not changed.</summary>
+    public static float[] OverlapCompensatedWindow(ReadOnlySpan<float> window, int hopLength)
+    {
+        if (hopLength <= 0 || hopLength > window.Length)
+            throw new ArgumentOutOfRangeException(nameof(hopLength), hopLength, "hopLength must be in (0, window length]");
+        float[] denominator = new float[hopLength];
+        for (int i = 0; i < window.Length; i++)
+            denominator[i % hopLength] += window[i] * window[i];
+        float[] result = new float[window.Length];
+        for (int i = 0; i < window.Length; i++)
+        {
+            float d = denominator[i % hopLength];
+            result[i] = d == 0f ? 0f : window[i] / d;
+        }
+        return result;
     }
 
     /// <summary>Clears the overlap-add tails. Call on stream discontinuity — carrying a tail across a gap splices

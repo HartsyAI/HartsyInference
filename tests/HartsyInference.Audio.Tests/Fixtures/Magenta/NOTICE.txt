@@ -14,3 +14,11 @@ depthformer built with the same upstream code (Apache License 2.0) from random w
 model, and its teacher-forced float32 run; tools/magenta/dump_depthformer_tiny.py makes them.
 depthformer_header.json lists the names and shapes of the depthformer tensors of checkpoints/mrt3_base.safetensors
 of google/magenta-realtime-3 @ d432ee581d834114ee99e1b11cca1b1d91f5b61b; it holds no values.
+
+spectrostream_real_reference.safetensors holds the waveform upstream's JAX SpectroStream decoder makes from
+two short token sequences (the silent tokens and seeded random ones) with the SpectroStream decoder weights of
+the same checkpoint and code revisions, under the same licences. spectrostream_tiny.safetensors is a codec with
+random weights and spectrostream_tiny_reference.safetensors its upstream output; neither holds any of Google's
+weights. spectrostream_decoder_state.json lists names, dtypes and shapes from the header of
+models/mrt3_base/mrt3_base_state.safetensors, written by tools/magenta/spectrostream_state_shapes.py; the other
+three are written by tools/magenta/dump_spectrostream_decoder.py.
