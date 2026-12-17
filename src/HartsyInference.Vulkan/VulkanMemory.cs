@@ -81,6 +81,17 @@ internal sealed class VulkanMemoryBlock : IDisposable
         FreeList.Add((0, size));
     }
 
+    /// <summary>The free bytes of all spans together.</summary>
+    public ulong FreeBytes
+    {
+        get
+        {
+            ulong free = 0;
+            foreach ((ulong _, ulong sz) in FreeList) free += sz;
+            return free;
+        }
+    }
+
     /// <summary>The size of the smallest free span that holds the request; ulong.MaxValue when none does.</summary>
     public ulong TightestSpan(ulong size, ulong alignment)
     {
@@ -166,9 +177,9 @@ internal sealed class VulkanMemoryBlock : IDisposable
 /// <remarks>Blocks are 64 MB for big tensors/weights, 8 MB for small temporaries; allocations at or above
 /// <see cref="DedicatedThreshold"/> get their own block sized exactly to the request. Dedicated blocks are
 /// POOLED like slab blocks: a request goes to the block whose free span fits it most tightly instead of to a
-/// new one, and a block is only destroyed under memory pressure via <see cref="ReleaseEmptySlabs"/>. A request
-/// below <see cref="DedicatedThreshold"/> goes to a dedicated block only when the driver has no memory left for
-/// another slab: one small buffer that lives on there keeps the whole block from being released. Pooling
+/// new one, and a block is only destroyed under memory pressure via <see cref="ReleaseEmptySlabs"/>. One buffer
+/// that lives on keeps its whole block from being released, so a dedicated block takes only a request that fills
+/// at least half of its free span, and any other only when the driver has no memory left for a new block. Pooling
 /// matters: a large activation buffer is freed and re-allocated at the SAME size every dispatch in a hot
 /// loop (e.g. every <c>Silu</c>/<c>RmsNorm</c> call), and a real <c>vkAllocateMemory</c>/<c>vkFreeMemory</c>
 /// pair per call costs far more than reusing a pooled block. Not thread-safe — the engine uses one allocator
@@ -228,27 +239,25 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
         uint typeIdx = VulkanMemoryHelpers.FindMemoryType(in _memProps, memoryTypeBitsMask, required, preferred);
 
         // Pooled blocks first, then whatever the stream can hand back, before the driver is asked for a new block.
-        bool dedicated = size >= DedicatedThreshold;
-        VulkanAllocation pooled = TryAllocatePooled(size, alignment, typeIdx, dedicated);
+        VulkanAllocation pooled = TryAllocatePooled(size, alignment, typeIdx, anyFit: false);
         while (pooled.IsEmpty && OnNeedSpace is not null && OnNeedSpace(size, typeIdx))
-            pooled = TryAllocatePooled(size, alignment, typeIdx, dedicated);
+            pooled = TryAllocatePooled(size, alignment, typeIdx, anyFit: false);
         if (!pooled.IsEmpty) return pooled;
 
-        // No existing block has room. Large (>= DedicatedThreshold) requests get a new block sized
-        // exactly to fit; smaller ones share a slab.
-        if (dedicated) return AllocateDedicated(size, typeIdx, required);
-
-        ulong blockSize = size > SlabSmall ? SlabLarge : SlabSmall;
+        // Large (>= DedicatedThreshold) requests get a new block sized exactly to fit; smaller ones share a slab.
+        bool dedicated = size >= DedicatedThreshold;
+        ulong blockSize = dedicated ? size : size > SlabSmall ? SlabLarge : SlabSmall;
         VulkanMemoryBlock newBlock;
         try
         {
-            newBlock = AllocateBlock(blockSize, typeIdx, required, dedicated: false);
+            newBlock = AllocateBlock(blockSize, typeIdx, dedicated);
         }
         catch (VulkanException ex) when (ex.ErrorCode == (int)VkResult.ErrorOutOfDeviceMemory)
         {
-            pooled = TryAllocatePooled(size, alignment, typeIdx, useDedicated: true);
-            if (pooled.IsEmpty) throw;
-            return pooled;
+            pooled = TryAllocatePooled(size, alignment, typeIdx, anyFit: true);
+            if (!pooled.IsEmpty) return pooled;
+            LogOutOfMemory(size, typeIdx);
+            throw;
         }
         _blocks.Add(newBlock);
         ulong newOff = newBlock.TryAllocate(size, alignment);
@@ -259,16 +268,17 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
             typeIdx, newBlock.BlockId);
     }
 
-    /// <summary>Serves the request from the block of the type whose free span fits it most tightly, or returns an empty allocation.</summary>
-    private VulkanAllocation TryAllocatePooled(ulong size, ulong alignment, uint typeIdx, bool useDedicated)
+    /// <summary>Serves the request from the block of the type whose free span fits it most tightly, or returns an empty allocation.
+    /// Without <paramref name="anyFit"/> it leaves out the dedicated blocks whose span is more than twice the request.</summary>
+    private VulkanAllocation TryAllocatePooled(ulong size, ulong alignment, uint typeIdx, bool anyFit)
     {
         VulkanMemoryBlock? best = null;
         ulong tightest = ulong.MaxValue;
         foreach (VulkanMemoryBlock b in _blocks)
         {
-            if (b.MemoryTypeIndex != typeIdx || (b.IsDedicated && !useDedicated)) continue;
+            if (b.MemoryTypeIndex != typeIdx) continue;
             ulong span = b.TightestSpan(size, alignment);
-            if (span >= tightest) continue;
+            if (span >= tightest || (b.IsDedicated && !anyFit && span / 2 > size)) continue;
             best = b;
             tightest = span;
         }
@@ -278,17 +288,7 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
             best.MappedPointer == 0 ? 0 : best.MappedPointer + (nint)off, typeIdx, best.BlockId);
     }
 
-    private VulkanAllocation AllocateDedicated(ulong size, uint typeIdx, VkMemoryPropertyFlags required)
-    {
-        VulkanMemoryBlock block = AllocateBlock(size, typeIdx, required, dedicated: true);
-        _blocks.Add(block);
-        ulong off = block.TryAllocate(size, 64);
-        return new VulkanAllocation(block.DeviceMemory, off, size,
-            block.MappedPointer == 0 ? 0 : block.MappedPointer + (nint)off,
-            typeIdx, block.BlockId);
-    }
-
-    private VulkanMemoryBlock AllocateBlock(ulong size, uint typeIdx, VkMemoryPropertyFlags required, bool dedicated)
+    private VulkanMemoryBlock AllocateBlock(ulong size, uint typeIdx, bool dedicated)
     {
         VkMemoryAllocateInfo ai = new()
         {
@@ -309,11 +309,6 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
         }
         allocSw.Stop();
         _vkAllocateMemoryTotalMs += allocSw.Elapsed.TotalMilliseconds;
-        if (r == VkResult.ErrorOutOfDeviceMemory && OnOutOfMemoryDiagnostic is not null)
-        {
-            try { Logs.Warning($"Vulkan OOM diagnostics (allocating {size} bytes, typeIdx={typeIdx}):\n{OnOutOfMemoryDiagnostic()}"); }
-            catch (Exception ex) { Logs.Warning($"Vulkan OOM diagnostics callback itself failed: {ex.Message}"); }
-        }
         r.ThrowOnError($"vkAllocateMemory(size={size}, typeIdx={typeIdx})");
 
         nint mapped = 0;
@@ -325,6 +320,20 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
         }
 
         return new VulkanMemoryBlock(_device, mem, size, typeIdx, mt.heapIndex, mt.propertyFlags, mapped, _nextBlockId++, dedicated);
+    }
+
+    // The biggest blocks with the most free memory come first: they show whether buffers that live on hold memory no request can use.
+    private void LogOutOfMemory(ulong size, uint typeIdx)
+    {
+        if (OnOutOfMemoryDiagnostic is null) return;
+        try
+        {
+            IEnumerable<string> stuck = _blocks.Where(b => b.MemoryTypeIndex == typeIdx).OrderByDescending(b => b.FreeBytes).Take(8)
+                .Select(b => $"{b.FreeBytes >> 20} of {b.Size >> 20} MB free beside {b.LiveAllocations}");
+            Logs.Warning($"Vulkan OOM diagnostics (allocating {size} bytes, typeIdx={typeIdx}):\n{OnOutOfMemoryDiagnostic()}\n"
+                + $"  blocks with the most free memory: {string.Join("; ", stuck)}");
+        }
+        catch (Exception ex) { Logs.Warning($"Vulkan OOM diagnostics callback itself failed: {ex.Message}"); }
     }
 
     /// <summary>Returns a sub-allocated region to its owning block's free-list. The block itself (dedicated or slab) is kept alive even when it empties — see the pooling note on the class doc comment — and is only actually destroyed by <see cref="ReleaseEmptySlabs"/> under memory pressure.</summary>
@@ -364,9 +373,7 @@ public sealed class VulkanMemoryAllocator(nint device, in VkPhysicalDeviceMemory
         foreach (VulkanMemoryBlock b in _blocks)
         {
             if (b.HeapIndex != heapIndex) continue;
-            ulong free = 0;
-            foreach ((ulong _, ulong sz) in b.FreeList) free += sz;
-            used += b.Size - free;
+            used += b.Size - b.FreeBytes;
         }
         return used;
     }

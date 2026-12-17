@@ -4,29 +4,31 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Parity;
 
-/// <summary>Where the Vulkan memory pool puts small buffers that live on.</summary>
+/// <summary>Where the Vulkan memory pool puts buffers that live on.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class VulkanMemoryPoolTests
 {
-    private const int SmallBuffers = 24;
     private const long Megabyte = 1024 * 1024, LargeBytes = 256 * Megabyte;
 
-    /// <summary>Small results made after a large one was freed, and kept, must not hold the large one's block: a trim gives it back to the driver.</summary>
-    [VulkanFact]
-    public void SmallBuffersThatLiveOnDoNotHoldALargeFreedBlock()
+    /// <summary>Smaller results made after a large one was freed, and kept, must not hold the large one's block: a trim gives it back to the
+    /// driver. Buffers of 16 MB and more get blocks of their own.</summary>
+    [VulkanTheory]
+    [InlineData(24, 1)]
+    [InlineData(3, 32)]
+    public void BuffersThatLiveOnDoNotHoldALargeFreedBlock(int count, int megabytes)
     {
         using VulkanBackend backend = new();
-        using Tensor small = Filled(Megabyte);
+        using Tensor small = Filled(megabytes * Megabyte);
         List<Tensor> kept = [];
         try
         {
             using (Tensor large = Filled(LargeBytes)) Scaled(backend, large).Dispose();
             backend.Sync();
-            for (int i = 0; i < SmallBuffers; i++) kept.Add(Scaled(backend, small));
+            for (int i = 0; i < count; i++) kept.Add(Scaled(backend, small));
             backend.TrimMemoryPool();
 
             (long used, long reserved, _, _) = backend.MemoryStats;
-            Assert.True(used >= SmallBuffers * Megabyte, $"The kept results are not on the device: {used / Megabyte} MB used.");
+            Assert.True(used >= count * megabytes * Megabyte, $"The kept results are not on the device: {used / Megabyte} MB used.");
             Assert.True(reserved < LargeBytes, $"{reserved / Megabyte} MB still reserved for {used / Megabyte} MB in use.");
         }
         finally
