@@ -1,6 +1,6 @@
 // HartsyInference dtype cast kernels - F8_E4M3 <-> F16
 // Bidirectional conversion between FP8 E4M3FN and FP16
-// F8 E4M3FN: sign(1) + exp(4) + mant(3), bias=7, max=448, no NaN/Inf
+// F8 E4M3FN: sign(1) + exp(4) + mant(3), bias=7, max=448, no Inf, 0x7F/0xFF = NaN (torch.float8_e4m3fn)
 // Launched with 1D grid: gridDim.x = ceil(count / 256)
 
 .version 7.0
@@ -64,8 +64,13 @@
     setp.eq.u32 %p3, %r6, 0;
     @%p3 bra subnormal_f8_to_f16;
 
+    // NaN (exp==15 && mant==7, codes 0x7F/0xFF): F16 quiet NaN with the sign kept
+    and.b32 %r10, %r4, 0x7F;
+    setp.eq.u32 %p2, %r10, 0x7F;
+    @%p2 bra nan_f8_to_f16;
+
     // Normal case: f16_exp = e4m3_exp + 8, f16_mant = e4m3_mant << 7
-    add.u32 %r6, %r6, 8;            // rebias: e4m3 bias=7, f16 bias=15, diff=8
+    add.u32 %r6, %r6, 8;           // rebias: e4m3 bias=7, f16 bias=15, diff=8
     shl.b32 %r7, %r7, 7;            // 3-bit mant -> 10-bit mant position
     shl.b32 %r5, %r5, 15;           // sign -> bit 15
     shl.b32 %r6, %r6, 10;           // exp -> bits 14:10
@@ -112,6 +117,11 @@ subnormal_f8_to_f16:
 zero_f8_to_f16:
     // Zero: preserve sign
     shl.b32 %r9, %r5, 15;
+    bra store_f8_to_f16;
+
+nan_f8_to_f16:
+    shl.b32 %r9, %r5, 15;
+    or.b32 %r9, %r9, 0x7E00;
     bra store_f8_to_f16;
 
 store_f8_to_f16:

@@ -8297,6 +8297,40 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
+    /// <summary>Test-only: runs the resident block-scaled unpack (<see cref="BlockScaleFormat.Nvfp4"/> or <see cref="BlockScaleFormat.Mxfp8"/>)
+    /// on host bytes and returns the F16 output bits, <c>[rows, cols]</c>. <paramref name="weight"/> is the packed e2m1 bytes
+    /// (<c>rows·cols/2</c>) or the e4m3 codes (<c>rows·cols</c>); <paramref name="blockScale"/> the swizzled scale bytes, stride
+    /// <paramref name="paddedCols"/>. Both scalars are 1.</summary>
+    internal unsafe ushort[] DequantBlockScaledToF16BitsForTest(BlockScaleFormat format, byte[] weight, byte[] blockScale, int rows, int cols,
+        int paddedCols)
+    {
+        EnsureKernels();
+        ulong pWeight = 0, pScale = 0, pOut = 0;
+        long count = (long)rows * cols;
+        try
+        {
+            pWeight = CudaMemory.AllocatePersistent((nuint)weight.Length);
+            pScale = CudaMemory.AllocatePersistent((nuint)blockScale.Length);
+            pOut = CudaMemory.AllocatePersistent((nuint)(count * DType.F16.SizeInBytes));
+            fixed (byte* w = weight) CudaMemory.CopyHostToDevice(pWeight, w, (nuint)weight.Length);
+            fixed (byte* s = blockScale) CudaMemory.CopyHostToDevice(pScale, s, (nuint)blockScale.Length);
+            if (format == BlockScaleFormat.Mxfp8)
+                _kernels!.LaunchMxfp8Dequant(pOut, pWeight, pScale, rows, cols, paddedCols, 1f, _stream.Handle, outBf16: false);
+            else
+                _kernels!.LaunchNvfp4Dequant(pOut, pWeight, pScale, rows, cols / 2, paddedCols, 1f, 1f, _stream.Handle, outBf16: false);
+            _stream.Synchronize();
+            ushort[] bits = new ushort[count];
+            fixed (ushort* dst = bits) CudaMemory.CopyDeviceToHost(dst, pOut, (nuint)(count * DType.F16.SizeInBytes));
+            return bits;
+        }
+        finally
+        {
+            if (pWeight != 0) CudaMemory.Free(pWeight);
+            if (pScale != 0) CudaMemory.Free(pScale);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
+    }
+
     /// <summary>Dispatches the GGUF dequant kernel for <paramref name="srcDtype"/>; the kernel set knows which types it has.</summary>
     private void LaunchGgufDequantToF16(ulong output, ulong input, DType srcDtype, int count)
         => _kernels!.LaunchGgufDequantToF16(srcDtype, output, input, count, _stream.Handle);

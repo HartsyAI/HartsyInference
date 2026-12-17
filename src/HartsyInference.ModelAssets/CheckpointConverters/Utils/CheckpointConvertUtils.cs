@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text;
+using HartsyInference.Core.Backends.Latent;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Numerics;
@@ -1504,26 +1505,14 @@ public static unsafe class CheckpointConvertUtils
     /// <summary>The power of two <see cref="DequantNvfp4ToFp8"/> divides out of every value: 6 · 448 / 8 = 336 fits e4m3.</summary>
     private const float Fp8FoldPrescale = 8f;
 
-    /// <summary>256-entry FP8-E4M3FN decode table (built once). Index = raw byte. E4M3FN: bias 7, no infinities, exp=15/man=7 is NaN, max ±448. Shared with <see cref="HartsyInference.ModelAssets.Nvfp4.Nvfp4Codec"/>.</summary>
+    /// <summary>256-entry FP8-E4M3FN decode table (built once). Index = raw byte. E4M3FN: bias 7, no infinities, exp=15/man=7 is NaN, max ±448, from <see cref="LatentCodec.DecodeE4M3"/>. Shared with <see cref="HartsyInference.ModelAssets.Nvfp4.Nvfp4Codec"/>.</summary>
     internal static readonly float[] E4M3Table = BuildE4M3Table();
 
     private static float[] BuildE4M3Table()
     {
         float[] table = new float[256];
         for (int b = 0; b < 256; b++)
-        {
-            int sign = (b >> 7) & 1;
-            int exp = (b >> 3) & 0xF;
-            int man = b & 7;
-            float value;
-            if (exp == 15 && man == 7)
-                value = float.NaN;
-            else if (exp == 0)
-                value = man / 8f * MathF.Pow(2f, -6f);          // subnormal
-            else
-                value = MathF.Pow(2f, exp - 7) * (1f + man / 8f); // normal
-            table[b] = sign == 1 ? -value : value;
-        }
+            table[b] = LatentCodec.DecodeE4M3((byte)b);
         return table;
     }
 
