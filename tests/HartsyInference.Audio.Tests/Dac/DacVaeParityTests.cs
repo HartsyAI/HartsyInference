@@ -1,5 +1,7 @@
 using HartsyInference.Audio.Models.Codecs.Dac;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Cuda;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -20,14 +22,39 @@ public sealed class DacVaeParityTests(ITestOutputHelper output)
     // Measured 2026-12-16 on the CPU backend against the dumps (torch 2.6, float32, CPU); relative L2 error per stage.
     private const float EncoderBound = 2.5e-6f;   // measured 1.9e-6 (CPU, F32, Semantic-DACVAE-Japanese-32dim, a 4.0 s and a 3.9 s ja clip, 2026-12-16)
     private const float DecoderBound = 2.2e-6f;   // measured 1.65e-6
+    // CUDA bounds: provisional until the first CUDA hold measures them (set loose so the first run reports numbers).
+    private const float CudaEncoderBound = 1e-2f;
+    private const float CudaDecoderBound = 1e-2f;
 
     [RealWeightsFact("HARTSY_DACVAE_WEIGHTS", "HARTSY_DACVAE_REF")]
-    public void WholeFrames_MatchUpstream_OnCpu() => Run("HARTSY_DACVAE_REF");
+    public void WholeFrames_MatchUpstream_OnCpu()
+    {
+        using CpuBackend backend = new();
+        Run("HARTSY_DACVAE_REF", backend, "CPU", EncoderBound, DecoderBound);
+    }
+
+    [CudaRealWeightsFact("HARTSY_DACVAE_WEIGHTS", "HARTSY_DACVAE_REF")]
+    public void WholeFrames_MatchUpstream_OnCuda()
+    {
+        using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        Run("HARTSY_DACVAE_REF", backend, "CUDA", CudaEncoderBound, CudaDecoderBound);
+    }
 
     [RealWeightsFact("HARTSY_DACVAE_WEIGHTS", "HARTSY_DACVAE_REF_PAD")]
-    public void ReflectPaddedTail_MatchesUpstream_OnCpu() => Run("HARTSY_DACVAE_REF_PAD");
+    public void ReflectPaddedTail_MatchesUpstream_OnCpu()
+    {
+        using CpuBackend backend = new();
+        Run("HARTSY_DACVAE_REF_PAD", backend, "CPU", EncoderBound, DecoderBound);
+    }
 
-    private void Run(string referenceVariable)
+    [CudaRealWeightsFact("HARTSY_DACVAE_WEIGHTS", "HARTSY_DACVAE_REF_PAD")]
+    public void ReflectPaddedTail_MatchesUpstream_OnCuda()
+    {
+        using CudaBackend backend = new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
+        Run("HARTSY_DACVAE_REF_PAD", backend, "CUDA", CudaEncoderBound, CudaDecoderBound);
+    }
+
+    private void Run(string referenceVariable, IBackend backend, string device, float encoderBound, float decoderBound)
     {
         using PytorchPickleLoader pickle = new();
         pickle.Load(Environment.GetEnvironmentVariable("HARTSY_DACVAE_WEIGHTS")!);
@@ -43,20 +70,23 @@ public sealed class DacVaeParityTests(ITestOutputHelper output)
         float[] decoded = Floats(expected["decoded"]);
         Assert.Equal(48_000, (int)expected["sample_rate"].AsReadOnlySpan<int>()[0]);
 
-        using CpuBackend backend = new();
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
         float[] latent = codec.Encode(backend, input, out int frames);
+        double encodeSeconds = clock.Elapsed.TotalSeconds;
         Assert.Equal(codec.PaddedLength(input.Length) / 1920, frames);
         Assert.Equal(32 * frames, latent.Length);
         float encoderError = RelativeError(latent, latentMean);
-        output.WriteLine($"encode: {input.Length} samples -> {frames} frames, relative error {encoderError:E3}, max abs {MaxAbsError(latent, latentMean):E3}");
-        Assert.True(encoderError <= EncoderBound, $"encoder relative error {encoderError:E3} exceeds {EncoderBound:E1}");
+        output.WriteLine($"{device} encode: {input.Length} samples -> {frames} frames, relative error {encoderError:E3}, max abs {MaxAbsError(latent, latentMean):E3}, {encodeSeconds:F2} s incl. first-use setup");
+        Assert.True(encoderError <= encoderBound, $"encoder relative error {encoderError:E3} exceeds {encoderBound:E1}");
 
         // The decode starts from the reference's own latent, not ours.
+        clock.Restart();
         float[] audio = codec.Decode(backend, latentMean, frames);
+        double decodeSeconds = clock.Elapsed.TotalSeconds;
         Assert.Equal(decoded.Length, audio.Length);
         float decoderError = RelativeError(audio, decoded);
-        output.WriteLine($"decode: {audio.Length} samples, relative error {decoderError:E3}, max abs {MaxAbsError(audio, decoded):E3}");
-        Assert.True(decoderError <= DecoderBound, $"decoder relative error {decoderError:E3} exceeds {DecoderBound:E1}");
+        output.WriteLine($"{device} decode: {audio.Length} samples, relative error {decoderError:E3}, max abs {MaxAbsError(audio, decoded):E3}, {decodeSeconds:F2} s");
+        Assert.True(decoderError <= decoderBound, $"decoder relative error {decoderError:E3} exceeds {decoderBound:E1}");
     }
 
     private static float[] Floats(Tensor t) => t.AsReadOnlySpan<float>().ToArray();
