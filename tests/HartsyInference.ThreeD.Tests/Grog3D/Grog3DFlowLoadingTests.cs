@@ -114,6 +114,20 @@ public sealed class Grog3DFlowLoadingTests
         Assert.True(double.IsPositiveInfinity(Trellis2FlowWeights.RopePhasesDifference(Tiny, wrong)));
     }
 
+    [RealWeightsFact("GROG3D_TEX_FLOW")]
+    [Trait("Category", "Integration")]
+    public void TheReleaseTextureFlow_LoadsWithEveryTensorChecked_AsAFlowWith64InputChannels()
+    {
+        string path = Environment.GetEnvironmentVariable("GROG3D_TEX_FLOW")!;
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        using Trellis2FlowWeights weights = Trellis2FlowWeights.LoadPickle(path, Grog3DRelease.TextureFlow, DType.F16);
+        using Trellis2TextureFlow flow = new(weights);
+        _output.WriteLine($"tex_flow: {weights.Tensors.Count} tensors checked, {clock.Elapsed.TotalSeconds:F0} s; {flow.ConcatChannels} concatenated channels, {flow.LatentChannels} sampled");
+        Assert.Equal(32, flow.ConcatChannels);
+        Assert.Equal(32, flow.LatentChannels);
+        Assert.Equal(706, weights.Tensors.Count);
+    }
+
     [RealWeightsFact("GROG3D_SS_FLOW", "GROG3D_GEO_FLOW")]
     [Trait("Category", "Integration")]
     public void TheReleaseFlows_LoadWithEveryTensorChecked_AndTheStoredRopePhasesAreTheRebuiltOnes()
