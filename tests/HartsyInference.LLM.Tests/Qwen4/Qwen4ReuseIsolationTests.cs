@@ -161,27 +161,32 @@ public sealed class Qwen4ReuseIsolationTests
 
     /// <summary>B shares with A more than A's first mark (an edited first message, or a client that re-sends the opening turn with a
     /// different ending): the state goes back to that mark and keeps it. B then equals a fresh model that ran the same passes (the mark's
-    /// prefix, then the rest), so nothing past the mark (A's later rows, recurrent state, n-gram history, indexer keys) reaches B.</summary>
+    /// prefix, then the rest), so nothing past the mark (A's later rows, recurrent state, n-gram history, indexer keys) reaches B. The host
+    /// selection route cannot go back once its indexer is live (<see cref="Qwen4Model.CanRollBack"/>): with budget 4 it starts over.</summary>
     [Theory]
-    [InlineData(4096, false)]
-    [InlineData(4, false)]
-    [InlineData(4, true)]
-    public void Cpu_AConversationGoingBackToAMarkOfAnother_EqualsAFreshModelOverTheSamePasses(int budget, bool hostSelection)
+    // selection budget, host selection, A's first message, shared tokens past A's first mark, B's tokens after the shared prefix
+    [InlineData(4096, false, 60, 4, 40)]
+    [InlineData(4, false, 60, 4, 40)]
+    [InlineData(4096, true, 60, 4, 40)]    // the host route going back to a mark (indexer not live)
+    [InlineData(4, true, 60, 4, 40)]       // the host route with its indexer live: no rollback, a new state
+    [InlineData(4, false, 260, 6, 300)]    // a 250-token shared prefix of a 260-token first message; B longer than A
+    [InlineData(4096, false, 260, 6, 300)]
+    public void Cpu_AConversationGoingBackToAMarkOfAnother_EqualsAFreshModelOverTheSamePasses(int budget, bool hostSelection, int aFirst,
+        int pastMark, int bRest)
     {
         using IBackend cpu = new CpuBackend();
         using Qwen4SsmModel reused = Open(cpu, budget, reserve: 0, hostSelection);
         using Qwen4SsmModel fresh = Open(cpu, budget, reserve: 0, hostSelection);
-        Random random = new(13 + budget);
-        int[] a = RandomIds(random, 60, reused.VocabSize);
+        Random random = new(13 + budget + aFirst);
+        int[] a = RandomIds(random, aFirst, reused.VocabSize);
         RunConversationA(reused, cpu, a, random, regenerate: false, endInToolRound: true);
         int markLength = a.Length - Qwen4SsmModel.MarkLead;
         Assert.Contains(markLength, reused.MarkLengths);
 
-        int[] b = [.. a[..(markLength + 4)], .. RandomIds(random, 40, reused.VocabSize)];
+        int[] b = [.. a[..(markLength + pastMark)], .. RandomIds(random, bRest, reused.VocabSize)];
         int[] forced = RandomIds(random, 12, reused.VocabSize);
         List<float[]> got = Request(reused, cpu, b, out int kept, forced);
-        // On the host selection route the indexer may have gone live after the mark; the state then starts over, which is isolated too.
-        if (!hostSelection || kept > 0) Assert.Equal(markLength, kept);
+        Assert.Equal(hostSelection && budget < aFirst ? 0 : markLength, kept);
 
         // The control runs the mark's prefix as its own request first, so its passes are the reused model's.
         if (kept > 0) Request(fresh, cpu, b[..kept], out _);
