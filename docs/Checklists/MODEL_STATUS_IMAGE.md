@@ -273,15 +273,14 @@ consumer card here can hold; whether the 8B/32B variants ship their own distills
   and fed the encoder's padding rows to the DiT. diffusers (fal/AuraFlow-v0.3 tokenizer, `prompt_embeds * mask`)
   and ComfyUI (`aura_t5.py`: end 2, pad 1, `zero_out_masked`) end with 2, pad with 1 and zero the padding rows;
   the engine now does the same. Conditioning compared with diffusers' `encode_prompt` on the CPU (prompt,
-  negative, empty: max diff ≤2.5e-5, zero rows equal). The full DiT was not compared; a tiny-config step
-  matches diffusers to 7.7e-7 once two pre-existing block differences are put into the reference (next item).
-- [ ] **AuraFlow DiT block norms differ from diffusers — found 2026-12-16, PRE-EXISTING.** `AuraFlowJointBlock` and
-  `AuraFlowSingleBlock` use LayerNorm eps 1e-6 for the AdaLN norms where diffusers' `FP32LayerNorm` uses 1e-5, and
-  RMSNorm for the QK-norm where AuraFlow's is a non-affine LayerNorm (noted at `AuraFlowJointBlock.cs:79-87`). On a
-  tiny random-weight model (`tools/parity/auraflow_tiny_denoiser_reference.py`) one step differs from diffusers
-  by 1.6e-2 (output up to 0.83); with both differences put into the reference (`--engine-norms`) it matches to
-  7.7e-7, so these two are the whole difference there. Not compared at full size; fix both, then compare a
-  full-depth step against diffusers.
+  negative, empty: max diff ≤2.5e-5, zero rows equal).
+- [x] **AuraFlow DiT block norms — FIXED 2026-12-16.** `AuraFlowJointBlock` and `AuraFlowSingleBlock` used LayerNorm
+  eps 1e-6 for the AdaLN norms where diffusers' `FP32LayerNorm` uses 1e-5, and RMSNorm for the QK-norm where
+  AuraFlow's is a non-affine LayerNorm; a tiny random model's step differed from diffusers by 1.6e-2 of 0.83. Both
+  now follow diffusers (no other model uses these blocks). The tiny step matches diffusers to 9e-7
+  (`AuraFlowTinyStepParityTests`), and the real v0.3 checkpoint, one CPU step at 256², matches diffusers block by
+  block (`tools/parity/auraflow_layerwise_reference.py`, each block fed the engine's input): every one of the 4 joint
+  and 32 single blocks, norm_out and proj_out within 1.5e-6 relative RMS.
 - [x] **Chroma-Radiance UnpatchifyTokens shape failure fixed in alpha.351 (2026-10-11), CPU-tested only.**
   `chroma-radiance-x0.safetensors` (2026-09-19, 512² and 1024²) and prod Swarm's
   `chroma1-radiance-1_0-chroma-radiance-base-bf16.safetensors` (2026-10-11, alpha.348/349, 1024²) both failed

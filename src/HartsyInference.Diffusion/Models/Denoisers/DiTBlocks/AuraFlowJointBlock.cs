@@ -27,7 +27,9 @@ public sealed unsafe class AuraFlowJointBlock
     private Tensor? _addVWeight;
     private Tensor? _toAddOutWeight;
 
-    // FP32 QK-norm — always present in AuraFlow.
+    // FP32 QK-norm — always present in AuraFlow: a non-affine LayerNorm, run as a per-head LayerNorm with unit weight and
+    // this zero bias (shared by the four norms).
+    private Tensor? _normBias;
     private readonly QkNorm _normQ;
     private readonly QkNorm _normK;
     private readonly QkNorm _normAddedQ;
@@ -37,6 +39,10 @@ public sealed unsafe class AuraFlowJointBlock
     private readonly SwiGluFfn _txtFfn;
 
     private JointAttention? _attention;
+
+    /// <summary>The eps of AuraFlow's non-affine AdaLN LayerNorms (<c>FP32LayerNorm</c>, diffusers' default 1e-5), not the
+    /// 1e-6 most DiT blocks use.</summary>
+    internal const float AdaLnNormEps = 1e-5f;
 
     /// <summary>Creates an AuraFlow joint block. <paramref name="headDim"/> is explicit (256 for v0.3); <c>numHeads * headDim</c> must equal <paramref name="hiddenSize"/>.</summary>
     public AuraFlowJointBlock(int hiddenSize, int numHeads, int headDim, int mlpDim, float qkNormEps = 1e-5f)
@@ -76,19 +82,16 @@ public sealed unsafe class AuraFlowJointBlock
         _addVWeight = weights[$"{prefix}.attn.add_v_proj.weight"];
         _toAddOutWeight = weights[$"{prefix}.attn.to_add_out.weight"];
 
-        // AuraFlow uses `qk_norm="fp32_layer_norm"` with `elementwise_affine=False, bias=False` — i.e.,
-        // **no learnable weights** (auraflow_transformer_2d.py lines 161, 226, plus diffusers Attention.__init__).
-        // The checkpoint therefore does not ship `attn.norm_q.weight` etc. We synthesize a unit-scale weight
-        // (all 1s) so our `QkNorm` (which is RMSNorm-style with a mandatory learnable scale) becomes
-        // mathematically `(x / RMS(x)) * 1`. **Caveat:** AuraFlow's QK-norm is *LayerNorm* not *RMSNorm* —
-        // it subtracts the mean as well. With this shim we apply RMSNorm instead, which differs by
-        // `(x - mean) / std` vs `x / rms`. For zero-mean Q/K this matches; for non-zero-mean it'll be a
-        // small but compounding drift across all 4 joint blocks. Fixing this requires a no-affine
-        // LayerNorm-style QK-norm — see tracking note in PHASE_4_MODEL_BREADTH.md `### AuraFlow`.
+        // AuraFlow uses `qk_norm="fp32_layer_norm"` with `elementwise_affine=False, bias=False` (auraflow_transformer_2d.py
+        // lines 161, 226, plus diffusers Attention.__init__): a LayerNorm with no learnable weights, so the checkpoint ships
+        // no `attn.norm_q.weight`. It runs as the per-head LayerNorm with a unit weight and a zero bias; an RMSNorm here
+        // skips the mean.
         _normQ.LoadWeights(GetOrFakeOnes(weights, $"{prefix}.attn.norm_q.weight", _headDim));
         _normK.LoadWeights(GetOrFakeOnes(weights, $"{prefix}.attn.norm_k.weight", _headDim));
         _normAddedQ.LoadWeights(GetOrFakeOnes(weights, $"{prefix}.attn.norm_added_q.weight", _headDim));
         _normAddedK.LoadWeights(GetOrFakeOnes(weights, $"{prefix}.attn.norm_added_k.weight", _headDim));
+        _normBias = new Tensor(new TensorShape(_headDim), DType.F32);
+        _normBias.AsSpan<float>().Clear();
 
         // AuraFlowFeedForward: linear_1 = gate (SiLU path), linear_2 = linear path, out_projection = output.
         // Maps onto SwiGluFfn's (w1=gate, w3=linear, w2=output) with all biases null.
@@ -101,7 +104,7 @@ public sealed unsafe class AuraFlowJointBlock
             weights[$"{prefix}.ff_context.linear_2.weight"], null,
             weights[$"{prefix}.ff_context.out_projection.weight"], null);
 
-        // QK-RMS-normed, so the joint call may narrow to F16 (the cuDNN fused config at D=256).
+        // QK-normed, so the joint call may narrow to F16 (the cuDNN fused config at D=256).
         _attention = new JointAttention(
             new JointAttentionConfig
             {
@@ -115,12 +118,13 @@ public sealed unsafe class AuraFlowJointBlock
     private AttentionLayer Stream(Tensor q, Tensor k, Tensor v, Tensor output, QkNorm normQ, QkNorm normK) => new(
         new AttentionLayerConfig
         {
-            Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, QkNorm = AttentionQkNorm.PerHead, ComputeDType = DType.F32,
+            Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, QkNorm = AttentionQkNorm.PerHeadLayerNorm,
+            ComputeDType = DType.F32,
         },
         new AttentionLayerWeights
         {
             Query = q, Key = k, Value = v, Output = output, QueryNorm = normQ.Weight, KeyNorm = normK.Weight,
-            QueryNormEps = normQ.Eps, KeyNormEps = normK.Eps,
+            QueryNormEps = normQ.Eps, KeyNormEps = normK.Eps, QueryNormBias = _normBias, KeyNormBias = _normBias,
         });
 
     /// <summary>Forward pass through the dual-stream block. Returns <c>(image, text)</c> matching SD3 C# convention; diffusers reference returns <c>(text, image)</c> from <c>AuraFlowJointTransformerBlock.forward</c>.</summary>
@@ -137,9 +141,9 @@ public sealed unsafe class AuraFlowJointBlock
         Tensor[] imgMod = _imgModulation.Forward(backend, temb);
         Tensor[] txtMod = _txtModulation.Forward(backend, temb);
 
-        // ── 2. LayerNorm (no affine, eps 1e-6) + modulate x*(1+scale)+shift on both streams ──
-        Tensor imgModulated = DiTUtils.NormModulate(backend, image, imgMod[0], imgMod[1], imgShape);
-        Tensor txtModulated = DiTUtils.NormModulate(backend, text, txtMod[0], txtMod[1], txtShape);
+        // ── 2. LayerNorm (no affine, FP32LayerNorm's eps 1e-5) + modulate x*(1+scale)+shift on both streams ──
+        Tensor imgModulated = DiTUtils.NormModulate(backend, image, imgMod[0], imgMod[1], imgShape, AdaLnNormEps);
+        Tensor txtModulated = DiTUtils.NormModulate(backend, text, txtMod[0], txtMod[1], txtShape, AdaLnNormEps);
 
         // ── 3-9. Joint attention over [txt, img]: bias-free projections, FP32 per-head QK-norm, output projections ──
         Span<Tensor?> attended = [null, null];
@@ -155,7 +159,7 @@ public sealed unsafe class AuraFlowJointBlock
         backend.GatedResidualLastDim(imgPreNorm, image, imgAttnProj, imgMod[2]);
         imgAttnProj.Dispose();
 
-        Tensor imgMlpModulated = DiTUtils.NormModulate(backend, imgPreNorm, imgMod[3], imgMod[4], imgShape);
+        Tensor imgMlpModulated = DiTUtils.NormModulate(backend, imgPreNorm, imgMod[3], imgMod[4], imgShape, AdaLnNormEps);
         imgPreNorm.Dispose();
 
         Tensor imgFfOut = _imgFfn.Forward(backend, imgMlpModulated, batch, imgSeqLen);
@@ -170,7 +174,7 @@ public sealed unsafe class AuraFlowJointBlock
         backend.GatedResidualLastDim(txtPreNorm, text, txtAttnProj, txtMod[2]);
         txtAttnProj.Dispose();
 
-        Tensor txtMlpModulated = DiTUtils.NormModulate(backend, txtPreNorm, txtMod[3], txtMod[4], txtShape);
+        Tensor txtMlpModulated = DiTUtils.NormModulate(backend, txtPreNorm, txtMod[3], txtMod[4], txtShape, AdaLnNormEps);
         txtPreNorm.Dispose();
 
         Tensor txtFfOut = _txtFfn.Forward(backend, txtMlpModulated, batch, txtSeqLen);
@@ -223,6 +227,7 @@ public sealed unsafe class AuraFlowJointBlock
         foreach (Tensor t in _normK.EnumerateWeights()) yield return t;
         foreach (Tensor t in _normAddedQ.EnumerateWeights()) yield return t;
         foreach (Tensor t in _normAddedK.EnumerateWeights()) yield return t;
+        if (_normBias is not null) yield return _normBias;
 
         foreach (Tensor t in _imgFfn.EnumerateWeights()) yield return t;
         foreach (Tensor t in _txtFfn.EnumerateWeights()) yield return t;

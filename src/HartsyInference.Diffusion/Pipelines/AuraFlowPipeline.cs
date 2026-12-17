@@ -232,6 +232,8 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         TensorShape latentShape = new TensorShape(1, _config.InChannels, latentH, latentW);
         (Tensor latent, Tensor? sourceLatent) =
             BuildInitialLatent(request, scheduler, latentShape, seed, startStep, keepSourceLatent: isMaskedInpaint);
+        // The starting noise, so a reference run (diffusers' `latents=`) can start from the same one.
+        AuraFlowDebugDump.Dump("initial_latent", latent);
         Tensor? latentMask = null;
         if (isMaskedInpaint)
         {
