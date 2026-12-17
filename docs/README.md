@@ -24,6 +24,7 @@ git preserves removed history.
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |
+| Qwen-VL image resize: PIL bicubic as the Hugging Face processor, measured on the Qwen3.5 tower, per caller | [Research/QWEN_VL_IMAGE_RESAMPLE.md](Research/QWEN_VL_IMAGE_RESAMPLE.md) |
 | Packed INT8 Qwen3-VL decode with a LoRA adjunct: a false alarm (each side decoded its own argmax), closed | [Research/QWEN3VL_INT8_LORA_DECODE.md](Research/QWEN3VL_INT8_LORA_DECODE.md) |
 | Hunyuan3D-2.1 shape model: source spike, MoE and reuse map, licence | [Research/HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md](Research/HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md) |
 | Hunyuan3D shape models: pins, licence terms, upstream-to-C# stage map, findings | [Research/HUNYUAN3D_ARCHITECTURE.md](Research/HUNYUAN3D_ARCHITECTURE.md) |
