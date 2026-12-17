@@ -677,6 +677,7 @@ public static class GenerationDispatch
             Language = parameters.Get("language") is { Length: > 0 } language ? language : "en",
             Translate = parameters.GetBool("translate", false),
             WordTimestamps = parameters.GetBool("timestamps", false),
+            AlignText = await KnownTextAsync(parameters.Get("align-text"), cancel).ConfigureAwait(false),
         };
         TranscriptResult result = await engine.Transcribe.RunAsync(spec, request, cancel).ConfigureAwait(false);
 
@@ -712,6 +713,22 @@ public static class GenerationDispatch
               .Append(w.End.ToString("F3", CultureInfo.InvariantCulture)).Append("s]  ").Append(word).Append('\n');
         }
         return sb.ToString().TrimEnd('\n');
+    }
+
+    /// <summary>The text of <c>--align-text</c>: the value itself, or the contents of the file when it starts with <c>@</c>; null when not given.</summary>
+    private static async Task<string?> KnownTextAsync(string? value, CancellationToken cancel)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        if (!value.StartsWith('@'))
+        {
+            return value;
+        }
+        string path = value[1..];
+        return File.Exists(path) ? await File.ReadAllTextAsync(path, cancel).ConfigureAwait(false)
+            : throw new FileNotFoundException($"The --align-text file was not found: {path}");
     }
 
     /// <summary>Embed / detect / segment through <see cref="IVisionService"/>; the CLI's "prompt" is the image path.</summary>

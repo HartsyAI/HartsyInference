@@ -44,6 +44,7 @@ public sealed class CohereAsrPipeline : IAudioPipeline
         [
             new("tokenizer.json", Sha256: "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
             new("processor_config.json", Sha256: "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"),
+            new("alignment_tokenizer/tokenizer.json", Sha256: "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"),
             new("config.json", Sha256: configDigest),
             new("model.safetensors", Sha256: weightsDigest),
         ];
@@ -71,6 +72,15 @@ public sealed class CohereAsrPipeline : IAudioPipeline
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         return _model.Transcribe(backend, audio, language, verbatim, cancel);
+    }
+
+    /// <summary>Transcribes mono 16 kHz audio of any length and times every word (see <see cref="CohereAsrModel.TranscribeWithWords"/>).</summary>
+    /// <param name="text">Words to time instead of a transcript; the clip must fit one window.</param>
+    public CohereAsrTranscript TranscribeWithWords(IBackend backend, float[] audio, string? language = null, bool verbatim = true, string? text = null,
+        CancellationToken cancel = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        return _model.TranscribeWithWords(backend, audio, language, verbatim, text, cancel: cancel);
     }
 
     /// <summary>Every tensor the backend should preload.</summary>
