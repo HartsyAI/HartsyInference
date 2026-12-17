@@ -173,7 +173,7 @@ public sealed class Clef2TinyReleaseTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => pipeline.Decide(backend, _reference.RootElement.GetProperty("cases")[0].GetProperty("request").GetRawText()));
     }
 
-    private static void AssertSame(JsonElement want, JsonElement got, string path)
+    internal static void AssertSame(JsonElement want, JsonElement got, string path)
     {
         Assert.True(want.ValueKind == got.ValueKind, $"{path}: {want.ValueKind} != {got.ValueKind}");
         switch (want.ValueKind)

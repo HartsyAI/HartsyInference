@@ -26,7 +26,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
     private const float DefaultFlowShift = 8f;
 
     private readonly IBackend _backend;
-    /// <summary>Backend the umT5 prompt encoder runs on — separable from <see cref="_backend"/> because the embeddings are host-materialized (SliceBatchElement/ZeroPaddedRows are host loops) before the denoiser consumes them. Wan always runs real CFG with a ~T5-XXL-class encoder, so moving it off the denoiser GPU is the single biggest consumer-tier VRAM win in the video stack.</summary>
+    /// <summary>Backend the umT5 prompt encoder runs on — separable from <see cref="_backend"/> because the embeddings are host-materialized (SliceBatchElement and EncoderPaddingRows.Zero are host loops) before the denoiser consumes them. Wan always runs real CFG with a ~T5-XXL-class encoder, so moving it off the denoiser GPU is the single biggest consumer-tier VRAM win in the video stack.</summary>
     private readonly IBackend _textBackend;
     /// <summary>Backend the VAE encode/decode runs on — separable from <see cref="_backend"/> for the same reason as <see cref="_textBackend"/>. Used directly for the TI2V first-frame encode below, which calls <see cref="IWanVaeEncoder.EncodeRgbFrame"/> instead of routing through <see cref="_pipeline"/>'s own <see cref="WanVideoPipeline.VaeBackend"/> — this field must stay in sync with that pipeline's VaeBackend (both are set from <c>context.VaeBackendOrDefault</c> in <c>WanVideoRecipe</c>).</summary>
     private readonly IBackend _vaeBackend;
@@ -76,7 +76,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         cancel.ThrowIfCancellationRequested();
         if (InContext) return GenerateInContext(request, settings, progress, cancel);
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
@@ -210,7 +210,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         }
 
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         int numFrames = settings.Frames;
         float cfgScale = settings.CfgScale;
@@ -308,5 +308,9 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         return (promptEmbeds, negativeEmbeds);
     }
 
-
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="WanVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 }

@@ -655,6 +655,7 @@ public static class GenerationDispatch
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
             WavFormat = ParseWavFormat(parameters.Get("wav-format")),
+            Loras = BuildLoraStack(parameters),
         };
     }
 
@@ -1119,17 +1120,11 @@ public static class GenerationDispatch
         return extra;
     }
 
-    /// <summary>The negative prompt of a video run: the caller's, else a general one. A Duo run reads no prompt, so it gets none unless the
-    /// caller typed one, which the recipe then refuses by name.</summary>
-    internal static string? VideoNegativePrompt(ParamState parameters)
-    {
-        if (parameters.Get("negative") is { Length: > 0 } negative)
-        {
-            return negative;
-        }
-        bool duo = parameters.GetStringOrNull("duo-run-folder") is not null || parameters.GetIntOrNull("duo-window-frames") is not null;
-        return duo ? null : "blurry, low quality, distorted, watermark";
-    }
+    /// <summary>The negative prompt of a video run: the caller's, or null when none was typed (an empty <c>-n ""</c> included), so
+    /// the recipe applies its family's upstream default. A Duo run reads no prompt, and a typed negative reaches its recipe, which
+    /// refuses it by name.</summary>
+    internal static string? VideoNegativePrompt(ParamState parameters) =>
+        parameters.Get("negative") is { Length: > 0 } negative ? negative : null;
 
     /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
     /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies

@@ -16,7 +16,7 @@ namespace HartsyInference.LLM.Decision.Nemotron;
 /// <c>Question.answer</c> of <c>transformers.decision</c>; both are pinned in <c>tests/python-reference/nemotron_decision_reference.py</c>.</summary>
 /// <remarks>Only the default layout, <c>state_sees_own_question</c>, is read: one sequence per question holding the state and that question.
 /// The packed layouts (<c>state_sees_no_questions</c>, <c>state_sees_all_questions</c>) need block attention masks and per-block positions, and are refused by name.
-/// A read longer than <c>original_max_position_embeddings</c> (16,384) tokens is refused as well, because past that position Ministral 3 scales each query
+/// A read longer than <c>original_max_position_embeddings</c> (16,384) tokens is refused as well (an <see cref="ArgumentException"/>, a 400: the input can never fit), because past that position Ministral 3 scales each query
 /// (<c>llama_4_scaling_beta</c>), which the shared attention does not apply.</remarks>
 public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
 {
@@ -113,7 +113,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             if (ids.Length > _config.MaxInputTokens)
                 throw new ArgumentException($"{q.Name}: {ids.Length} tokens exceed max_input_tokens={_config.MaxInputTokens}; input is not truncated");
             if (ids.Length > limit)
-                throw new NotSupportedException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the position where Ministral 3 starts scaling its queries (llama_4_scaling_beta), which this runtime does not apply yet.");
+                throw new ArgumentException($"{q.Name}: a read of {ids.Length} tokens is longer than {limit}, the most this model reads (past it Ministral 3 scales its queries, llama_4_scaling_beta, which this runtime does not apply); shorten the state or the question.");
             reads[i] = ids;
         }
         // A read is scored in one pass and keeps no K/V (NoKvCache). Say now, from the device's free memory, how long a read can be, and not after minutes of work.

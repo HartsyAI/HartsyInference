@@ -141,7 +141,9 @@ public sealed class StageResidency
     }
 
     /// <summary>Cleans up after a failed or cancelled run: device state is unknown, so every stage is freed and the count zeroed. Only a failed resident run that
-    /// ran out of VRAM indicts the resident decision; a sequential run failing says nothing about it. An unmanaged run is left alone.</summary>
+    /// ran out of VRAM indicts the resident decision; a sequential run failing says nothing about it. An unmanaged run is left alone.
+    /// <para>After an indicted resident run the next one holds one stage at a time, so a repeat can help even when the stage that failed was at its smallest plan:
+    /// <see cref="OutOfVramException.RetryCannotHelp"/> is cleared on the error.</para></summary>
     public void Fail(IBackend backend, StagePlacement placement, Exception error)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -149,7 +151,9 @@ public sealed class StageResidency
         if (placement == StagePlacement.Unmanaged) return;
         _residentBytes = 0;
         FreeAll(backend);
-        if (placement == StagePlacement.Resident && IsOutOfVram(error)) _residentDisabledByOom = true;
+        if (placement != StagePlacement.Resident || OutOfVramException.FindIn(error) is not { } outOfVram) return;
+        _residentDisabledByOom = true;
+        outOfVram.RetryCannotHelp = false;
     }
 
     /// <summary>Frees what a resident run left on the device and forgets it. For a reload (the old tensors are about to be replaced) and for disposal.
@@ -161,20 +165,7 @@ public sealed class StageResidency
     }
 
     /// <summary>True if <paramref name="error"/> or anything in its exception tree, including every <see cref="AggregateException"/> branch, is an <see cref="OutOfVramException"/>.</summary>
-    public static bool IsOutOfVram(Exception? error, int depth = 0)
-    {
-        if (error is null || depth > 8) return false;
-        if (error is OutOfVramException) return true;
-        if (error is AggregateException aggregate)
-        {
-            foreach (Exception inner in aggregate.InnerExceptions)
-            {
-                if (IsOutOfVram(inner, depth + 1)) return true;
-            }
-            return false;
-        }
-        return IsOutOfVram(error.InnerException, depth + 1);
-    }
+    public static bool IsOutOfVram(Exception? error) => OutOfVramException.FindIn(error) is not null;
 
     /// <summary>True when <paramref name="freeBytes"/> covers <paramref name="requiredBytes"/> plus a third again for activations, plus <paramref name="workingBytes"/>.
     /// <paramref name="totalBytes"/> not being positive means the backend can't report VRAM at all (the CPU backend, mainly), which this treats as
@@ -185,11 +176,11 @@ public sealed class StageResidency
     /// <summary>True when device usage is below what the pipeline alone believes it holds resident, meaning an external sweep freed at least that much.</summary>
     public static bool WasSweptExternally(long usedBytes, long residentBytes) => usedBytes < residentBytes;
 
-    /// <summary>Total device bytes <paramref name="weights"/> would occupy, element count times dtype size.</summary>
+    /// <summary>Total device bytes <paramref name="weights"/> would occupy, element count times dtype size, with the factors of any LoRA adjunct they carry.</summary>
     public static long WeightBytes(IEnumerable<Tensor> weights)
     {
         long total = 0;
-        foreach (Tensor w in weights) total += Tensor.ComputeByteSize(w.Shape, w.DType);
+        foreach (Tensor w in LowRankAdjunct.ExpandWeights(weights)) total += Tensor.ComputeByteSize(w.Shape, w.DType);
         return total;
     }
 

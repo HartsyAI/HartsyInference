@@ -21,7 +21,7 @@ internal static class StableAudioMusicModel
     private const string Repo = "FastVideo/stable-audio-open-small-Diffusers";
     private const string T5Repo = "google-t5/t5-base";
 
-    private static readonly (string Name, double Weight)[] Weights = [(MusicStageNames.Denoise, 1)];
+    private static readonly (string Name, double Weight)[] Weights = [(MusicStageNames.Denoise, 95), (MusicStageNames.Decode, 5)];
 
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
@@ -33,6 +33,9 @@ internal static class StableAudioMusicModel
 
     private static Action<GenerationProgress>? Denoise(StagedProgress? progress)
         => progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps);
+
+    private static Action<int, int>? DecodeParts(StagedProgress? progress)
+        => progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total);
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -71,7 +74,7 @@ internal static class StableAudioMusicModel
             {
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
                     textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed,
-                    onProgress: Denoise(progress), cancel: ct);
+                    onDecodePart: DecodeParts(progress), onProgress: Denoise(progress), cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }
             finally
@@ -155,7 +158,8 @@ internal static class StableAudioMusicModel
             {
                 (float[] left, float[] right, int _, int _) = pipeline.GenerateVPrediction(
                     textEmbeds, secondsStart: 0, request.Duration.Filled(), request.InferSteps.Filled(),
-                    (float)request.CfgScale.Filled(), request.Seed, onProgress: Denoise(progress), cancel: ct);
+                    (float)request.CfgScale.Filled(), onDecodePart: DecodeParts(progress), seed: request.Seed,
+                    onProgress: Denoise(progress), cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }
             finally

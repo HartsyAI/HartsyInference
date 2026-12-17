@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Nemotron\nemotron_decision_reference.json" Link="Fixtures\Nemotron\nemotron_decision_reference.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\HartsyInference.Diffusion.Tests\Fixtures\bernini_tiny\meta.json" Link="Fixtures\bernini_tiny\meta.json" CopyToOutputDirectory="PreserveNewest" />

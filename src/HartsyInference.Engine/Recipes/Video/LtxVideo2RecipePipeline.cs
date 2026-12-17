@@ -50,7 +50,7 @@ public sealed class LtxVideo2RecipePipeline : IVideoRecipePipeline
     {
         cancel.ThrowIfCancellationRequested();
         string prompt = request.Prompt;
-        string negative = request.NegativePrompt ?? "";
+        string negative = ResolveNegativePrompt(request);
         int steps = settings.Steps;
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings, _config.VaeSpatialCompression);
         int numFrames = settings.Frames;
@@ -141,4 +141,10 @@ public sealed class LtxVideo2RecipePipeline : IVideoRecipePipeline
         // Last: the stack owns the merged weight tensors the transformer was serving.
         _loraStack?.Dispose();
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="LtxVideo2Recipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, LtxVideo2Recipe.DefaultNegativePrompt);
 }
