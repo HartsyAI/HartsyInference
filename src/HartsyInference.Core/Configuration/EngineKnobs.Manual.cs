@@ -183,7 +183,8 @@ public static partial class EngineKnobs
 
     /// <summary>VRAM headroom in MB that an explicit <c>PreloadWeights</c> leaves free, on Windows (where the per-process video-memory budget
     /// collapses past about 8 GiB). A weight whose upload would take the free memory below it is not made resident and streams per op instead;
-    /// 0, or <c>vram.overcommitReliefMb</c> at 0, restores the unconditional preload. Other platforms preload everything.</summary>
+    /// 0, or <c>vram.overcommitReliefMb</c> at 0, restores the unconditional preload. On other platforms an explicit preload loads everything.
+    /// Every platform also keeps this much free in a streamed video placement and in the pixel head's budget (<c>ChunkPlanner.PreloadCushionBytes</c>).</summary>
     public static readonly Knob<long> PreloadHeadroomMb =
         Long("vram.preloadHeadroomMb", 2048L, KnobScope.Runtime, KnobDomain.Vram,
             "Windows: VRAM headroom in MB that PreloadWeights leaves free; weights past it stream per op instead of becoming resident (0 = unconditional).");

@@ -116,7 +116,8 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             DType activation = WanVideoPipeline.DenoiseActivation(_transformer, Backend, cfgParallel: null, stepCache: false, singleGroup: true);
             long tokens = (long)(frames / _dit.PatchSize.T) * gridHeight * gridWidth, held = ClipsHeldByAStep * shape.ElementCount * sizeof(float);
             // The blocks' activations and the head's are never live together.
-            long headroom = held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
+            // The cushion is in the headroom too, so the placement leaves it free for the head's budget, which is free less the cushion.
+            long headroom = ChunkPlanner.PreloadCushionBytes + held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
                 _head.WorkspaceBytes(gridHeight, gridWidth, 1));
             // The pool still holds the text encoder's buffers, or those of the clip before, and pooled memory does not count as free.
             Backend.TrimMemoryPool();
