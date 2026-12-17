@@ -62,7 +62,8 @@ public sealed class Grog3DTexturePipeline
 
         cancellationToken.ThrowIfCancellationRequested();
         FlowSamplerParams sampler = options.Sampler();
-        int total = 2 + sampler.Steps + 2;
+        // One tick per packed set of points, per flow step, after the decode and after the bake (the conditioning stage does not tick).
+        int total = sampler.Steps + 3;
         int done = 0, stageStep = 0, stageSteps = 1;
         string stage = MeshStageNames.TextureConditioning;
         long started = MonotonicClock.NowNs();

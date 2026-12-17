@@ -100,12 +100,15 @@ public sealed class Grog3DTextureRealSceneTests(ITestOutputHelper output)
         Stopwatch clock = Stopwatch.StartNew();
         string stage = "";
         double stageStart = 0;
+        int lastStep = 0, lastTotal = -1;
         Grog3DTextureResult result = pipeline.Texture(
             photos,
             new Grog3DResult(mesh, mesh, new PaddedCube(0, 0, 0, 1), photos.Count, 0, 0),
             new Grog3DTextureOptions { Seed = seed, Log = line => output.WriteLine($"{clock.Elapsed.TotalSeconds,7:F1} s  {line}") },
             progress =>
             {
+                lastStep = progress.Step;
+                lastTotal = progress.TotalSteps;
                 if (progress.Stage != stage)
                 {
                     output.WriteLine($"{clock.Elapsed.TotalSeconds,7:F1} s  stage '{stage}' took {clock.Elapsed.TotalSeconds - stageStart:F1} s");
@@ -121,6 +124,7 @@ public sealed class Grog3DTextureRealSceneTests(ITestOutputHelper output)
         File.WriteAllBytes(path, glb);
         output.WriteLine($"total {clock.Elapsed.TotalSeconds:F0} s; device peak {devicePeak - deviceBase} MiB over a base of {deviceBase} MiB; {result.Mesh.TriangleCount} faces, "
             + $"{result.CoveredTexels} texels covered; GLB {glb.Length / 1048576.0:F1} MiB at {path}; warnings: {string.Join("; ", result.Warnings)}");
+        Assert.Equal(lastTotal, lastStep); // progress reaches its total
         Assert.True(result.Mesh.TriangleCount > 0);
         Assert.NotNull(result.Mesh.Uvs);
     }
