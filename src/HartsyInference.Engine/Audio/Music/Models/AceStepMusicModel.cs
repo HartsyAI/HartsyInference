@@ -616,6 +616,7 @@ internal static class AceStepMusicModel
                     ergTextEmbeds: ergTextEmbeds,
                     useErgLyric: ergLyric,
                     useErgDiffusion: ergDiffusion,
+                    onDecodePart: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total),
                     onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps));
                 return MusicAudio.Stereo(left, right);
             }

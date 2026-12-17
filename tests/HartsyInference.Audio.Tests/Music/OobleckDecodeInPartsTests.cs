@@ -303,6 +303,8 @@ public sealed class OobleckDecodeInPartsTests(ITestOutputHelper output) : IDispo
     [Theory]
     [InlineData(3000, 3, 4)]
     [InlineData(300, 2, 3)]
+    [InlineData(128, 0, 1)]
+    [InlineData(100, 0, 1)]
     public void APartRefusedAtTheSmallestCoreEndsTheDecodeWithOneClearError(int frames, int trims, int attempts)
     {
         OobleckConfig config = TinyOobleck.ConfigWith(4, inputChannels: 3);

@@ -36,6 +36,22 @@ public sealed class AudioDecodeStageTests
 
     private static Tensor FrameMajor(int frames) => new(new TensorShape(1, frames, new AceStep15Config().LatentChannels), DType.F32);
 
+    /// <summary>ACE-Step v1's decode is the mel and then each channel: a tick after each, so the decode stage moves, and the mel is released.</summary>
+    [Fact]
+    public void AceStepV1ReportsTheMelAndEachChannelOfItsDecode()
+    {
+        List<string> order = [];
+        Tensor mel = new(new TensorShape(1, 2, 1, 1), DType.F32);
+
+        (float[] left, float[] right) = AceStepPipeline.DecodeSteps(() => { order.Add("mel"); return mel; },
+            (_, channel) => { order.Add($"channel {channel}"); return [channel]; }, (done, total) => order.Add($"{done}/{total}"));
+
+        Assert.Equal(["mel", "1/3", "channel 0", "2/3", "channel 1", "3/3"], order);
+        Assert.Equal([0f], left);
+        Assert.Equal([1f], right);
+        Assert.False(IsAlive(mel));
+    }
+
     [Fact]
     public void AceStepFreesTheWeightsAndTheLatentsWhenTheDecodeFails()
     {

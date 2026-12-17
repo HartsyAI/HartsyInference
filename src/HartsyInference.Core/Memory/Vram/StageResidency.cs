@@ -141,7 +141,9 @@ public sealed class StageResidency
     }
 
     /// <summary>Cleans up after a failed or cancelled run: device state is unknown, so every stage is freed and the count zeroed. Only a failed resident run that
-    /// ran out of VRAM indicts the resident decision; a sequential run failing says nothing about it. An unmanaged run is left alone.</summary>
+    /// ran out of VRAM indicts the resident decision; a sequential run failing says nothing about it. An unmanaged run is left alone.
+    /// <para>After an indicted resident run the next one holds one stage at a time, so a repeat can help even when the stage that failed was at its smallest plan:
+    /// <see cref="OutOfVramException.RetryCannotHelp"/> is cleared on the error.</para></summary>
     public void Fail(IBackend backend, StagePlacement placement, Exception error)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -149,7 +151,9 @@ public sealed class StageResidency
         if (placement == StagePlacement.Unmanaged) return;
         _residentBytes = 0;
         FreeAll(backend);
-        if (placement == StagePlacement.Resident && IsOutOfVram(error)) _residentDisabledByOom = true;
+        if (placement != StagePlacement.Resident || OutOfVramException.FindIn(error) is not { } outOfVram) return;
+        _residentDisabledByOom = true;
+        outOfVram.RetryCannotHelp = false;
     }
 
     /// <summary>Frees what a resident run left on the device and forgets it. For a reload (the old tensors are about to be replaced) and for disposal.

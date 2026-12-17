@@ -225,15 +225,16 @@ public sealed class OobleckVae : IAudioLatentDecoder, IAudioLatentEncoder, IDisp
         => DecodeTiled(backend, latent, coreFrames, Math.Max(DefaultHaloFrames, _config.DecodeReachFrames()), cancel, onPart);
 
     /// <summary>The core to go on with after the device refused a part of <paramref name="core"/> frames: half of it, handed back its pool memory; or the
-    /// error that ends the decode when <paramref name="core"/> is already the smallest.</summary>
+    /// error that ends the decode when the part, or the whole song if that is shorter, was already no larger than the smallest.</summary>
     /// <param name="frames">Frames in the song, so a whole-song attempt halves toward a part that tiles.</param>
     /// <param name="from">The frame the next part starts at, for the log.</param>
     private static int SmallerCore(IBackend backend, Exception refused, int core, int frames, int from)
     {
-        if (core <= MinCoreFrames)
+        int refusedFrames = Math.Min(core, frames);
+        if (refusedFrames <= MinCoreFrames)
         {
             throw new OutOfVramException(
-                $"The decode stage ran out of VRAM on parts of {core} latent frames, the smallest it uses ({refused.Message}). "
+                $"The decode stage ran out of VRAM on a part of {refusedFrames} latent frames; it uses none smaller than {MinCoreFrames} ({refused.Message}). "
                 + "Free GPU memory or unload other models, then run it again, or make the song shorter.", refused)
             {
                 RetryCannotHelp = true,

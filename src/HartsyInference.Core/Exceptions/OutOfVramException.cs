@@ -9,8 +9,9 @@ public sealed class OutOfVramException : HartsyInferenceException
     /// <summary>Amount of VRAM available at the time of the error, in bytes.</summary>
     public long AvailableBytes { get; }
 
-    /// <summary>True when the failure ended a stage that already tried its smallest memory plan, so running the whole job again cannot succeed.</summary>
-    public bool RetryCannotHelp { get; init; }
+    /// <summary>True when the failure ended a stage that already tried its smallest memory plan, so running the whole job again under the same conditions cannot succeed.
+    /// Whoever knows the next run will leave that stage more room (<see cref="Memory.Vram.StageResidency.Fail"/>) clears it.</summary>
+    public bool RetryCannotHelp { get; set; }
 
     public OutOfVramException(long requestedBytes, long availableBytes)
         : this(requestedBytes, availableBytes, 0) { }
