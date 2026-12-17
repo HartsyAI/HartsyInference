@@ -262,7 +262,7 @@ public sealed class ClefTinyReleaseTests : IDisposable
 
     /// <summary>Writes the release into <paramref name="dir"/>; <paramref name="splitAndExtend"/> spreads the trunk over two shards, adds a
     /// vision tensor and stores the two exactly representable joint-head scales as BF16, leaving every value the model reads unchanged.</summary>
-    private static void WriteRelease(string dir, bool splitAndExtend = false)
+    internal static void WriteRelease(string dir, bool splitAndExtend = false)
     {
         JsonObject config = JsonNode.Parse(File.ReadAllText(Path.Combine(FixtureDir, "qwen35_tiny_config.json")))!.AsObject();
         config["text_config"]!["vocab_size"] = Vocab;
