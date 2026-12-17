@@ -43,6 +43,12 @@ def transformer(f):
     model.load_state_dict(converted, assign=True, strict=True)
     # The pipeline casts embeddings and latents to `transformer.dtype`, which would read the F8 storage type.
     type(model).dtype = property(lambda self: torch.float32)
+    # forward() casts the time embedding to the dtype of next(model.parameters()). The patch projection is widened to
+    # F32 so that cast can never be F8; the printed dtype below records what it was.
+    model.pos_embed.proj.weight = torch.nn.Parameter(model.pos_embed.proj.weight.float(), requires_grad=False)
+    if model.pos_embed.proj.bias is not None:
+        model.pos_embed.proj.bias = torch.nn.Parameter(model.pos_embed.proj.bias.float(), requires_grad=False)
+    print('time embedding cast to', next(model.parameters()).dtype)
     for module in model.modules():
         if isinstance(module, torch.nn.Linear) and module.weight.dtype == torch.float8_e4m3fn:
             module.forward = f8_linear_forward(module)
