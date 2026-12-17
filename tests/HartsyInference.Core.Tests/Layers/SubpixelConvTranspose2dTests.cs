@@ -21,6 +21,7 @@ public sealed class SubpixelConvTranspose2dTests
     {
         using CpuBackend cpu = new();
         Check(cpu, new Case(5, 3, 4, 6, kernelH, kernelW, strideH, strideW, padH, padW, bias), 2e-6);
+        Check(cpu, new Case(5, 3, 4, 6, kernelH, kernelW, strideH, strideW, padH, padW, bias, Batch: 3), 2e-6);
     }
 
     [CudaDeviceFact]
@@ -68,17 +69,19 @@ public sealed class SubpixelConvTranspose2dTests
         new(16, 8, 7, 9, 4, 4, 2, 2, 1, 1, true),
         new(16, 8, 7, 9, 3, 4, 1, 2, 1, 1, true),
         new(6, 4, 5, 3, 3, 6, 1, 4, 1, 1, false),
+        new(16, 8, 7, 9, 2, 2, 2, 2, 0, 0, true, Batch: 3),
+        new(16, 8, 7, 9, 3, 4, 1, 2, 1, 1, true, Batch: 2),
     ];
 
     private readonly record struct Case(
-        int Inner, int Outer, int Rows, int Columns, int KernelH, int KernelW, int StrideH, int StrideW, int PadH, int PadW, bool Bias);
+        int Inner, int Outer, int Rows, int Columns, int KernelH, int KernelW, int StrideH, int StrideW, int PadH, int PadW, bool Bias, int Batch = 1);
 
     private static void Check(IBackend backend, Case c, double bound)
     {
         Random random = new(c.KernelH * 100 + c.KernelW);
-        using Tensor weight = Values(random, c.Inner, c.Outer, c.KernelH, c.KernelW), input = Values(random, 1, c.Inner, c.Rows, c.Columns);
+        using Tensor weight = Values(random, c.Inner, c.Outer, c.KernelH, c.KernelW), input = Values(random, c.Batch, c.Inner, c.Rows, c.Columns);
         using Tensor? bias = c.Bias ? Values(random, c.Outer) : null;
-        using Tensor expected = new(new TensorShape(1, c.Outer, c.Rows * c.StrideH, c.Columns * c.StrideW), DType.F32);
+        using Tensor expected = new(new TensorShape(c.Batch, c.Outer, c.Rows * c.StrideH, c.Columns * c.StrideW), DType.F32);
         using (CpuBackend cpu = new())
             ((IBackend)cpu).ConvTranspose2d(expected, input, weight, bias, c.StrideH, c.StrideW, c.PadH, c.PadW);
         using SubpixelConvTranspose2d layer = new(weight, bias, c.StrideH, c.StrideW, c.PadH, c.PadW);

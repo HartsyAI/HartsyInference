@@ -260,11 +260,8 @@ public sealed class HunyuanVideo15Vae : IDisposable
 
     /// <summary>The most latent frames per chunk for which no decoder activation exceeds <paramref name="maxActivationBytes"/>, at least 1. The largest
     /// activation is the last level's, at the full output size: <c>channels · frames · H · W</c> F32 values, with <c>4 · chunk</c> frames after the temporal upsamples.</summary>
-    public int ChunkFramesFor(int latentHeight, int latentWidth, long maxActivationBytes)
-    {
-        long perLatentFrame = LargestActivationBytesPerLatentFrame(latentHeight, latentWidth);
-        return (int)Math.Clamp(maxActivationBytes / Math.Max(1, perLatentFrame), 1, int.MaxValue);
-    }
+    public int ChunkFramesFor(int latentHeight, int latentWidth, long maxActivationBytes) =>
+        ChunkPlanner.FramesThatFit(maxActivationBytes, LargestActivationBytesPerLatentFrame(latentHeight, latentWidth), int.MaxValue);
 
     /// <summary>The bytes of the decoder's largest activation for one latent frame at a latent grid of <paramref name="latentHeight"/> x <paramref name="latentWidth"/>: the last
     /// level's, <c>channels · 4 · H · W</c> F32 values at the full output size (a latent frame decodes to <c>TemporalCompression</c> frames).</summary>

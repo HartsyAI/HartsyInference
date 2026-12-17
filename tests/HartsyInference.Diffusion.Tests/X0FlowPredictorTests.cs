@@ -233,6 +233,79 @@ public sealed class X0FlowPredictorTests
         Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(prediction.Cond.AsReadOnlySpan<float>()));
     }
 
+    /// <summary>The sampler's σ and the model's differ: PixVid's reference takes the velocity at the cut timestep, the clean sample of
+    /// that velocity at the sampler's σ, and the velocity of the transformed sample at the sampler's σ again. Expected values come from
+    /// those three lines, written out here, above and below the floor.</summary>
+    [Theory]
+    [InlineData(0.7349f)]
+    [InlineData(0.0421f)]
+    [InlineData(0.0007f)]
+    public void AModelSigmaIsUsedForTheModelsVelocityAndTheSamplersSigmaForTheTransform(float sigma)
+    {
+        using CpuBackend backend = new();
+        float[] sample = [0.5f, -1.5f], cond = [0.2f, 0.4f], uncond = [0.1f, 0.9f];
+        const float scale = 4f;
+        float cut = MathF.Floor(sigma * 1000f) / 1000f, askedSigma = -1f, seenSigma = -1f;
+        float[] seen = [];
+        using Tensor x = Tensor1(sample);
+
+        using DenoisePrediction prediction = new X0FlowPredictor(backend,
+            (_, s, _) => { askedSigma = s; return (Tensor1(cond), Tensor1(uncond)); }, scale, Floor, GuidanceAnchor.Uncond,
+            (guided, s) =>
+            {
+                seenSigma = s;
+                seen = guided.AsReadOnlySpan<float>().ToArray();
+                Tensor clamped = new(guided.Shape, DType.F32);
+                for (int i = 0; i < seen.Length; i++) clamped.AsSpan<float>()[i] = Math.Clamp(seen[i], -1f, 0.3f);
+                return clamped;
+            },
+            s => MathF.Floor(s * 1000f) / 1000f).Predict(x, sigma, 0);
+
+        Assert.Equal(cut, askedSigma);
+        Assert.Equal(sigma, seenSigma);
+        float[] expected = new float[sample.Length];
+        for (int i = 0; i < sample.Length; i++)
+        {
+            float vCond = (sample[i] - cond[i]) / MathF.Max(cut, Floor), vUncond = (sample[i] - uncond[i]) / MathF.Max(cut, Floor);
+            float x0 = sample[i] - sigma * (vCond + (vCond - vUncond) * (scale - 1f));
+            Assert.Equal(x0, seen[i], 4);
+            expected[i] = (sample[i] - Math.Clamp(x0, -1f, 0.3f)) / MathF.Max(sigma, Floor);
+        }
+        AssertEqual(expected, prediction.Cond);
+    }
+
+    [Fact]
+    public void WithoutATransformTheModelSigmaSetsTheVelocity()
+    {
+        using CpuBackend backend = new();
+        using Tensor x = Tensor1([0.5f]);
+
+        using DenoisePrediction prediction = new X0FlowPredictor(backend, (_, _, _) => (Tensor1([0.2f]), null), 1f, Floor,
+            modelSigma: _ => 0.25f).Predict(x, 0.5f, 0);
+
+        AssertEqual([(0.5f - 0.2f) / 0.25f], prediction.Cond);
+    }
+
+    /// <summary>A predictor without a model-sigma map must give today's bits: the transform sees the model's x0 itself, below the floor
+    /// too, where the map's blend with the sample would change it.</summary>
+    [Theory]
+    [InlineData(0.37f)]
+    [InlineData(0.01f)]
+    public void WithoutAModelSigmaTheTransformSeesTheModelsX0Bits(float sigma)
+    {
+        using CpuBackend backend = new();
+        using Tensor x = Noise(5, 64);
+        float[] x0 = Noise(6, 64).AsReadOnlySpan<float>().ToArray(), seen = [];
+
+        using DenoisePrediction prediction = new X0FlowPredictor(backend, (_, _, _) => (Tensor1(x0), null), 1f, Floor,
+            GuidanceAnchor.Uncond, (guided, _) => { seen = guided.AsReadOnlySpan<float>().ToArray(); return guided; }).Predict(x, sigma, 0);
+
+        Assert.Equal(x0, seen);
+        using Tensor model = Tensor1(x0);
+        using Tensor expected = X0Prediction.ToVelocityDevice(backend, model, x, sigma, Floor);
+        Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(prediction.Cond.AsReadOnlySpan<float>()));
+    }
+
     [Fact]
     public void ATransformThatThrowsPropagatesItsException()
     {
