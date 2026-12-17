@@ -19,6 +19,9 @@ internal static class MusicCatalog
 {
     private const int T5MaxTokens = 256;
 
+    /// <summary>The descriptor of <paramref name="id"/>, or null when none is registered.</summary>
+    internal static MusicModelDescriptor? TryResolve(string id) => Registry.TryGetValue(id ?? string.Empty, out MusicModelDescriptor? descriptor) ? descriptor : null;
+
     /// <summary>Resolves a catalog id to its descriptor, or throws naming what is available.</summary>
     internal static MusicModelDescriptor Resolve(string id)
     {

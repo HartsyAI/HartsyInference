@@ -2913,6 +2913,21 @@ public static class ModelCatalog
 
             new CatalogEntry
             {
+                // The decoder `hartsy music -m yue2 --vae legacy` swaps in for the checkpoint's own; the loader fetches it itself the first time it is asked for (pinned commit and hash,
+                // Audio.Yue2LegacyVae). A row of its own so it can be fetched ahead of time. Not a model to run: CliDrivable stays false. CC BY-NC 4.0.
+                Id = "yue2-vae-legacy", Modality = mus, DisplayName = "YuE2 legacy VAE decoder (CC BY-NC 4.0)", Architecture = "Oobleck VAE", Status = ok,
+                CliDrivable = false, HuggingFaceRepo = Audio.Yue2LegacyVae.Repo,
+                Assets = new ModelAsset[]
+                {
+                    new()
+                    {
+                        Repo = Audio.Yue2LegacyVae.Repo, RepoPath = Audio.Yue2LegacyVae.FileName, Revision = Audio.Yue2LegacyVae.Revision, TargetSubdir = "Audio/YuE2-Vae-legacy",
+                        Role = "vae", Sha256 = Audio.Yue2LegacyVae.Sha256, AudioCategory = Audio.Yue2LegacyVae.Category,
+                    },
+                },
+            },
+            new CatalogEntry
+            {
                 // `hartsy music -m acemusicflash "<lyrics or [Instrumental]>" -g "<description>"` — 48 kHz stereo, up to 600 s. Not ACE-Step: another
                 // architecture and another licence. One ComfyUI file holds everything, so there is no Assets list; the loader takes a placed copy
                 // under Models/audio/music/acemusicflash/ before it downloads the pinned one.
