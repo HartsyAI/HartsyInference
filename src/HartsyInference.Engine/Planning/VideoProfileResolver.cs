@@ -14,6 +14,7 @@ using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.MiniMaxH3;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.Video.Encoding;
 
 namespace HartsyInference.Engine.Planning;
@@ -1659,12 +1660,16 @@ internal static class VideoProfileResolver
     private static HeaderSnapshot ReadHeader(string path)
     {
         CheckpointHeader header = CheckpointHeader.Read(path);
+        // A grouped INT8 weight (the w6a8 DiT) is checked at the [N, K] shape its load decodes to, not its packed width.
+        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors = header.Format == HartsyInference.Core.Models.ModelFormat.SafeTensors
+            ? GroupedInt8HeaderView.Apply(path, header.Descriptors)
+            : header.Descriptors;
         return new HeaderSnapshot(
-            new Dictionary<string, SafeTensorDescriptor>(header.Descriptors, StringComparer.Ordinal),
+            new Dictionary<string, SafeTensorDescriptor>(descriptors, StringComparer.Ordinal),
             new Dictionary<string, string>(header.Metadata, StringComparer.Ordinal));
     }
 
-    private static void ValidateH3Structure(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
+    internal static void ValidateH3Structure(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
         List<VideoPlanIssue> issues)
     {
         Dictionary<string, SafeTensorDescriptor> normalized = NormalizeDescriptors(descriptors);
@@ -1739,7 +1744,10 @@ internal static class VideoProfileResolver
                     $"MiniMax-H3 transformer tensor '{entry.Key}' uses unsupported U8 packed weights.",
                     nameof(ModelSpec.LocalPath)));
             }
-            if (entry.Value.DType == DType.I8)
+            // A grouped INT8 layer carries s_rel and s_channel instead of weight_scale; GroupedInt8HeaderView checked
+            // those when it gave the weight its logical shape, and a layer it did not recognise keeps a packed width that
+            // fails the shape checks above.
+            if (entry.Value.DType == DType.I8 && !normalized.ContainsKey(stem + ".weight_s_rel"))
             {
                 ValidateInt8Companions(normalized, stem, entry.Value, "video.checkpoint", nameof(ModelSpec.LocalPath),
                     issues);
@@ -2378,6 +2386,11 @@ internal static class VideoProfileResolver
         bool hasConvRot = descriptors.Keys.Any(key => key.EndsWith(".comfy_quant", StringComparison.Ordinal));
         if (hasInt8)
         {
+            if (descriptors.Keys.Any(key => key.EndsWith(".weight_s_rel", StringComparison.Ordinal)))
+            {
+                // ComfyUI's grouped INT8 layouts (w6a8_int8, asym_w4a8_int8); the header alone cannot tell 4 from 6 bits.
+                return "grouped-int8-convrot";
+            }
             return hasConvRot ? "int8-convrot" : "int8";
         }
         if (descriptors.Values.Any(descriptor => descriptor.DType == DType.F8E4M3 || descriptor.DType == DType.F8E5M2))
