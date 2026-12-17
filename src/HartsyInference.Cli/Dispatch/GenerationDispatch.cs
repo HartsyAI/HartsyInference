@@ -75,6 +75,7 @@ public static class GenerationDispatch
             Modality.Fx => await FxAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
             Modality.Restore => await RestoreAsync(engine, spec, prompt, parameters, outputDir, quiet, cancel).ConfigureAwait(false),
             Modality.Signal => await SignalAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
+            Modality.LiveMusic => await LiveMusicDispatch.RenderAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             _ => throw new NotSupportedException($"The '{Modalities.ToCliName(spec.Modality)}' modality has no CLI dispatch."),
         };
     }

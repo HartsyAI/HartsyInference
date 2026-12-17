@@ -315,6 +315,15 @@ with its first consumer and is removed here once it ships.
 - [ ] General names for the midpoint solver, the Threefry noise and the pinned-tensor holder that YuE2 and this model share.
 - Cleanup of generated music: parked, see #1836.
 
+### Magenta RealTime 3: left out of the first version (`MODEL_STATUS_AUDIO.md`)
+
+- [ ] Audio input: the SpectroStream encoder and MusicCoCa's audio tower (`music_encoder.tflite`), for audio style prompts, prefill from a
+  recording and playing along.
+- [ ] Real time on a 12 GB card: a BF16 depthformer file (made ahead with the existing repacker and published; needs the user's yes), and
+  fewer kernel launches per frame. The F32 checkpoint takes 84.4 ms per 40 ms frame on an RTX 3060.
+- [ ] Vulkan, the 4090 and a listening check.
+- [ ] One pacer for the live music and duplex speech WebSocket routes.
+
 ## 14. Audio front ends
 
 - [ ] Cohere Transcribe 2 follow-ups: compare the nano's word times with upstream's nano output; run the 2B stages on CPU and on Vulkan; Thai/Lao/Khmer windows;
