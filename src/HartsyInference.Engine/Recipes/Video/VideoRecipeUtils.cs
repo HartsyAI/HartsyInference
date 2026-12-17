@@ -342,7 +342,8 @@ internal static class VideoRecipeUtils
             {
                 for (int i = 0; i < tokenSets.Length; i++)
                 {
-                    ZeroPaddedRows(embeds[i], tokenSets[i], textDim);
+                    // Wan cross-attends every context row with no text mask; its reference zero-pads.
+                    EncoderPaddingRows.Zero(embeds[i], masks[i]);
                 }
             }
         }
@@ -483,23 +484,6 @@ internal static class VideoRecipeUtils
         Wan22VaeEncoder wan22Encoder = new Wan22VaeEncoder();
         wan22Encoder.LoadWeights(vaeWeights);
         return (wan22Decoder, wan22Encoder);
-    }
-
-    /// <summary>Zeroes embedding rows past the real tokens (content + EOS; pad id 0). The Wan family cross-attends every context row with no text mask, and umT5 emits garbage at pad positions that otherwise drowns the prompt — the reference pipeline zero-pads instead. (LTX-Video does NOT use this: its reference truncates to the real tokens instead, via <c>CfgHelper.SliceBatchElementPrefix</c> — see <see cref="LtxVideoRecipePipeline"/>.)</summary>
-    internal static unsafe void ZeroPaddedRows(Tensor embeds, int[] tokens, int dim)
-    {
-        int realLen = 0;
-        while (realLen < tokens.Length && tokens[realLen] != 0)
-        {
-            realLen++;
-        }
-        int rows = (int)(embeds.Shape.ElementCount / dim);
-        if (realLen >= rows)
-        {
-            return;
-        }
-        float* p = (float*)embeds.DataPointer;
-        new Span<float>(p + (long)realLen * dim, (rows - realLen) * dim).Clear();
     }
 
     /// <summary>Fresh host-materialized F32 copy of a device-produced tensor (call after <c>backend.Sync()</c>) — the cross-generation cache form that survives per-step activation sweeps and re-faults to device on use.</summary>

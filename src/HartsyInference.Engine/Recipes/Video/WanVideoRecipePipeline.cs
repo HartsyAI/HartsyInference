@@ -26,7 +26,7 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
     private const float DefaultFlowShift = 8f;
 
     private readonly IBackend _backend;
-    /// <summary>Backend the umT5 prompt encoder runs on — separable from <see cref="_backend"/> because the embeddings are host-materialized (SliceBatchElement/ZeroPaddedRows are host loops) before the denoiser consumes them. Wan always runs real CFG with a ~T5-XXL-class encoder, so moving it off the denoiser GPU is the single biggest consumer-tier VRAM win in the video stack.</summary>
+    /// <summary>Backend the umT5 prompt encoder runs on — separable from <see cref="_backend"/> because the embeddings are host-materialized (SliceBatchElement and EncoderPaddingRows.Zero are host loops) before the denoiser consumes them. Wan always runs real CFG with a ~T5-XXL-class encoder, so moving it off the denoiser GPU is the single biggest consumer-tier VRAM win in the video stack.</summary>
     private readonly IBackend _textBackend;
     /// <summary>Backend the VAE encode/decode runs on — separable from <see cref="_backend"/> for the same reason as <see cref="_textBackend"/>. Used directly for the TI2V first-frame encode below, which calls <see cref="IWanVaeEncoder.EncodeRgbFrame"/> instead of routing through <see cref="_pipeline"/>'s own <see cref="WanVideoPipeline.VaeBackend"/> — this field must stay in sync with that pipeline's VaeBackend (both are set from <c>context.VaeBackendOrDefault</c> in <c>WanVideoRecipe</c>).</summary>
     private readonly IBackend _vaeBackend;
