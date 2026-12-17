@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.485
+## alpha.486
 
 - ACE Music V1 Flash (`acemusicflash`) writes songs with vocals, or instrumentals, up to ten minutes at 48 kHz stereo: `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`, and the music routes of the API. On an RTX 3060 a 30 s instrumental and one-minute vocal songs took about 1.1 to 1.7 minutes each, loading not counted, with 4.4 GiB of card memory in use at the peak. Every stage matches upstream on the released weights (BF16 and ComfyUI's INT8 file). The ABC score is an option, off by default (`--cot full`). Licence: show the credit "ACE Music" with a link to https://acemusic.ai; a service whose main purpose is making music from its users' prompts needs a separate written licence. Covers, a given score, LoRAs, streaming playback and songs on Vulkan are not supported; cleanup of generated music is parked.
+
+## alpha.485
+
+- A reply cut off inside a tool call by `max_tokens` now comes back as partial text with a warning (Qwen4 and the shared control-token parser) instead of an empty reply.
 
 ## alpha.484
 
