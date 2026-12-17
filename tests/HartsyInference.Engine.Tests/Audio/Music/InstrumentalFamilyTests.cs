@@ -45,4 +45,17 @@ public sealed class InstrumentalFamilyTests
         Assert.Equal("[verse]\nla la", AceFlashMusicModel.BuildRequest(sung with { Genre = "folk" }).Lyrics);
         Assert.Equal("[Instrumental]", AceFlashMusicModel.BuildRequest(instrumental with { Genre = "folk" }).Lyrics);
     }
+
+    /// <summary>ACE-Step v1 accepts the flag, so it must send the instrumental tag in place of the words. Without it the words are sung and the
+    /// result reports them dropped. An empty prompt stays empty, as before.</summary>
+    [Fact]
+    public void TheAceStepV1SendsTheInstrumentalTagInPlaceOfTheWords()
+    {
+        MusicRequest sung = new() { Prompt = "[verse]\nla la" };
+
+        Assert.Equal("[verse]\nla la", AceStepMusicModel.V1LyricsOf(sung));
+        Assert.Equal("[Instrumental]", AceStepMusicModel.V1LyricsOf(sung with { Instrumental = true }));
+
+        Assert.Equal(string.Empty, AceStepMusicModel.V1LyricsOf(new MusicRequest { Prompt = "", Genre = "folk" }));
+    }
 }

@@ -604,8 +604,9 @@ internal static class AceStepMusicModel
             }
             try
             {
-                int[] lyricIds = string.IsNullOrWhiteSpace(request.Prompt) ? []
-                    : lyricTokenizer.TokenizeLyrics(request.Prompt,
+                string? lyrics = V1LyricsOf(request);
+                int[] lyricIds = string.IsNullOrWhiteSpace(lyrics) ? []
+                    : lyricTokenizer.TokenizeLyrics(lyrics,
                         string.IsNullOrWhiteSpace(request.VocalLanguage) ? null : request.VocalLanguage);
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
                     textEmbeds, lyricIds, Math.Max(request.Duration.Filled(), 1d),
@@ -741,4 +742,8 @@ internal static class AceStepMusicModel
     /// <summary>The lyrics the model is sent: the caller's, or the model's own instrumental tag when the song is to have none (an empty prompt, or <c>Instrumental</c>).</summary>
     internal static string LyricsOf(MusicRequest request)
         => request.Instrumental || string.IsNullOrWhiteSpace(request.Prompt) ? "[Instrumental]" : request.Prompt;
+
+    /// <summary>The lyrics ACE-Step v1 is sent: the caller's, or the instrumental tag for a song with no singing. An empty prompt stays empty, as before.</summary>
+    internal static string? V1LyricsOf(MusicRequest request)
+        => request.Instrumental ? "[Instrumental]" : request.Prompt;
 }

@@ -46,7 +46,8 @@ public sealed class AceStepMusicRecipe : IMusicRecipe
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Shift | MusicInputs.Solver
             | MusicInputs.GuidanceType | MusicInputs.CfgInterval | MusicInputs.Metas | MusicInputs.VocalLanguage
             | MusicInputs.LmPlanner | MusicInputs.Continuation | MusicInputs.Repaint | MusicInputs.Cover | MusicInputs.Instrumental,
-        Refused = MusicInputs.Erg,
+        // A cover here is rendered from its own melody and never keeps the recording's chords, so KeepHarmony is refused by name, not ignored.
+        Refused = MusicInputs.Erg | MusicInputs.ScoreCover,
         LengthFromSource = MusicInputs.Cover | MusicInputs.Repaint,
     };
 

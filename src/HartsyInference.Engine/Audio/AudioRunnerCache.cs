@@ -100,8 +100,15 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
         }
         try
         {
-            beforeDispose?.Invoke(runner);
-            runner.Dispose();
+            // A failing hook must not keep the runner's own memory: it is disposed in every case, and the failure is logged.
+            try
+            {
+                beforeDispose?.Invoke(runner);
+            }
+            finally
+            {
+                runner.Dispose();
+            }
         }
         catch (Exception ex)
         {

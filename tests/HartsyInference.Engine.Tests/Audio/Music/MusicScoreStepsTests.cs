@@ -395,6 +395,24 @@ public sealed class MusicScoreStepsTests : IDisposable
         Assert.False(Runner!.Disposed);
     }
 
+    /// <summary>The note text of one ABC voice: its body lines with chord symbols and spaces removed.</summary>
+    private static string VoiceNotes(string abc, string voice)
+    {
+        System.Text.StringBuilder body = new();
+        bool inside = false;
+        foreach (string raw in abc.Split('\n'))
+        {
+            string line = raw.TrimEnd('\r');
+            if (line.StartsWith("V:", StringComparison.Ordinal))
+            {
+                inside = line[2..].Trim().Split(' ')[0] == voice;
+                continue;
+            }
+            if (inside && !line.StartsWith("%", StringComparison.Ordinal)) body.Append(line).Append('\n');
+        }
+        return System.Text.RegularExpressions.Regex.Replace(body.ToString(), "\"[^\"]*\"|\\s", "");
+    }
+
     [Fact]
     public async Task An_instrumental_with_a_given_score_moves_the_vocal_melody_and_sends_only_the_section_tags()
     {
@@ -407,7 +425,10 @@ public sealed class MusicScoreStepsTests : IDisposable
         Assert.Equal("[Verse]\n", Rendered!.Prompt);
         Assert.Equal("Instrumental, pop, no vocals, no singing, no choir, no spoken words.", Rendered.Genre);
         Assert.Equal("full", Rendered.Yue2Cot);
-        Assert.Contains("C8D8E16", Rendered.Yue2Abc);
+        // The melody sits in the instrumental voice; the vocal voice is rests only, with no lyric line.
+        Assert.Contains("C8D8E16", VoiceNotes(Rendered!.Yue2Abc!, "Ins"));
+        Assert.Empty(System.Text.RegularExpressions.Regex.Matches(VoiceNotes(Rendered!.Yue2Abc!, "Vocal"), "[a-g]", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+        Assert.DoesNotContain("\nw:", Rendered.Yue2Abc, StringComparison.Ordinal);
         Assert.Equal("true", result.Meta["instrumentalLyricsDropped"]);
         Assert.Equal(Rendered.Yue2Abc, result.Meta["abc"]);
     }

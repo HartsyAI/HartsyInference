@@ -729,6 +729,7 @@ public static class GenerationDispatch
             SlugHint = Path.GetFileNameWithoutExtension(path),
             // The JSON run keeps both scores as files too: the full one is then a companion of the JSON.
             Companions = json ? [("abc", utf8.GetBytes(score.FullAbc)), .. scores] : scores,
+            SavesWithoutOutputDir = true,
         };
         artifact.Meta["audio"] = path;
         artifact.Meta["windows"] = score.WindowCount.ToString(CultureInfo.InvariantCulture);
