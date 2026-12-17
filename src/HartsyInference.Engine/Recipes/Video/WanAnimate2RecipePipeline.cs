@@ -102,7 +102,7 @@ public sealed class WanAnimate2RecipePipeline : IVideoRecipePipeline
         // for every chunk (per-chunk resolution could mix dtypes as free VRAM shifts between chunks).
         bool bf16DrivingCache = PlanDrivingCache(width, height, chunkLen);
 
-        string negative = RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
+        string negative = ResolveNegativePrompt(request);
         string drivingPrompt = ResolveDrivingPrompt(request);
 
         // Three contexts, one batched encode: the generation stream's prompt, its negative, and the driving
@@ -478,4 +478,10 @@ public sealed class WanAnimate2RecipePipeline : IVideoRecipePipeline
         // Last: the stack owns the merged weight tensors the transformer was serving.
         _loraStack?.Dispose();
     }
+
+    /// <summary>The negative prompt this recipe encodes: the request's own, or upstream's default
+    /// (<see cref="WanVideoRecipe.DefaultNegativePrompt"/>) when it is null or blank.</summary>
+    /// <param name="request">The video request.</param>
+    internal static string ResolveNegativePrompt(VideoRequest request) =>
+        RecipeNegativePrompt.OrDefault(request.NegativePrompt, WanVideoRecipe.DefaultNegativePrompt);
 }
