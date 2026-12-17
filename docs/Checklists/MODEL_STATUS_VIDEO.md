@@ -516,6 +516,11 @@ were not compared ([parity](PARITY_VERIFICATION.md)).
 **Negative prompt:** without one the recipe uses upstream's own (Wan's Chinese list). `hartsy video` without `-n` sends the CLI's English text
 instead.
 
+**API.** `POST /v1/native/video/stream` ran a 480x272 clip of 5 frames and 8 steps on the same card, with upstream's negative prompt and with
+none: every step and frame arrived as an event, and all frames equal the CLI's.
+
+**Host memory:** up to 18.7 GB in the long clip. In a short run it peaked at 15 GB while the umT5 encoder loaded and ran, before sampling.
+
 **Not done:** the 14B models, the world model, a SwarmUI class, preview pictures while it samples, AMD and Intel cards.
 
 ### Wan 2.1 VACE-1.3B
