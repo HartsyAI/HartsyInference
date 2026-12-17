@@ -156,7 +156,9 @@ public sealed class Yue2ResidencyTests
         try
         {
             using Yue2Pipeline pipeline = TinyYue2.Pipeline();
-            probe.Refuse = (_, _, _) => true;
+            // Both transformers add, so refusing every op would end the song before its decode; only the decoder convolves.
+            Func<string, Tensor, int, bool> onlyTheDecoder = (op, _, _) => op == "Conv1d";
+            probe.Refuse = onlyTheDecoder;
 
             OutOfVramException error = Assert.Throws<OutOfVramException>(() => pipeline.Generate(probe.Backend, Request()));
 
@@ -171,7 +173,7 @@ public sealed class Yue2ResidencyTests
             AssertSameSong(Song(LowVramMode.ForceOff, Request(), out ResidencyRecorder plain), repeat);
             plain.Dispose();
 
-            probe.Refuse = (_, _, _) => true;
+            probe.Refuse = onlyTheDecoder;
             Assert.True(Assert.Throws<OutOfVramException>(() => pipeline.Generate(probe.Backend, Request())).RetryCannotHelp);
         }
         finally

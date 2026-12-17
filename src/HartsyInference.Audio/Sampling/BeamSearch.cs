@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Dsp;
+using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Audio.Sampling;
 
@@ -161,7 +162,7 @@ public static class BeamSearch
     internal static void ProcessLogits(Span<float> row, BeamSearchSettings s, int generated, HashSet<int> seen,
         float[] scratch, int[] order)
     {
-        LogSoftmax(row);
+        LogSumExp.LogSoftmaxInPlace(row);
         if (s.RepetitionPenalty != 1f)
         {
             foreach (int t in seen)
@@ -177,16 +178,6 @@ public static class BeamSearch
             for (int v = 0; v < row.Length; v++) row[v] /= s.Temperature;
         if (s.TopK != 0) TopK(row, Math.Max(s.TopK, MinTokensToKeep), scratch);
         if (s.TopP < 1f) TopP(row, s.TopP, scratch, order);
-    }
-
-    private static void LogSoftmax(Span<float> row)
-    {
-        float max = float.NegativeInfinity;
-        foreach (float v in row) max = MathF.Max(max, v);
-        double sum = 0;
-        foreach (float v in row) sum += MathF.Exp(v - max);
-        float lse = max + (float)Math.Log(sum);
-        for (int v = 0; v < row.Length; v++) row[v] -= lse;
     }
 
     // HF TopKLogitsWarper: everything below the k-th largest score is removed (ties with it are kept).

@@ -272,6 +272,9 @@ public sealed class DuoSpeechSelectionTests : IDisposable
     [InlineData("whisper/base", false)]
     [InlineData("audio/stt/openai--whisper-base", false)]
     [InlineData("moonshine:tiny", false)]
+    [InlineData("coheretranscribe", false)]
+    [InlineData("coheretranscribenano", false)]
+    [InlineData("coheretranscribe:nano", false)]
     public void IdsAndFoldersAreToldApartBySyntax(string reference, bool id) => Assert.Equal(id, DuoSpeechSelection.IsWhisperId(reference));
 
     /// <summary>The service resolves through the same code before anything loads, so an unknown reference, an unknown engine and a missing id give the
