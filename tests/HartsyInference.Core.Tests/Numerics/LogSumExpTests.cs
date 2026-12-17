@@ -70,4 +70,34 @@ public sealed class LogSumExpTests
 
         LogSumExp.LogSoftmaxInPlace([]);
     }
+
+    /// <summary>The method as <c>BeamSearch</c> had it before it moved here (private, <c>MathF.Exp</c> summed in double): the moved one must give the same bits.</summary>
+    private static void FormerBeamSearchLogSoftmax(Span<float> row)
+    {
+        float max = float.NegativeInfinity;
+        foreach (float v in row) max = MathF.Max(max, v);
+        double sum = 0;
+        foreach (float v in row) sum += MathF.Exp(v - max);
+        float lse = max + (float)Math.Log(sum);
+        for (int v = 0; v < row.Length; v++) row[v] -= lse;
+    }
+
+    [Fact]
+    public void LogSoftmaxInPlace_IsBitIdenticalToTheMethodBeamSearchHadBeforeItMoved()
+    {
+        Random random = new(5);
+        foreach (int width in new[] { 1, 2, 7, 96, 1000, 51865 })
+        {
+            float[] row = new float[width];
+            for (int i = 0; i < width; i++) row[i] = (float)(random.NextDouble() * 40 - 20);
+            if (width > 3) row[2] = float.NegativeInfinity;
+            float[] expected = [.. row];
+            FormerBeamSearchLogSoftmax(expected);
+            float[] actual = [.. row];
+
+            LogSumExp.LogSoftmaxInPlace(actual);
+
+            for (int i = 0; i < width; i++) Assert.Equal(BitConverter.SingleToInt32Bits(expected[i]), BitConverter.SingleToInt32Bits(actual[i]));
+        }
+    }
 }
