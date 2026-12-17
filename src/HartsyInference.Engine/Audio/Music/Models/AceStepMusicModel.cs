@@ -536,7 +536,8 @@ internal static class AceStepMusicModel
         vocoder.LoadWeights(vocoderWeights);
         T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(T5TextEncoderConfig.Umt5Base));
         textEncoder.LoadWeights(textWeights);
-        T5Tokenizer textTokenizer = T5Tokenizer.CreateUmt5(maxLength: 256);
+        // Upstream tokenizes the tags uncleaned with the Hugging Face tokenizer.json of umT5 (no byte fallback).
+        T5Tokenizer textTokenizer = T5Tokenizer.CreateUmt5(256, SentencePieceIdOptions.HuggingFaceFast);
         AceStepLyricTokenizer lyricTokenizer = AceStepLyricTokenizer.FromTokenizerJson(lyricVocabPath);
 
         AceStepPipeline pipeline = scope.Add(new AceStepPipeline(context.Backend, dit, dcae, vocoder, config));
