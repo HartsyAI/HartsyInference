@@ -2567,8 +2567,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // temp — the dominant decode cost. k is always a multiple of 256 for Q4_K. Larger m (prefill)
             // falls through to the cuBLAS GEMM, which is efficient at m≥ a few hundred.
             // !rowRange: every fused GEMV below hands the kernel the un-offset pWeight and returns, so a row range
-            // would silently read from row 0. They are decode-shaped (m<=8) and no row-range caller is, so forcing
-            // the general GEMM costs nothing rather than needing an offset threaded through each launcher.
+            // would silently read from row 0. A row range of a dense 16-bit weight takes the GEMV after this block,
+            // on offset pointers; the quantized ones go to the general GEMM.
             if (!rowRange && m <= 8 && input.DType == DType.F32 && output.DType == DType.F32)
             {
                 // dp4a int8-activation paths (standard profile, kill-switch numerics.dp4aOn=false): quantize the
@@ -2726,6 +2726,26 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     cachedOutput = true;
                     return;
                 }
+            }
+
+            // A row range of a dense 16-bit weight takes the same GEMV on offset pointers: its rows are whole and contiguous, so
+            // the range reads exactly the rows the full product reads. Without this the range fell to the 16-bit GEMM below,
+            // which rounds the F32 activation to the weight's dtype, and the rows of a range differed from the same rows of the
+            // full product by about 1e-3 of their size.
+            if (rowRange && m <= 8 && input.DType == DType.F32 && output.DType == DType.F32 && !int8Unpack
+                && blockScales.BlockScaleDevice == 0 && EnableBf16Gemv && weight.Fp8ScaleFactor == 1f && _kernels!.HasFloatGemv
+                && (weight.DType == DType.BF16 || weight.DType == DType.F16))
+            {
+                ulong rangeWeight = pWeight + (ulong)((long)weightRowOffset * k * weight.DType.SizeInBytes);
+                // A range's bias has the output's dtype (checked above), F32 here.
+                ulong rangeBias = bias is null ? 0 : pBias + (ulong)((long)weightRowOffset * sizeof(float));
+                if (weight.DType == DType.BF16)
+                    _kernels!.LaunchMulMatVecBf16F32(pOutput, pInput, rangeWeight, rangeBias, n, k, m, _stream.Handle);
+                else
+                    _kernels!.LaunchMulMatVecF16F32(pOutput, pInput, rangeWeight, rangeBias, n, k, m, _stream.Handle);
+                GpuTransferHelper.CacheActivation(output, pOutput, outBytes);
+                cachedOutput = true;
+                return;
             }
 
             // For ComfyUI fp8_scaled checkpoints, every FP8 weight has a per-tensor scalar scale.
