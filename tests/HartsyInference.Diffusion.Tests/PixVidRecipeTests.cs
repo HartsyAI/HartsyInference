@@ -31,8 +31,7 @@ public sealed class PixVidRecipeTests
     {
         PixVidRelease? release = null;
         InFolder(Config("pixvid-t2v", "t2v-14b-960p", pool: 2), path => release = PixVidRelease.ReadBeside(path));
-        using Tensor scale = Tensor.FromSpan<float>(new TensorShape([]), [2.85f]);
-        using Tensor mean = Tensor.FromSpan<float>(new TensorShape(3), [0, 0, 0]), std = Tensor.FromSpan<float>(new TensorShape(3), [1, 1, 1]);
+        using Tensor scale = Values(2.85f), mean = Values(0, 0, 0), std = Values(1, 1, 1);
         Dictionary<string, Tensor> weights = new() { ["lift.scale"] = scale, ["lift.mean"] = mean, ["lift.std"] = std };
 
         Assert.Equal(2, release!.Pool);
@@ -114,6 +113,13 @@ public sealed class PixVidRecipeTests
 
         PixVidRecipePipeline.CheckSize(Settings(832, 480), release, 16);
         Assert.Throws<NotSupportedException>(() => PixVidRecipePipeline.CheckSize(Settings(840, 480), release, 16));
+    }
+
+    private static Tensor Values(params float[] values)
+    {
+        Tensor tensor = new(new TensorShape(values.Length), DType.F32);
+        values.CopyTo(tensor.AsSpan<float>());
+        return tensor;
     }
 
     private static string Config(string type, string name, int pool = 1) =>
