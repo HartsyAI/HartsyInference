@@ -181,9 +181,9 @@ internal static class Qwen4GgufWeights
         string ek = Prefix + $"layers.{cfg.PleLayers.First()}.ple.ple_embedding.";
         Dictionary<string, long[]> i64 = new(StringComparer.Ordinal)
         {
-            [ek + "layer_multipliers"] = I64(m, "qwen4exp.ple.layer_multipliers"),
-            [ek + "ngram_heads_offsets"] = I64(m, "qwen4exp.ple.head_offsets"),
-            [ek + "ngram_heads_vocab_sizes"] = I64(m, "qwen4exp.ple.head_vocab_sizes"),
+            [ek + "layer_multipliers"] = I64(m, $"{Qwen4GgufArchitecture.Of(m)}.ple.layer_multipliers"),
+            [ek + "ngram_heads_offsets"] = I64(m, $"{Qwen4GgufArchitecture.Of(m)}.ple.head_offsets"),
+            [ek + "ngram_heads_vocab_sizes"] = I64(m, $"{Qwen4GgufArchitecture.Of(m)}.ple.head_vocab_sizes"),
         };
         // Rows are decoded from the mapping when the PLE layer reads them: the whole table is ~160M rows, never F32 in host memory.
         GgufRowTable source = new(table, (int)table.Shape[0], (int)table.Shape[1], i64);

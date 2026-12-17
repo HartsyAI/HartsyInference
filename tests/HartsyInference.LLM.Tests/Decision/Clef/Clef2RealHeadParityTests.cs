@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests;
 using Xunit;
@@ -17,7 +18,8 @@ namespace HartsyInference.LLM.Tests.Decision.Clef;
 /// <c>tiktoken.model</c>, <c>tokenizer_config.json</c> and <c>config.json</c> sit beside it.</summary>
 public sealed class Clef2RealHeadParityTests(ITestOutputHelper output)
 {
-    private const string EnvVar = "CLEF2_JOINT_HEAD";
+    private const string EnvVar = "CLEF2_JOINT_HEAD", EnvGguf = "CLEF2_GGUF";
+    private const double GgufLogitTolerance = 2e-2;   // measured 6.5e-3 on 2026-12-17 (Q8_0 matrices of the Q4_K_M file, 455 tokens)
     private const double LogitTolerance = 1e-4;   // measured 1.8e-6 on 2026-12-16 (CPU F32 head, 455 tokens)
 
     [RealWeightsFact(EnvVar)]
@@ -45,6 +47,37 @@ public sealed class Clef2RealHeadParityTests(ITestOutputHelper output)
         Dictionary<string, Tensor> weights = loader.Descriptors.Keys.ToDictionary(k => k, loader.GetTensor);
         using ClefJointHead head = new(config);
         head.LoadWeights(weights);
+        double worst = WorstLogitError(head, config, record, reference.RootElement);
+        output.WriteLine($"real head, {record.InputIds.Length} tokens, {record.Questions.Length} questions: worst |dlogit| {worst:E2}");
+        Assert.True(worst <= LogitTolerance, $"worst |dlogit| {worst:E2} exceeds {LogitTolerance:E0}");
+    }
+
+    /// <summary>The same head read from the Q8_0 and BF16 tensors of the real GGUF (<c>CLEF2_GGUF</c>, <see cref="ClefGgufHead"/>) against the same python reference. The file's
+    /// matrices are Q8_0, so the logits move by the quantisation; the tolerance is the measured worst error with room, and a wrongly mapped tensor misses it by orders of magnitude.</summary>
+    [RealWeightsFact(EnvGguf, EnvVar)]
+    [Trait("Category", "Integration")]
+    public void HeadFromTheGguf_OnTheRealWeights_StaysCloseToTheReleasesPython()
+    {
+        string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable(EnvVar)!)!;
+        using JsonDocument reference = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Clef2", "clef2_real_head.json")));
+        using JsonDocument modelConfig = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "config.json")));
+        int vocab = modelConfig.RootElement.GetProperty("text_config").GetProperty("vocab_size").GetInt32();
+        using GgufModelLoader.LoadedGgufModel file = GgufModelLoader.Load(Environment.GetEnvironmentVariable(EnvGguf)!);
+        using ClefGgufHead gguf = ClefGgufHead.Read(file.Metadata, file.Weights);
+        ClefEncodedRecord record = new ClefRecordEncoder(Qwen4GgufTokenizer.Load(file.Metadata), normalizeNfc: false).Encode(reference.RootElement.GetProperty("request"));
+        Assert.Equal(reference.RootElement.GetProperty("input_ids").EnumerateArray().Select(static e => e.GetInt32()), record.InputIds);
+        using ClefJointHead head = new(gguf.Config);
+        head.LoadWeights(gguf.Weights, gguf.PriorScale, gguf.JointScale, gguf.Gate);
+
+        double worst = WorstLogitError(head, gguf.Config, record, reference.RootElement);
+
+        output.WriteLine($"real head from the Q4_K_M GGUF, {record.InputIds.Length} tokens, {record.Questions.Length} questions: worst |dlogit| {worst:E2}; vocab {vocab}");
+        Assert.True(worst <= GgufLogitTolerance, $"worst |dlogit| {worst:E2} exceeds {GgufLogitTolerance:E0}");
+    }
+
+    private static double WorstLogitError(ClefJointHead head, ClefJointHeadConfig config, ClefEncodedRecord record, JsonElement referenceRoot)
+    {
+        JsonElement reference = referenceRoot;
         int seq = record.InputIds.Length, width = config.HiddenSize;
         float[] hidden = new float[seq * width];
         for (int i = 0; i < seq; i++)
@@ -58,7 +91,7 @@ public sealed class Clef2RealHeadParityTests(ITestOutputHelper output)
 
         float[][] logits = head.Forward(backend, hidden, seq, record.InputIds, record.Questions, token => EmbeddingRow(token, width));
 
-        JsonElement[] expected = [.. reference.RootElement.GetProperty("questions").EnumerateArray()];
+        JsonElement[] expected = [.. reference.GetProperty("questions").EnumerateArray()];
         Assert.Equal(expected.Length, logits.Length);
         double worst = 0;
         for (int q = 0; q < expected.Length; q++)
@@ -71,8 +104,7 @@ public sealed class Clef2RealHeadParityTests(ITestOutputHelper output)
                 worst = Math.Max(worst, Math.Abs(want[o] - logits[q][o]));
             }
         }
-        output.WriteLine($"real head, {seq} tokens, {expected.Length} questions: worst |dlogit| {worst:E2}");
-        Assert.True(worst <= LogitTolerance, $"worst |dlogit| {worst:E2} exceeds {LogitTolerance:E0}");
+        return worst;
     }
 
     private static float[] EmbeddingRow(int token, int width)

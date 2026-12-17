@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.Tests;
 using Xunit;
@@ -15,13 +16,24 @@ namespace HartsyInference.LLM.Tests.Decision.Clef;
 /// the release's <c>tiktoken.model</c> (its <c>tokenizer_config.json</c> and <c>config.json</c> sit beside it).</summary>
 public sealed class Clef2TokenizerParityTests(ITestOutputHelper output)
 {
-    private const string EnvVar = "CLEF2_TIKTOKEN_MODEL";
+    private const string EnvVar = "CLEF2_TIKTOKEN_MODEL", EnvGguf = "CLEF2_GGUF";
 
     [RealWeightsFact(EnvVar)]
     [Trait("Category", "Integration")]
-    public void Encode_EqualsTheReleasesIds_OnEveryCase()
+    public void Encode_EqualsTheReleasesIds_OnEveryCase() => AssertEveryCase(Load(), "release");
+
+    /// <summary>The tokenizer the real <c>clef2</c> GGUF carries (<c>CLEF2_GGUF</c>, read by <see cref="Qwen4GgufTokenizer"/>) on the same cases: the converter's merges
+    /// and the unused slots read back as the release's reserved tokens give the release's ids.</summary>
+    [RealWeightsFact(EnvGguf)]
+    [Trait("Category", "Integration")]
+    public void Encode_WithTheGgufsTokenizer_EqualsTheReleasesIds_OnEveryCase()
     {
-        GgufTokenizer tokenizer = Load();
+        using GgufModelLoader.LoadedGgufModel file = GgufModelLoader.Load(Environment.GetEnvironmentVariable(EnvGguf)!);
+        AssertEveryCase(Qwen4GgufTokenizer.Load(file.Metadata), "gguf");
+    }
+
+    private void AssertEveryCase(GgufTokenizer tokenizer, string label)
+    {
         using JsonDocument reference = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Clef2", "clef2_tokenizer_cases.json")));
         int cases = 0;
         List<string> failures = [];
@@ -43,7 +55,7 @@ public sealed class Clef2TokenizerParityTests(ITestOutputHelper output)
                 failures.Add($"case {cases} [{category}] ({Escape(text)}): expected {expected.Length} ids, got {actual.Length}");
             }
         }
-        output.WriteLine($"{cases - failures.Count} of {cases} cases equal; " + string.Join(", ", perCategory.OrderBy(static p => p.Key).Select(static p => $"{p.Key} {p.Value}")));
+        output.WriteLine($"{label}: {cases - failures.Count} of {cases} cases equal; " + string.Join(", ", perCategory.OrderBy(static p => p.Key).Select(static p => $"{p.Key} {p.Value}")));
         Assert.True(failures.Count == 0, string.Join("\n", failures.Take(8)));
         Assert.True(cases >= 300, $"only {cases} cases");
     }
