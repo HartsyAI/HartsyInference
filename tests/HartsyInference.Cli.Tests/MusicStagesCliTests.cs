@@ -104,11 +104,11 @@ public sealed class MusicStagesCliTests : IDisposable
         Assert.Null(request.ResumeFrom);
         Assert.Null(request.ResumeStage);
         Assert.Null(request.Decoder);
-        Assert.Equal(0, request.Seed);
+        Assert.Null(request.Seed);
     }
 
     [Fact]
-    public void AResumeThatNamesNoSeedKeepsTheBundlesAndOneThatNamesOneUsesIt()
+    public void AResumeThatNamesNoSeedLeavesItToTheBundleAndOneThatNamesOneUsesIt()
     {
         string bundle = Bundle(seed: 42);
         ParamState keeps = new(Modality.Music);
@@ -117,7 +117,7 @@ public sealed class MusicStagesCliTests : IDisposable
         gives.Put("from-stages", bundle);
         gives.Put("seed", "7");
 
-        Assert.Equal(42, GenerationDispatch.BuildMusicRequest("", keeps).Seed);
+        Assert.Null(GenerationDispatch.BuildMusicRequest("", keeps).Seed);
         Assert.Equal(7, GenerationDispatch.BuildMusicRequest("", gives).Seed);
     }
 
@@ -178,6 +178,22 @@ public sealed class MusicStagesCliTests : IDisposable
         Assert.Equal("takes/two", songs[1].Stem);
         Assert.Equal("one", songs[0].Stem);
         Assert.Equal([1, 4, 5], songs.Select(s => s.Line));
+    }
+
+    [Fact]
+    public void ABatchLineThatResumesAndNamesNoSeedLeavesTheSeedToTheBundle()
+    {
+        MusicRequest defaults = new() { Prompt = "", Genre = "pop", Duration = 30 };
+        IReadOnlyList<MusicBatchSong> songs = MusicBatchFile.Parse([
+            """{"id":"resumed","resumeFrom":"AAEC","resumeStage":"acoustic"}""",
+            """{"id":"named","resumeFrom":"AAEC","resumeStage":"acoustic","seed":5}""",
+            """{"id":"fresh"}""",
+        ], defaults, out IReadOnlyList<string> errors);
+
+        Assert.Empty(errors);
+        Assert.Null(songs[0].Request.Seed);
+        Assert.Equal(5, songs[1].Request.Seed);
+        Assert.Null(songs[2].Request.Seed);
     }
 
     [Fact]

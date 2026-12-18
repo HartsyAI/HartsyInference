@@ -643,11 +643,6 @@ public static class GenerationDispatch
         return File.Exists(trimmed) ? File.ReadAllBytes(trimmed) : throw new FileNotFoundException($"Stage bundle not found: {trimmed}");
     }
 
-    /// <summary>The seed a bundle was made with, so a resume that names none keeps it; 0 when the bundle records none.</summary>
-    private static int SeedOf(byte[] bundle)
-        => StageBundleInfo.Read(bundle).Request.TryGetValue(nameof(MusicRequest.Seed), out string? seed)
-            && int.TryParse(seed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : 0;
-
     /// <summary>Writes the bundle of a finished run to the file the user named, and returns where; null when none was named, in which case the artifact carries the bundle as a companion beside the WAV.</summary>
     private static string? SaveStagesFile(AudioResult result, ParamState parameters)
     {
@@ -666,9 +661,10 @@ public static class GenerationDispatch
     internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
         byte[]? resumeFrom = LoadStageBundle(parameters.GetStringOrNull("from-stages"));
-        // A negative seed is the CLI's "none given": 0 for a new song, and the bundle's own for a resume, which only then gives the song it was made from.
+        // A negative seed is the CLI's "none given": the request carries null, and the engine gives it the seed a resume's bundle was made with, or 0 for a new song.
+        // Null, not 0, so a batch's shared defaults never stamp a seed onto a line that resumes a bundle.
         int given = parameters.GetInt("seed", -1);
-        int seed = given >= 0 ? given : resumeFrom is null ? 0 : SeedOf(resumeFrom);
+        int? seed = given >= 0 ? given : null;
         return new MusicRequest
         {
             Vram = ParseVramOverrides(parameters),
