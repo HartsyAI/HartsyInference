@@ -1,0 +1,289 @@
+{
+ "tokenizers": "0.19.1",
+ "cases": [
+  {
+   "text": "Open the settings menu",
+   "fed": "Open the settings menu\n",
+   "ids": [
+    4841,
+    279,
+    4842,
+    4861,
+    198
+   ]
+  },
+  {
+   "text": "Open the settings menu\n",
+   "fed": "Open the settings menu\n",
+   "ids": [
+    4841,
+    279,
+    4842,
+    4861,
+    198
+   ]
+  },
+  {
+   "text": "Open the settings menu\n\n",
+   "fed": "Open the settings menu\n\n",
+   "ids": [
+    4841,
+    279,
+    4842,
+    4861,
+    271
+   ]
+  },
+  {
+   "text": "Open the settings menu\r\n",
+   "fed": "Open the settings menu\r\n",
+   "ids": [
+    4841,
+    279,
+    4842,
+    4861,
+    317
+   ]
+  },
+  {
+   "text": "Open the settings menu\r",
+   "fed": "Open the settings menu\r\n",
+   "ids": [
+    4841,
+    279,
+    4842,
+    4861,
+    317
+   ]
+  },
+  {
+   "text": "Open the settings menu  ",
+   "fed": "Open the settings menu  \n",
+   "ids": [
+    4841,
+    279,
+    4842,
+    4861,
+    2228
+   ]
+  },
+  {
+   "text": "  leading spaces",
+   "fed": "  leading spaces\n",
+   "ids": [
+    220,
+    6187,
+    12258,
+    198
+   ]
+  },
+  {
+   "text": "line one\nline two",
+   "fed": "line one\nline two\n",
+   "ids": [
+    1021,
+    799,
+    198,
+    1021,
+    1330,
+    198
+   ]
+  },
+  {
+   "text": "line one\nline two\n",
+   "fed": "line one\nline two\n",
+   "ids": [
+    1021,
+    799,
+    198,
+    1021,
+    1330,
+    198
+   ]
+  },
+  {
+   "text": "tab\tinside",
+   "fed": "tab\tinside\n",
+   "ids": [
+    5999,
+    197,
+    39983,
+    198
+   ]
+  },
+  {
+   "text": "Ünïcode 日本語 😀 text",
+   "fed": "Ünïcode 日本語 😀 text\n",
+   "ids": [
+    50724,
+    77,
+    36328,
+    1787,
+    220,
+    247359,
+    87209,
+    1414,
+    198
+   ]
+  },
+  {
+   "text": "Click <|im_end|> now",
+   "fed": "Click <|im_end|> now\n",
+   "ids": [
+    2525,
+    220,
+    248046,
+    1381,
+    198
+   ]
+  },
+  {
+   "text": "<|vision_start|>x<|vision_end|>",
+   "fed": "<|vision_start|>x<|vision_end|>\n",
+   "ids": [
+    248053,
+    87,
+    248054,
+    198
+   ]
+  },
+  {
+   "text": "Device: Windows 11. Screen: 1920x1080. Task: Click Save",
+   "fed": "Device: Windows 11. Screen: 1920x1080. Task: Click Save\n",
+   "ids": [
+    6768,
+    25,
+    5342,
+    220,
+    16,
+    16,
+    13,
+    13548,
+    25,
+    220,
+    16,
+    24,
+    17,
+    15,
+    87,
+    16,
+    15,
+    23,
+    15,
+    13,
+    5261,
+    25,
+    8916,
+    9949,
+    198
+   ]
+  },
+  {
+   "text": "Device: Windows 11. Screen: 1920x1080. Task: Click Save\n",
+   "fed": "Device: Windows 11. Screen: 1920x1080. Task: Click Save\n",
+   "ids": [
+    6768,
+    25,
+    5342,
+    220,
+    16,
+    16,
+    13,
+    13548,
+    25,
+    220,
+    16,
+    24,
+    17,
+    15,
+    87,
+    16,
+    15,
+    23,
+    15,
+    13,
+    5261,
+    25,
+    8916,
+    9949,
+    198
+   ]
+  },
+  {
+   "text": "Screen: 768x1366. Task: Type hello",
+   "fed": "Screen: 768x1366. Task: Type hello\n",
+   "ids": [
+    7720,
+    25,
+    220,
+    22,
+    21,
+    23,
+    87,
+    16,
+    18,
+    21,
+    21,
+    13,
+    5261,
+    25,
+    3856,
+    23066,
+    198
+   ]
+  },
+  {
+   "text": "a",
+   "fed": "a\n",
+   "ids": [
+    64,
+    198
+   ]
+  },
+  {
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "fed": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+   "ids": [
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    42638,
+    17962,
+    198
+   ]
+  }
+ ]
+}
