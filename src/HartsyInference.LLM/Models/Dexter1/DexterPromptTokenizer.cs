@@ -59,16 +59,13 @@ public sealed class DexterPromptTokenizer
     public IReadOnlyList<int> Marker(string text)
     {
         ArgumentException.ThrowIfNullOrEmpty(text);
-        if (!_markers.TryGetValue(text, out int[]? ids))
+        return _markers.GetOrAdd(text, static (marker, tokenizer) =>
         {
-            ids = _tokenizer.Encode(text, addSpecial: true);
-            if (ids.Length == 0)
-            {
-                throw new InvalidDataException($"The tokenizer produced no ids for the time marker '{text}'.");
-            }
-            _markers[text] = ids;
-        }
-        return ids;
+            int[] ids = tokenizer.Encode(marker, addSpecial: true);
+            return ids.Length == 0
+                ? throw new InvalidDataException($"The tokenizer produced no ids for the time marker '{marker}'.")
+                : ids;
+        }, _tokenizer);
     }
 
     /// <summary>A prefix layout builder whose markers and image brackets come from this tokenizer.</summary>

@@ -43,6 +43,7 @@ public sealed class DexterPromptTokenizerRealTests(ITestOutputHelper output)
         DexterPromptTokenizer tokenizer = DexterPromptTokenizer.Open(Environment.GetEnvironmentVariable("DEXTER_REAL_PARITY_DIR")!);
         string path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Dexter1", "prompt_newline_reference.json");
         using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.NotEmpty(document.RootElement.GetProperty("cases").EnumerateArray());
         int expectedCases = document.RootElement.GetProperty("cases").GetArrayLength();
         int checkedCases = 0;
         foreach (JsonElement c in document.RootElement.GetProperty("cases").EnumerateArray())

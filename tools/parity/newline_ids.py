@@ -26,13 +26,15 @@ PROMPTS = [
     "Device: Windows 11. Screen: 1920x1080. Task: Click Save\n",
     "Screen: 768x1366. Task: Type hello",
     "a",
-    "\n",
     "x" * 300,
 ]
 
 tok = Tokenizer.from_file(TOKENIZER)
 cases = []
 for text in PROMPTS:
+    if not text.strip():
+        # Task() refuses whitespace-only text, so the fixture leaves it out
+        continue
     fed = text if text.endswith("\n") else text + "\n"
     enc = tok.encode(fed, add_special_tokens=True)
     cases.append({"text": text, "fed": fed, "ids": list(enc.ids)})
