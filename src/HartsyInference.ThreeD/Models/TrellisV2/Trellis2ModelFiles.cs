@@ -83,10 +83,7 @@ public sealed record Trellis2ModelFiles
             Dino = Find("DINOv3 " + DinoFile, DinoCandidates(dir)),
             TextureFlow512 = FindOptional(Path.Combine(dir, TextureFlow512File)),
             TextureFlow1024 = FindOptional(Path.Combine(dir, TextureFlow1024File)),
-            TextureDecoder = FindOptional(
-                Path.Combine(dir, TextureDecoderFile),
-                Path.Combine(Parent(dir), "TRELLIS2-ShapeVAE", TextureDecoderFile),
-                Path.Combine(Root(dir), "TRELLIS2-ShapeVAE", TextureDecoderFile)),
+            TextureDecoder = FindOptional(TextureDecoderCandidates(dir)),
         };
         if (missing.Count > 0)
             throw new FileNotFoundException("TRELLIS.2 files not found: " + string.Join(" | ", missing));
@@ -99,6 +96,14 @@ public sealed record Trellis2ModelFiles
         Path.Combine(dir, ShapeDecoderFile),
         Path.Combine(Parent(dir), "TRELLIS2-ShapeVAE", ShapeDecoderFile),
         Path.Combine(Root(dir), "TRELLIS2-ShapeVAE", ShapeDecoderFile),
+    ];
+
+    /// <summary>Where the texture decoder may sit for a model folder <paramref name="dir"/>: as for <see cref="ShapeDecoderCandidates"/>.</summary>
+    internal static string[] TextureDecoderCandidates(string dir) =>
+    [
+        Path.Combine(dir, TextureDecoderFile),
+        Path.Combine(Parent(dir), "TRELLIS2-ShapeVAE", TextureDecoderFile),
+        Path.Combine(Root(dir), "TRELLIS2-ShapeVAE", TextureDecoderFile),
     ];
 
     /// <summary>Where the DINOv3 encoder may sit for a model folder <paramref name="dir"/>: under <c>Vision/Dinov3</c> or <c>DINOv3</c> at the models root or beside it.</summary>

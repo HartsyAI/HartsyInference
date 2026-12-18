@@ -22,9 +22,10 @@ public static class UvUnwrapper
         foreach (int i in mesh.Indices)
             if ((uint)i >= (uint)mesh.VertexCount)
                 throw new ArgumentException("A triangle index lies outside the vertex array.", nameof(mesh));
-        if (options.ConeHalfAngleDegrees is <= 0 or >= 90 || options.AbsorbConeHalfAngleDegrees is <= 0 or >= 90 || options.SteepAbsorbConeHalfAngleDegrees is <= 0 or >= 90 || options.SteepAbsorbMaxAreaRatio < 0 || options.AbsorbBelowFaces < 0
+        // The chart cone may be a full hemisphere (90 degrees): the release's chart clustering defaults to pi/2 (bake.py UV_CHARTS).
+        if (options.ConeHalfAngleDegrees is <= 0 or > 90 || options.AbsorbConeHalfAngleDegrees is <= 0 or >= 90 || options.SteepAbsorbConeHalfAngleDegrees is <= 0 or >= 90 || options.SteepAbsorbMaxAreaRatio < 0 || options.AbsorbBelowFaces < 0
             || options.TextureSize <= 0 || options.PaddingTexels < 0 || options.MinPaddingTexels < 0)
-            throw new ArgumentOutOfRangeException(nameof(options), "Cone angles must be in (0,90) and sizes must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(options), "The chart cone must be in (0,90]; the absorb cones in (0,90); sizes must be positive.");
 
         FaceData data = new(mesh);
         List<UvChart> charts = BuildCharts(mesh, data, options, cancellationToken);

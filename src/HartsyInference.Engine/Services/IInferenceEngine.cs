@@ -115,4 +115,7 @@ public interface IInferenceEngine : IDisposable
 
     /// <summary>Brain-signal encoders: a recording to tokens (Universal Brain, EEG).</summary>
     ISignalService Signals { get; }
+
+    /// <summary>Live music streams that take style changes while they run (Magenta RT).</summary>
+    ILiveMusicService LiveMusic { get; }
 }

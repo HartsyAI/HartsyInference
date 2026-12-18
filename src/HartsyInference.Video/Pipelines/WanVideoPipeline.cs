@@ -994,16 +994,24 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
         if (_transformer2 is not null || stream?.Streaming == true)
             return null;
         int contextTokens = (int)Math.Max(promptEmbeds.Shape[0], negativeEmbeds.Shape[0]);
-        long need = WanActivationReserveBytes(tokens, _config.InnerDim, blockAct.SizeInBytes)
-            + _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, blockAct);
-        long free = Backend.FreeMemoryBytes();
+        return OpenTextKvCache(_transformer, Backend, second, contextTokens,
+            WanActivationReserveBytes(tokens, _config.InnerDim, blockAct.SizeInBytes), blockAct);
+    }
+
+    /// <summary>Opens a fully resident transformer's text cross-attention K/V cache for two contexts of <paramref name="contextTokens"/> rows when
+    /// every backend the loop runs on keeps <paramref name="reserveBytes"/> free beside it; null otherwise.</summary>
+    internal static IDisposable? OpenTextKvCache(WanVideoTransformer transformer, IBackend backend, IBackend? second, int contextTokens,
+        long reserveBytes, DType blockAct)
+    {
+        long need = reserveBytes + transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, blockAct);
+        long free = backend.FreeMemoryBytes();
         if (free < need || second?.FreeMemoryBytes() < need)
         {
             // A backend that reports no free VRAM (the CPU) skips the cache without a line.
             if (free > 0) Logs.Info($"Wan text cross-attention K/V cache off: under {need >> 20} MB free beside the resident DiT.");
             return null;
         }
-        return _transformer.CacheTextCrossAttentionKv(blockAct);
+        return transformer.CacheTextCrossAttentionKv(blockAct);
     }
 
     /// <summary>The dtype the T2V/TI2V loop's attention and FFN branches compute in: F16 only when no forward can take an F32
