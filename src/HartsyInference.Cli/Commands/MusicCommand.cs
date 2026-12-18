@@ -225,6 +225,24 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         // --model-path is an override for a local checkpoint (or a user-placed ACE-Step/YuE folder); it is NOT
         // required — every catalog music model (musicgen, audiogen, acestep, yue, stableaudio, heartmula)
         // self-downloads through the engine's audio cache, same as the speech/transcribe commands.
+        ParamState parameters = BuildParameters(settings);
+
+        ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
+        string label = CommandRunner.ResolveLabel(spec, settings.Model);
+
+        (int? gpu, EngineOptions? engineOptions) = PlacementCli.Build(settings, settings.Backend,
+            HartsyInference.Engine.Modality.Music, PlacementCli.TryModelBytes(settings.Model));
+        if (settings.Batch is not null)
+        {
+            return MusicBatch.Run(settings.Batch.Trim().Trim('"'), settings, parameters, spec, label, gpu, engineOptions);
+        }
+        return CommandRunner.Run(Modality.Music, spec, settings.Prompt ?? "", parameters, settings.Backend, settings.Quiet,
+            settings.Output, label, showResponseRule: false, gpu, engineOptions);
+    }
+
+    /// <summary>The parameters a music command sends to the engine, built from its settings. Internal so a test can check the flag mapping.</summary>
+    internal static ParamState BuildParameters(Settings settings)
+    {
         ParamState parameters = new ParamState(Modality.Music) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         PutIfSet(parameters, "duration", settings.Duration);
         PutIfSet(parameters, "seed", settings.Seed);
@@ -264,18 +282,7 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
         parameters.Put("from-stages", settings.FromStages ?? "");
         parameters.Put("stage", settings.Stage ?? "");
         parameters.Put("vae", settings.Vae ?? "");
-
-        ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
-        string label = CommandRunner.ResolveLabel(spec, settings.Model);
-
-        (int? gpu, EngineOptions? engineOptions) = PlacementCli.Build(settings, settings.Backend,
-            HartsyInference.Engine.Modality.Music, PlacementCli.TryModelBytes(settings.Model));
-        if (settings.Batch is not null)
-        {
-            return MusicBatch.Run(settings.Batch.Trim().Trim('"'), settings, parameters, spec, label, gpu, engineOptions);
-        }
-        return CommandRunner.Run(Modality.Music, spec, settings.Prompt ?? "", parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: false, gpu, engineOptions);
+        return parameters;
     }
 
     /// <summary>Writes an optional flag only when the user actually passed it, so an unset knob stays null in the
