@@ -232,6 +232,15 @@ public sealed class ParamState
                 _values["fps"] = "";
                 _values["seed"] = "-1";
                 break;
+            case Modality.LiveMusic:
+                // Empty = the model's own value; the seed is fixed so a rendered stream repeats.
+                _values["seconds"] = "";
+                _values["then"] = "";
+                _values["seed"] = "0";
+                _values["temperature"] = "";
+                _values["top-k"] = "";
+                _values["style-guidance"] = "";
+                break;
         }
     }
 }

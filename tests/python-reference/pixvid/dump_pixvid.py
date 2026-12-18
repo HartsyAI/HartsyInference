@@ -8,9 +8,9 @@ hooks record the stages. Build the image from the Dockerfile beside this file, t
     docker run --rm --network none --memory 6g --cpus 4 -e OMP_NUM_THREADS=4 -v <PixVid>:/up:ro -v <weights>:/weights:ro -v <out>:/out hartsy-ref:pixvid \
         python /tests/python-reference/pixvid/dump_pixvid.py real --weights /weights/t2v-1p3b-480p --out /out
 
-`tiny` writes a random two-layer model under the released key names and dtypes, and its stages in F32. `real` runs the released 1.3B model
-on a 96x128, three-frame input at three timesteps, in F32 and in upstream's own BF16. To fit a small container it widens one block at a
-time to F32 and narrows it again; BF16 to F32 to BF16 loses nothing. Modules that upstream keeps in F32 are never narrowed: upstream's own
+`tiny` writes a random two-layer model under the released key names and dtypes, and its stages in F32. `real` runs a released model
+(`--model`, the 1.3B by default) on a 96x128, three-frame input at each of `--timesteps`, in F32 and in upstream's own BF16. To fit a
+small container it widens one block at a time to F32 and then puts the mapped BF16 weights back, so a 14B model runs in the same 6 GB. Modules that upstream keeps in F32 are never narrowed: upstream's own
 `.to(bfloat16)` rounds their weights before it widens them back, which its loader avoids by loading after the cast.
 """
 from __future__ import annotations
@@ -18,21 +18,24 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/up")
+sys.path.insert(0, os.environ.get("PIXVID_UPSTREAM", "/up"))
 
 import torch
 from safetensors.torch import save_file
 
 from pixvid._arch.wan2p1_pixel.config import config_wan2p1_pixel_t2v_1p3b_480p as RELEASED
+from pixvid._arch.wan2p1_pixel.config import config_wan2p1_pixel_t2v_14b_480p, config_wan2p1_pixel_t2v_14b_960p
 from pixvid._arch.wan2p1_pixel.model import model_3d_pixel_wan2p1
 from pixvid._arch.wan2p2_pixel.lift import oklab_to_srgb, srgb_to_oklab
 from pixvid._pipeline.wan2p1_pixel.sampler import gamut_clamp
 from pixvid._util.weight import load_state_dict
 
+MODELS = {"t2v-1p3b-480p": RELEASED, "t2v-14b-480p": config_wan2p1_pixel_t2v_14b_480p, "t2v-14b-960p": config_wan2p1_pixel_t2v_14b_960p}
 TINY = dataclasses.replace(RELEASED, patch_size=4, dim=256, dim_mlp=64, dim_text=32, num_heads=2, num_layers=2, text_len=8,
                            head_channels=(8, 6), height=8, width=12, num_frames=4)
 # The released model's colour statistics.
@@ -40,6 +43,7 @@ SCALE, MEAN, STD = 3.782557725906372, (0.5012582540512085, 0.0017895993078127503
     (0.2590807378292084, 0.03746064752340317, 0.05287377908825874)
 # Uniform, distinct per frame (the last one under the 0.05 floor), and uniform under the floor.
 TINY_TIMESTEPS = {"uniform": (600, 600, 600, 600), "frames": (900, 400, 600, 20), "low": (20, 20, 20, 20)}
+DTYPES = {"f32": torch.float32, "bf16": torch.bfloat16}
 REAL_TIMESTEPS = (999, 400, 20)
 
 
@@ -50,10 +54,12 @@ def released_dtypes(config):
 
 
 def cast(module, prefix, stored, dtype):
-    """Moves only the weights stored in BF16 to dtype, without upstream's `.to`."""
+    """Moves only the weights stored in BF16 to dtype, without upstream's `.to`. BF16 is the tensor as loaded, still mapped from its file."""
     for name, p in module.named_parameters():
         if stored[prefix + name] == torch.bfloat16:
-            p.data = p.data.to(dtype)
+            if not hasattr(p, "released"):
+                p.released = p.data
+            p.data = p.released.to(dtype)
 
 
 def tiny_weights(model, rng):
@@ -144,39 +150,58 @@ def smooth_frames(rng, frames, height, width):
     return torch.nn.functional.interpolate(coarse, size=(frames, height, width), mode="trilinear").permute(0, 2, 1, 3, 4)
 
 
-def real(weights: Path, out: Path) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    rng = torch.Generator().manual_seed(20261216)
+def load_released(weights: Path, config=RELEASED):
+    """A released model in its stored dtypes, and those dtypes by name."""
     with torch.device("meta"):
-        model = model_3d_pixel_wan2p1(RELEASED).to(dtype=torch.bfloat16)
-    stored = released_dtypes(RELEASED)
+        model = model_3d_pixel_wan2p1(config).to(dtype=torch.bfloat16)
+    stored = released_dtypes(config)
     # assign keeps one copy of the weights; upstream's loader copies them into an allocated model, with the same values and dtypes.
     model.load_state_dict(load_state_dict(str(weights)), strict=True, assign=True)
     assert {k: v.dtype for k, v in model.state_dict().items()} == stored
-    model.eval().requires_grad_(False)
+    return model.eval().requires_grad_(False), stored
 
+
+def set_dtype(model, stored, dtype):
+    """Runs the model in dtype: the shared modules are cast now, each block around its own forward. Returns the hooks to remove."""
+    for name, child in model.named_children():
+        if name != "block_list":
+            cast(child, f"{name}.", stored, dtype)
+    hooks = []
+    for i, blk in enumerate(model.block_list):
+        at = f"block_list.{i}."
+        hooks.append(blk.register_forward_pre_hook(lambda m, x, at=at: cast(m, at, stored, dtype)))
+        hooks.append(blk.register_forward_hook(lambda m, x, o, at=at: cast(m, at, stored, torch.bfloat16)))
+    return hooks
+
+
+def encode_context(model, stored, text, dtype):
+    """Upstream's encode_context, one block at a time in dtype."""
+    projected, context = model.w_text(text), []
+    for i, blk in enumerate(model.block_list):
+        cast(blk.cross_attn, f"block_list.{i}.cross_attn.", stored, dtype)
+        context.append(blk.cross_attn.project_context(projected))
+        cast(blk, f"block_list.{i}.", stored, torch.bfloat16)
+    return context
+
+
+def real(weights: Path, out: Path, name: str, timesteps: list[int], dtypes: list[str]) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    rng = torch.Generator().manual_seed(20261216)
+    config = MODELS[name]
+    model, stored = load_released(weights, config)
     frames, height, width = 3, 96, 128
     clean = smooth_frames(rng, frames, height, width)
     noise = torch.randn(1, frames, 3, height, width, generator=rng)
-    text = torch.randn(1, RELEASED.text_len, RELEASED.dim_text, generator=rng) * 0.1
+    text = torch.randn(1, config.text_len, config.dim_text, generator=rng) * 0.1
     text[:, 24:] = 0
     store = {"text": text}
 
     with torch.no_grad():
-        for dtype, prefix in ((torch.float32, "f32"), (torch.bfloat16, "bf16")):
-            for name, child in model.named_children():
-                if name != "block_list":
-                    cast(child, f"{name}.", stored, dtype)
-            widen = []
-            projected, context = model.w_text(text), []
-            for i, blk in enumerate(model.block_list):
-                prefix_i = f"block_list.{i}."
-                cast(blk.cross_attn, prefix_i + "cross_attn.", stored, dtype)
-                context.append(blk.cross_attn.project_context(projected))
-                cast(blk, prefix_i, stored, torch.bfloat16)
-                widen.append(blk.register_forward_pre_hook(lambda m, x, at=prefix_i: cast(m, at, stored, dtype)))
-                widen.append(blk.register_forward_hook(lambda m, x, o, at=prefix_i: cast(m, at, stored, torch.bfloat16)))
-            for step in REAL_TIMESTEPS:
+        for prefix in dtypes:
+            dtype = DTYPES[prefix]
+            widen = set_dtype(model, stored, dtype)
+            context = encode_context(model, stored, text, dtype)
+            for step in timesteps:
                 sigma = step / 1000
                 x = (1 - sigma) * clean + sigma * noise
                 store[f"{step}.x"] = x
@@ -186,13 +211,14 @@ def real(weights: Path, out: Path) -> None:
                 for handle in handles:
                     handle.remove()
                 print(prefix, step, float(store[f"{prefix}.{step}.v"].float().square().mean().sqrt()), f"{time.time() - began:.0f} s", flush=True)
+                # After every step: a 14B pass takes 15 minutes on a CPU in F32 and over an hour in BF16, so a run that is stopped keeps the rest.
+                save_file({k: v.detach().float().clone().contiguous() for k, v in store.items()}, str(out / f"pixvid_{name}_reference.safetensors"))
             for handle in widen:
                 handle.remove()
-    for step in REAL_TIMESTEPS:
-        for name in ("block.0", "block.29", "x0", "v"):
-            a, b = store[f"bf16.{step}.{name}"].float(), store[f"f32.{step}.{name}"].float()
-            print(f"upstream BF16 against its F32, t={step} {name}: relative RMS {float((a - b).norm() / b.norm()):.3e}")
-    save_file({k: v.detach().float().clone().contiguous() for k, v in store.items()}, str(out / "pixvid_1p3b_reference.safetensors"))
+    for step in timesteps if len(dtypes) == 2 else []:
+        for stage in ("block.0", f"block.{config.num_layers - 1}", "x0", "v"):
+            a, b = store[f"bf16.{step}.{stage}"].float(), store[f"f32.{step}.{stage}"].float()
+            print(f"upstream BF16 against its F32, t={step} {stage}: relative RMS {float((a - b).norm() / b.norm()):.3e}")
 
 
 def main() -> None:
@@ -200,8 +226,11 @@ def main() -> None:
     parser.add_argument("mode", choices=("tiny", "real"))
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--model", choices=MODELS, default="t2v-1p3b-480p")
+    parser.add_argument("--timesteps", type=int, nargs="+", default=REAL_TIMESTEPS)
+    parser.add_argument("--dtypes", choices=DTYPES, nargs="+", default=list(DTYPES))
     args = parser.parse_args()
-    tiny(args.out) if args.mode == "tiny" else real(args.weights, args.out)
+    tiny(args.out) if args.mode == "tiny" else real(args.weights, args.out, args.model, args.timesteps, args.dtypes)
 
 
 if __name__ == "__main__":

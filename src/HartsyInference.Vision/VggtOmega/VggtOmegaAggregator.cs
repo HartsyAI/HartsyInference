@@ -153,7 +153,8 @@ public sealed class VggtOmegaAggregator : IDisposable
     /// views in chunks of <see cref="VggtOmegaDenseHead.ViewsPerChunk"/>.</para></summary>
     /// <param name="tap">Receives named intermediates for the parity harness: <c>patch_embed</c> (the ViT's patch tokens), <c>frame{i}</c> and <c>inter{i}</c> (the block outputs; a
     /// register block's is the camera and register rows of every view only). Borrowed for the call.</param>
-    public VggtOmegaTokens Encode(IBackend backend, Tensor pixels, Action<string, Tensor>? tap = null)
+    /// <param name="cancellationToken">Checked before every block; a cancelled run frees what it holds and throws.</param>
+    public VggtOmegaTokens Encode(IBackend backend, Tensor pixels, Action<string, Tensor>? tap = null, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(backend);
@@ -179,6 +180,7 @@ public sealed class VggtOmegaAggregator : IDisposable
             x = Embed(backend, pixels, views, patches, tokens, tap);
             for (int b = 0; b <= last; b++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 using Tensor frame = _frameBlocks[b].Forward(backend, x, cos, sin);
                 x.Dispose();
                 tap?.Invoke($"frame{b}", frame);

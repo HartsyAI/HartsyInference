@@ -1,3 +1,5 @@
+using HartsyInference.Diffusion.Streaming;
+
 namespace HartsyInference.Diffusion.Models.Vae;
 
 /// <summary>Temporal chunking for the LTX-2.5 diffusion decoder. At 768×512×97f the stage-5 trunk carries ~2.4 M
@@ -18,11 +20,8 @@ internal static class LtxVideo25TemporalChunks
 {
     /// <summary>Frames per chunk keeping a pointwise pass's workspace inside <paramref name="budgetBytes"/>.</summary>
     /// <param name="bytesPerToken">Summed width of every tensor the pass holds live at once, in bytes per token.</param>
-    internal static int FramesPerChunk(long budgetBytes, long planeTokens, long bytesPerToken, int frames)
-    {
-        long perFrame = Math.Max(1L, planeTokens * bytesPerToken);
-        return (int)Math.Clamp(budgetBytes / perFrame, 1L, frames);
-    }
+    internal static int FramesPerChunk(long budgetBytes, long planeTokens, long bytesPerToken, int frames) =>
+        ChunkPlanner.FramesThatFit(budgetBytes, planeTokens * bytesPerToken, frames);
 
     /// <summary>Frames a halo-padded attention chunk owns, given the padded window <paramref name="budgetBytes"/>
     /// allows. The kernel is a floor: a window narrower than that cannot reproduce the untiled windows at all.</summary>

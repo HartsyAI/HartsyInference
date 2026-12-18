@@ -29,20 +29,27 @@ public sealed class ShapeVaeDecoderStage : ISparseShapeSubdivisionDecoder, ISpar
     }
 
     /// <inheritdoc/>
-    public DualGridField Decode(IBackend backend, SparseTensor latent) => DecodeCore(backend, latent, null);
+    public DualGridField Decode(IBackend backend, SparseTensor latent) => DecodeCore(backend, latent, null, null);
+
+    /// <summary>Decodes <paramref name="latent"/>, reporting each level to <paramref name="onLevel"/> before it runs (<see cref="ShapeVaeDecoder.Decode(IBackend, SparseTensor, ShapeVaeSubdivisions?, Action{ShapeVaeLevel}?)"/>).</summary>
+    public DualGridField Decode(IBackend backend, SparseTensor latent, Action<ShapeVaeLevel> onLevel)
+    {
+        ArgumentNullException.ThrowIfNull(onLevel);
+        return DecodeCore(backend, latent, null, onLevel);
+    }
 
     /// <inheritdoc/>
     public DualGridField Decode(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions record)
     {
         ArgumentNullException.ThrowIfNull(record);
-        return DecodeCore(backend, latent, record);
+        return DecodeCore(backend, latent, record, null);
     }
 
-    private DualGridField DecodeCore(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? record)
+    private DualGridField DecodeCore(IBackend backend, SparseTensor latent, ShapeVaeSubdivisions? record, Action<ShapeVaeLevel>? onLevel)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(latent);
-        SparseTensor head = _decoder.Decode(backend, latent, record);
+        SparseTensor head = _decoder.Decode(backend, latent, record, onLevel);
         try
         {
             return ShapeVaeHead.Split(head);

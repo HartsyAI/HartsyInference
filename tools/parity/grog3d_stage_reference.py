@@ -11,7 +11,7 @@ noise `torch.randn(1, C, R, R, R)` from the global generator, the structure samp
 with 6 steps instead of 12 (the last ss and geo steps fall outside the guidance interval). The scene is random: cond with no null view, camera tokens, and the points packed per voxel for each lattice.
 
 Saved tensors: `scene.cond` (V, N, C), `scene.camera_tokens` (V, C), `scene.ss.points` / `scene.ss.lengths`, `scene.geo.points` / `scene.geo.lengths`, `noise.ss`, `noise.geo`,
-`ss.sample`, `geo.sample`, `geo.coords` (N, 4), and `params` (steps, strengths, rescales, rescale_t as a float vector: ss steps, ss strength, ss rescale, ss rescale_t, geo ...).
+`ss.sample`, `geo.sample`, `geo.coords` (N, 4), and for the texture stage `tex.scene.*` (cond, camera_tokens, points, lengths), `tex.noise`, `tex.concat` (the standardised shape latent), `tex.sample`, `tex.coords`, and `params` (steps, strengths, rescales, rescale_t as a float vector: ss steps, ss strength, ss rescale, ss rescale_t, geo ...).
 """
 import sys
 from pathlib import Path
@@ -25,6 +25,7 @@ import grog3d_flow_reference as base  # noqa: E402
 STEPS = 6
 SS_PARAMS = {"steps": STEPS, "guidance_strength": 7.5, "guidance_rescale": 0.7, "guidance_interval": (0.6, 1.0), "rescale_t": 5.0}
 GEO_PARAMS = {"steps": STEPS, "guidance_strength": 7.5, "guidance_rescale": 0.5, "guidance_interval": (0.6, 1.0), "rescale_t": 3.0}
+TEX_PARAMS = {"steps": STEPS, "guidance_strength": 3.0, "guidance_rescale": 0.0, "guidance_interval": (0.6, 0.9), "rescale_t": 3.0}
 
 
 def main():
@@ -64,10 +65,32 @@ def main():
             geo, SparseTensor(feats=noise_geo, coords=coords3), GEO_PARAMS, **shared, voxel_point_features=geo_points, voxel_point_lengths=geo_lengths
         )
 
+    # the texture stage (`sample_piece` of grog3d/inference/texture.py): the tiny texture DiT on the cells `tex.in.coords`, a standardised shape latent as `concat_cond`, the scene packed
+    # again for that stage, and noise from a generator of its own seeded with `seed` (upstream seeds a fresh `torch.Generator` for the texture sample). These draws follow all of the above on
+    # `gen`, so the structure and geometry tensors stay what they were.
+    tex = SLatFlowModel(r, 3, in_channels=6, **args)
+    weights = {k[len("tex.w."):]: v for k, v in flows.items() if k.startswith("tex.w.")}
+    missing, unexpected = tex.load_state_dict(weights, strict=False)
+    assert not unexpected and all("rope_phases" in k for k in missing), (missing, unexpected)
+    tex.eval()
+    tex_cond, _, tex_camera, tex_points, tex_lengths = base.scene_inputs(gen, r, 32, 16)
+    tex_cond[0, 2] = torch.randn(tex_cond.shape[2], tex_cond.shape[3], generator=gen)
+    tex_coords = flows["tex.in.coords"].int()
+    tex_concat = torch.randn(tex_coords.shape[0], 3, generator=gen)
+    tex_shared = {"cond": tex_cond, "neg_cond": torch.zeros_like(tex_cond), "view_counts": torch.tensor([tex_cond.shape[1]]), "camera_tokens": tex_camera}
+    noise_tex = torch.randn(tex_coords.shape[0], tex.latent_channels, generator=torch.Generator().manual_seed(seed))
+    with torch.no_grad():
+        tex_sample = sampler.sample(
+            tex, SparseTensor(feats=noise_tex, coords=tex_coords), TEX_PARAMS, concat_cond=SparseTensor(feats=tex_concat, coords=tex_coords), **tex_shared,
+            voxel_point_features=tex_points, voxel_point_lengths=tex_lengths,
+        )
+
     result = {
         "scene.cond": cond[0], "scene.camera_tokens": camera[0], "scene.ss.points": ss_points, "scene.ss.lengths": ss_lengths[0].float(),
         "scene.geo.points": geo_points, "scene.geo.lengths": geo_lengths[0].float(), "noise.ss": noise_ss, "noise.geo": noise_geo, "ss.sample": latent,
         "geo.sample": sample.feats, "geo.coords": coords3.float(),
+        "tex.scene.cond": tex_cond[0], "tex.scene.camera_tokens": tex_camera[0], "tex.scene.points": tex_points, "tex.scene.lengths": tex_lengths[0].float(), "tex.noise": noise_tex,
+        "tex.concat": tex_concat, "tex.sample": tex_sample.feats, "tex.coords": tex_coords.float(),
         "params": torch.tensor(
             [STEPS, SS_PARAMS["guidance_strength"], SS_PARAMS["guidance_rescale"], SS_PARAMS["rescale_t"], GEO_PARAMS["guidance_rescale"], GEO_PARAMS["rescale_t"], seed]
         ).float(),

@@ -54,6 +54,35 @@ public sealed class VggtOmegaAggregatorTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ATokenCancelledBetweenBlocks_StopsTheEncode_AfterThatBlock()
+    {
+        using SafeTensorsLoader loader = new();
+        loader.Load(Path.Combine(AppContext.BaseDirectory, Fixture));
+        IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
+        using VggtOmegaAggregator aggregator = new(Tiny);
+        aggregator.LoadWeights(weights);
+        using CpuBackend backend = new();
+        using CancellationTokenSource source = new();
+        List<string> seen = [];
+
+        Assert.Throws<OperationCanceledException>(() => aggregator.Encode(
+            backend,
+            weights["in.images"],
+            (name, _) =>
+            {
+                seen.Add(name);
+                if (name == "inter0")
+                {
+                    source.Cancel();
+                }
+            },
+            source.Token));
+
+        Assert.Contains("inter0", seen);
+        Assert.DoesNotContain("frame1", seen);
+    }
+
+    [Fact]
     public void TheHeads_MatchTheUpstreamHeads()
     {
         using SafeTensorsLoader loader = new();
