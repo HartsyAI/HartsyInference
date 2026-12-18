@@ -28,7 +28,7 @@ public sealed class AbcScoreScaleTests
         Assert.InRange(big.Length, 190_000, 200_000);
         Stopwatch watch = Stopwatch.StartNew();
         InstrumentalResult result = AbcInstrumentalizer.Convert(big);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"took {watch.Elapsed}");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"took {watch.Elapsed}"); // measured 0.37 s
         Assert.Equal(2150 * 8, result.VocalNotes);
         Assert.Equal(2150 * 4, result.InsNotes);
         string small = AbcInstrumentalizer.Convert(Big(3)).Text;
@@ -43,7 +43,25 @@ public sealed class AbcScoreScaleTests
         AbcScore score = AbcScoreParser.Parse(big);
         string stripped = AbcChordStripper.Strip(big, null);
         Assert.True(AbcScoreComparer.Compare(score, AbcScoreParser.Parse(stripped)).Match);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(30), $"took {watch.Elapsed}");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}"); // measured 0.17 s
+    }
+
+    [Fact]
+    public void Write_RefusesADurationThatWouldOverflowTheScoreLength()
+    {
+        ScoreBarSpec[] bars = [new ScoreBarSpec(4, 4, "C", null)];
+        ScoreNote[] notes = [new ScoreNote(0, 60, long.MaxValue, new SourceRange(1, 1, 1, 2))];
+        ArgumentException error = Assert.Throws<ArgumentException>(() => AbcScoreWriter.Write(88, bars, notes, []));
+        Assert.Contains("outside the score", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Write_RefusesASectionLabelWithALineBreak_RatherThanInjectingScoreLines()
+    {
+        ScoreBarSpec[] bars = [new ScoreBarSpec(4, 4, "C", "Verse\nV: Ins")];
+        ScoreNote[] notes = [new ScoreNote(0, 60, 256, new SourceRange(1, 1, 1, 2))];
+        ArgumentException error = Assert.Throws<ArgumentException>(() => AbcScoreWriter.Write(88, bars, notes, []));
+        Assert.Contains("line break", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
