@@ -95,6 +95,40 @@ public sealed class MiniMaxH3W6A8PlannerTests
     }
 
     [Fact]
+    public void CorrectedGroupedWeightIsCountedAsOwnedBf16()
+    {
+        Dictionary<string, SafeTensorDescriptor> raw = W6A8Header(out Dictionary<string, string> blobs);
+        const string stem = "final_layer.video_out";
+        const int rows = 96, columns = 5376;
+        raw[stem + ".weight"] = new SafeTensorDescriptor
+        {
+            Name = stem + ".weight", DType = DType.I8, Shape = new TensorShape(rows, columns / 2),
+            ByteLength = (long)rows * columns / 2, DataOffset = 0,
+        };
+        raw[stem + ".weight_correction"] = new SafeTensorDescriptor
+        {
+            Name = stem + ".weight_correction", DType = DType.F32, Shape = new TensorShape(columns / 32, rows),
+            ByteLength = (long)columns / 32 * rows * 4, DataOffset = 0,
+        };
+        blobs[stem + ".comfy_quant"] = "{\"format\":\"asym_w4a8_int8\",\"group_size\":32}";
+        GroupedInt8Header read = GroupedInt8HeaderView.Apply(raw, blob => Encoding.UTF8.GetBytes(blobs[blob.Name]), "test");
+        SafeTensorDescriptor decoded = read.Descriptors[stem + ".weight"];
+        Assert.Equal(DType.BF16, decoded.DType);
+        Assert.Equal((long)rows * columns * 2, decoded.ByteLength);
+        CheckpointWeightInventory inventory = CheckpointWeightInventory.FromFiles(
+            [((IEnumerable<SafeTensorDescriptor>)read.Descriptors.Values, MemoryComponent.Denoiser, read.DecodedWeights)]);
+        (long owned, _) = inventory.HostBytes(MemoryComponent.Denoiser, null, null, embeddingToF32: false);
+        Assert.Equal(read.DecodedWeights.Sum(key => read.Descriptors[key].ByteLength), owned);
+        CheckpointWeightInventory one = CheckpointWeightInventory.FromFiles(
+            [((IEnumerable<SafeTensorDescriptor>)new[] { decoded }, MemoryComponent.Denoiser,
+                (IReadOnlySet<string>?)new HashSet<string> { decoded.Name })]);
+        (long converted, long mapped) = one.HostBytes(MemoryComponent.Denoiser,
+            dtype => dtype == DType.BF16 ? DType.F32 : dtype, null, embeddingToF32: false);
+        Assert.Equal(decoded.ByteLength * 2, converted);
+        Assert.Equal(0, mapped);
+    }
+
+    [Fact]
     public void PublishedW6A8HashBindsTheFl2VaBaseProfile()
     {
         Assert.True(VideoProfileManifest.TryGetByHash(

@@ -48,7 +48,7 @@ internal sealed class CheckpointWeightInventory
 
     /// <summary>Bytes of weights the load decodes into owned host memory at open (ComfyUI grouped INT8, at their decoded N·K),
     /// which are therefore not file pages.</summary>
-    private readonly Dictionary<MemoryComponent, long> _decodedBytes = [];
+    private readonly Dictionary<(MemoryComponent Component, DType DType), long> _decodedBytes = [];
 
     private CheckpointWeightInventory()
     {
@@ -96,7 +96,8 @@ internal sealed class CheckpointWeightInventory
                 inventory.Add(component, descriptor);
                 if (decodedAtLoad?.Contains(descriptor.Name) == true)
                 {
-                    inventory._decodedBytes[component] = inventory._decodedBytes.GetValueOrDefault(component) + descriptor.ByteLength;
+                    (MemoryComponent, DType) key = (component, descriptor.DType);
+                    inventory._decodedBytes[key] = inventory._decodedBytes.GetValueOrDefault(key) + descriptor.ByteLength;
                 }
                 if (component != MemoryComponent.Denoiser)
                 {
@@ -186,10 +187,13 @@ internal sealed class CheckpointWeightInventory
         {
             owned += 4 * _embeddingElements.GetValueOrDefault(component);
         }
-        // A weight decoded at open (I8, which no copiedAs widens) is owned at its decoded size, not a view of the file.
-        long decoded = _decodedBytes.GetValueOrDefault(component);
-        mapped -= decoded;
-        owned += decoded;
+        foreach (((MemoryComponent decodedComponent, DType dtype), long decoded) in _decodedBytes)
+        {
+            if (decodedComponent != component || (!dtype.IsQuantized && (copiedAs?.Invoke(dtype) ?? dtype) != dtype))
+                continue;
+            mapped -= decoded;
+            owned += decoded;
+        }
         return (owned, Math.Max(0, mapped));
     }
 

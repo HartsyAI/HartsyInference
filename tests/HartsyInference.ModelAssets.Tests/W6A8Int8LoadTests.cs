@@ -93,6 +93,31 @@ public sealed class W6A8Int8LoadTests
     }
 
     [Fact]
+    public void CorrectedFourBitHeaderMatchesTheLoadedBf16Weight()
+    {
+        const string descriptor = "{\"format\":\"asym_w4a8_int8\",\"group_size\":32}";
+        Dictionary<string, Tensor> source = Layer("blk.fc", descriptor, K / 2);
+        source["blk.fc.weight_correction"] = new Tensor(new TensorShape(K / Group, Rows), DType.F32);
+        string path = Path.Combine(Path.GetTempPath(), $"w4a8-view-{Guid.NewGuid():N}.safetensors");
+        List<Tensor> owned = [];
+        try
+        {
+            SafeTensorsWriter.Save(path, source);
+            GroupedInt8Header header = GroupedInt8HeaderView.Apply(path, CheckpointHeader.Read(path));
+            Dictionary<string, Tensor> loaded = CheckpointConvertUtils.DequantW4A8(source, owned);
+            Assert.Equal(DType.BF16, loaded["blk.fc.weight"].DType);
+            Assert.Equal(loaded["blk.fc.weight"].DType, header.Descriptors["blk.fc.weight"].DType);
+            Assert.Equal((long)Rows * K * 2, header.Descriptors["blk.fc.weight"].ByteLength);
+        }
+        finally
+        {
+            File.Delete(path);
+            foreach (Tensor t in owned) t.Dispose();
+            foreach (Tensor t in source.Values) t.Dispose();
+        }
+    }
+
+    [Fact]
     public void HeaderViewRefusesAW6A8LayerWithoutItsChannelScale()
     {
         Dictionary<string, SafeTensorDescriptor> descriptors = new(StringComparer.Ordinal)

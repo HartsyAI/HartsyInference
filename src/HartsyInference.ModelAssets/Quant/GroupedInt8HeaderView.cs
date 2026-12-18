@@ -8,13 +8,13 @@ using Microsoft.Win32.SafeHandles;
 namespace HartsyInference.ModelAssets.Quant;
 
 /// <summary>A safetensors header with each ComfyUI grouped INT8 weight (<c>asym_w4a8_int8</c>, <c>w6a8_int8</c>) described
-/// by its logical <c>[N, K]</c> shape, the INT8 grid the load decodes it to (<see cref="W4A8ConvRotCodec"/>), instead of its
+/// by its logical <c>[N, K]</c> shape and decoded dtype (<see cref="W4A8ConvRotCodec"/>), instead of its
 /// packed <c>[N, K·bits/8]</c> storage.</summary>
 /// <remarks><para>A planner checks weight shapes from the header alone, and a packed width cannot say its K: a W6A8 row of
 /// 4032 bytes is K = 5376 at 6 bits or K = 8064 at 4. ComfyUI takes K as <c>s_rel</c> columns times the layer's
 /// <c>group_size</c>, which lives in the layer's <c>.comfy_quant</c> blob, so this reads those blobs (tens of bytes each)
 /// and nothing else of the payload.</para>
-/// <para>A rewritten descriptor keeps its dtype (I8) and data offset; its <see cref="SafeTensorDescriptor.ByteLength"/> is
+/// <para>A rewritten descriptor keeps its data offset; its <see cref="SafeTensorDescriptor.ByteLength"/> is
 /// the decoded grid's, N·K, so shape, dtype and length agree. It describes what the load holds, not where to read. The load
 /// decodes those weights into owned host memory at open (<c>CheckpointSource</c>), which is why
 /// <see cref="GroupedInt8Header.DecodedWeights"/> names them: a memory estimate counts them as owned, not as mapped file
@@ -99,19 +99,21 @@ public static class GroupedInt8HeaderView
         int declared = W4A8ConvRotCodec.DeclaredBits(quant.Format);
         if (weight.DType != DType.I8 || bits is null || declared > 0 && bits != declared || sRel.Shape[0] != rows
             || sRel.DType != DType.F8E4M3 && sRel.DType != DType.F32 && sRel.DType != DType.U8
-            || sChannel.DType != DType.F32 || sChannel.Shape.ElementCount != rows)
+            || sChannel.Shape.ElementCount != rows)
         {
             throw new HartsyInferenceException(
                 $"'{path}': '{stem}' declares {quant.Format} with group {group}, but its weight {weight.DType} {weight.Shape}, "
                 + $"s_rel {sRel.DType} {sRel.Shape} and s_channel {sChannel.DType} {sChannel.Shape} are not that layout.");
         }
+        DType decodedType = !descriptors.ContainsKey(stem + ".weight_correction") && sChannel.DType == DType.F32
+            ? DType.I8 : DType.BF16;
         return new SafeTensorDescriptor
         {
             Name = weight.Name,
-            DType = DType.I8,
+            DType = decodedType,
             Shape = new TensorShape(rows, k),
             DataOffset = weight.DataOffset,
-            ByteLength = rows * k,
+            ByteLength = decodedType.ComputeByteCount(rows * k),
         };
     }
 
