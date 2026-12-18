@@ -107,4 +107,42 @@ public sealed class Qwen3VlImageProcessorResampleTests
         Assert.True(smooth.Max() - smooth.Min() < plain.Max() - plain.Min());
         Assert.Equal(plain, Patches(VisionResample.Bilinear, image, 32, 64));
     }
+
+    [Fact]
+    public void BicubicPil8_EqualsPilBicubicOnTheEightBitPictureThenTheNormalization()
+    {
+        const int srcH = 96, srcW = 160, dstH = 32, dstW = 64;
+        byte[] bytes = new byte[srcH * srcW * 3];
+        uint state = 12345;
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            state = (state * 1664525u) + 1013904223u;
+            bytes[i] = (byte)(state >> 24);
+        }
+        using Tensor image = new(new TensorShape(3, srcH, srcW), DType.F32);
+        Span<float> values = image.AsSpan<float>();
+        for (int i = 0; i < srcH * srcW; i++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                values[(c * srcH * srcW) + i] = bytes[(i * 3) + c] / 255f;
+            }
+        }
+        byte[] resized = new byte[dstH * dstW * 3];
+        Resample.BicubicPil8(bytes, srcW, srcH, 3, resized, dstW, dstH);
+        float[] plane = new float[3 * dstH * dstW];
+        for (int i = 0; i < dstH * dstW; i++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                plane[(c * dstH * dstW) + i] = ((resized[(i * 3) + c] / 255f) - 0.5f) / 0.5f;
+            }
+        }
+        using Tensor expected = VisionPatchPreprocessor.Patchify([plane, plane], dstH, dstW, new VisionPatchSpec(16, 2, 2, 3));
+
+        float[] patches = Patches(VisionResample.BicubicPil8, image, dstH, dstW);
+
+        Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), patches);
+        Assert.NotEqual(patches, Patches(VisionResample.Bilinear, image, dstH, dstW));
+    }
 }
