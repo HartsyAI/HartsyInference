@@ -48,11 +48,34 @@ CPU, the fastest of three `Preprocess` calls on a 4000x3000 picture, budget 2621
 pixels when it shrinks, which is the fault), BilinearAntialias 216 ms, BicubicPil8 455 ms. On the 2400x1800 page at 1048576 px: 75, 90 and 224 ms.
 It runs once per picture, before a tower pass that takes seconds on the same CPU, so the cost is a once-per-image 0.45 s at most.
 
+## Greedy answers on the invoice page
+
+`tools/parity/run_qwen_vl_generate_reference.py`: Qwen3.5-4B (bf16, `E:\Models\Qwen3.5-4B`), transformers 5.6.2 in `hartsy-ref:tf562`, CPU, greedy,
+at most 100 new tokens. The picture is the 2400x1800 invoice page (decoded RGB sha256 `ad7dc92d…238`), `max_pixels` 1048576, grid 54x72, 972 image
+tokens. Question: "Read this invoice. What are the invoice number, the date and the total due? Answer in one short sentence." (2026-12-18.)
+
+| Pixels | Answer | Tokens |
+|---|---|---|
+| Hugging Face fast processor | "The invoice number is 48-7719, the date is 14 March 2026, and the total due is 848.83." | 42 |
+| Hugging Face slow processor (PIL) | the same | 42 |
+| Engine `BicubicPil8` | the same | 42 |
+| Engine `Bilinear` (old) | the same | 42 |
+
+The four token id sequences are identical. The check passes: `BicubicPil8` gives the Hugging Face answer. It does not separate the two filters:
+`Bilinear` also gives the same answer on this picture, so the answer alone does not show the fault. The pixel and tower numbers from the same
+`QwenVlResampleRealWeightsTests` run (CPU, relative L2) do:
+
+- `Bilinear` against the fast processor's pixels: 1.35e-2, with 4.78 % of values off by more than two 8-bit levels. Tower rows against Hugging Face rows: 1.86e-1.
+- `BicubicPil8` against the slow processor's pixels (PIL bicubic): exact, 0. Tower rows against Hugging Face rows: 2.6e-5.
+- `BicubicPil8` against the fast processor's pixels: 5.9e-4 (the fast and slow Hugging Face processors differ by the same amount). Tower rows against the fast
+  processor's rows: 2.5e-2, the tower amplifying a 5.9e-4 pixel difference; the tower on the fast pixels against the fast rows is 2.4e-5.
+
+The pixel dumps were regenerated at this head and are byte-identical to the 2026-12-16 ones. The `Qwen3.5-4B` folder ships no `preprocessor_config.json`:
+the processor is the `Qwen2VLImageProcessorFast` config of `Qwen3-VL-4B-Instruct` (no `resample` key, so Hugging Face's class default, bicubic), with the
+size set by the script.
+
 ## Not measured here
 
-- Greedy answers of the model on a small-text picture, with each filter's pixels, against transformers' own answer: the run
-  (`tools/parity/run_qwen_vl_generate_reference.py`, page 2400x1800, Qwen3.5-4B, bf16, Docker CPU) waits for a CPU slot; its result is added to this
-  note when it lands.
 - GPU runs: the resize runs on the CPU in every backend, and the tower is unchanged.
 - Other Qwen-VL checkpoints than Qwen3.5-4B's tower weights.
 
