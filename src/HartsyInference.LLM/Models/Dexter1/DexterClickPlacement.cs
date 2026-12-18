@@ -68,7 +68,8 @@ public static class DexterClickPlacement
             }
             foreach (DexterPlacedClick click in placer.PlaceButton(down, button))
             {
-                result.Add((click, LeftmostAtLeast(steps, click.FirstStep), LeftmostAtLeast(steps, click.StopStep)));
+                int first = DexterEpisodeTiming.LeftmostAtLeast(steps, click.FirstStep);
+                result.Add((click, first, DexterEpisodeTiming.LeftmostAtLeast(steps, click.StopStep)));
             }
         }
         return result;
@@ -84,25 +85,6 @@ public static class DexterClickPlacement
             throw new ArgumentException($"Expected {DexterConfig.ActionDim} values per row and one time per row, at least one row.", nameof(states));
         }
         return times.Length;
-    }
-
-    /// <summary>numpy's <c>searchsorted(values, target)</c> with the default left side.</summary>
-    private static int LeftmostAtLeast(long[] sorted, long target)
-    {
-        int low = 0, high = sorted.Length;
-        while (low < high)
-        {
-            int mid = (low + high) / 2;
-            if (sorted[mid] < target)
-            {
-                low = mid + 1;
-            }
-            else
-            {
-                high = mid;
-            }
-        }
-        return low;
     }
 
     private readonly record struct Grid(double StartSeconds, double PeriodSeconds, int Count);

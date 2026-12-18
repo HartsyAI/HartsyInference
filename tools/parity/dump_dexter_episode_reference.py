@@ -4,12 +4,13 @@ Runs SteelmanLabs' own code, unchanged, from `dexter_model/episode.py` on seeded
   * `place_history_clicks` (the click placement on the control grid) over random cursor/button/scroll rows, rates, hold times and origins,
   * `ObservationHistory` (append, drop, task switches, instruction start, `read_window` with the history rows, input frames and placed buttons),
   * `obs_history_native_offsets` / `map_control_to_native_frame`, `find_input_frame_slots`, `format_task_prompt` / `split_baked_device`.
-A call that upstream refuses is recorded as an error with its Python exception type. Floats are written with Python's shortest round-trip repr.
+A call that upstream refuses is recorded as an error with its Python exception type (upstream raises ValueError for every refusal here). Floats are written with Python's shortest round-trip repr.
 
 Upstream: github.com/SteelmanLabs/dexter-1 @ d0599e341. Run in the reference container with no network and the upstream source mounted read-only:
     docker run --rm --network none --memory 3g -v <dexter-1 repo>:/up:ro -v <out dir>:/out -v <this folder>:/tools:ro \
         hartsy-ref:tf562 python -I /tools/dump_dexter_episode_reference.py /up/src/server /out/dexter_episode.json
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -137,6 +138,8 @@ for task in tasks:
             prompts.append({"task": task, "device": device, "width": width, "height": height,
                             "result": episode.format_task_prompt(task, device, width, height),
                             "split": list(episode.split_baked_device(task))})
-OUT.write_text(json.dumps({"torch": torch.__version__, "placements": placements, "histories": histories, "slots": slots, "offsets": offset_cases,
-                           "prompts": prompts}), encoding="utf-8")
+UPSTREAM = {"repo": "SteelmanLabs/dexter-1", "commit": "d0599e341ebfc1e4327d3c1020105bc5c9c7f20e",
+            "episode_py_sha256": hashlib.sha256((SERVER / "dexter_model" / "episode.py").read_bytes()).hexdigest()}
+OUT.write_text(json.dumps({"torch": torch.__version__, "upstream": UPSTREAM, "placements": placements, "histories": histories, "slots": slots,
+                           "offsets": offset_cases, "prompts": prompts}), encoding="utf-8")
 print("wrote", OUT, OUT.stat().st_size, "bytes")

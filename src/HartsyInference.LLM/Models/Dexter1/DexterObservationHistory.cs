@@ -22,9 +22,15 @@ public sealed class DexterObservationHistory<TFrame>
     /// <param name="inputFrameStrideMs">How far before the newest frame the earlier input frame is taken.</param>
     /// <param name="framesKept">How many of the newest frames are kept; older ones are released.</param>
     /// <param name="controlHz">The control grid's rate.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The history keeps no frame. Upstream would set the newest frame to None at zero or below,
+    /// which is an accident of its indexing rather than a meaning, so the port refuses it.</exception>
     public DexterObservationHistory(IReadOnlyList<int> offsets, int inputFrameStrideMs, int framesKept, int controlHz)
     {
         ArgumentNullException.ThrowIfNull(offsets);
+        if (framesKept < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(framesKept), framesKept, "The history keeps at least one frame.");
+        }
         _offsets = [.. offsets];
         _inputFrameStrideMs = inputFrameStrideMs;
         _framesKept = framesKept;

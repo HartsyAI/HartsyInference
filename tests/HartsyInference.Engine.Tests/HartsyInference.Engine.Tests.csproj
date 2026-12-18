@@ -19,6 +19,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\HartsyInference.Engine\HartsyInference.Engine.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.API\HartsyInference.API.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.Cli\HartsyInference.Cli.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.Voice\HartsyInference.Voice.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.Meta\HartsyInference.Meta.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.WorldViewer\HartsyInference.WorldViewer.csproj" />
   </ItemGroup>
 
   <ItemGroup>

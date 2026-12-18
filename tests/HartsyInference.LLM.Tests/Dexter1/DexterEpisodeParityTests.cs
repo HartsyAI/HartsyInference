@@ -34,6 +34,35 @@ public sealed class DexterEpisodeParityTests
 
     private static int[] Ints(JsonElement list) => list.EnumerateArray().Select(v => v.GetInt32()).ToArray();
 
+    /// <summary>A call upstream refuses. The reference records <c>ValueError</c> for every refusal in this file. The port maps it to one of two
+    /// named .NET refusals: <see cref="ArgumentException"/> (a bad argument, or a time or a switch out of order) and
+    /// <see cref="InvalidOperationException"/> (the history cannot answer yet: empty, no frame for a read row, an instruction after the newest
+    /// observation). Any other exception, or a return, fails the test.</summary>
+    private static void AssertRefused(JsonElement result, Action call)
+    {
+        Assert.Equal("ValueError", result.GetProperty("error").GetString());
+        Exception? thrown = Record.Exception(call);
+        Assert.True(thrown is ArgumentException or InvalidOperationException,
+            $"upstream refuses with ValueError; the port returned or threw {thrown?.GetType().Name ?? "nothing"}");
+    }
+
+    [Fact]
+    public void TheFixtureNamesTheUpstreamCommitAndHash()
+    {
+        JsonElement upstream = Reference.GetProperty("upstream");
+        Assert.Equal("SteelmanLabs/dexter-1", upstream.GetProperty("repo").GetString());
+        Assert.Equal("d0599e341ebfc1e4327d3c1020105bc5c9c7f20e", upstream.GetProperty("commit").GetString());
+        Assert.Matches("^[0-9a-f]{64}$", upstream.GetProperty("episode_py_sha256").GetString()!);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void AHistoryThatKeepsNoFrameIsRefused(int framesKept)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new DexterObservationHistory<string>([0], 0, framesKept, 10));
+    }
+
     [Fact]
     public void PlacedClicksEqualUpstreamsOnEveryScenario()
     {
@@ -48,7 +77,7 @@ public sealed class DexterEpisodeParityTests
                 c.GetProperty("control_hz").GetInt32(), c.GetProperty("click_hold_ms").GetInt32(), origin);
             if (result.TryGetProperty("error", out _))
             {
-                Assert.ThrowsAny<Exception>(place);
+                AssertRefused(result, () => place());
                 refused++;
             }
             else
@@ -84,7 +113,7 @@ public sealed class DexterEpisodeParityTests
                 Action switchTask = () => history.SwitchTask(switches[i][1].GetString()!, switches[i][0].GetInt32());
                 if (switchResults[i].TryGetProperty("error", out _))
                 {
-                    Assert.ThrowsAny<Exception>(switchTask);
+                    AssertRefused(switchResults[i], switchTask);
                 }
                 else
                 {
@@ -103,7 +132,7 @@ public sealed class DexterEpisodeParityTests
                 JsonElement start = query.GetProperty("instruction_start");
                 if (start.TryGetProperty("error", out _))
                 {
-                    Assert.ThrowsAny<Exception>(() => history.InstructionStart(frameId));
+                    AssertRefused(start, () => history.InstructionStart(frameId));
                 }
                 else
                 {
@@ -132,7 +161,7 @@ public sealed class DexterEpisodeParityTests
         JsonElement result = read.GetProperty("result");
         if (result.TryGetProperty("error", out _))
         {
-            Assert.ThrowsAny<Exception>(() => history.ReadWindow(end, hold));
+            AssertRefused(result, () => history.ReadWindow(end, hold));
             return (windows, refused + 1);
         }
         JsonElement expected = result.GetProperty("ok");
