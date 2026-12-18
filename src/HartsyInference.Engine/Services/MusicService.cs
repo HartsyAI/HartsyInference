@@ -17,6 +17,9 @@ public sealed class MusicService : IMusicService
     /// <summary>The result note naming the settings the family did not read.</summary>
     internal const string IgnoredInputsKey = "ignoredInputs";
 
+    /// <summary>The result note listing the problems and warnings of a score given to the request.</summary>
+    internal const string ScoreWarningsKey = "scoreWarnings";
+
     /// <summary>The result note naming a non-default WAV sample format.</summary>
     internal const string WavFormatKey = "wavFormat";
 
@@ -49,8 +52,10 @@ public sealed class MusicService : IMusicService
         CheckedRequest checkedRequest = Check(spec, request, scoreWhat: null);
         AudioModelSelector selector = checkedRequest.Selector;
         IReadOnlyList<string> ignored = checkedRequest.Ignored;
+        IReadOnlyList<string> scoreWarnings = checkedRequest.ScoreWarnings;
         request = checkedRequest.Request;
         LogIgnored(selector.Id, ignored);
+        LogScoreWarnings(selector.Id, scoreWarnings);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         ThrottledProgress throttle = new ThrottledProgress(progress ?? new LoggedProgress(LogTag));
         WavSampleFormat wavFormat = request.WavFormat ?? WavSampleFormat.Pcm16;
@@ -85,7 +90,7 @@ public sealed class MusicService : IMusicService
                 Format = "wav",
                 DurationSeconds = seconds,
                 SampleRate = runner.SampleRate,
-                Meta = BuildMeta(key, request.Seed, audio, ignored, wavFormat),
+                Meta = BuildMeta(key, request.Seed, audio, ignored, wavFormat, scoreWarnings),
             };
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
@@ -112,7 +117,8 @@ public sealed class MusicService : IMusicService
     }
 
     /// <summary>What the request check settled: the family, the request with the recipe's defaults applied, and the inputs it does not read.</summary>
-    private readonly record struct CheckedRequest(AudioModelSelector Selector, MusicRequest Request, IReadOnlyList<string> Ignored);
+    private readonly record struct CheckedRequest(AudioModelSelector Selector, MusicRequest Request, IReadOnlyList<string> Ignored,
+        IReadOnlyList<string> ScoreWarnings);
 
     /// <summary>The one request check behind <see cref="Validate"/>, <see cref="GenerateAsync"/>, <see cref="PlanScoreAsync"/> and <see cref="BudgetAsync"/>: it resolves the
     /// family, its limits and inputs, and the defaults, and opens no backend, loads nothing and logs nothing. <paramref name="scoreWhat"/> is set for a score pass, which a family with no score planning refuses.</summary>
@@ -143,7 +149,19 @@ public sealed class MusicService : IMusicService
         ValidateEditingModes(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
         request = WithRecipeDefaults(selector, recipe, variant, constraints, request);
-        return new CheckedRequest(selector, request, ignored);
+        return new CheckedRequest(selector, request, ignored, ScoreProblems(constraints, request));
+    }
+
+    /// <summary>The problems and warnings of a score the request brings, for a family that takes one. The score is still used exactly as written;
+    /// this only reports. A request that turns the planning off ignores its score, so nothing is reported for it.</summary>
+    internal static IReadOnlyList<string> ScoreProblems(MusicConstraints constraints, MusicRequest request)
+    {
+        if (constraints.Inputs is not MusicInputs read || !read.HasFlag(MusicInputs.ScorePlanning)
+            || string.IsNullOrWhiteSpace(request.Yue2Abc) || string.Equals(request.Yue2Cot?.Trim(), "off", StringComparison.OrdinalIgnoreCase))
+        {
+            return [];
+        }
+        return ScoreService.Describe(request.Yue2Abc);
     }
 
     /// <summary>The variant the request runs under, resolved once for the limits, the inputs and the family's own checks. A catalog variant is trusted by name; a placed file is asked what it is, from its header alone, because its name says nothing (empty when it cannot tell).</summary>
@@ -152,7 +170,7 @@ public sealed class MusicService : IMusicService
 
     /// <summary>The result notes: the three facts every run has, the settings the family did not read, then the model's own notes, which never shadow either.</summary>
     internal static Dictionary<string, string> BuildMeta(string key, int seed, MusicAudio audio, IReadOnlyList<string> ignored,
-        WavSampleFormat wavFormat = WavSampleFormat.Pcm16)
+        WavSampleFormat wavFormat = WavSampleFormat.Pcm16, IReadOnlyList<string>? scoreWarnings = null)
     {
         Dictionary<string, string> meta = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -163,6 +181,10 @@ public sealed class MusicService : IMusicService
         if (ignored.Count > 0)
         {
             meta[IgnoredInputsKey] = string.Join(",", ignored);
+        }
+        if (scoreWarnings is { Count: > 0 })
+        {
+            meta[ScoreWarningsKey] = string.Join("\n", scoreWarnings);
         }
         if (wavFormat != WavSampleFormat.Pcm16)
         {
@@ -239,8 +261,10 @@ public sealed class MusicService : IMusicService
         CheckedRequest checkedRequest = Check(spec, request, what);
         AudioModelSelector selector = checkedRequest.Selector;
         IReadOnlyList<string> ignored = checkedRequest.Ignored;
+        IReadOnlyList<string> scoreWarnings = checkedRequest.ScoreWarnings;
         request = checkedRequest.Request;
         LogIgnored(selector.Id, ignored);
+        LogScoreWarnings(selector.Id, scoreWarnings);
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
         MusicLoadContext loadContext = BuildLoadContext(backend, request);
@@ -263,7 +287,8 @@ public sealed class MusicService : IMusicService
             Logs.Verbose($"[Audio][Music] {what} for {key} in {Environment.TickCount64 - started}ms "
                 + $"({result.ScoreTokens} score tokens, {result.BudgetSeconds:0.0}s of audio budget).");
             staged?.Complete();
-            return ignored.Count == 0 ? result : result with { IgnoredInputs = ignored };
+            if (ignored.Count > 0) result = result with { IgnoredInputs = ignored };
+            return scoreWarnings.Count == 0 ? result : result with { ScoreWarnings = scoreWarnings };
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
@@ -372,6 +397,15 @@ public sealed class MusicService : IMusicService
         if (ignored.Count > 0)
         {
             Logs.Warning($"[Audio][Music] The '{modelId}' family does not read {string.Join(", ", ignored)}; they were ignored.");
+        }
+    }
+
+    /// <summary>One warning for the whole score, so a long list of problems is one line in the log.</summary>
+    internal static void LogScoreWarnings(string modelId, IReadOnlyList<string> problems)
+    {
+        if (problems.Count > 0)
+        {
+            Logs.Warning($"[Audio][Music] The score given to the '{modelId}' family has {problems.Count} problem(s) and is used as written: {string.Join(" ", problems)}");
         }
     }
 }

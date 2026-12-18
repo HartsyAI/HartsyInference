@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using HartsyInference.Audio.Notation;
 
 namespace HartsyInference.Audio.Models.SheetSage2;
 
@@ -12,7 +13,7 @@ namespace HartsyInference.Audio.Models.SheetSage2;
 public static partial class AbcPitchSpelling
 {
     /// <summary>Note letters in scale order, which is also the index order of a key-accidental vector.</summary>
-    public const string Letters = "CDEFGAB";
+    public const string Letters = AbcKeySignatures.Letters;
 
     /// <summary>MIDI note number of middle C, the octave the ABC bare capital letters sit in.</summary>
     private const int MiddleC = 60;
@@ -21,7 +22,7 @@ public static partial class AbcPitchSpelling
     public static readonly IReadOnlySet<string> NoChords =
         new HashSet<string>(StringComparer.Ordinal) { "N", "X", "?" };
 
-    private static readonly int[] _naturalPitchClass = [0, 2, 4, 5, 7, 9, 11];
+    private static readonly IReadOnlyList<int> _naturalPitchClass = AbcKeySignatures.NaturalPitchClasses;
 
     private static readonly string[] _sharpPitchNames =
         ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
@@ -52,15 +53,6 @@ public static partial class AbcPitchSpelling
         // abc2midi and SymMusic both accept the parenthesized major seventh; the common aliases mmaj7 and mM7
         // make abc2midi emit a diagnostic instead.
         ["minmaj7"] = "m(maj7)",
-    };
-
-    /// <summary>Signed accidental count of every key signature ABC can name: positive is sharps, negative flats.</summary>
-    private static readonly Dictionary<string, int> _keySignatureAccidentals = new(StringComparer.Ordinal)
-    {
-        ["C"] = 0, ["G"] = 1, ["D"] = 2, ["A"] = 3, ["E"] = 4, ["B"] = 5, ["F#"] = 6, ["C#"] = 7,
-        ["F"] = -1, ["Bb"] = -2, ["Eb"] = -3, ["Ab"] = -4, ["Db"] = -5, ["Gb"] = -6, ["Cb"] = -7,
-        ["Am"] = 0, ["Em"] = 1, ["Bm"] = 2, ["F#m"] = 3, ["C#m"] = 4, ["G#m"] = 5, ["D#m"] = 6, ["A#m"] = 7,
-        ["Dm"] = -1, ["Gm"] = -2, ["Cm"] = -3, ["Fm"] = -4, ["Bbm"] = -5, ["Ebm"] = -6, ["Abm"] = -7,
     };
 
     /// <summary>How each pitch class is spelled under a key signature of the given accidental count. Remote keys
@@ -161,14 +153,14 @@ public static partial class AbcPitchSpelling
         string suffix = mode == "minor" ? "m" : "";
         (int rootPitchClass, _, string accidental) = PitchClassOf(root);
         string candidate = PortablePitchName(root) + suffix;
-        if (_keySignatureAccidentals.ContainsKey(candidate)) return candidate;
+        if (AbcKeySignatures.IsKey(candidate)) return candidate;
         bool preferFlats = accidental.Contains('b');
         candidate = (preferFlats ? _flatPitchNames : _sharpPitchNames)[rootPitchClass] + suffix;
-        if (!_keySignatureAccidentals.ContainsKey(candidate))
+        if (!AbcKeySignatures.IsKey(candidate))
         {
             candidate = (preferFlats ? _sharpPitchNames : _flatPitchNames)[rootPitchClass] + suffix;
         }
-        if (!_keySignatureAccidentals.ContainsKey(candidate))
+        if (!AbcKeySignatures.IsKey(candidate))
         {
             throw new AbcRebuildException($"Cannot encode portable ABC key for '{key}'.");
         }
@@ -179,15 +171,9 @@ public static partial class AbcPitchSpelling
     /// <exception cref="AbcRebuildException">The key is not one ABC can name.</exception>
     public static int[] GetKeyAccidentals(string key)
     {
-        if (!_keySignatureAccidentals.TryGetValue(key, out int count))
+        if (!AbcKeySignatures.TryGetAccidentals(key, out int[] accidentals))
         {
             throw new AbcRebuildException($"Unsupported ABC key signature '{key}'.");
-        }
-        int[] accidentals = new int[Letters.Length];
-        string order = count > 0 ? "FCGDAEB" : "BEADGCF";
-        for (int i = 0; i < Math.Abs(count); i++)
-        {
-            accidentals[Letters.IndexOf(order[i])] = count > 0 ? 1 : -1;
         }
         return accidentals;
     }

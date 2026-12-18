@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using HartsyInference.Audio.Notation;
 
 namespace HartsyInference.Audio.Models.SheetSage2;
 
@@ -37,19 +38,10 @@ public static partial class AbcSerializer
     private const int MeasuresPerGroup = 4;
 
     /// <summary>Finest ABC unit length that is still worth writing; past it the layout is meaningless.</summary>
-    private const int MaxUnitDenominator = 1024;
-
-    /// <summary>The reference's own ceiling for a single ABC length token; longer notes are split and tied.</summary>
-    private const int LargestSingleDurationUnit = 48;
+    private const int MaxUnitDenominator = AbcTime.MaxUnitDenominator;
 
     /// <summary>The two voice ids, in the order they are written. Index order is also melody track order.</summary>
-    public static readonly string[] VoiceIds = ["Vocal", "Ins"];
-
-    /// <summary>Note lengths a strict parser takes as one ABC value. These are the leading
-    /// <see cref="ScoreTokenizer.DurationTemplates"/> entries, derived rather than restated so the two cannot
-    /// drift apart if the vocabulary moves.</summary>
-    private static readonly int[] _supportedDurationUnits =
-        [.. ScoreTokenizer.DurationTemplates.TakeWhile(value => value <= LargestSingleDurationUnit)];
+    public static readonly string[] VoiceIds = AbcVoices.Ids;
 
     // Quoted chord symbol, inline key change, or a note/rest with its optional length and tie.
     [GeneratedRegex(@"""(?<quoted>[^""]*)""|\[K:(?<key>[^\]]+)\]|(?<note>[_=^]*[A-Ga-gz][,']*)(?<duration>\d*)(?<tie>-?)")]
@@ -213,8 +205,8 @@ public static partial class AbcSerializer
             $"M:{firstMeasure.AbcNumerator}/{firstMeasure.AbcDenominator}",
             $"L:1/{unitDenominator}",
             $"Q:1/4={(int)Math.Round(EstimateTempo(score))}",
-            "V: Vocal clef=treble name=\"Vocal Melody\" snm=\"Vocal\"",
-            "V: Ins clef=treble name=\"Ins Melody\" snm=\"Inst.\"",
+            AbcVoices.Definitions[0],
+            AbcVoices.Definitions[1],
             $"K:{score.KeyArr[firstMeasure.StartT]}",
         ];
         foreach (MeasureGroup group in MeasureGroups(score))
@@ -756,30 +748,10 @@ public static partial class AbcSerializer
     /// <summary>Splits a length into values a strict parser accepts, largest first.</summary>
     internal static List<int> SplitDurationUnits(int duration)
     {
-        if (duration <= 0)
+        List<int> result = [];
+        if (!AbcDurations.TrySplit(duration, result))
         {
             throw new AbcRebuildException($"Cannot serialize non-positive duration {duration}");
-        }
-        List<int> result = [];
-        int remaining = duration;
-        while (remaining != 0)
-        {
-            if (Array.IndexOf(_supportedDurationUnits, remaining) >= 0)
-            {
-                result.Add(remaining);
-                break;
-            }
-            int chunk = 0;
-            foreach (int value in _supportedDurationUnits)
-            {
-                if (value < remaining) chunk = value;
-            }
-            if (chunk == 0)
-            {
-                throw new AbcRebuildException($"Duration {duration} cannot be split into representable ABC values");
-            }
-            result.Add(chunk);
-            remaining -= chunk;
         }
         return result;
     }
