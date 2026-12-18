@@ -4,6 +4,7 @@ using HartsyInference.Cuda;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -28,7 +29,7 @@ public sealed class MaxwellCudaTinyTests(ITestOutputHelper output)
         return diff / scale;
     }
 
-    [Fact]
+    [CudaDeviceFact]
     public void Cuda_PrefillAndDecode_MatchTheReference()
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
