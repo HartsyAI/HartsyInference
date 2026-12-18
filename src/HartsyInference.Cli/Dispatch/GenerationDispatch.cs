@@ -655,6 +655,10 @@ public static class GenerationDispatch
             Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
+            // Read here, where the check runs before any model is fetched: a recording that is not there stops the run first.
+            Cover = LoadAudioClip(parameters.GetStringOrNull("cover")),
+            KeepHarmony = parameters.GetBool("keep-harmony", false),
+            Instrumental = parameters.GetBool("instrumental", false),
             WavFormat = ParseWavFormat(parameters.Get("wav-format")),
             Loras = BuildLoraStack(parameters),
         };
@@ -681,6 +685,10 @@ public static class GenerationDispatch
             WordTimestamps = parameters.GetBool("timestamps", false),
             AlignText = await KnownTextAsync(parameters.Get("align-text"), cancel).ConfigureAwait(false),
         };
+        if (engine.Transcribe.WritesScore(spec))
+        {
+            return await TranscribeScoreAsync(engine, spec, request, path, parameters.GetBool("json", false), cancel).ConfigureAwait(false);
+        }
         TranscriptResult result = await engine.Transcribe.RunAsync(spec, request, cancel).ConfigureAwait(false);
 
         GeneratedArtifact artifact = new GeneratedArtifact
@@ -699,6 +707,45 @@ public static class GenerationDispatch
         }
         return artifact;
     }
+
+    /// <summary>A score transcription: the score with its chords is the artifact (<c>name.abc</c>), the melody-only score its companion (<c>name.melody.abc</c>). The window
+    /// count, the seconds and whether the transcription was cut go in the footer, and with <paramref name="json"/> the whole result is the printed text. Files take the
+    /// next free number, so nothing already written is overwritten.</summary>
+    internal static async Task<GeneratedArtifact> TranscribeScoreAsync(IInferenceEngine engine, ModelSpec spec, AudioRequest request, string path, bool json, CancellationToken cancel)
+    {
+        ScoreTranscriptResult score = await engine.Transcribe.RunScoreAsync(spec, request, cancel).ConfigureAwait(false);
+        return ScoreArtifact(score, path, json);
+    }
+
+    /// <summary>The artifact of a finished score transcription of the recording at <paramref name="path"/>.</summary>
+    internal static GeneratedArtifact ScoreArtifact(ScoreTranscriptResult score, string path, bool json)
+    {
+        UTF8Encoding utf8 = new(false);
+        (string, byte[])[] scores = [("melody.abc", utf8.GetBytes(score.MelodyAbc))];
+        GeneratedArtifact artifact = new GeneratedArtifact
+        {
+            Kind = ArtifactKind.Text,
+            Text = json ? ScoreJson(score) : score.FullAbc,
+            Extension = json ? "json" : "abc",
+            SlugHint = Path.GetFileNameWithoutExtension(path),
+            // The JSON run keeps both scores as files too: the full one is then a companion of the JSON.
+            Companions = json ? [("abc", utf8.GetBytes(score.FullAbc)), .. scores] : scores,
+            SavesWithoutOutputDir = true,
+        };
+        artifact.Meta["audio"] = path;
+        artifact.Meta["windows"] = score.WindowCount.ToString(CultureInfo.InvariantCulture);
+        artifact.Meta["truncated"] = score.Truncated ? "true" : "false";
+        artifact.Meta["seconds"] = score.Duration.ToString("0.###", CultureInfo.InvariantCulture);
+        if (score.Truncated)
+        {
+            artifact.Meta["warning"] = "the transcription was cut at the token limit, so the score stops before the recording does";
+        }
+        return artifact;
+    }
+
+    /// <summary>The whole score result as indented JSON.</summary>
+    internal static string ScoreJson(ScoreTranscriptResult score) => System.Text.Json.JsonSerializer.Serialize(score,
+        new System.Text.Json.JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
 
     /// <summary>One <c>[start --> end]  text</c> line per word/segment, seconds to 3 decimals.</summary>
     internal static string FormatTimestamps(IReadOnlyList<WordSegment> words)

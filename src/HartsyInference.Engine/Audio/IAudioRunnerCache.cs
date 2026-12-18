@@ -9,6 +9,9 @@ internal interface IAudioRunnerCache
     /// <summary>Whether a runner for <paramref name="key"/> is loaded, so a job knows whether it is about to load one.</summary>
     bool IsResident(string key);
 
+    /// <summary>Whether no runner is resident.</summary>
+    bool IsEmpty { get; }
+
     /// <summary>Drops every resident runner except the one keyed <paramref name="keepKey"/> (the incoming model) and, unless <paramref name="includePinned"/> is set, any runner a caller holds a <see cref="Pin"/> on. Returns the keys it dropped.</summary>
     IReadOnlyList<string> UnloadAllExcept(string? keepKey, bool includePinned = false);
 

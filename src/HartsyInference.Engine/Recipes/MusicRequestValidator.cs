@@ -7,7 +7,11 @@ namespace HartsyInference.Engine.Recipes;
 /// One table names every input and the group that reads it, so a new family declares <see cref="MusicInputs"/> and adds no code here.</summary>
 internal static class MusicRequestValidator
 {
-    private readonly record struct Rule(MusicInputs Input, string Name, Func<MusicRequest, bool> IsSet, bool Refuse = false);
+    /// <summary>One input and what reads it. <paramref name="Input"/> may hold several groups: the input is read when the family declares any of them.
+    /// <paramref name="Unread"/> is set for an input the family reads only together with another one (KeepHarmony needs a Cover): when it holds, the input is
+    /// reported as ignored although the family declares its group.</summary>
+    private readonly record struct Rule(MusicInputs Input, string Name, Func<MusicRequest, bool> IsSet, bool Refuse = false,
+        Func<MusicRequest, bool>? Unread = null);
 
     private static readonly Rule[] Rules =
     [
@@ -46,7 +50,11 @@ internal static class MusicRequestValidator
         new(MusicInputs.Video, nameof(MusicRequest.MaskAwayClip), r => r.MaskAwayClip),
         new(MusicInputs.Continuation, nameof(MusicRequest.Continuation), r => Present(r.Continuation), Refuse: true),
         new(MusicInputs.Repaint, nameof(MusicRequest.Repaint), r => Present(r.Repaint), Refuse: true),
-        new(MusicInputs.Cover, nameof(MusicRequest.Cover), r => Present(r.Cover), Refuse: true),
+        new(MusicInputs.Cover | MusicInputs.ScoreCover, nameof(MusicRequest.Cover), r => Present(r.Cover), Refuse: true),
+        // Only with a cover: a client may send the strength with every request (AudioLab does), and then it says nothing about the cover.
+        new(MusicInputs.Cover, nameof(MusicRequest.CoverStrength), r => r.CoverStrength is not null && Present(r.Cover)),
+        new(MusicInputs.ScoreCover, nameof(MusicRequest.KeepHarmony), r => r.KeepHarmony, Unread: r => !Present(r.Cover)),
+        new(MusicInputs.Instrumental | MusicInputs.ScoreInstrumental, nameof(MusicRequest.Instrumental), r => r.Instrumental, Refuse: true),
         new(MusicInputs.ReferenceAudio, nameof(MusicRequest.ReferenceAudio), r => Present(r.ReferenceAudio), Refuse: true),
         new(MusicInputs.ReferenceVocal, nameof(MusicRequest.ReferenceVocal), r => Present(r.ReferenceVocal), Refuse: true),
         new(MusicInputs.ReferenceInstrumental, nameof(MusicRequest.ReferenceInstrumental), r => Present(r.ReferenceInstrumental), Refuse: true),
@@ -71,7 +79,8 @@ internal static class MusicRequestValidator
         List<string> ignored = [];
         foreach (Rule rule in Rules)
         {
-            if (read.HasFlag(rule.Input) || !rule.IsSet(request))
+            bool reads = (read & rule.Input) != 0 && rule.Unread?.Invoke(request) != true;
+            if (reads || !rule.IsSet(request))
             {
                 continue;
             }

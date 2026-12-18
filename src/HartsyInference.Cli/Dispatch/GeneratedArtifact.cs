@@ -25,6 +25,10 @@ public sealed class GeneratedArtifact
     /// e.g. a "stems-0001.wav" that is actually a text file, not audio.</remarks>
     public bool SelfWritten { get; init; }
 
+    /// <summary>True when the result is a score the user asked to keep (a transcription): it is saved to the default output folder even without <c>-o</c>.
+    /// Other text results stay print-only unless <c>-o</c> names a folder, so a companion file alone never turns a text run into a saved one.</summary>
+    public bool SavesWithoutOutputDir { get; init; }
+
     /// <summary>Raw RGB24 pixels (row-major, top-to-bottom) for an inline terminal preview; null when there is nothing to show.</summary>
     /// <remarks>For video/world results, this is the first frame.</remarks>
     public byte[]? PreviewRgb { get; init; }

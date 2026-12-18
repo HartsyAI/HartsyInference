@@ -33,4 +33,19 @@ public sealed class AudioRunnerCacheResidencyTests
         Assert.True(first.Disposed);
         Assert.False(second.Disposed);
     }
+
+    /// <summary>A hook that fails before the runner is disposed must not keep the runner's memory: the runner is disposed anyway, the entry is gone,
+    /// and the drop still reports that it happened.</summary>
+    [Fact]
+    public async Task AFailingUnloadHookStillDisposesTheRunner()
+    {
+        AudioRunnerCache<FakeRunner> cache = new("music");
+        FakeRunner runner = await cache.GetOrLoadAsync("yue2|lora=a", _ => Task.FromResult(new FakeRunner()), CancellationToken.None);
+
+        bool dropped = cache.Unload("yue2|lora=a", _ => throw new InvalidOperationException("free failed"));
+
+        Assert.True(dropped);
+        Assert.True(runner.Disposed);
+        Assert.False(cache.IsResident("yue2|lora=a"));
+    }
 }

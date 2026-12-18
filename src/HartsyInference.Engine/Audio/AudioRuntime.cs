@@ -5,6 +5,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Audio.LiveMusic;
 
 namespace HartsyInference.Engine.Audio;
@@ -386,6 +387,51 @@ internal sealed class AudioRuntime
             }
         }
         // The one place the collect is load-bearing: see the summary.
+        ReturnDeviceMemory(backend);
+        return evicted;
+    }
+
+    /// <summary>Drops the runner under <paramref name="key"/> from <paramref name="cache"/> and gives its device memory back, for a job that must have its model
+    /// gone before the next job loads another (the transcriber of a cover, which must not sit on the card beside the music model). Call it from inside the job's
+    /// work, which holds the generation lock. A runner a caller pinned stays. Reports whether one was dropped.</summary>
+    /// <remarks>Only the runner's own weights are freed. The sweep that frees every cached allocation runs only when nothing else is resident: it would take the weights
+    /// of a music model that is still loaded, and the next run would upload them again.</remarks>
+    /// <param name="weightsOf">The device weights of the runner, to free by name.</param>
+    internal bool Release<TRunner>(AudioRunnerCache<TRunner> cache, string key, IBackend backend, Func<TRunner, IEnumerable<Tensor>> weightsOf)
+        where TRunner : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(weightsOf);
+        if (!cache.Unload(key, runner => backend.FreeWeights([.. weightsOf(runner)])))
+        {
+            return false;
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        try
+        {
+            if (_caches.All(c => c.IsEmpty))
+            {
+                backend.FreeAllDeviceMemory();
+            }
+            else
+            {
+                backend.TrimMemoryPool();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logs.Warning($"[Audio] Releasing device memory after '{cache.Category}:{key}' failed: {ex.Message}");
+        }
+        Logs.Debug($"[Audio] Released '{cache.Category}:{key}' and its device memory.");
+        return true;
+    }
+
+    /// <summary>Collects what still holds device copies of the weights just dropped, then frees the device's pool.</summary>
+    private static void ReturnDeviceMemory(IBackend backend)
+    {
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -397,7 +443,6 @@ internal sealed class AudioRuntime
         {
             Logs.Warning($"[Audio] Releasing device memory on eviction failed: {ex.Message}");
         }
-        return evicted;
     }
 
     /// <summary>Whether <paramref name="error"/> is an out-of-VRAM failure that nobody cancelled: what earns the one retry, and what a

@@ -50,10 +50,10 @@ public static class CommandRunner
                 .GetAwaiter().GetResult();
             ResultPresenter.Present(artifact, quiet);
 
-            string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: outputDir is not null);
+            string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: ArtifactWriter.SaveTextResult(artifact, outputDir));
             if (saved is not null)
                 AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape(saved)}[/]");
-            if (saved is not null && artifact.Kind == ArtifactKind.Audio)
+            if (saved is not null && artifact.Companions.Count > 0)
             {
                 string stem = Path.Combine(Path.GetDirectoryName(saved)!, Path.GetFileNameWithoutExtension(saved));
                 foreach ((string suffix, _) in artifact.Companions)

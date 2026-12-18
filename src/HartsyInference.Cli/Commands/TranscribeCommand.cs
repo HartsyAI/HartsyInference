@@ -5,7 +5,7 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Commands;
 
-/// <summary>Transcribes a WAV file to text with Whisper (downloaded and cached on first use).</summary>
+/// <summary>Transcribes a WAV file to text with Whisper (downloaded and cached on first use), or music into an ABC score with SheetSage2 (name.abc, name.melody.abc).</summary>
 public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 {
     /// <summary>Options for <c>hartsy transcribe</c>.</summary>
@@ -51,6 +51,11 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
         [Description("Directory to save the transcript (.txt).")]
         public string? Output { get; init; }
 
+        /// <summary>Print the whole score result as JSON.</summary>
+        [CommandOption("--json")]
+        [Description("SheetSage2: print the whole score result (both scores, seconds, window count, whether it was cut) as JSON; the scores are still written as name.abc and name.melody.abc.")]
+        public bool Json { get; init; }
+
         /// <summary>Suppress progress output; print only the transcript.</summary>
         [CommandOption("-q|--quiet")]
         [Description("Suppress progress; print only the transcript.")]
@@ -71,6 +76,7 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
         {
             parameters.Put("align-text", settings.AlignText);
         }
+        parameters.Put("json", settings.Json ? "true" : "false");
 
         // Transcribe models are HF repo ids resolved by the handler, not local paths.
         ModelSpec spec = new ModelSpec { Requested = settings.Model, Modality = Modality.Transcribe, Catalog = ModelCatalog.Find(settings.Model) };

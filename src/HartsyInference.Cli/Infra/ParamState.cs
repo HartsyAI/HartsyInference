@@ -177,11 +177,15 @@ public sealed class ParamState
                 _values["whole-song"] = "false";
                 _values["wav-format"] = "";
                 _values["score-only"] = "false";
+                _values["cover"] = "";
+                _values["keep-harmony"] = "false";
+                _values["instrumental"] = "false";
                 break;
             case Modality.Transcribe:
                 _values["language"] = "en";
                 _values["translate"] = "false";
                 _values["timestamps"] = "false";
+                _values["json"] = "false";
                 break;
             case Modality.Vision:
                 _values["mode"] = "embed";

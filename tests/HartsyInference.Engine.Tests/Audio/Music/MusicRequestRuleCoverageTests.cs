@@ -16,7 +16,6 @@ public sealed class MusicRequestRuleCoverageTests
         [nameof(MusicRequest.WavFormat)] = "the service writes the WAV for every family",
         [nameof(MusicRequest.Vram)] = "an engine lever, not a model input",
         [nameof(MusicRequest.Settings)] = "an engine setting, not a model input",
-        [nameof(MusicRequest.CoverStrength)] = "only meaningful with Cover, which has a row",
         [nameof(MusicRequest.RepaintStart)] = "only meaningful with Repaint, which has a row",
         [nameof(MusicRequest.RepaintEnd)] = "only meaningful with Repaint, which has a row",
         [nameof(MusicRequest.ReferenceStartSeconds)] = "only meaningful with ReferenceAudio, which has a row",

@@ -326,6 +326,20 @@ public sealed class SheetSage2AbcParityTests
         }
     }
 
+    /// <summary>A melody note shorter than one subbeat occupies no grid step, as a chord shorter than one subbeat does: it is dropped, not refused.
+    /// A transcription ends a clip with such a note whenever its last onset sits at the boundary.</summary>
+    [Fact]
+    public void AMelodyNoteShorterThanOneSubbeat_IsDroppedRatherThanRefused()
+    {
+        List<TimedScoreEvent> events =
+        [
+            Beat(0.0, 4, 4, 0, key: "C:major", melody: [new TimedScoreNote(60, 0, 0.01)]),
+            Beat(0.5, 4, 4, 2), Beat(1.0, 4, 4, 4), Beat(1.5, 4, 4, 6), Beat(2.0, 4, 4, 0),
+        ];
+        RebuiltAbcScore score = AbcSerializer.BuildScore(events, 2.5);
+        Assert.DoesNotContain((60 * 2) + 3, score.VoiceArrs["Vocal"]);
+    }
+
     /// <summary>Notes that collide on one voice are trimmed, never refused.</summary>
     [Fact]
     public void NotesThatCollideOnOneVoice_AreTrimmedRatherThanRefused()

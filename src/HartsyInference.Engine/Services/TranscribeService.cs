@@ -107,29 +107,64 @@ public sealed class TranscribeService : ITranscribeService
 
     /// <inheritdoc/>
     public Task<ScoreTranscriptResult> RunScoreAsync(ModelSpec spec, AudioRequest request, CancellationToken cancel = default)
+        => RunScoreAsync(spec, request, default, cancel);
+
+    /// <summary>What a caller inside the engine adds to a score transcription: where its progress goes, and whether the model leaves the device when the job ends.</summary>
+    /// <param name="Progress">Receives (ticks done, ticks in all) as the transcription runs.</param>
+    /// <param name="ReleaseAfter">Drops the transcriber and its device memory at the end of the job, whether it ended well, failed or was cancelled. For a step that loads another model next.</param>
+    internal readonly record struct ScoreRun(Action<int, int>? Progress = null, bool ReleaseAfter = false);
+
+    /// <summary>Refuses a backend the transcriber of <paramref name="spec"/> cannot run on, with the model's own message, before anything is fetched or loaded.</summary>
+    internal void RequireBackend(ModelSpec spec)
+    {
+        (SttModelDescriptor descriptor, _) = ResolveTarget(spec);
+        descriptor.RequireBackend?.Invoke(_engine.Backend);
+    }
+
+    /// <inheritdoc/>
+    public bool WritesScore(ModelSpec spec) => ResolveTarget(spec).Descriptor.WritesScore;
+
+    /// <summary>The score transcription of <see cref="RunScoreAsync(ModelSpec, AudioRequest, CancellationToken)"/> with its progress and its release.</summary>
+    internal Task<ScoreTranscriptResult> RunScoreAsync(ModelSpec spec, AudioRequest request, ScoreRun run, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(request);
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
         IBackend backend = _engine.Backend;
+        // Both refusals come before the model is fetched: a speech model cannot write a score, and the score model needs a device the host may not have.
+        if (!descriptor.WritesScore)
+        {
+            throw new NotSupportedException($"'{repo}' transcribes speech, not music, so it cannot write a score. Use '{MusicScoreSteps.TranscriberId}'.");
+        }
+        descriptor.RequireBackend?.Invoke(backend);
 
         return _engine.AudioRuntime.RunAsync(backend, Job(repo), async ct =>
         {
-            float[] audio = AudioClipCodec.DecodeMono(request.Audio, descriptor.InputSampleRate);
-            if (audio.Length == 0)
+            try
             {
-                throw new ArgumentException("The audio to transcribe decoded to no samples.", nameof(request));
-            }
-            ct.ThrowIfCancellationRequested();
+                float[] audio = AudioClipCodec.DecodeMono(request.Audio, descriptor.InputSampleRate);
+                if (audio.Length == 0)
+                {
+                    throw new ArgumentException("The audio to transcribe decoded to no samples.", nameof(request));
+                }
+                ct.ThrowIfCancellationRequested();
 
-            ISttRunner runner = await _engine.AudioRuntime.Stt
-                .GetOrLoadAsync(repo, token => descriptor.LoadAsync(repo, token), ct).ConfigureAwait(false);
-            long started = Environment.TickCount64;
-            ScoreTranscriptResult result = runner.TranscribeScore(backend, audio, request)
-                ?? throw new NotSupportedException(
-                    $"'{repo}' transcribes speech, not music, so it cannot write a score. Use 'sheetsage2'.");
-            Logs.Verbose($"[Audio][STT] Scored {AudioClipCodec.Seconds(audio.Length, descriptor.InputSampleRate):0.0}s "
-                + $"via {repo} in {Environment.TickCount64 - started}ms ({result.WindowCount} window(s)).");
-            return result;
+                ISttRunner runner = await _engine.AudioRuntime.Stt
+                    .GetOrLoadAsync(repo, token => descriptor.LoadAsync(repo, token), ct).ConfigureAwait(false);
+                long started = Environment.TickCount64;
+                ScoreTranscriptResult result = runner.TranscribeScore(backend, audio, request, ct, run.Progress)
+                    ?? throw new NotSupportedException(
+                        $"'{repo}' transcribes speech, not music, so it cannot write a score. Use 'sheetsage2'.");
+                Logs.Verbose($"[Audio][STT] Scored {AudioClipCodec.Seconds(audio.Length, descriptor.InputSampleRate):0.0}s "
+                    + $"via {repo} in {Environment.TickCount64 - started}ms ({result.WindowCount} window(s)).");
+                return result;
+            }
+            finally
+            {
+                if (run.ReleaseAfter)
+                {
+                    _engine.AudioRuntime.Release(_engine.AudioRuntime.Stt, repo, backend, runner => runner.Weights);
+                }
+            }
         }, cancel);
     }
 

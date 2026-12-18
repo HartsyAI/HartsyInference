@@ -13,6 +13,9 @@ public interface ITranscribeService
     /// Throws <see cref="NotSupportedException"/> for a model that does not write scores.</summary>
     Task<ScoreTranscriptResult> RunScoreAsync(ModelSpec spec, AudioRequest request, CancellationToken cancel = default);
 
+    /// <summary>Whether the model writes a score of music (read it with <see cref="RunScoreAsync"/>) rather than the text of speech. Loads and downloads nothing.</summary>
+    bool WritesScore(ModelSpec spec) => false;
+
     /// <summary>Loads the model for <paramref name="spec"/> exactly as <see cref="RunAsync"/> would (same catalog, cache
     /// key and download) and returns a lease that keeps it resident on this engine's backend until disposed; see
     /// <see cref="ITranscriberLease"/> for the contract.</summary>

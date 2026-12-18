@@ -59,7 +59,12 @@ public sealed class ScoreService : IScoreService
     internal static IReadOnlyList<string> Describe(string text)
     {
         if (text.Length > MaxTextChars) return [$"The score is longer than {MaxTextChars} characters and was not checked."];
-        ScoreValidation result = AbcScoreParser.Validate(text);
+        return Describe(AbcScoreParser.Validate(text));
+    }
+
+    /// <summary>One line per error and warning of a score already read.</summary>
+    internal static IReadOnlyList<string> Describe(ScoreValidation result)
+    {
         List<string> lines = [];
         int total = 0;
         foreach (ScoreProblem error in result.Errors) Add($"Score error, line {error.Line}, column {error.Column}: {error.Message}");
