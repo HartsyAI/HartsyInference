@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.489
 
-- Model series merged since alpha.488: Dexter-1 (parts 4 and 5), YuE2 (parts 4 to 7: LoRA, scores, covers and instrumentals, staged resume, decoder choice, batch), PixVid 14B video, Grog3D texture and pipeline, Qwen-VL bicubic resize, the sampler seed fix, and the supported-model table in `docs/SUPPORTED_MODELS.md`.
+- Model series merged since alpha.488: Dexter-1 (parts 4 and 5), YuE2 (parts 5 to 7: score tools, covers and instrumentals, staged resume, decoder choice, batch) and its int8 RmsNorm NaN fix, PixVid 14B video, Grog3D texture and pipeline, Qwen-VL bicubic resize, the sampler seed fix, the Maxwell CUDA test gate, and the supported-model table in `docs/SUPPORTED_MODELS.md`.
 
 ## alpha.488
 
