@@ -36,7 +36,7 @@ Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, W
 VoiceConversion, Fx, Embeddings, Decisions, Signals and LiveMusic. Inspect the service interfaces for their request/result contracts.
 
 Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
-Stable Audio and Stable Audio Open 1.0. The full list, with status per model, is in
+Stable Audio Open Small and Stable Audio Open 1.0. The full list, with status per model, is in
 [supported models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md); audio evidence is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
 
