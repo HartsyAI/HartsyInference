@@ -51,11 +51,12 @@ public sealed class SamplerChainGoldenTests(ITestOutputHelper output)
         Assert.Equal(expected, digest);
     }
 
-    // Captured on unmodified origin/main (58f248e00).
+    // Captured on unmodified origin/main (58f248e00). The two seeded entries were re-pinned when the seed fix
+    // (SamplerChain.StateFor) changed what a seeded non-greedy run draws; the greedy digest is unchanged because no draw is taken.
     private static readonly Dictionary<string, ulong> Pinned = new()
     {
         ["greedy"] = 8426035428634467365UL,
-        ["temperature_topk_topp"] = 4055789098893350885UL,
-        ["minp_repetition"] = 18263405048095103762UL,
+        ["temperature_topk_topp"] = 8261858309950683055UL,
+        ["minp_repetition"] = 14382346761413426356UL,
     };
 }

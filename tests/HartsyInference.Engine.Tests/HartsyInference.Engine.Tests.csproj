@@ -22,6 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="Fixtures\Dexter1\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\HartsyInference.LLM.Tests\Fixtures\Nemotron\nemotron_decision_reference.json" Link="Fixtures\Nemotron\nemotron_decision_reference.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />

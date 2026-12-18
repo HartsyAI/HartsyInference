@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace HartsyInference.Engine.Tests.Dexter;
 
-/// <summary>Reads the safetensors file <c>tools/parity/dump_dexter_trunk_reference.py</c> writes: float32 and int64 tensors by name, and the
+/// <summary>Reads the safetensors file <c>tools/parity/dump_dexter_trunk_reference.py</c> writes: float32, int64 and uint8 tensors by name, and the
 /// metadata strings of its header. The file is the reference's own output, so nothing here is checked beyond what a reader needs.</summary>
 internal sealed class DexterReferenceFile
 {
@@ -32,6 +32,13 @@ internal sealed class DexterReferenceFile
         float[] values = new float[length / 4];
         System.Buffer.BlockCopy(_bytes, (int)start, values, 0, (int)length);
         return values;
+    }
+
+    /// <summary>The bytes of the uint8 tensor <paramref name="name"/>.</summary>
+    internal byte[] Bytes(string name)
+    {
+        (long start, long length) = Locate(name, "U8");
+        return _bytes.AsSpan((int)start, (int)length).ToArray();
     }
 
     /// <summary>The int64 values of tensor <paramref name="name"/>, narrowed to int.</summary>
