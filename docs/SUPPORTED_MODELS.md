@@ -49,7 +49,7 @@ Per-model evidence and known gaps stay in the status documents linked below. A b
 | MageFlow | `mage-flow` | validation pending |
 | Ovis-Image | `ovis-image` | validation pending |
 | LongCat-Image | `longcat-image`, `longcat-image-edit`, `longcat-image-edit-turbo` | validation pending |
-| MOSS-Image | (no catalog id) | code only |
+| MOSS-Image | `moss-image`, `moss-image-sft`, `moss-image-int8`, `moss-image-sft-int8` | validation pending |
 
 ## Video
 
@@ -112,6 +112,7 @@ Per-model evidence and known gaps stay in the status documents linked below. A b
 | Depth, edges, matting, upscale | `rmbg3`, `rmbg3-int8`, `real-esrgan-x4plus`, `real-esrgan-x2plus`, `real-esrgan-anime6b` | validation pending |
 | Matting and depth | BiRefNet (20 checkpoints), `da3-s`, `da3-b`, `da3-mono-l`, `da3-metric-l`, `depthpro2-s`, `depthpro2-b`, `depthpro2-l`, `depthpro2-h` | see the catalog for each |
 | Image restoration | SeedVR2 (15 variants) | validation pending |
+| People removal | `onereward-fill`, `onereward-fill-fp8` | validation pending |
 
 ## 3D
 
@@ -135,11 +136,12 @@ Per-model evidence and known gaps stay in the status documents linked below. A b
 
 | Kind | Model ids | Status |
 |---|---|---|
-| Dense and MoE text | `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, `qwen3-moe`, `qwen4exp`, `llama3`, `mistral`, `gemma`, `gemma4`, `lfm3`, `spark-x2.6`, `flint`, `nanbeige43-3b`, `nanbeige43-3b-q4km`, `nanbeige43-3b-safetensors`, `dory`, `kolibri1`, `sensenova-loop-9b`, `phi`, `stablelm2`, `granite3`, `granite-moe`, `olmoe`, `gpt2`, `starcoder2`, `mamba`, `rwkv`, `t5`, `gguf` | catalog only; per-architecture dispatch not traced |
+| Dense and MoE text | `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, `qwen3-moe`, `qwen4exp`, `llama3`, `mistral`, `gemma`, `gemma4`, `lfm3`, `spark-x2.6`, `flint`, `nanbeige43`, `nanbeige43-3b`, `nanbeige43-3b-q4km`, `nanbeige43-3b-safetensors`, `dory`, `kolibri1`, `sensenova-loop-9b`, `phi`, `stablelm2`, `granite3`, `granite-moe`, `olmoe`, `gpt2`, `starcoder2`, `mamba`, `rwkv`, `t5`, `gguf` | mixed: verified, validation pending and structural per catalog entry (see the LLM status document); per-architecture dispatch not traced |
 | Structural (large or specialised) | `mixtral`, `deepseek-v2-lite`, `deepseek-v3`, `gpt-oss`, `glm4`, `command-r`, `gemma4-moe`, `hy4-flash`, `hy4-flash-fp8`, `hy4-flash-base` | structural |
 | Vision-language | `qwen25-vl`, `llama32-vision`, `gemma3-vision`, `smolvlm2`, `llava15`, `llava16`, `unlimited-svg` | mixed (see the LLM status document) |
 | Large catalog models | `deepseek-v4.1-flash`, `ernie-5.5-flash-base`, `kimi-k3.1-pro`, `ergo`, `sage-s2.1-flash`, `moss-vl-realtime` (validation pending), `maxwell-v1-flash` (validation pending) | structural (some validation pending) |
-| Clef and decisions | `clef-flash`, `clef`, `nemotron-decision-8b` | structural |
+| Clef and decisions | `clef-flash`, `nemotron-decision-8b` | structural |
+| Clef (ValidationPending) | `clef` | validation pending |
 | Embeddings | `qwen3-embedding` | verified |
 | Code-only | Dexter-1 (`Features/DexterModel.cs`, no catalog id), Muse Spark, MiniMax-M3 | code only |
 
