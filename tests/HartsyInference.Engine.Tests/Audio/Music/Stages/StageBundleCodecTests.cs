@@ -212,7 +212,7 @@ public sealed class StageBundleCodecTests
 
         string message = Reads(bytes);
 
-        Assert.Contains("latents is [4, 32]; it must be [4, 64]", message);
+        Assert.Contains("'latents' is [4, 32]; it must be [4, 64]", message);
     }
 
     [Fact]
