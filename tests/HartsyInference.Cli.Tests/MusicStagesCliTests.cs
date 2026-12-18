@@ -241,7 +241,7 @@ public sealed class MusicStagesCliTests : IDisposable
             return Task.FromResult(new AudioResult
             {
                 Data = [1, 2, 3], Format = "wav", DurationSeconds = 1.5, SampleRate = 8000,
-                Meta = new Dictionary<string, string> { ["abc"] = "X:1\n", ["seed"] = request.Seed.ToString() },
+                Meta = new Dictionary<string, string> { ["abc"] = "X:1\n", ["seed"] = (request.Seed ?? 0).ToString() },
                 StageBundle = request.SaveStages ? [9, 9] : null,
             });
         }

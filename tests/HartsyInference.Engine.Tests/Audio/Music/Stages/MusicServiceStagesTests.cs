@@ -156,6 +156,39 @@ public sealed class MusicServiceStagesTests : IDisposable
     }
 
     [Fact]
+    public async Task AChangedStepCountAtTheSemanticStageIsReadByTheAcousticStageAndSavedWithTheBundle()
+    {
+        (ModelSpec spec, FakeRunner runner) = await Resident();
+        byte[] bundle = await SavedBundle(spec);
+
+        AudioResult atSemantic = await _engine.Music.GenerateAsync(spec, new MusicRequest { Prompt = "", Seed = 4, ResumeFrom = bundle, ResumeStage = "semantic", InferSteps = 7, SaveStages = true });
+
+        Assert.Equal("InferSteps", atSemantic.Meta["resumeChanges"]);
+        Assert.False(atSemantic.Meta.ContainsKey("ignoredInputs"));
+        Assert.Equal(7, runner.Last!.InferSteps);
+        Assert.Equal("7", StageBundleInfo.Read(atSemantic.StageBundle!).Request["InferSteps"]);
+    }
+
+    [Fact]
+    public async Task AResumeWithNoSeedSamplesWithTheBundlesSeedAndANewSongWithNoneSamplesWithZero()
+    {
+        Assert.Null(new MusicRequest { Prompt = "" }.Seed);
+        (ModelSpec spec, FakeRunner runner) = await Resident();
+        byte[] bundle = await SavedBundle(spec);
+
+        AudioResult resumed = await _engine.Music.GenerateAsync(spec, new MusicRequest { Prompt = "", ResumeFrom = bundle, ResumeStage = "acoustic", SaveStages = true });
+
+        Assert.Equal(4, runner.Last!.Seed);
+        Assert.False(resumed.Meta.ContainsKey("ignoredInputs"));
+        Assert.Equal("4", StageBundleInfo.Read(resumed.StageBundle!).Request["Seed"]);
+
+        AudioResult fresh = await _engine.Music.GenerateAsync(spec, Request() with { Seed = null, SaveStages = true });
+
+        Assert.Null(runner.Last!.Seed);
+        Assert.Equal("0", StageBundleInfo.Read(fresh.StageBundle!).Request["Seed"]);
+    }
+
+    [Fact]
     public async Task ALyricsChangeThatTheStageCannotApplyIsRefusedAndNamesTheStageThatCan()
     {
         (ModelSpec spec, FakeRunner runner) = await Resident();

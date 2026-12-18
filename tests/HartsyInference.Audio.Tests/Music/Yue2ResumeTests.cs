@@ -312,10 +312,10 @@ public sealed class Yue2ResumeTests
         Assert.Equal(expected.Left, d.Left);
         Assert.Equal(expected.Stages.Latents, a.Stages!.Latents);
 
-        // The resident placement decodes in the larger tile: the same song within float rounding, not bit for bit (the caveat of a decode resume).
+        // The resident placement decodes in the larger tile. On the tiny model the two agree within 1e-5 (asserted below). On the 3060 with real weights they are NOT identical: max 8.2e-4, SNR 73 dB (measured; docs/Checklists/MODEL_STATUS_AUDIO.md). This tiny check is not evidence of bit equality on real weights.
         using TinyYue2.YuePartsOf resident = TinyYue2.Parts(custom: config);
         Yue2Result wide = Run(resident.Pipeline, recorder, LowVramMode.ForceOff, 0, request);
         Assert.Equal(expected.Left.Length, wide.Left.Length);
-        Assert.True(expected.Left.Zip(wide.Left).All(pair => Math.Abs(pair.First - pair.Second) < 1e-5f), "the two tile sizes must agree within rounding");
+        Assert.True(expected.Left.Zip(wide.Left).All(pair => Math.Abs(pair.First - pair.Second) < 1e-5f), "on the tiny model the two tile sizes agree within 1e-5");
     }
 }

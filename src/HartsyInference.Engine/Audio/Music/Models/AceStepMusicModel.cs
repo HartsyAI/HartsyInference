@@ -248,7 +248,7 @@ internal static class AceStepMusicModel
                         TopK = request.LmTopK.Filled(),
                         TopP = (float)request.LmTopP.Filled(),
                         NegativePrompt = request.LmNegativePrompt ?? string.Empty,
-                        Seed = request.Seed,
+                        Seed = request.Seed ?? 0,
                     }, ct,
                         progress is null ? null : (done, total) => progress.Report(MusicStageNames.Score, done, total));
                     device.Sync();
@@ -259,7 +259,7 @@ internal static class AceStepMusicModel
                 AceStep15GenerateOptions options = new AceStep15GenerateOptions
                 {
                     Shift = (float)request.Shift.Filled(),
-                    Seed = request.Seed,
+                    Seed = request.Seed ?? 0,
                     InferSteps = request.InferSteps.Filled(),
                     // The pipeline clamps guidance to 1.0 on turbo configs itself (upstream behavior).
                     GuidanceScale = (float)request.CfgScale.Filled(),
@@ -614,7 +614,7 @@ internal static class AceStepMusicModel
                     guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
                     guidanceMode: guidanceMode,
                     sampler: sampler,
-                    seed: request.Seed,
+                    seed: request.Seed ?? 0,
                     ergTextEmbeds: ergTextEmbeds,
                     useErgLyric: ergLyric,
                     useErgDiffusion: ergDiffusion,

@@ -98,7 +98,8 @@ internal static class Yue2StageSchema
             new(nameof(MusicRequest.Yue2Abc), prefix, [Acoustic]),
             new(nameof(MusicRequest.Seed), prefix),
             new(nameof(MusicRequest.Duration), [Semantic]),
-            new(nameof(MusicRequest.InferSteps), [Acoustic]),
+            // The steps set the acoustic stage's ODE, and a semantic resume runs that stage too.
+            new(nameof(MusicRequest.InferSteps), prefix),
             new(nameof(MusicRequest.CfgScale), [Semantic]),
             new(nameof(MusicRequest.Temperature), [Semantic]),
             new(nameof(MusicRequest.TopK), [Semantic]),

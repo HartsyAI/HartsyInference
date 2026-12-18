@@ -111,7 +111,7 @@ public sealed partial class MusicService : IMusicService
             Format = "wav",
             DurationSeconds = seconds,
             SampleRate = runner.SampleRate,
-            Meta = BuildMeta(key, request.Seed, audio, ignored, wavFormat, scoreWarnings, stepNotes),
+            Meta = BuildMeta(key, request.Seed ?? 0, audio, ignored, wavFormat, scoreWarnings, stepNotes),
         };
         return WithStages(result, stageSchema, runner, request, audio);
     }

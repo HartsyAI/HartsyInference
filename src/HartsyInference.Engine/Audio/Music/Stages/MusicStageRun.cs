@@ -52,7 +52,8 @@ internal static class MusicStageRun
         {
             throw new InvalidOperationException($"The '{schema.Family}' music model returned no stages to save.");
         }
-        SortedDictionary<string, string> fields = MusicRequestFields.Describe(request);
+        // A seed nobody gave is recorded as the 0 the run sampled with, so a resume without one takes the same seed.
+        SortedDictionary<string, string> fields = MusicRequestFields.Describe(request with { Seed = request.Seed ?? 0 });
         if (request.Resume is { } resume)
         {
             foreach (string name in resume.Ignored)

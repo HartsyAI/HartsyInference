@@ -329,9 +329,12 @@ request as it ran, the checkpoint's name, size and header hash, the engine versi
 or user name goes into it. `--from-stages FILE` (API: `resumeFrom`, base64) continues from the last stage it holds, or
 from `--stage semantic|acoustic|decode`, and gives exactly the samples the direct run gave when nothing else changes
 (proved on the tiny model for both placements and for a song of several chunks; and on the 3060 with the int8 checkpoint, a 60 s song: the resumes at `semantic`, `acoustic` and `decode` give the direct run's WAV byte for byte, PCM sha256 d2aadf45036e).
-What may differ on a resume: at `semantic` everything but the score settings; at `acoustic` the seed and the steps; at
-`decode` the decoder and the WAV format. A changed setting the stage does not read is reported once as an ignored input;
-lyrics or style that differ at `acoustic` are refused with the stage that would take them. A skipped stage loads nothing:
+What may differ on a resume, by the schema's rules. At `semantic`: the lyrics, the genre, the score (`yue2Abc`), the seed, the
+steps, the LoRAs, and the sampling settings (duration, CFG, temperature, top-k, top-p, repetition penalty, penalty window,
+minimum tokens); `yue2Cot` cannot change. At `acoustic`: the seed, the steps and the LoRAs. At `decode`: the decoder and the WAV
+format. The planner settings (`yue2AbcTemperature` and the rest) are ignored by every resume. A changed setting the stage does
+not read is reported once as an ignored input; a changed setting the stage continues from is refused, with the stage that
+would take it (lyrics or style at `acoustic`, for example). A skipped stage loads nothing:
 a `decode` resume uploads the VAE only. A bundle made with another checkpoint of the family resumes with one warning and a
 `resumeWarnings` note. A 900 s song is about 5.8 MB of latents (900 x 25 x 64 x 4 bytes), about 7.8 MB as base64, under
 Kestrel's 30 MB default body limit. Caveat for `decode` resumes: Resident and Sequential placements decode with tiles of

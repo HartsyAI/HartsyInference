@@ -16,8 +16,8 @@ public sealed record MusicRequest
     /// <summary>Target duration in seconds; null takes the family's recipe default.</summary>
     public double? Duration { get; init; }
 
-    /// <summary>Sampling seed.</summary>
-    public int Seed { get; init; }
+    /// <summary>Sampling seed. Null when the caller gave none: a new song samples with 0, and a resume takes the seed of its bundle.</summary>
+    public int? Seed { get; init; }
 
     /// <summary>Noise-schedule shift (ACE-Step); null uses the variant default.</summary>
     public double? Shift { get; init; }

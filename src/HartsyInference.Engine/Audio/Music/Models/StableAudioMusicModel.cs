@@ -73,7 +73,7 @@ internal static class StableAudioMusicModel
             try
             {
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
-                    textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed,
+                    textEmbeds, request.Duration.Filled(), steps: request.InferSteps, seed: request.Seed ?? 0,
                     onDecodePart: DecodeParts(progress), onProgress: Denoise(progress), cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }
@@ -158,7 +158,7 @@ internal static class StableAudioMusicModel
             {
                 (float[] left, float[] right, int _, int _) = pipeline.GenerateVPrediction(
                     textEmbeds, secondsStart: 0, request.Duration.Filled(), request.InferSteps.Filled(),
-                    (float)request.CfgScale.Filled(), onDecodePart: DecodeParts(progress), seed: request.Seed,
+                    (float)request.CfgScale.Filled(), onDecodePart: DecodeParts(progress), seed: request.Seed ?? 0,
                     onProgress: Denoise(progress), cancel: ct);
                 return MusicAudio.Stereo(left, right);
             }

@@ -15,7 +15,7 @@ internal static class MusicRequestFields
         Text(nameof(MusicRequest.Prompt), r => r.Prompt, (r, v) => r with { Prompt = v }),
         Text(nameof(MusicRequest.Genre), r => r.Genre, (r, v) => r with { Genre = v }),
         Number(nameof(MusicRequest.Duration), r => r.Duration, (r, v) => r with { Duration = v }),
-        new(nameof(MusicRequest.Seed), r => Int(r.Seed), (r, v) => r with { Seed = ParseInt(v) }),
+        new(nameof(MusicRequest.Seed), r => r.Seed is { } seed ? Int(seed) : null, (r, v) => r with { Seed = ParseInt(v) }),
         Number(nameof(MusicRequest.Shift), r => r.Shift, (r, v) => r with { Shift = v }),
         Whole(nameof(MusicRequest.InferSteps), r => r.InferSteps, (r, v) => r with { InferSteps = v }),
         Number(nameof(MusicRequest.CfgScale), r => r.CfgScale, (r, v) => r with { CfgScale = v }),
