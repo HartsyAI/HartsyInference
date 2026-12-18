@@ -204,6 +204,18 @@ public sealed class StageBundleCodecTests
     }
 
     [Fact]
+    public void ALatentArrayWithTheRightFramesAndAnotherWidthIsRefusedByItsShape()
+    {
+        StageOutputs good = Made().Outputs();
+        Dictionary<string, StageArray> arrays = new(good.Arrays) { ["latents"] = StageArray.OfFloats(Latents(4)[..(4 * 32)], 4, 32) };
+        byte[] bytes = StageBundleCodec.Write(Schema, Bundle(new StageOutputs(good.Held, good.ScoreText, arrays, good.Limits)));
+
+        string message = Reads(bytes);
+
+        Assert.Contains("latents is [4, 32]; it must be [4, 64]", message);
+    }
+
+    [Fact]
     public void ABundleOverTheFamilysLimitIsRefusedBeforeAnythingIsAllocated()
     {
         byte[] huge = new byte[(12 << 20) + 1];

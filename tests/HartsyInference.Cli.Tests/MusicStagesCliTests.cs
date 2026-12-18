@@ -83,6 +83,19 @@ public sealed class MusicStagesCliTests : IDisposable
     }
 
     [Fact]
+    public void TheCommandsOwnMappingSendsTheResumeAndDecoderFlags()
+    {
+        string bundle = Bundle();
+        MusicCommand.Settings settings = new() { FromStages = bundle, Stage = "acoustic", Vae = "legacy" };
+
+        MusicRequest request = GenerationDispatch.BuildMusicRequest("", MusicCommand.BuildParameters(settings));
+
+        Assert.Equal(File.ReadAllBytes(bundle), request.ResumeFrom);
+        Assert.Equal("acoustic", request.ResumeStage);
+        Assert.Equal("legacy", request.Decoder);
+    }
+
+    [Fact]
     public void WithTheFlagsUnsetTheRequestIsAsBefore()
     {
         MusicRequest request = GenerationDispatch.BuildMusicRequest("la", new ParamState(Modality.Music));
