@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.489
+
+- Model series merged since alpha.488: Dexter-1 (parts 4 and 5), YuE2 (parts 5 to 7: score tools, covers and instrumentals, staged resume, decoder choice, batch) and its int8 RmsNorm NaN fix, PixVid 14B video, Grog3D texture and pipeline, Qwen-VL bicubic resize, the sampler seed fix, the Maxwell CUDA test gate, and the supported-model table in `docs/SUPPORTED_MODELS.md`.
+
 ## alpha.488
 
 - Magenta RealTime 3 (`magenta-rt3`, Google, CC-BY-4.0: credit "Magenta RealTime by Google") streams 48 kHz stereo music: text-to-music with live style changes; audio input and audio style prompts are not part of this version. `hartsy live-music "disco funk" --seconds 60 --then 30:"a jazz piano trio"` writes a WAV, the engine's LiveMusic service opens a stream, and `GET /v1/native/live-music/ws` streams it over a WebSocket that takes style and sampling changes while it plays. On an RTX 3060 with the F32 checkpoint a 60 s stream took 84.4 ms per 40 ms frame (real-time factor 2.11, 11.22 of 12.9 GB at the peak), so the 3060 does not reach real time; nobody has listened to the output yet. Vulkan, the 4090 and a BF16 checkpoint were not run.
