@@ -4,9 +4,9 @@
 
 HartsyInference is a C# inference engine for text, images, video, audio, vision, 3D and world models. It loads supported safetensors, GGUF and PyTorch checkpoints and runs them on CPU, CUDA or Vulkan. Inference does not require Python.
 
-[Get started](#get-started) · [Models and support](#models-and-support) · [Backends](#requirements-and-backends) · [Documentation](#documentation)
+[Get started](https://github.com/HartsyAI/HartsyInference#get-started) · [Models and support](https://github.com/HartsyAI/HartsyInference#models-and-support) · [Backends](https://github.com/HartsyAI/HartsyInference#requirements-and-backends) · [Documentation](https://github.com/HartsyAI/HartsyInference#documentation)
 
-> **Alpha software:** pin an exact package version. Support varies by model, checkpoint and backend; an implementation is not necessarily verified with real weights. Check [model status](docs/Checklists/MODEL_STATUS.md) before choosing a model.
+> **Alpha software:** pin an exact package version. Support varies by model, checkpoint and backend; an implementation is not necessarily verified with real weights. Check [model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) before choosing a model.
 
 ## Get started
 
@@ -35,7 +35,7 @@ ImageResult image = await engine.Images.GenerateAsync(
 // image.Rgb contains image.Width * image.Height * 3 RGB24 bytes.
 ```
 
-Replace the checkpoint path with a local file. The engine manages model loading, caching, placement and generation. See [host integration](docs/HOST_INTEGRATION.md) for the public entry points.
+Replace the checkpoint path with a local file. The engine manages model loading, caching, placement and generation. See [host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md) for the public entry points.
 
 ### Run from source
 
@@ -52,7 +52,7 @@ Use `--help` to explore commands and options. Start the HTTP server with:
 dotnet run -c Release -f net10.0 --project src/HartsyInference.API
 ```
 
-See [deployment](deploy/README.md), [server options](src/HartsyInference.API/HartsyInferenceServerOptions.cs) and the [endpoint implementations](src/HartsyInference.API/Endpoints). The HTTP text path does not currently expose the LLM package's continuous-batching scheduler.
+See [deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md), [server options](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.API/HartsyInferenceServerOptions.cs) and the [endpoint implementations](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.API/Endpoints). The HTTP text path does not currently expose the LLM package's continuous-batching scheduler.
 
 ## Models and support
 
@@ -60,10 +60,10 @@ The engine exposes services for images, text, video, speech, transcription, musi
 
 | Find | Reference |
 | --- | --- |
-| Available model families | [Supported models](docs/SUPPORTED_MODELS.md) |
-| Coverage, limitations and real-weight runs | [Model status](docs/Checklists/MODEL_STATUS.md) |
-| Numerical comparisons and their scope | [Parity evidence](docs/Checklists/PARITY_VERIFICATION.md) |
-| Configuration and defaults | [Settings](docs/SETTINGS.md) · [Recipe registries](src/HartsyInference.Engine/Recipes) |
+| Available model families | [Supported models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md) |
+| Coverage, limitations and real-weight runs | [Model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) |
+| Numerical comparisons and their scope | [Parity evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md) |
+| Configuration and defaults | [Settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md) · [Recipe registries](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.Engine/Recipes) |
 
 Image and video recipes provide model-specific defaults. The API exposes them through `GET /v1/native/recipes` and `POST /v1/native/recipes/describe` without loading weights.
 
@@ -75,20 +75,20 @@ Libraries target .NET 8 and .NET 10; building and testing uses the .NET 10 SDK.
 - **CUDA:** an NVIDIA GPU, compatible driver and CUDA userspace libraries. The shipped baseline targets sm_80; use Ampere or newer for CUDA runs. The CUDA Toolkit is not required.
 - **Vulkan:** a compatible runtime and the features queried by the backend. AMD and Intel hardware validation remains open.
 
-When needed, the CUDA backend can download cuBLAS and cuDNN redistributables. Their locations and automatic downloads are configurable in [settings](docs/SETTINGS.md). Video input and output require ffmpeg and ffprobe. See [multi-GPU configuration](docs/MULTI_GPU.md) for device placement.
+When needed, the CUDA backend can download cuBLAS and cuDNN redistributables. Their locations and automatic downloads are configurable in [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md). Video input and output require ffmpeg and ffprobe. See [multi-GPU configuration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md) for device placement.
 
 ## Community benchmarks
 
-[![Reviewed community benchmark results](benchmarks/generated/overview.svg)](benchmarks/README.md)
+[![Reviewed community benchmark results](https://raw.githubusercontent.com/HartsyAI/HartsyInference/main/benchmarks/generated/overview.svg)](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md)
 
-The [benchmark guide](benchmarks/README.md) explains how to run and submit frozen workloads. The [explorer](https://hartsyai.github.io/HartsyInference/) compares accepted runs on matching workloads.
+The [benchmark guide](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md) explains how to run and submit frozen workloads. The [explorer](https://hartsyai.github.io/HartsyInference/) compares accepted runs on matching workloads.
 
 ## Documentation
 
-- [Documentation map](docs/README.md) and [troubleshooting](docs/Checklists/TROUBLESHOOTING.md)
-- [Host integration](docs/HOST_INTEGRATION.md), [settings](docs/SETTINGS.md) and [deployment](deploy/README.md)
-- [Open work](docs/Checklists/ROADMAP.md), [contributing](CONTRIBUTING.md) and [agent instructions](AGENTS.md)
+- [Documentation map](https://github.com/HartsyAI/HartsyInference/blob/main/docs/README.md) and [troubleshooting](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/TROUBLESHOOTING.md)
+- [Host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md), [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md) and [deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md)
+- [Open work](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/ROADMAP.md), [contributing](https://github.com/HartsyAI/HartsyInference/blob/main/CONTRIBUTING.md) and [agent instructions](https://github.com/HartsyAI/HartsyInference/blob/main/AGENTS.md)
 
 ## License
 
-The code and packages are [MIT licensed](LICENSE). Model weights retain their publishers' licenses, which may restrict commercial use, hosting or redistribution and may require attribution. Check the license for each checkpoint before use.
+The code and packages are [MIT licensed](https://github.com/HartsyAI/HartsyInference/blob/main/LICENSE). Model weights retain their publishers' licenses, which may restrict commercial use, hosting or redistribution and may require attribution. Check the license for each checkpoint before use.
