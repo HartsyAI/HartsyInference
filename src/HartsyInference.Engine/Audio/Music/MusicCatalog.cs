@@ -19,6 +19,9 @@ internal static class MusicCatalog
 {
     private const int T5MaxTokens = 256;
 
+    /// <summary>The descriptor of <paramref name="id"/>, or null when none is registered.</summary>
+    internal static MusicModelDescriptor? TryResolve(string id) => Registry.TryGetValue(id ?? string.Empty, out MusicModelDescriptor? descriptor) ? descriptor : null;
+
     /// <summary>Resolves a catalog id to its descriptor, or throws naming what is available.</summary>
     internal static MusicModelDescriptor Resolve(string id)
     {
@@ -214,7 +217,7 @@ internal static class MusicCatalog
                 // MusicGen/AudioGen are trained on windows of at most 30 s. Sampling knobs ride the request
                 // (null = the model's own defaults: cfg_coef 3.0, temperature 1.0, top-k 250, top-p off).
                 float[] samples = pipeline.Synthesize(backend, textStates,
-                    seconds: (float)Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds(audioGen ? "audiogen" : "musicgen")), seed: request.Seed,
+                    seconds: (float)Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds(audioGen ? "audiogen" : "musicgen")), seed: request.Seed ?? 0,
                     guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
                     temperature: request.Temperature is > 0 ? (float)request.Temperature.Value : null,
                     topK: request.TopK is > 0 ? request.TopK.Value : null,

@@ -600,7 +600,12 @@ public static class GenerationDispatch
                 Kind = ArtifactKind.Text,
                 Text = plan.Abc,
                 Extension = "abc",
+                Companions = plan.StageBundle is { } planBundle && parameters.GetStringOrNull("save-stages-file") is null ? [("stages.safetensors", planBundle)] : [],
             };
+            if (SaveStagesFile(new AudioResult { Data = [], Format = "wav", StageBundle = plan.StageBundle }, parameters) is { } planStages)
+            {
+                score.Meta["stages"] = planStages;
+            }
             score.Meta["score tokens"] = plan.ScoreTokens.ToString(CultureInfo.InvariantCulture);
             score.Meta["prefix tokens"] = plan.PrefixTokens.ToString(CultureInfo.InvariantCulture);
             score.Meta["audio budget"] = $"{plan.BudgetSeconds:0.0}s";
@@ -621,20 +626,52 @@ public static class GenerationDispatch
         {
             progress?.Finish();
         }
-        return MusicArtifact.Build(result, clock.Elapsed);
+        string? stagesFile = SaveStagesFile(result, parameters);
+        GeneratedArtifact song = MusicArtifact.Build(stagesFile is null ? result : result with { StageBundle = null }, clock.Elapsed);
+        if (stagesFile is not null) song.Meta["stages"] = stagesFile;
+        return song;
+    }
+
+    /// <summary>Reads a stage bundle from <paramref name="path"/>; null when none was named. Read where the check runs, so a missing file stops the run before any model is fetched.</summary>
+    internal static byte[]? LoadStageBundle(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+        string trimmed = path.Trim().Trim('"');
+        return File.Exists(trimmed) ? File.ReadAllBytes(trimmed) : throw new FileNotFoundException($"Stage bundle not found: {trimmed}");
+    }
+
+    /// <summary>Writes the bundle of a finished run to the file the user named, and returns where; null when none was named, in which case the artifact carries the bundle as a companion beside the WAV.</summary>
+    private static string? SaveStagesFile(AudioResult result, ParamState parameters)
+    {
+        if (result.StageBundle is not { } bundle || parameters.GetStringOrNull("save-stages-file") is not { } file)
+        {
+            return null;
+        }
+        string target = Path.GetFullPath(file.Trim().Trim('"'));
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.WriteAllBytes(target, bundle);
+        return target;
     }
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
     /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
     internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
+        byte[]? resumeFrom = LoadStageBundle(parameters.GetStringOrNull("from-stages"));
+        // A negative seed is the CLI's "none given": the request carries null, and the engine gives it the seed a resume's bundle was made with, or 0 for a new song.
+        // Null, not 0, so a batch's shared defaults never stamp a seed onto a line that resumes a bundle.
+        int given = parameters.GetInt("seed", -1);
+        int? seed = given >= 0 ? given : null;
         return new MusicRequest
         {
             Vram = ParseVramOverrides(parameters),
             Prompt = prompt,
             Genre = parameters.Get("genre"),
             Duration = parameters.GetIntOrNull("duration"),
-            Seed = Math.Max(0, parameters.GetInt("seed", 0)),
+            Seed = seed,
             InferSteps = parameters.GetIntOrNull("steps"),
             CfgScale = parameters.GetDoubleOrNull("cfg-scale"),
             Temperature = parameters.GetDoubleOrNull("temperature"),
@@ -661,6 +698,10 @@ public static class GenerationDispatch
             Instrumental = parameters.GetBool("instrumental", false),
             WavFormat = ParseWavFormat(parameters.Get("wav-format")),
             Loras = BuildLoraStack(parameters),
+            SaveStages = parameters.GetBool("save-stages", false),
+            ResumeFrom = resumeFrom,
+            ResumeStage = parameters.GetStringOrNull("stage"),
+            Decoder = parameters.GetStringOrNull("vae"),
         };
     }
 

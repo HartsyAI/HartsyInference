@@ -84,7 +84,7 @@ public sealed partial class MusicService
             ScoreWork work = new ScoreWork(checkedRequest);
             StagedProgress staged = new StagedProgress(ScoreStages(steps, descriptor, request, ResidentAtStart(steps, key)), throttle);
             MusicRequest prepared = await PrepareScoreAsync(checkedRequest, work, staged, cancel).ConfigureAwait(false);
-            return await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
+            return await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, FootprintOf(descriptor, prepared)), async ct =>
             {
                 if (!_engine.AudioRuntime.Music.IsResident(key))
                     staged.Report(MusicStageNames.Loading, 0, 1);
@@ -93,7 +93,8 @@ public sealed partial class MusicService
                 ct.ThrowIfCancellationRequested();
                 // Derived from the prepared request every time the work runs, so a retry after running out of memory plans again from the same start.
                 MusicRequest rendered = steps.PlansFirst ? PlanScoreFirst(runner, backend, prepared, staged, ct) : prepared;
-                return Render(runner, backend, rendered, staged, ct, key, wavFormat, checkedRequest.Ignored, work.ScoreProblems, work.NotesFor(rendered));
+                MusicRequest run = await WithDecoderAsync(descriptor, checkedRequest.DecoderName, rendered, ct).ConfigureAwait(false);
+                return Render(runner, backend, run, staged, ct, key, wavFormat, checkedRequest.Ignored, work.ScoreProblems, work.NotesFor(rendered), descriptor.StageSchema);
             }, cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null).ConfigureAwait(false);
         });
     }

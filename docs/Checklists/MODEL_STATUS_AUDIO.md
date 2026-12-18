@@ -323,6 +323,31 @@ song length beyond that (the acoustic chunk and the VAE tiling both cap), so the
 semantic AR also slows over a long cache — 106.8 tok/s at 236 s against 70.1 tok/s at 843 s — which is decode
 attention latency over the cache, not bandwidth.
 
+**Saving stages and resuming.** `--save-stages` (API: `saveStages`) returns one stage bundle beside the song: a safetensors
+file whose arrays are the score ids, the semantic codec tokens and the acoustic latents, and whose metadata holds the
+request as it ran, the checkpoint's name, size and header hash, the engine version and a sha256 of every array. No path
+or user name goes into it. `--from-stages FILE` (API: `resumeFrom`, base64) continues from the last stage it holds, or
+from `--stage semantic|acoustic|decode`, and gives exactly the samples the direct run gave when nothing else changes
+(proved on the tiny model for both placements and for a song of several chunks; and on the 3060 with the int8 checkpoint, a 60 s song: the resumes at `semantic`, `acoustic` and `decode` give the direct run's WAV byte for byte, PCM sha256 d2aadf45036e).
+What may differ on a resume, by the schema's rules. At `semantic`: the lyrics, the genre, the score (`yue2Abc`), the seed, the
+steps, the LoRAs, and the sampling settings (duration, CFG, temperature, top-k, top-p, repetition penalty, penalty window,
+minimum tokens); `yue2Cot` cannot change. At `acoustic`: the seed, the steps and the LoRAs. At `decode`: the decoder and the WAV
+format. The planner settings (`yue2AbcTemperature` and the rest) are ignored by every resume. A changed setting the stage does
+not read is reported once as an ignored input; a changed setting the stage continues from is refused, with the stage that
+would take it (lyrics or style at `acoustic`, for example). A skipped stage loads nothing:
+a `decode` resume uploads the VAE only. A bundle made with another checkpoint of the family resumes with one warning and a
+`resumeWarnings` note. A 900 s song is about 5.8 MB of latents (900 x 25 x 64 x 4 bytes), about 7.8 MB as base64, under
+Kestrel's 30 MB default body limit. Caveat for `decode` resumes: Resident and Sequential placements decode with tiles of
+1024 and 512 frames. Measured on the 3060 (int8, 60 s): a `decode` resume with `vram.lowVram=1` is NOT bit-identical to the
+resident one (sha256 differs; largest sample difference 8.2e-4 of full scale, about 27 steps of 16-bit; SNR 73 dB). The
+earlier wording "differ only within float rounding" was not measured and is withdrawn; the difference is small but real.
+
+**Decoder choice.** `--vae legacy` (API: `decoder`) swaps only the Oobleck decoder for `m-a-p/YuE2-Vae-legacy` (revision
+`d0585a9c`, `model.safetensors`, 530,512,720 bytes, CC BY-NC 4.0; fetched once into the audio cache, sha256 pinned). The
+language model is not loaded again. A file with other tensor names or shapes is refused by its file name before any stage
+runs. Measured on the 3060: `legacy` against the standard decode of the same latents differs clearly (SNR 17.8 dB, largest
+sample difference 0.49), as a different decoder should. **Not measured here, for the user:** listen to one song with each decoder.
+
 **Performance** (RTX 4090, full song, same lyrics and seed as the baseline, measured 2026-09-12 at alpha.73):
 
 | | ours | `yue2_infer` 0.1.5 (PyTorch) |

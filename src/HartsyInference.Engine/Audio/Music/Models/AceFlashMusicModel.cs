@@ -170,7 +170,7 @@ internal static class AceFlashMusicModel
         {
             Caption = request.Genre,
             Lyrics = request.Instrumental ? "[Instrumental]" : request.Prompt,
-            Seed = request.Seed,
+            Seed = request.Seed ?? 0,
             Duration = request.Duration,
             Bpm = request.Bpm,
             KeyScale = request.KeyScale,

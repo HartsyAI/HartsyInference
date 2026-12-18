@@ -120,7 +120,7 @@ internal static class ControlFoleyMusicModel
                     Prompt = request.Prompt,
                     NegativePrompt = request.NegativePrompt ?? string.Empty,
                     DurationSeconds = request.Duration.Filled(),
-                    Seed = request.Seed,
+                    Seed = request.Seed ?? 0,
                     Steps = request.InferSteps.Filled(),
                     CfgStrength = (float)request.CfgScale.Filled(),
                     Video = raw,

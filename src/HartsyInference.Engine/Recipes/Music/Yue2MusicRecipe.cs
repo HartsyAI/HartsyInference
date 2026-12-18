@@ -31,6 +31,8 @@ public sealed class Yue2MusicRecipe : IMusicRecipe
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Guidance | MusicInputs.Temperature | MusicInputs.TopK
             | MusicInputs.TopP | MusicInputs.RepetitionPenalty | MusicInputs.ScorePlanning | MusicInputs.ScoreAlone
             | MusicInputs.SamplerWindows | MusicInputs.ScoreCover | MusicInputs.ScoreInstrumental | MusicInputs.Loras,
+        Stages = [Yue2StageSchema.Semantic, Yue2StageSchema.Acoustic, Yue2StageSchema.Decode],
+        Decoders = [Yue2MusicModel.LegacyDecoder],
     };
 
     /// <inheritdoc/>

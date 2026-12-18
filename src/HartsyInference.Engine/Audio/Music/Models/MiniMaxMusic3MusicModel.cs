@@ -187,7 +187,7 @@ internal static class MiniMaxMusic3MusicModel
                 backend.PreloadWeights(languageModel.EnumerateWeights());
                 backend.PreloadWeights(depthDecoder.EnumerateWeights());
                 (frameHiddens, produced) = autoregressive.Generate(backend, conditional, unconditional, frames,
-                    request.Seed,
+                    request.Seed ?? 0,
                     progress is null ? null : (done, total) => progress.Report(MusicStageNames.Tokens, done, total), ct);
             }
             finally
@@ -207,7 +207,7 @@ internal static class MiniMaxMusic3MusicModel
             {
                 backend.PreloadWeights(conditionEncoder.EnumerateWeights());
                 backend.PreloadWeights(dit.EnumerateWeights());
-                chunks = flow.Denoise(frameHiddens, produced, steps, cfgScale, request.Seed,
+                chunks = flow.Denoise(frameHiddens, produced, steps, cfgScale, request.Seed ?? 0,
                     progress is null ? null : (done, total) => progress.Report(MusicStageNames.Flow, done, total), ct);
             }
             finally

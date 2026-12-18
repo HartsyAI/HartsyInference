@@ -142,7 +142,7 @@ internal static class HeartMulaMusicModel
             int[] tags = AudioTextFrontend.HeartMulaTags(request.Genre ?? string.Empty);
             int[] lyrics = AudioTextFrontend.HeartMulaLyrics(request.Prompt ?? string.Empty);
             int maxFrames = (int)(Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds("heartmula")) * 12.5);   // HeartCodec frame rate = 12.5 Hz
-            float[] samples = pipeline.Generate(backend, lyrics, maxFrames, seed: request.Seed,
+            float[] samples = pipeline.Generate(backend, lyrics, maxFrames, seed: request.Seed ?? 0,
                 temperature: request.Temperature.HasValue ? (float)request.Temperature.Value : null, topK: request.TopK,
                 cfgScale: request.CfgScale.HasValue ? (float)request.CfgScale.Filled() : null, cancel: ct,
                 onFrame: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Tokens, done, total),

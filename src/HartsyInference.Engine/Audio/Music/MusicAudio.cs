@@ -9,6 +9,9 @@ internal readonly record struct MusicAudio
     /// <summary>Right channel samples, or null for mono.</summary>
     public float[]? Right { get; init; }
 
+    /// <summary>What each stage produced, when the request asked to save stages; null otherwise.</summary>
+    public StageOutputs? Stages { get; init; }
+
     /// <summary>Model-specific facts about how the take came out, merged into <c>AudioResult.Meta</c>. A log line is
     /// invisible over HTTP, so anything a caller would act on (a truncated song, a clamped duration) belongs here.</summary>
     public IReadOnlyDictionary<string, string>? Meta { get; init; }
