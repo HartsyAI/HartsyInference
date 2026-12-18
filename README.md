@@ -36,7 +36,8 @@ Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, W
 VoiceConversion, Fx, Embeddings, Decisions, Signals and LiveMusic. Inspect the service interfaces for their request/result contracts.
 
 Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
-Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
+Stable Audio and Stable Audio Open 1.0. The full list, with status per model, is in
+[supported models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md); audio evidence is in
 [audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"` writes a whole song with ACE Music V1 Flash, up to
@@ -121,7 +122,7 @@ recipes, and POST /v1/native/recipes/describe answers for one model without load
 transcription defaults still live in their loaders. Each image or video descriptor also carries a `prompt` block saying what
 shapes the model's prompt text (format, negative handling, boxes), and `hartsy merge --model` writes the same facts into the
 checkpoint as `modelspec.prompt_*` header keys. See the
-[recipe contract](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/RECIPE_CONTRACT.md).
+recipe registries in [`src/HartsyInference.Engine/Recipes`](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.Engine/Recipes).
 
 Video supports preflight at POST /v1/native/video/plan and SSE generation at POST /v1/native/video/stream.
 Music supports SSE generation at POST /v1/native/music/stream (stage progress, then the finished WAV); the CLI shows the same progress and takes `--wav-format pcm16|pcm24|float32`.
@@ -273,7 +274,8 @@ checked-in dataset snapshot; it is replaced by the live explorer once Pages is a
 - [Documentation map](https://github.com/HartsyAI/HartsyInference/blob/main/docs/README.md),
   [contributing](https://github.com/HartsyAI/HartsyInference/blob/main/CONTRIBUTING.md),
   [agent instructions](https://github.com/HartsyAI/HartsyInference/blob/main/AGENTS.md).
-- [Model support](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) and
+- [Supported models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md),
+  [model support](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) and
   [numerical evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md).
 - [Open work](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/ROADMAP.md),
   [troubleshooting](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/TROUBLESHOOTING.md).
