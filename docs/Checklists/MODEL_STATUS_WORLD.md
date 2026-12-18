@@ -7,6 +7,8 @@ is in the [Remaining work](#remaining-work) section below; bring-up debugging no
 
 ## Verified end-to-end (✅)
 
+The ✅ here marks real-weight evidence recorded below. The catalog word (SUPPORTED_MODELS.md) for Oasis-500m, DIAMOND, SANA-WM and SANA-WM streaming is validation pending, and the catalog word governs.
+
 | Model | Notes |
 |---|---|
 | **Oasis-500m** (Decart + Etched) | Real-weight numeric parity vs `etched-ai/open-oasis` on **CUDA/3060**: ViT-VAE encode corr **0.99999999**, decode corr **1.0**, DiT-S/2 v-pred corr **1.0** (maxAbs 3e-5). ([details](#oasis-500m)) |
@@ -40,11 +42,11 @@ All built end-to-end with structural tests passing; numeric parity pending.
 | **Hunyuan-GameCraft 1.0** (Tencent) | 12.5B HunyuanVideo MM-DiT + CameraNet (Plücker rays) + 33-ch composite history. ([details](#hunyuan-gamecraft-10)) |
 | **SANA-WM streaming refiner** (stage 2) | `--refiner`, off by default. The chunk-causal LTX-2.0 19B video transformer, Gemma-3 text path and connector. Matches upstream's own `RefinerChunkRunner` on a tiny random model on the CPU (3e-5 relative). **Never run on a GPU or on real weights**, and not compared with upstream: that needs the release's BF16 Gemma-3-12B (24.4 GB, not downloaded). ([details](#sana-wm-streaming)) |
 
-## Not started (❌)
+## Bring-up or not started (❌)
 
 | Model | Notes |
 |---|---|
-| **Cosmos-Predict1 V2W** | AR world-model substrate (FSQ tokenizer + AR transformer); tracked under video. |
+| **Cosmos-Predict1 V2W** | Bring-up started 2026-07-17 (catalog `cosmos-predict1-5b-v2w` and `-13b-v2w`: validation pending, no dispatch path yet). AR world-model substrate (FSQ tokenizer + AR transformer); tracked under video. |
 
 ## Notes
 

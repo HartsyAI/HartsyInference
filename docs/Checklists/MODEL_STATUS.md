@@ -15,4 +15,6 @@ Load only the modality needed. Cross-cutting work: [ROADMAP](ROADMAP.md); numeri
 
 Legend: ✅ real-weight end-to-end output checked; 🔬 scoped numerical parity; 🔧 built, verification incomplete; 🚧 scaffold; ⛔ blocked; ❌ not started; ⚠️ mixed coverage.
 
+Status of record for every model id is [SUPPORTED_MODELS.md](../SUPPORTED_MODELS.md), built from the code registries and the catalog (verified, validation pending, structural, code only, not wired). A symbol in the modality documents records evidence; where it is ahead of the catalog word, the catalog word governs.
+
 Read the evidence beside each symbol: a coherent generation, component comparison, consumer run and full numerical parity establish different things. Synthetic finite tensors or a skipped resource-gated test do not establish real-weight verification. Per-model gaps belong in each modality's Remaining work section.
