@@ -100,13 +100,13 @@ internal static class Yue2MusicModel
                 + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
         }
         Yue2Weights weights = scope.Add(Yue2CheckpointConverter.Convert(source.Weights));
-        return Build(context, scope, source, weights, Yue2Config.V1, OobleckConfig.Yue2);
+        return Build(context, scope, source, weights, Yue2Config.V1, OobleckConfig.Yue2, CheckpointIdentity.Of(path));
     }
 
     /// <summary>Merges the request's LoRAs into the converted stacks, prepares them for the backend, builds the model and hands every part to the runner. The scope frees what was built if any step fails.</summary>
     /// <param name="source">What the weights borrow from; the runner disposes it with the rest.</param>
     internal static IMusicRunner Build(MusicLoadContext context, LoadScope scope, IDisposable? source, Yue2Weights weights,
-        Yue2Config config, OobleckConfig vaeConfig)
+        Yue2Config config, OobleckConfig vaeConfig, CheckpointIdentity? identity = null)
     {
         // Before the preparation: a dense weight is patched in place, and an int8 one keeps its bytes and carries the delta, which a widening copy keeps.
         ModelAssets.Lora.LoraStack? loras = scope.Add(MusicLoras.Merge(context, "YuE2", weights.Ar, weights.Nar));
@@ -127,7 +127,6 @@ internal static class Yue2MusicModel
         vae.LoadWeights(weights.Vae);
         Yue2Pipeline pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
         Yue2DecoderCache decoders = new(pipeline, weights.Vae);
-        CheckpointIdentity identity = CheckpointIdentity.Of(path);
         IDisposable held = new CompositeDisposable(loras, preparedAr, preparedNar, weights, source);
         scope.Commit();
 
@@ -206,7 +205,7 @@ internal static class Yue2MusicModel
 
         return new MusicRunner(config.SampleRate, Synth, pipeline, decoders, held)
         {
-            Identity = identity,
+            Identity = identity ?? new CheckpointIdentity("in-memory", 0, string.Empty),
             Planner = Plan,
             Budgeter = Budget,
         };
