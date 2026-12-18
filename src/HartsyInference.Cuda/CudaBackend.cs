@@ -4035,9 +4035,12 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         long lastDim = input.Shape[rank - 1];
         long outerSize = input.ElementCount / lastDim;
 
-        // GPU path: F32 activation + F32 weight. Keeps data resident — one block per row,
+        // GPU path: F32 activation + F32 weight + F32 output. Keeps data resident — one block per row,
         // shared-mem reduction. Also serves per-head QK-RMSNorm (rows = B*L*heads, dim = headDim).
-        if (input.DType == DType.F32 && weight.DType == DType.F32)
+        // The output must be F32 too: this kernel writes 4-byte floats, so an F16 output (the acoustic transformer
+        // norms an F32 residual into an F16 activation) would be written into a half-sized buffer and read back as NaN.
+        // Any other output dtype takes the cast fallback below.
+        if (input.DType == DType.F32 && weight.DType == DType.F32 && output.DType == DType.F32)
         {
             EnsureKernels();
             ulong pOut = 0, pIn = 0, pWeight = 0;
