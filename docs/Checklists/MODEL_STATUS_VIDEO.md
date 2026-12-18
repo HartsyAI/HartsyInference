@@ -7,6 +7,8 @@ Concise status for every video-generation (T2V / I2V) model. Open work is in the
 
 ## Verified end-to-end (✅)
 
+The ✅ here marks real-weight output checked. The catalog word (SUPPORTED_MODELS.md) for most rows in this section is validation pending, and Wan-Animate-2 and Wan 2.1 VACE are code only; the catalog word governs.
+
 | Model | Notes |
 |---|---|
 | **MiniMax-H3** ("Hailuo 03", omni: text/image/video/audio -> video + jointly generated stereo audio) | **Original dense/base path: real-weight coherent video AND audio confirmed 2026-08-03, on a 12 GB RTX 3060; re-confirmed 2026-08-30/31 through a live SwarmUI generation on the exact `alpha.43.x-local` build.** Validation-pending visual-guide plus AV-mask execution was additionally canaried internally 2026-08-30 on an RTX 4090. **Native VSA (ComfySol64V1 / Kijai's consolidated FastH3 checkpoint) is released 2026-08-31**: real-weight, hash-verified generation confirmed both via the engine test suite and a live SwarmUI UI-driven generation — coherent 4-step T2VA clip, correct execution path. Every other sparse VSA profile stays gated. The guide/mask surface and all other expansion paths (PDD, Fun ControlNet, Turbo/Hybrid, int8 VAE) remain unadvertised and release-blocked below. ([details](#minimax-h3)) |
@@ -387,7 +389,7 @@ plus a ComfyUI/diffusers disagreement on stage-1 clamping) — a numerics detail
 - [ ] **Release packaging verification:** inspect the current published engine version and extension pin; old alpha.42/.43 draft claims are obsolete. For each release verify h3_vsa.ptx in the CUDA package and clean consumer output, then complete CLI, API plan/stream and live Swarm checks with exact version and execution metadata.
 
 ### CLI catalog
-- [ ] `cosmos-predict1-5b` / `cosmos-predict1-13b`: `IVideoRecipe` wrappers (also blocked on the DV pixel-decoder port, not just plumbing).
+- [ ] `cosmos-predict1-5b-v2w` / `cosmos-predict1-13b-v2w`: `IVideoRecipe` wrappers (also blocked on the DV pixel-decoder port, not just plumbing).
 - [ ] LTX-2 CLI split-VAE decode: rerun the exact July 21 failing split checkpoint after the subsequent VAE residual/padding fixes; component layer-diff evidence alone does not close this consumer gap.
 - [ ] Assets / sha256 wiring + verification runs for the remaining catalog entries.
 

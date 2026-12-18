@@ -37,6 +37,8 @@ last PR of the series.
 
 ## Verified end-to-end (✅)
 
+The ✅ here marks real-weight parity recorded below. The catalog word (SUPPORTED_MODELS.md) for TripoSR is structural, and the catalog word governs.
+
 | Model | Notes |
 |---|---|
 | **TripoSR** | Real-weight image → mesh, verified on **both CPU F32 and the RTX 3060** vs the upstream `tsr` reference (`stabilityai/TripoSR`, 2026-06-30). ([details](#triposr)) |
