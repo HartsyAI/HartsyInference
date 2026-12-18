@@ -141,7 +141,7 @@ Per-model evidence and known gaps stay in the status documents linked below. A b
 | Vision-language | `qwen25-vl`, `llama32-vision`, `gemma3-vision`, `smolvlm2`, `llava15`, `llava16`, `unlimited-svg` | mixed (see the LLM status document) |
 | Large catalog models | `deepseek-v4.1-flash`, `ernie-5.5-flash-base`, `kimi-k3.1-pro`, `ergo`, `sage-s2.1-flash`, `moss-vl-realtime` (validation pending), `maxwell-v1-flash` (validation pending) | structural (some validation pending) |
 | Clef and decisions | `clef-flash`, `nemotron-decision-8b` | structural |
-| Clef (ValidationPending) | `clef` | validation pending |
+| Clef (base) | `clef` | validation pending |
 | Embeddings | `qwen3-embedding` | verified |
 | Code-only | Dexter-1 (`Features/DexterModel.cs`, no catalog id), Muse Spark, MiniMax-M3 | code only |
 
