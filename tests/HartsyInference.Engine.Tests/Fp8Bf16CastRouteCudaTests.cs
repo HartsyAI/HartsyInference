@@ -56,7 +56,7 @@ public sealed class Fp8Bf16CastRouteCudaTests(ITestOutputHelper output)
         for (int i = 0; i < codes.Length; i++)
         {
             byte code = (byte)rng.Next(256);
-            codes[i] = (code & 0x7F) == 0x7F ? (byte)0x38 : code;   // finite codes; the decoders disagree on 0x7F
+            codes[i] = (code & 0x7F) == 0x7F ? (byte)0x38 : code;   // finite codes: 0x7F and 0xFF are NaN
         }
         weight.Fp8ScaleFactor = scale;
         using Tensor input = Random(rng, M, K);
@@ -302,8 +302,11 @@ public sealed class Fp8Bf16CastRouteCudaTests(ITestOutputHelper output)
     private static void AssertSameBits(ushort[] expected, ushort[] actual, string what)
     {
         Assert.Equal(expected.Length, actual.Length);
+        // Codes 0x7F and 0xFF are NaN; the two routes may round a NaN to different BF16 payloads, so a NaN only has to stay a NaN.
+        static bool IsNaN(ushort bits) => (bits & 0x7F80) == 0x7F80 && (bits & 0x007F) != 0;
         for (int i = 0; i < expected.Length; i++)
-            Assert.True(expected[i] == actual[i], $"{what}: element {i} is 0x{actual[i]:X4}, the ladder gives 0x{expected[i]:X4}");
+            Assert.True(expected[i] == actual[i] || (IsNaN(expected[i]) && IsNaN(actual[i])),
+                $"{what}: element {i} is 0x{actual[i]:X4}, the ladder gives 0x{expected[i]:X4}");
     }
 
     private static Tensor Random(Random rng, params long[] shape)

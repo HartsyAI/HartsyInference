@@ -29,19 +29,22 @@ float decodeE2M1(uint code) {
     return (code & 8u) != 0u ? -v : v;
 }
 
-// Round-to-nearest-even e4m3fn encode with the sign kept for zeros; past 464 it is NaN (0x7F), as the cast is.
+// Round-to-nearest-even e4m3fn encode with the sign kept for zeros. Saturating (cvt.rn.satfinite): past 464, infinities
+// included, it gives +-448 (0x7E); only NaN gives the NaN code 0x7F.
 uint encodeE4M3(float value) {
     uint bits = floatBitsToUint(value);
     uint sign = (bits >> 24) & 0x80u;
     float mag = abs(value);
     uint code;
-    if (mag < 0.015625) {
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        code = 0x7Fu;
+    } else if (mag < 0.015625) {
         code = uint(roundEven(mag * 512.0));
     } else {
         uint m = bits & 0x7FFFFFFFu;
         uint rounded = (m + 0x7FFFFu + ((m >> 20) & 1u)) >> 20;
         uint c = rounded - 960u;
-        code = c > 0x7Eu ? 0x7Fu : c;
+        code = c > 0x7Eu ? 0x7Eu : c;
     }
     return sign | code;
 }

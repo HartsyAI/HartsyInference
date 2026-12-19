@@ -28,5 +28,6 @@
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <Compile Include="..\Shared\ResidencyRecorder.cs" Link="Shared\ResidencyRecorder.cs" />
+    <Compile Include="..\Shared\E4m3FnTorchTable.cs" Link="Shared\E4m3FnTorchTable.cs" />
   </ItemGroup>
 </Project>
