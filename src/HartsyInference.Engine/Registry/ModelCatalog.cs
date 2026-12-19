@@ -2644,18 +2644,14 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                // `hartsy speak -m indextts --reference <wav> "text"` — zero-shot clone only, no emotion/duration
-                // control (that is IndexTTS-2, not yet implemented). dvae.pth is listed for repo completeness but
-                // confirmed unused at inference — see IndexTtsPipeline's doc comment.
                 Id = "indextts", Modality = tts, DisplayName = "IndexTTS-1.5", Architecture = "GPT-2 T2S + Conformer-Perceiver + BigVGAN-v2 (ECAPA d-vector conditioning)", Status = st,
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "config.yaml", TargetSubdir = "Audio/IndexTts", Role = "config" },
                     new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "bpe.model", TargetSubdir = "Audio/IndexTts", Role = "tokenizer" },
                     new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "gpt.pth", TargetSubdir = "Audio/IndexTts", Role = "transformer" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "dvae.pth", TargetSubdir = "Audio/IndexTts", Role = "codec (unused at inference)" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "bigvgan_generator.pth", TargetSubdir = "Audio/IndexTts", Role = "vocoder" },
+                    new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.BigVganFile, TargetSubdir = "Audio/IndexTts",
+                        Role = "vocoder", AudioAlternativeRepoPaths = [IndexTtsModel.BigVganSafeTensorsFile] },
                 },
             },
             new CatalogEntry

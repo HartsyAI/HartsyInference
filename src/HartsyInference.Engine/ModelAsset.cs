@@ -1,3 +1,5 @@
+using HartsyInference.Audio.Cache;
+
 namespace HartsyInference.Engine;
 
 /// <summary>One downloadable file a model needs (the transformer/checkpoint, a text encoder, or a VAE), with the
@@ -60,6 +62,22 @@ public sealed record ModelAsset
     /// this asset through the strict non-downloading overload keep finding it. Empty for an asset whose name
     /// never moved.</summary>
     public IReadOnlyList<string> LegacyTargetNames { get; init; } = [];
+
+    /// <summary>Local audio-cache alternatives accepted in place of <see cref="RepoPath"/>.</summary>
+    public IReadOnlyList<string> AudioAlternativeRepoPaths { get; init; } = [];
+
+    /// <summary>True when the audio cache contains this asset or a declared local alternative.</summary>
+    public bool IsAudioAvailable(string category) => IsAudioAvailableIn(AudioModelCache.GetRepoDirectory(Repo, category));
+
+    internal bool IsAudioAvailableIn(string directory)
+    {
+        if (File.Exists(Path.Combine(directory, RepoPath))) return true;
+        foreach (string alternative in AudioAlternativeRepoPaths)
+        {
+            if (File.Exists(Path.Combine(directory, alternative))) return true;
+        }
+        return false;
+    }
 
     /// <summary>The on-disk file name (<see cref="TargetName"/> when set, else the basename of <see cref="RepoPath"/>).</summary>
     public string FileName => TargetName ?? Path.GetFileName(RepoPath);

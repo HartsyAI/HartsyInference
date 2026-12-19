@@ -184,7 +184,7 @@ public static class ModelAcquisition
         declined = false;
         string category = AudioCategoryFor(modality);
         // An asset may override the category so prefetch fetches into the same directory the loader reads from.
-        List<ModelAsset> missing = cat.Assets.Where(a => !File.Exists(AudioAssetPath(a, a.AudioCategory ?? category))).ToList();
+        List<ModelAsset> missing = cat.Assets.Where(a => !a.IsAudioAvailable(a.AudioCategory ?? category)).ToList();
         if (missing.Count == 0)
             return true;
 
@@ -259,11 +259,6 @@ public static class ModelAcquisition
                 }, ct).ConfigureAwait(false);
             }).ConfigureAwait(false);
     }
-
-    /// <summary>The real on-disk path for an audio asset: <see cref="AudioModelCache"/>'s directory, not <see cref="ModelDownloader"/>'s.</summary>
-    /// <remarks>Audio descriptors call <c>AudioModelCache.GetAsync</c> directly and never read <c>ModelSpec.LocalPath</c>
-    /// for HF-backed models, so <c>TargetSubdir</c>/<c>TargetName</c> on these catalog entries are display-only.</remarks>
-    private static string AudioAssetPath(ModelAsset a, string category) => Path.Combine(AudioModelCache.GetRepoDirectory(a.Repo, category), a.RepoPath);
 
     /// <summary>Maps a CLI modality to the <see cref="AudioModelCache"/> category folder, mirroring <c>AudioWeights.CategorySubfolder</c> in the SwarmUI extension.</summary>
     private static string AudioCategoryFor(Modality modality) => modality switch
