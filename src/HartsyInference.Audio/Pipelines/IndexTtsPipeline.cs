@@ -11,8 +11,7 @@ using HartsyInference.ModelAssets.Tokenizers;
 namespace HartsyInference.Audio.Pipelines;
 
 /// <summary>IndexTTS-1.5 zero-shot voice-cloning pipeline. Call graph (matches the reference <c>infer()</c>,
-/// ground-truthed against the real checkpoint and upstream source — see
-/// <c>docs/Research/INDEX_TTS_ARCHITECTURE.md</c> for the full trail):
+/// grounded in the real checkpoint and upstream source):
 /// <code>
 ///   refMel   = mel(referenceAudio)                                   # [1, T_ref, 100], reused for both paths below
 ///   prefix   = Perceiver(Conformer(refMel))                          # [1, 32, 1280], no position embedding
@@ -187,7 +186,8 @@ public sealed class IndexTtsPipeline : IDisposable
         try
         {
             if (segments.Count == 1)
-                return FadeOutTail(SynthesizeSegment(backend, prefix, refMel, refMelLen, segments[0], opts, opts.Seed), _cfg.SampleRate);
+                return WaveCrossFade.FadeOutTail(
+                    SynthesizeSegment(backend, prefix, refMel, refMelLen, segments[0], opts, opts.Seed), _cfg.SampleRate, TailFadeMs);
 
             List<float[]> pieces = new(segments.Count);
             for (int i = 0; i < segments.Count; i++)
@@ -203,36 +203,13 @@ public sealed class IndexTtsPipeline : IDisposable
             float[] joined = new float[total];
             int offset = 0;
             foreach (float[] p in pieces) { p.CopyTo(joined, offset); offset += p.Length; }
-            return FadeOutTail(joined, _cfg.SampleRate);
+            return WaveCrossFade.FadeOutTail(joined, _cfg.SampleRate, TailFadeMs);
         }
         finally
         {
             prefix.Dispose();
             refMel.Dispose();
         }
-    }
-
-    /// <summary>Ramps the final <paramref name="fadeMs"/> of <paramref name="pcm"/> down to zero with a
-    /// raised-cosine (zero slope at the end, so the fade introduces no new derivative discontinuity) — matching
-    /// the reference's own <c>fade_out_tail</c> (<c>utils/common.py</c>). IndexTTS's output length is derived from
-    /// the sampled stop token, not from acoustic content; decoding is stochastic, so the stop token occasionally
-    /// lands early and the waveform's last sample is far from zero, producing an audible click (and, since BigVGAN's
-    /// receptive field is incomplete right at that boundary, sometimes a burst of noise on top of it). On a normal
-    /// generation this is free — the tail is already silence — so it's applied unconditionally rather than gated
-    /// behind a detection threshold. Mutates and returns <paramref name="pcm"/> (the caller is this method's only
-    /// owner at the call site, unlike the reference which returns a new tensor).</summary>
-    private static float[] FadeOutTail(float[] pcm, int sampleRate, float fadeMs = TailFadeMs)
-    {
-        if (pcm.Length == 0 || fadeMs <= 0f) return pcm;
-        int n = Math.Min((int)(sampleRate * fadeMs / 1000.0), pcm.Length);
-        if (n <= 1) return pcm;
-        int start = pcm.Length - n;
-        for (int i = 0; i < n; i++)
-        {
-            float ramp = 0.5f * (1f + MathF.Cos(i / (float)(n - 1) * MathF.PI));
-            pcm[start + i] *= ramp;
-        }
-        return pcm;
     }
 
     /// <summary>Runs the AR decode + vocoder for one already-tokenized segment against a shared speaker

@@ -13,6 +13,21 @@ public static class WaveCrossFade
         return joined;
     }
 
+    /// <summary>Fades the tail in place with a raised cosine and returns the same buffer.</summary>
+    internal static float[] FadeOutTail(float[] pcm, int sampleRate, float fadeMs)
+    {
+        if (pcm.Length == 0 || fadeMs <= 0f) return pcm;
+        int n = Math.Min((int)(sampleRate * fadeMs / 1000.0), pcm.Length);
+        if (n <= 1) return pcm;
+        int start = pcm.Length - n;
+        for (int i = 0; i < n; i++)
+        {
+            float ramp = 0.5f * (1f + MathF.Cos(i / (float)(n - 1) * MathF.PI));
+            pcm[start + i] *= ramp;
+        }
+        return pcm;
+    }
+
     private static float[] JoinPair(float[] prev, float[] next, int crossFadeSamples)
     {
         int n = Math.Min(crossFadeSamples, Math.Min(prev.Length, next.Length));
