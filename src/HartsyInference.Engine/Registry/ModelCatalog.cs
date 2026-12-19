@@ -2644,7 +2644,7 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                // IndexTTS 1.5 clones a reference voice; emotion and duration controls belong to IndexTTS 2.
+                // IndexTTS 1.5 needs a reference voice; emotion controls belong to IndexTTS 2.
                 Id = "indextts", Modality = tts, DisplayName = "IndexTTS-1.5", Architecture = "GPT-2 T2S + Conformer-Perceiver + BigVGAN-v2 (ECAPA d-vector conditioning)", Status = st,
                 CliDrivable = true,
                 Assets = new ModelAsset[]
