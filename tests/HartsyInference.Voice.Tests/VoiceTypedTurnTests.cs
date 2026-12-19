@@ -47,6 +47,7 @@ public sealed class VoiceTypedTurnTests
         Task first = harness.Session.SubmitUserTextAsync("one");
         Task second = harness.Session.SubmitUserTextAsync("two");
         await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(30));
+        await harness.WaitForAsync(e => e.Kind == VoiceAgentEventKind.AssistantTranscript && e.Text == "Second answer.");
 
         string[] heard = [.. harness.Events.Where(e => e.Kind == VoiceAgentEventKind.UserTranscript).Select(e => e.Text!)];
         string[] answers = [.. harness.Events.Where(e => e.Kind == VoiceAgentEventKind.AssistantTranscript).Select(e => e.Text!)];
