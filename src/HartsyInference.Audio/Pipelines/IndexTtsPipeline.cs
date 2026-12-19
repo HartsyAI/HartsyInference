@@ -155,6 +155,7 @@ public sealed class IndexTtsPipeline : IDisposable
     /// <see cref="IndexTtsConfig.MaxTextTokens"/> (600, the GPT's actual trained text-position-table size).</summary>
     private const int DefaultMaxTextTokensPerSegment = 120;
 
+    // The reference fades unconditionally because the stop token may end the waveform mid-cycle.
     /// <summary>Tail fade-out length, matching the reference's own <c>TAIL_FADE_MS</c> (<c>utils/common.py</c>).</summary>
     private const float TailFadeMs = 20.0f;
 

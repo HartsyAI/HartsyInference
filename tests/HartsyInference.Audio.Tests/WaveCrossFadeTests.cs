@@ -39,5 +39,4 @@ public sealed class WaveCrossFadeTests
         Assert.Same(pcm, WaveCrossFade.FadeOutTail(pcm, 24000, 0f));
         Assert.Equal(new float[] { 0.2f, -0.5f, 0.8f }, pcm);
     }
-
 }
