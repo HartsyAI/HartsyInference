@@ -107,7 +107,7 @@ public sealed class IndexTtsPipeline : IDisposable
             bigVganLoader.Load(bigVganPath, recursiveFlatten: true);
             Dictionary<string, Tensor> bigVganWeights = ToF32(bigVganLoader.GetAllTensors(), converted);
             bigVgan = new IndexTtsBigVganGenerator(resolved.BigVgan);
-            bigVgan.LoadWeights(bigVganWeights, "generator", "generator.speaker_encoder");
+            bigVgan.LoadWeights(NormalizeVocoderKeys(bigVganWeights), "generator", "generator.speaker_encoder");
 
             return Task.FromResult(new IndexTtsPipeline(resolved, tokenizer, speakerEncoder, t2s, bigVgan, gptLoader, bigVganLoader, converted,
                 textNormalizers));
@@ -123,6 +123,22 @@ public sealed class IndexTtsPipeline : IDisposable
             tokenizer?.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Accepts both wrapped and flat vocoder keys without changing tensor ownership.</summary>
+    internal static Dictionary<string, Tensor> NormalizeVocoderKeys(Dictionary<string, Tensor> weights)
+    {
+        if (weights.ContainsKey("generator.conv_pre.bias")) return weights;
+        if (!weights.ContainsKey("conv_pre.bias"))
+        {
+            throw new InvalidDataException("IndexTTS vocoder needs conv_pre.bias or generator.conv_pre.bias.");
+        }
+        Dictionary<string, Tensor> prefixed = new(weights.Count, StringComparer.Ordinal);
+        foreach ((string key, Tensor tensor) in weights)
+        {
+            prefixed.Add("generator." + key, tensor);
+        }
+        return prefixed;
     }
 
     /// <summary>Converts every floating-point tensor in <paramref name="raw"/> to F32, appending any tensor that

@@ -63,12 +63,30 @@ public static class AudioModelCache
 
     /// <summary>Returns the local path of <paramref name="filename"/> if it is already on disk (directly or via a
     /// stand-in link), without touching the network. Null when the file is absent.</summary>
-    public static string? TryGetLocal(string hfRepoId, string filename, string category)
+    public static string? TryGetLocal(string hfRepoId, string filename, string category) =>
+        TryGetLocal(hfRepoId, filename, category, []);
+
+    /// <summary>Returns the first usable local file, preferring <paramref name="filename"/> to its alternatives.</summary>
+    public static string? TryGetLocal(string hfRepoId, string filename, string category, IReadOnlyList<string> alternatives)
     {
-        string localPath = Path.Combine(GetRepoDirectory(hfRepoId, category), filename);
+        string directory = GetRepoDirectory(hfRepoId, category);
+        string localPath = Path.Combine(directory, filename);
         if (IsUsableFile(localPath)) return localPath;
         AudioStandIns.Resync(CacheRoot);
-        return IsUsableFile(localPath) ? localPath : null;
+        return FindLocalFile(directory, filename, alternatives);
+    }
+
+    /// <summary>Finds the first usable named file in an already-resolved cache directory.</summary>
+    internal static string? FindLocalFile(string directory, string filename, IReadOnlyList<string> alternatives)
+    {
+        string localPath = Path.Combine(directory, filename);
+        if (IsUsableFile(localPath)) return localPath;
+        foreach (string alternative in alternatives)
+        {
+            localPath = Path.Combine(directory, alternative);
+            if (IsUsableFile(localPath)) return localPath;
+        }
+        return null;
     }
 
     /// <summary>Resolves a single file to a local path, downloading it from HuggingFace
