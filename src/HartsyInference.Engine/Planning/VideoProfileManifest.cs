@@ -33,6 +33,7 @@ internal static class VideoProfileManifest
                 "minimax-h3-ref2va-base-fp8-scaled", "MiniMax-H3 Ref2VA pruned fp8 scaled", VideoTaskFamily.Ref2Va,
                 provenanceUrl: "https://huggingface.co/Comfy-Org/MiniMax-H3"),
             // w6a8_int8, group 32, ConvRot 256 on every DiT linear and the video head; decoded at load to the int8 grid.
+            // TODO: Validate 4090 real-video w6a8 vs int8 and memory; protocol: https://github.com/HartsyAI/HartsyInference/pull/1882.
             Main("ac746a2e41628ab25afd44d2b22a7fab8d7e66cd07a01bf89ed9d74b0d3f0c35",
                 "minimax-h3-fl2va-base-w6a8", "MiniMax-H3 FL2VA pruned w6a8", VideoTaskFamily.Fl2Va,
                 provenanceUrl: "https://huggingface.co/Comfy-Org/MiniMax-H3"),
