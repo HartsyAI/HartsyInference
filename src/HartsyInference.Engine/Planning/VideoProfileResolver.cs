@@ -186,7 +186,7 @@ internal static class VideoProfileResolver
             // model field at a valid adapter/component hash and accidentally construct it under base semantics.
             if (known.Role == VideoProfileArtifactRole.Rejected)
             {
-                issues.Add(Error("video.checkpoint.incompatible_layout", known.RejectionReason!, nameof(ModelSpec.LocalPath)));
+                issues.Add(Error(known.RejectionCode, known.RejectionReason!, nameof(ModelSpec.LocalPath)));
                 profile = UnknownBaseProfile(header.Metadata, quantization, mainHash, familyDefaults, familyFeatures);
             }
             else if (known.Role != VideoProfileArtifactRole.Main)

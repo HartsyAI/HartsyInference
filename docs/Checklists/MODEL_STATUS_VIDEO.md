@@ -419,9 +419,12 @@ structurally identical (532 tensors, 212 BF16 + 102 F16 + 10 F32 either way, dif
 same 208 weights) and — **as measured, before the Q4_K hash above was bound** — both planned as
 `minimax-h3-unrecognized-base`, so neither the profile nor the container path was the variable. Re-running the
 comparison today will show Q4_K resolving to `minimax-h3-fl2va-base-q4-k-gguf` and only Q2_K unknown; to reproduce
-the original conditions, compare before binding or against a Q2_K-only run; our Q2_K GPU dequant agrees with our CPU codec (`GgufGpuDequantTests`) and the kernel matches
-ggml's `dequantize_row_q2_K`. Whether the cause is 2.6 bits being too coarse for an already-pruned DiT or a fault
-in that repack's quantizer is **not established**, and `UD-Q2_K_XL` is untested.
+the original conditions, compare before binding or against a Q2_K-only run. **Our CPU Q2_K decode equals gguf-py's
+bit for bit on real blocks of this file, and its weights sit close to the Q4_K build's** (2026-12-16, evidence in
+[PARITY_VERIFICATION.md](PARITY_VERIFICATION.md#video--world-models--see-model_status_videomd-model_status_worldmd)),
+so the file loads as published and the lattice most likely comes from 2-bit quantization of an already-pruned DiT.
+Its sha256 (`696866a3…`) now plans as the `video.checkpoint.unusable_build` error. The Ref2VA Q2_K and `UD-Q2_K_XL`
+are untested and stay unrecognized.
 
 ### SeedVR2-3B (video/image RESTORATION — `Modality.Restore`, not T2V)
 

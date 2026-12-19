@@ -227,7 +227,7 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
     }
 
     /// <summary>Random GGUF blocks with every F16 scale field set to a small finite value, so no block decodes to NaN or infinity.</summary>
-    private static Tensor QuantWeight(DType dtype, int rows, int columns, int seed)
+    internal static Tensor QuantWeight(DType dtype, int rows, int columns, int seed)
     {
         Random rng = new(seed);
         Tensor weight = new(new TensorShape(rows, columns), dtype);
