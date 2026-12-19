@@ -424,7 +424,7 @@ public sealed class IndexTts2Pipeline : IDisposable
                 bool last = i == segments.Count - 1;
                 if (last)
                 {
-                    pcm = FadeOutTail(pcm, _cfg.SampleRate);
+                    pcm = WaveCrossFade.FadeOutTail(pcm, _cfg.SampleRate, TailFadeMs);
                 }
                 else if (silenceSamples > 0)
                 {
@@ -702,23 +702,6 @@ public sealed class IndexTts2Pipeline : IDisposable
         for (int c = 0; c < channels; c++)
             Buffer.MemoryCopy(sp + (long)c * totalT + startFrame, dp + (long)c * frameCount, (long)frameCount * 4, (long)frameCount * 4);
         return result;
-    }
-
-    /// <summary>Ramps the final <paramref name="fadeMs"/> down with a raised cosine — identical logic to
-    /// <see cref="IndexTtsPipeline"/>'s own fade, duplicated rather than shared since it's a tiny (~10 line),
-    /// self-contained DSP helper and the two pipelines otherwise share nothing else at this layer.</summary>
-    private static float[] FadeOutTail(float[] pcm, int sampleRate, float fadeMs = TailFadeMs)
-    {
-        if (pcm.Length == 0 || fadeMs <= 0f) return pcm;
-        int n = Math.Min((int)(sampleRate * fadeMs / 1000.0), pcm.Length);
-        if (n <= 1) return pcm;
-        int start = pcm.Length - n;
-        for (int i = 0; i < n; i++)
-        {
-            float ramp = 0.5f * (1f + MathF.Cos(i / (float)(n - 1) * MathF.PI));
-            pcm[start + i] *= ramp;
-        }
-        return pcm;
     }
 
     /// <summary>Real <c>mel_fn(audio_22k)</c>: reflect-pad by <c>(n_fft-hop)/2</c>, then the IndexTTS-2 mel
