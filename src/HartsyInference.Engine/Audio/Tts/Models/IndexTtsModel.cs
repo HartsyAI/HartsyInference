@@ -16,6 +16,7 @@ internal static class IndexTtsModel
     internal const string TokenizerFile = "bpe.model";
     internal const string GptFile = "gpt.pth";
     internal const string BigVganFile = "bigvgan_generator.pth";
+    // The published companion predates stand-in metadata and stays at its safetensors name.
     internal const string BigVganSafeTensorsFile = "bigvgan_generator.safetensors";
 
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
@@ -41,14 +42,9 @@ internal static class IndexTtsModel
 
     private static IReadOnlyList<AudioModelFile> ModelFiles()
     {
-        string vocoder = SelectVocoderFile(name => AudioModelCache.TryGetLocal(Repo, name, "tts") is not null);
+        string? local = AudioModelCache.TryGetLocal(Repo, BigVganFile, "tts", [BigVganSafeTensorsFile]);
+        string vocoder = local is null ? BigVganFile : Path.GetFileName(local);
         return [new AudioModelFile(TokenizerFile), new AudioModelFile(vocoder), new AudioModelFile(GptFile)];
-    }
-
-    internal static string SelectVocoderFile(Func<string, bool> exists)
-    {
-        if (exists(BigVganFile)) return BigVganFile;
-        return exists(BigVganSafeTensorsFile) ? BigVganSafeTensorsFile : BigVganFile;
     }
 
     private static float[] Synthesize(IndexTtsPipeline pipeline, IBackend backend, TtsJob job)

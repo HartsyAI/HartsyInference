@@ -2648,8 +2648,8 @@ public static class ModelCatalog
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "bpe.model", TargetSubdir = "Audio/IndexTts", Role = "tokenizer" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "gpt.pth", TargetSubdir = "Audio/IndexTts", Role = "transformer" },
+                    new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.TokenizerFile, TargetSubdir = "Audio/IndexTts", Role = "tokenizer" },
+                    new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.GptFile, TargetSubdir = "Audio/IndexTts", Role = "transformer" },
                     new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.BigVganFile, TargetSubdir = "Audio/IndexTts",
                         Role = "vocoder", AudioAlternativeRepoPaths = [IndexTtsModel.BigVganSafeTensorsFile] },
                 },

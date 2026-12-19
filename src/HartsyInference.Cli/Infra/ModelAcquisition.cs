@@ -184,7 +184,7 @@ public static class ModelAcquisition
         declined = false;
         string category = AudioCategoryFor(modality);
         // An asset may override the category so prefetch fetches into the same directory the loader reads from.
-        List<ModelAsset> missing = cat.Assets.Where(a => !a.IsAudioAvailable(a.AudioCategory ?? category)).ToList();
+        List<ModelAsset> missing = cat.Assets.Where(a => AudioModelCache.TryGetLocal(a.Repo, a.RepoPath, a.AudioCategory ?? category, a.AudioAlternativeRepoPaths) is null).ToList();
         if (missing.Count == 0)
             return true;
 
