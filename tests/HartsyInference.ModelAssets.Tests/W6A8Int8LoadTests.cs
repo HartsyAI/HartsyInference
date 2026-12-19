@@ -131,6 +131,30 @@ public sealed class W6A8Int8LoadTests
         Assert.Contains("weight_s_channel", error.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("F16")]
+    [InlineData("BF16")]
+    public void HeaderViewExpandsExpertStacksAndAcceptsFloatScales(string scaleType)
+    {
+        DType scaleDtype = scaleType == "F16" ? DType.F16 : DType.BF16;
+        const string descriptor = "{\"format\":\"asym_w4a8_int8\",\"group_size\":32}";
+        Dictionary<string, SafeTensorDescriptor> descriptors = new(StringComparer.Ordinal)
+        {
+            ["experts.weight"] = Describe("experts.weight", DType.I8, 3, Rows, K / 2),
+            ["experts.weight_s_rel"] = Describe("experts.weight_s_rel", scaleDtype, 3, Rows, K / Group),
+            ["experts.weight_s_channel"] = Describe("experts.weight_s_channel", DType.F32, 3, Rows),
+            ["experts.comfy_quant"] = Describe("experts.comfy_quant", DType.U8, descriptor.Length),
+        };
+        GroupedInt8Header result = GroupedInt8HeaderView.Apply(descriptors, _ => Encoding.UTF8.GetBytes(descriptor), "test");
+        SafeTensorDescriptor weight = result.Descriptors["experts.weight"];
+        Assert.Equal(new TensorShape(3, Rows, K), weight.Shape);
+        Assert.Equal(3L * Rows * K, weight.ByteLength);
+        Assert.Contains("experts.weight", result.DecodedWeights);
+        descriptors["experts.weight_s_rel"] = Describe("experts.weight_s_rel", scaleDtype, Rows, 3, K / Group);
+        Assert.Throws<HartsyInferenceException>(() =>
+            GroupedInt8HeaderView.Apply(descriptors, _ => Encoding.UTF8.GetBytes(descriptor), "test"));
+    }
+
     [Fact]
     public void HeaderWithoutGroupedScalesComesBackUnchanged()
     {

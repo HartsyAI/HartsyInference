@@ -32,7 +32,7 @@ public sealed class MiniMaxH3W6A8PlannerTests
         Assert.Equal(new TensorShape(21504, 5376), view["blocks.49.attn.qkv_proj.weight"].Shape);
         Assert.Equal(new TensorShape(5376, 14336), view["blocks.0.mlp.fc2.weight"].Shape);
         Assert.Equal(new TensorShape(96, 5376), view["final_layer.video_out.weight"].Shape);
-        Assert.Equal("grouped-int8-convrot", VideoProfileResolver.DetectFormat(view));
+        Assert.Equal("grouped-int8-convrot", VideoProfileResolver.DetectFormat(view, read.DecodedWeights));
     }
 
     /// <summary>What main reported for this file: the packed widths fail the shape checks and the grouped layers lack a
@@ -66,6 +66,8 @@ public sealed class MiniMaxH3W6A8PlannerTests
         VideoProfileResolver.ValidateH3Structure(read.Descriptors, issues, read.DecodedWeights);
 
         Assert.DoesNotContain(stem + ".weight", read.DecodedWeights);
+        Assert.Equal("grouped-int8-convrot", VideoProfileResolver.DetectFormat(read.Descriptors, read.DecodedWeights));
+        Assert.NotEqual("grouped-int8-convrot", VideoProfileResolver.DetectFormat(raw));
         VideoPlanIssue issue = Assert.Single(issues);
         Assert.Equal("video.checkpoint.quant_companion_missing", issue.Code);
         Assert.Contains(stem, issue.Message, StringComparison.Ordinal);

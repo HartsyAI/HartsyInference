@@ -159,7 +159,7 @@ internal static class VideoProfileResolver
         }
 
         ValidateH3Structure(header.Descriptors, issues, header.DecodedWeights);
-        string quantization = DetectFormat(header.Descriptors);
+        string quantization = DetectFormat(header.Descriptors, header.DecodedWeights);
         componentPaths["transformer"] = checkpointPath;
         componentFormats["transformer"] = quantization;
         artifactMetadata["transformer"] = header.Metadata;
@@ -474,7 +474,7 @@ internal static class VideoProfileResolver
             artifactHashes[role] = hash;
             componentPaths[role] = lora.FilePath;
             HeaderSnapshot? loraHeader = TryReadComponentHeader(lora.FilePath, issues, role);
-            componentFormats[role] = loraHeader is null ? "invalid" : DetectFormat(loraHeader.Descriptors);
+            componentFormats[role] = loraHeader is null ? "invalid" : DetectFormat(loraHeader.Descriptors, loraHeader.DecodedWeights);
             if (loraHeader is not null)
             {
                 artifactMetadata[role] = loraHeader.Metadata;
@@ -1174,7 +1174,7 @@ internal static class VideoProfileResolver
                 continue;
             }
             artifactMetadata[role] = controlHeader.Metadata;
-            string quantization = DetectFormat(controlHeader.Descriptors);
+            string quantization = DetectFormat(controlHeader.Descriptors, controlHeader.DecodedWeights);
             int? controlTimeDim = ValidateFunControlHeader(controlHeader.Descriptors, issues, role);
             try
             {
@@ -2373,7 +2373,8 @@ internal static class VideoProfileResolver
     /// <remarks>A GGUF's block quants are reported as <c>gguf-q4_k</c> and the like, named by the dtype most of the
     /// file's bytes are in: a GGUF keeps its norms and biases wide, so counting tensors would call a file that is
     /// overwhelmingly Q4_K an F32 one.</remarks>
-    internal static string DetectFormat(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
+    internal static string DetectFormat(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
+        IReadOnlySet<string>? decodedWeights = null)
     {
         string? ggufQuant = DominantGgufQuant(descriptors);
         if (ggufQuant is not null)
@@ -2391,7 +2392,7 @@ internal static class VideoProfileResolver
         bool hasConvRot = descriptors.Keys.Any(key => key.EndsWith(".comfy_quant", StringComparison.Ordinal));
         if (hasInt8)
         {
-            if (descriptors.Keys.Any(key => key.EndsWith(".weight_s_rel", StringComparison.Ordinal)))
+            if (decodedWeights is { Count: > 0 })
             {
                 // ComfyUI's grouped INT8 layouts (w6a8_int8, asym_w4a8_int8); the header alone cannot tell 4 from 6 bits.
                 return "grouped-int8-convrot";
@@ -2620,7 +2621,7 @@ internal static class VideoProfileResolver
         }
         componentPaths[role] = path;
         HeaderSnapshot? snapshot = TryReadComponentHeader(path, issues, role);
-        componentFormats[role] = snapshot is null ? "invalid" : DetectFormat(snapshot.Descriptors);
+        componentFormats[role] = snapshot is null ? "invalid" : DetectFormat(snapshot.Descriptors, snapshot.DecodedWeights);
         if (snapshot is not null)
         {
             ValidateComponentStructure(role, snapshot.Descriptors, issues);

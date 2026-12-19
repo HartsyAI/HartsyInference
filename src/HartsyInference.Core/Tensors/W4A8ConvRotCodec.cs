@@ -112,6 +112,7 @@ public static unsafe class W4A8ConvRotCodec
         GridPlan plan = new GridPlan((byte*)weight.DataPointer, (sbyte*)grid.DataPointer, Floats(sRel),
             codebook is null ? null : Floats(codebook), (int)weight.Shape[1], k, groups, groupSize, bits);
         CpuParallel.ForRanges(n, RowsPerRange, k, plan, static (start, count, p) => p.Run(start, count));
+        GC.KeepAlive(weight);
         return grid;
     }
 

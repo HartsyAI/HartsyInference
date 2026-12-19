@@ -93,12 +93,20 @@ public static class GroupedInt8HeaderView
                 $"'{path}': '{stem}' declares {quant.Format} but lacks its weight, weight_s_rel or weight_s_channel.");
         }
         int group = quant.EffectiveGroupSize;
-        long rows = weight.Shape.Rank == 2 ? weight.Shape[0] : -1;
-        long k = sRel.Shape.Rank == 2 ? sRel.Shape[1] * group : -1;
-        int? bits = rows < 0 ? null : W4A8ConvRotCodec.TryBitsFor(weight.Shape[1], k);
+        int rank = weight.Shape.Rank;
+        bool matching = rank >= 2 && sRel.Shape.Rank == rank;
+        long rows = 1;
+        for (int i = 0; i < rank - 1 && matching; i++)
+        {
+            matching = weight.Shape[i] == sRel.Shape[i];
+            rows *= weight.Shape[i];
+        }
+        long k = matching ? sRel.Shape[rank - 1] * group : -1;
+        int? bits = matching ? W4A8ConvRotCodec.TryBitsFor(weight.Shape[rank - 1], k) : null;
         int declared = W4A8ConvRotCodec.DeclaredBits(quant.Format);
-        if (weight.DType != DType.I8 || bits is null || declared > 0 && bits != declared || sRel.Shape[0] != rows
-            || sRel.DType != DType.F8E4M3 && sRel.DType != DType.F32 && sRel.DType != DType.U8
+        if (weight.DType != DType.I8 || bits is null || declared > 0 && bits != declared
+            || sRel.DType != DType.F8E4M3 && sRel.DType != DType.F32 && sRel.DType != DType.F16 && sRel.DType != DType.BF16
+                && sRel.DType != DType.U8
             || sChannel.Shape.ElementCount != rows)
         {
             throw new HartsyInferenceException(
@@ -107,11 +115,14 @@ public static class GroupedInt8HeaderView
         }
         DType decodedType = !descriptors.ContainsKey(stem + ".weight_correction") && sChannel.DType == DType.F32
             ? DType.I8 : DType.BF16;
+        Span<long> dimensions = stackalloc long[rank];
+        weight.Shape.CopyDimsTo(dimensions);
+        dimensions[rank - 1] = k;
         return new SafeTensorDescriptor
         {
             Name = weight.Name,
             DType = decodedType,
-            Shape = new TensorShape(rows, k),
+            Shape = new TensorShape(dimensions),
             DataOffset = weight.DataOffset,
             ByteLength = decodedType.ComputeByteCount(rows * k),
         };

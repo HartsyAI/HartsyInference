@@ -244,7 +244,8 @@ internal sealed class CheckpointMemoryProfile
                 : null;
         }
         catch (Exception unreadable) when (unreadable is IOException or UnauthorizedAccessException or InvalidDataException
-            or FormatException or ArgumentException or NotSupportedException or System.Text.Json.JsonException or OverflowException)
+            or FormatException or ArgumentException or NotSupportedException or System.Text.Json.JsonException or OverflowException
+            or Core.Exceptions.HartsyInferenceException)
         {
             return null;
         }
