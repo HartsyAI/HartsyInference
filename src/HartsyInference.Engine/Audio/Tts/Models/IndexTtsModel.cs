@@ -25,8 +25,6 @@ internal static class IndexTtsModel
         ResolveFiles = (_, _) => Task.FromResult<IReadOnlyList<AudioModelFile>>(ModelFiles()),
         LoadAsync = async (_, _, cancel) =>
         {
-            // dvae.pth (243 MB) is confirmed unused at inference (see IndexTtsPipeline's remarks) and
-            // deliberately not fetched -- no point costing every first-time install that download.
             IReadOnlyDictionary<string, string> fetched = await AudioModelCache.FetchAllAsync(Repo,
                 ModelFiles(), "tts", ct: cancel).ConfigureAwait(false);
 
@@ -42,6 +40,7 @@ internal static class IndexTtsModel
 
     private static IReadOnlyList<AudioModelFile> ModelFiles()
     {
+        // Resolve on each call so a locally installed companion is used by prefetch and loading.
         string? local = AudioModelCache.TryGetLocal(Repo, BigVganFile, "tts", [BigVganSafeTensorsFile]);
         string vocoder = local is null ? BigVganFile : Path.GetFileName(local);
         return [new AudioModelFile(TokenizerFile), new AudioModelFile(vocoder), new AudioModelFile(GptFile)];

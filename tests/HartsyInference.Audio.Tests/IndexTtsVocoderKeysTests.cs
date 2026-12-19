@@ -27,4 +27,15 @@ public sealed class IndexTtsVocoderKeysTests
 
         Assert.Same(wrapped, IndexTtsPipeline.NormalizeVocoderKeys(wrapped));
     }
+
+    [Fact]
+    public void UnknownLayoutReportsBothExpectedKeys()
+    {
+        InvalidDataException error = Assert.Throws<InvalidDataException>(() =>
+            IndexTtsPipeline.NormalizeVocoderKeys(new Dictionary<string, Tensor>()));
+
+        Assert.Contains("conv_pre.bias", error.Message);
+        Assert.Contains("generator.conv_pre.bias", error.Message);
+    }
+
 }

@@ -129,9 +129,10 @@ public sealed class IndexTtsPipeline : IDisposable
     /// <summary>Accepts both wrapped and flat vocoder keys without changing tensor ownership.</summary>
     internal static Dictionary<string, Tensor> NormalizeVocoderKeys(Dictionary<string, Tensor> weights)
     {
-        if (weights.ContainsKey("generator.conv_pre.bias") || !weights.ContainsKey("conv_pre.bias"))
+        if (weights.ContainsKey("generator.conv_pre.bias")) return weights;
+        if (!weights.ContainsKey("conv_pre.bias"))
         {
-            return weights;
+            throw new InvalidDataException("IndexTTS vocoder needs conv_pre.bias or generator.conv_pre.bias.");
         }
         Dictionary<string, Tensor> prefixed = new(weights.Count, StringComparer.Ordinal);
         foreach ((string key, Tensor tensor) in weights)
