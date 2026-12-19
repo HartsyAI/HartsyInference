@@ -76,6 +76,7 @@ public static class AudioModelCache
         return FindLocalFile(directory, filename, alternatives);
     }
 
+    /// <summary>Finds the first usable named file in an already-resolved cache directory.</summary>
     internal static string? FindLocalFile(string directory, string filename, IReadOnlyList<string> alternatives)
     {
         string localPath = Path.Combine(directory, filename);
