@@ -8,8 +8,7 @@ namespace HartsyInference.Engine.Audio;
 /// <summary>IndexTTS-1.5 (<c>IndexTeam/IndexTTS-1.5</c>): zero-shot voice cloning via a GPT-2 text-to-speech
 /// decoder with Conformer-Perceiver speech conditioning, vocoded by a custom 24 kHz BigVGAN-v2 that reads the
 /// GPT's own latent hidden states directly (no intermediate codec decode — the shipped <c>dvae.pth</c> is
-/// training-only, confirmed unused by the reference <c>infer()</c>). No emotion or duration control — that is
-/// IndexTTS-2, a later addition.</summary>
+/// training-only, confirmed unused by the reference <c>infer()</c>). This model exposes no emotion or duration control.</summary>
 internal static class IndexTtsModel
 {
     internal const string Repo = "IndexTeam/IndexTTS-1.5";
