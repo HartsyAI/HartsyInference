@@ -1,6 +1,6 @@
 namespace HartsyInference.Audio.Dsp;
 
-/// <summary>Joins consecutive waves with a linear cross-fade, as the F5-TTS and ZipVoice long-text paths do.</summary>
+/// <summary>Joins consecutive waves and applies a raised-cosine tail fade.</summary>
 public static class WaveCrossFade
 {
     /// <summary>Joins the waves in order; each join overlaps <paramref name="crossFadeSamples"/> with a linear fade,
