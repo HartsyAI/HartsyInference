@@ -1,9 +1,12 @@
+using HartsyInference.Core.Numerics;
+
 namespace HartsyInference.Core.Tensors;
 
-/// <summary>ComfyUI's <c>asym_w4a8_int8</c> weight format, 4- and 6-bit, with the <c>convrot</c> Hadamard rotation
-/// (comfy-kitchen <c>backends/eager/w4a8_int8.py</c> <c>dequantize_w4a8_int8_weight</c> and <c>tensor/w4a8_packed.py</c>
-/// @cdab4787a8). This decodes to a dense BF16 <c>[out, in]</c> weight, so a W4A8 layer runs as a W4A16 one; the INT8
-/// activation path is not modelled.</summary>
+/// <summary>ComfyUI's grouped INT8 weight formats, <c>asym_w4a8_int8</c> (4- or 6-bit) and <c>w6a8_int8</c> (6-bit), with
+/// the <c>convrot</c> Hadamard rotation (comfy-kitchen <c>backends/eager/w4a8_int8.py</c> <c>dequantize_w4a8_int8_weight</c>
+/// and <c>tensor/w4a8_packed.py</c> @ab8e3cb365). Both names share one layout class there; the bit depth is implied by
+/// the packed width. This decodes to the INT8 grid the format multiplies on, or to a dense BF16 <c>[out, in]</c>
+/// weight.</summary>
 /// <remarks><para>Storage, one row per output feature:</para>
 /// <list type="bullet">
 ///   <item><c>weight</c>: I8 <c>[N, K·bits/8]</c>. A K/2-byte plane of packed codes (even column in the low nibble), then,
@@ -18,17 +21,29 @@ namespace HartsyInference.Core.Tensors;
 /// <para>Decode: <c>level = codebook[code]</c> (or <c>code − 2^(bits−1)</c>); <c>q = clamp(round(level·s_rel), −127, 127)</c>
 /// on the INT8 grid; <c>w = q·s_channel (+ correction)</c>; then each row is un-rotated per ConvRot group, as for
 /// <see cref="Int8ConvRotCodec"/>.</para></remarks>
-public static class W4A8ConvRotCodec
+public static unsafe class W4A8ConvRotCodec
 {
     /// <summary>The comfy_quant format name.</summary>
     public const string Format = "asym_w4a8_int8";
 
+    /// <summary>The comfy_quant name of the 6-bit-only width of the same layout (<c>[N, 3K/4]</c>, uniform codes).</summary>
+    public const string W6A8Format = "w6a8_int8";
+
+    /// <summary>True when <paramref name="format"/> names a layout this codec decodes.</summary>
+    public static bool IsFormat(string? format) => format is Format or W6A8Format;
+
+    /// <summary>The bit depth <paramref name="format"/> fixes, or 0 when the packed width decides it.</summary>
+    public static int DeclaredBits(string format) => format == W6A8Format ? 6 : 0;
+
     /// <summary>The bit depth packed in a row of <paramref name="packedWidth"/> bytes holding <paramref name="k"/> codes:
     /// 4 (K/2 bytes) or 6 (K/2 + K/4 bytes).</summary>
     public static int BitsFor(long packedWidth, long k) =>
-        packedWidth * 2 == k ? 4
-            : packedWidth * 4 == k * 3 ? 6
-            : throw new ArgumentException($"A packed row of {packedWidth} bytes holds neither 4-bit nor 6-bit codes for {k} columns.");
+        TryBitsFor(packedWidth, k)
+            ?? throw new ArgumentException($"A packed row of {packedWidth} bytes holds neither 4-bit nor 6-bit codes for {k} columns.");
+
+    /// <summary><see cref="BitsFor"/>, or null when the width fits neither depth.</summary>
+    public static int? TryBitsFor(long packedWidth, long k) =>
+        k <= 0 ? null : packedWidth * 2 == k ? 4 : packedWidth * 4 == k * 3 ? 6 : null;
 
     /// <summary>Decodes a W4A8/W6A8 weight to dense BF16 <c>[N, K]</c>.</summary>
     /// <param name="convRotGroupSize">0 for a weight quantized without rotation.</param>
@@ -91,30 +106,43 @@ public static class W4A8ConvRotCodec
         if (bits == 6 && codebook is not null)
             throw new ArgumentException("6-bit W4A8 storage is uniform and symmetric: it takes no codebook or correction.");
 
-        float[] rel = Floats(sRel);
-        float[]? levels = codebook is null ? null : Floats(codebook);
-        ReadOnlySpan<byte> packed = weight.AsReadOnlySpan<byte>();
-        int width = (int)weight.Shape[1];
-        float offset = 1 << (bits - 1);
-
         Tensor grid = new Tensor(new TensorShape(n, k), DType.I8);
-        Span<sbyte> output = grid.AsSpan<sbyte>();
-        for (int r = 0; r < n; r++)
+        // Rows decode independently into disjoint output rows, so the fan-out is byte-identical to a serial pass. A full
+        // MiniMax-H3 w6a8 DiT is about 2e10 codes, which one core takes minutes over at load.
+        GridPlan plan = new GridPlan((byte*)weight.DataPointer, (sbyte*)grid.DataPointer, Floats(sRel),
+            codebook is null ? null : Floats(codebook), (int)weight.Shape[1], k, groups, groupSize, bits);
+        CpuParallel.ForRanges(n, RowsPerRange, k, plan, static (start, count, p) => p.Run(start, count));
+        GC.KeepAlive(weight);
+        return grid;
+    }
+
+    /// <summary>Rows per parallel range of <see cref="DecodeToInt8"/>: few enough that a 96-row head still splits.</summary>
+    private const long RowsPerRange = 16;
+
+    /// <summary>One <see cref="DecodeToInt8"/> call's operands. The pointers borrow the caller's tensors for the call.</summary>
+    private sealed class GridPlan(byte* packed, sbyte* output, float[] rel, float[]? levels, int width, int k, int groups,
+        int groupSize, int bits)
+    {
+        public void Run(long start, long count)
         {
-            ReadOnlySpan<byte> row = packed.Slice(r * width, width);
-            Span<sbyte> outRow = output.Slice(r * k, k);
-            for (int col = 0; col < k; col++)
+            float offset = 1 << (bits - 1);
+            for (long r = start; r < start + count; r++)
             {
-                byte b = row[col >> 1];
-                int code = (col & 1) == 0 ? b & 0xF : b >> 4;
-                if (bits == 6)
-                    code |= ((row[(k >> 1) + (col >> 2)] >> (2 * (col & 3))) & 0x3) << 4;
-                float level = levels is not null ? levels[code] : code - offset;
-                // round half to even on the float32 product, as torch's round_() does.
-                outRow[col] = (sbyte)Math.Clamp(MathF.Round(level * rel[r * groups + col / groupSize], MidpointRounding.ToEven), -127f, 127f);
+                ReadOnlySpan<byte> row = new ReadOnlySpan<byte>(packed + r * width, width);
+                Span<sbyte> outRow = new Span<sbyte>(output + r * k, k);
+                ReadOnlySpan<float> rowRel = rel.AsSpan((int)r * groups, groups);
+                for (int col = 0; col < k; col++)
+                {
+                    byte b = row[col >> 1];
+                    int code = (col & 1) == 0 ? b & 0xF : b >> 4;
+                    if (bits == 6)
+                        code |= ((row[(k >> 1) + (col >> 2)] >> (2 * (col & 3))) & 0x3) << 4;
+                    float level = levels is not null ? levels[code] : code - offset;
+                    // round half to even on the float32 product, as torch's round_() does.
+                    outRow[col] = (sbyte)Math.Clamp(MathF.Round(level * rowRel[col / groupSize], MidpointRounding.ToEven), -127f, 127f);
+                }
             }
         }
-        return grid;
     }
 
     /// <summary>A copy of <paramref name="t"/>'s values as F32, converting (FP8, BF16, F16) through a temporary.</summary>

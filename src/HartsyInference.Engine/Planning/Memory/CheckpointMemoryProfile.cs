@@ -5,6 +5,7 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.Registry;
 
 namespace HartsyInference.Engine.Planning.Memory;
@@ -193,7 +194,11 @@ internal sealed class CheckpointMemoryProfile
         ModelLayout layout = ModelLayoutResolver.Resolve(spec.LocalPath!);
         CheckpointHeader representative = CheckpointHeader.Read(layout.RepresentativeFile);
         CheckpointWeightInventory checkpoint = CheckpointWeightInventory.FromFiles(layout.SafeTensorsFiles.Select(file =>
-            (DescriptorsOf(file, layout, representative), ComponentOf(file, layout))));
+        {
+            GroupedInt8Header header = DescriptorsOf(file, layout, representative);
+            return ((IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor>)header.Descriptors.Values, ComponentOf(file, layout),
+                (IReadOnlySet<string>?)header.DecodedWeights);
+        }));
 
         MemoryCapabilities capabilities;
         RecipeMemoryModel? model;
@@ -233,21 +238,23 @@ internal sealed class CheckpointMemoryProfile
         {
             IReadOnlyList<string> shards = HfCheckpointDirectory.CheckpointFiles(layout.RepresentativeFile);
             return shards.Count > 1
-                ? CheckpointWeightInventory.FromFiles(shards.Select(shard =>
-                    ((IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor>)CheckpointHeader.Read(shard).Descriptors.Values, MemoryComponent.Denoiser)))
+                ? CheckpointWeightInventory.FromFiles(shards.Select(shard => GroupedInt8HeaderView.Apply(shard, CheckpointHeader.Read(shard))).Select(header =>
+                    ((IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor>)header.Descriptors.Values, MemoryComponent.Denoiser,
+                        (IReadOnlySet<string>?)header.DecodedWeights)))
                 : null;
         }
         catch (Exception unreadable) when (unreadable is IOException or UnauthorizedAccessException or InvalidDataException
-            or FormatException or ArgumentException or NotSupportedException or System.Text.Json.JsonException or OverflowException)
+            or FormatException or ArgumentException or NotSupportedException or System.Text.Json.JsonException or OverflowException
+            or Core.Exceptions.HartsyInferenceException)
         {
             return null;
         }
     }
 
-    /// <summary>One file's descriptors, reusing the representative header already read.</summary>
-    private static IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor> DescriptorsOf(string file, ModelLayout layout,
-        CheckpointHeader representative) =>
-        (file == layout.RepresentativeFile ? representative : CheckpointHeader.Read(file)).Descriptors.Values;
+    /// <summary>One file's descriptors, reusing the representative header already read, with each grouped INT8 weight at the
+    /// decoded size the load holds it in owned memory (<see cref="GroupedInt8HeaderView"/>).</summary>
+    private static GroupedInt8Header DescriptorsOf(string file, ModelLayout layout, CheckpointHeader representative) =>
+        GroupedInt8HeaderView.Apply(file, file == layout.RepresentativeFile ? representative : CheckpointHeader.Read(file));
 
     /// <summary>The component a file's unprefixed keys belong to: its diffusers component folder, else the denoiser.</summary>
     private static MemoryComponent ComponentOf(string file, ModelLayout layout)
@@ -273,17 +280,21 @@ internal sealed class CheckpointMemoryProfile
             return null;
         }
         Dictionary<string, ModelAssets.SafeTensors.SafeTensorDescriptor> tensors = new(StringComparer.Ordinal);
+        HashSet<string> decoded = new(StringComparer.Ordinal);
         foreach (ModelAsset file in set.Files)
         {
-            foreach (ModelAssets.SafeTensors.SafeTensorDescriptor descriptor in
-                CheckpointHeader.Read(ModelDownloader.TargetPath(file)).Descriptors.Values)
+            string path = ModelDownloader.TargetPath(file);
+            GroupedInt8Header header = GroupedInt8HeaderView.Apply(path, CheckpointHeader.Read(path));
+            foreach (ModelAssets.SafeTensors.SafeTensorDescriptor descriptor in header.Descriptors.Values)
             {
                 if (component == MemoryComponent.TextEncoder && descriptor.Name.StartsWith("lm_head.", StringComparison.Ordinal))
                     continue;
                 tensors[descriptor.Name] = descriptor;
+                if (header.DecodedWeights.Contains(descriptor.Name)) decoded.Add(descriptor.Name);
+                else decoded.Remove(descriptor.Name);
             }
         }
-        return CheckpointWeightInventory.FromDescriptors(tensors.Values, component);
+        return CheckpointWeightInventory.FromFiles([(tensors.Values, component, decoded)]);
     }
 
     /// <summary>A spec's identity plus its checkpoint's stamp, so an edited or replaced file re-profiles, plus the build each

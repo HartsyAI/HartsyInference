@@ -26,6 +26,20 @@ public sealed record ComfyQuantDescriptor
     /// descriptor names none.</summary>
     public int GroupSize { get; init; }
 
+    /// <summary>ComfyUI's default <c>group_size</c> for the grouped formats (<c>ops.py</c>), used when a descriptor names none.</summary>
+    public const int DefaultGroupSize = 16;
+
+    /// <summary><see cref="GroupSize"/>, or <see cref="DefaultGroupSize"/> when the descriptor names none, as ComfyUI loads it.</summary>
+    public int EffectiveGroupSize => GroupSize > 0 ? GroupSize : DefaultGroupSize;
+
+    /// <summary><see cref="TryParse(ReadOnlySpan{byte})"/> over a fixed-width U8 blob, ignoring the trailing NUL padding one can carry.</summary>
+    public static ComfyQuantDescriptor? TryParsePadded(ReadOnlySpan<byte> blob)
+    {
+        int end = blob.Length;
+        while (end > 0 && blob[end - 1] == 0) end--;
+        return TryParse(blob[..end]);
+    }
+
     /// <summary>Parses the blob, or returns null when it is not a descriptor tensor or its JSON is unreadable.</summary>
     public static ComfyQuantDescriptor? TryParse(ReadOnlySpan<byte> json)
     {
