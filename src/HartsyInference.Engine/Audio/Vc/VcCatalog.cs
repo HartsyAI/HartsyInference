@@ -181,6 +181,7 @@ internal static class VcCatalog
     internal static async Task<bool> TryFromHartsyAsync(HttpClient http, string url, string sha256, string destination, string label, CancellationToken cancel)
     {
         Logs.Info($"[Audio][RVC] {label} missing — fetching it from Hartsy...");
+        if (HartsyInference.Core.Configuration.DownloadPermission.IsLocalOnly) return false;
         try
         {
             await AssetUrlDownload.DownloadAsync(http, url, label, destination, null, sha256, cancel).ConfigureAwait(false);
