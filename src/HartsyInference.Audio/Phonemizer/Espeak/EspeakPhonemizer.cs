@@ -75,7 +75,7 @@ public sealed class EspeakPhonemizer : IPhonemizer
         }
     }
 
-    /// <summary>Resolves the <c>espeak-ng-data</c> directory from <c>ESPEAK_DATA_DIR</c>, then the shared model cache (<c>HARTSYINFERENCE_MODEL_CACHE</c> or <c>~/.cache/hartsyinference/models</c>), and builds a phonemizer; throws with guidance if the data cannot be found.</summary>
+    /// <summary>Resolves the <c>espeak-ng-data</c> directory from <c>ESPEAK_DATA_DIR</c>, then the shared model cache (<c>paths.modelCacheRoot</c> or <c>~/.cache/hartsyinference/models</c>), and builds a phonemizer; throws with guidance if the data cannot be found.</summary>
     public static EspeakPhonemizer FromCache(string language = "en")
     {
         if (TryFindDataDirectory(out string? dir))

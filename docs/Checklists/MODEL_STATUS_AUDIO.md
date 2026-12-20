@@ -126,7 +126,7 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 ## Notes
 
 - Build audio with `-m:1`; the Audio test suite crashes under xunit parallel, run it sequentially
-  (`-- xUnit.ParallelizeTestCollections=false`) and reuse a model cache via `HARTSYINFERENCE_MODEL_CACHE`.
+  (`-- xUnit.ParallelizeTestCollections=false`) and reuse a model cache via `paths.modelCacheRoot`.
 
 ## Remaining work
 

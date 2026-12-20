@@ -910,7 +910,7 @@ Real weights are the owner's AtomicChat Q4_K_M (38.5 GB) or the official ggml-or
 - **Parity tests:** `tests/HartsyInference.Audio.Tests/*ParityTests.cs` (gated on env vars pointing at the real
   checkpoint + the dumped reference). Image/video parity uses the per-model `*DebugDump` + diff harness.
 - **Build:** audio with `-m:1`; tests crash under xunit parallel → run sequentially
-  (`-- xUnit.ParallelizeTestCollections=false`). Reuse a model cache via `HARTSYINFERENCE_MODEL_CACHE`.
+  (`-- xUnit.ParallelizeTestCollections=false`). Reuse a model cache via `paths.modelCacheRoot`.
 - **Never** commit/push — the user does all git manually.
 
 GPT-SoVITS English frontend: re-run `tools/parity/gptsovits_frontend_dump.py --stress 3000` (3000 seeded random lines, not in CI) whenever the pinned upstream commit or any pinned frontend package (g2p_en, nltk, inflect, wordsegment) changes, and regenerate the fixture.

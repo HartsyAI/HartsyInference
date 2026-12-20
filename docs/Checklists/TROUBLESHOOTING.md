@@ -1326,7 +1326,7 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
     transformers 5.19 `DiaForConditionalGeneration` port on CPU, with the same weights converted by the `DiaWeights.Adapt`
     layout rules, also fails to stop for seed 0 on this prompt and on the July text. Its seed-42 July-text run ends at
     step 773, against 877 for the CPU engine. The port uses torch's RNG, so its seed 0 is not the engine's seed-0 trajectory.
-  - **Repro.** CPU: `HARTSYINFERENCE_MODEL_CACHE=<cache> hartsy --settings-file <empty> --set diagnostics.diaDebugTokens=<file>
+  - **Repro.** CPU: `hartsy --settings-file <empty> --set paths.modelCacheRoot=<cache> --set diagnostics.diaDebugTokens=<file>
     speak "<text>" -m dia:1.6b -b cpu --seed N`. GPU: the same with `CUDA_VISIBLE_DEVICES=1` and `-b cuda:0` (the 3060).
     Read the dump's first EOS index and its distinct codes per second.
   - **Swarm.** AudioLab passes `-1` when no seed is set, and SwarmUI's `LockSeeds` (per source; not checked in a live

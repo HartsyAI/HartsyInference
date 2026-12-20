@@ -1,7 +1,6 @@
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Audio.Io;
 using HartsyInference.Audio.Models.IndexTts;
-using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Preprocessing;
 using HartsyInference.Audio.Weights;
 using HartsyInference.Core.Backends;
@@ -82,18 +81,7 @@ public sealed class IndexTtsPipeline : IDisposable
         {
             tokenizer = new IndexTtsTokenizer(tokenizerPath);
 
-            // The loaders must outlive this method: whatever's still natively F32 passes through WhisperOps.
-            // EnsureF32 unchanged, so the loader is that tensor's only owner. But the real gpt.pth/bigvgan_*.pth
-            // are entirely BF16 (verified directly), so EVERY EnsureF32 call below actually allocates a new F32
-            // tensor the loader does NOT own -- converting the whole dictionary to F32 here, once, and tracking
-            // every genuinely-new conversion in `converted` means every downstream EnsureF32 call (scattered
-            // across GptBlock, the Conformer/Perceiver encoder, ECAPA-TDNN, BigVGAN's resblocks, ...) becomes a
-            // guaranteed no-op passthrough again, restoring the single-owner assumption all of that code was
-            // written against instead of requiring each of those classes to track its own conversions. Both
-            // loaders are still kept as fields for the (now BF16-only) originals, disposed only in
-            // IndexTtsPipeline.Dispose() on the success path -- or right here, alongside every other component
-            // already constructed, if a later step throws. Either file may be a converted safetensors standing in at
-            // the .pth path, which carries the keys the recursive flatten would give.
+            // Loaders own the borrowed tensors; converted owns widened copies so model layers can share them.
             gptLoader = new AnyFormatCheckpointLoader();
             gptLoader.Load(gptPath, recursiveFlatten: true);
             Dictionary<string, Tensor> gptWeights = AudioWeightConversion.ToF32(gptLoader.GetAllTensors(), converted);
