@@ -21,7 +21,7 @@
 // Build: ./build.sh (nvcc -ptx -arch=sm_80).
 
 #include <cuda_fp16.h>
-#include "lm_norm_q8_fast.cu"   // FAST_THREADS, fast_quantize_block (its own kernels come along unused)
+#include "fast_quantize_block.cuh"
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // Wide RMSNorm + Q8_1 (one row per block). The row is produced by WIDE_NT threads into shared memory (input, a + b, or a + MoE
