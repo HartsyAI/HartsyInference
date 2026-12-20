@@ -24,4 +24,22 @@ public sealed class ResidualChannelNormTests
         Assert.Equal(new float[] { -1.5f, -1.5f, 2.5f, 2.5f }, output.AsSpan<float>().ToArray());
         Assert.Equal(original, input.AsSpan<float>().ToArray());
     }
+
+    [Fact]
+    public void NormalizesThreeChannelsWithEpsilon()
+    {
+        using Tensor input = new(new TensorShape(1, 3, 1), DType.F32);
+        using Tensor residual = new(input.Shape, DType.F32);
+        using Tensor gamma = new(new TensorShape(3), DType.F32);
+        using Tensor beta = new(new TensorShape(3), DType.F32);
+        new float[] { 0f, 1f, 2f }.CopyTo(input.AsSpan<float>());
+        gamma.AsSpan<float>().Fill(1f);
+
+        using Tensor output = ResidualChannelNorm.Apply(input, residual, gamma, beta, 3, 1, epsilon: 1);
+
+        float scale = (float)(1.0 / Math.Sqrt(5.0 / 3.0));
+        Assert.Equal(-scale, output.AsSpan<float>()[0], 6);
+        Assert.Equal(0f, output.AsSpan<float>()[1]);
+        Assert.Equal(scale, output.AsSpan<float>()[2], 6);
+    }
 }

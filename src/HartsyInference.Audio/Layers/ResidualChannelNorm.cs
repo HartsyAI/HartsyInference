@@ -9,6 +9,10 @@ internal static unsafe class ResidualChannelNorm
     public static Tensor Apply(Tensor x, Tensor delta, Tensor gamma, Tensor beta, int channels, int frames,
         double epsilon = 1e-5)
     {
+        System.Diagnostics.Debug.Assert(channels > 0 && frames > 0 && x.ElementCount == (long)channels * frames
+            && delta.ElementCount == x.ElementCount && gamma.ElementCount >= channels && beta.ElementCount >= channels);
+        System.Diagnostics.Debug.Assert(x.DType == DType.F32 && delta.DType == DType.F32
+            && gamma.DType == DType.F32 && beta.DType == DType.F32);
         Tensor output = new(new TensorShape(1, channels, frames), DType.F32);
         float* xp = (float*)x.DataPointer, dp = (float*)delta.DataPointer, op = (float*)output.DataPointer;
         float* g = (float*)gamma.DataPointer, be = (float*)beta.DataPointer;
