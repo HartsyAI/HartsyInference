@@ -64,13 +64,12 @@ internal static class VideoProfileManifest
             Rejected("5ca6696fe1cd9a8f254594ac67ee541f151b2377735dea3557364bd868270463",
                 "minimax-h3-ref2va-pulpcut-input-major", "PulpCut Ref2VA input-major ConvRot",
                 "This input-major ConvRot layout is incompatible with Hartsy's output-major int8 linear contract."),
-            // Evidence in PARITY_VERIFICATION.md. The Ref2VA Q2_K and UD-Q2_K_XL builds were never run, so stay unknown.
+            // TODO: Verify the original lattice-run file hash against 696866a3; see PR #1880.
             Rejected("696866a3c98ea0bb7e96b8a273aafb7c588ca8e6fb669303956eb270cedb68aa",
                 "minimax-h3-fl2va-base-q2-k-gguf", "MiniMax-H3 FL2VA pruned Q2_K GGUF",
-                "This Q2_K build renders a dark repeating lattice with no subject at settings where the Q4_K build "
-                + "from the same repack renders the scene. Sampled weights decode bit for bit on CPU against the GGUF "
-                + "reference and stay close to the Q4_K build's, so the loss is most likely the 2-bit "
-                + "quantization itself. Use the Q4_K build instead.",
+                "A Q2_K build of this repack rendered a dark lattice where its Q4_K build rendered the scene. "
+                + "The original run file's hash has not been verified against this build. Sampled weights decode "
+                + "bit for bit on CPU against the GGUF reference; use the Q4_K build instead.",
                 VideoRejectionCodes.UnusableBuild),
 
             Adapter("5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",
