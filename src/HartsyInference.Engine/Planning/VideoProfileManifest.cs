@@ -68,8 +68,8 @@ internal static class VideoProfileManifest
             Rejected("696866a3c98ea0bb7e96b8a273aafb7c588ca8e6fb669303956eb270cedb68aa",
                 "minimax-h3-fl2va-base-q2-k-gguf", "MiniMax-H3 FL2VA pruned Q2_K GGUF",
                 "This Q2_K build renders a dark repeating lattice with no subject at settings where the Q4_K build "
-                + "from the same repack renders the scene. Hartsy decodes its weights bit for bit as the GGUF reference "
-                + "decoder does, and they stay close to the Q4_K build's, so the loss is most likely the 2-bit "
+                + "from the same repack renders the scene. Sampled weights decode bit for bit on CPU against the GGUF "
+                + "reference and stay close to the Q4_K build's, so the loss is most likely the 2-bit "
                 + "quantization itself. Use the Q4_K build instead.",
                 VideoRejectionCodes.UnusableBuild),
 
