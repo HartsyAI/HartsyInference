@@ -2923,6 +2923,12 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
     public void BroadcastAdd(Tensor hidden, Tensor bias, int channels, int spatial)
     {
         using OpScope _op = EnterOp();
+        // The shader also accepts a shared row. Convert supported biases before binding them to the typed shader.
+        string shader = "broadcast_add" + DtypeSuffix(hidden.DType);
+        bool castBias = bias.DType == DType.F32 || bias.DType == DType.F16 || bias.DType == DType.BF16 || bias.DType == DType.F8E4M3;
+        BroadcastAddContract.Validate(hidden, bias, channels, spatial, allowSharedRow: true, castBias: castBias);
+        if (hidden.ElementCount > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(hidden), "Vulkan BroadcastAdd exceeds the dispatch element limit.");
         VulkanBuffer hBuf = GetBuffer(hidden);
         VulkanBuffer bBuf = GetBuffer(bias);
 
@@ -2933,7 +2939,6 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
 
         try
         {
-            string shader = "broadcast_add" + DtypeSuffix(hidden.DType);
             VulkanKernel k = GetKernel(shader, 2, _default1DSpec);
             // bias is [B, C] per the contract; a [C] bias is shared by every batch item.
             Span<byte> pc = stackalloc byte[4 * 4];

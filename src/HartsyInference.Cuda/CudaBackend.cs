@@ -9380,6 +9380,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         using NvtxRange _nvtxProf = NvtxRange.Push("BroadcastAdd");
         using OpScope _op = EnterOp();
+        BroadcastAddContract.Validate(hidden, bias, channels, spatial);
+        if (hidden.ElementCount > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(hidden), "CUDA BroadcastAdd exceeds the launch element limit.");
+        int count = (int)hidden.ElementCount;
         EnsureKernels();
 
         ulong pHidden = 0, pBias = 0;
@@ -9389,11 +9393,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pBias = GpuTransferHelper.CopyToDevice(bias);
 
             if (hidden.DType == DType.F16)
-                _kernels!.LaunchBroadcastAddF16(pHidden, pBias, channels, spatial, (int)hidden.ElementCount, _stream.Handle);
+                _kernels!.LaunchBroadcastAddF16(pHidden, pBias, channels, spatial, count, _stream.Handle);
             else if (hidden.DType == DType.BF16)
-                _kernels!.LaunchBroadcastAddBf16(pHidden, pBias, channels, spatial, (int)hidden.ElementCount, _stream.Handle);
+                _kernels!.LaunchBroadcastAddBf16(pHidden, pBias, channels, spatial, count, _stream.Handle);
             else
-                _kernels!.LaunchBroadcastAdd(pHidden, pBias, channels, spatial, (int)hidden.ElementCount, _stream.Handle);
+                _kernels!.LaunchBroadcastAdd(pHidden, pBias, channels, spatial, count, _stream.Handle);
 
             // BroadcastAdd modifies hidden in-place. Clear old GPU callbacks before re-caching
             // to prevent CacheActivation's DataPointer access from firing the old sync callback
