@@ -29,6 +29,18 @@ public sealed class AudioCleanupTests
     }
 
     [Fact]
+    public void Buzz_RemovesPatternBesideBandsWithoutIt()
+    {
+        const int rate = 48000;
+        float[][] music = Music(rate, 2, Seconds);
+        float[][] pattern = Pattern(music, rate, 1920, gapFromHz: 6000, gapToHz: 8000);
+        AudioCleanupResult result = AudioCleanup.Apply(Sum(music, pattern), rate, Settings(AudioCleanupLevel.Buzz, 1920));
+        Assert.True(result.PatternRemoved);
+        double left = 10 * Math.Log10(Power(Difference(result.Channels, music)) / Power(pattern));
+        Assert.True(left < -8.0, $"{left:0.0} dB of the pattern is left");
+    }
+
+    [Fact]
     public void Buzz_LowersThePatternMeasure_AtItsPeriodOnly()
     {
         float[][] music = Music(48000, 1, Seconds);
@@ -306,7 +318,7 @@ public sealed class AudioCleanupTests
     }
 
     /// <summary>A waveform of many harmonics of the frame rate, at about 1 percent of the music's slow loudness.</summary>
-    private static float[][] Pattern(float[][] music, int rate, double period)
+    private static float[][] Pattern(float[][] music, int rate, double period, int gapFromHz = 0, int gapToHz = 0)
     {
         Random random = new(9);
         // Up to 20 kHz, the end of the last band that is searched.
@@ -317,7 +329,8 @@ public sealed class AudioCleanupTests
         float[] wave = new float[fine + 1];
         for (int i = 0; i <= fine; i++)
             for (int h = (int)(600 * period / rate); h < harmonics; h++)
-                wave[i] += (float)(Math.Sin(2 * Math.PI * h * (i % fine) / fine + phase[h]) / Math.Sqrt(harmonics));
+                if (h * rate / period < gapFromHz || h * rate / period >= gapToHz)
+                    wave[i] += (float)(Math.Sin(2 * Math.PI * h * (i % fine) / fine + phase[h]) / Math.Sqrt(harmonics));
         float[][] pattern = [.. music.Select(channel => new float[channel.Length])];
         double level = 0;
         for (int i = 0; i < music[0].Length; i++)

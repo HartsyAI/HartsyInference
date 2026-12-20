@@ -196,17 +196,24 @@ internal static class PeriodicNoiseRemover
     {
         int lines = end - first;
         double[] level = new double[lines], typical = new double[lines];
+        bool[] found = new bool[lines];
         foreach (Band band in bands)
+        {
+            if (!band.Found) continue;
+            Array.Fill(found, true, band.First - first, band.End - band.First);
             for (int at = 0; at < band.Re.Length; at++)
                 level[band.First - first + at % band.Values / band.Channels]
                     += ((double)band.Re[at] * band.Re[at] + (double)band.Im[at] * band.Im[at]) / (band.Frames * band.Channels);
+        }
         float[] near = new float[Math.Min(LineNeighbours, lines)];
         for (int line = 0; line < lines; line++)
         {
             int from = Math.Clamp(line - near.Length / 2, 0, lines - near.Length);
-            for (int i = 0; i < near.Length; i++) near[i] = (float)level[from + i];
-            Array.Sort(near);
-            typical[line] = SampleQuantile.OfSorted(near, LineQuantile);
+            int count = 0;
+            for (int i = 0; i < near.Length; i++)
+                if (found[from + i]) near[count++] = (float)level[from + i];
+            Array.Sort(near, 0, count);
+            typical[line] = count == 0 ? 0 : SampleQuantile.OfSorted(near.AsSpan(0, count), LineQuantile);
         }
         double limit = Math.Pow(10, LineLimitDb / 10), target = Math.Pow(10, LineTargetDb / 10);
         foreach (Band band in bands)
