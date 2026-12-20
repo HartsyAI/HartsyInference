@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Recipes;
@@ -60,6 +61,7 @@ internal static class MusicRequestValidator
         new(MusicInputs.ReferenceInstrumental, nameof(MusicRequest.ReferenceInstrumental), r => Present(r.ReferenceInstrumental), Refuse: true),
         new(MusicInputs.Video, nameof(MusicRequest.Video), r => r.Video is { Data.Length: > 0 }, Refuse: true),
         new(MusicInputs.WholeSong, nameof(MusicRequest.WholeSong), r => r.WholeSong),
+        new(MusicInputs.Cleanup, nameof(MusicRequest.Cleanup), r => AudioCleanupSettings.Parse(r.Cleanup) != AudioCleanupLevel.Off, Refuse: true),
         new(MusicInputs.Loras, nameof(MusicRequest.Loras), r => r.Loras is { Entries.Count: > 0 }, Refuse: true),
     ];
 
@@ -80,6 +82,7 @@ internal static class MusicRequestValidator
     /// <summary>Refuses an input the family never reads and a silent result would hide (a source clip, a video, a LoRA), and
     /// returns the names of the other unread inputs the caller set. A recipe that declares no <see cref="MusicInputs"/> passes everything.</summary>
     /// <exception cref="NotSupportedException">The request sets an input the family cannot honour.</exception>
+    /// <exception cref="ArgumentException">The cleanup is a word that names no level.</exception>
     internal static IReadOnlyList<string> CheckInputs(string modelId, MusicConstraints constraints, MusicRequest request)
     {
         RefuseUndeclaredAbilities(modelId, constraints, request);

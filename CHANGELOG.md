@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.490
+
+- ACE Music V1 Flash offers optional cleanup of its decoder's repeating pattern and hiss in quiet moments; hiss reduction is unproven and can darken soft treble.
+
 ## alpha.489
 
 - Model series merged since alpha.488: Dexter-1 (parts 4 and 5), YuE2 (parts 5 to 7: score tools, covers and instrumentals, staged resume, decoder choice, batch) and its int8 RmsNorm NaN fix, PixVid 14B video, Grog3D texture and pipeline, Qwen-VL bicubic resize, the sampler seed fix, the Maxwell CUDA test gate, and the supported-model table in `docs/SUPPORTED_MODELS.md`.
