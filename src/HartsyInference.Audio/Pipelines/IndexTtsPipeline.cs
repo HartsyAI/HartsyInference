@@ -81,7 +81,7 @@ public sealed class IndexTtsPipeline : IDisposable
         {
             tokenizer = new IndexTtsTokenizer(tokenizerPath);
 
-            // Loaders own the borrowed tensors; converted owns widened copies so model layers can share them.
+            // Widen once so layers borrow F32 weights; loaders own originals and converted owns copies.
             gptLoader = new AnyFormatCheckpointLoader();
             gptLoader.Load(gptPath, recursiveFlatten: true);
             Dictionary<string, Tensor> gptWeights = AudioWeightConversion.ToF32(gptLoader.GetAllTensors(), converted);
