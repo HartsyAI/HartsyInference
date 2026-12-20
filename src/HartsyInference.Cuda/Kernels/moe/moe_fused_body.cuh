@@ -12,7 +12,7 @@
 //   fused_row_bytes(K)                        bytes of one routed weight row of K elements
 //   fused_row_partial(w, xq, xd, xs, K, lane) per-lane partial dot of one routed weight row against one Q8_1 row (one warp per row)
 // and optionally FUSED_HAS_PAIR with fused_row_partial_pair(wg, wu, xq, xd, xs, K, lane, &g, &u).
-// The Q8_0 row dot (mul_mat_vec_q8_0_q8_1.cu) must be included as well: the shared expert is the routed format (sharedFmt 0) or Q8_0 (1).
+// The Q8_0 row dot (q8_0_q8_1_row.cuh) must be included as well: the shared expert is the routed format (sharedFmt 0) or Q8_0 (1).
 //
 // Weights: by default expert e's rows sit at base + e * expertStride (a resident stack). With rowPtrs set (an expert cache whose experts
 // are separate allocations), row r reads its gate/up/down rows from rowPtrs[r], rowPtrs[rows + r] and rowPtrs[2 * rows + r]; a 0 entry

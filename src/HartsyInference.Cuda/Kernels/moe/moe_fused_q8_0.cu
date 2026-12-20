@@ -1,5 +1,5 @@
 // Fused MoE decode kernels with Q8_0 routed experts (see moe_fused_body.cuh); the shared expert is Q8_0.
-#include "../lm/mul_mat_vec_q8_0_q8_1.cu"
+#include "../lm/q8_0_q8_1_row.cuh"
 
 #define FUSED_SUFFIX _q8_0
 
