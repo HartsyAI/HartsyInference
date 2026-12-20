@@ -8,7 +8,7 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Commands;
 
-/// <summary>Streams a WAV to the wake listener in real time as an example satellite client.</summary>
+/// <summary>Streams a WAV to the wake listener in real time as an example of satellite framing.</summary>
 public sealed class WakeClientCommand : AsyncCommand<WakeClientCommand.Settings>
 {
     /// <summary>Options for <c>hartsy wake-client</c>.</summary>

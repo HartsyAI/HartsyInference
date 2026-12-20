@@ -3,6 +3,7 @@ using HartsyInference.Audio.Io;
 using HartsyInference.Audio.Models.IndexTts;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Preprocessing;
+using HartsyInference.Audio.Weights;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.PyTorch;
@@ -95,7 +96,7 @@ public sealed class IndexTtsPipeline : IDisposable
             // the .pth path, which carries the keys the recursive flatten would give.
             gptLoader = new AnyFormatCheckpointLoader();
             gptLoader.Load(gptPath, recursiveFlatten: true);
-            Dictionary<string, Tensor> gptWeights = ToF32(gptLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> gptWeights = AudioWeightConversion.ToF32(gptLoader.GetAllTensors(), converted);
 
             speakerEncoder = new IndexTtsSpeakerEncoder(resolved.ConditioningEncoder, resolved.Gpt.Hidden);
             speakerEncoder.LoadWeights(gptWeights, "model.conditioning_encoder", "model.perceiver_encoder");
@@ -105,7 +106,7 @@ public sealed class IndexTtsPipeline : IDisposable
 
             bigVganLoader = new AnyFormatCheckpointLoader();
             bigVganLoader.Load(bigVganPath, recursiveFlatten: true);
-            Dictionary<string, Tensor> bigVganWeights = ToF32(bigVganLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> bigVganWeights = AudioWeightConversion.ToF32(bigVganLoader.GetAllTensors(), converted);
             bigVgan = new IndexTtsBigVganGenerator(resolved.BigVgan);
             bigVgan.LoadWeights(NormalizeVocoderKeys(bigVganWeights), "generator", "generator.speaker_encoder");
 
@@ -139,31 +140,6 @@ public sealed class IndexTtsPipeline : IDisposable
             prefixed.Add("generator." + key, tensor);
         }
         return prefixed;
-    }
-
-    /// <summary>Converts every floating-point tensor in <paramref name="raw"/> to F32, appending any tensor that
-    /// was genuinely newly-allocated (i.e. not already F32) to <paramref name="converted"/> so the caller can
-    /// dispose it later — <see cref="WhisperOps.EnsureF32"/>'s passthrough-when-already-F32 contract means a
-    /// reference check is enough to tell the two cases apart. Non-floating-point tensors (e.g. a GPT-2-style
-    /// checkpoint's integer position-id or boolean causal-mask buffers) pass through untouched: nothing downstream
-    /// reads them as weights, and <see cref="WhisperOps.EnsureF32"/> only knows how to cast floating-point
-    /// source dtypes. Internal (not private) so <see cref="IndexTts2Pipeline"/> shares the exact same
-    /// BF16-checkpoint-loading convenience instead of duplicating it.</summary>
-    internal static Dictionary<string, Tensor> ToF32(IReadOnlyDictionary<string, Tensor> raw, List<Tensor> converted)
-    {
-        Dictionary<string, Tensor> result = new(raw.Count);
-        foreach ((string key, Tensor tensor) in raw)
-        {
-            if (!tensor.DType.IsFloatingPoint)
-            {
-                result[key] = tensor;
-                continue;
-            }
-            Tensor f32 = WhisperOps.EnsureF32(tensor);
-            if (!ReferenceEquals(f32, tensor)) converted.Add(f32);
-            result[key] = f32;
-        }
-        return result;
     }
 
     /// <summary>Default per-segment text budget, matching the reference CLI's own <c>infer()</c> default

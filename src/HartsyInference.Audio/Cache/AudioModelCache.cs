@@ -18,9 +18,8 @@ namespace HartsyInference.Audio.Cache;
 /// <c>model.safetensors</c>, <c>config.json</c>, <c>tokenizer.json</c>, etc.) all land in
 /// the same directory.</para>
 ///
-/// <para>Root resolution, highest priority first: the <c>HARTSYINFERENCE_MODEL_CACHE</c>
-/// environment variable (an explicit override); else <c>{HARTSYINFERENCE_MODELS}/audio</c> when
-/// that's set (aligning with every other model path in the engine); else
+/// <para>Root resolution, highest priority first: <c>paths.modelCacheRoot</c>; else
+/// <c>{paths.modelsRoot}/audio</c> when that setting is set; else
 /// <c>~/.cache/hartsyinference/models</c> (standalone fallback, e.g. running outside the Engine's
 /// placement). Override the HuggingFace mirror with <c>HF_ENDPOINT</c>. Pass a token in
 /// <c>HF_TOKEN</c> for gated repos.</para>
@@ -475,7 +474,7 @@ public static class AudioModelCache
                 throw new IOException(
                     $"Not enough disk space: {needed.Value / 1073741824.0:0.##} GB needed (plus " +
                     $"{DiskHeadroomBytes / 1073741824.0:0.#} GB headroom) but only {free / 1073741824.0:0.##} GB free on '{root}'. " +
-                    "Free up space or move the model cache with HARTSYINFERENCE_MODEL_CACHE.");
+                    "Free up space or set paths.modelCacheRoot to a drive with enough space.");
             }
         }
         catch (Exception ex) when (ex is not IOException)
