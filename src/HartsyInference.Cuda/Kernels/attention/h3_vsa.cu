@@ -26,13 +26,13 @@ extern "C" __global__ void h3_vsa_centroids_f32(
     for (int i = start; i < stop; ++i)
     {
         int row = source_indices[i];
-        long index = ((long)head * sequence + row) * 128 + dim;
+        long long index = ((long long)head * sequence + row) * 128 + dim;
         q_sum += query[index];
         k_sum += key[index];
         v_sum += value[index];
     }
     float inverse = 1.0f / (float)(stop - start);
-    long centroid = ((long)block * 56 + head) * 128 + dim;
+    long long centroid = ((long long)block * 56 + head) * 128 + dim;
     q_centroids[centroid] = q_sum * inverse;
     k_centroids[centroid] = k_sum * inverse;
     v_centroids[centroid] = v_sum * inverse;
@@ -51,7 +51,7 @@ extern "C" __global__ void h3_vsa_key_means_f32(
     float sum = 0.0f;
     for (int block = 0; block < blocks; ++block)
     {
-        sum += k_centroids[((long)block * 56 + head) * 128 + dim];
+        sum += k_centroids[((long long)block * 56 + head) * 128 + dim];
     }
     key_means[head * 128 + dim] = sum / (float)blocks;
 }
@@ -124,7 +124,7 @@ extern "C" __global__ void h3_vsa_routes_f32(
     float* sorted = original + padded_blocks;
     int* order = (int*)(sorted + padded_blocks);
     int* selected = order + padded_blocks;
-    const float* q = q_centroids + ((long)query_block * 56 + head) * 128;
+    const float* q = q_centroids + ((long long)query_block * 56 + head) * 128;
     const float* k_mean = key_means + head * 128;
 
     for (int candidate = (int)threadIdx.x; candidate < padded_blocks; candidate += (int)blockDim.x)
@@ -133,7 +133,7 @@ extern "C" __global__ void h3_vsa_routes_f32(
         // Prefix blocks are exempt sinks and never consume the 10% video-tile budget.
         if (candidate >= prefix_blocks && candidate < blocks)
         {
-            const float* k = k_centroids + ((long)candidate * 56 + head) * 128;
+            const float* k = k_centroids + ((long long)candidate * 56 + head) * 128;
             score = h3_vsa_centroid_score(q, k, k_mean, profile);
         }
         original[candidate] = score;
@@ -218,7 +218,7 @@ extern "C" __global__ void h3_vsa_routes_f32(
     if (threadIdx.x == 0)
     {
         int count = 0;
-        long route_base = (long)route_unit * max_routes;
+        long long route_base = (long long)route_unit * max_routes;
         route_counts[route_unit] = 0;
         for (int candidate = 0; candidate < blocks; ++candidate)
         {
@@ -271,7 +271,7 @@ extern "C" __global__ void h3_vsa_attention_f32(
     int lane = (int)threadIdx.x;
     if (row >= sequence || head >= 56 || lane >= 32) return;
     int query_block = source_block[row];
-    long query_base = ((long)head * sequence + row) * 128;
+    long long query_base = ((long long)head * sequence + row) * 128;
 
     float fine0 = 0.0f, fine1 = 0.0f, fine2 = 0.0f, fine3 = 0.0f;
     float fine_max = -__int_as_float(0x7f800000);
@@ -284,13 +284,13 @@ extern "C" __global__ void h3_vsa_attention_f32(
         for (int route = 0; route < route_iterations; ++route)
         {
             int key_block = route_count < 0 ? route
-                : route_blocks[(long)route_unit * max_routes + route];
+                : route_blocks[(long long)route_unit * max_routes + route];
             int start = block_offsets[key_block];
             int stop = block_offsets[key_block + 1];
             for (int i = start; i < stop; ++i)
             {
                 int key_row = source_indices[i];
-                long key_base = ((long)head * sequence + key_row) * 128;
+                long long key_base = ((long long)head * sequence + key_row) * 128;
                 float dot = query[query_base + lane]
                     * key[key_base + lane]
                     + query[query_base + lane + 32]
@@ -318,10 +318,10 @@ extern "C" __global__ void h3_vsa_attention_f32(
     float coarse_sum = 0.0f;
     if (query_block >= 0)
     {
-        long query_centroid = ((long)query_block * 56 + head) * 128;
+        long long query_centroid = ((long long)query_block * 56 + head) * 128;
         for (int block = 0; block < blocks; ++block)
         {
-            long centroid = ((long)block * 56 + head) * 128;
+            long long centroid = ((long long)block * 56 + head) * 128;
             float dot = q_centroids[query_centroid + lane]
                 * k_centroids[centroid + lane]
                 + q_centroids[query_centroid + lane + 32]
