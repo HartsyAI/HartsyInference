@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Tests.Shared;
@@ -160,9 +159,6 @@ public sealed class Fp8TensorCastTests
         return (byte)(sign | (magnitude > midpoint || (magnitude == midpoint && (hi & 1) == 0) ? hi : hi - 1));
     }
 
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "CastOnGpu")]
-    private static extern void CastOnGpu(CudaBackend cuda, ulong output, ulong input, DType from, DType to, long count);
-
     private static unsafe Tensor Cast(CudaBackend? cuda, Tensor input, DType dtype)
     {
         if (cuda == null) return input.CastTo(dtype);
@@ -173,7 +169,7 @@ public sealed class Fp8TensorCastTests
             source = CudaMemory.AllocatePersistent(GpuTransferHelper.ByteSize(input));
             destination = CudaMemory.AllocatePersistent(GpuTransferHelper.ByteSize(output));
             CudaMemory.CopyHostToDevice(source, input.DataPointer, GpuTransferHelper.ByteSize(input));
-            CastOnGpu(cuda, destination, source, input.DType, dtype, input.ElementCount);
+            cuda.CastOnGpu(destination, source, input.DType, dtype, input.ElementCount);
             cuda.Sync();
             CudaMemory.CopyDeviceToHost(output.DataPointer, destination, GpuTransferHelper.ByteSize(output));
             return output;

@@ -1,3 +1,4 @@
+using HartsyInference.Core.Tensors;
 using System.Runtime.CompilerServices;
 
 namespace HartsyInference.Core.Backends.Latent;
@@ -13,31 +14,11 @@ public static class LatentCodec
     private static readonly float[] E2M1 = { 0f, 0.5f, 1f, 1.5f, 2f, 3f, 4f, 6f };
 
     /// <summary>Decodes an e4m3fn byte (bias 7, no infinities; 0x7F and 0xFF are NaN).</summary>
-    public static float DecodeE4M3(byte code)
-    {
-        int exp = (code >> 3) & 0xF, man = code & 7;
-        float sign = (code & 0x80) != 0 ? -1f : 1f;
-        if (exp == 0xF && man == 7) return float.NaN;
-        if (exp == 0) return sign * man * 0.001953125f;
-        return sign * BitConverter.Int32BitsToSingle(((exp + 120) << 23) | (man << 20));
-    }
+    public static float DecodeE4M3(byte code) =>
+        (code & 0x7F) == 0x7F ? float.NaN : TensorCasts.DecodeE4M3Weight(code);
 
     /// <summary>Round-to-nearest-even e4m3fn encode with the sign kept for zeros; past 464 it is NaN (0x7F), as the cast is.</summary>
-    public static byte EncodeE4M3(float value)
-    {
-        uint bits = BitConverter.SingleToUInt32Bits(value);
-        uint sign = (bits >> 24) & 0x80u;
-        float mag = MathF.Abs(value);
-        uint code;
-        if (mag < 0.015625f) code = (uint)MathF.Round(mag * 512f, MidpointRounding.ToEven);
-        else
-        {
-            uint m = bits & 0x7FFFFFFFu;
-            uint rounded = (m + 0x7FFFFu + ((m >> 20) & 1u)) >> 20;
-            code = rounded - 960u > 0x7Eu ? 0x7Fu : rounded - 960u;
-        }
-        return (byte)(sign | code);
-    }
+    public static byte EncodeE4M3(float value) => TensorCasts.EncodeE4M3(value, saturate: false);
 
     /// <summary>Decodes an e8m0 scale byte to <c>2^(byte-127)</c>; byte 0 is the denormal 2^-127.</summary>
     public static float DecodeUe8m0(byte code) =>

@@ -3011,7 +3011,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
             else
             {
-                if (weight.DType.IsQuantized || weight.DType == DType.F8E4M3 || weight.DType == DType.BF16)
+                if (weight.DType.IsQuantized || weight.DType.IsFp8 || weight.DType == DType.BF16)
                 {
                     System.Threading.Interlocked.Increment(ref _castTransientUncachedPath);
                     if (HartsyInference.Core.Logging.Logs.MinLevel <= HartsyInference.Core.Logging.LogLevel.Debug)
@@ -8002,7 +8002,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Casts <paramref name="count"/> elements in launches of at most <see cref="CastChunkElements"/>, so no kernel count overflows <c>int</c>.
     /// A block-quantized source dequantizes in one launch (pieces would have to be block aligned), so it must fit an <c>int</c>.</summary>
-    private void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, long count)
+    internal void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, long count)
     {
         if (srcDtype == dstDtype) return;
         // A block-quantized source is one launch (its pieces would have to be block aligned): up to what an int counts, as before.
@@ -8076,46 +8076,16 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             return;
         }
 
-        if (srcDtype.IsFp8 && dstDtype == DType.F16)
-            _kernels!.LaunchCastF8E4M3ToF16(output, input, count, _stream.Handle);
-        else if (srcDtype == DType.F16 && dstDtype.IsFp8)
-            _kernels!.LaunchCastF16ToF8E4M3(output, input, count, _stream.Handle);
-        else if (srcDtype.IsFp8 && dstDtype == DType.F32)
-        {
-            // F8 → F16 → F32 (two-step via temp buffer)
-            ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
-            _kernels!.LaunchCastF8E4M3ToF16(temp, input, count, _stream.Handle);
-            _kernels!.LaunchCastF16ToF32(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
-        }
-        else if (srcDtype.IsFp8 && dstDtype == DType.BF16)
+        if (srcDtype.IsFp8 && dstDtype == DType.BF16)
             CastFp8ToBf16(output, input, srcDtype, count);
-        else if (srcDtype == DType.BF16 && dstDtype.IsFp8)
-        {
-            // BF16 → F32 → F16 → F8. BF16 represents values up to 3.4e38; FP8's max is 448.
-            // Going through F32 then F16 catches saturation at the F16 stage (which clips to ±Inf,
-            // then the F16→F8 stage maps Inf to FP8's NaN encoding — so over-range values are
-            // marked rather than wrapping silently).
-            ulong temp32 = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            ulong temp16 = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
-            _kernels!.LaunchCastBf16ToF32(temp32, input, count, _stream.Handle);
-            _kernels!.LaunchCastF32ToF16(temp16, temp32, count, _stream.Handle);
-            _kernels!.LaunchCastF16ToF8E4M3(output, temp16, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp32, _stream.Handle);
-            CudaMemory.FreeAsync(temp16, _stream.Handle);
-        }
+        else if (srcDtype.IsFp8)
+            _kernels!.LaunchCastFromFp8(output, input, srcDtype, dstDtype, count, _stream.Handle);
+        else if (dstDtype.IsFp8)
+            _kernels!.LaunchCastToFp8(output, input, srcDtype, dstDtype, count, _stream.Handle);
         else if (srcDtype == DType.F32 && dstDtype == DType.F16)
             _kernels!.LaunchCastF32ToF16(output, input, count, _stream.Handle);
         else if (srcDtype == DType.F16 && dstDtype == DType.F32)
             _kernels!.LaunchCastF16ToF32(output, input, count, _stream.Handle);
-        else if (srcDtype == DType.F32 && dstDtype.IsFp8)
-        {
-            // F32 → F16 → F8 (two-step via temp buffer)
-            ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
-            _kernels!.LaunchCastF32ToF16(temp, input, count, _stream.Handle);
-            _kernels!.LaunchCastF16ToF8E4M3(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
-        }
         else if (srcDtype == DType.BF16 && dstDtype == DType.F32)
             _kernels!.LaunchCastBf16ToF32(output, input, count, _stream.Handle);
         else if (srcDtype == DType.F32 && dstDtype == DType.BF16)
@@ -8220,7 +8190,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <summary>Casts <paramref name="count"/> fp8 values to BF16 by the route <see cref="PlanFp8Bf16Cast"/> picks.</summary>
-    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before. Only the first cast of a route class formats a line; every
+    /// <remarks>Only the first cast of a route class formats a line; every
     /// cast adds a timestamp pair and a few interlocked counters.</remarks>
     private void CastFp8ToBf16(ulong output, ulong input, DType srcDtype, int count)
     {
@@ -8240,7 +8210,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (route == Fp8Bf16CastRoute.InPlace)
         {
             Interlocked.Increment(ref _fp8Bf16InPlaceCasts);
-            _kernels.LaunchCastF8E4M3ToF16(output, input, count, _stream.Handle);
+            _kernels.LaunchCastFromFp8(output, input, srcDtype, DType.F16, count, _stream.Handle);
             _kernels.LaunchCastF16ToBf16InPlace(output, count, _stream.Handle);
             Interlocked.Add(ref _fp8Bf16InPlaceTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             return;
@@ -8257,7 +8227,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             temp16 = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
             temp32 = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            _kernels.LaunchCastF8E4M3ToF16(temp16, input, count, _stream.Handle);
+            _kernels.LaunchCastFromFp8(temp16, input, srcDtype, DType.F16, count, _stream.Handle);
             _kernels.LaunchCastF16ToF32(temp32, temp16, count, _stream.Handle);
             _kernels.LaunchCastF32ToBf16(output, temp32, count, _stream.Handle);
         }
