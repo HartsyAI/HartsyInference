@@ -20,8 +20,7 @@ namespace HartsyInference.Engine.Audio;
 /// attending to the first model's per-layer KV cache; an Oobleck VAE decodes those to audio.
 ///
 /// <para>Despite the name this shares no architecture with <see cref="YueMusicModel">YuE v1</see> — different
-/// stack, different tokenizer, different codec, different sample rate. See
-/// <c>docs/Research/YUE2_ARCHITECTURE.md</c>.</para>
+/// stack, different tokenizer, different codec, different sample rate.</para>
 ///
 /// <para>The whole model is one file: the Comfy-Org repack carries the AR stack, the acoustic stack, the VAE and
 /// even the tokenizer, so there is no subfolder fetching and no side assets. Weights are CC BY-NC 4.0.</para></summary>

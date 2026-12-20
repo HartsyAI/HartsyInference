@@ -6,7 +6,7 @@ namespace HartsyInference.Audio.Models.Csm;
 /// A Llama-3.2-1B <b>backbone</b> consumes interleaved text+audio frames and predicts the semantic
 /// codebook (0) of the next 80 ms Mimi frame; a small Llama-100M <b>decoder</b> autoregressively predicts
 /// the remaining 7 acoustic codebooks of that frame. The 8 codebooks decode to 24 kHz PCM via the Mimi
-/// codec. See <c>docs/Research/SESAME_CSM_ARCHITECTURE.md</c>.
+/// codec.
 ///
 /// <para><b>Reuse:</b> both transformers are headless Llama-3.2 bodies — reuse <see cref="Qwen2Model"/>
 /// with <see cref="Qwen2Config.AttentionBias"/> = false (Llama has no Q/K/V bias). The embedding tables +

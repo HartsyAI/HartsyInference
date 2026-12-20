@@ -6,11 +6,9 @@ namespace HartsyInference.Audio.Models.CosyVoice;
 /// <summary>Top-level configuration for the CosyVoice 2 (`FunAudioLLM/CosyVoice2-0.5B`) text-to-speech pipeline.</summary>
 /// <remarks>CosyVoice 2 is a four-stage system: Qwen2.5-0.5B text→speech-token LM → FSQ speech tokens →
 /// chunk-aware conditional flow matching (speech-token→mel) → HiFTNet vocoder (mel→24 kHz waveform),
-/// with a CAM++ 192-dim speaker embedding injected only at the flow-matching stage. See
-/// <c>docs/Research/COSYVOICE_ARCHITECTURE.md</c>.
+/// with a CAM++ 192-dim speaker embedding injected only at the flow-matching stage.
 ///
-/// <para><b>LM structure (matches the real <c>llm.pt</c>, not the research doc's simplified
-/// "single extended-vocab softmax"):</b> the Qwen2.5 backbone keeps its stock text embedding; speech
+/// <para><b>LM structure:</b> the Qwen2.5 backbone keeps its stock text embedding; speech
 /// tokens use a <i>separate</i> <c>speech_embedding</c> on the input side and a separate
 /// <c>llm_decoder</c> Linear on the output side (the Qwen <c>lm_head</c> is unused for speech). Two
 /// extra control embeddings (<c>llm_embedding</c>: sos/eos + task) bracket the text/speech boundary.</para></remarks>

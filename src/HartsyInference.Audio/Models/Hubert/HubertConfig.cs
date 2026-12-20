@@ -3,7 +3,7 @@ namespace HartsyInference.Audio.Models.Hubert;
 /// <summary>Configuration for a HuBERT / Wav2Vec2-base content encoder (e.g. <c>chinese-hubert-base</c>). A
 /// 7-layer strided conv feature extractor (320× downsample → 50 Hz) feeds a 12-layer post-LayerNorm
 /// transformer; GPT-SoVITS and RVC tap the final <c>last_hidden_state</c> as the content features. 16 kHz
-/// mono input. See <c>docs/Research/GPT_SOVITS_ARCHITECTURE.md</c>.</summary>
+/// mono input.</summary>
 public sealed record HubertConfig
 {
     public int ConvDim { get; init; } = 512;

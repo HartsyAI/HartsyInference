@@ -8,10 +8,7 @@ namespace HartsyInference.Audio.Models.Demucs;
 /// bottleneck the freq dimension collapses to 1, the time branch is injected into the freq branch, both token
 /// streams are up-projected to <c>bottom_channels</c>, mixed by the <see cref="DemucsCrossTransformer"/>,
 /// down-projected, and decoded with U-Net skips. The spec output → complex spectrogram → inverse STFT is summed
-/// with the time-branch waveform to yield 4 stereo stems <c>[1, 4, 2, L]</c>. Channels-first, batch=1.
-/// Synthetic-forward / structural build — numeric parity vs the Python reference is validation-pending (the
-/// freq-collapse/merge and STFT padding are the bit-exact-risky parts). See
-/// <c>docs/Research/HTDEMUCS_ARCHITECTURE.md</c>.</summary>
+/// with the time-branch waveform to yield 4 stereo stems <c>[1, 4, 2, L]</c>. Channels-first, batch=1.</summary>
 public sealed unsafe class HtDemucs : IDisposable
 {
     private readonly DemucsCastOwner _casts = new();

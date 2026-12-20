@@ -246,8 +246,7 @@ public sealed class WakeModelSet : IDisposable
     }
 
     /// <summary>The fifteen weights SileroVad needs, in the order their shapes appear in the ONNX's 16 kHz branch.</summary>
-    /// <remarks>Shapes are from docs/Research/WAKE_WORD_DETECTION.md and double as the check that this really is
-    /// Silero v6 rather than something else with the same file name.</remarks>
+    /// <remarks>Shapes distinguish Silero v6 from other models with the same file name.</remarks>
     private static readonly (string Name, int[] Shape)[] SileroLayout =
     [
         ("stft_conv.weight", [258, 1, 256]),

@@ -6,8 +6,7 @@ namespace HartsyInference.Audio.Models.SparkTts;
 /// <summary>Configuration for Spark-TTS-0.5B (`SparkAudio/Spark-TTS-0.5B`). Spark-TTS is an LLM-based
 /// zero-shot voice-cloning TTS: a fine-tuned Qwen2.5-0.5B causal LM (vocab extended 151,936 → 166,000
 /// with BiCodec audio tokens + control tokens) autoregressively emits 32 global tokens then a stream of
-/// 50 Hz semantic tokens, which BiCodec decodes to a 16 kHz waveform. See
-/// <c>docs/Research/SPARK_TTS_ARCHITECTURE.md</c>.
+/// 50 Hz semantic tokens, which BiCodec decodes to a 16 kHz waveform.
 ///
 /// <para><b>Reuse:</b> the LM is a plain Qwen2.5-0.5B (single extended-vocab softmax through the standard
 /// tied <c>lm_head</c>) — reuses <see cref="Qwen2Model"/> directly, unlike CosyVoice which has separate

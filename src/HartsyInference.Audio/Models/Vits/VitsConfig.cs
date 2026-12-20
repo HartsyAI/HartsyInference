@@ -1,7 +1,7 @@
 namespace HartsyInference.Audio.Models.Vits;
 
 /// <summary>Configuration for a VITS <c>SynthesizerTrn</c> — the shared end-to-end TTS core behind Piper, MeloTTS, GPT-SoVITS's SoVITS half, and OpenVoice.</summary>
-/// <remarks>Inference path: phonemes → TextEncoder (relative-pos MHA) → (m_p, logs_p) → duration predictor → monotonic length regulation → prior sample → normalizing flow (reverse) → HiFi-GAN decoder → waveform. See <c>docs/Research/VITS_ARCHITECTURE.md</c>.
+/// <remarks>Inference path: phonemes → TextEncoder (relative-pos MHA) → (m_p, logs_p) → duration predictor → monotonic length regulation → prior sample → normalizing flow (reverse) → HiFi-GAN decoder → waveform.
 ///
 /// <para><b>Reuse:</b> all convs/transposed-convs/LayerNorm via <see cref="HartsyInference.Core.Backends.IBackend"/>,
 /// attention via <c>ScaledDotProductAttention</c> (+ rel-pos bias), weight-norm via <c>WeightNormFusion</c>,

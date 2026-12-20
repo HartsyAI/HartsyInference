@@ -2,8 +2,7 @@ namespace HartsyInference.Audio.Models.Demucs;
 
 /// <summary>Configuration for HTDemucs (Hybrid Transformer Demucs v4) music source separation — a dual-branch
 /// U-Net (time 1D + spectrogram 2D, complex-as-channels) joined by a cross-domain transformer at the
-/// bottleneck, decoding to 4 stereo stems (drums, bass, other, vocals). See
-/// <c>docs/Research/HTDEMUCS_ARCHITECTURE.md</c>. Stereo 44.1 kHz in.</summary>
+/// bottleneck, decoding to 4 stereo stems (drums, bass, other, vocals). Stereo 44.1 kHz in.</summary>
 public sealed record HtDemucsConfig
 {
     public int AudioChannels { get; init; } = 2;

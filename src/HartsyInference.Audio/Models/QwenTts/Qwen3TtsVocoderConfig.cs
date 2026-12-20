@@ -3,7 +3,7 @@ namespace HartsyInference.Audio.Models.QwenTts;
 /// <summary>Configuration for the Qwen3-TTS custom codec DECODER (net-new Snake/ConvNeXt causal-conv vocoder).
 /// Split-RVQ dequant (1 semantic + 15 acoustic) → pre_conv → 8-layer causal sliding-window transformer →
 /// [2,2] ConvNeXt upsample → DAC-style decoder over upsample_rates [8,5,4,3]. Total upsample
-/// 8·5·4·3·2·2 = 1920 → 12.5 Hz frames to 24 kHz. See <c>docs/Research/QWEN3_TTS_ARCHITECTURE.md</c>.</summary>
+/// 8·5·4·3·2·2 = 1920 → 12.5 Hz frames to 24 kHz.</summary>
 public sealed record Qwen3TtsVocoderConfig
 {
     // ── Split-RVQ ───────────────────────────────────────────────────────

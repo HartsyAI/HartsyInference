@@ -3,7 +3,7 @@ using HartsyInference.Audio.Models.LanguageModels.Qwen2;
 
 namespace HartsyInference.Audio.Models.Music;
 
-/// <summary>Configuration for YuE (乐), HKUST/M-A-P's open full-song music model: a two-stage LLaMA-2 autoregressive pipeline producing vocal + accompaniment tracks via codec tokens. See <c>docs/Research/YUE_ARCHITECTURE.md</c>.</summary>
+/// <summary>Configuration for YuE (乐), HKUST/M-A-P's open full-song music model: a two-stage LLaMA-2 autoregressive pipeline producing vocal + accompaniment tracks via codec tokens.</summary>
 /// <remarks>Stage-1 (7B) emits interleaved codebook-0 tokens for the <b>vocal</b> and
 /// <b>accompaniment</b> tracks at 50 Hz (track-decoupled next-token prediction); Stage-2 (~1.5B)
 /// upsamples codebook-0 to the full 8 residual codebooks; X-Codec decodes to 16 kHz.
