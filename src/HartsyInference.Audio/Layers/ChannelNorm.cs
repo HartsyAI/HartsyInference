@@ -6,7 +6,7 @@ namespace HartsyInference.Audio.Layers;
 internal static unsafe class ChannelNorm
 {
     /// <summary>Normalizes each frame and optionally applies exact GELU after the affine transform.</summary>
-    public static void ApplyInPlace(Tensor x, Tensor gamma, Tensor beta, int channels, int frames, bool geluAfter)
+    public static void ApplyInPlace(Tensor x, Tensor gamma, Tensor beta, int channels, int frames, bool geluAfter, double epsilon = 1e-5)
     {
         System.Diagnostics.Debug.Assert(channels > 0 && frames > 0 && x.ElementCount == (long)channels * frames
             && gamma.ElementCount >= channels && beta.ElementCount >= channels);
@@ -20,7 +20,7 @@ internal static unsafe class ChannelNorm
             double variance = 0;
             for (int c = 0; c < channels; c++) { double d = xp[(long)c * frames + j] - mean; variance += d * d; }
             variance /= channels;
-            float inv = (float)(1.0 / Math.Sqrt(variance + 1e-5));
+            float inv = (float)(1.0 / Math.Sqrt(variance + epsilon));
             for (int c = 0; c < channels; c++)
             {
                 float value = ((xp[(long)c * frames + j] - (float)mean) * inv) * g[c] + be[c];
