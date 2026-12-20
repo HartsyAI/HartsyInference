@@ -2,7 +2,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Layers;
 
-/// <summary>Residual addition and channel-wise normalization for channels-first audio tensors.</summary>
+/// <summary>Residual addition and channel-wise normalization for <c>[1, channels, frames]</c> tensors.</summary>
 internal static unsafe class ResidualChannelNorm
 {
     /// <summary>Returns a new normalized tensor; the input tensors remain borrowed.</summary>
