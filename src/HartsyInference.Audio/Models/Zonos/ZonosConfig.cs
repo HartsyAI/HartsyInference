@@ -5,7 +5,7 @@ namespace HartsyInference.Audio.Models.Zonos;
 /// <summary>Configuration for Zyphra's Zonos-v0.1 (transformer variant). A Llama-style GQA decoder
 /// (but <b>LayerNorm</b>, not RMSNorm) generates a 9-codebook DAC 44.1 kHz grid (delay pattern) conditioned
 /// on a prefix of espeak phonemes + speaker + fine-grained controls (emotion / fmax / pitch / rate /
-/// language). See <c>docs/Research/ZONOS_ARCHITECTURE.md</c>.
+/// language).
 ///
 /// <para><b>Reuse:</b> the attention (GQA, interleaved RoPE, no bias) and the fused-gate-up SwiGLU MLP reuse
 /// <c>DiaAttention</c> / <c>DiaMlp</c>; DAC decode is the built <see cref="DacConfig.Dac44kHz"/>; delay is the

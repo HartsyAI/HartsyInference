@@ -4,8 +4,7 @@ namespace HartsyInference.Audio.Models.MeloTts;
 
 /// <summary>Configuration for MeloTTS (MyShell). A VITS model whose text encoder additionally consumes tone
 /// + language ids and two BERT feature streams, with multispeaker conditioning. The flow / duration / HiFi-GAN
-/// stages are the shared <see cref="VitsConfig">VITS</see> core. See <c>docs/Research/VITS_ARCHITECTURE.md</c>
-/// (MeloTTS deltas).</summary>
+/// stages are the shared <see cref="VitsConfig">VITS</see> core.</summary>
 public sealed record MeloTtsConfig
 {
     /// <summary>The shared VITS core config (hidden 192, gin 256 multispeaker, 44.1 kHz HiFi-GAN-V1 with the extra

@@ -6,7 +6,7 @@ namespace HartsyInference.Audio.Models.Kyutai;
 /// <summary>Configuration for Kyutai's delayed-streams speech-to-text models (`kyutai/stt-1b-en_fr`,
 /// `kyutai/stt-2.6b-en`). A "Helium" Llama-family transformer reads <see cref="MimiConfig">Mimi</see> audio
 /// codes (32 codebooks @ 12.5 Hz) and emits one text token per frame, with the audio↔text offset realized as
-/// silence padding around the waveform. See <c>docs/Research/KYUTAI_DSM_ARCHITECTURE.md</c>.
+/// silence padding around the waveform.
 ///
 /// <para><b>Reuse:</b> the backbone is a plain Helium decoder → <see cref="Qwen2Model"/> with
 /// <see cref="Qwen2Config.AttentionBias"/> off (driven headless via <c>ForwardEmbeds</c> because the

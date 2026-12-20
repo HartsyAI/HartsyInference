@@ -8,8 +8,7 @@ namespace HartsyInference.Audio.Models.StyleTts2;
 /// reused from the Kokoro modules. What StyleTTS 2 adds (and Kokoro removed) is the runtime style path:
 /// two <see cref="StyleEncoder"/>s (acoustic + prosodic, 128-d each) that extract a 256-d style vector
 /// from a reference mel, and a <see cref="StyleDiffusionSampler"/> (Karras KDiffusion + ADPM2) that
-/// denoises a 256-d Gaussian latent into a style vector conditioned on PLBERT text features.
-/// See <c>docs/Research/STYLETTS2_ARCHITECTURE.md</c>.</summary>
+/// denoises a 256-d Gaussian latent into a style vector conditioned on PLBERT text features.</summary>
 public sealed record StyleTts2Config
 {
     /// <summary>The shared Kokoro/StyleTTS2 backbone config (hidden 512, 3 layers, style_dim 128,

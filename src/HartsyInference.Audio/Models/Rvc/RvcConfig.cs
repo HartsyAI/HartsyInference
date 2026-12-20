@@ -5,7 +5,7 @@ namespace HartsyInference.Audio.Models.Rvc;
 /// <summary>Configuration for RVC v2 (`SynthesizerTrnMs768NSFsid`) voice conversion. HuBERT/ContentVec content
 /// (768-d) + F0 drive a VITS-derived synthesizer: a content+pitch encoder → prior, the reused
 /// <see cref="VitsFlow"/>, and an NSF-HiFi-GAN decoder (the reused <see cref="VitsHiFiGan"/> with NSF source
-/// injection). See <c>docs/Research/RVC_ARCHITECTURE.md</c>.</summary>
+/// injection).</summary>
 public sealed record RvcConfig
 {
     /// <summary>The VITS core (inter/hidden 192, gin 256, 4 flows, NSF HiFi-GAN [10,10,2,2] @ 40 kHz).</summary>

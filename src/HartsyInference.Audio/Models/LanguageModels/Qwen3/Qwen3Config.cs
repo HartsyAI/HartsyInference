@@ -1,6 +1,6 @@
 namespace HartsyInference.Audio.Models.LanguageModels.Qwen3;
 
-/// <summary>Configuration for a Qwen3 decoder; vs Qwen2 it adds <b>per-head q_norm/k_norm</b> (RMSNorm over head_dim, applied post-projection before RoPE), <b>decouples head_dim from hidden_size</b> (q/k/v projections are sized <c>n_heads·head_dim</c>, not hidden), and drops QKV bias — otherwise Llama-family (RMSNorm, SwiGLU, GQA, RoPE). See <c>docs/Research/QWEN3_TTS_ARCHITECTURE.md</c>.</summary>
+/// <summary>Configuration for a Qwen3 decoder; vs Qwen2 it adds <b>per-head q_norm/k_norm</b> (RMSNorm over head_dim, applied post-projection before RoPE), <b>decouples head_dim from hidden_size</b> (q/k/v projections are sized <c>n_heads·head_dim</c>, not hidden), and drops QKV bias — otherwise Llama-family (RMSNorm, SwiGLU, GQA, RoPE).</summary>
 public sealed record Qwen3Config
 {
     public required int HiddenSize { get; init; }

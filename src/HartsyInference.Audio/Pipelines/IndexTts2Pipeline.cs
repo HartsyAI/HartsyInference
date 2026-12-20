@@ -7,6 +7,7 @@ using HartsyInference.Audio.Models.IndexTts2;
 using HartsyInference.Audio.Models.LengthRegulation;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Preprocessing;
+using HartsyInference.Audio.Weights;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
@@ -154,7 +155,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             AnyFormatCheckpointLoader gptLoader = new();
             gptLoader.Load(gptPath, recursiveFlatten: true);
             loaders.Add(gptLoader);
-            Dictionary<string, Tensor> gptWeights = IndexTtsPipeline.ToF32(gptLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> gptWeights = AudioWeightConversion.ToF32(gptLoader.GetAllTensors(), converted);
 
             gpt = new IndexTts2T2sDecoder(resolved.Gpt, resolved.NumberTextTokens, resolved.MaxMelTokens);
             gpt.LoadWeights(gptWeights);
@@ -167,7 +168,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             SafeTensorsLoader w2vLoader = new();
             w2vLoader.Load(w2vBertSafetensorsPath);
             loaders.Add(w2vLoader);
-            Dictionary<string, Tensor> w2vWeights = IndexTtsPipeline.ToF32(w2vLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> w2vWeights = AudioWeightConversion.ToF32(w2vLoader.GetAllTensors(), converted);
 
             AnyFormatCheckpointLoader statsLoader = new();
             statsLoader.Load(w2vStatsPath, recursiveFlatten: true);
@@ -180,7 +181,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             AnyFormatCheckpointLoader campplusLoader = new();
             campplusLoader.Load(campplusPath, recursiveFlatten: true);
             loaders.Add(campplusLoader);
-            Dictionary<string, Tensor> campplusWeights = IndexTtsPipeline.ToF32(campplusLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> campplusWeights = AudioWeightConversion.ToF32(campplusLoader.GetAllTensors(), converted);
             camplus = new CamPlusSpeakerEncoder(onnxSegmentPooling: false);
             camplus.LoadWeights(campplusWeights);
 
@@ -192,7 +193,7 @@ public sealed class IndexTts2Pipeline : IDisposable
                 SafeTensorsLoader codecLoader = new();
                 codecLoader.Load(codecPath);
                 loaders.Add(codecLoader);
-                Dictionary<string, Tensor> codecWeights = IndexTtsPipeline.ToF32(codecLoader.GetAllTensors(), converted);
+                Dictionary<string, Tensor> codecWeights = AudioWeightConversion.ToF32(codecLoader.GetAllTensors(), converted);
                 semanticCodec.LoadWeights(codecWeights, prefix: "", loadDecoder: false);
             }
             else
@@ -200,7 +201,7 @@ public sealed class IndexTts2Pipeline : IDisposable
                 AnyFormatCheckpointLoader codecLoader = new();
                 codecLoader.Load(codecPath, recursiveFlatten: true);
                 loaders.Add(codecLoader);
-                Dictionary<string, Tensor> codecWeights = IndexTtsPipeline.ToF32(codecLoader.GetAllTensors(), converted);
+                Dictionary<string, Tensor> codecWeights = AudioWeightConversion.ToF32(codecLoader.GetAllTensors(), converted);
                 semanticCodec.LoadWeights(codecWeights, prefix: "model", loadDecoder: true);
             }
 
@@ -209,7 +210,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             AnyFormatCheckpointLoader s2melLoader = new();
             s2melLoader.Load(s2melPath, recursiveFlatten: true);
             loaders.Add(s2melLoader);
-            Dictionary<string, Tensor> s2melWeights = IndexTtsPipeline.ToF32(s2melLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> s2melWeights = AudioWeightConversion.ToF32(s2melLoader.GetAllTensors(), converted);
             lengthRegulator.LoadWeights(s2melWeights, "net.length_regulator");
             if (resolved.Version == IndexTts2Version.V2_0) gpt.LoadGptLayer(s2melWeights, "net.gpt_layer");
             dit = new IndexTts2Dit(resolved.S2MelDit);
@@ -218,7 +219,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             AnyFormatCheckpointLoader bigVganLoader = new();
             bigVganLoader.Load(bigVganPath, recursiveFlatten: true);
             loaders.Add(bigVganLoader);
-            Dictionary<string, Tensor> bigVganWeights = IndexTtsPipeline.ToF32(bigVganLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> bigVganWeights = AudioWeightConversion.ToF32(bigVganLoader.GetAllTensors(), converted);
             bigVgan = new IndexTts2BigVganGenerator(resolved.BigVgan);
             bigVgan.LoadWeights(bigVganWeights, "generator");
 
@@ -530,7 +531,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             {
                 qwenLoader = new SafeTensorsLoader();
                 qwenLoader.Load(Path.Combine(_qwenEmoDir, "model.safetensors"));
-                Dictionary<string, Tensor> qwenWeights = IndexTtsPipeline.ToF32(qwenLoader.GetAllTensors(), converted);
+                Dictionary<string, Tensor> qwenWeights = AudioWeightConversion.ToF32(qwenLoader.GetAllTensors(), converted);
 
                 transformer = new GenericTransformer(qwenCfg);
                 transformer.LoadWeights(qwenWeights, "model");

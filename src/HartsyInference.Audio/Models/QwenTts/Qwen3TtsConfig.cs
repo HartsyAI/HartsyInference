@@ -6,7 +6,7 @@ namespace HartsyInference.Audio.Models.QwenTts;
 /// <summary>Top-level configuration for Qwen3-TTS (12 Hz). Bundles the talker backbone (<see cref="Qwen3Config"/>
 /// + dual embedding sizes + codec head), the MTP code-predictor (5-layer depth transformer + 15 codebooks), the
 /// Mimi codec used for reference-audio encoding (clone mode), the custom codec decoder, the codec control ids,
-/// and the 9 built-in custom-voice speaker ids. See <c>docs/Research/QWEN3_TTS_ARCHITECTURE.md</c>.</summary>
+/// and the 9 built-in custom-voice speaker ids.</summary>
 public sealed record Qwen3TtsConfig
 {
     // ── Talker ──────────────────────────────────────────────────────────

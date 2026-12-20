@@ -1,6 +1,6 @@
 namespace HartsyInference.Audio.Models.Music;
 
-/// <summary>Configuration for MusicGen / AudioGen (Meta AudioCraft), an autoregressive Transformer that generates EnCodec tokens conditioned on T5-base text via cross-attention. See <c>docs/Research/MUSICGEN_ARCHITECTURE.md</c>.</summary>
+/// <summary>Configuration for MusicGen / AudioGen (Meta AudioCraft), an autoregressive Transformer that generates EnCodec tokens conditioned on T5-base text via cross-attention.</summary>
 /// <remarks>K residual codebooks are
 /// predicted per step via the <b>delay pattern</b> (each codebook offset by k timesteps). The shared
 /// recipe: frozen T5-base encoder + single-stage causal decoder with cross-attn + frozen EnCodec; music

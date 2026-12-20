@@ -4,8 +4,7 @@ namespace HartsyInference.Audio.Models.GptSoVits;
 
 /// <summary>Configuration for GPT-SoVITS stage 1 — the T2S (text→semantic) AR GPT (`Text2SemanticDecoder`).
 /// A custom <b>post-LayerNorm</b> transformer (NOT Llama: no RoPE/RMSNorm/SwiGLU) with sinusoidal positions,
-/// ReLU MLP, biased fused-QKV attention; predicts single-codebook semantic tokens. See
-/// <c>docs/Research/GPT_SOVITS_ARCHITECTURE.md</c>.</summary>
+/// ReLU MLP, biased fused-QKV attention; predicts single-codebook semantic tokens.</summary>
 public sealed record Text2SemanticConfig
 {
     public int Hidden { get; init; } = 512;

@@ -6,8 +6,7 @@ namespace HartsyInference.Audio.Models.Music;
 /// no architecture with <see cref="YueConfig">YuE v1</see>: instead of two LLaMA stages over xcodec RVQ tokens, an
 /// autoregressive Qwen3 LM plans an ABC score and emits semantic codec tokens, and a second, separately-weighted
 /// Qwen3-geometry transformer flow-matches continuous 64-channel audio latents while attending to the AR model's
-/// per-layer KV cache. An Oobleck VAE decodes those latents to 48 kHz stereo. See
-/// <c>docs/Research/YUE2_ARCHITECTURE.md</c>.</summary>
+/// per-layer KV cache. An Oobleck VAE decodes those latents to 48 kHz stereo.</summary>
 /// <remarks><para>Both stacks share one geometry — hidden 2048 / 28L / 16 heads / 8 KV / head_dim 128 / SwiGLU 6144
 /// / RoPE θ=1e6 — which is exactly <see cref="Qwen3Config.Talker1_7B"/> widened to the 184,704-entry YuE2 vocab.
 /// That identity is load-bearing: the AR cache is handed to the matching NAR layer as an attention prefix, so the

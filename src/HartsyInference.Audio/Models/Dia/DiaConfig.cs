@@ -5,7 +5,7 @@ namespace HartsyInference.Audio.Models.Dia;
 /// <summary>Configuration for Dia-1.6B (Nari Labs) — a T5/Whisper-style encoder-decoder TTS that turns
 /// byte-level text into a 9-codebook DAC code grid (delay pattern) decoded to 44.1 kHz audio. The decoder
 /// cross-attends to the encoder, predicts all 9 codebooks per step (summed input embeddings + one fused
-/// head), and generates with classifier-free guidance. See <c>docs/Research/DIA_TTS_ARCHITECTURE.md</c>.
+/// head), and generates with classifier-free guidance.
 ///
 /// <para><b>Reuse:</b> DAC decode is the built <see cref="DacConfig.Dac44kHz"/>; delay staging is the shared
 /// <c>MusicGenDelay</c> (BOS/PAD overload); sampling is <c>NucleusSampler</c>. Net-new: the non-causal

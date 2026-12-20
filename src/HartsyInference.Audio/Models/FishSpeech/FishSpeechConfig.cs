@@ -4,7 +4,7 @@ namespace HartsyInference.Audio.Models.FishSpeech;
 
 /// <summary>Configuration for Fish-Speech 1.5 (DualAR text2semantic). A Llama-style "slow" backbone predicts
 /// the semantic-token stream while a small "fast"/depth transformer predicts the per-frame audio codebooks
-/// (firefly-gan-vq, 8 codebooks). See <c>docs/Research/FISH_SPEECH_ARCHITECTURE.md</c>.
+/// (firefly-gan-vq, 8 codebooks).
 ///
 /// <para><b>Reuse:</b> both transformers are headless Llama → <see cref="Qwen2Model"/>; codebook sampling
 /// reuses <c>NucleusSampler</c>; the firefly decoder reuses <c>VitsHiFiGan</c> (SiLU) + <c>Fsq</c>.</para></summary>

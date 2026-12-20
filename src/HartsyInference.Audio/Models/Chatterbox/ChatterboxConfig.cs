@@ -6,7 +6,7 @@ namespace HartsyInference.Audio.Models.Chatterbox;
 /// <summary>Configuration for Resemble AI's Chatterbox TTS. A "T3" Llama-style AR LM turns text tokens into
 /// S3 speech tokens (25 Hz, FSQ vocab 6561); the S3Gen stage (a CosyVoice2-derived flow-matching model +
 /// HiFTNet vocoder) turns those into 24 kHz audio. Conditioning: a 256-d LSTM voice-encoder embedding + an
-/// exaggeration scalar. See <c>docs/Research/CHATTERBOX_ARCHITECTURE.md</c>.
+/// exaggeration scalar.
 ///
 /// <para><b>Reuse:</b> S3Gen reuses the existing CosyVoice <c>CosyVoiceFlow</c> + <c>ConditionalCfm</c> +
 /// <c>HiFTNetVocoder</c> + <c>S3Tokenizer</c> + <c>CamPlusSpeakerEncoder</c>. Net-new is the T3 LM (a
