@@ -39,8 +39,7 @@ internal static class VideoProfileManifest
                 provenanceUrl: "https://huggingface.co/Comfy-Org/MiniMax-H3"),
             // Verified here by generation, which is what this manifest asks of a community hash: 141f 512x288 seed 1
             // at 30 steps renders the same scene as the fp8 build it is a requant of. The Q2_K sibling from the same
-            // repack does NOT and is deliberately absent — an unrecognized hash plans as UnknownBaseProfile, which is
-            // the right answer for a build nobody has run.
+            // repack does not, and is rejected below.
             Main("dd948e08ad0ba3c71bd42f368e283dd82e790f5122a63b276e22a3e0283d0c10",
                 "minimax-h3-fl2va-base-q4-k-gguf", "MiniMax-H3 FL2VA pruned Q4_K GGUF", VideoTaskFamily.Fl2Va,
                 provenanceUrl: "https://huggingface.co/unsloth/MiniMax-H3-GGUF"),
@@ -70,6 +69,13 @@ internal static class VideoProfileManifest
             Rejected("5ca6696fe1cd9a8f254594ac67ee541f151b2377735dea3557364bd868270463",
                 "minimax-h3-ref2va-pulpcut-input-major", "PulpCut Ref2VA input-major ConvRot",
                 "This input-major ConvRot layout is incompatible with Hartsy's output-major int8 linear contract."),
+            // TODO: Verify the original lattice-run file hash against 696866a3; see PR #1880.
+            Rejected("696866a3c98ea0bb7e96b8a273aafb7c588ca8e6fb669303956eb270cedb68aa",
+                "minimax-h3-fl2va-base-q2-k-gguf", "MiniMax-H3 FL2VA pruned Q2_K GGUF",
+                "A Q2_K build of this repack rendered a dark lattice where its Q4_K build rendered the scene. "
+                + "The original run file's hash has not been verified against this build. Sampled weights decode "
+                + "bit for bit on CPU against the GGUF reference; use the Q4_K build instead.",
+                VideoRejectionCodes.UnusableBuild),
 
             Adapter("5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",
                 "minimax-h3-lightx-ref4", "LightX Ref2V Turbo 4-step", VideoTaskFamily.Ref2Va, 4, 12f, 3f,
@@ -160,7 +166,8 @@ internal static class VideoProfileManifest
             ProvenanceUrl = provenanceUrl,
         };
 
-    private static VideoKnownArtifact Rejected(string hash, string id, string name, string reason) =>
+    private static VideoKnownArtifact Rejected(string hash, string id, string name, string reason,
+        string code = VideoRejectionCodes.IncompatibleLayout) =>
         new VideoKnownArtifact
         {
             Sha256 = hash,
@@ -170,6 +177,7 @@ internal static class VideoProfileManifest
             Task = VideoTaskFamily.Unknown,
             Acceleration = VideoAccelerationKind.None,
             RejectionReason = reason,
+            RejectionCode = code,
         };
 
     private static VideoKnownArtifact Component(string hash, string id, string name, VideoProfileArtifactRole role,
