@@ -30,6 +30,36 @@ public sealed class WakeModelSet : IDisposable
     /// <summary>The wake assets directory this set was loaded from.</summary>
     public string ModelRoot { get; }
 
+    /// <summary>Checks both models needed to start detection, without opening a device.</summary>
+    public static bool HasBackbone(string root) => File.Exists(Path.Combine(root, "backbone", "melspectrogram.onnx"))
+        && File.Exists(Path.Combine(root, "backbone", "embedding_model.onnx"));
+
+    /// <summary>Checks the same alternatives used when the speech detector loads.</summary>
+    public static bool HasVad(string root) => File.Exists(VadPath(root));
+
+    /// <summary>Checks the float weights and, for an int8 front end, its additional tables.</summary>
+    public static bool HasDenoiser(string root, RnnoisePrecision precision) =>
+        File.Exists(RnnoiseInstaller.WeightsPath(root))
+        && (precision != RnnoisePrecision.Int8 || File.Exists(RnnoiseInstaller.Int8TablesPath(root)));
+
+    /// <summary>Lists available word heads even while the listener is stopped.</summary>
+    public static string[] InstalledHeads(string root)
+    {
+        string dir = Path.Combine(root, "heads");
+        if (!Directory.Exists(dir)) return [];
+        return [.. HeadFiles(dir).Select(path => Path.GetFileNameWithoutExtension(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)];
+    }
+
+    private static IEnumerable<string> HeadFiles(string dir) =>
+        Directory.EnumerateFiles(dir, "*.onnx").Concat(Directory.EnumerateFiles(dir, "*.safetensors"));
+
+    private static string VadPath(string root)
+    {
+        string path = Path.Combine(root, "vad", "silero_vad_16k.safetensors");
+        return File.Exists(path) ? path : Path.Combine(root, "vad", "silero_vad.onnx");
+    }
+
     public WakeModelSet(string modelRoot) => ModelRoot = modelRoot;
 
     /// <summary>Words currently loaded.</summary>
@@ -44,7 +74,7 @@ public sealed class WakeModelSet : IDisposable
         string backbone = Path.Combine(ModelRoot, "backbone");
         string melPath = Path.Combine(backbone, "melspectrogram.onnx");
         string embeddingPath = Path.Combine(backbone, "embedding_model.onnx");
-        if (!File.Exists(melPath) || !File.Exists(embeddingPath))
+        if (!HasBackbone(ModelRoot))
             throw new HartsyInferenceException($"Wake backbone not found under '{backbone}'. Expected melspectrogram.onnx and embedding_model.onnx.");
 
         using (OnnxWeightLoader loader = new())
@@ -70,7 +100,7 @@ public sealed class WakeModelSet : IDisposable
         // exist. Treating the config file as an allowlist meant that setting one word's threshold silently
         // stopped every unconfigured word from loading at all.
         HashSet<string> loaded = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string file in Directory.EnumerateFiles(headDir, "*.onnx").Concat(Directory.EnumerateFiles(headDir, "*.safetensors")))
+        foreach (string file in HeadFiles(headDir))
         {
             string name = Path.GetFileNameWithoutExtension(file);
             if (TryLoadHead(name, words.TryGetValue(name, out WakeWordConfig? existing) ? existing : new WakeWordConfig()))
@@ -193,13 +223,10 @@ public sealed class WakeModelSet : IDisposable
     /// shared instance would have two people's speech interleaved into one hidden vector.</para></summary>
     public bool LoadVad()
     {
-        string dir = Path.Combine(ModelRoot, "vad");
-        string safetensors = Path.Combine(dir, "silero_vad_16k.safetensors");
-        string onnx = Path.Combine(dir, "silero_vad.onnx");
-        string path = File.Exists(safetensors) ? safetensors : onnx;
+        string path = VadPath(ModelRoot);
         if (!File.Exists(path))
         {
-            Logs.Warning($"[Audio][Wake] No end-of-speech model in '{dir}' (looked for silero_vad_16k.safetensors and silero_vad.onnx); falling back to a fixed post-detection wait, which truncates long questions. Install it from the Wake Word tab.");
+            Logs.Warning($"[Audio][Wake] No end-of-speech model in '{Path.GetDirectoryName(path)}' (looked for silero_vad_16k.safetensors and silero_vad.onnx); falling back to a fixed post-detection wait, which truncates long questions. Install it from the Wake Word tab.");
             return false;
         }
         try
