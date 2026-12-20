@@ -3985,6 +3985,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public unsafe void RmsNormEmitQ8(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
         int rank = input.Shape.Rank;
         long lastDim = input.Shape[rank - 1];
         long rows = input.ElementCount / lastDim;
@@ -4029,6 +4030,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public unsafe void RmsNorm(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
         using NvtxRange _nvtx = NvtxRange.Push("RmsNorm");
         using OpScope _op = EnterOp();
         int rank = input.Shape.Rank;
@@ -4896,9 +4898,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void AddRmsNorm(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateResidual(residOut, normOut, a, b, weight);
         using NvtxRange _nvtx = NvtxRange.Push("AddRmsNorm");
         // Unfused composition for the dtypes the fused kernel lacks; an ((IBackend)this) hop would re-enter here.
-        if (residOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
+        if (residOut.DType != DType.F32 || normOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
         {
             Add(residOut, a, b);
             RmsNorm(normOut, residOut, weight, eps);
@@ -4927,16 +4930,18 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             GpuTransferHelper.FreeDevice(pA);
             GpuTransferHelper.FreeDevice(pB);
+            GpuTransferHelper.FreeDevice(pW);
             if (!cachedOutput) { GpuTransferHelper.FreeDevice(pResid); GpuTransferHelper.FreeDevice(pNorm); }
         }
     }
 
     public void AddRmsNormEmitQ8(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateResidual(residOut, normOut, a, b, weight);
         int normDim = (int)weight.ElementCount;
         long rows = a.ElementCount / normDim;
         if (!_quantAtProducer || !EnableDp4aGemv || rows != 1 || normDim % 32 != 0
-            || residOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
+            || residOut.DType != DType.F32 || normOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
         {
             AddRmsNorm(residOut, normOut, a, b, weight, eps);
             return;
@@ -4965,6 +4970,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             GpuTransferHelper.FreeDevice(pA);
             GpuTransferHelper.FreeDevice(pB);
+            GpuTransferHelper.FreeDevice(pW);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -4978,9 +4984,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void NormAddRmsNormEmitQ8(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor w1, Tensor w2, float eps)
     {
+        RmsNormContract.ValidateNormAdd(residOut, a, b, w1);
+        RmsNormContract.Validate(normOut, residOut, w2);
         int normDim = (int)w2.ElementCount;
         long rows = a.ElementCount / normDim;
-        if (residOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32
+        if (residOut.DType != DType.F32 || normOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32
             || w1.DType != DType.F32 || w2.DType != DType.F32 || (int)w1.ElementCount != normDim)
         {
             // Unfused composition for the dtypes the fused kernel lacks; an ((IBackend)this) hop would re-enter here.
@@ -5030,6 +5038,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void RmsNormAdd(Tensor output, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateNormAdd(output, a, b, weight);
         int normDim = (int)weight.ElementCount;
         long rows = a.ElementCount / normDim;
         if (output.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)

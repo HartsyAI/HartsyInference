@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Contracts;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Backends.Cpu.Kernels;
@@ -197,6 +198,7 @@ public static class NormKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void RmsNorm(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
         weight = CpuF32Weights.Of(weight);
         CpuF32Operands.Require(nameof(RmsNorm), output, input, weight, bias: null);
         int rank = input.Shape.Rank;

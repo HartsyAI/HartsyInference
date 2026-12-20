@@ -1852,6 +1852,19 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
 
     public void RmsNorm(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
+        // The shader's output storage type follows the input. Convert only after normalizing into matching storage.
+        if (output.DType != input.DType)
+        {
+            if (output.DType != DType.F16 && output.DType != DType.F32 && output.DType != DType.BF16)
+                throw new NotSupportedException($"Unsupported Vulkan RMSNorm output type {output.DType}.");
+            using Tensor normalized = new(input.Shape, input.DType);
+            RmsNorm(normalized, input, weight, eps);
+            if (output.DType == DType.F16) CastToF16(output, normalized);
+            else if (output.DType == DType.BF16) CastToBf16(output, normalized);
+            else CastToF32(output, normalized);
+            return;
+        }
         using OpScope _op = EnterOp();
         int normDim = (int)input.Shape[input.Shape.Rank - 1];
         int totalRows = (int)(input.ElementCount / normDim);
