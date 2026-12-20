@@ -297,11 +297,11 @@ public sealed unsafe class VitsStochasticDurationPredictor
                 int pad = dilation * (_kernel - 1) / 2;
                 Tensor sep = new(new TensorShape(1, _ch, t), DType.F32);
                 backend.Conv1d(sep, cur, _sepW[i]!, _sepB[i], 1, pad, pad, dilation, _ch);     // depthwise
-                ChannelLnGeluInPlace(sep, _n1G[i]!, _n1B[i]!, _ch, t);
+                ChannelNorm.ApplyInPlace(sep, _n1G[i]!, _n1B[i]!, _ch, t, geluAfter: true);
                 Tensor one = new(new TensorShape(1, _ch, t), DType.F32);
                 backend.Conv1d(one, sep, _oneW[i]!, _oneB[i], 1, 0, 0, 1, 1);     // pointwise
                 sep.Dispose();
-                ChannelLnGeluInPlace(one, _n2G[i]!, _n2B[i]!, _ch, t);
+                ChannelNorm.ApplyInPlace(one, _n2G[i]!, _n2B[i]!, _ch, t, geluAfter: true);
                 AddInPlace(cur, one);     // residual: x = x + conv(x)
                 one.Dispose();
             }
@@ -312,28 +312,6 @@ public sealed unsafe class VitsStochasticDurationPredictor
         {
             Tensor?[][] groups = [_sepW, _sepB, _oneW, _oneB, _n1G, _n1B, _n2G, _n2B];
             foreach (Tensor?[] g in groups) foreach (Tensor? t in g) if (t is not null) yield return t;
-        }
-
-        private static unsafe void ChannelLnGeluInPlace(Tensor x, Tensor gamma, Tensor beta, int ch, int t)
-        {
-            float* xp = (float*)x.DataPointer, g = (float*)gamma.DataPointer, be = (float*)beta.DataPointer;
-            for (int j = 0; j < t; j++)
-            {
-                double mean = 0;
-                for (int c = 0; c < ch; c++) mean += xp[(long)c * t + j];
-                mean /= ch;
-                double var = 0;
-                for (int c = 0; c < ch; c++) { double d = xp[(long)c * t + j] - mean; var += d * d; }
-                var /= ch;
-                float inv = (float)(1.0 / Math.Sqrt(var + 1e-5));
-                for (int c = 0; c < ch; c++)
-                {
-                    float v = ((xp[(long)c * t + j] - (float)mean) * inv) * g[c] + be[c];
-                    // Exact erf GELU, not the tanh approximation — the latter biases the spline parameters
-                    // enough to shift durations.
-                    xp[(long)c * t + j] = Activations.ErfGelu(v);
-                }
-            }
         }
 
         private static unsafe void AddInPlace(Tensor dst, Tensor src)

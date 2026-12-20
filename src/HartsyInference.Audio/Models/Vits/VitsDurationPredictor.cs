@@ -1,9 +1,10 @@
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Vits;
 
-/// <summary>VITS deterministic duration predictor (<c>DurationPredictor</c>, used when <c>use_sdp=False</c>): <c>conv_1 → channelLN → ReLU → conv_2 → channelLN → ReLU → proj</c> → log-duration <c>[T]</c>, channels-first <c>[1, hidden, T]</c>; the stochastic spline variant is staged separately.</summary>
+/// <summary>VITS deterministic duration predictor (<c>DurationPredictor</c>, used when <c>use_sdp=False</c>): <c>conv_1 → ReLU → channelLN → conv_2 → ReLU → channelLN → proj</c> → log-duration <c>[T]</c>, channels-first <c>[1, hidden, T]</c>; the stochastic spline variant is staged separately.</summary>
 public sealed unsafe class VitsDurationPredictor
 {
     private readonly int _in, _filter, _kernel;
@@ -64,19 +65,8 @@ public sealed unsafe class VitsDurationPredictor
     // VITS DurationPredictor applies ReLU BEFORE the channel LayerNorm (conv -> relu -> norm), not after.
     private static void ChannelLnReluInPlace(Tensor x, Tensor gamma, Tensor beta, int ch, int t)
     {
-        float* xp = (float*)x.DataPointer, g = (float*)gamma.DataPointer, be = (float*)beta.DataPointer;
-        for (long n = 0; n < (long)ch * t; n++) if (xp[n] < 0) xp[n] = 0;     // ReLU first
-        for (int j = 0; j < t; j++)
-        {
-            double mean = 0;
-            for (int c = 0; c < ch; c++) mean += xp[(long)c * t + j];
-            mean /= ch;
-            double var = 0;
-            for (int c = 0; c < ch; c++) { double d = xp[(long)c * t + j] - mean; var += d * d; }
-            var /= ch;
-            float inv = (float)(1.0 / Math.Sqrt(var + 1e-5));
-            for (int c = 0; c < ch; c++)
-                xp[(long)c * t + j] = ((xp[(long)c * t + j] - (float)mean) * inv) * g[c] + be[c];   // then LayerNorm
-        }
+        float* xp = (float*)x.DataPointer;
+        for (long n = 0; n < (long)ch * t; n++) if (xp[n] < 0) xp[n] = 0;
+        ChannelNorm.ApplyInPlace(x, gamma, beta, ch, t, geluAfter: false);
     }
 }
