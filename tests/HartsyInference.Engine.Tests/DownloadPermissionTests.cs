@@ -6,6 +6,8 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.HuggingFace;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests;
 
@@ -55,6 +57,35 @@ public sealed class DownloadPermissionTests : IDisposable
         string audioDirectory = AudioModelCache.GetRepoDirectory(audioRepo, "tts");
         Assert.Empty(Directory.EnumerateFileSystemEntries(audioDirectory));
         Directory.Delete(audioDirectory);
+    }
+
+    [Fact]
+    public async Task SheetSagePrefetchReusesTheMusicCheckpointWhenOffline()
+    {
+        Assert.Equal("stt", SttCatalog.Resolve("whisper").CacheCategory);
+        string repo = $"hartsy-tests/score-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "music");
+        string encoder = Path.Combine(folder, "audio_encoders");
+        string checkpoint = Path.Combine(encoder, "sheetsage2_bf16.safetensors");
+        try
+        {
+            Directory.CreateDirectory(encoder);
+            await File.WriteAllBytesAsync(checkpoint, [1, 2, 3, 4]);
+            using IDisposable offline = DownloadPermission.LocalOnly();
+            using InferenceEngine engine = new("cpu");
+            ModelSpec spec = new() { Requested = $"sheetsage2:{repo}", Modality = Modality.Transcribe };
+            ModelPrefetchResult result = await engine.ModelPrefetch.PrefetchAsync(spec);
+            Assert.True(result.Supported);
+            string fetched = Assert.Single(result.Files);
+            Assert.Equal(checkpoint, Path.GetFullPath(fetched));
+            Assert.Equal(fetched, result.PrimaryPath);
+        }
+        finally
+        {
+            File.Delete(checkpoint);
+            Directory.Delete(encoder);
+            Directory.Delete(folder);
+        }
     }
 
     [Fact]

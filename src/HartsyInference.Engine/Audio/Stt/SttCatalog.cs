@@ -58,6 +58,7 @@ internal static class SttCatalog
             return id.Contains('/', StringComparison.Ordinal) ? id : "Comfy-Org/YuE2";
         },
         WritesScore = true,
+        CacheCategory = SheetSage2Pipeline.CacheCategory,
         ResolveFiles = (_, _) => Task.FromResult(SheetSage2Pipeline.ModelFiles),
         // The encoder attends over a fixed 7,500 tokens in every one of 24 layers. On the host that is not a slower
         // transcription, it is one that does not come back, so say so rather than start it.
