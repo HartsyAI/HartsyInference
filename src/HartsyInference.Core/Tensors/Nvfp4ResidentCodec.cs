@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using HartsyInference.Core.Backends.Latent;
 using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Core.Tensors;
@@ -30,9 +31,9 @@ public static unsafe class Nvfp4ResidentCodec
         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
     ];
 
-    /// <summary>E4M3 byte → float, taken from <see cref="Tensor.CastTo"/> so every consumer decodes identically.</summary>
-    /// <remarks>E4M3FN as this repo defines it everywhere: no Inf, and <c>0x7F</c> is the maximum magnitude 480
-    /// rather than a NaN encoding (<c>Tensor</c>'s float→E4M3 direction saturates NaN to that same byte).</remarks>
+    /// <summary>E4M3 byte → float, from <see cref="LatentCodec.DecodeE4M3"/> so every consumer decodes identically.</summary>
+    /// <remarks>E4M3FN as <c>torch.float8_e4m3fn</c> and the cuBLASLt <c>VEC16_UE4M3</c> scale define it: no Inf, ±448 the
+    /// largest finite value, and <c>0x7F</c>/<c>0xFF</c> NaN.</remarks>
     public static readonly float[] E4M3Decode = BuildE4M3Decode();
 
     /// <summary>Flat element index of the scale for a logical <c>(row, blockColumn)</c> inside the swizzled <c>[paddedRows, paddedCols]</c> scale buffer.</summary>
@@ -147,10 +148,8 @@ public static unsafe class Nvfp4ResidentCodec
 
     private static float[] BuildE4M3Decode()
     {
-        using Tensor bytes = new Tensor(new TensorShape(256), DType.F8E4M3);
-        byte* p = (byte*)bytes.DataPointer;
-        for (int i = 0; i < 256; i++) p[i] = (byte)i;
-        using Tensor decoded = bytes.CastTo(DType.F32);
-        return decoded.AsReadOnlySpan<float>().ToArray();
+        float[] table = new float[256];
+        for (int i = 0; i < 256; i++) table[i] = LatentCodec.DecodeE4M3((byte)i);
+        return table;
     }
 }

@@ -26,9 +26,11 @@ public sealed class DexterHeadsDeviceParityTests(ITestOutputHelper output)
     private void Check(Func<IBackend> makeBackend, string name)
     {
         using IBackend backend = makeBackend();
+        bool originalPrecision = backend.HighPrecisionGemm;
 
         DexterHeadsReference.Differences worst = DexterHeadsReference.Run(backend);
 
+        Assert.Equal(originalPrecision, backend.HighPrecisionGemm);
         output.WriteLine($"{name} heads against upstream: patch scores {worst.Scores:E3}, status {worst.Status:E3}, gesture {worst.Gesture:E3}, "
             + $"pointer {worst.Pointer:E3}");
         Assert.True(worst.Scores <= ScoreBound, $"{name} patch scores {worst.Scores}");

@@ -6,6 +6,9 @@ namespace HartsyInference.Engine.Audio;
 /// <summary>Per-model specifics for the generic transcription path: how to turn a variant hint into a HuggingFace repo, how to load it, and the rate the input audio is decoded to first.</summary>
 internal sealed class SttModelDescriptor
 {
+    /// <summary>Audio cache directory used by the loader for this model's files.</summary>
+    internal string CacheCategory { get; init; } = "stt";
+
     /// <summary>Maps the request's variant hint to a HuggingFace repo id.</summary>
     internal required Func<string, string> ResolveRepo { get; init; }
 

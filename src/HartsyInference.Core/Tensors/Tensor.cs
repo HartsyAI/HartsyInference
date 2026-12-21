@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu.Kernels;
+using HartsyInference.Core.Backends.Latent;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Numerics;
@@ -987,7 +988,7 @@ public sealed unsafe class Tensor : IDisposable
         ReadOnlySpan<byte> src = new ReadOnlySpan<byte>(srcPtr, (int)count);
         Span<Half> dst = new Span<Half>(dstPtr, (int)count);
         for (int i = 0; i < (int)count; i++)
-            dst[i] = (Half)(TensorCasts.DecodeE4M3Weight(src[i]) * scale);
+            dst[i] = (Half)(LatentCodec.DecodeE4M3(src[i]) * scale);
     }
 
     /// <summary>Computes the total byte size for a tensor of the given shape and dtype.</summary>
@@ -1013,11 +1014,11 @@ public sealed unsafe class Tensor : IDisposable
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte EncodeFp8(float value, bool e5) =>
-        e5 ? TensorCasts.EncodeE5M2(value) : TensorCasts.EncodeE4M3(value, saturate: true);
+        e5 ? TensorCasts.EncodeE5M2(value) : LatentCodec.EncodeE4M3(value);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float DecodeFp8(byte code, bool e5) =>
-        e5 ? (float)BitConverter.UInt16BitsToHalf((ushort)(code << 8)) : TensorCasts.DecodeE4M3Weight(code);
+        e5 ? (float)BitConverter.UInt16BitsToHalf((ushort)(code << 8)) : LatentCodec.DecodeE4M3(code);
 
     /// <summary>Frees owned memory via atomic pointer exchange; frees cached GPU data (on every owning backend) without D2H copy. Borrowed tensors are no-ops. Every independent owner is attempted even if an earlier backend callback fails; the first cleanup error is rethrown only after the host buffer is released.</summary>
     public void Dispose()

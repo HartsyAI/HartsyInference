@@ -1,9 +1,13 @@
 using System.Net;
 using HartsyInference.Audio.Cache;
+using HartsyInference.Audio.Models.Denoise;
+using HartsyInference.Engine.Audio.Wake;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.HuggingFace;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests;
 
@@ -53,6 +57,99 @@ public sealed class DownloadPermissionTests : IDisposable
         string audioDirectory = AudioModelCache.GetRepoDirectory(audioRepo, "tts");
         Assert.Empty(Directory.EnumerateFileSystemEntries(audioDirectory));
         Directory.Delete(audioDirectory);
+    }
+
+    [Fact]
+    public async Task SheetSagePrefetchReusesTheMusicCheckpointWhenOffline()
+    {
+        Assert.Equal("stt", SttCatalog.Resolve("whisper").CacheCategory);
+        string repo = $"hartsy-tests/score-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "music");
+        string encoder = Path.Combine(folder, "audio_encoders");
+        string checkpoint = Path.Combine(encoder, "sheetsage2_bf16.safetensors");
+        try
+        {
+            Directory.CreateDirectory(encoder);
+            await File.WriteAllBytesAsync(checkpoint, [1, 2, 3, 4]);
+            using IDisposable offline = DownloadPermission.LocalOnly();
+            using InferenceEngine engine = new("cpu");
+            ModelSpec spec = new() { Requested = $"sheetsage2:{repo}", Modality = Modality.Transcribe };
+            ModelPrefetchResult result = await engine.ModelPrefetch.PrefetchAsync(spec);
+            Assert.True(result.Supported);
+            string fetched = Assert.Single(result.Files);
+            Assert.Equal(checkpoint, Path.GetFullPath(fetched));
+            Assert.Equal(fetched, result.PrimaryPath);
+        }
+        finally
+        {
+            File.Delete(checkpoint);
+            Directory.Delete(encoder);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Fact]
+    public async Task LocalOnlyAllowsLocalFilesAndRejectsRemoteWork()
+    {
+        string repo = $"hartsy-tests/local-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "tts");
+        string local = Path.Combine(folder, "config.json");
+        await File.WriteAllTextAsync(local, "{}");
+        try
+        {
+            using (DownloadPermission.LocalOnly())
+            {
+                using (DownloadPermission.LocalOnly())
+                {
+                    Assert.True(await Task.Run(() => DownloadPermission.IsLocalOnly));
+                    Task<bool> unrelated;
+                    using (ExecutionContext.SuppressFlow())
+                        unrelated = Task.Run(() => DownloadPermission.IsLocalOnly);
+                    Assert.False(await unrelated);
+                }
+                Assert.True(DownloadPermission.IsLocalOnly);
+                using HuggingFaceClient hub = new(token: null, _http);
+                await Assert.ThrowsAsync<DownloadRefusedException>(() => hub.GetModelInfoAsync(repo, default));
+                await Assert.ThrowsAsync<DownloadRefusedException>(() => hub.ListModelFilesAsync(repo, default));
+                Assert.False(await AudioModelCache.ExistsAsync(repo, "model.bin", "tts"));
+                Assert.Equal(local, await AudioModelCache.GetAsync(repo, "config.json", "tts"));
+                await Assert.ThrowsAsync<DownloadRefusedException>(() => AudioModelCache.GetAsync(repo, "model.bin", "tts"));
+                await Assert.ThrowsAsync<DownloadRefusedException>(() =>
+                    AudioFileFetcher.EnsureAsync(_http, "https://example.com/a", Path.Combine(_dir, "a"), null, default));
+                Assert.Equal(0, _network.Requests);
+            }
+            Assert.False(DownloadPermission.IsLocalOnly);
+        }
+        finally
+        {
+            File.Delete(local);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Fact]
+    public void WakeInventoryReflectsFilesWhileStopped()
+    {
+        Assert.Empty(WakeModelSet.InstalledHeads(_dir));
+        Assert.False(WakeModelSet.HasVad(_dir));
+        Assert.False(WakeModelSet.HasBackbone(_dir));
+        foreach (string dir in new[] { "heads", "backbone", "vad", "denoise" })
+            Directory.CreateDirectory(Path.Combine(_dir, dir));
+        File.WriteAllText(Path.Combine(_dir, "heads", "alpha.safetensors"), "");
+        File.WriteAllText(Path.Combine(_dir, "heads", "alpha.onnx"), "");
+        File.WriteAllText(Path.Combine(_dir, "heads", "alpha.json"), "");
+        File.WriteAllText(Path.Combine(_dir, "vad", "silero_vad_16k.safetensors"), "");
+        File.WriteAllText(Path.Combine(_dir, "backbone", "melspectrogram.onnx"), "");
+        Assert.False(WakeModelSet.HasBackbone(_dir));
+        File.WriteAllText(Path.Combine(_dir, "backbone", "embedding_model.onnx"), "");
+        File.WriteAllText(RnnoiseInstaller.WeightsPath(_dir), "");
+        Assert.Equal("alpha", Assert.Single(WakeModelSet.InstalledHeads(_dir)));
+        Assert.True(WakeModelSet.HasVad(_dir));
+        Assert.True(WakeModelSet.HasBackbone(_dir));
+        Assert.True(WakeModelSet.HasDenoiser(_dir, RnnoisePrecision.Float));
+        Assert.False(WakeModelSet.HasDenoiser(_dir, RnnoisePrecision.Int8));
+        File.WriteAllText(RnnoiseInstaller.Int8TablesPath(_dir), "");
+        Assert.True(WakeModelSet.HasDenoiser(_dir, RnnoisePrecision.Int8));
     }
 
     [Fact]

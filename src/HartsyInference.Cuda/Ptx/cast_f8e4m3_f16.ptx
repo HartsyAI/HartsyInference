@@ -18,10 +18,10 @@
 	.param .u32 cast_f8e4m3_to_f16_param_2
 )
 {
-	.reg .pred 	%p<4>;
+	.reg .pred 	%p<5>;
 	.reg .b16 	%rs<2>;
-	.reg .f32 	%f<12>;
-	.reg .b32 	%r<13>;
+	.reg .f32 	%f<16>;
+	.reg .b32 	%r<16>;
 	.reg .b64 	%rd<9>;
 
 
@@ -33,45 +33,59 @@
 	mov.u32 	%r8, %tid.x;
 	mad.lo.s32 	%r1, %r6, %r7, %r8;
 	setp.ge.u32 	%p1, %r1, %r5;
-	@%p1 bra 	$L__BB0_5;
+	@%p1 bra 	$L__BB0_8;
 
 	cvta.to.global.u64 	%rd4, %rd3;
 	cvt.u64.u32 	%rd1, %r1;
 	add.s64 	%rd5, %rd4, %rd1;
 	ld.global.u8 	%r2, [%rd5];
-	shr.u32 	%r9, %r2, 3;
-	and.b32  	%r3, %r9, 15;
+	and.b32  	%r9, %r2, 127;
+	setp.eq.s32 	%p2, %r9, 127;
+	@%p2 bra 	$L__BB0_6;
+	bra.uni 	$L__BB0_2;
+
+$L__BB0_6:
+	shl.b32 	%r14, %r2, 24;
+	or.b32  	%r15, %r14, 2143289344;
+	mov.b32 	%f15, %r15;
+	bra.uni 	$L__BB0_7;
+
+$L__BB0_2:
+	shr.u32 	%r10, %r2, 3;
+	and.b32  	%r3, %r10, 15;
 	and.b32  	%r4, %r2, 7;
-	setp.eq.s32 	%p2, %r3, 0;
-	@%p2 bra 	$L__BB0_3;
+	setp.eq.s32 	%p3, %r3, 0;
+	@%p3 bra 	$L__BB0_4;
 
-	shl.b32 	%r10, %r3, 23;
-	add.s32 	%r11, %r10, 1006632960;
-	mov.b32 	%f4, %r11;
-	cvt.rn.f32.u32 	%f5, %r4;
-	fma.rn.f32 	%f6, %f5, 0f3E000000, 0f3F800000;
-	mul.f32 	%f11, %f6, %f4;
-	bra.uni 	$L__BB0_4;
-
-$L__BB0_3:
-	cvt.rn.f32.u32 	%f7, %r4;
-	mul.f32 	%f8, %f7, 0f3E000000;
-	mul.f32 	%f11, %f8, 0f3C800000;
+	shl.b32 	%r11, %r3, 23;
+	add.s32 	%r12, %r11, 1006632960;
+	mov.b32 	%f7, %r12;
+	cvt.rn.f32.u32 	%f8, %r4;
+	fma.rn.f32 	%f9, %f8, 0f3E000000, 0f3F800000;
+	mul.f32 	%f14, %f9, %f7;
+	bra.uni 	$L__BB0_5;
 
 $L__BB0_4:
-	and.b32  	%r12, %r2, 128;
-	setp.eq.s32 	%p3, %r12, 0;
-	neg.f32 	%f10, %f11;
-	selp.f32 	%f9, %f11, %f10, %p3;
+	cvt.rn.f32.u32 	%f10, %r4;
+	mul.f32 	%f11, %f10, 0f3E000000;
+	mul.f32 	%f14, %f11, 0f3C800000;
+
+$L__BB0_5:
+	and.b32  	%r13, %r2, 128;
+	setp.eq.s32 	%p4, %r13, 0;
+	neg.f32 	%f12, %f14;
+	selp.f32 	%f15, %f14, %f12, %p4;
+
+$L__BB0_7:
 	// begin inline asm
-	cvt.rn.f16.f32 %rs1, %f9;
+	cvt.rn.f16.f32 %rs1, %f15;
 	// end inline asm
 	cvta.to.global.u64 	%rd6, %rd2;
 	shl.b64 	%rd7, %rd1, 1;
 	add.s64 	%rd8, %rd6, %rd7;
 	st.global.u16 	[%rd8], %rs1;
 
-$L__BB0_5:
+$L__BB0_8:
 	ret;
 
 }
@@ -82,9 +96,9 @@ $L__BB0_5:
 	.param .u32 cast_f8e4m3_to_f32_param_2
 )
 {
-	.reg .pred 	%p<4>;
-	.reg .f32 	%f<12>;
-	.reg .b32 	%r<13>;
+	.reg .pred 	%p<5>;
+	.reg .f32 	%f<15>;
+	.reg .b32 	%r<16>;
 	.reg .b64 	%rd<9>;
 
 
@@ -96,42 +110,56 @@ $L__BB0_5:
 	mov.u32 	%r8, %tid.x;
 	mad.lo.s32 	%r1, %r6, %r7, %r8;
 	setp.ge.u32 	%p1, %r1, %r5;
-	@%p1 bra 	$L__BB1_5;
+	@%p1 bra 	$L__BB1_8;
 
 	cvta.to.global.u64 	%rd4, %rd3;
 	cvt.u64.u32 	%rd1, %r1;
 	add.s64 	%rd5, %rd4, %rd1;
 	ld.global.u8 	%r2, [%rd5];
-	shr.u32 	%r9, %r2, 3;
-	and.b32  	%r3, %r9, 15;
+	and.b32  	%r9, %r2, 127;
+	setp.eq.s32 	%p2, %r9, 127;
+	@%p2 bra 	$L__BB1_6;
+	bra.uni 	$L__BB1_2;
+
+$L__BB1_6:
+	shl.b32 	%r14, %r2, 24;
+	or.b32  	%r15, %r14, 2143289344;
+	mov.b32 	%f14, %r15;
+	bra.uni 	$L__BB1_7;
+
+$L__BB1_2:
+	shr.u32 	%r10, %r2, 3;
+	and.b32  	%r3, %r10, 15;
 	and.b32  	%r4, %r2, 7;
-	setp.eq.s32 	%p2, %r3, 0;
-	@%p2 bra 	$L__BB1_3;
+	setp.eq.s32 	%p3, %r3, 0;
+	@%p3 bra 	$L__BB1_4;
 
-	shl.b32 	%r10, %r3, 23;
-	add.s32 	%r11, %r10, 1006632960;
-	mov.b32 	%f4, %r11;
-	cvt.rn.f32.u32 	%f5, %r4;
-	fma.rn.f32 	%f6, %f5, 0f3E000000, 0f3F800000;
-	mul.f32 	%f11, %f6, %f4;
-	bra.uni 	$L__BB1_4;
-
-$L__BB1_3:
-	cvt.rn.f32.u32 	%f7, %r4;
-	mul.f32 	%f8, %f7, 0f3E000000;
-	mul.f32 	%f11, %f8, 0f3C800000;
+	shl.b32 	%r11, %r3, 23;
+	add.s32 	%r12, %r11, 1006632960;
+	mov.b32 	%f7, %r12;
+	cvt.rn.f32.u32 	%f8, %r4;
+	fma.rn.f32 	%f9, %f8, 0f3E000000, 0f3F800000;
+	mul.f32 	%f13, %f9, %f7;
+	bra.uni 	$L__BB1_5;
 
 $L__BB1_4:
-	and.b32  	%r12, %r2, 128;
-	setp.eq.s32 	%p3, %r12, 0;
-	neg.f32 	%f9, %f11;
-	selp.f32 	%f10, %f11, %f9, %p3;
+	cvt.rn.f32.u32 	%f10, %r4;
+	mul.f32 	%f11, %f10, 0f3E000000;
+	mul.f32 	%f13, %f11, 0f3C800000;
+
+$L__BB1_5:
+	and.b32  	%r13, %r2, 128;
+	setp.eq.s32 	%p4, %r13, 0;
+	neg.f32 	%f12, %f13;
+	selp.f32 	%f14, %f13, %f12, %p4;
+
+$L__BB1_7:
 	cvta.to.global.u64 	%rd6, %rd2;
 	shl.b64 	%rd7, %rd1, 2;
 	add.s64 	%rd8, %rd6, %rd7;
-	st.global.f32 	[%rd8], %f10;
+	st.global.f32 	[%rd8], %f14;
 
-$L__BB1_5:
+$L__BB1_8:
 	ret;
 
 }

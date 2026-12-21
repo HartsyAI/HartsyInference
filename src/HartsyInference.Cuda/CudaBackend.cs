@@ -8122,8 +8122,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>The route an fp8 to BF16 cast takes. Only a card without native fp8 tensor cores (SM below 8.9) takes the in-place route,
     /// so a native-fp8 card keeps the ladder it had; the in-place kernel is optional (<c>moe_prefill.ptx</c>, SM 8.0+) and reads 16 bytes
-    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits: every e4m3 value is exact in F16 and in
-    /// BF16 (at most three mantissa bits, magnitude at most 480), so neither BF16 rounding has anything to round.</summary>
+    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits for every finite code: each finite e4m3
+    /// value is exact in F16 and in BF16 (at most three mantissa bits, magnitude at most 448), so neither BF16 rounding has anything to
+    /// round. The NaN codes 0x7F/0xFF stay NaN on both routes, though the NaN payload may differ.</summary>
     internal static Fp8Bf16CastRoute PlanFp8Bf16Cast(bool nativeFp8Device, bool hasInPlaceKernel, ulong destination, bool forceLadder) =>
         !nativeFp8Device && hasInPlaceKernel && !forceLadder && destination % 16 == 0 ? Fp8Bf16CastRoute.InPlace : Fp8Bf16CastRoute.Ladder;
 
@@ -8293,6 +8294,40 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         finally
         {
             if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
+    }
+
+    /// <summary>Test-only: runs the resident block-scaled unpack (<see cref="BlockScaleFormat.Nvfp4"/> or <see cref="BlockScaleFormat.Mxfp8"/>)
+    /// on host bytes and returns the F16 output bits, <c>[rows, cols]</c>. <paramref name="weight"/> is the packed e2m1 bytes
+    /// (<c>rows·cols/2</c>) or the e4m3 codes (<c>rows·cols</c>); <paramref name="blockScale"/> the swizzled scale bytes, stride
+    /// <paramref name="paddedCols"/>. Both scalars are 1.</summary>
+    internal unsafe ushort[] DequantBlockScaledToF16BitsForTest(BlockScaleFormat format, byte[] weight, byte[] blockScale, int rows, int cols,
+        int paddedCols)
+    {
+        EnsureKernels();
+        ulong pWeight = 0, pScale = 0, pOut = 0;
+        long count = (long)rows * cols;
+        try
+        {
+            pWeight = CudaMemory.AllocatePersistent((nuint)weight.Length);
+            pScale = CudaMemory.AllocatePersistent((nuint)blockScale.Length);
+            pOut = CudaMemory.AllocatePersistent((nuint)(count * DType.F16.SizeInBytes));
+            fixed (byte* w = weight) CudaMemory.CopyHostToDevice(pWeight, w, (nuint)weight.Length);
+            fixed (byte* s = blockScale) CudaMemory.CopyHostToDevice(pScale, s, (nuint)blockScale.Length);
+            if (format == BlockScaleFormat.Mxfp8)
+                _kernels!.LaunchMxfp8Dequant(pOut, pWeight, pScale, rows, cols, paddedCols, 1f, _stream.Handle, outBf16: false);
+            else
+                _kernels!.LaunchNvfp4Dequant(pOut, pWeight, pScale, rows, cols / 2, paddedCols, 1f, 1f, _stream.Handle, outBf16: false);
+            _stream.Synchronize();
+            ushort[] bits = new ushort[count];
+            fixed (ushort* dst = bits) CudaMemory.CopyDeviceToHost(dst, pOut, (nuint)(count * DType.F16.SizeInBytes));
+            return bits;
+        }
+        finally
+        {
+            if (pWeight != 0) CudaMemory.Free(pWeight);
+            if (pScale != 0) CudaMemory.Free(pScale);
             if (pOut != 0) CudaMemory.Free(pOut);
         }
     }

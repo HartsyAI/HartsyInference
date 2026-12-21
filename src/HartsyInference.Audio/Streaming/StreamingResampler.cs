@@ -87,6 +87,29 @@ public sealed class StreamingResampler
     /// from before the gap into the audio after it.</summary>
     public void Reset() => Array.Clear(_ring);
 
+    /// <summary>Chooses an integral frame at both rates, bounded before allocating filter buffers.</summary>
+    public static bool TryComputeFrameSize(int inRate, int outRate, int numTaps, int targetMs, int maxSamples,
+        out int frameSize, out string? error)
+    {
+        frameSize = 0;
+        if (inRate <= 0 || outRate <= 0 || numTaps <= 0 || targetMs <= 0)
+        {
+            error = "Rates, filter length and frame duration must be positive.";
+            return false;
+        }
+        int down = inRate / Gcd(inRate, outRate);
+        long minimum = Math.Max(numTaps, (long)inRate * targetMs / 1000);
+        long size = (minimum + down - 1) / down * down;
+        if (size > maxSamples || size * outRate / inRate > maxSamples)
+        {
+            error = $"{inRate} Hz needs a {size}-sample frame to reach {outRate} Hz, over the {maxSamples}-sample cap.";
+            return false;
+        }
+        frameSize = (int)size;
+        error = null;
+        return true;
+    }
+
     private static int Gcd(int a, int b)
     {
         while (b != 0) (a, b) = (b, a % b);

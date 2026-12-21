@@ -84,13 +84,14 @@ public sealed class Fp8TensorCastTests
         else Assert.Equal(BitConverter.SingleToUInt32Bits(expected), BitConverter.SingleToUInt32Bits(actual));
     }
 
-    // Include the legacy +/-480 weight codes on decode only. Encoding E4M3 saturates at 448.
+    // Use an independent codebook for the finite values and handle reserved codes separately.
     private static float Decode(byte code, bool e5)
     {
         int width = e5 ? 2 : 3;
         int bias = e5 ? 15 : 7;
         int exponent = (code & 127) >> width;
         int mantissa = code & ((1 << width) - 1);
+        if (!e5 && (code & 127) == 127) return float.NaN;
         if (e5 && exponent == 31)
             return mantissa == 0 ? (code < 128 ? float.PositiveInfinity : float.NegativeInfinity) : float.NaN;
         int significand = exponent == 0 ? mantissa : (1 << width) + mantissa;

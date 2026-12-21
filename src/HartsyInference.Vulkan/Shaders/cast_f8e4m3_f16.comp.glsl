@@ -1,7 +1,7 @@
 // cast_f8e4m3_f16: FP8 E4M3 → FP16 cast.
 //
 // FP8 E4M3 layout: [sign:1][exponent:4][mantissa:3], 8 bits total.
-// Bias = 7 (E4M3 nominal). Subnormals when exp == 0; infinities/NaN at exp == 0xF.
+// Bias = 7 (E4M3FN). Subnormals when exp == 0; no infinities; NaN only at exp == 0xF with mantissa 0x7.
 //
 // We unpack four FP8 values from each 32-bit word in the input buffer (since
 // GLSL storage buffers can't directly index uint8 elements without
@@ -27,10 +27,10 @@ float decode_e4m3(uint byteVal) {
     uint exp  = (byteVal >> 3) & 0xFu;
     uint mant = byteVal & 0x7u;
 
-    // E4M3 has no infinity (exp 0xF mant 0x7 == NaN sentinel; everything else is finite).
-    // For our purposes we treat NaN as 0 (model loaders shouldn't emit NaNs).
-    if (exp == 0xFu && mant == 0x7u) return 0.0;
-    if (exp == 0u && mant == 0u) return sign != 0u ? -0.0 : 0.0;
+    // E4M3FN has no infinity; exp 0xF mant 0x7 (0x7F/0xFF) is NaN and every other code is finite (max 448), as
+    // torch.float8_e4m3fn and the host decoder LatentCodec.DecodeE4M3 read it.
+    if (exp == 0xFu && mant == 0x7u) return uintBitsToFloat(0x7FC00000u | (sign << 31));
+    if (exp == 0u && mant == 0u) return uintBitsToFloat(sign << 31);
 
     float val;
     if (exp == 0u) {

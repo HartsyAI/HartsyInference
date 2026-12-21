@@ -15,7 +15,7 @@ __device__ __forceinline__ unsigned char f32_to_e5m2(float value)
     return (unsigned char)(sign | (rounded - ((127u - 15u) << 2)));
 }
 
-// Checkpoint tensors interpret 0x7F and 0xFF as +/-480, just like the shared scale decoder.
+// Use the shared E4M3FN decoder so both NaN codes stay NaN on the half route.
 __device__ __forceinline__ unsigned short e4m3_to_f16(unsigned char code)
 {
     unsigned short h;
