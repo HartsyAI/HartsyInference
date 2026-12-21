@@ -156,12 +156,13 @@ public sealed class ModelPrefetchService : IModelPrefetchService
             return ModelPrefetchResult.Unsupported(selector.Id, "its weight list is still implicit in the load path");
         }
         // A voice-selects-weights family (Piper) ships one file per voice, so the variant is the voice.
-        string repo = descriptor.ResolveRepo(selector.Variant);
-        IReadOnlyList<AudioModelFile> files = await descriptor.ResolveFiles(selector.Variant, cancel).ConfigureAwait(false);
-        Logs.Info($"[Audio][Prefetch] Fetching {files.Count} file(s) for '{selector.Id}:{selector.Variant}' from '{repo}'.");
+        string variant = SpeechService.ResolveVariant(selector, descriptor, null);
+        string repo = descriptor.ResolveRepo(variant);
+        IReadOnlyList<AudioModelFile> files = await descriptor.ResolveFiles(variant, cancel).ConfigureAwait(false);
+        Logs.Info($"[Audio][Prefetch] Fetching {files.Count} file(s) for '{selector.Id}:{variant}' from '{repo}'.");
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
             .FetchAllAsync(repo, files, category: "tts", progress: progress, ct: cancel).ConfigureAwait(false);
-        return new ModelPrefetchResult(true, $"Fetched {fetched.Count} file(s) for '{selector.Id}:{selector.Variant}' from '{repo}'.",
+        return new ModelPrefetchResult(true, $"Fetched {fetched.Count} file(s) for '{selector.Id}:{variant}' from '{repo}'.",
             [.. fetched.Values], PrimaryPathOf(files, fetched));
     }
 
