@@ -88,7 +88,7 @@ public sealed unsafe class Qwen3TtsVocoderStreamTests
             Add(p + "mlp.gate_proj.weight", 6, 4); Add(p + "mlp.up_proj.weight", 6, 4);
             Add(p + "mlp.down_proj.weight", 4, 6); Add(p + "self_attn_layer_scale.scale", 4); Add(p + "mlp_layer_scale.scale", 4);
         }
-        Add("upsample.0.0.conv.weight", 4, 4, 4); Add("upsample.0.0.conv.bias", 4);
+        Add("upsample.0.0.conv.weight", 4, 4, 2); Add("upsample.0.0.conv.bias", 4);
         Add("upsample.0.1.dwconv.conv.weight", 4, 1, 3); Add("upsample.0.1.dwconv.conv.bias", 4);
         Add("upsample.0.1.norm.weight", 4); Add("upsample.0.1.norm.bias", 4);
         Add("upsample.0.1.pwconv1.weight", 6, 4); Add("upsample.0.1.pwconv1.bias", 6);

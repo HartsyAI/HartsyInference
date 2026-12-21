@@ -56,6 +56,7 @@ internal sealed unsafe class StreamingConv1dState(int convolutionSlots, int tran
         Tensor? previous = _overlap[slot];
         if (previous is not null && !previous.Shape.Equals(new TensorShape(batch, channels, overlapLength)))
             throw new InvalidOperationException("The convolution overlap shape changed within a stream.");
+        if (overlapLength == 0) return raw;
         Tensor output = new(new TensorShape(batch, channels, outputLength), DType.F32);
         Tensor next = new(new TensorShape(batch, channels, overlapLength), DType.F32);
         float* src = (float*)raw.DataPointer;

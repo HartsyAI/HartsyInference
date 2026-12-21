@@ -34,6 +34,16 @@ public sealed unsafe class StreamingConv1dStateTests
     }
 
     [Fact]
+    public void ZeroOverlapReturnsTheRawOutputAcrossFrames()
+    {
+        using StreamingConv1dState state = new(0, 1);
+        using Tensor first = state.SplitTranspose(0, Make([1, 2], 1, 2), 2, 0);
+        using Tensor second = state.SplitTranspose(0, Make([3, 4], 1, 2), 2, 0);
+        Assert.Equal(new float[] { 1, 2 }, Read(first));
+        Assert.Equal(new float[] { 3, 4 }, Read(second));
+    }
+
+    [Fact]
     public void ReusingASlotWithAnotherShapeIsRejected()
     {
         using StreamingConv1dState state = new(1, 1);
