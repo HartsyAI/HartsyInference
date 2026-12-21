@@ -6,8 +6,7 @@ namespace HartsyInference.Cuda;
 /// F16 in/out.</para>
 ///
 /// <para><b>Alignment.</b> The kernel omits per-element bounds checks for speed, so it only handles
-/// <c>M%16==0, N%8==0, K%16==0</c>. Use <see cref="IsAligned"/> to decide; unaligned shapes must fall back
-/// to cuBLAS.</para>
+/// complete tiles whose grid and 32-bit element offsets fit. Use <see cref="IsAligned"/> to decide when to fall back to cuBLAS.</para>
 ///
 /// <para><b>Validation-pending.</b> The PTX fragment layout has not been verified on GPU. Gate any production
 /// use behind a benchmark + a numerical diff against cuBLAS (see <c>TensorCoreGemmTests</c>); the engine keeps
@@ -34,7 +33,14 @@ public sealed class TensorCoreGemm : IDisposable
     }
 
     /// <summary>Whether the kernel can handle these dimensions without bounds checks.</summary>
-    public static bool IsAligned(int m, int n, int k) => (m % 16) == 0 && (n % 8) == 0 && (k % 16) == 0;
+    public static bool IsAligned(int m, int n, int k)
+    {
+        // PTX widens each zero-based element offset only after computing it in u32.
+        const long maxElements = 1L << 32;
+        return m > 0 && n > 0 && k > 0 && m % 16 == 0 && n % 8 == 0 && k % 16 == 0
+            && CudaKernels.GridYzFits(m / 16, 1)
+            && (long)m * k <= maxElements && (long)n * k <= maxElements && (long)m * n <= maxElements;
+    }
 
     /// <summary>Launches the tensor-core GEMM. Caller must have verified <see cref="IsSupported"/> and <see cref="IsAligned"/>. All pointers are device F16 (A, B, C); C is overwritten (no accumulation into existing C).</summary>
     public unsafe void Run(ulong a, ulong b, ulong c, int m, int n, int k, float alpha, nint stream)
@@ -42,7 +48,8 @@ public sealed class TensorCoreGemm : IDisposable
         if (!IsSupported)
             throw new InvalidOperationException("TensorCoreGemm requires SM 8.0+. Check IsSupported first.");
         if (!IsAligned(m, n, k))
-            throw new ArgumentException($"TensorCoreGemm requires M%16==0, N%8==0, K%16==0; got M={m}, N={n}, K={k}.");
+            throw new ArgumentException(
+                $"TensorCoreGemm requires positive 16x8x16 tiles, a valid grid and 32-bit element offsets. Got M={m}, N={n}, K={k}.");
         ThrowIfDisposed();
         EnsureLoaded();
 
