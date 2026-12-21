@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.494
+
+- IndexTTS 2.0 and 2.5 load both standalone and wrapped BigVGAN weights. Their emotion classifier can run offline with the packaged weights, configuration and tokenizer.
+
 ## alpha.493
 
 - Piper supports resolved safetensors voices, checks both weights and voice configuration during prefetch, and honors speaking speed in regular and streaming speech.

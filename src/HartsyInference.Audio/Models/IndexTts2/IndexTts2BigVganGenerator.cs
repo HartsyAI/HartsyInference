@@ -44,24 +44,28 @@ internal sealed unsafe class IndexTts2BigVganGenerator : IDisposable
         }
     }
 
-    /// <param name="prefix">e.g. <c>generator</c> — the real checkpoint's own top-level module name.</param>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
+    /// <summary>The original checkpoint wraps its weights in generator. Single-module repacks keep the same keys at the root.</summary>
+    internal static string WeightPrefix(IReadOnlyDictionary<string, Tensor> weights)
+        => weights.ContainsKey("generator.conv_pre.bias") ? "generator." : "";
+
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        _convPreW = Own(WeightNormFusion.Compose(w, $"{prefix}.conv_pre"));
-        _convPreB = TensorCasts.EnsureF32(w[$"{prefix}.conv_pre.bias"]);
+        string prefix = WeightPrefix(w);
+        _convPreW = Own(WeightNormFusion.Compose(w, $"{prefix}conv_pre"));
+        _convPreB = TensorCasts.EnsureF32(w[$"{prefix}conv_pre.bias"]);
 
         for (int i = 0; i < _numStages; i++)
         {
-            _upsW[i] = Own(WeightNormFusion.Compose(w, $"{prefix}.ups.{i}.0"));
-            _upsB[i] = TensorCasts.EnsureF32(w[$"{prefix}.ups.{i}.0.bias"]);
+            _upsW[i] = Own(WeightNormFusion.Compose(w, $"{prefix}ups.{i}.0"));
+            _upsB[i] = TensorCasts.EnsureF32(w[$"{prefix}ups.{i}.0.bias"]);
             for (int j = 0; j < _resblocks[i].Length; j++)
-                _resblocks[i][j].LoadWeights(w, $"{prefix}.resblocks.{i * _resblocks[i].Length + j}");
+                _resblocks[i][j].LoadWeights(w, $"{prefix}resblocks.{i * _resblocks[i].Length + j}");
         }
 
         int finalCh = _cfg.UpsampleInitialChannel / (1 << _numStages);
         _activationPost = new AntiAliasedSnake(finalCh);
-        _activationPost.LoadWeights(w, $"{prefix}.activation_post");
-        _convPostW = Own(WeightNormFusion.Compose(w, $"{prefix}.conv_post"));
+        _activationPost.LoadWeights(w, $"{prefix}activation_post");
+        _convPostW = Own(WeightNormFusion.Compose(w, $"{prefix}conv_post"));
     }
 
     /// <summary>Synthesizes 22050 Hz PCM from an 80-band mel <c>[1, inChannels, T]</c> (channel-first — the
