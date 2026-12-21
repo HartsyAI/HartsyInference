@@ -1,3 +1,6 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends.Contracts;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Tensors;
@@ -76,13 +79,30 @@ public sealed partial class CudaBackend
         int* data = (int*)indices.DataPointer;
         for (long start = 0; start < rows;)
         {
-            int count = (int)Math.Min(rows - start, int.MaxValue);
+            // Bound the work before reporting a bad index even in a very large tensor.
+            int count = (int)Math.Min(rows - start, 16 * 1024);
             ReadOnlySpan<int> chunk = new(data + start, count);
-            int invalid = chunk.IndexOfAnyExceptInRange(0, last);
+            int invalid = FirstInvalidModulationIndex(chunk, last);
             if (invalid >= 0)
                 throw new ArgumentOutOfRangeException(nameof(mod), chunk[invalid], $"Modulation row {start + invalid} requires an index in [0, {last}].");
             start += count;
         }
+    }
+
+    // Avoid tiered JIT warmup on short runs where the index scan can dominate a launch.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int FirstInvalidModulationIndex(ReadOnlySpan<int> indices, int last)
+    {
+        if (Vector.IsHardwareAccelerated && indices.Length >= Vector<int>.Count)
+        {
+            // Seed with the last vector to cover any tail dropped by the cast.
+            Vector<uint> maximum = Vector.AsVectorUInt32(new Vector<int>(indices[^Vector<int>.Count..]));
+            foreach (Vector<uint> block in MemoryMarshal.Cast<int, Vector<uint>>(indices))
+                maximum = Vector.Max(maximum, block);
+            // Unsigned comparison also rejects every negative index.
+            if (Vector.LessThanOrEqualAll(maximum, new Vector<uint>((uint)last))) return -1;
+        }
+        return indices.IndexOfAnyExceptInRange(0, last);
     }
 
     private static void RequireModulationRow(Tensor? table, long offset, int width)
