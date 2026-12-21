@@ -46,6 +46,37 @@ public sealed class Fp8ActivationScaleGpuTests
         }
     }
 
+    [ActivationTheory]
+    [InlineData(1)]
+    [InlineData(0x001fffff)]
+    [InlineData(0x00200000)]
+    [InlineData(0x00200001)]
+    [InlineData(0x3f800000)]
+    public void FusedAffineUsesTheStandaloneScaleRule(int scaleBits)
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.EnableModulateEmitFp8 = true;
+        float scale = BitConverter.Int32BitsToSingle(scaleBits);
+        using Tensor consumer = new(new TensorShape(4, 4), DType.F8E4M3) { Fp8InputScaleFactor = scale };
+        using Tensor input = new(new TensorShape(2, 4), DType.F32);
+        using Tensor output = new(input.Shape, DType.F8E4M3);
+        using Tensor gains = new(input.Shape, DType.F32);
+        using Tensor shifts = new(input.Shape, DType.F32);
+        using Tensor indices = new(new TensorShape(2), DType.I32);
+        indices.AsSpan<int>()[0] = 1;
+        indices.AsSpan<int>()[1] = 0;
+        gains.AsSpan<float>().Clear();
+        gains.AsSpan<float>()[4] = 1;
+        shifts.AsSpan<float>().Clear();
+        shifts.AsSpan<float>()[3] = scale;
+        float[] values = [scale, -scale, 0, scale * 448, 0, scale, -scale * 224, 0];
+        values.CopyTo(input.AsSpan<float>());
+
+        Assert.True(backend.TryAffineBroadcastRowIndexedToFp8(output, input, gains, shifts, indices, consumer));
+        byte[] expected = [0x40, 0xb8, 0, 0x7e, 0, 0x38, 0xf6, 0x38];
+        Assert.Equal(expected, output.AsReadOnlySpan<byte>().ToArray());
+    }
+
     private sealed class ActivationTheoryAttribute : TheoryAttribute
     {
         public ActivationTheoryAttribute()
