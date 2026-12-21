@@ -1,5 +1,5 @@
-// y = x · Wᵀ with W an MXFP4 weight kept packed: E2M1 nibbles (low nibble the even column) and one E8M0 scale per 32 columns, element
-// w = E2M1(nibble) · 2^(scale − 127). One block per output row; its threads stride the columns for every input row, then reduce.
+// y = x Â· Wáµ€ with W an MXFP4 weight kept packed: E2M1 nibbles (low nibble the even column) and one E8M0 scale per 32 columns, element
+// w = E2M1(nibble) Â· 2^(scale âˆ’ 127). One block per output row; its threads stride the columns for every input row, then reduce.
 // Matches Mxfp4LinearReference.Apply (Core). Sums are tree-ordered, so values agree with the sequential reference to rounding.
 
 #define MXFP4_LINEAR_THREADS 256
@@ -32,7 +32,14 @@ __global__ void mxfp4_linear_f32(
             float mag = kE2M1Magnitude[nib & 7u];
             float w = (nib & 8u) ? -mag : mag;
             float scale = exp2f((float)scales[(size_t)o * blocksPerRow + c / 32u] - 127.0f);
-            acc += input[(size_t)r * cols + c] * w * scale;
+            float x = input[(size_t)r * cols + c];
+            // Nonzero E2M1 magnitudes are 0.5 to 6. Apply the power of two first only when it
+            // brings an extreme input toward the normal range, before x * w can overflow or underflow.
+            float ax = fabsf(x);
+            bool scaleFirst = (ax > 0x1p125f && scale < 1.0f) || (ax < 0x1p-125f && scale > 1.0f);
+            float first = scaleFirst ? scale : w;
+            float second = scaleFirst ? w : scale;
+            acc = fmaf(x * first, second, acc);
         }
         partial[tid] = acc;
         __syncthreads();
