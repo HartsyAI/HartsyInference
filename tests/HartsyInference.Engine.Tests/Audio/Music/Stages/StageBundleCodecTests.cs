@@ -276,6 +276,7 @@ public sealed class StageBundleCodecTests
         {
             Prompt = "p", Genre = "g", Duration = 30.5, Seed = 9, InferSteps = 12, CfgScale = 1.5, Temperature = 0.8, TopK = 40, TopP = 0.9, RepetitionPenalty = 1.1,
             Yue2Cot = "full", Yue2Abc = "X:1\n", Yue2PenaltyWindow = 64, Yue2MinTokens = 10, WavFormat = HartsyInference.Audio.Io.WavSampleFormat.Float32,
+            Cleanup = "buzz",
         };
 
         SortedDictionary<string, string> fields = MusicRequestFields.Describe(request);

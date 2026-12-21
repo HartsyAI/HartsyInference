@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
@@ -9,7 +10,11 @@ namespace HartsyInference.Audio.Pipelines;
 
 /// <summary>A song from ACE Music V1 Flash.</summary>
 /// <param name="Song">The plan, the score and the music tokens behind the audio.</param>
-public sealed record AceFlashResult(float[] Left, float[] Right, AceFlashSong Song);
+public sealed record AceFlashResult(float[] Left, float[] Right, AceFlashSong Song)
+{
+    /// <summary>Whether cleanup found and removed the frame pattern; null when cleanup was off.</summary>
+    public bool? PatternRemoved { get; init; }
+}
 
 /// <summary>ACE Music V1 Flash from a description and lyrics to 48 kHz stereo: the language model writes a plan, a score if asked, and music tokens,
 /// the flow stage turns them into audio latents and the decoder into samples. The stages take turns on the device, so the card needs room for
@@ -84,11 +89,15 @@ public sealed class AceFlashPipeline : IDisposable
     }
 
     /// <summary>Writes one song.</summary>
-    /// <param name="progress">Gets the stage (<c>plan</c>, <c>score</c>, <c>tokens</c>, <c>flow</c> or <c>decode</c>), what is done of it and how much it has; the
+    /// <param name="progress">Gets the stage (<c>plan</c>, <c>score</c>, <c>tokens</c>, <c>flow</c>, <c>decode</c> or <c>cleanup</c>), what is done of it and how much it has; the
     /// language model may finish before its limit.</param>
     /// <exception cref="ArgumentException">See <see cref="AceFlashSongRequest.Validate"/>.</exception>
     public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, Action<string, int, int>? progress = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default) => Generate(backend, request, AudioCleanupLevel.Off, progress, cancel);
+
+    /// <summary>Writes one song with optional audio cleanup before loudness adjustment.</summary>
+    public AceFlashResult Generate(IBackend backend, AceFlashSongRequest request, AudioCleanupLevel cleanup,
+        Action<string, int, int>? progress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(request);
@@ -126,9 +135,20 @@ public sealed class AceFlashPipeline : IDisposable
 
         (float[] left, float[] right) = Stage(backend, _decoder.EnumerateWeights(), () =>
             _decoder.Decode(backend, latents, (done, chunks) => progress?.Invoke("decode", done, chunks), cancel));
+        Report("audio decoder");
+        bool? patternRemoved = null;
+        if (cleanup != AudioCleanupLevel.Off)
+        {
+            progress?.Invoke("cleanup", 0, 1);
+            AudioCleanupSettings settings = new() { Level = cleanup, PeriodSamples = AceFlashDecoder.SamplesPerFrame };
+            AudioCleanupResult cleaned = AudioCleanup.Apply([left, right], AceFlashDecoder.SampleRate, settings, cancel);
+            (left, right, patternRemoved) = (cleaned.Channels[0], cleaned.Channels[1], cleaned.PatternRemoved);
+            progress?.Invoke("cleanup", 1, 1);
+            Report($"cleanup ({cleanup}), frame pattern {(cleaned.PatternRemoved ? "removed" : "not found")}");
+        }
         float gain = AceFlashMaster.Apply(left, right);
-        Report($"audio decoder, {left.Length / (double)AceFlashDecoder.SampleRate:0.0} s of audio, gain {gain:0.00}");
-        return new AceFlashResult(left, right, song);
+        Report($"loudness, {left.Length / (double)AceFlashDecoder.SampleRate:0.0} s of audio, gain {gain:0.00}");
+        return new AceFlashResult(left, right, song) { PatternRemoved = patternRemoved };
 
         Tensor Encode(AceFlashTextEncoder encoder, string text)
         {

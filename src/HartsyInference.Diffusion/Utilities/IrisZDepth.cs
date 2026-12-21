@@ -1,3 +1,5 @@
+using HartsyInference.Core.Numerics;
+
 namespace HartsyInference.Diffusion.Utilities;
 
 /// <summary>Host-side depth math for Iris-Z (speridlabs/iris-z-sdk <c>iris_z/depth.py</c> and the ensemble helpers of
@@ -317,13 +319,7 @@ public static class IrisZDepth
         return (Percentile(real.AsSpan(0, count), lowPercent), Percentile(real.AsSpan(0, count), highPercent));
     }
 
-    private static double Percentile(ReadOnlySpan<float> sorted, double percent)
-    {
-        double position = percent / 100.0 * (sorted.Length - 1);
-        int below = (int)Math.Floor(position);
-        int above = Math.Min(below + 1, sorted.Length - 1);
-        return sorted[below] + (sorted[above] - (double)sorted[below]) * (position - below);
-    }
+    private static double Percentile(ReadOnlySpan<float> sorted, double percent) => SampleQuantile.OfSorted(sorted, percent / 100.0);
 
     private static float Median(Span<float> values)
     {

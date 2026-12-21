@@ -88,6 +88,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
+    <Compile Include="..\Shared\E4m3FnTorchTable.cs" Link="Shared\E4m3FnTorchTable.cs" />
   </ItemGroup>
 
   <ItemGroup>

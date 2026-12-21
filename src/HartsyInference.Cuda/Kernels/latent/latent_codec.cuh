@@ -28,14 +28,19 @@ __device__ __forceinline__ float lc_decode_e4m3(unsigned int code)
     return __fmul_rn(sign, __int_as_float(((e + 120) << 23) | (m << 20)));
 }
 
-// Round-to-nearest-even e4m3fn encode; the sign of a zero is kept and anything past 464 becomes NaN (0x7F).
+// Round-to-nearest-even e4m3fn encode; the sign of a zero is kept. Saturating (cvt.rn.satfinite): anything past 464,
+// infinities included, gives +-448 (0x7E); only NaN gives the NaN code 0x7F.
 __device__ __forceinline__ unsigned int lc_encode_e4m3(float value)
 {
     const unsigned int bits = (unsigned int)__float_as_int(value);
     const unsigned int sign = (bits >> 24) & 0x80u;
     const float mag = fabsf(value);
     unsigned int code;
-    if (mag < 0.015625f)
+    if (mag != mag)
+    {
+        code = 0x7Fu;
+    }
+    else if (mag < 0.015625f)
     {
         code = (unsigned int)rintf(__fmul_rn(mag, 512.0f));
     }
@@ -44,7 +49,7 @@ __device__ __forceinline__ unsigned int lc_encode_e4m3(float value)
         const unsigned int m = bits & 0x7FFFFFFFu;
         const unsigned int rounded = (m + 0x7FFFFu + ((m >> 20) & 1u)) >> 20;
         const unsigned int c = rounded - 960u;
-        code = c > 0x7Eu ? 0x7Fu : c;
+        code = c > 0x7Eu ? 0x7Eu : c;
     }
     return sign | code;
 }

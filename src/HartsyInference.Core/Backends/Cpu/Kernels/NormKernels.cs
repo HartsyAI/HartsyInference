@@ -47,6 +47,13 @@ public static class NormKernels
 
                 float mean = sum / groupSize;
                 float variance = sumSq / groupSize - mean * mean;
+                if (NeedsCenteredVariance(mean, variance))
+                {
+                    long first = (n * C + channelStart) * spatialSize;
+                    NormalizeCentered(pOut + first, pIn + first, pWeight + channelStart, pBias + channelStart,
+                        channelsPerGroup, spatialSize, eps);
+                    continue;
+                }
                 float invStd = 1.0f / MathF.Sqrt(variance + eps);
 
                 // Normalize and apply affine transform
@@ -90,6 +97,11 @@ public static class NormKernels
 
             float mean = sum / lastDim;
             float variance = sumSq / lastDim - mean * mean;
+            if (NeedsCenteredVariance(mean, variance))
+            {
+                NormalizeCentered(pOut + baseIdx, pIn + baseIdx, pWeight, pBias, lastDim, 1, eps);
+                continue;
+            }
             float invStd = 1.0f / MathF.Sqrt(variance + eps);
 
             int i = 0;
@@ -249,6 +261,32 @@ public static class NormKernels
                 long idx = baseIdx + i;
                 pOut[idx] = pIn[idx] * invRms * pWeight[i];
             }
+        }
+    }
+
+    // Below 1% relative standard deviation, subtracting the squared mean loses at least 13 mantissa bits.
+    private static bool NeedsCenteredVariance(float mean, float variance) =>
+        !float.IsFinite(variance) || variance < 0.0001f * mean * mean;
+
+    private static unsafe void NormalizeCentered(float* output, float* input, float* weight, float* bias,
+        long features, long spatialSize, float eps)
+    {
+        long count = features * spatialSize;
+        double sum = 0;
+        for (long i = 0; i < count; i++) sum += input[i];
+        double mean = sum / count;
+        double squares = 0;
+        for (long i = 0; i < count; i++)
+        {
+            double delta = input[i] - mean;
+            squares += delta * delta;
+        }
+        double invStd = 1.0 / Math.Sqrt(squares / count + eps);
+        for (long c = 0; c < features; c++)
+        {
+            long start = c * spatialSize;
+            for (long i = start; i < start + spatialSize; i++)
+                output[i] = (float)((input[i] - mean) * invStd * weight[c] + bias[c]);
         }
     }
 

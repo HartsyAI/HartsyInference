@@ -123,6 +123,9 @@ public static class AudioModelCache
         AudioStandIns.Resync(CacheRoot);
         if (IsUsableFile(localPath)) return (localPath, false);
 
+        // A local-only caller must not even join another host's in-flight download.
+        if (DownloadPermission.IsLocalOnly) DownloadPermission.Demand(filename);
+
         // Coalesce concurrent requests for the same file so we don't double-download.
         Task<string> downloadTask;
         lock (_inflightLock)
@@ -225,6 +228,7 @@ public static class AudioModelCache
         {
             return true;
         }
+        if (DownloadPermission.IsLocalOnly) return false;
         string endpoint = Environment.GetEnvironmentVariable("HF_ENDPOINT") ?? DefaultEndpoint;
         string url = $"{endpoint}/{hfRepoId}/resolve/{revision}/{filename}";
         using HttpRequestMessage request = new(HttpMethod.Head, url);

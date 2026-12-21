@@ -58,7 +58,8 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
         _mtp = new Qwen3MtpCodePredictor(cfg);
         _vocoder = new Qwen3TtsVocoder(cfg.Vocoder);
         _refCodec = new MimiModel(cfg.Codec);
-        _ecapa = new EcapaSpeakerEncoder(ecapa ?? EcapaConfig.Default);
+        // Base checkpoints inject the speaker vector directly into the talker without a projection.
+        _ecapa = new EcapaSpeakerEncoder(ecapa ?? new EcapaConfig { EmbeddingDim = cfg.Talker.HiddenSize });
     }
 
     public Qwen3TtsTalker Talker => _talker;

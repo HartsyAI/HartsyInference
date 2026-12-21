@@ -43,7 +43,7 @@ internal static class IndexTts2Model
     internal const string CamplusFile = "campplus_cn_common.bin";
     internal const string BigVganFile = "bigvgan_generator.pt";
     internal const string QwenDir = "qwen0.6bemo4-merge";
-    internal static readonly string[] QwenFiles = ["config.json", "model.safetensors", "tokenizer.json", "chat_template.jinja"];
+    internal static readonly string[] QwenFiles = ["config.json", "model.safetensors", "tokenizer.json"];
 
     /// <summary>True for the 2.0 checkpoint (exactly <c>2.0</c>, <c>v2_0</c> or <c>IndexTeam/IndexTTS-2</c>); everything else, including no variant and any other custom repo id, is 2.5.</summary>
     internal static bool IsV2_0(string? variant)

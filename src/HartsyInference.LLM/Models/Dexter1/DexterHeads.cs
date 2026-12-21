@@ -126,6 +126,8 @@ public sealed class DexterHeads : IDisposable
     /// product with the patch's key.</summary>
     internal PatchScores Score(IBackend backend, Tensor hidden, DexterPrefixLayout layout, int pointerFirst, int pointerRows)
     {
+        // Pointer coordinates use F32 heads and need the precision of the upstream F32 reference.
+        using ExactGemmScope exact = new(backend);
         int attn = _config.PointerHiddenSize, length = layout.Length, prompt = layout.PromptLength;
         int[] patches = [.. Enumerable.Range(0, length).Where(layout.IsPatch)];
         int n = patches.Length;

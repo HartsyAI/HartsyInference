@@ -683,6 +683,7 @@ public static class GenerationDispatch
             TimeSignature = parameters.GetStringOrNull("time-signature"),
             VocalLanguage = parameters.GetStringOrNull("language"),
             WholeSong = parameters.GetBool("whole-song", false),
+            Cleanup = parameters.GetStringOrNull("cleanup"),
             Yue2Cot = parameters.Get("cot"),
             Yue2Abc = parameters.Get("abc"),
             Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),

@@ -78,31 +78,34 @@ public sealed class VibeVoicePipeline : IDisposable
         _speechBiasFactor = bias;
     }
 
-    /// <summary>Loads VibeVoice-1.5B from the HartsyInference cache (downloads on first
-    /// use). Returns a fully-wired pipeline ready to synthesize.</summary>
+    /// <summary>The repository for the standard VibeVoice voice model.</summary>
+    public const string Repo = "microsoft/VibeVoice-1.5B";
+
+    /// <summary>Files for prefetch and synthesis. A packaged checkpoint replaces the complete upstream shard set.</summary>
+    public static IReadOnlyList<AudioModelFile> ModelFiles => FilesFor(Repo);
+
+    internal static IReadOnlyList<AudioModelFile> FilesFor(string repo)
+        => AudioModelCache.TryGetLocal(repo, "model.safetensors", "tts") is not null
+            ? [new("model.safetensors"), new("config.json")]
+            : [new("model-00001-of-00003.safetensors"), new("model-00002-of-00003.safetensors"),
+               new("model-00003-of-00003.safetensors"), new("model.safetensors.index.json"), new("config.json")];
+
+    /// <summary>Loads the selected checkpoint from the audio cache.</summary>
     public static async Task<VibeVoicePipeline> LoadAsync(CancellationToken ct = default)
     {
-        string repoDir = AudioModelCache.GetRepoDirectory("microsoft/VibeVoice-1.5B", "tts");
-        await Task.WhenAll(
-            AudioModelCache.GetAsync("microsoft/VibeVoice-1.5B", "model-00001-of-00003.safetensors", category: "tts", ct: ct),
-            AudioModelCache.GetAsync("microsoft/VibeVoice-1.5B", "model-00002-of-00003.safetensors", category: "tts", ct: ct),
-            AudioModelCache.GetAsync("microsoft/VibeVoice-1.5B", "model-00003-of-00003.safetensors", category: "tts", ct: ct),
-            AudioModelCache.GetAsync("microsoft/VibeVoice-1.5B", "model.safetensors.index.json", category: "tts", ct: ct),
-            AudioModelCache.GetAsync("microsoft/VibeVoice-1.5B", "config.json", category: "tts", ct: ct))
+        IReadOnlyDictionary<string, string> paths = await AudioModelCache.FetchAllAsync(Repo, ModelFiles, "tts", ct: ct)
             .ConfigureAwait(false);
-
-        return LoadFromDirectory(repoDir);
-    }
-
-    /// <summary>Wires VibeVoice-1.5B from an already-downloaded repo directory (safetensors shards plus config.json).
-    /// Never touches the network; <see cref="LoadAsync"/> downloads first.</summary>
-    internal static VibeVoicePipeline LoadFromDirectory(string repoDir)
-    {
         VibeVoiceConfig cfg = VibeVoiceConfig.V15B;
         Qwen2Config lmCfg = Qwen2Config.Qwen25_1_5B;
 
         SafeTensorsShardLoader loader = new();
-        loader.LoadDirectory(repoDir);
+        foreach ((string name, string path) in paths)
+        {
+            if (name.EndsWith(".safetensors", StringComparison.Ordinal))
+            {
+                loader.LoadShard(path);
+            }
+        }
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
 
         VibeVoiceTokenizer tokenizer = new();

@@ -221,7 +221,7 @@ public sealed class IndexTts2Pipeline : IDisposable
             loaders.Add(bigVganLoader);
             Dictionary<string, Tensor> bigVganWeights = AudioWeightConversion.ToF32(bigVganLoader.GetAllTensors(), converted);
             bigVgan = new IndexTts2BigVganGenerator(resolved.BigVgan);
-            bigVgan.LoadWeights(bigVganWeights, "generator");
+            bigVgan.LoadWeights(bigVganWeights);
 
             if (feat1Path is not null && feat2Path is not null)
             {
@@ -508,7 +508,7 @@ public sealed class IndexTts2Pipeline : IDisposable
         }
     }
 
-    private static readonly string[] QwenFiles = ["config.json", "model.safetensors", "tokenizer.json", "chat_template.jinja"];
+    private static readonly string[] QwenFiles = ["config.json", "model.safetensors", "tokenizer.json"];
 
     /// <summary>Loads the QwenEmotion classifier on first use (see <see cref="LoadAsync"/>'s remarks).</summary>
     private IndexTts2QwenEmotion GetQwenEmotion()
@@ -538,7 +538,7 @@ public sealed class IndexTts2Pipeline : IDisposable
 
                 using FileStream tokenizerStream = File.OpenRead(Path.Combine(_qwenEmoDir, "tokenizer.json"));
                 GgufTokenizer qwenTokenizer = HfTokenizerJson.LoadByteLevelBpe(tokenizerStream);
-                JinjaChatTemplate template = new(File.ReadAllText(Path.Combine(_qwenEmoDir, "chat_template.jinja")));
+                JinjaChatTemplate template = IndexTts2QwenEmotion.Template(_qwenEmoDir);
 
                 TextGenerationPipeline textPipeline = new(transformer, qwenTokenizer, _qwenBackend, template);
                 IndexTts2QwenEmotion loaded = new(textPipeline);
