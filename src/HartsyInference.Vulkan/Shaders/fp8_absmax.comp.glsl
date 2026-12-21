@@ -30,33 +30,34 @@ layout(push_constant) uniform Push {
     uint numBlocks;   // workgroups of the first pass
 } pc;
 
-shared float warp_max[64];
+shared uint warp_max[64];
 
 #include "div_rn.glsl"
-
-float workgroupMax(float v) {
-    v = subgroupMax(v);
-    if (subgroupElect()) warp_max[gl_SubgroupID] = v;
-    barrier();
-    float r = 0.0;
-    if (gl_SubgroupID == 0u) {
-        for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize) r = max(r, warp_max[k]);
-        r = subgroupMax(r);
-    }
-    return r;
-}
+#include "quant_scale.glsl"
 
 void main() {
-    float m = 0.0;
+    uint m = 0u;
     if (FINALIZE) {
-        for (uint i = gl_LocalInvocationIndex; i < pc.numBlocks; i += gl_WorkGroupSize.x) m = max(m, scratch[1u + i]);
-        m = workgroupMax(m);
-        if (gl_LocalInvocationIndex == 0u) scratch[0] = m > 0.0 ? divRn(m, 448.0) : 1.0;
-        return;
+        for (uint i = gl_LocalInvocationIndex; i < pc.numBlocks; i += gl_WorkGroupSize.x)
+            m = max(m, floatBitsToUint(scratch[1u + i]));
+    } else {
+        uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+        for (uint i = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex; i < pc.n; i += stride)
+            m = max(m, magnitudeBits(float(x[i])));
     }
-    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
-    for (uint i = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex; i < pc.n; i += stride)
-        m = max(m, abs(float(x[i])));
-    m = workgroupMax(m);
-    if (gl_LocalInvocationIndex == 0u) scratch[1u + gl_WorkGroupID.x] = m;
+    m = subgroupMax(m);
+    if (subgroupElect()) warp_max[gl_SubgroupID] = m;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        uint peak = 0u;
+        for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize)
+            peak = max(peak, warp_max[k]);
+        peak = subgroupMax(peak);
+        if (subgroupElect()) {
+            if (!FINALIZE) scratch[1u + gl_WorkGroupID.x] = uintBitsToFloat(peak);
+            else if (peak == 0u) scratch[0] = 1.0;
+            else if (peak < 0x04e00000u) scratch[0] = uintBitsToFloat(tinyScaleBits(peak, 448u));  // 448 * 2^-126
+            else scratch[0] = divRn(uintBitsToFloat(peak), 448.0);
+        }
+    }
 }
