@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.496
+
+- Bark uses the same checkpoint resolver for installation and speech, so an installed `pytorch_model.bin` loads offline without a missing-file error.
+
 ## alpha.495
 
 - Speaker verification and diarization can share the CAM++ safetensors checkpoint installed for IndexTTS, even when its cache name ends in `.bin`.

@@ -1,4 +1,6 @@
 using System.Net;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.Denoise;
 using HartsyInference.Engine.Audio.Wake;
@@ -84,6 +86,41 @@ public sealed class DownloadPermissionTests : IDisposable
         {
             File.Delete(checkpoint);
             Directory.Delete(encoder);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Theory]
+    [InlineData("model.safetensors")]
+    [InlineData("pytorch_model.bin")]
+    public async Task TtsPrefetchAndLoadingAgreeOnInstalledBarkWeights(string name)
+    {
+        string repo = $"hartsy-tests/bark-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "tts");
+        string path = Path.Combine(folder, name);
+        try
+        {
+            using Tensor marker = new(new TensorShape(1), DType.F32);
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { ["semantic.marker"] = marker });
+            using IDisposable local = DownloadPermission.LocalOnly();
+            AudioModelFile file = Assert.Single(await AudioCheckpoints.ResolveCheckpointFilesAsync(repo, "tts", default));
+            Assert.Equal(new AudioModelFile(name), file);
+            (IReadOnlyDictionary<string, Tensor> dict, IDisposable[] loaders) = await AudioCheckpoints.LoadAsync(repo, "tts", default);
+            try
+            {
+                Assert.Contains("semantic.marker", dict.Keys);
+            }
+            finally
+            {
+                foreach (IDisposable loader in loaders)
+                {
+                    loader.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            File.Delete(path);
             Directory.Delete(folder);
         }
     }

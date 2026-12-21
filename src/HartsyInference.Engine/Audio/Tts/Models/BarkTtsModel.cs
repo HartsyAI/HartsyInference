@@ -9,8 +9,6 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.CheckpointConverters;
-using HartsyInference.ModelAssets.PyTorch;
-using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Audio;
@@ -34,64 +32,53 @@ internal static class BarkTtsModel
         {
             // Bark's text frontend borrows BERT's vocab from a third-party repo.
             List<AudioModelFile> files = [new AudioModelFile("vocab.txt", Repo: "google-bert/bert-base-multilingual-cased")];
-            // Mirrors LoadBarkWeightsAsync's safetensors-then-pickle preference, probed rather than downloaded.
-            bool safetensors = await AudioModelCache.ExistsAsync(Repo, "model.safetensors", "tts", ct: cancel).ConfigureAwait(false);
-            files.Add(new AudioModelFile(safetensors ? "model.safetensors" : "pytorch_model.bin"));
+            files.AddRange(await AudioCheckpoints.ResolveCheckpointFilesAsync(Repo, "tts", cancel).ConfigureAwait(false));
             return files;
         },
         LoadAsync = async (_, _, cancel) =>
         {
             string vocabPath = await AudioModelCache.GetAsync("google-bert/bert-base-multilingual-cased", "vocab.txt", category: "tts", ct: cancel).ConfigureAwait(false);
-            (IReadOnlyDictionary<string, Tensor> dict, IDisposable loader) = await LoadBarkWeightsAsync(cancel).ConfigureAwait(false);
-
-            BarkConfig config = BarkConfig.Full;
-            BarkCausalStage semantic = new BarkCausalStage(config.Stage, config.SemanticInputVocab, config.SemanticOutputVocab);
-            semantic.LoadWeights(dict, "semantic");
-            BarkCausalStage coarse = new BarkCausalStage(config.Stage, config.CoarseVocab, config.CoarseVocab);
-            coarse.LoadWeights(dict, "coarse_acoustics");
-            BarkFineModel fine = new BarkFineModel(config);
-            fine.LoadWeights(dict, "fine_acoustics");
-
-            Dictionary<string, Tensor> codecRaw = new Dictionary<string, Tensor>(StringComparer.Ordinal);
-            foreach (KeyValuePair<string, Tensor> entry in dict)
+            (IReadOnlyDictionary<string, Tensor> dict, IDisposable[] loaders) =
+                await AudioCheckpoints.LoadAsync(Repo, "tts", cancel).ConfigureAwait(false);
+            try
             {
-                if (entry.Key.StartsWith("codec_model.", StringComparison.Ordinal))
+                BarkConfig config = BarkConfig.Full;
+                BarkCausalStage semantic = new BarkCausalStage(config.Stage, config.SemanticInputVocab, config.SemanticOutputVocab);
+                semantic.LoadWeights(dict, "semantic");
+                BarkCausalStage coarse = new BarkCausalStage(config.Stage, config.CoarseVocab, config.CoarseVocab);
+                coarse.LoadWeights(dict, "coarse_acoustics");
+                BarkFineModel fine = new BarkFineModel(config);
+                fine.LoadWeights(dict, "fine_acoustics");
+
+                Dictionary<string, Tensor> codecRaw = new Dictionary<string, Tensor>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, Tensor> entry in dict)
                 {
-                    codecRaw[entry.Key["codec_model.".Length..]] = entry.Value;
+                    if (entry.Key.StartsWith("codec_model.", StringComparison.Ordinal))
+                    {
+                        codecRaw[entry.Key["codec_model.".Length..]] = entry.Value;
+                    }
                 }
+                EnCodec encodec = new EnCodec(EnCodecConfig.EnCodec24kHz);
+                encodec.LoadWeights(MusicGenCheckpointConverter.ConvertEnCodec(codecRaw));
+
+                BarkPipeline pipeline = new BarkPipeline(config, semantic, coarse, fine, encodec);
+                BertWordPieceTokenizer bert = new BertWordPieceTokenizer(vocabPath, lowerCase: false);
+                Logs.Info("[Audio][Bark] Loaded suno/bark (3-stage GPT + EnCodec 24 kHz).");
+
+                // Keep the checkpoint alive: the F32 stage weights reference its tensors.
+                Session session = new(pipeline, config, bert);
+                return new StreamingTtsRunner(config.SampleRate, session.Synthesize, session.SynthesizeStream, [pipeline, .. loaders]);
             }
-            EnCodec encodec = new EnCodec(EnCodecConfig.EnCodec24kHz);
-            encodec.LoadWeights(MusicGenCheckpointConverter.ConvertEnCodec(codecRaw));
-
-            BarkPipeline pipeline = new BarkPipeline(config, semantic, coarse, fine, encodec);
-            BertWordPieceTokenizer bert = new BertWordPieceTokenizer(vocabPath, lowerCase: false);
-            Logs.Info("[Audio][Bark] Loaded suno/bark (3-stage GPT + EnCodec 24 kHz).");
-
-            // Loader kept alive: the F32 stage weights reference its tensors.
-            Session session = new(pipeline, config, bert);
-            return new StreamingTtsRunner(config.SampleRate, session.Synthesize, session.SynthesizeStream, pipeline, loader);
+            catch
+            {
+                foreach (IDisposable loader in loaders)
+                {
+                    loader.Dispose();
+                }
+                throw;
+            }
         },
     };
-
-    /// <summary>Loads the Bark transformers checkpoint — safetensors preferred, pickle fallback.</summary>
-    private static async Task<(IReadOnlyDictionary<string, Tensor> Dict, IDisposable Loader)> LoadBarkWeightsAsync(CancellationToken cancel)
-    {
-        try
-        {
-            string path = await AudioModelCache.GetAsync(Repo, "model.safetensors", category: "tts", ct: cancel).ConfigureAwait(false);
-            SafeTensorsLoader loader = new SafeTensorsLoader();
-            loader.Load(path);
-            return (loader.GetAllTensors(), loader);
-        }
-        catch (FileNotFoundException ex)
-        {
-            Logs.Debug($"[Audio][Bark] No model.safetensors ({ex.Message}); loading pytorch_model.bin.");
-            string path = await AudioModelCache.GetAsync(Repo, "pytorch_model.bin", category: "tts", ct: cancel).ConfigureAwait(false);
-            AnyFormatCheckpointLoader loader = new AnyFormatCheckpointLoader();
-            loader.Load(path);
-            return (loader.GetAllTensors(), loader);
-        }
-    }
 
     private sealed class Session(BarkPipeline pipeline, BarkConfig config, BertWordPieceTokenizer bert)
     {
