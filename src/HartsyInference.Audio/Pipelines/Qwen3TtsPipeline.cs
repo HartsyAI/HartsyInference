@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Audio.Models.QwenTts;
 using HartsyInference.Audio.Preprocessing;
@@ -276,47 +277,57 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
             List<int> generated = new(256);
             bool[] seen = new bool[_cfg.CodecHeadOut];
 
-            for (int f = 0; f < maxFrames; f++)
+            try
             {
-                cancel.ThrowIfCancellationRequested();
-                Tensor hid = curHidden!;
-                // EOS is masked until MinNewTokens frames exist (reference min_new_tokens=2); control ids other
-                // than EOS are always suppressed inside SampleCodebook0 (reference suppress_tokens).
-                int cb0 = _talker.SampleCodebook0(backend, hid, ref rng, CollectionsMarshal.AsSpan(generated),
-                    allowEos: f >= _cfg.MinNewTokens);
-                if (cb0 == _cfg.CodecEos)
+                for (int f = 0; f < maxFrames; f++)
                 {
+                    cancel.ThrowIfCancellationRequested();
+                    Tensor hid = curHidden!;
+                    // EOS is masked until MinNewTokens frames exist (reference min_new_tokens=2); control ids other
+                    // than EOS are always suppressed inside SampleCodebook0 (reference suppress_tokens).
+                    int cb0 = _talker.SampleCodebook0(backend, hid, ref rng, CollectionsMarshal.AsSpan(generated),
+                        allowEos: f >= _cfg.MinNewTokens);
+                    if (cb0 == _cfg.CodecEos)
+                    {
+                        hid.Dispose();
+                        curHidden = null;
+                        break;
+                    }
+                    // Code predictor fills codebooks 1..15 (sampled, as in the reference), conditioned on the talker
+                    // hidden + the codebook-0 embedding (looked up through the talker's codec table).
+                    int[] acoustic;
+                    using (Tensor code0Embed = _talker.CodecEmbedRow(backend, cb0))
+                    {
+                        acoustic = _mtp.PredictFrame(backend, hid, code0Embed, ref rng);
+                    }
                     hid.Dispose();
-                    break;
+                    curHidden = null;
+
+                    int[] frameCodes = new int[_cfg.NumCodeGroups];
+                    frameCodes[0] = MapCodebook0(cb0);
+                    for (int k = 0; k < acoustic.Length && k + 1 < _cfg.NumCodeGroups; k++) frameCodes[k + 1] = acoustic[k];
+                    if (stream is null) frames.Add(frameCodes);
+                    else
+                    {
+                        int[,] frameGrid = new int[_cfg.NumCodeGroups, 1];
+                        for (int k = 0; k < _cfg.NumCodeGroups; k++) frameGrid[k, 0] = frameCodes[k];
+                        onAudio!(_vocoder.DecodeStreaming(backend, frameGrid, stream));
+                    }
+
+                    if ((uint)cb0 < (uint)seen.Length && !seen[cb0]) { seen[cb0] = true; generated.Add(cb0); }
+                    if (DebugCodes) Console.Error.WriteLine($"[qwen3gen] frame {f,3} cb0={cb0,5} acoustic[0..3]={acoustic[0]},{acoustic[1]},{acoustic[2]}");
+                    progress?.Invoke(new GenerationProgress(f + 1, _cfg.MaxNewTokens, sw.Elapsed.TotalMilliseconds));
+
+                    // Next-frame talker input: tts_pad (text) + this frame's 16-codebook codec feedback.
+                    using Tensor e = _talker.EmbedStep(backend, _cfg.TextTtsPad, cb0);   // text_proj(pad) + talker codec_embed[cb0]
+                    _mtp.AddAcousticFeedback(e, acoustic);                          // + sum of the 15 acoustic embeds
+                    curHidden = _talker.Forward(backend, e, 1, pos, cache);
+                    pos++;
                 }
-                // Code predictor fills codebooks 1..15 (sampled, as in the reference), conditioned on the talker
-                // hidden + the codebook-0 embedding (looked up through the talker's codec table).
-                Tensor code0Embed = _talker.CodecEmbedRow(backend, cb0);
-                int[] acoustic = _mtp.PredictFrame(backend, hid, code0Embed, ref rng);
-                code0Embed.Dispose();
-                hid.Dispose();
-
-                int[] frameCodes = new int[_cfg.NumCodeGroups];
-                frameCodes[0] = MapCodebook0(cb0);
-                for (int k = 0; k < acoustic.Length && k + 1 < _cfg.NumCodeGroups; k++) frameCodes[k + 1] = acoustic[k];
-                if (stream is null) frames.Add(frameCodes);
-                else
-                {
-                    int[,] frameGrid = new int[_cfg.NumCodeGroups, 1];
-                    for (int k = 0; k < _cfg.NumCodeGroups; k++) frameGrid[k, 0] = frameCodes[k];
-                    onAudio!(_vocoder.DecodeStreaming(backend, frameGrid, stream));
-                }
-
-                if ((uint)cb0 < (uint)seen.Length && !seen[cb0]) { seen[cb0] = true; generated.Add(cb0); }
-                if (DebugCodes) Console.Error.WriteLine($"[qwen3gen] frame {f,3} cb0={cb0,5} acoustic[0..3]={acoustic[0]},{acoustic[1]},{acoustic[2]}");
-                progress?.Invoke(new GenerationProgress(f + 1, _cfg.MaxNewTokens, sw.Elapsed.TotalMilliseconds));
-
-                // Next-frame talker input: tts_pad (text) + this frame's 16-codebook codec feedback.
-                Tensor e = _talker.EmbedStep(backend, _cfg.TextTtsPad, cb0);   // text_proj(pad) + talker codec_embed[cb0]
-                _mtp.AddAcousticFeedback(e, acoustic);                          // + sum of the 15 acoustic embeds
-                curHidden = _talker.Forward(backend, e, 1, pos, cache);
-                e.Dispose();
-                pos++;
+            }
+            finally
+            {
+                curHidden?.Dispose();
             }
 
             if (stream is not null || frames.Count == 0) return [];
@@ -333,6 +344,10 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
             return _vocoder.Decode(backend, grid);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (ChannelClosedException) when (onAudio is not null)
         {
             throw;
         }
