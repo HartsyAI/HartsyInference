@@ -52,7 +52,14 @@ void main() {
             float mag = E2M1[nib & 7u];
             float w = ((nib & 8u) != 0u) ? -mag : mag;
             float scale = exp2(float(scaleByte(o * blocksPerRow + c / 32u)) - 127.0);
-            acc += x[r * pc.cols + c] * w * scale;
+            // E2M1 magnitudes range from 0.5 to 6 for nonzero codes. Let a compensating
+            // power of two bring an extreme activation into range before multiplying by w.
+            float value = x[r * pc.cols + c];
+            float ax = abs(value);
+            bool scaleFirst = (ax > uintBitsToFloat(252u << 23) && scale < 1.0)
+                           || (ax < uintBitsToFloat(2u << 23) && scale > 1.0);
+            precise float firstProduct = value * (scaleFirst ? scale : w);
+            acc += firstProduct * (scaleFirst ? w : scale);
         }
         partial[lane] = acc;
         barrier();
