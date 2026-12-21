@@ -11,7 +11,7 @@ the NuGet and the runtime loads them from `BaseDirectory/Ptx` (never embedded re
 CUDA kernels here come in two forms, and **not every shipped `.ptx` has a `.cu` in this folder**:
 
 1. **`.cu` source → compiled** (most kernels). Edit the `.cu` here, recompile, copy the `.ptx` to `../Ptx/`.
-2. **Hand-written PTX** (~28 kernels, no `.cu` anywhere). The fundamental ops — `softmax`, `groupnorm`,
+2. **Hand-written PTX** (see [the source allowlist](../../../tools/ptx/ptx.py)). The fundamental ops — `softmax`, `groupnorm`,
    `layernorm`, `geglu`, `cast_*`, `elementwise_*`, `transpose`, `broadcast_add`, `spatial`, and
    **`hgemm_mma_sm80`** — were authored directly as `.ptx` and live **only** in `../Ptx/`. To change one you
    edit the PTX by hand.
@@ -21,6 +21,46 @@ hand PTX is the right tool for MMA instruction selection. The rest are historica
 for them is tracked as a maintainability item in [`docs/Checklists/ROADMAP.md`](../../../docs/Checklists/ROADMAP.md).
 When you next touch one of those, write the `.cu`, verify the new PTX matches within tolerance, then delete
 the hand-PTX.
+
+## Staging the NuGet release
+
+From the repository root use Python 3.10+ and Bash (Git for Windows on Windows). Staging starts with a new directory.
+The default command inventories the tracked release. The package contains a `ptx-manifest.json` with source hashes,
+local includes, the domain's compiler selection and target flags, actual ISA and SM, entry layouts and SHA256 per file.
+The compiler selection describes the build recipe. A tracked snapshot alone cannot establish compiler provenance.
+
+```bash
+python3 tools/ptx/ptx.py stage /tmp/ptx-stage
+dotnet pack HartsyInference.sln -c Release -o artifacts -p:HartsyPtxStage=/tmp/ptx-stage
+python3 tools/ptx/check_consumers.py /tmp/ptx-stage artifacts "$VERSION" --source https://api.nuget.org/v3/index.json
+```
+
+Use the exact package version for `VERSION`. The consumer check restores the local CUDA, Engine and meta-packages into
+separate caches and verifies every file on build and publish for net8.0 and net10.0. Normal project builds still read
+`Ptx/`. Package consumers need neither the build tooling nor a CUDA compiler. The versioned CUDA nupkg itself doubles
+as the offline bundle. Provide its independently trusted SHA256 and a matching source checkout for offline use.
+
+```bash
+python3 tools/ptx/ptx.py restore "$CUDA_NUPKG" "$SHA256" /tmp/ptx-cache
+dotnet build src/HartsyInference.Cuda -c Release -p:HartsyPtxStage=/tmp/ptx-cache
+```
+
+For a clean Linux rebuild, set `HARTSY_NVCC`, `CUDA_LIB` and `CUDA_INC` to the NVIDIA CUDA 13.0.88 compiler, NVRTC
+library directory and complete headers, with matching NVVM, ptxas, CCCL headers and a host C compiler available.
+The rebuild compiles the helper from source and keeps existing build intermediates out of the temporary tree.
+Compare two independent runs, then compare against the tracked stage. Any differences require review before use.
+
+```bash
+python3 tools/ptx/ptx.py stage /tmp/cuda-a --rebuild
+python3 tools/ptx/ptx.py stage /tmp/cuda-b --rebuild
+cmp /tmp/cuda-a/ptx-manifest.json /tmp/cuda-b/ptx-manifest.json
+python3 tools/ptx/ptx.py verify /tmp/cuda-a /tmp/cuda-b/Ptx
+python3 tools/ptx/ptx.py verify /tmp/ptx-stage /tmp/cuda-a/Ptx
+```
+
+Domain scripts accept `--list-release` for the build plan and `--release` for the same set including their tuned
+`RELEASE_ARCH`. When migrating a handwritten module, remove its allowlist entry in the same change. Keep the
+checkout PTX until clean compiler comparisons and generation parity support switching the release input.
 
 ## Compiling
 

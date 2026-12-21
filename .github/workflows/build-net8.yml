@@ -7,7 +7,7 @@ name: Build net8.0
 # kept in sync. Nothing is pushed.
 on:
   pull_request:
-    paths: ['src/**', 'Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', '.github/workflows/build-net8.yml']
+    paths: ['src/**', 'tools/ptx/**', 'Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', '.github/workflows/build-net8.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,4 +24,10 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-      - run: dotnet pack HartsyInference.sln -c Release -o "$RUNNER_TEMP/packages"
+      - name: Check CUDA inventory and stage release assets
+        run: |
+          python3 tools/ptx/test_ptx.py
+          python3 tools/ptx/ptx.py stage "$RUNNER_TEMP/cuda-stage"
+      - run: dotnet pack HartsyInference.sln -c Release -o "$RUNNER_TEMP/packages" -p:HartsyPtxStage="$RUNNER_TEMP/cuda-stage"
+      - name: Check the packed CUDA payload
+        run: python3 tools/ptx/ptx.py verify "$RUNNER_TEMP/cuda-stage" "$RUNNER_TEMP/packages"/HartsyInference.Cuda.*.nupkg
