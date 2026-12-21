@@ -91,6 +91,7 @@ public sealed class HuggingFaceClient : IDisposable
 
         Logs.Debug($"HuggingFace: searching models query=\"{query}\" tag=\"{tag}\" limit={limit}");
 
+        if (DownloadPermission.IsLocalOnly) DownloadPermission.Demand("model metadata");
         HttpResponseMessage response = await _httpClient.GetAsync(url, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(response, $"search models (query=\"{query}\")").ConfigureAwait(false);
 
@@ -117,6 +118,7 @@ public sealed class HuggingFaceClient : IDisposable
         string url = $"{ApiUrl}/{repoId}";
         Logs.Debug($"HuggingFace: fetching model info for \"{repoId}\"");
 
+        if (DownloadPermission.IsLocalOnly) DownloadPermission.Demand("model metadata");
         HttpResponseMessage response = await _httpClient.GetAsync(url, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(response, $"get model info for \"{repoId}\"").ConfigureAwait(false);
 
@@ -309,6 +311,7 @@ public sealed class HuggingFaceClient : IDisposable
     {
         using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
+        if (DownloadPermission.IsLocalOnly) DownloadPermission.Demand("model metadata");
         HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         try
         {
@@ -359,6 +362,7 @@ public sealed class HuggingFaceClient : IDisposable
         string url = $"{ApiUrl}/{repoId}";
         Logs.Debug($"HuggingFace: listing files for \"{repoId}\"");
 
+        if (DownloadPermission.IsLocalOnly) DownloadPermission.Demand("model metadata");
         HttpResponseMessage response = await _httpClient.GetAsync(url, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(response, $"list files for \"{repoId}\"").ConfigureAwait(false);
 

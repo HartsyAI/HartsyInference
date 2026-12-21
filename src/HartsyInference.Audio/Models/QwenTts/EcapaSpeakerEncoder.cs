@@ -6,14 +6,14 @@ namespace HartsyInference.Audio.Models.QwenTts;
 
 /// <summary>ECAPA-TDNN speaker encoder for Qwen3-TTS x-vector voice cloning — a faithful port of the Base
 /// checkpoint's <c>Qwen3TTSSpeakerEncoder</c> (<c>speaker_encoder.*</c>). Takes a 128-bin log-mel
-/// <c>[1, 128, T]</c> and returns the <c>enc_dim</c> (2048) x-vector <c>[1, 2048]</c>, which the talker injects
+/// <c>[1, 128, T]</c> and returns an x-vector <c>[1, enc_dim]</c> (1024 for 0.6B, 2048 for 1.7B), which the talker injects
 /// directly into the codec stream at the speaker position.
 ///
 /// <para>Topology (NO BatchNorm — the reference TDNN blocks are Conv1d+ReLU only): a TDNN stem
 /// (<c>blocks.0</c>, Conv1d k5) → three SE-Res2Net blocks (<c>blocks.1..3</c>: tdnn1 k1 → nested Res2Net
 /// (chunk×scale, cascaded k3 TDNNs) → tdnn2 k1 → squeeze-excite → +residual) → multi-layer aggregation (concat
 /// the three SE-Res2 outputs = 1536 → <c>mfa</c> Conv1d k1 + ReLU) → attentive statistics pooling
-/// (<c>asp.tdnn</c>+ReLU → tanh → <c>asp.conv</c> → softmax → weighted mean‖std) → <c>fc</c> Conv1d 3072→2048.
+/// (<c>asp.tdnn</c>+ReLU → tanh → <c>asp.conv</c> → softmax → weighted mean‖std) → <c>fc</c> Conv1d 3072→enc_dim.
 /// No post-fc projection.</para></summary>
 public sealed unsafe class EcapaSpeakerEncoder : IDisposable
 {
@@ -23,7 +23,7 @@ public sealed unsafe class EcapaSpeakerEncoder : IDisposable
     private Tensor? _mfaW, _mfaB;                    // mfa.conv (1536→1536, k1)
     private Tensor? _aspTdnnW, _aspTdnnB;            // asp.tdnn.conv (4608→128, k1)
     private Tensor? _aspConvW, _aspConvB;            // asp.conv (128→1536, k1)
-    private Tensor? _fcW, _fcB;                      // fc (3072→2048, k1)
+    private Tensor? _fcW, _fcB;                      // fc (3072→enc_dim, k1)
     private int _disposed;
 
     public EcapaConfig Config => _cfg;
@@ -86,7 +86,7 @@ public sealed unsafe class EcapaSpeakerEncoder : IDisposable
         Tensor pooled = AttentiveStatPooling(backend, mfa, mfaCh, t);   // [1, 1, 2*mfaCh]
         mfa.Dispose();
 
-        // fc: Conv1d(3072→2048, k1). Output IS the x-vector (no bn/proj).
+        // fc: Conv1d(3072→enc_dim, k1). Output IS the x-vector (no bn/proj).
         Tensor emb = WhisperOps.ProjectLinear(backend, pooled, _fcW!, _fcB, 1, 1, 2 * mfaCh, _cfg.EmbeddingDim);
         pooled.Dispose();
 

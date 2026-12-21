@@ -9,6 +9,30 @@ namespace HartsyInference.Core.Configuration;
 /// process-wide, because a load fetches from whichever thread runs it, and the scopes must be disposed in reverse order.</remarks>
 public static class DownloadPermission
 {
+    private static readonly AsyncLocal<bool> _localOnly = new();
+
+    /// <summary>Whether this operation must resolve assets exclusively from local files.</summary>
+    public static bool IsLocalOnly => _localOnly.Value;
+
+    /// <summary>Disables model network access for the current execution context and its children.
+    /// Unlike the CLI override this restricts even hosts with downloads enabled, without changing other calls.</summary>
+    public static IDisposable LocalOnly() => new LocalScope();
+
+    private sealed class LocalScope : IDisposable
+    {
+        private readonly bool _previous = IsLocalOnly;
+        private bool _disposed;
+
+        internal LocalScope() => _localOnly.Value = true;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _localOnly.Value = _previous;
+        }
+    }
+
     private static readonly object _gate = new();
     private static string? _refusal;
 
@@ -22,6 +46,10 @@ public static class DownloadPermission
     /// <exception cref="DownloadRefusedException">The setting is off, or a <see cref="Refuse"/> is in force and the setting does not say yes.</exception>
     public static void Demand(string what)
     {
+        if (IsLocalOnly)
+        {
+            throw new DownloadRefusedException("Required model files are missing. Install or repair the model before use.");
+        }
         string? why;
         lock (_gate)
         {

@@ -47,6 +47,9 @@ public sealed class SheetSage2Pipeline : IDisposable
         _loader = loader;
     }
 
+    /// <summary>Shares YuE2's cache directory for both prefetch and loading.</summary>
+    public const string CacheCategory = "music";
+
     /// <summary>Files the repo contributes. The checkpoint sits under the YuE2 repo because SheetSage2 ships with
     /// it, and the category is <c>"music"</c> for the same reason — sharing that directory is what lets a machine
     /// that already has YuE2 avoid a second copy.</summary>
@@ -60,7 +63,7 @@ public sealed class SheetSage2Pipeline : IDisposable
     public static async Task<SheetSage2Pipeline> LoadAsync(string hfRepoId, CancellationToken ct = default)
     {
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
-            .FetchAllAsync(hfRepoId, ModelFiles, category: "music", ct: ct).ConfigureAwait(false);
+            .FetchAllAsync(hfRepoId, ModelFiles, category: CacheCategory, ct: ct).ConfigureAwait(false);
         return LoadFrom(fetched["audio_encoders/sheetsage2_bf16.safetensors"]);
     }
 

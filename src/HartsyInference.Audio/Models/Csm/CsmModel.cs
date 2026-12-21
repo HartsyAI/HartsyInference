@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Dsp;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Audio.Models.LanguageModels.Qwen2;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Sampling;
@@ -181,7 +182,7 @@ public sealed unsafe class CsmModel : IDisposable
         int bh = _cfg.Backbone.HiddenSize;
         using StreamingKvCache bCache = new(_cfg.Backbone.NumHiddenLayers, 1, _cfg.Backbone.NumKeyValueHeads, bt, _cfg.Backbone.HeadDim);
         Tensor hidden = _backbone.ForwardEmbeds(backend, contextEmbeds, 1, bt, 0, bCache);
-        Tensor last = SliceLast(hidden, bh);
+        Tensor last = LastFrame.Copy(hidden, bh);
         hidden.Dispose();
 
         // Parallel unconditional backbone pass (CFG). Its last hidden anchors the uncond depth decoder.
@@ -191,7 +192,7 @@ public sealed unsafe class CsmModel : IDisposable
             int ubt = (int)uncondContext!.Shape[1];
             using StreamingKvCache ubCache = new(_cfg.Backbone.NumHiddenLayers, 1, _cfg.Backbone.NumKeyValueHeads, ubt, _cfg.Backbone.HeadDim);
             Tensor uHidden = _backbone.ForwardEmbeds(backend, uncondContext, 1, ubt, 0, ubCache);
-            uLast = SliceLast(uHidden, bh);
+            uLast = LastFrame.Copy(uHidden, bh);
             uHidden.Dispose();
         }
 
@@ -355,7 +356,7 @@ public sealed unsafe class CsmModel : IDisposable
             {
                 using StreamingKvCache tmp = new(_cfg.Backbone.NumHiddenLayers, 1, _cfg.Backbone.NumKeyValueHeads, utNew, _cfg.Backbone.HeadDim);
                 Tensor uHidden = _backbone.ForwardEmbeds(backend, uncondNewEmbeds, 1, utNew, 0, tmp);
-                uLast = SliceLast(uHidden, bh);
+                uLast = LastFrame.Copy(uHidden, bh);
                 uHidden.Dispose();
             }
             else
@@ -417,7 +418,7 @@ public sealed unsafe class CsmModel : IDisposable
         if (!graphEnabled || tNew != 1)
         {
             Tensor hidden = _backbone.ForwardEmbeds(backend, newEmbeds, 1, tNew, cache.CurrentLength, cache);
-            Tensor lastEager = SliceLast(hidden, bh);
+            Tensor lastEager = LastFrame.Copy(hidden, bh);
             hidden.Dispose();
             return lastEager;
         }
@@ -645,7 +646,7 @@ public sealed unsafe class CsmModel : IDisposable
         curr.Dispose();
         Tensor dHidden = _decoder.ForwardEmbeds(backend, decInput, 1, 2, 0, cache);
         decInput.Dispose();
-        Tensor dLast = SliceLast(dHidden, dh);
+        Tensor dLast = LastFrame.Copy(dHidden, dh);
         dHidden.Dispose();
         return dLast;
     }
@@ -659,7 +660,7 @@ public sealed unsafe class CsmModel : IDisposable
         embed.Dispose();
         Tensor dHidden = _decoder.ForwardEmbeds(backend, decInput, 1, 1, cache.CurrentLength, cache);
         decInput.Dispose();
-        Tensor dLast = SliceLast(dHidden, dh);
+        Tensor dLast = LastFrame.Copy(dHidden, dh);
         dHidden.Dispose();
         return dLast;
     }
@@ -847,7 +848,7 @@ public sealed unsafe class CsmModel : IDisposable
         curr.Dispose();
         Tensor dHidden = _decoder.ForwardEmbeds(backend, decInput, 1, 2, 0, cache);
         decInput.Dispose();
-        Tensor dLast = SliceLast(dHidden, dh);
+        Tensor dLast = LastFrame.Copy(dHidden, dh);
         dHidden.Dispose();
         return dLast;
     }
@@ -897,7 +898,7 @@ public sealed unsafe class CsmModel : IDisposable
         int vocab = _cfg.AudioVocab;
         using StreamingKvCache bCache = new(_cfg.Backbone.NumHiddenLayers, 1, _cfg.Backbone.NumKeyValueHeads, bt, _cfg.Backbone.HeadDim);
         Tensor hidden = _backbone.ForwardEmbeds(backend, contextEmbeds, 1, bt, 0, bCache);
-        Tensor last = SliceLast(hidden, bh);
+        Tensor last = LastFrame.Copy(hidden, bh);
         hidden.Dispose();
 
         Tensor c0Logits = WhisperOps.ProjectLinear(backend, last, _c0Head!, bias: null, 1, 1, bh, vocab);
@@ -917,7 +918,7 @@ public sealed unsafe class CsmModel : IDisposable
             using StreamingKvCache dCache = new(_cfg.Decoder.NumHiddenLayers, 1, _cfg.Decoder.NumKeyValueHeads, dt, _cfg.Decoder.HeadDim);
             Tensor dHidden = _decoder.ForwardEmbeds(backend, decInput, 1, dt, 0, dCache);
             decInput.Dispose();
-            Tensor dLast = SliceLast(dHidden, dh);
+            Tensor dLast = LastFrame.Copy(dHidden, dh);
             dHidden.Dispose();
             Tensor cbLogits = WhisperOps.ProjectLinear(backend, dLast, _audioHead[cb - 1]!, bias: null, 1, 1, dh, vocab);
             dLast.Dispose();
@@ -986,14 +987,6 @@ public sealed unsafe class CsmModel : IDisposable
         Tensor outT = new(new TensorShape(1, 1, h), DType.F32);
         CopyRowF32(table, id, (float*)outT.DataPointer, h);
         return outT;
-    }
-
-    private static Tensor SliceLast(Tensor hidden, int h)
-    {
-        int t = (int)hidden.Shape[1];
-        Tensor last = new(new TensorShape(1, 1, h), DType.F32);
-        Buffer.MemoryCopy((float*)hidden.DataPointer + (long)(t - 1) * h, (void*)last.DataPointer, h * 4, h * 4);
-        return last;
     }
 
     public void Dispose()

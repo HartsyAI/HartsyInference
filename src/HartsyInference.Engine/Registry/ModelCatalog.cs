@@ -2768,6 +2768,8 @@ public static class ModelCatalog
                 {
                     new() { Repo = "kyutai/tts-1.6b-en_fr", RepoPath = "dsm_tts_1e68beda@240.safetensors", TargetSubdir = "Audio/KyutaiTts", Role = "transformer" },
                     new() { Repo = "kyutai/tts-1.6b-en_fr", RepoPath = "tokenizer-e351c8d8-checkpoint125.safetensors", TargetSubdir = "Audio/KyutaiTts", Role = "codec" },
+                    new() { Repo = "kyutai/tts-1.6b-en_fr", RepoPath = "tokenizer_spm_8k_en_fr_audio.model", TargetSubdir = "Audio/KyutaiTts", Role = "tokenizer" },
+                    new() { Repo = "kyutai/tts-voices", RepoPath = "voice-donations/0a67_enhanced.wav.1e68beda@240.safetensors", TargetSubdir = "Audio/KyutaiTts", Role = "voice" },
                 },
             },
             new CatalogEntry
