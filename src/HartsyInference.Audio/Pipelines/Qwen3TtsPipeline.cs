@@ -315,7 +315,9 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
                     }
 
                     if ((uint)cb0 < (uint)seen.Length && !seen[cb0]) { seen[cb0] = true; generated.Add(cb0); }
-                    if (DebugCodes) Console.Error.WriteLine($"[qwen3gen] frame {f,3} cb0={cb0,5} acoustic[0..3]={acoustic[0]},{acoustic[1]},{acoustic[2]}");
+                    if (DebugCodes)
+                        Console.Error.WriteLine($"[qwen3gen] frame {f,3} cb0={cb0,5} "
+                            + $"acoustic[0..3]={acoustic[0]},{acoustic[1]},{acoustic[2]}");
                     progress?.Invoke(new GenerationProgress(f + 1, _cfg.MaxNewTokens, sw.Elapsed.TotalMilliseconds));
 
                     // Next-frame talker input: tts_pad (text) + this frame's 16-codebook codec feedback.

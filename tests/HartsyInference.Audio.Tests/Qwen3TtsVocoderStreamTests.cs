@@ -40,6 +40,12 @@ public sealed unsafe class Qwen3TtsVocoderStreamTests
             Assert.True(full.Zip(independent, (a, b) => MathF.Abs(a - b)).Max() > 1e-4f, "The fixture must detect discarded history.");
             for (int i = 0; i < full.Length; i++)
                 Assert.True(MathF.Abs(full[i] - streamed[i]) < 1e-4f, $"Sample {i}: {full[i]} vs {streamed[i]}");
+            Assert.Throws<ArgumentException>(() => vocoder.DecodeStreaming(backend, grid, state));
+            using Qwen3TtsVocoder other = new(cfg);
+            Assert.Throws<ArgumentException>(() => other.DecodeStreaming(backend, new int[,] { { 1 }, { 2 } }, state));
+            vocoder.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => vocoder.CreateStreamState());
+            Assert.Throws<ObjectDisposedException>(() => vocoder.DecodeStreaming(backend, new int[,] { { 1 }, { 2 } }, state));
         }
         finally
         {

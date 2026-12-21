@@ -140,13 +140,19 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
     public float[] Decode(IBackend backend, int[,] codeGrid) => DecodeCore(backend, codeGrid, null);
 
     /// <summary>Creates independent state for an incremental codec stream.</summary>
-    public Qwen3TtsVocoderStreamState CreateStreamState() => new(this, _cfg);
+    public Qwen3TtsVocoderStreamState CreateStreamState()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        return new Qwen3TtsVocoderStreamState(this, _cfg);
+    }
 
     /// <summary>Decodes one code frame and retains the context needed for the next frame.</summary>
     public float[] DecodeStreaming(IBackend backend, int[,] codeGrid, Qwen3TtsVocoderStreamState state)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(codeGrid);
+        ArgumentNullException.ThrowIfNull(backend);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         state.Validate(this);
         if (codeGrid.GetLength(0) != _cfg.AcousticCodebooks + 1 || codeGrid.GetLength(1) != 1)
             throw new ArgumentException("A streaming decode takes one frame from every codebook.", nameof(codeGrid));
@@ -347,9 +353,20 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
         int history = (kernel - 1) * dilation;
         Tensor augmented = state is null ? x : state.Prepend(slot, x, history);
         Tensor output = new(new TensorShape(1, outCh, t), DType.F32);
-        backend.Conv1d(output, augmented, weight, bias, 1, state is null ? history : 0, 0, dilation, groups);
-        if (!ReferenceEquals(augmented, x)) augmented.Dispose();
-        return output;
+        try
+        {
+            backend.Conv1d(output, augmented, weight, bias, 1, state is null ? history : 0, 0, dilation, groups);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (!ReferenceEquals(augmented, x)) augmented.Dispose();
+        }
     }
 
     private static Tensor TransposeForStream(IBackend backend, Tensor input, Tensor weight, Tensor? bias, int channels,
@@ -364,8 +381,17 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             return output;
         }
         Tensor raw = new(new TensorShape(1, channels, outputLength + overlap), DType.F32);
-        backend.ConvTranspose1d(raw, input, weight, null, stride, 0, 0, 1, 1);
-        Tensor chunk = state.SplitTranspose(slot, raw, outputLength, overlap);
+        Tensor chunk;
+        try
+        {
+            backend.ConvTranspose1d(raw, input, weight, null, stride, 0, 0, 1, 1);
+            chunk = state.SplitTranspose(slot, raw, outputLength, overlap);
+        }
+        catch
+        {
+            raw.Dispose();
+            throw;
+        }
         if (bias is not null)
         {
             float* samples = (float*)chunk.DataPointer;
