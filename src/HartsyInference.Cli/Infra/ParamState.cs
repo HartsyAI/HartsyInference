@@ -176,12 +176,21 @@ public sealed class ParamState
                 _values["language"] = "";
                 _values["whole-song"] = "false";
                 _values["wav-format"] = "";
+                _values["save-stages"] = "false";
+                _values["save-stages-file"] = "";
+                _values["from-stages"] = "";
+                _values["stage"] = "";
+                _values["vae"] = "";
                 _values["score-only"] = "false";
+                _values["cover"] = "";
+                _values["keep-harmony"] = "false";
+                _values["instrumental"] = "false";
                 break;
             case Modality.Transcribe:
                 _values["language"] = "en";
                 _values["translate"] = "false";
                 _values["timestamps"] = "false";
+                _values["json"] = "false";
                 break;
             case Modality.Vision:
                 _values["mode"] = "embed";
@@ -227,6 +236,15 @@ public sealed class ParamState
                 _values["strength"] = "";
                 _values["fps"] = "";
                 _values["seed"] = "-1";
+                break;
+            case Modality.LiveMusic:
+                // Empty = the model's own value; the seed is fixed so a rendered stream repeats.
+                _values["seconds"] = "";
+                _values["then"] = "";
+                _values["seed"] = "0";
+                _values["temperature"] = "";
+                _values["top-k"] = "";
+                _values["style-guidance"] = "";
                 break;
         }
     }

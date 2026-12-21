@@ -31,7 +31,8 @@ public sealed unsafe class Qwen3VlImageProcessor
     /// <param name="imageMean">Per-channel normalization mean; null keeps CLIP's. MiniMax-H3 / upstream Qwen3-VL use <c>[0.5, 0.5, 0.5]</c>.</param>
     /// <param name="imageStd">Per-channel normalization std; null keeps CLIP's.</param>
     /// <param name="resample">The resize filter; <see cref="VisionResample.Bilinear"/> is what every caller has always got, Dexter-1's own
-    /// processor uses <see cref="VisionResample.BilinearAntialias"/>.</param>
+    /// processor uses <see cref="VisionResample.BilinearAntialias"/>, and a checkpoint whose <c>preprocessor_config.json</c> says <c>resample: 3</c>
+    /// wants <see cref="VisionResample.BicubicPil8"/>.</param>
     public Qwen3VlImageProcessor(Qwen3VlVisionConfig config, int minPixels = 0, int maxPixels = 0, int maxSideLength = 0,
         IReadOnlyList<float>? imageMean = null, IReadOnlyList<float>? imageStd = null,
         VisionResample resample = VisionResample.Bilinear)
@@ -167,11 +168,40 @@ public sealed unsafe class Qwen3VlImageProcessor
         return (hBar, wBar);
     }
 
+    private static float[] BicubicPilNormalized(float* src, int srcH, int srcW, int dstH, int dstW, float[] meanPerChannel, float[] stdPerChannel)
+    {
+        long plane = (long)srcH * srcW;
+        byte[] bytes = new byte[plane * 3];
+        for (long i = 0; i < plane; i++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                bytes[(i * 3) + c] = (byte)Math.Clamp((int)MathF.Round(src[(c * plane) + i] * 255f, MidpointRounding.ToEven), 0, 255);
+            }
+        }
+        byte[] resized = new byte[(long)dstH * dstW * 3];
+        Resample.BicubicPil8(bytes, srcW, srcH, 3, resized, dstW, dstH);
+        float[] outImg = new float[3 * dstH * dstW];
+        int dstPlane = dstH * dstW;
+        for (int i = 0; i < dstPlane; i++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                outImg[(c * dstPlane) + i] = ((resized[(i * 3) + c] / 255f) - meanPerChannel[c]) / stdPerChannel[c];
+            }
+        }
+        return outImg;
+    }
+
     private static float[] ResizeAndNormalize(Tensor rgb, int srcH, int srcW, int dstH, int dstW,
         float[] meanPerChannel, float[] stdPerChannel, VisionResample resample)
     {
         float* src = (float*)rgb.DataPointer;
         float[] outImg = new float[3 * dstH * dstW];
+        if (resample == VisionResample.BicubicPil8)
+        {
+            return BicubicPilNormalized(src, srcH, srcW, dstH, dstW, meanPerChannel, stdPerChannel);
+        }
         if (resample == VisionResample.BilinearAntialias)
         {
             for (int c = 0; c < 3; c++)
@@ -185,7 +215,7 @@ public sealed unsafe class Qwen3VlImageProcessor
             }
             return outImg;
         }
-        // Align-corners=false bilinear (PIL/torchvision default scaling).
+        // Align-corners=false bilinear: torch F.interpolate(mode="bilinear"); no antialiasing, so a large picture made smaller skips pixels.
         double scaleH = (double)srcH / dstH;
         double scaleW = (double)srcW / dstW;
         for (int c = 0; c < 3; c++)

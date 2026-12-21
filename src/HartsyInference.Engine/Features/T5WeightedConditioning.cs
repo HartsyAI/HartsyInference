@@ -46,10 +46,10 @@ public static class T5WeightedConditioning
         int real = Math.Min(built.Tokens.Length, window - 1);
         Array.Copy(built.Tokens, tokens, real);
         Array.Copy(built.Weights, weights, real);
-        tokens[real] = T5Tokenizer.EosTokenId;
+        tokens[real] = tokenizer.EndId;
         for (int i = real + 1; i < window; i++)
         {
-            tokens[i] = T5Tokenizer.PadTokenId;
+            tokens[i] = tokenizer.PaddingId;
         }
         return (tokens, weights);
     }

@@ -131,11 +131,13 @@ public sealed class Qwen3VlChatModel : IDisposable
                 : Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend, adapter: Interlocked.Exchange(ref adapter, null), options: textLoad);
             vision = new Qwen3VlVisionEncoder(visionConfig);
             vision.LoadWeights(WithDeltas(VisionWeights(weights.Weights, source), options.VisionDeltas, source, adjunctViews));
-            (long imageMin, long imageMax, float[] mean, float[] std) = ReadProcessor(Path.Combine(directory, "preprocessor_config.json"), 65_536, 16_777_216);
-            (long videoMin, long videoMax, _, _) = ReadProcessor(Path.Combine(directory, "video_preprocessor_config.json"), 128 * 32 * 32, 32 * 32 * 768);
+            (long imageMin, long imageMax, float[] mean, float[] std, VisionResample resample) =
+                ReadProcessor(Path.Combine(directory, "preprocessor_config.json"), 65_536, 16_777_216);
+            (long videoMin, long videoMax, _, _, _) =
+                ReadProcessor(Path.Combine(directory, "video_preprocessor_config.json"), 128 * 32 * 32, 32 * 32 * 768);
             (videoMin, videoMax) = options.VideoPixels ?? (videoMin, videoMax);
             Qwen3VlImageProcessor processor = new(visionConfig, (int)Math.Min(int.MaxValue, imageMin), (int)Math.Min(int.MaxValue, imageMax),
-                imageMean: mean, imageStd: std);
+                imageMean: mean, imageStd: std, resample: resample);
             ILlmTokenizer? tokenizer = options.Tokenizer;
             string tokenizerPath = Path.Combine(directory, "tokenizer.json");
             if (tokenizer is null && File.Exists(tokenizerPath))
@@ -401,10 +403,12 @@ public sealed class Qwen3VlChatModel : IDisposable
 
     /// <summary>A processor config's pixel bounds (<c>size.shortest_edge</c>/<c>longest_edge</c>, or the older <c>min_pixels</c>/<c>max_pixels</c>)
     /// and normalisation; the given bounds and 0.5 statistics when the file or a field is absent.</summary>
-    private static (long Min, long Max, float[] Mean, float[] Std) ReadProcessor(string path, long min, long max)
+    /// <summary>The pixel range, mean, std and resize filter of a processor config; the filter is the config's <c>resample</c>, bicubic when the
+    /// file has none or is missing, as the Hugging Face <c>Qwen2VLImageProcessor</c> it mirrors.</summary>
+    private static (long Min, long Max, float[] Mean, float[] Std, VisionResample Resample) ReadProcessor(string path, long min, long max)
     {
         float[] mean = HalfMeanStd, std = HalfMeanStd;
-        if (!File.Exists(path)) return (min, max, mean, std);
+        if (!File.Exists(path)) return (min, max, mean, std, VisionResampleNames.FromHuggingFace(null));
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
         JsonElement root = doc.RootElement;
         if (root.TryGetProperty("size", out JsonElement size) && size.ValueKind == JsonValueKind.Object)
@@ -416,7 +420,8 @@ public sealed class Qwen3VlChatModel : IDisposable
         if (root.TryGetProperty("max_pixels", out JsonElement maxPixels) && maxPixels.ValueKind == JsonValueKind.Number) max = maxPixels.GetInt64();
         if (root.TryGetProperty("image_mean", out JsonElement m) && m.ValueKind == JsonValueKind.Array) mean = [.. m.EnumerateArray().Select(static e => e.GetSingle())];
         if (root.TryGetProperty("image_std", out JsonElement d) && d.ValueKind == JsonValueKind.Array) std = [.. d.EnumerateArray().Select(static e => e.GetSingle())];
-        return (min, max, mean, std);
+        long? resample = root.TryGetProperty("resample", out JsonElement r) && r.ValueKind == JsonValueKind.Number ? r.GetInt64() : null;
+        return (min, max, mean, std, VisionResampleNames.FromHuggingFace(resample));
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

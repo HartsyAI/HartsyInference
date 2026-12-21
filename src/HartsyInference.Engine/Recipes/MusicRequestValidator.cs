@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Recipes;
@@ -7,7 +8,11 @@ namespace HartsyInference.Engine.Recipes;
 /// One table names every input and the group that reads it, so a new family declares <see cref="MusicInputs"/> and adds no code here.</summary>
 internal static class MusicRequestValidator
 {
-    private readonly record struct Rule(MusicInputs Input, string Name, Func<MusicRequest, bool> IsSet, bool Refuse = false);
+    /// <summary>One input and what reads it. <paramref name="Input"/> may hold several groups: the input is read when the family declares any of them.
+    /// <paramref name="Unread"/> is set for an input the family reads only together with another one (KeepHarmony needs a Cover): when it holds, the input is
+    /// reported as ignored although the family declares its group.</summary>
+    private readonly record struct Rule(MusicInputs Input, string Name, Func<MusicRequest, bool> IsSet, bool Refuse = false,
+        Func<MusicRequest, bool>? Unread = null);
 
     private static readonly Rule[] Rules =
     [
@@ -46,23 +51,41 @@ internal static class MusicRequestValidator
         new(MusicInputs.Video, nameof(MusicRequest.MaskAwayClip), r => r.MaskAwayClip),
         new(MusicInputs.Continuation, nameof(MusicRequest.Continuation), r => Present(r.Continuation), Refuse: true),
         new(MusicInputs.Repaint, nameof(MusicRequest.Repaint), r => Present(r.Repaint), Refuse: true),
-        new(MusicInputs.Cover, nameof(MusicRequest.Cover), r => Present(r.Cover), Refuse: true),
+        new(MusicInputs.Cover | MusicInputs.ScoreCover, nameof(MusicRequest.Cover), r => Present(r.Cover), Refuse: true),
+        // Only with a cover: a client may send the strength with every request (AudioLab does), and then it says nothing about the cover.
+        new(MusicInputs.Cover, nameof(MusicRequest.CoverStrength), r => r.CoverStrength is not null && Present(r.Cover)),
+        new(MusicInputs.ScoreCover, nameof(MusicRequest.KeepHarmony), r => r.KeepHarmony, Unread: r => !Present(r.Cover)),
+        new(MusicInputs.Instrumental | MusicInputs.ScoreInstrumental, nameof(MusicRequest.Instrumental), r => r.Instrumental, Refuse: true),
         new(MusicInputs.ReferenceAudio, nameof(MusicRequest.ReferenceAudio), r => Present(r.ReferenceAudio), Refuse: true),
         new(MusicInputs.ReferenceVocal, nameof(MusicRequest.ReferenceVocal), r => Present(r.ReferenceVocal), Refuse: true),
         new(MusicInputs.ReferenceInstrumental, nameof(MusicRequest.ReferenceInstrumental), r => Present(r.ReferenceInstrumental), Refuse: true),
         new(MusicInputs.Video, nameof(MusicRequest.Video), r => r.Video is { Data.Length: > 0 }, Refuse: true),
         new(MusicInputs.WholeSong, nameof(MusicRequest.WholeSong), r => r.WholeSong),
+        new(MusicInputs.Cleanup, nameof(MusicRequest.Cleanup), r => AudioCleanupSettings.Parse(r.Cleanup) != AudioCleanupLevel.Off, Refuse: true),
         new(MusicInputs.Loras, nameof(MusicRequest.Loras), r => r.Loras is { Entries.Count: > 0 }, Refuse: true),
     ];
 
+    /// <summary>An input a family reads only when its constraints declare the ability behind it (stages, decoders), which says nothing about the <see cref="MusicInputs"/> groups.</summary>
+    private readonly record struct AbilityRule(string Name, Func<MusicRequest, bool> IsSet, Func<MusicConstraints, bool> Declared);
+
+    private static readonly AbilityRule[] AbilityRules =
+    [
+        new(nameof(MusicRequest.SaveStages), r => r.SaveStages, c => c.Stages is { Count: > 0 }),
+        new(nameof(MusicRequest.ResumeFrom), r => r.ResumeFrom is not null, c => c.Stages is { Count: > 0 }),
+        new(nameof(MusicRequest.ResumeStage), r => Text(r.ResumeStage), c => c.Stages is { Count: > 0 }),
+        new(nameof(MusicRequest.Decoder), r => Text(r.Decoder), c => c.Decoders is { Count: > 0 }),
+    ];
+
     /// <summary>The request properties the table checks, for a test that every new property is either listed or deliberately exempt.</summary>
-    internal static IReadOnlyList<string> RuleNames => [.. Rules.Select(rule => rule.Name).Distinct(StringComparer.Ordinal)];
+    internal static IReadOnlyList<string> RuleNames => [.. Rules.Select(rule => rule.Name).Concat(AbilityRules.Select(rule => rule.Name)).Distinct(StringComparer.Ordinal)];
 
     /// <summary>Refuses an input the family never reads and a silent result would hide (a source clip, a video, a LoRA), and
     /// returns the names of the other unread inputs the caller set. A recipe that declares no <see cref="MusicInputs"/> passes everything.</summary>
     /// <exception cref="NotSupportedException">The request sets an input the family cannot honour.</exception>
+    /// <exception cref="ArgumentException">The cleanup is a word that names no level.</exception>
     internal static IReadOnlyList<string> CheckInputs(string modelId, MusicConstraints constraints, MusicRequest request)
     {
+        RefuseUndeclaredAbilities(modelId, constraints, request);
         if (constraints.Inputs is not MusicInputs read)
         {
             return [];
@@ -71,7 +94,8 @@ internal static class MusicRequestValidator
         List<string> ignored = [];
         foreach (Rule rule in Rules)
         {
-            if (read.HasFlag(rule.Input) || !rule.IsSet(request))
+            bool reads = (read & rule.Input) != 0 && rule.Unread?.Invoke(request) != true;
+            if (reads || !rule.IsSet(request))
             {
                 continue;
             }
@@ -84,6 +108,28 @@ internal static class MusicRequestValidator
                 + $"{FamiliesHint(modelId, Rules.Where(r => refused.Contains(r.Name)).Select(r => r.Input))}.");
         }
         return ignored;
+    }
+
+    /// <summary>Refuses, by name, an input that needs an ability the family does not declare: saving or resuming stages, or choosing a decoder.</summary>
+    /// <exception cref="NotSupportedException">The request sets such an input.</exception>
+    private static void RefuseUndeclaredAbilities(string modelId, MusicConstraints constraints, MusicRequest request)
+    {
+        List<AbilityRule> refused = [.. AbilityRules.Where(rule => rule.IsSet(request) && !rule.Declared(constraints))];
+        if (refused.Count == 0)
+        {
+            return;
+        }
+        List<string> families = [];
+        foreach (string name in MusicRecipeRegistry.RegisteredNames)
+        {
+            if (MusicRecipeRegistry.Resolve(name) is { } recipe && !recipe.Matches(modelId) && refused.All(rule => rule.Declared(recipe.Constraints)))
+            {
+                families.Add(recipe.Name);
+            }
+        }
+        throw new NotSupportedException(
+            $"The '{modelId}' music family does not read {string.Join(", ", refused.Select(rule => rule.Name))}. Drop {(refused.Count == 1 ? "it" : "them")}"
+            + (families.Count == 0 ? "." : $", or select {string.Join(" / ", families.Distinct(StringComparer.OrdinalIgnoreCase))}."));
     }
 
     /// <summary>Refuses a score or budget request on a family that plans no score, or plans one only on the way to audio.</summary>

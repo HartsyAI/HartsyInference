@@ -75,6 +75,7 @@ public static class GenerationDispatch
             Modality.Fx => await FxAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
             Modality.Restore => await RestoreAsync(engine, spec, prompt, parameters, outputDir, quiet, cancel).ConfigureAwait(false),
             Modality.Signal => await SignalAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
+            Modality.LiveMusic => await LiveMusicDispatch.RenderAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             _ => throw new NotSupportedException($"The '{Modalities.ToCliName(spec.Modality)}' modality has no CLI dispatch."),
         };
     }
@@ -599,7 +600,12 @@ public static class GenerationDispatch
                 Kind = ArtifactKind.Text,
                 Text = plan.Abc,
                 Extension = "abc",
+                Companions = plan.StageBundle is { } planBundle && parameters.GetStringOrNull("save-stages-file") is null ? [("stages.safetensors", planBundle)] : [],
             };
+            if (SaveStagesFile(new AudioResult { Data = [], Format = "wav", StageBundle = plan.StageBundle }, parameters) is { } planStages)
+            {
+                score.Meta["stages"] = planStages;
+            }
             score.Meta["score tokens"] = plan.ScoreTokens.ToString(CultureInfo.InvariantCulture);
             score.Meta["prefix tokens"] = plan.PrefixTokens.ToString(CultureInfo.InvariantCulture);
             score.Meta["audio budget"] = $"{plan.BudgetSeconds:0.0}s";
@@ -620,20 +626,52 @@ public static class GenerationDispatch
         {
             progress?.Finish();
         }
-        return MusicArtifact.Build(result, clock.Elapsed);
+        string? stagesFile = SaveStagesFile(result, parameters);
+        GeneratedArtifact song = MusicArtifact.Build(stagesFile is null ? result : result with { StageBundle = null }, clock.Elapsed);
+        if (stagesFile is not null) song.Meta["stages"] = stagesFile;
+        return song;
+    }
+
+    /// <summary>Reads a stage bundle from <paramref name="path"/>; null when none was named. Read where the check runs, so a missing file stops the run before any model is fetched.</summary>
+    internal static byte[]? LoadStageBundle(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+        string trimmed = path.Trim().Trim('"');
+        return File.Exists(trimmed) ? File.ReadAllBytes(trimmed) : throw new FileNotFoundException($"Stage bundle not found: {trimmed}");
+    }
+
+    /// <summary>Writes the bundle of a finished run to the file the user named, and returns where; null when none was named, in which case the artifact carries the bundle as a companion beside the WAV.</summary>
+    private static string? SaveStagesFile(AudioResult result, ParamState parameters)
+    {
+        if (result.StageBundle is not { } bundle || parameters.GetStringOrNull("save-stages-file") is not { } file)
+        {
+            return null;
+        }
+        string target = Path.GetFullPath(file.Trim().Trim('"'));
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.WriteAllBytes(target, bundle);
+        return target;
     }
 
     /// <summary>The music request the flags describe; the check and the run both build it here. Everything past the first four is optional: a null means
     /// "the model applies its own default", so an unset flag must NOT be materialised into a value.</summary>
     internal static MusicRequest BuildMusicRequest(string prompt, ParamState parameters)
     {
+        byte[]? resumeFrom = LoadStageBundle(parameters.GetStringOrNull("from-stages"));
+        // A negative seed is the CLI's "none given": the request carries null, and the engine gives it the seed a resume's bundle was made with, or 0 for a new song.
+        // Null, not 0, so a batch's shared defaults never stamp a seed onto a line that resumes a bundle.
+        int given = parameters.GetInt("seed", -1);
+        int? seed = given >= 0 ? given : null;
         return new MusicRequest
         {
             Vram = ParseVramOverrides(parameters),
             Prompt = prompt,
             Genre = parameters.Get("genre"),
             Duration = parameters.GetIntOrNull("duration"),
-            Seed = Math.Max(0, parameters.GetInt("seed", 0)),
+            Seed = seed,
             InferSteps = parameters.GetIntOrNull("steps"),
             CfgScale = parameters.GetDoubleOrNull("cfg-scale"),
             Temperature = parameters.GetDoubleOrNull("temperature"),
@@ -645,6 +683,7 @@ public static class GenerationDispatch
             TimeSignature = parameters.GetStringOrNull("time-signature"),
             VocalLanguage = parameters.GetStringOrNull("language"),
             WholeSong = parameters.GetBool("whole-song", false),
+            Cleanup = parameters.GetStringOrNull("cleanup"),
             Yue2Cot = parameters.Get("cot"),
             Yue2Abc = parameters.Get("abc"),
             Yue2AbcTemperature = parameters.GetDoubleOrNull("abc-temperature"),
@@ -654,7 +693,16 @@ public static class GenerationDispatch
             Yue2AbcMaxTokens = parameters.GetIntOrNull("abc-max-tokens"),
             Yue2PenaltyWindow = parameters.GetIntOrNull("penalty-window"),
             Yue2MinTokens = parameters.GetIntOrNull("min-tokens"),
+            // Read here, where the check runs before any model is fetched: a recording that is not there stops the run first.
+            Cover = LoadAudioClip(parameters.GetStringOrNull("cover")),
+            KeepHarmony = parameters.GetBool("keep-harmony", false),
+            Instrumental = parameters.GetBool("instrumental", false),
             WavFormat = ParseWavFormat(parameters.Get("wav-format")),
+            Loras = BuildLoraStack(parameters),
+            SaveStages = parameters.GetBool("save-stages", false),
+            ResumeFrom = resumeFrom,
+            ResumeStage = parameters.GetStringOrNull("stage"),
+            Decoder = parameters.GetStringOrNull("vae"),
         };
     }
 
@@ -677,7 +725,12 @@ public static class GenerationDispatch
             Language = parameters.Get("language") is { Length: > 0 } language ? language : "en",
             Translate = parameters.GetBool("translate", false),
             WordTimestamps = parameters.GetBool("timestamps", false),
+            AlignText = await KnownTextAsync(parameters.Get("align-text"), cancel).ConfigureAwait(false),
         };
+        if (engine.Transcribe.WritesScore(spec))
+        {
+            return await TranscribeScoreAsync(engine, spec, request, path, parameters.GetBool("json", false), cancel).ConfigureAwait(false);
+        }
         TranscriptResult result = await engine.Transcribe.RunAsync(spec, request, cancel).ConfigureAwait(false);
 
         GeneratedArtifact artifact = new GeneratedArtifact
@@ -697,6 +750,45 @@ public static class GenerationDispatch
         return artifact;
     }
 
+    /// <summary>A score transcription: the score with its chords is the artifact (<c>name.abc</c>), the melody-only score its companion (<c>name.melody.abc</c>). The window
+    /// count, the seconds and whether the transcription was cut go in the footer, and with <paramref name="json"/> the whole result is the printed text. Files take the
+    /// next free number, so nothing already written is overwritten.</summary>
+    internal static async Task<GeneratedArtifact> TranscribeScoreAsync(IInferenceEngine engine, ModelSpec spec, AudioRequest request, string path, bool json, CancellationToken cancel)
+    {
+        ScoreTranscriptResult score = await engine.Transcribe.RunScoreAsync(spec, request, cancel).ConfigureAwait(false);
+        return ScoreArtifact(score, path, json);
+    }
+
+    /// <summary>The artifact of a finished score transcription of the recording at <paramref name="path"/>.</summary>
+    internal static GeneratedArtifact ScoreArtifact(ScoreTranscriptResult score, string path, bool json)
+    {
+        UTF8Encoding utf8 = new(false);
+        (string, byte[])[] scores = [("melody.abc", utf8.GetBytes(score.MelodyAbc))];
+        GeneratedArtifact artifact = new GeneratedArtifact
+        {
+            Kind = ArtifactKind.Text,
+            Text = json ? ScoreJson(score) : score.FullAbc,
+            Extension = json ? "json" : "abc",
+            SlugHint = Path.GetFileNameWithoutExtension(path),
+            // The JSON run keeps both scores as files too: the full one is then a companion of the JSON.
+            Companions = json ? [("abc", utf8.GetBytes(score.FullAbc)), .. scores] : scores,
+            SavesWithoutOutputDir = true,
+        };
+        artifact.Meta["audio"] = path;
+        artifact.Meta["windows"] = score.WindowCount.ToString(CultureInfo.InvariantCulture);
+        artifact.Meta["truncated"] = score.Truncated ? "true" : "false";
+        artifact.Meta["seconds"] = score.Duration.ToString("0.###", CultureInfo.InvariantCulture);
+        if (score.Truncated)
+        {
+            artifact.Meta["warning"] = "the transcription was cut at the token limit, so the score stops before the recording does";
+        }
+        return artifact;
+    }
+
+    /// <summary>The whole score result as indented JSON.</summary>
+    internal static string ScoreJson(ScoreTranscriptResult score) => System.Text.Json.JsonSerializer.Serialize(score,
+        new System.Text.Json.JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+
     /// <summary>One <c>[start --> end]  text</c> line per word/segment, seconds to 3 decimals.</summary>
     internal static string FormatTimestamps(IReadOnlyList<WordSegment> words)
     {
@@ -712,6 +804,22 @@ public static class GenerationDispatch
               .Append(w.End.ToString("F3", CultureInfo.InvariantCulture)).Append("s]  ").Append(word).Append('\n');
         }
         return sb.ToString().TrimEnd('\n');
+    }
+
+    /// <summary>The text of <c>--align-text</c>: the value itself, or the contents of the file when it starts with <c>@</c>; null when not given.</summary>
+    private static async Task<string?> KnownTextAsync(string? value, CancellationToken cancel)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        if (!value.StartsWith('@'))
+        {
+            return value;
+        }
+        string path = value[1..];
+        return File.Exists(path) ? await File.ReadAllTextAsync(path, cancel).ConfigureAwait(false)
+            : throw new FileNotFoundException($"The --align-text file was not found: {path}");
     }
 
     /// <summary>Embed / detect / segment through <see cref="IVisionService"/>; the CLI's "prompt" is the image path.</summary>
@@ -1102,17 +1210,11 @@ public static class GenerationDispatch
         return extra;
     }
 
-    /// <summary>The negative prompt of a video run: the caller's, else a general one. A Duo run reads no prompt, so it gets none unless the
-    /// caller typed one, which the recipe then refuses by name.</summary>
-    internal static string? VideoNegativePrompt(ParamState parameters)
-    {
-        if (parameters.Get("negative") is { Length: > 0 } negative)
-        {
-            return negative;
-        }
-        bool duo = parameters.GetStringOrNull("duo-run-folder") is not null || parameters.GetIntOrNull("duo-window-frames") is not null;
-        return duo ? null : "blurry, low quality, distorted, watermark";
-    }
+    /// <summary>The negative prompt of a video run: the caller's, or null when none was typed (an empty <c>-n ""</c> included), so
+    /// the recipe applies its family's upstream default. A Duo run reads no prompt, and a typed negative reaches its recipe, which
+    /// refuses it by name.</summary>
+    internal static string? VideoNegativePrompt(ParamState parameters) =>
+        parameters.Get("negative") is { Length: > 0 } negative ? negative : null;
 
     /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
     /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies

@@ -1,24 +1,69 @@
 # HartsyInference
 
-C#/.NET inference libraries for text, images, video, speech, music, vision, 3D, and world models.
-Load safetensors, GGUF, and supported PyTorch checkpoints with CUDA, Vulkan, or CPU backends.
-Inference does not require a Python runtime; reference-generation tooling may use Python.
+### AI inference in C#, from a quick experiment to a full engine.
 
-**Alpha: pin an exact package version.** Model, checkpoint-format, feature, and backend coverage differ, and
-implementation does not imply real-weight verification —
-[model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md)
-records verified paths and known gaps.
+Run image, text, video, audio, vision, 3D and other AI models from .NET, a command line, an HTTP API or SwarmUI. Its C# model implementations, custom attention system and GPU backends bring model loading and generation into one engine—without a Python runtime.
 
+[Get started](https://github.com/HartsyAI/HartsyInference#get-started) · [Supported models](https://github.com/HartsyAI/HartsyInference#what-can-it-run) · [Requirements](https://github.com/HartsyAI/HartsyInference#requirements) · [Documentation](https://github.com/HartsyAI/HartsyInference#documentation)
+
+> **Alpha:** Pin an exact package version. Model and backend support vary, and implementation alone does not mean a model has been verified with real weights. Check the [model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) before relying on a particular path.
+
+## How it started
+
+I wanted diffusion and inference to start quickly, especially on cloud GPUs. The Python tools I tried did not start fast enough for what I wanted, while the C++ diffusion apps were slower to update and did not support as many of the models I wanted to play with.
+
+So I started vibe coding an engine for myself. As it began to take shape into something real and usable, I wanted to share it. That meant going back through the generated code by hand: fixing it, cleaning it up, and bringing it to a standard other people could work with.
+
+What started as a diffusion experiment has grown into an engine spanning many kinds of AI models. There is still plenty to build and verify, but you can already use it as a library, from the command line, through an API, or inside SwarmUI.
+
+## Why HartsyInference?
+
+| | |
+| --- | --- |
+| **One engine, many modalities** | Work with images, text, video, speech, music, vision, 3D and more through typed services. |
+| **Native .NET inference** | Run supported checkpoints without managing a Python environment or a separate Python server. |
+| **Choose your interface** | Embed the engine in a .NET app, use the CLI or HTTP server, or generate in SwarmUI. |
+| **Choose your hardware** | Use CPU, CUDA or Vulkan, subject to the model and backend's supported paths. |
+| **Bring your checkpoints** | Load supported safetensors, GGUF and PyTorch checkpoints. |
+
+## Built for inference, from the inside out
+
+HartsyInference is an inference engine as well as a way to run models. The project implements model pipelines and the infrastructure beneath them, so applications can use a single .NET service layer across different kinds of models.
+
+- **Models implemented in C#.** The engine includes model-specific pipelines, preprocessing and generation logic rather than requiring the original Python implementation at runtime. Examples range from [Bernini-R video editing](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/BERNINI_R_ARCHITECTURE.md) to [Unlimited-SVG image-to-SVG](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNLIMITED_SVG_ARCHITECTURE.md) and the [Universal Brain EEG encoder](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNIVERSAL_BRAIN_ARCHITECTURE.md). Each has its own supported scope and verification record.
+- **A custom attention system.** A shared attention contract describes layouts, masking, precision and cache semantics. The planner selects among backend implementations based on the call and each implementation's capabilities. The engine includes specialized CUDA and Vulkan paths alongside a host reference; available features and numerical behavior depend on the path. See the [attention contract](https://github.com/HartsyAI/HartsyInference/blob/main/docs/ATTENTION_CONTRACT.md) and [support and gaps](https://github.com/HartsyAI/HartsyInference/blob/main/docs/ATTENTION_SUPPORT.md).
+- **Backends built around shared operations.** Model code targets `IBackend`; CPU, CUDA and Vulkan implement the compute paths. CUDA loads PTX and Vulkan loads SPIR-V, with native driver and vendor-library calls where appropriate. Shared tensor operations and diffusion schedulers give model implementations common building blocks.
+- **An engine that manages the whole request.** Model resolution, loading, caching, placement and generation live in the engine rather than being reimplemented in every consumer. Supported placement options include splitting work across GPUs; availability varies by model and configuration. See [multi-GPU configuration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md).
+
+<details>
+<summary><strong>How do we check the work?</strong></summary>
+
+The project records model status separately from numerical evidence: running a model, comparing a component with a reference, and verifying an end-to-end result are different milestones. Explore [model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md), [parity evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md), and the [attention evidence program](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/attention/README.md) for the details and limits of each claim.
+
+</details>
 ## Get started
 
-For a UI, use the [SwarmUI backend extension](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend).
-For a .NET application, install the meta-package (or select individual packages):
+### Generate in SwarmUI
+
+Want a graphical interface? The [SwarmUI backend extension](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend) runs the engine inside SwarmUI, with its familiar model picker, prompts, previews and history.
+
+1. [Install the extension](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend/blob/main/docs/guides/01-Install.md) and restart SwarmUI.
+2. Open **Server → Backends**, enable **Show Advanced**, and add **HartsyInference (Pure C# Inference)**.
+3. Add a supported checkpoint to its model folder, refresh the model list, and generate.
+
+![SwarmUI generation controls with the HartsyInference backend](https://raw.githubusercontent.com/HartsyAI/SwarmUI-HartsyInference-Backend/main/Assets/readme/dany-generating.png)
+
+*SwarmUI's generation controls. See the [first-generation tutorial](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend/blob/main/docs/guides/02-First-Generation.md) for the complete walkthrough.*
+
+### Use it from .NET
+
+Install the meta-package in a .NET project:
 
 ```bash
 dotnet add package HartsyInference --prerelease
 ```
 
-InferenceEngine owns loading, caches, placement, and generation:
+Then provide a local SDXL checkpoint and generate an image:
 
 ```csharp
 using HartsyInference.Engine;
@@ -27,259 +72,87 @@ using HartsyInference.Engine.Requests;
 
 using InferenceEngine engine = new("cuda");
 ImageResult image = await engine.Images.GenerateAsync(
-    new ModelSpec { Requested = "sdxl", Modality = Modality.Image, LocalPath = "sdxl.safetensors" },
+    new ModelSpec
+    {
+        Requested = "sdxl",
+        Modality = Modality.Image,
+        LocalPath = "sdxl.safetensors"
+    },
     new ImageRequest { Prompt = "a castle on a mountain at sunset", Steps = 25 });
 // image.Rgb contains image.Width * image.Height * 3 RGB24 bytes.
 ```
 
-Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
-VoiceConversion, Fx, Embeddings, Decisions and Signals. Inspect the service interfaces for their request/result contracts.
+Replace the checkpoint path with your own. See [host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md) for the engine's other services.
 
-Music covers songs, instrumentals and sound effects: ACE-Step, ACE Music V1 Flash, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
-Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
-[audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+<details>
+<summary><strong>Run an image from the command line</strong></summary>
 
-`hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"` writes a whole song with ACE Music V1 Flash, up to
-ten minutes at 48 kHz stereo, on a 12 GB card. A one-minute song took 62 to 76 s on an RTX 3060, and up to 129 s the first time, when the
-file comes from the disk. `--whole-song` renders it in one piece instead of in windows; that is faster and takes more memory as the song
-grows. `--cot full` makes the model write an ABC score first: it is off by default, cost 4 to 34 s more for a 60 s song and is not a
-quality switch. Music by [ACE Music](https://acemusic.ai); the licence asks every product that uses the
-model to show this credit, and a service whose main purpose is making music from its users' prompts needs a separate written licence
-([terms](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash)).
-
-Signals encode brain recordings. `hartsy signal eeg.npy --sample-rate 160 --positions positions.npy` runs Meta's Universal Brain base encoder
-on an EEG array (channels x samples, volts): the release's filtering, resampling and scaling, then one 768-wide token per channel and half second.
-It is a research encoder, not a medical device, and EEG only (MEG, iEEG, fMRI and fNIRS are refused). The weights are about 520 MB and CC-BY-NC-4.0:
-non-commercial, so hosting them on a service is not covered. It has been checked against the upstream code on the CPU (float32) and on CUDA (3060: 7e-4 relative RMS to the CPU's tokens with TF32, 1.3 GB of device memory, 55-103 ms per 8 s window). See
-[the architecture note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNIVERSAL_BRAIN_ARCHITECTURE.md).
-
-Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
-split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
-timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
-`vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
-such cap.
-
-Images cover text-to-image, editing and inpainting across the families in
-[image status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md). `hartsy image "a fox in snow" -m flux2-klein-9b`
-runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistilled build; both are under the FLUX Non-Commercial
-License and must not be hosted commercially. `-m flux3` runs FLUX.3 Klein (FLUX Kommunity License: non-commercial, with limited
-commercial use of the outputs) and edits with up to ten `--reference-image` files; `--prompt-upsampler default` first turns a short
-prompt into the full caption the model expects (`hartsy pull flux3-klein-upsampler`, 18.8 GB).
-`-m ideogram4.6-dev` runs Ideogram 4.6 for text-to-image, and for editing with `--reference-image photo.png`. Its weights are gated and
-non-commercial, and serving the model to others needs an agreement with Ideogram.
-
-Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
-subject with a soft alpha channel. There are 20 BiRefNet checkpoints, among them `birefnet-matting`, `birefnet-portrait`,
-`birefnet-hr` (2048 px), the small `birefnet-lite` and the newer `birefnet-v2-dis5k` (DINOv3 License); `rmbg` and `rmbg3` are the
-Bria models. On an RTX 3060 a `birefnet` cutout takes about 0.6 s with the default settings (TF32), close to PyTorch; Vulkan takes
-12 to 22 s, depending on the CPU.
-See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
-
-Text covers chat models and vision-language models from GGUF and safetensors checkpoints. `hartsy text "Why is the sky blue?" -m qwen4exp`
-fetches Qwen4-35B-A3B (Apache-2.0: the official ggml-org Q4_K_M GGUF plus its mmproj) and runs it on CUDA. The catalog files loaded and ran
-on an RTX 3060 and were compared with llama.cpp on one prompt; image questions, the two-card layer split, expert offload to host memory, tool
-calls and the SwarmUI chat ran on the owner's `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M` fine-tune of the same model (also Apache-2.0), not on the
-catalog files. `hartsy text --image logo.png -m unlimited-svg` turns a picture into an SVG file (Baidu's Unlimited-SVG, MIT): shapes and
-large text come out close to exact, but circles in a logo can bend, "&" can become "S" and a shape can take the colour of its neighbour,
-so do not rely on a logo, small text or a colour being exact. On an RTX 3060 (12 GB, CUDA) a picture took about 30 s and peaked at
-8.34 GiB of VRAM. Not run: speed against upstream (its 2048 px attention does not fit that card), upstream's repeated-20-gram guard and Vulkan end to end (see
-[the note](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/UNLIMITED_SVG_ARCHITECTURE.md)). Over HTTP send one
-`image_url` part to `POST /v1/chat/completions` with `"model": "unlimited-svg"`; the SVG is text and is never run. Read
-[LLM status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md) before relying on it.
-
-Typed decisions (Clef-Flash and NVIDIA Nemotron 3.5 Decision 8B NVFP4) answer choice, score and yes/no questions with label probabilities through
-`POST /v1/systemone`; there is no CLI command for them. Nemotron's real-weight runs (CPU, and an RTX 3060) matched a transcription of its upstream code; its token ids equal upstream's own class, and its probabilities sit within 4e-4 of upstream's own run on the BF16 release (a measured difference, not parity). On the CPU it needs a machine with about 30 GB of free RAM.
-
-## CLI and HTTP
+With the .NET 10 SDK and a local SDXL checkpoint, run this from the repository root:
 
 ```bash
 dotnet run -c Release -f net10.0 --project src/HartsyInference.Cli -- \
   image "a castle on a mountain at sunset" --model-path sdxl.safetensors -b cuda
+```
+
+Replace the checkpoint path and choose the backend for your machine. Run the CLI with `--help` to explore commands and options.
+
+</details>
+
+<details>
+<summary><strong>Start the HTTP server</strong></summary>
+
+```bash
 dotnet run -c Release -f net10.0 --project src/HartsyInference.API
 ```
 
-The CLI provides catalog/download tools and modality commands; use --help for current options.
-The HTTP application wraps Engine with native routes and OpenAI-compatible routes. See
-[endpoint implementations](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.API/Endpoints),
-[server options](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.API/HartsyInferenceServerOptions.cs),
-and [deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md).
-The HTTP text path does not currently expose the LLM package's continuous-batching scheduler.
+The server offers native and OpenAI-compatible endpoints. See [deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md), [server options](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.API/HartsyInferenceServerOptions.cs), and the [endpoint implementations](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.API/Endpoints). The HTTP text path does not currently expose the LLM package's continuous-batching scheduler.
 
-Image, video and music families take their defaults from a recipe: a request field left unset takes the recipe's
-value where the recipe declares one, and a recipe value of null leaves that choice to the pipeline or loader. Image and video results carry provenance (`ParameterProvenance`) for the settings planning resolves: each
-names its source, such as the recipe, the caller, or a normalization of the caller's value. GET /v1/native/recipes lists the image and video
-recipes, and POST /v1/native/recipes/describe answers for one model without loading weights; text, speech and
-transcription defaults still live in their loaders. Each image or video descriptor also carries a `prompt` block saying what
-shapes the model's prompt text (format, negative handling, boxes), and `hartsy merge --model` writes the same facts into the
-checkpoint as `modelspec.prompt_*` header keys. See the
-[recipe contract](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Research/RECIPE_CONTRACT.md).
+</details>
 
-Video supports preflight at POST /v1/native/video/plan and SSE generation at POST /v1/native/video/stream.
-Music supports SSE generation at POST /v1/native/music/stream (stage progress, then the finished WAV); the CLI shows the same progress and takes `--wav-format pcm16|pcm24|float32`.
-Plans govern compatibility, artifacts, defaults, and release gates before loading weights. H3 expansion
-features remain subject to their individual
-[release gates](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#minimax-h3).
-`hartsy video --preset h3-splat-orbit --init-image subject.png -m minimax-h3` runs ring 1 of H3-Image-to-Splat: a matted
-360-degree orbit of the subject (frames, `rgba/` mattes, nominal `cameras.json`), not a splat.
+## What can it run?
 
-## Bernini-R: video and picture editing
+| Area | Examples of tasks |
+| --- | --- |
+| **Images and video** | Image generation and editing, video generation and editing |
+| **Text and vision** | Text generation, vision-language models, detection, segmentation and embeddings |
+| **Speech and audio** | Speech, transcription, voice conversion, music and effects |
+| **3D and beyond** | Meshes, world models, signals and live music |
 
-Bernini-R (ByteDance, Apache-2.0) generates and edits clips on Wan weights, conditioned by source videos and reference pictures.
-`-m bernini-r-1.3b` is the small build; `-m bernini-r-a14b` is the Wan 2.2 expert pair, which
-fills a 24 GB card at the default size and has not been compared with ByteDance's code. What you pass picks the task:
+Support differs by model, checkpoint and backend. Start with the [supported model catalog](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md), then check [model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) and [parity evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md) for the path you plan to use.
 
-```
-hartsy video "add a snowman beside the dog" -m bernini-r-1.3b --ref-video dog.mp4
-hartsy video "put the shirt from the picture on the person" -m bernini-r-1.3b --ref-video person.mp4 --ref-image shirt.png
-hartsy video "the statue from image0 sits on the bench from image1" -m bernini-r-1.3b --ref-image statue.png --ref-image bench.png
-hartsy video "delete the bicycle" -m bernini-r-1.3b --init-image street.png --frames 1
-```
+<details>
+<summary><strong>Model defaults and recipes</strong></summary>
 
-An edit takes the size of its source, and its length up to `--frames`. A second `--ref-video` is put into the first. The API takes
-the same fields (`referenceVideos`, `referenceImages`, `initImage`) at `POST /v1/native/video/stream`. Reading a source video needs
-ffmpeg. Status and evidence: [video models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#bernini-r).
+Image and video recipes provide model-specific defaults. The API exposes them through `GET /v1/native/recipes` and `POST /v1/native/recipes/describe` without loading weights. See the [recipe registries](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.Engine/Recipes).
 
-## HairDeck: hair cards from one image
+</details>
 
-HairDeck (`hairdeck`) turns one character image into a GLB of hair cards, with per-card colours and optional spring-bone
-chains. It runs through `hartsy 3d` and `POST /v1/native/mesh` on the CUDA and CPU backends. Vulkan is rejected for HairDeck,
-because none of it has been checked there. Weights are from
-[`hyz317/HairDeck`](https://huggingface.co/hyz317/HairDeck) (Apache-2.0). Output is static (hair cards and chain tubes) or
-rigged (the cards skinned to the spring chains, with head-motion clips). VRM packaging is not implemented.
+## Requirements
 
-### Setup
+| Component | What you need |
+| --- | --- |
+| **.NET** | Libraries target .NET 8 and .NET 10. Building and testing uses the .NET 10 SDK. |
+| **CPU** | No GPU dependency. |
+| **CUDA** | An NVIDIA GPU, compatible driver and CUDA userspace libraries. The shipped baseline targets sm_80; use Ampere or newer for CUDA runs. The CUDA Toolkit is not required. |
+| **Vulkan** | A compatible runtime and the features queried by the backend. AMD and Intel hardware validation remains open. |
+| **Video** | ffmpeg and ffprobe for video input and output. |
 
-1. Pull the catalog assets. This fetches the HairDeck checkpoints (about 1.6 GB) and the Vision models it needs:
-
-   ```bash
-   dotnet run -c Release -f net10.0 --project src/HartsyInference.Cli -- pull hairdeck
-   ```
-
-   Assets are placed under `<paths.modelsRoot>/3D/HairDeck` and `<paths.modelsRoot>/Vision`. The default root is `Models/`
-   in the repository. Change it with `hartsy settings set paths.modelsRoot <dir>`.
-2. Two of the Vision models are gated on Hugging Face. Request access on
-   [`facebook/sam3`](https://huggingface.co/facebook/sam3) (SAM License) and
-   [`facebook/dinov3-vitl16-pretrain-lvd1689m`](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m)
-   (DINOv3 License) first. Then set `HF_TOKEN` to a token with read access before `pull`. BiRefNet-matting is MIT and
-   needs no approval.
-
-### Input
-
-- A PNG with an alpha channel uses that alpha as the person matte. Any other image (including a PNG without alpha) is
-  segmented automatically with SAM 3 and BiRefNet-matting.
-- One character per image. A request fails with a named error when the hair or face cannot be found.
-
-### CLI
-
-```bash
-dotnet run -c Release -f net10.0 --project src/HartsyInference.Cli -- \
-  3d character.png -m hairdeck -b cuda --seed 0 -o out/
-```
-
-Writes `out/hairdeck-0001.glb`. Options that apply to HairDeck:
-
-| Option | Default | Effect |
-|---|---|---|
-| `--steps` | 50 | Euler steps of the image model |
-| `--seed` | -1 (random) | RNG seed; use a fixed value to repeat a result |
-| `--no-colors` | off | Skip the colour model; the cards then have no per-card colour |
-| `--no-chains` | off | Skip the spring-bone chains; the GLB has only `hair_cards` |
-| `-b` | `auto` | `cuda` or `cpu`. `vulkan` is rejected; `auto` may pick Vulkan on some GPUs, so pass `-b cuda` or `-b cpu` |
-| `--rigged` | off | Skin the cards to the spring chains and add four clips: `turn`, `nod`, `jump`, `sway`. Needs chains |
-
-Samples are fixed at one per request (`-n 1`). Rigged output is written to the same `hairdeck-0001.glb` name.
-
-### HTTP
-
-`POST /v1/native/mesh` takes the image as a base64 PNG in `imagePng` (a `data:image/png;base64,` prefix is accepted).
-Set either `imagePng` or `request.image`, not both.
-
-```bash
-curl -X POST http://localhost:5000/v1/native/mesh -H "Content-Type: application/json" -d '{
-  "model": "hairdeck",
-  "imagePng": "<base64 PNG>",
-  "request": { "prompt": "", "seed": 0, "steps": 50, "colors": true, "chains": true, "rigged": false }
-}'
-```
-
-The response carries `data` (the GLB, base64), `format` (`glb`) and `savedPath`. Add `"save": false` to return the GLB
-without writing it to disk. `POST /v1/native/mesh/stream` returns only the final result for HairDeck; step progress is not streamed yet. Use your server's address; the example assumes the default local port, 5000.
-
-### Output
-
-- `hair_cards`: the hair as ribbons, with per-card colours (`COLOR_0`) when colours are on, ready for a viewer or DCC tool.
-- `spring_chains` (when chains are on): the chain tubes. Static output shows where the chains run. Rigged output skins
-  the hair cards and the chain tubes to the chains, and the file has one skin and four animations (`turn`, `nod`, `jump`, `sway`) at 60 fps.
-
-### Limits
-
-- Verified on one demo image (`ex01`, seed 0) on CUDA (RTX 3060): the CLI and the API each wrote a 1,099,912-byte static
-  GLB, and each wrote a 2,439,976-byte rigged GLB. All four clips move the hair (peak vertex displacement 0.19–0.30 m).
-  Other demo images are not run.
-- Per-step time and peak VRAM are not measured yet.
-- Cancellation stops between sampling steps. It does not stop SAM 3, BiRefNet or DINOv3 in the middle of preprocessing.
-- One generation runs at a time per loaded model. A request queued behind an unload gets HTTP 503 and can be retried.
-- The cuDNN fast path is not used; convolutions use the cuBLAS fallback.
-
-## Configuration
-
-Settings live in one file, `~/.config/hartsyinference/settings.json`, and are read and written through
-`hartsy settings list | get | set`. The engine reads no environment variables; see
-[settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md) for the knobs and their scopes.
-
-## Requirements and backends
-
-Libraries target .NET 8 and .NET 10; building/testing uses the .NET 10 SDK.
-CUDA requires an NVIDIA GPU supported by the shipped PTX (baseline sm_80, plus per-architecture variants
-where a kernel ships one), a compatible driver, and
-required CUDA userspace libraries. Turing cards (sm_75, such as the RTX 2060 SUPER) cannot run the shipped
-baseline: several kernels use `cp.async` or sm_80 bf16 instructions. The CUDA backend still constructs there with
-only the kernels built for that architecture, and `auto` selects Vulkan; use an Ampere-or-newer GPU for CUDA runs.
-
-The CUDA Toolkit is not required. When cuBLAS is missing, the first CUDA backend (or `auto` on a supported card) downloads
-NVIDIA's cuBLAS redist for the driver's CUDA version once, about 0.4 GB on Windows and 0.9 GB on Linux, into
-`~/.cache/hartsyinference/cublas/`. cuDNN is fetched the same way, about 1 GB, the first time a convolution or attention
-path asks for it. Settings: `paths.cublasAutofetch` and `paths.cudnnAutofetch` turn the downloads off;
-`paths.cublasDir`/`paths.cudnnDir` point at an existing install; `paths.cublasUrl`/`paths.cudnnUrl` take a mirror URL or a
-local archive. Video input and output launch ffmpeg and ffprobe from `PATH`, or from the folder `paths.ffmpegDir` names.
-Vulkan requires a compatible runtime and the features queried by the backend; AMD/Intel hardware
-validation remains open. CPU has no GPU dependency.
-
-C# model code routes math through IBackend. CUDA uses disk-loaded PTX, Vulkan uses SPIR-V, and CPU uses
-SIMD with scalar fallbacks. CUDA kernels include compiled CUDA sources and legacy handwritten PTX.
-Vendor-library P/Invoke is used in GPU backends; this is not a ban on native driver/math libraries.
+The CUDA backend can download cuBLAS and cuDNN redistributables when needed. Configure their locations and automatic downloads in [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md). For multiple devices, see [multi-GPU configuration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md).
 
 ## Community benchmarks
 
 [![Reviewed community benchmark results](https://raw.githubusercontent.com/HartsyAI/HartsyInference/main/benchmarks/generated/overview.svg)](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md)
 
-Run the same frozen workloads on your GPU and submit the complete evidence by PR.
-The [benchmark guide](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md) covers setup,
-methodology and review; the [explorer](https://hartsyai.github.io/HartsyInference/) compares accepted runs on
-matching workloads. No historical scores are presented as verified community results. The image above is the
-checked-in dataset snapshot; it is replaced by the live explorer once Pages is activated for this repository.
+The [benchmark guide](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md) explains how to run and submit frozen workloads. The [explorer](https://hartsyai.github.io/HartsyInference/) compares accepted runs on matching workloads.
 
 ## Documentation
 
-- [Documentation map](https://github.com/HartsyAI/HartsyInference/blob/main/docs/README.md),
-  [contributing](https://github.com/HartsyAI/HartsyInference/blob/main/CONTRIBUTING.md),
-  [agent instructions](https://github.com/HartsyAI/HartsyInference/blob/main/AGENTS.md).
-- [Model support](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) and
-  [numerical evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md).
-- [Open work](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/ROADMAP.md),
-  [troubleshooting](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/TROUBLESHOOTING.md).
-- [Historical performance scoreboards](https://github.com/HartsyAI/HartsyInference/tree/main/benchmarks/scoreboards)
-  — hardware, settings, dates, and external baselines.
-- [Multi-GPU configuration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md),
-  [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md) and
-  [embedding the engine in a host application](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md).
+| Looking for | Start here |
+| --- | --- |
+| **Using the engine** | [Host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md) · [Settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md) · [Deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md) |
+| **Models and evidence** | [Supported models](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md) · [Model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) · [Parity evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md) |
+| **Help and contributing** | [Troubleshooting](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/TROUBLESHOOTING.md) · [Contributing](https://github.com/HartsyAI/HartsyInference/blob/main/CONTRIBUTING.md) · [Documentation map](https://github.com/HartsyAI/HartsyInference/blob/main/docs/README.md) |
 
-Code and packages are [MIT licensed](https://github.com/HartsyAI/HartsyInference/blob/main/LICENSE).
-Model weights retain their publishers' licenses; consult the checkpoint's license, including the
-[MiniMax-H3 license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE),
-before use or redistribution. The Depth Pro 2 weights (`depthpro2-s/-b/-l/-h`) are research-only under the
-[Apple Machine Learning Research Model License](https://huggingface.co/apple/DepthPro2-S/blob/main/LICENSE): non-commercial,
-personal and revocable, so fetch them yourself with `hartsy pull` and do not host or redistribute them.
-The ACE Music V1 Flash weights (`acemusicflash`) need the credit "[ACE Music](https://acemusic.ai)" in every product that uses them, a
-notice to the licensor above USD 500,000 of yearly revenue, and a separate licence for a service whose main purpose is making music from
-its users' prompts ([licence](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)).
+## License
+
+The code and packages are [MIT licensed](https://github.com/HartsyAI/HartsyInference/blob/main/LICENSE). Model weights retain their publishers' licenses, which may restrict commercial use, hosting or redistribution and may require attribution. Check the license for each checkpoint before use.

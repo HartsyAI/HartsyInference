@@ -19,8 +19,8 @@ public sealed record AudioRequest
     public bool WordTimestamps { get; init; }
 
     /// <summary>The words actually spoken, when the caller already has them (lyrics, a script). With
-    /// <see cref="WordTimestamps"/> the model times this text instead of transcribing; it fits one model window, so a
-    /// longer clip is refused. Ignored without word timestamps.</summary>
+    /// <see cref="WordTimestamps"/> the model times this text instead of transcribing; it fits one model window (one chunk of up to 35 s for Cohere Transcribe), so a
+    /// longer clip is refused. The text is assumed to be in the audio: a text that is not spoken is still laid over it. Ignored without word timestamps.</summary>
     public string? AlignText { get; init; }
 
     /// <summary>Request speaker diarization (who-spoke-when) in the result.</summary>

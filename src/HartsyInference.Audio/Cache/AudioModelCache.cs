@@ -18,9 +18,8 @@ namespace HartsyInference.Audio.Cache;
 /// <c>model.safetensors</c>, <c>config.json</c>, <c>tokenizer.json</c>, etc.) all land in
 /// the same directory.</para>
 ///
-/// <para>Root resolution, highest priority first: the <c>HARTSYINFERENCE_MODEL_CACHE</c>
-/// environment variable (an explicit override); else <c>{HARTSYINFERENCE_MODELS}/audio</c> when
-/// that's set (aligning with every other model path in the engine); else
+/// <para>Root resolution, highest priority first: <c>paths.modelCacheRoot</c>; else
+/// <c>{paths.modelsRoot}/audio</c> when that setting is set; else
 /// <c>~/.cache/hartsyinference/models</c> (standalone fallback, e.g. running outside the Engine's
 /// placement). Override the HuggingFace mirror with <c>HF_ENDPOINT</c>. Pass a token in
 /// <c>HF_TOKEN</c> for gated repos.</para>
@@ -63,12 +62,30 @@ public static class AudioModelCache
 
     /// <summary>Returns the local path of <paramref name="filename"/> if it is already on disk (directly or via a
     /// stand-in link), without touching the network. Null when the file is absent.</summary>
-    public static string? TryGetLocal(string hfRepoId, string filename, string category)
+    public static string? TryGetLocal(string hfRepoId, string filename, string category) =>
+        TryGetLocal(hfRepoId, filename, category, []);
+
+    /// <summary>Returns the first usable local file, preferring <paramref name="filename"/> to its alternatives.</summary>
+    public static string? TryGetLocal(string hfRepoId, string filename, string category, IReadOnlyList<string> alternatives)
     {
-        string localPath = Path.Combine(GetRepoDirectory(hfRepoId, category), filename);
+        string directory = GetRepoDirectory(hfRepoId, category);
+        string localPath = Path.Combine(directory, filename);
         if (IsUsableFile(localPath)) return localPath;
         AudioStandIns.Resync(CacheRoot);
-        return IsUsableFile(localPath) ? localPath : null;
+        return FindLocalFile(directory, filename, alternatives);
+    }
+
+    /// <summary>Finds the first usable named file in an already-resolved cache directory.</summary>
+    internal static string? FindLocalFile(string directory, string filename, IReadOnlyList<string> alternatives)
+    {
+        string localPath = Path.Combine(directory, filename);
+        if (IsUsableFile(localPath)) return localPath;
+        foreach (string alternative in alternatives)
+        {
+            localPath = Path.Combine(directory, alternative);
+            if (IsUsableFile(localPath)) return localPath;
+        }
+        return null;
     }
 
     /// <summary>Resolves a single file to a local path, downloading it from HuggingFace
@@ -105,6 +122,9 @@ public static class AudioModelCache
         // A converted checkpoint installed since the last scan may stand in for this file.
         AudioStandIns.Resync(CacheRoot);
         if (IsUsableFile(localPath)) return (localPath, false);
+
+        // A local-only caller must not even join another host's in-flight download.
+        if (DownloadPermission.IsLocalOnly) DownloadPermission.Demand(filename);
 
         // Coalesce concurrent requests for the same file so we don't double-download.
         Task<string> downloadTask;
@@ -208,6 +228,7 @@ public static class AudioModelCache
         {
             return true;
         }
+        if (DownloadPermission.IsLocalOnly) return false;
         string endpoint = Environment.GetEnvironmentVariable("HF_ENDPOINT") ?? DefaultEndpoint;
         string url = $"{endpoint}/{hfRepoId}/resolve/{revision}/{filename}";
         using HttpRequestMessage request = new(HttpMethod.Head, url);
@@ -457,7 +478,7 @@ public static class AudioModelCache
                 throw new IOException(
                     $"Not enough disk space: {needed.Value / 1073741824.0:0.##} GB needed (plus " +
                     $"{DiskHeadroomBytes / 1073741824.0:0.#} GB headroom) but only {free / 1073741824.0:0.##} GB free on '{root}'. " +
-                    "Free up space or move the model cache with HARTSYINFERENCE_MODEL_CACHE.");
+                    "Free up space or set paths.modelCacheRoot to a drive with enough space.");
             }
         }
         catch (Exception ex) when (ex is not IOException)

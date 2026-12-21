@@ -45,6 +45,10 @@ internal sealed record VideoKnownArtifact
     /// <summary>Reason an artifact may not execute, for <see cref="VideoProfileArtifactRole.Rejected"/> entries.</summary>
     public string? RejectionReason { get; init; }
 
+    /// <summary>Plan issue code a <see cref="VideoProfileArtifactRole.Rejected"/> entry raises: a layout the engine cannot
+    /// read, or a build that loads correctly but is known not to produce usable output.</summary>
+    public string RejectionCode { get; init; } = VideoRejectionCodes.IncompatibleLayout;
+
     /// <summary>Artifact provenance page.</summary>
     public string? ProvenanceUrl { get; init; }
 }

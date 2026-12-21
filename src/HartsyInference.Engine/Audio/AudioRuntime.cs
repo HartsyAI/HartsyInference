@@ -5,6 +5,8 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Audio.LiveMusic;
 
 namespace HartsyInference.Engine.Audio;
 
@@ -62,6 +64,9 @@ internal sealed class AudioRuntime
     /// <summary>Resident Inworld Voice Isolators, keyed by weights path or model id.</summary>
     internal AudioRunnerCache<VoiceIsolatorRunner> Isolator { get; }
 
+    /// <summary>Resident live music models, keyed by model folder.</summary>
+    internal AudioRunnerCache<ILiveMusicRunner> LiveMusic { get; }
+
     /// <summary>Resident Resemble-Enhance pipelines.</summary>
     internal AudioRunnerCache<EnhanceRunner> Enhance { get; }
 
@@ -75,7 +80,8 @@ internal sealed class AudioRuntime
         Enhance = new AudioRunnerCache<EnhanceRunner>("fx:enhance");
         Mdx = new AudioRunnerCache<MdxVocalRunner>("fx:mdx");
         Isolator = new AudioRunnerCache<VoiceIsolatorRunner>("fx:isolator");
-        _caches = [Tts, Stt, Music, Vc, Demucs, Enhance, Mdx, Isolator];
+        LiveMusic = new AudioRunnerCache<ILiveMusicRunner>("livemusic");
+        _caches = [Tts, Stt, Music, Vc, Demucs, Enhance, Mdx, Isolator, LiveMusic];
     }
 
     /// <summary>Drops every resident audio pipeline of THIS engine, pinned ones included, and revokes every open lease. Called when the engine releases its backend or frees memory, since a pipeline that bound to the old device (ACE-Step) must not survive into the next one — a pin protects a runner from memory pressure, not from losing its device. Waits up to <paramref name="waitSeconds"/> in total for an in-flight generation and for lease calls in flight, so the release does not dispose a pipeline out from under either; on timeout it proceeds anyway — teardown must never hang.</summary>
@@ -103,7 +109,7 @@ internal sealed class AudioRuntime
         }
     }
 
-    /// <summary>Runs one audio job under this engine's generation lock: evicts other models first when the switch would not fit, retries once after evicting every other unpinned model when the work still runs out of VRAM, then frees leftover activations and trims the pool so a finished generation leaves nothing behind. <paramref name="job"/> names the cache and bare key the work is about to load through <c>GetOrLoadAsync</c>, so the eviction sweep can keep exactly that runner.</summary>
+    /// <summary>Runs one audio job under this engine's generation lock: evicts other models first when the switch would not fit, retries once after evicting every other unpinned model when the work still runs out of VRAM (unless that failure says a repeat cannot help and there was nothing to evict), then frees leftover activations and trims the pool so a finished generation leaves nothing behind. <paramref name="job"/> names the cache and bare key the work is about to load through <c>GetOrLoadAsync</c>, so the eviction sweep can keep exactly that runner.</summary>
     /// <remarks><paramref name="work"/> can therefore run twice, so it must release whatever it acquires itself. Set
     /// <paramref name="callerFallsBackFromOutOfVram"/> when the caller runs the work elsewhere if it still ends out of VRAM: that
     /// failure is then logged as a warning. Any other failure is logged as an error.</remarks>
@@ -131,7 +137,10 @@ internal sealed class AudioRuntime
             }
             catch (Exception ex) when (IsUncancelledOutOfVram(ex, cancel))
             {
-                EvictForRetry(backend, job, ex);
+                if (!EvictForRetry(backend, job, ex))
+                {
+                    throw;
+                }
                 probe = probe.Restart(backend);
                 result = await work(cancel).ConfigureAwait(false);
             }
@@ -145,7 +154,7 @@ internal sealed class AudioRuntime
         }
         catch (Exception ex) when (callerFallsBackFromOutOfVram && IsUncancelledOutOfVram(ex, cancel))
         {
-            Logs.Warning($"[Audio] '{job.ModelKey}' failed out of VRAM, and its caller falls back: {FindOutOfVram(ex)?.Message}");
+            Logs.Warning($"[Audio] '{job.ModelKey}' failed out of VRAM, and its caller falls back: {OutOfVramException.FindIn(ex)?.Message}");
             Logs.Debug($"[Audio] '{job.ModelKey}' out-of-VRAM failure: {ex}");
             throw;
         }
@@ -196,7 +205,10 @@ internal sealed class AudioRuntime
                     IAsyncEnumerator<T> failed = items;
                     items = null;
                     await DisposeFailedAttemptAsync(failed, job).ConfigureAwait(false);
-                    EvictForRetry(backend, job, ex);
+                    if (!EvictForRetry(backend, job, ex))
+                    {
+                        throw;
+                    }
                     probe = probe.Restart(backend);
                     items = work(cancel).GetAsyncEnumerator(cancel);
                     continue;
@@ -271,32 +283,6 @@ internal sealed class AudioRuntime
         }
         long beside = Math.Max(needBytes / ActivationShareDivisor, EngineKnobs.AutopromoteHeadroomMb.Value << 20);
         return Math.Max(floor, needBytes + beside);
-    }
-
-    /// <summary>The out-of-VRAM failure behind <paramref name="error"/>, looking through the wrappers a worker thread or
-    /// an aggregate adds, or null.</summary>
-    internal static OutOfVramException? FindOutOfVram(Exception? error, int depth = 0)
-    {
-        if (error is null || depth > 8)
-        {
-            return null;
-        }
-        if (error is OutOfVramException outOfVram)
-        {
-            return outOfVram;
-        }
-        if (error is AggregateException aggregate)
-        {
-            foreach (Exception inner in aggregate.InnerExceptions)
-            {
-                if (FindOutOfVram(inner, depth + 1) is { } found)
-                {
-                    return found;
-                }
-            }
-            return null;
-        }
-        return FindOutOfVram(error.InnerException, depth + 1);
     }
 
     private void UnloadAllCore()
@@ -401,6 +387,51 @@ internal sealed class AudioRuntime
             }
         }
         // The one place the collect is load-bearing: see the summary.
+        ReturnDeviceMemory(backend);
+        return evicted;
+    }
+
+    /// <summary>Drops the runner under <paramref name="key"/> from <paramref name="cache"/> and gives its device memory back, for a job that must have its model
+    /// gone before the next job loads another (the transcriber of a cover, which must not sit on the card beside the music model). Call it from inside the job's
+    /// work, which holds the generation lock. A runner a caller pinned stays. Reports whether one was dropped.</summary>
+    /// <remarks>Only the runner's own weights are freed. The sweep that frees every cached allocation runs only when nothing else is resident: it would take the weights
+    /// of a music model that is still loaded, and the next run would upload them again.</remarks>
+    /// <param name="weightsOf">The device weights of the runner, to free by name.</param>
+    internal bool Release<TRunner>(AudioRunnerCache<TRunner> cache, string key, IBackend backend, Func<TRunner, IEnumerable<Tensor>> weightsOf)
+        where TRunner : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(weightsOf);
+        if (!cache.Unload(key, runner => backend.FreeWeights([.. weightsOf(runner)])))
+        {
+            return false;
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        try
+        {
+            if (_caches.All(c => c.IsEmpty))
+            {
+                backend.FreeAllDeviceMemory();
+            }
+            else
+            {
+                backend.TrimMemoryPool();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logs.Warning($"[Audio] Releasing device memory after '{cache.Category}:{key}' failed: {ex.Message}");
+        }
+        Logs.Debug($"[Audio] Released '{cache.Category}:{key}' and its device memory.");
+        return true;
+    }
+
+    /// <summary>Collects what still holds device copies of the weights just dropped, then frees the device's pool.</summary>
+    private static void ReturnDeviceMemory(IBackend backend)
+    {
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -412,22 +443,28 @@ internal sealed class AudioRuntime
         {
             Logs.Warning($"[Audio] Releasing device memory on eviction failed: {ex.Message}");
         }
-        return evicted;
     }
 
     /// <summary>Whether <paramref name="error"/> is an out-of-VRAM failure that nobody cancelled: what earns the one retry, and what a
     /// caller with a fallback acts on.</summary>
     internal static bool IsUncancelledOutOfVram(Exception error, CancellationToken cancel) =>
-        !cancel.IsCancellationRequested && FindOutOfVram(error) is not null;
+        !cancel.IsCancellationRequested && OutOfVramException.FindIn(error) is not null;
 
     /// <summary>Clears the device for the retry after <paramref name="error"/>: every other unpinned runner goes, whether
-    /// or not this run was a switch.</summary>
-    private void EvictForRetry(IBackend backend, AudioJob job, Exception error)
+    /// or not this run was a switch. False when the retry is pointless: the stage that failed was already at its smallest
+    /// memory plan (<see cref="OutOfVramException.RetryCannotHelp"/>) and no other runner was there to make room.</summary>
+    private bool EvictForRetry(IBackend backend, AudioJob job, Exception error)
     {
         IReadOnlyList<string> evicted = UnloadOthers(backend, job);
+        if (evicted.Count == 0 && OutOfVramException.FindIn(error) is { RetryCannotHelp: true })
+        {
+            Logs.Warning($"[Audio] '{job.ModelKey}' ran out of VRAM at its smallest memory plan and no other unpinned model was resident; not retrying.");
+            return false;
+        }
         (long freeBytes, _) = SafeVramInfo(backend);
-        Logs.Warning($"[Audio] '{job.ModelKey}' ran out of VRAM ({FindOutOfVram(error)?.Message}) — unloaded "
+        Logs.Warning($"[Audio] '{job.ModelKey}' ran out of VRAM ({OutOfVramException.FindIn(error)?.Message}) — unloaded "
             + $"{Describe(evicted)} and released device memory ({ByteFormat.GbF1(freeBytes)} free); retrying once.");
+        return true;
     }
 
     /// <summary>Disposes a stream attempt that failed, so its own cleanup runs before the retry starts the next one.</summary>

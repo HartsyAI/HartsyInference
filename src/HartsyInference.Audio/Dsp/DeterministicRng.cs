@@ -2,12 +2,12 @@ using System.Numerics;
 
 namespace HartsyInference.Audio.Dsp;
 
-/// <summary>The one xorshift32 + Box-Muller generator every audio model's deterministic noise path shares. A
+/// <summary>A shared xorshift32 + Box-Muller generator for deterministic audio noise. A
 /// 32-bit state, a fixed seeding rule and a fixed sample order are what make a model's noise reproducible
 /// across runs and across streaming chunk boundaries.</summary>
 public static class DeterministicRng
 {
-    /// <summary>Derives a non-zero state from an integer seed (the seeding convention every model used).</summary>
+    /// <summary>Derives a non-zero state from an integer seed (its seeding convention).</summary>
     public static uint Seed(int seed) => unchecked((uint)seed * 2654435761u + 0x9E3779B9u) | 1u;
 
     /// <summary>Advances the state and returns a uniform sample in <c>[0, 1)</c> with 24-bit resolution.</summary>

@@ -53,8 +53,8 @@ internal static class AceStepMusicModel
     /// <summary>The 5 Hz planner runs only on 1.5, when a planner is selected; the sampler always runs.</summary>
     private static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
         => MusicRequestValidator.PlannerSelected(request.LmModel)
-            ? [(MusicStageNames.Score, 30), (MusicStageNames.Denoise, 70)]
-            : [(MusicStageNames.Denoise, 1)];
+            ? [(MusicStageNames.Score, 30), (MusicStageNames.Denoise, 65), (MusicStageNames.Decode, 5)]
+            : [(MusicStageNames.Denoise, 95), (MusicStageNames.Decode, 5)];
 
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
@@ -226,7 +226,7 @@ internal static class AceStepMusicModel
             Tensor textHidden = EncodeQwenText(device, TokenizeWithEos(textPrompt, tail: "\n"));
             // Upstream _format_lyrics; "[Instrumental]" is the upstream convention for no vocals.
             string language = string.IsNullOrWhiteSpace(request.VocalLanguage) ? "en" : request.VocalLanguage;
-            string lyrics = string.IsNullOrWhiteSpace(request.Prompt) ? "[Instrumental]" : request.Prompt;
+            string lyrics = LyricsOf(request);
             Tensor lyricHidden = EmbedQwenLyrics(TokenizeWithEos($"# Languages\n{language}\n\n# Lyric\n{lyrics}"));
             device.Sync();
             device.FreeWeights(qwen.EnumerateWeights());
@@ -248,7 +248,7 @@ internal static class AceStepMusicModel
                         TopK = request.LmTopK.Filled(),
                         TopP = (float)request.LmTopP.Filled(),
                         NegativePrompt = request.LmNegativePrompt ?? string.Empty,
-                        Seed = request.Seed,
+                        Seed = request.Seed ?? 0,
                     }, ct,
                         progress is null ? null : (done, total) => progress.Report(MusicStageNames.Score, done, total));
                     device.Sync();
@@ -259,7 +259,7 @@ internal static class AceStepMusicModel
                 AceStep15GenerateOptions options = new AceStep15GenerateOptions
                 {
                     Shift = (float)request.Shift.Filled(),
-                    Seed = request.Seed,
+                    Seed = request.Seed ?? 0,
                     InferSteps = request.InferSteps.Filled(),
                     // The pipeline clamps guidance to 1.0 on turbo configs itself (upstream behavior).
                     GuidanceScale = (float)request.CfgScale.Filled(),
@@ -275,7 +275,9 @@ internal static class AceStepMusicModel
                 try
                 {
                     (float[] left, float[] right, int _, int _) =
-                        pipeline.Generate(textHidden, lyricHidden, duration, options, editPlan, lmHints: lmHints,
+                        pipeline.Generate(textHidden, lyricHidden, duration, options, editPlan,
+                        onDecodePart: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total),
+                        lmHints: lmHints,
                         onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps), cancel: ct);
                     return MusicAudio.Stereo(left, right);
                 }
@@ -536,7 +538,8 @@ internal static class AceStepMusicModel
         vocoder.LoadWeights(vocoderWeights);
         T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(T5TextEncoderConfig.Umt5Base));
         textEncoder.LoadWeights(textWeights);
-        T5Tokenizer textTokenizer = T5Tokenizer.CreateUmt5(maxLength: 256);
+        // Upstream tokenizes the tags uncleaned with the Hugging Face tokenizer.json of umT5 (no byte fallback).
+        T5Tokenizer textTokenizer = T5Tokenizer.CreateUmt5(256, SentencePieceIdOptions.HuggingFaceFast);
         AceStepLyricTokenizer lyricTokenizer = AceStepLyricTokenizer.FromTokenizerJson(lyricVocabPath);
 
         AceStepPipeline pipeline = scope.Add(new AceStepPipeline(context.Backend, dit, dcae, vocoder, config));
@@ -601,8 +604,9 @@ internal static class AceStepMusicModel
             }
             try
             {
-                int[] lyricIds = string.IsNullOrWhiteSpace(request.Prompt) ? []
-                    : lyricTokenizer.TokenizeLyrics(request.Prompt,
+                string? lyrics = V1LyricsOf(request);
+                int[] lyricIds = string.IsNullOrWhiteSpace(lyrics) ? []
+                    : lyricTokenizer.TokenizeLyrics(lyrics,
                         string.IsNullOrWhiteSpace(request.VocalLanguage) ? null : request.VocalLanguage);
                 (float[] left, float[] right, int _, int _) = pipeline.Generate(
                     textEmbeds, lyricIds, Math.Max(request.Duration.Filled(), 1d),
@@ -610,10 +614,11 @@ internal static class AceStepMusicModel
                     guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
                     guidanceMode: guidanceMode,
                     sampler: sampler,
-                    seed: request.Seed,
+                    seed: request.Seed ?? 0,
                     ergTextEmbeds: ergTextEmbeds,
                     useErgLyric: ergLyric,
                     useErgDiffusion: ergDiffusion,
+                    onDecodePart: progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total),
                     onProgress: progress is null ? null : p => progress.Report(MusicStageNames.Denoise, p.Step, p.TotalSteps));
                 return MusicAudio.Stereo(left, right);
             }
@@ -733,4 +738,12 @@ internal static class AceStepMusicModel
             }
         }
     }
+
+    /// <summary>The lyrics the model is sent: the caller's, or the model's own instrumental tag when the song is to have none (an empty prompt, or <c>Instrumental</c>).</summary>
+    internal static string LyricsOf(MusicRequest request)
+        => request.Instrumental || string.IsNullOrWhiteSpace(request.Prompt) ? "[Instrumental]" : request.Prompt;
+
+    /// <summary>The lyrics ACE-Step v1 is sent: the caller's, or the instrumental tag for a song with no singing. An empty prompt stays empty, as before.</summary>
+    internal static string? V1LyricsOf(MusicRequest request)
+        => request.Instrumental ? "[Instrumental]" : request.Prompt;
 }

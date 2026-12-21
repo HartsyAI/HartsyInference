@@ -61,6 +61,9 @@ public sealed record ModelAsset
     /// never moved.</summary>
     public IReadOnlyList<string> LegacyTargetNames { get; init; } = [];
 
+    /// <summary>Local alternatives to <see cref="RepoPath"/> for audio-cache preflight.</summary>
+    public IReadOnlyList<string> AudioAlternativeRepoPaths { get; init; } = [];
+
     /// <summary>The on-disk file name (<see cref="TargetName"/> when set, else the basename of <see cref="RepoPath"/>).</summary>
     public string FileName => TargetName ?? Path.GetFileName(RepoPath);
 }

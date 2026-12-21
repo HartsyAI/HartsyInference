@@ -598,6 +598,22 @@ public static class ModelCatalog
             TargetSubdir = "LongCat/LongCat-Video/dit", Role = "config" },
     ];
 
+    /// <summary>One sharded PixVid release: its shards (sha256 from the hub's LFS ids), their index, and the config the recipe reads.</summary>
+    private static ModelAsset[] PixVidAssets(string name, string indexSha256, string configSha256, string[] shardSha256)
+    {
+        return
+        [
+            .. shardSha256.Select((sha, i) => File($"model-{i + 1:D5}-of-{shardSha256.Length:D5}.safetensors", "transformer", sha)),
+            File("model.safetensors.index.json", "config", indexSha256),
+            File("config.json", "config", configSha256),
+        ];
+
+        ModelAsset File(string file, string role, string sha256) => new()
+        {
+            Repo = "Roblox/PixVid", RepoPath = $"{name}/{file}", TargetSubdir = $"PixVid/{name}", TargetName = file, Role = role, Sha256 = sha256,
+        };
+    }
+
     /// <summary>The 1.5 distillation LoRA, shared by the 1.5 rows: the recipe reads it from <c>lora/</c> beside the checkpoint's own folder and
     /// refuses to run without it.</summary>
     private static ModelAsset LongCatAvatar15DmdLora() => new()
@@ -2301,9 +2317,10 @@ public static class ModelCatalog
             E("moonshine", stt, "Moonshine", "encoder-decoder", ok, cli: true),
             new CatalogEntry
             {
-                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = vp,
+                Id = "coheretranscribe", Modality = stt, DisplayName = "Cohere Transcribe 2 (2B)", Architecture = "Conformer encoder + decoder", Status = ok,
                 // `hartsy transcribe -m coheretranscribe` (2B) or `-m coheretranscribe:nano`; 14 languages, Apache-2.0, pinned by commit and file digest.
-                // Word timestamps and language detection are a later part of the series, so the entry transcribes text only for now.
+                // Word timestamps (--timestamps, and aligning a known text with --align-text, which takes one 35 s chunk and assumes the text is in the audio) come from two alignment heads in the checkpoint; the model does not report the language it detected.
+                // Verified 2026-12-16 (RTX 3060, exact GEMMs): 56/56 transcripts and every word time equal upstream's (except 5 ja/zh words one frame off) on 28 clips in 14 languages, a 62 s clip through two chunks equal to the word; see MODEL_STATUS_AUDIO.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
@@ -2313,6 +2330,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "coheretranscribenano", Modality = stt, DisplayName = "Cohere Transcribe 2 nano", Architecture = "Conformer encoder + decoder", Status = vp,
+                // Stays ValidationPending: transcripts (28/28) and every stage including both alignment heads match upstream, but the nano's own word times were not compared with upstream's nano output.
                 // The 0.9 GB sibling of coheretranscribe, with its own entry so that neither downloads the other. `-m coheretranscribe:nano` is the same model.
                 CliDrivable = true,
                 Assets = new ModelAsset[]
@@ -2626,18 +2644,15 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                // `hartsy speak -m indextts --reference <wav> "text"` — zero-shot clone only, no emotion/duration
-                // control (that is IndexTTS-2, not yet implemented). dvae.pth is listed for repo completeness but
-                // confirmed unused at inference — see IndexTtsPipeline's doc comment.
+                // IndexTTS 1.5 needs a reference voice; emotion controls belong to IndexTTS 2.
                 Id = "indextts", Modality = tts, DisplayName = "IndexTTS-1.5", Architecture = "GPT-2 T2S + Conformer-Perceiver + BigVGAN-v2 (ECAPA d-vector conditioning)", Status = st,
                 CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "config.yaml", TargetSubdir = "Audio/IndexTts", Role = "config" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "bpe.model", TargetSubdir = "Audio/IndexTts", Role = "tokenizer" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "gpt.pth", TargetSubdir = "Audio/IndexTts", Role = "transformer" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "dvae.pth", TargetSubdir = "Audio/IndexTts", Role = "codec (unused at inference)" },
-                    new() { Repo = "IndexTeam/IndexTTS-1.5", RepoPath = "bigvgan_generator.pth", TargetSubdir = "Audio/IndexTts", Role = "vocoder" },
+                    new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.TokenizerFile, TargetSubdir = "Audio/IndexTts", Role = "tokenizer" },
+                    new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.GptFile, TargetSubdir = "Audio/IndexTts", Role = "transformer" },
+                    new() { Repo = IndexTtsModel.Repo, RepoPath = IndexTtsModel.BigVganFile, TargetSubdir = "Audio/IndexTts",
+                        Role = "vocoder", AudioAlternativeRepoPaths = [IndexTtsModel.BigVganSafeTensorsFile] },
                 },
             },
             new CatalogEntry
@@ -2913,6 +2928,21 @@ public static class ModelCatalog
 
             new CatalogEntry
             {
+                // The decoder `hartsy music -m yue2 --vae legacy` swaps in for the checkpoint's own; the loader fetches it itself the first time it is asked for (pinned commit and hash,
+                // Audio.Yue2LegacyVae). A row of its own so it can be fetched ahead of time. Not a model to run: CliDrivable stays false. CC BY-NC 4.0.
+                Id = "yue2-vae-legacy", Modality = mus, DisplayName = "YuE2 legacy VAE decoder (CC BY-NC 4.0)", Architecture = "Oobleck VAE", Status = ok,
+                CliDrivable = false, HuggingFaceRepo = Audio.Yue2LegacyVae.Repo,
+                Assets = new ModelAsset[]
+                {
+                    new()
+                    {
+                        Repo = Audio.Yue2LegacyVae.Repo, RepoPath = Audio.Yue2LegacyVae.FileName, Revision = Audio.Yue2LegacyVae.Revision, TargetSubdir = "Audio/YuE2-Vae-legacy",
+                        Role = "vae", Sha256 = Audio.Yue2LegacyVae.Sha256, AudioCategory = Audio.Yue2LegacyVae.Category,
+                    },
+                },
+            },
+            new CatalogEntry
+            {
                 // `hartsy music -m acemusicflash "<lyrics or [Instrumental]>" -g "<description>"` — 48 kHz stereo, up to 600 s. Not ACE-Step: another
                 // architecture and another licence. One ComfyUI file holds everything, so there is no Assets list; the loader takes a placed copy
                 // under Models/audio/music/acemusicflash/ before it downloads the pinned one.
@@ -3158,6 +3188,8 @@ public static class ModelCatalog
             Da3Catalog.MetricLarge(),
             // Universal Brain: EEG encoder, research use, CC-BY-NC-4.0 non-commercial (licence and scope in UniversalBrainCatalog).
             UniversalBrainCatalog.Base(),
+            // Magenta RealTime 3: live text-to-music, CC-BY-4.0 weights (credit and scope in MagentaRtCatalog).
+            MagentaRtCatalog.Base(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,
@@ -3567,6 +3599,52 @@ public static class ModelCatalog
                         TargetSubdir = "FastFrames/fastframes-s", TargetName = "pixel_decoder.safetensors", Role = "pixel decoder",
                         Sha256 = "815682581f6376d2cdacc60568facf1bd979112091e4157fb6c00ae946b89b32" },
                 },
+            },
+            new CatalogEntry
+            {
+                Id = "pixvid-t2v-1p3b-480p", Modality = vid, DisplayName = "PixVid 1.3B 480p (text-to-video)", Architecture = "pixel-space Wan2.1 DiT + convolutional pixel head", Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    // Roblox's release (Apache-2.0), one folder per model. config.json names the model and its schedule shift, and the recipe
+                    // reads it beside the weights: the world model in the same repo has the same tensor names.
+                    new() { Repo = "Roblox/PixVid", RepoPath = "t2v-1p3b-480p/model-00001-of-00001.safetensors",
+                        TargetSubdir = "PixVid/t2v-1p3b-480p", TargetName = "model-00001-of-00001.safetensors", Role = "transformer",
+                        Sha256 = "1ebc26d63b466d5ad10124cad6cfa3523eab7e71468c9da8fc995a9f0ed0cba0" },
+                    new() { Repo = "Roblox/PixVid", RepoPath = "t2v-1p3b-480p/config.json",
+                        TargetSubdir = "PixVid/t2v-1p3b-480p", TargetName = "config.json", Role = "config",
+                        Sha256 = "88cf3d9773b496fc2c61bcbcbcf9c6dd8b57cd2e37af7ccd2ce73d067bf112c6" },
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "pixvid-t2v-14b-480p", Modality = vid, DisplayName = "PixVid 14B 480p (text-to-video)", Architecture = "pixel-space Wan2.1 DiT + convolutional pixel head", Status = vp,
+                CliDrivable = true,
+                Assets = PixVidAssets("t2v-14b-480p", "3460ec61cdeff50e234090ad61a9f57a98c20aae734fcc24dcbb8de19a5dc063", "47cb7260163b14d46c8216cc1d26967aae40323ac4347347b94d6645d322747c",
+                [
+                    "75e7e672938c961028808c3d13f012ddca87ab38e20bdd7ea30f70f8a8c310ae",
+                    "4c29a70b378f113c23e6c4de721fdeb1240e4c1a3f56ffc2ac81605b967a1fdc",
+                    "9ac092e1a1ca046f0231f813f106059b6f20837112068cec0bba92eb446dc0ba",
+                    "49ad43a4d534bd2ac63346fbb23916a818d40689bc8328e0ec34f9011ff33698",
+                    "bc316cd77ff658522f0c8c9b2ee61c865b18833df43999227bc97bf8e4a6fc03",
+                    "e8314cb9db85214d2606595f01422ce2f67c6c1df811cb64d1d11043376932a0",
+                    "6c1ac33b0ec57a29b2bcfba239ee4225014ddc7048ad57ad71dca5201c040bf8",
+                ]),
+            },
+            new CatalogEntry
+            {
+                Id = "pixvid-t2v-14b-960p", Modality = vid, DisplayName = "PixVid 14B 960p (text-to-video)", Architecture = "pixel-space Wan2.1 DiT + convolutional pixel head", Status = vp,
+                CliDrivable = true,
+                Assets = PixVidAssets("t2v-14b-960p", "750c37e00533d915c216e71002258dab90c409dd3432a92b521bf7dc5c6cb68e", "95b06afaeef409d0bcd996163129aef85a21b07ce2d32eab43ef3be0e512e39a",
+                [
+                    "dd22556d9178722d4e1cf0ebe2964f3625280a29932507caf127c5f8407a5582",
+                    "ea7ae5bb5a5b1f00be08428b1f28c2b48e205999564cc183dd24c92b5b61395a",
+                    "3101eae86454c1fff18972d747aadc96088076224d5ea4f344baf7b11e1c147a",
+                    "b27cbc48a5e10f54681640849295ae9e031ef0496f97ef6fdffef9793a26a453",
+                    "8c4615e6703a21c7e5cd0db62d03fe35e99963ff95d60d13d00f264129340cd2",
+                    "f5467a9ca06b100499f59c72f528f88116f07ed2f5ecd0582cd282079dfc4de6",
+                    "0b12b7a7732461e53cfe55a32a537937fd1ef78fc5f22ddbd7382d3a6164c364",
+                ]),
             },
             new CatalogEntry
             {

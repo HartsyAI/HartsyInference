@@ -7,6 +7,8 @@ Concise status for every video-generation (T2V / I2V) model. Open work is in the
 
 ## Verified end-to-end (✅)
 
+The ✅ here marks real-weight output checked. The catalog word (SUPPORTED_MODELS.md) for most rows in this section is validation pending, and Wan-Animate-2 and Wan 2.1 VACE are code only; the catalog word governs.
+
 | Model | Notes |
 |---|---|
 | **MiniMax-H3** ("Hailuo 03", omni: text/image/video/audio -> video + jointly generated stereo audio) | **Original dense/base path: real-weight coherent video AND audio confirmed 2026-08-03, on a 12 GB RTX 3060; re-confirmed 2026-08-30/31 through a live SwarmUI generation on the exact `alpha.43.x-local` build.** Validation-pending visual-guide plus AV-mask execution was additionally canaried internally 2026-08-30 on an RTX 4090. **Native VSA (ComfySol64V1 / Kijai's consolidated FastH3 checkpoint) is released 2026-08-31**: real-weight, hash-verified generation confirmed both via the engine test suite and a live SwarmUI UI-driven generation — coherent 4-step T2VA clip, correct execution path. Every other sparse VSA profile stays gated. The guide/mask surface and all other expansion paths (PDD, Fun ControlNet, Turbo/Hybrid, int8 VAE) remain unadvertised and release-blocked below. ([details](#minimax-h3)) |
@@ -14,6 +16,7 @@ Concise status for every video-generation (T2V / I2V) model. Open work is in the
 | **SeedVR2-7B (restoration)** | **✅ v1 NaDiT ported + real-weight smoke (2026-08-02).** The smoke run of 2026-08-01 had surfaced that `configs_7b/main.yaml` builds `models.dit.nadit` (**v1**), NOT the `models/dit_v2` tree the 3B uses — key names coincide, so it loaded and silently produced mud (GT SSIM 0.71; `Detect` then threw on the plain-MLP+no-tail signature). ([details](#seedvr2-7b-restoration)) |
 | **Wan 2.1/2.2 mainstream family** (TI2V-5B, T2V-1.3B fp16, T2V-14B fp8, I2V-14B CLIP fp8, I2V-A14B MoE, T2V-A14B MoE, FLF2V) | **All validated e2e on real weights (2026-07-01/02, 4090): coherent output.** The backbone is numerically de-risked: a Python layer-diff (faithful `comfy/ldm/wan/model.py` port, fp8-dequantized weights) proved the C# transformer matches end-to-end — patch_embed exact, all 40 blocks ~1e-3 (teacher-forced), autoregressive output relL2 4e-3 = the fp8 noise floor (memory `wan-14b-fp8-divergence`). ([details](#wan-2122-mainstream-family)) |
 | **Bernini-R 1.3B** (ByteDance; text, picture, video and reference tasks on Wan 2.1 weights) | **Real clips on an RTX 3060 (2026-12-10)**, every block checked against ByteDance's transformer. The Wan 2.2 A14B pair is below, under validation-pending. ([details](#bernini-r)) |
+| **PixVid 1.3B 480p** (Roblox, Apache-2.0; text to video in pixel space, no VAE) | **Real clip on an RTX 3060 (2026-12-16)**: 832x480, 21 frames, 50 steps. Transformer and sampler checked against upstream's code. The 14B models and the 5B world model are not supported yet. ([details](#pixvid)) |
 | **Wan-Animate-2** (14B, pose/reference-driven animation) | **Generates correct video** — a length-dependent quality issue was root-caused to a settings mismatch, not a code bug (base checkpoint sampled with distillation settings); fixed with a build/settings-mismatch warning. 720p reached with the BF16 driving cache. Open: `continue_motion` chunk washout unfixed. LoRA merges into the int8-convrot checkpoint through `LoraStack` (dequant, merge, requant); no real-weight LoRA run on it yet. Full investigation: `WAN_ANIMATE2_PARITY_PLAN.md`. The face pathway (head rendering) is separately broken — pre-existing, not a resolution/settings issue. |
 | **Wan 2.1 VACE-1.3B** (control video) | **Real-weight coherent control-conditioned output confirmed (2026-07-02, 4090):** `wan2.1_vace_1.3B_fp16.safetensors`, 25f 480×320, 20 steps, moving-square control clip → coherent prompt-styled clip (`WanVace_Gpu_E2E`). ([details](#wan-21-vace-13b)) |
 | **HunyuanVideo 13B (T2V, 720p)** | **Real-weight coherent output confirmed (2026-07-02, 4090); production config is now the fp8 checkpoint at 2.15 s/step, full clip in 1m26s** (25f 512×320, 20 steps, embedded-guidance 6.0; day-one arc was ~20 min). ([details](#hunyuanvideo-13b-t2v-720p)) |
@@ -33,7 +36,7 @@ against a Python reference is pending for every one.
 
 | Model | Notes |
 |---|---|
-| **AnimeGen-T2V (aidealab)** | Drop-in checkpoint for the ✅ Wan2.2 T2V-A14B MoE path — a full bf16 finetune of Wan-AI/Wan2.2-T2V-A14B (Apache-2.0), shipped as the standard dual-expert pair (`high_noise.safetensors` + `low_noise.safetensors`, 28.6 GB each, original Wan key naming, diffusers `WanTransformer3DModel.from_single_file`-compatible). ([details](#animegen-t2v-aidealab)) |
+| **AnimeGen-T2V (aidealab)** | Checkpoint that would load through the ✅ Wan2.2 T2V-A14B MoE path, but **not registered in code** (no model id in `src`; see `SUPPORTED_MODELS.md`) — a full bf16 finetune of Wan-AI/Wan2.2-T2V-A14B (Apache-2.0), shipped as the standard dual-expert pair (`high_noise.safetensors` + `low_noise.safetensors`, 28.6 GB each, original Wan key naming, diffusers `WanTransformer3DModel.from_single_file`-compatible). ([details](#animegen-t2v-aidealab)) |
 | **Bernini-R A14B pair** (ByteDance, on Wan 2.2 high/low experts) | Built: each expert streams the blocks that do not fit. **Five runs on an RTX 4090 (2026-12-10)**, text to video at 848x480 and three kinds of edit, all finished. The user has not judged the clips yet, and the released pair has not been compared with ByteDance's code. ([details](#bernini-r)) |
 | **Wan family — remaining items** | The family itself is ✅ above; still open: per-variant numeric parity beyond the T2V-14B layer-diff; full-res TI2V flash path is slow on CUDA (~94 s/step, monolithic kernel is a perf target). ([details](#wan-family--remaining-items)) |
 | **Native fp8 GEMM — VALIDATED on Ada (2026-07-02, first exercise)** | `numerics.fp8Native=true` on the 4090: **~3× faster steps on T2V-14B fp8 (1.65 s/step vs ~5.0 s at 320×192/20 steps)** via `Fp8GemmExecutor` (cublasLtMatmul, fp8 weights consumed directly + dynamic absmax e4m3 input quant). ([details](#native-fp8-gemm--validated-on-ada-2026-07-02-first-exercise)) |
@@ -386,7 +389,7 @@ plus a ComfyUI/diffusers disagreement on stage-1 clamping) — a numerics detail
 - [ ] **Release packaging verification:** inspect the current published engine version and extension pin; old alpha.42/.43 draft claims are obsolete. For each release verify h3_vsa.ptx in the CUDA package and clean consumer output, then complete CLI, API plan/stream and live Swarm checks with exact version and execution metadata.
 
 ### CLI catalog
-- [ ] `cosmos-predict1-5b` / `cosmos-predict1-13b`: `IVideoRecipe` wrappers (also blocked on the DV pixel-decoder port, not just plumbing).
+- [ ] `cosmos-predict1-5b-v2w` / `cosmos-predict1-13b-v2w`: `IVideoRecipe` wrappers (also blocked on the DV pixel-decoder port, not just plumbing).
 - [ ] LTX-2 CLI split-VAE decode: rerun the exact July 21 failing split checkpoint after the subsequent VAE residual/padding fixes; component layer-diff evidence alone does not close this consumer gap.
 - [ ] Assets / sha256 wiring + verification runs for the remaining catalog entries.
 
@@ -410,15 +413,18 @@ SSIM between the two 30-step clips is **0.4272** (PSNR 13.97 dB) — recorded, n
 `h3_ssim.sh` documents that this metric is only meaningful against a gold run of the SAME pipeline and seed, and
 two different quantizations diverge chaotically over 30 steps. Coherence was judged by opening the frames.
 
-**Plain `Q2_K` from that repack is published but unusable**, and the loader is not at fault: it renders a dark
+**Plain `Q2_K` from that repack rendered unusable output in one run**: it rendered a dark
 repeating lattice with no subject where Q4_K renders the scene, at identical settings. The two files are
 structurally identical (532 tensors, 212 BF16 + 102 F16 + 10 F32 either way, differing only in the format of the
 same 208 weights) and — **as measured, before the Q4_K hash above was bound** — both planned as
 `minimax-h3-unrecognized-base`, so neither the profile nor the container path was the variable. Re-running the
-comparison today will show Q4_K resolving to `minimax-h3-fl2va-base-q4-k-gguf` and only Q2_K unknown; to reproduce
-the original conditions, compare before binding or against a Q2_K-only run; our Q2_K GPU dequant agrees with our CPU codec (`GgufGpuDequantTests`) and the kernel matches
-ggml's `dequantize_row_q2_K`. Whether the cause is 2.6 bits being too coarse for an already-pruned DiT or a fault
-in that repack's quantizer is **not established**, and `UD-Q2_K_XL` is untested.
+comparison today resolves Q4_K to `minimax-h3-fl2va-base-q4-k-gguf` and rejects the published Q2_K hash; to reproduce
+the original conditions, compare before binding or against a Q2_K-only run. **Our CPU Q2_K decode equals gguf-py's
+bit for bit on real blocks of this file, and its weights sit close to the Q4_K build's** (2026-12-16, evidence in
+[PARITY_VERIFICATION.md](PARITY_VERIFICATION.md#video--world-models--see-model_status_videomd-model_status_worldmd)),
+so the file loads as published and the lattice most likely comes from 2-bit quantization of an already-pruned DiT.
+Its sha256 (`696866a3…`) now plans as the `video.checkpoint.unusable_build` error. The Ref2VA Q2_K and `UD-Q2_K_XL`
+are untested and stay unrecognized.
 
 ### SeedVR2-3B (video/image RESTORATION — `Modality.Restore`, not T2V)
 
@@ -485,6 +491,42 @@ room the plan really leaves. Host memory was not read while the experts loaded. 
 
 **Not done:** comparing the released pair with ByteDance's code, putting one video into another on real weights, Vulkan, the reference's separate sentence for motion edits, its prompt
 enhancer, and a SwarmUI class.
+
+### PixVid
+
+Catalog id `pixvid-t2v-1p3b-480p`, family `pixvid`. A Wan 2.1 transformer with 16x16 pixel patches and a convolutional head that predicts the
+clean frames in OKLab; there is no VAE. The recipe reads the release's `config.json` beside the weights, so keep the two files together.
+It refuses the 5B world model and the 14B 960p model by name. The 14B 480p model has the layout it accepts, but has not been run.
+
+**Defaults:** 832x480, 21 frames (the longest clip the model was trained on) at 16 fps, 50 Euler steps, guidance 4, shift from the release's config.
+
+**Real clip, RTX 3060 12 GB (Windows), CUDA, seed 42, 2026-12-16:** "A red fox runs through fresh snow at sunrise, cinematic lighting.", with
+upstream's negative prompt. 2,271 s in all on a PC that also ran builds, median step 40.3 s, peak 12.0 GB on the whole card. Looked at by
+eye: one fox, steady from frame to frame, runs through the snow with the sun behind the trees.
+
+**Speed against upstream** (its PyTorch in BF16, same card, 21 frames at 832x480, two forwards a step):
+
+| | Engine, CUDA | Upstream |
+|---|---|---|
+| Step after the first | 37.2 and 37.8 s | 39.8 s |
+| First step | 75 s | 40 s |
+| Blocks, per forward | about 14 s | 18.9 s |
+| Pixel head, per forward | 5.8 s | 0.98 s |
+| Peak on the card | 11.4 GB | 11.3 GB |
+
+**Differs from upstream:** upstream rounds every sigma to BF16, and its first step then changes nothing. The engine keeps exact sigmas and an
+F32 residual stream, so its first step counts. The text features come from the fp8 umT5-XXL of the Wan models; upstream uses the BF16 file, and the two
+were not compared ([parity](PARITY_VERIFICATION.md)).
+
+**Negative prompt:** without one the recipe uses upstream's own (Wan's Chinese list). `hartsy video` without `-n` sends the CLI's English text
+instead.
+
+**API.** `POST /v1/native/video/stream` ran a 480x272 clip of 5 frames and 8 steps on the same card, with upstream's negative prompt and with
+none: every step and frame arrived as an event, and all frames equal the CLI's.
+
+**Host memory:** up to 18.7 GB in the long clip. In a short run it peaked at 15 GB while the umT5 encoder loaded and ran, before sampling.
+
+**Not done:** the 14B models, the world model, a SwarmUI class, preview pictures while it samples, AMD and Intel cards.
 
 ### Wan 2.1 VACE-1.3B
 
@@ -593,7 +635,7 @@ single-pass); both families default to 1280×736/121f/24fps. Full architecture n
 
 ### Lance (ByteDance) video (3B)
 
-**Real-weight coherent output confirmed (2026-07-21, 4090), CLI catalog-path verified:** `hartsy video -m lance-video` (`bytedance-research/Lance` repo, `Lance_3B_Video/model.safetensors` + `tokenizer.json`, ~13.2 GB downloaded and sha256-pinned this pass; the Wan2.2 VAE resolves as a side model, already staged). Ran at the declared default (512×512, 25 frames, 30 steps, cfg 4.0, "a cinematic shot of a cat walking through a sunlit garden, shallow depth of field"): sampled frames 1/13/25 show a coherent cat continuously walking across a flower garden lawn — correct subject and real motion on the first attempt, no bug found. `LanceVideoRecipePipeline` defaults to a real (non-empty) negative prompt unlike the then-existing empty-negative smoke test; that divergence did not manifest as a problem in the output. Multi-GB download deleted after verification per disk hygiene (sha256 pinned, re-fetchable).
+**Real-weight coherent output confirmed (2026-07-21, 4090), CLI catalog-path verified:** `hartsy video -m lance-video` (`bytedance-research/Lance` repo, `Lance_3B_Video/model.safetensors` + `tokenizer.json`, ~13.2 GB downloaded and sha256-pinned this pass; the Wan2.2 VAE resolves as a side model, already staged). Ran at the declared default (512×512, 25 frames, 30 steps, cfg 4.0, "a cinematic shot of a cat walking through a sunlit garden, shallow depth of field"): sampled frames 1/13/25 show a coherent cat continuously walking across a flower garden lawn — correct subject and real motion on the first attempt, no bug found. That run had the CLI's own English negative ("blurry, low quality, distorted, watermark", removed 2026-12-16); `LanceVideoRecipePipeline` itself uses none, as upstream. Multi-GB download deleted after verification per disk hygiene (sha256 pinned, re-fetchable).
 
 ### LTX-Video 0.9 (2B)
 
@@ -601,7 +643,7 @@ single-pass); both families default to 1280×736/121f/24fps. Full architecture n
 
 ### AnimeGen-T2V (aidealab)
 
-Drop-in checkpoint for the ✅ Wan2.2 T2V-A14B MoE path — a full bf16 finetune of Wan-AI/Wan2.2-T2V-A14B (Apache-2.0), shipped as the standard dual-expert pair (`high_noise.safetensors` + `low_noise.safetensors`, 28.6 GB each, original Wan key naming, diffusers `WanTransformer3DModel.from_single_file`-compatible). No engine changes needed: `WanVideoCheckpointConverter` + `WanConfigDetector` + `WanVideoPipeline` (expert swap) handle it as-is; load via `WanVideoLoader.Load` with `WanVideoLoadOptions.LowNoiseDitPath`, or through the SwarmUI extension (high-noise as Model, low-noise in the **Refiner Model** slot — extension MoE pair wiring shipped 2026-07-16). Real-weight e2e validation pending a cloud-GPU run (weights not staged locally; ~24 GB VRAM with the single-resident expert swap).
+Not registered in code (see `SUPPORTED_MODELS.md`). Checkpoint that would load through the ✅ Wan2.2 T2V-A14B MoE path — a full bf16 finetune of Wan-AI/Wan2.2-T2V-A14B (Apache-2.0), shipped as the standard dual-expert pair (`high_noise.safetensors` + `low_noise.safetensors`, 28.6 GB each, original Wan key naming, diffusers `WanTransformer3DModel.from_single_file`-compatible). Engine path as it would apply, untested here: `WanVideoCheckpointConverter` + `WanConfigDetector` + `WanVideoPipeline` (expert swap) handle it as-is; load via `WanVideoLoader.Load` with `WanVideoLoadOptions.LowNoiseDitPath`, or through the SwarmUI extension (high-noise as Model, low-noise in the **Refiner Model** slot — extension MoE pair wiring shipped 2026-07-16). Real-weight e2e validation pending a cloud-GPU run (weights not staged locally; ~24 GB VRAM with the single-resident expert swap).
 
 ### Wan family — remaining items
 

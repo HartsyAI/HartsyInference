@@ -46,6 +46,10 @@ internal sealed class CheckpointWeightInventory
 
     private readonly Dictionary<MemoryComponent, long> _embeddingElements = [];
 
+    /// <summary>Bytes of weights the load decodes into owned host memory at open (ComfyUI grouped INT8, at their decoded N·K),
+    /// which are therefore not file pages.</summary>
+    private readonly Dictionary<(MemoryComponent Component, DType DType), long> _decodedBytes = [];
+
     private CheckpointWeightInventory()
     {
     }
@@ -72,17 +76,29 @@ internal sealed class CheckpointWeightInventory
     /// <summary>Builds one inventory from several files of one model (shards, or a diffusers folder's components),
     /// each with the component its unprefixed keys belong to.</summary>
     public static CheckpointWeightInventory FromFiles(
-        IEnumerable<(IEnumerable<SafeTensorDescriptor> Descriptors, MemoryComponent DefaultComponent)> files)
+        IEnumerable<(IEnumerable<SafeTensorDescriptor> Descriptors, MemoryComponent DefaultComponent)> files) =>
+        FromFiles(files.Select(file => (file.Descriptors, file.DefaultComponent, (IReadOnlySet<string>?)null)));
+
+    /// <summary><see cref="FromFiles(IEnumerable{ValueTuple{IEnumerable{SafeTensorDescriptor}, MemoryComponent}})"/>, with each
+    /// file's weights the load decodes into owned memory at open (<c>GroupedInt8HeaderView</c>'s decoded weights, whose
+    /// descriptors already carry their decoded size).</summary>
+    public static CheckpointWeightInventory FromFiles(
+        IEnumerable<(IEnumerable<SafeTensorDescriptor> Descriptors, MemoryComponent DefaultComponent, IReadOnlySet<string>? DecodedAtLoad)> files)
     {
         ArgumentNullException.ThrowIfNull(files);
         CheckpointWeightInventory inventory = new();
         Dictionary<(string Group, int Index), long> blocks = [];
-        foreach ((IEnumerable<SafeTensorDescriptor> descriptors, MemoryComponent defaultComponent) in files)
+        foreach ((IEnumerable<SafeTensorDescriptor> descriptors, MemoryComponent defaultComponent, IReadOnlySet<string>? decodedAtLoad) in files)
         {
             foreach (SafeTensorDescriptor descriptor in descriptors)
             {
                 MemoryComponent component = Classify(descriptor.Name, defaultComponent);
                 inventory.Add(component, descriptor);
+                if (decodedAtLoad?.Contains(descriptor.Name) == true)
+                {
+                    (MemoryComponent, DType) key = (component, descriptor.DType);
+                    inventory._decodedBytes[key] = inventory._decodedBytes.GetValueOrDefault(key) + descriptor.ByteLength;
+                }
                 if (component != MemoryComponent.Denoiser)
                 {
                     continue;
@@ -170,6 +186,13 @@ internal sealed class CheckpointWeightInventory
         if (embeddingToF32)
         {
             owned += 4 * _embeddingElements.GetValueOrDefault(component);
+        }
+        foreach (((MemoryComponent decodedComponent, DType dtype), long decoded) in _decodedBytes)
+        {
+            if (decodedComponent != component || (!dtype.IsQuantized && (copiedAs?.Invoke(dtype) ?? dtype) != dtype))
+                continue;
+            mapped -= decoded;
+            owned += decoded;
         }
         return (owned, Math.Max(0, mapped));
     }

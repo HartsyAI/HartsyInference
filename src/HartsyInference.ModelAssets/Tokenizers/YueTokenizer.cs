@@ -5,7 +5,7 @@ namespace HartsyInference.ModelAssets.Tokenizers;
 
 /// <summary>YuE "mm" tokenizer — the LLaMA SentencePiece model extended with YuE's structural / audio special tokens, loaded from the model's <c>tokenizer.model</c> (m-a-p/xcodec_mini_infer, <c>mm_tokenizer_v0.2_hf/</c>). Builds the Stage-1 lyrics→token prompt for <c>YueStage1Lm</c>.
 ///
-/// <para>IDs are resolved from the loaded model, not hardcoded — so they're correct for whatever checkpoint the user supplies. The Stage-1 prompt's special-token tail follows YuE's <c>infer.py</c> (CoT) / docs/Research/YUE_ARCHITECTURE.md §7; verify token parity (bit-exact first ~100 tokens) against the reference per the M5 checklist before treating output as faithful.</para></summary>
+/// <para>IDs are resolved from the loaded model, not hardcoded — so they're correct for whatever checkpoint the user supplies. The Stage-1 prompt's special-token tail follows YuE's <c>infer.py</c> (CoT); verify token parity (bit-exact first ~100 tokens) against the reference per the M5 checklist before treating output as faithful.</para></summary>
 public sealed class YueTokenizer : IDisposable
 {
     // The YuE structural / audio markers are SentencePiece CONTROL symbols spelled with ANGLE brackets

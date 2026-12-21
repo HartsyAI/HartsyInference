@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
@@ -87,11 +88,22 @@ public sealed class MusicServiceChecksTests : IDisposable
         await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.PlanScoreAsync(Spec("musicgen"), Request()));
     }
 
+    [Theory]
+    [InlineData("acemusicflash")]
+    [InlineData("musicgen")]
+    public void AnUnknownCleanupWordIsAnArgumentErrorOnEveryFamily(string family)
+    {
+        ArgumentException error = Assert.Throws<ArgumentException>(
+            () => _engine.Music.Validate(Spec(family), Request() with { Cleanup = "medium" }));
+        Assert.Contains("Cleanup", error.Message);
+        Assert.Contains("off, buzz, light or strong", error.Message);
+    }
+
     [Fact]
     public void WhatAceMusicFlashCannotDoIsRefusedBeforeTheLoad()
     {
         MusicRequest request = Request();
-        _engine.Music.Validate(Spec("acemusicflash"), request with { WholeSong = true, Yue2Cot = "full" });
+        _engine.Music.Validate(Spec("acemusicflash"), request with { WholeSong = true, Cleanup = "buzz", Yue2Cot = "full" });
         Assert.Throws<ArgumentException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Genre = " " }));
         Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2Abc = "X:1" }));
         Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(Spec("acemusicflash"), request with { Yue2AbcMaxTokens = 100 }));
@@ -297,5 +309,26 @@ public sealed class MusicServiceChecksTests : IDisposable
         Assert.Equal("Bpm,Shift", some["ignoredInputs"]);
         Assert.Equal("key", some["model"]);
         Assert.Equal("X:1", some["abc"]);
+    }
+
+    [Fact]
+    public void ACheckpointIsReadOnlyForALoraRequestOnAFamilyThatReadsLoras()
+    {
+        LoraStack loras = new() { Entries = [new LoraEntry { Model = "adapter.safetensors", Weight = 1 }] };
+
+        // yue2 reads LoRAs, so its local file is read at the header: the file is no checkpoint and the check refuses it.
+        Assert.Throws<UnsupportedModelException>(() => _engine.Music.CheckCheckpoint(Spec("yue2"), Request() with { Loras = loras }));
+        // Without LoRAs nothing is read.
+        _engine.Music.CheckCheckpoint(Spec("yue2"), Request());
+    }
+
+    [Fact]
+    public void ACheckpointIsNotReadForAFamilyThatRefusesLoras()
+    {
+        LoraStack loras = new() { Entries = [new LoraEntry { Model = "adapter.safetensors", Weight = 1 }] };
+
+        // ControlFoley does not read LoRAs; its own check refuses the request by name, so the file is not read here.
+        _engine.Music.CheckCheckpoint(Spec("controlfoley"), Request() with { Loras = loras });
+        _engine.Music.CheckCheckpoint(Spec("controlfoley"), Request());
     }
 }

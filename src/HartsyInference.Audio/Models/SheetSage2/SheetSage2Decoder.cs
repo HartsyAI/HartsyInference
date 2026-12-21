@@ -136,8 +136,10 @@ public sealed unsafe class SheetSage2Decoder : IDisposable
     /// <param name="prefix">Tokens to seed from; empty uses <see cref="ScoreTokenizer.PromptPrefix"/>. An overlap
     /// prefix replays the previous window's events, so the grammar is advanced over everything after the out token.</param>
     /// <param name="maxTokens">Token budget including the prefix; 0 uses <see cref="SheetSage2Config.MaxTokens"/>.</param>
+    /// <param name="cancel">Checked before every decode step, so a stop request interrupts the window.</param>
+    /// <param name="onTime">Receives how far the window has been written, from 0 to 1, whenever the decode passes a time token.</param>
     public List<int> GenerateTokens(IBackend backend, Tensor memory, double stopSeconds,
-        ReadOnlySpan<int> prefix = default, int maxTokens = 0)
+        ReadOnlySpan<int> prefix = default, int maxTokens = 0, CancellationToken cancel = default, Action<double>? onTime = null)
     {
         ThrowIfDisposed();
         ReadOnlySpan<int> prompt = prefix.IsEmpty ? ScoreTokenizer.PromptPrefix() : prefix;
@@ -156,6 +158,7 @@ public sealed unsafe class SheetSage2Decoder : IDisposable
         List<int> tokens = new(limit + 1);
         for (int i = 0; i < prompt.Length; i++) tokens.Add(prompt[i]);
 
+        cancel.ThrowIfCancellationRequested();
         using SheetSage2DecodeState state = StartDecode(backend, memory, limit);
         Decode(backend, prompt, state);
 
@@ -165,14 +168,20 @@ public sealed unsafe class SheetSage2Decoder : IDisposable
         Span<int> next = stackalloc int[1];
         for (int step = prompt.Length; step < limit; step++)
         {
+            cancel.ThrowIfCancellationRequested();
             grammar.Allowed(allowed);
             int token = ArgmaxAllowed(state.Logits, allowed);
             tokens.Add(token);
             if (grammar.Update(token)) break;
-            if (token >= _tokenizer.TimeStart && token < _tokenizer.TimeEnd && _tokenizer.TokenToSeconds(token) >= stopSeconds)
+            if (token >= _tokenizer.TimeStart && token < _tokenizer.TimeEnd)
             {
-                tokens.Add(ScoreTokenizer.EosToken);
-                break;
+                double seconds = _tokenizer.TokenToSeconds(token);
+                if (seconds >= stopSeconds)
+                {
+                    tokens.Add(ScoreTokenizer.EosToken);
+                    break;
+                }
+                if (onTime is not null && stopSeconds > 0) onTime(Math.Clamp(seconds / stopSeconds, 0d, 1d));
             }
             if (tokens.Count == limit)
             {

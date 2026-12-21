@@ -3,7 +3,7 @@ using HartsyInference.Audio.Models.LanguageModels.Qwen2;
 
 namespace HartsyInference.Audio.Models.HeartMula;
 
-/// <summary>Configuration for HeartMuLa (HeartMuLa-oss-3B) music/song generation — the CSM/Sesame two-transformer pattern applied to music. See <c>docs/Research/HEARTMULA_ARCHITECTURE.md</c>.</summary>
+/// <summary>Configuration for HeartMuLa (HeartMuLa-oss-3B) music/song generation — the CSM/Sesame two-transformer pattern applied to music.</summary>
 // A Llama-3B global backbone predicts codebook 0, a Llama-300M depth decoder predicts the remaining RVQ
 // codebooks (8 total, vocab 8197), conditioned on Llama lyrics tokens + a MuQ-MuLan style embedding,
 // decoded by the HeartCodec (48 kHz / 12.5 Hz, flow-matching decoder).

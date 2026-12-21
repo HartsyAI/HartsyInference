@@ -31,7 +31,10 @@ public sealed class Qwen35VisionTower : IDisposable
         Encoder = encoder;
         Config = config;
         _owner = owner;
-        Processor = new Qwen3VlImageProcessor(config, MinPixels, MaxPixels, imageMean: HalfMeanStd, imageStd: HalfMeanStd);
+        // The Qwen3.5 checkpoints that ship a preprocessor_config say resample 3 (PIL bicubic), and the Hugging Face processor's own default is the
+        // same; the tower's callers hand it a picture of any size, so the filter decides what the tower sees.
+        Processor = new Qwen3VlImageProcessor(config, MinPixels, MaxPixels, imageMean: HalfMeanStd, imageStd: HalfMeanStd,
+            resample: VisionResample.BicubicPil8);
     }
 
     /// <summary>The tower.</summary>

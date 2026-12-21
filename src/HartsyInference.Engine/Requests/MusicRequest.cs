@@ -16,8 +16,8 @@ public sealed record MusicRequest
     /// <summary>Target duration in seconds; null takes the family's recipe default.</summary>
     public double? Duration { get; init; }
 
-    /// <summary>Sampling seed.</summary>
-    public int Seed { get; init; }
+    /// <summary>Sampling seed. Null when the caller gave none: a new song samples with 0, and a resume takes the seed of its bundle.</summary>
+    public int? Seed { get; init; }
 
     /// <summary>Noise-schedule shift (ACE-Step); null uses the variant default.</summary>
     public double? Shift { get; init; }
@@ -43,6 +43,12 @@ public sealed record MusicRequest
     /// <summary>Renders the audio latents in one piece instead of in overlapping windows (ACE Music V1 Flash). Memory then grows with the
     /// song.</summary>
     public bool WholeSong { get; init; }
+
+    /// <summary>Cleanup of the finished audio before its loudness is set: "off" (as is null), "buzz" (only the pattern that the decoder repeats with
+    /// every frame), "light" or "strong" (that, and hiss in quiet moments by up to 6 or 10 dB). The hiss part is unproven and can darken soft
+    /// treble. An unknown word is refused before a model loads, and so is a level on a family that cannot do it. Only ACE Music V1 Flash can
+    /// today.</summary>
+    public string? Cleanup { get; init; }
 
     /// <summary>BPM meta (ACE-Step prompt template); null = "N/A".</summary>
     public int? Bpm { get; init; }
@@ -136,7 +142,7 @@ public sealed record MusicRequest
     /// stops a song ending a fraction of a second in.</summary>
     public int? Yue2MinTokens { get; init; }
 
-    /// <summary>LoRAs to merge into the model's weights before loading, the same stack the image and video requests take. Changing the set reloads the model, so it is part of the runner cache key. Only MiniMax Music 3 consumes these today.</summary>
+    /// <summary>LoRAs to merge into the model's weights before loading, the same stack the image and video requests take. Changing the set reloads the model, so it is part of the runner cache key. YuE2 and MiniMax Music 3 consume these; the other families refuse them.</summary>
     public LoraStack? Loras { get; init; }
 
     /// <summary>Continuation seed audio: extend this clip forward. Null for none.</summary>
@@ -156,6 +162,16 @@ public sealed record MusicRequest
 
     /// <summary>Cover conditioning strength (0 keeps the source, 1 fully re-renders); null takes the family's recipe default.</summary>
     public double? CoverStrength { get; init; }
+
+    /// <summary>A cover that goes through a score (a family that declares <see cref="Recipes.MusicInputs.ScoreCover"/>) keeps the recording's chords: the full
+    /// transcription is rendered with chord-annotated planning. Unset, the melody alone is rendered and the family arranges the accompaniment itself.
+    /// A family that covers another way, or a request with no <see cref="Cover"/>, reports it as ignored.</summary>
+    public bool KeepHarmony { get; init; }
+
+    /// <summary>Renders the song with no singing. A family that declares <see cref="Recipes.MusicInputs.ScoreInstrumental"/> moves the vocal melody of its score to the
+    /// instrumental voice and sends only the section tags as lyrics; a family that declares <see cref="Recipes.MusicInputs.Instrumental"/> reads it in its own mapping;
+    /// every other family refuses it by name, because a song with vocals would be the wrong answer.</summary>
+    public bool Instrumental { get; init; }
 
     /// <summary>Reference audio for in-context learning: the generation continues this clip's style/voice rather than starting cold (YuE's <c>--use_audio_prompt</c>). Encoded to codec tokens and spliced into the first segment's prompt. Ignored when <see cref="ReferenceVocal"/> and <see cref="ReferenceInstrumental"/> are both set — a dual-track reference wins, matching upstream's branch order. Null for none.</summary>
     public AudioClip? ReferenceAudio { get; init; }
@@ -180,6 +196,26 @@ public sealed record MusicRequest
 
     /// <summary>ControlFoley: ignore the video's CLIP stream (the official <c>--mask_away_clip</c>).</summary>
     public bool MaskAwayClip { get; init; }
+
+    /// <summary>Asks for the stage bundle of the run in <see cref="AudioResult.StageBundle"/> (or <see cref="ScorePlanResult.StageBundle"/> for a score pass): one file holding the score, the tokens and the latents the run made,
+    /// for a family that declares stages (<see cref="Recipes.MusicConstraints.Stages"/>). The others refuse it by name.</summary>
+    public bool SaveStages { get; init; }
+
+    /// <summary>A stage bundle from an earlier run to continue from, which skips the stages it holds. A family that declares no stages refuses it. The request's own fields are read as for any run, and an unset one takes the bundle's value.
+    /// Not with a cover, a source clip or <see cref="Instrumental"/>: the bundle holds the song as it was rendered.</summary>
+    public byte[]? ResumeFrom { get; init; }
+
+    /// <summary>The stage a resume runs first (<c>semantic</c>, <c>acoustic</c> or <c>decode</c> for YuE2); null or empty takes the one after the last stage the bundle holds. Needs <see cref="ResumeFrom"/>.</summary>
+    public string? ResumeStage { get; init; }
+
+    /// <summary>The decoder that turns the latents into audio: empty or <c>standard</c> for the one in the checkpoint, a name the family lists (<see cref="Recipes.MusicConstraints.Decoders"/>), or the path of a local file. A family that lists none refuses it.</summary>
+    public string? Decoder { get; init; }
+
+    /// <summary>The bundle read and checked, and the stage it resumes at; set by the service from <see cref="ResumeFrom"/>, never by a caller.</summary>
+    internal HartsyInference.Engine.Audio.StageResume? Resume { get; init; }
+
+    /// <summary>The decoder file the service resolved from <see cref="Decoder"/>; null for the checkpoint's own. Set by the service, never by a caller.</summary>
+    internal string? DecoderFile { get; init; }
 
     /// <summary>How the WAV in the result stores its samples; null is 16-bit PCM. Every family honours it, so it is never reported as an ignored input.</summary>
     public WavSampleFormat? WavFormat { get; init; }

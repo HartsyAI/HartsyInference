@@ -9,7 +9,7 @@ namespace HartsyInference.LLM.Sampling;
 /// <summary>Ordered pipeline of sampler steps plus a deterministic multinomial draw, built from a <see cref="SamplingOptions"/> and advanced once per generated token.</summary>
 public sealed class SamplerChain
 {
-    // Fixed fallback so a zero seed still yields reproducible runs.
+    // Fixed fallback for the one state xorshift cannot start from.
     private const uint DefaultSeed = 0x9E3779B9u;
 
     private readonly List<ISamplerStep> _steps;
@@ -24,9 +24,23 @@ public sealed class SamplerChain
     {
         _steps = steps;
         _greedy = greedy;
-        uint state = seed == 0 ? DefaultSeed : (uint)(seed ^ (seed >> 32));
+        _rngState = StateFor(seed);
+    }
+
+    /// <summary>The xorshift32 state a seed starts from. The raw seed cannot be the state: xorshift32 started from a small number (seed 1, 2, 42 ...)
+    /// answers its first draws with values near zero, and <see cref="Draw"/> takes the first token in index order whose running probability reaches
+    /// the draw, so a draw near zero is always the lowest token id still alive after top-k. Every seeded, non-greedy run then began with that token
+    /// whatever the model said (Haru's "I" at frame 0 over a PAD that held 88 %). SplitMix64 spreads every seed, neighbouring ones included, over
+    /// the whole 32-bit range; the same seed still gives the same state, so runs repeat.</summary>
+    internal static uint StateFor(ulong seed)
+    {
+        ulong z = unchecked(seed + 0x9E3779B97F4A7C15ul);
+        z = unchecked((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul);
+        z = unchecked((z ^ (z >> 27)) * 0x94D049BB133111EBul);
+        z ^= z >> 31;
+        uint state = (uint)(z ^ (z >> 32));
         // xorshift must never start at zero.
-        _rngState = state == 0 ? DefaultSeed : state;
+        return state == 0 ? DefaultSeed : state;
     }
 
     /// <summary>Builds the ordered chain (JSON grammar, repetition penalty, presence and frequency penalties, temperature, top-k, top-p,

@@ -50,10 +50,10 @@ public static class CommandRunner
                 .GetAwaiter().GetResult();
             ResultPresenter.Present(artifact, quiet);
 
-            string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: outputDir is not null);
+            string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: ArtifactWriter.SaveTextResult(artifact, outputDir));
             if (saved is not null)
                 AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape(saved)}[/]");
-            if (saved is not null && artifact.Kind == ArtifactKind.Audio)
+            if (saved is not null && artifact.Companions.Count > 0)
             {
                 string stem = Path.Combine(Path.GetDirectoryName(saved)!, Path.GetFileNameWithoutExtension(saved));
                 foreach ((string suffix, _) in artifact.Companions)
@@ -161,6 +161,18 @@ public static class CommandRunner
         {
             parameters.Put(key, value);
         }
+    }
+
+    /// <summary>Forwards the repeatable <c>--lora</c> names and their positionally matched <c>--lora-weight</c> strengths (a missing entry is 1.0), for every command that takes LoRAs.</summary>
+    internal static void PutLoras(this ParamState parameters, string[]? loras, double[]? weights)
+    {
+        if (loras is not { Length: > 0 })
+        {
+            return;
+        }
+        parameters.Put("loras", string.Join('\n', loras));
+        parameters.Put("lora-weights", string.Join('\n',
+            loras.Select((_, i) => (weights is not null && i < weights.Length ? weights[i] : 1.0).ToString(CultureInfo.InvariantCulture))));
     }
 
     private sealed class CancelKeyBinding : IDisposable

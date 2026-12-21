@@ -22,4 +22,13 @@ internal sealed class MusicModelDescriptor
 
     /// <summary>The stages a run of this family reports, in order, with their relative cost; may depend on the request (YuE2 plans a score only when none is supplied). Only stages the pipeline really ticks belong in it, so the stage count a host sees is the count it gets.</summary>
     internal required Func<MusicRequest, IReadOnlyList<(string Name, double Weight)>> Stages { get; init; }
+
+    /// <summary>What this family saves after each stage and how it resumes from it; null for a family that does neither. Set it and the family declares <see cref="Recipes.MusicConstraints.Stages"/>.</summary>
+    internal StageSchema? StageSchema { get; init; }
+
+    /// <summary>Finds the local file of a decoder the family lists by name (<see cref="Recipes.MusicConstraints.Decoders"/>), fetching it when it is not there; null when the family lists none.</summary>
+    internal Func<string, CancellationToken, Task<string>>? FetchDecoderAsync { get; init; }
+
+    /// <summary>The bytes of device weights a resume at the named stage needs, when that is less than the whole checkpoint; null counts the checkpoint.</summary>
+    internal Func<string, long?>? ResumeFootprintBytes { get; init; }
 }

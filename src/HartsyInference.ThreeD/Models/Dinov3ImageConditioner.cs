@@ -77,16 +77,35 @@ public sealed class Dinov3ImageConditioner : IDisposable
         return cond;
     }
 
+    /// <summary>The conditioning tokens <c>[1, TokenCount, hidden]</c> of one photo resized to <paramref name="outWidth"/> by <paramref name="outHeight"/> (both multiples of 16), such as a
+    /// scene photo at 512 tall on its own aspect; <see cref="Encode"/> is the square case. The caller owns the result.</summary>
+    public Tensor EncodeView(IBackend backend, ReadOnlySpan<byte> rgb, int width, int height, int outWidth, int outHeight, bool finalNorm = false)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (outWidth <= 0 || outHeight <= 0 || outWidth % 16 != 0 || outHeight % 16 != 0)
+            throw new ArgumentOutOfRangeException(nameof(outWidth), outWidth, "The conditioning size must be positive multiples of 16.");
+        using Tensor pixels = Pixels(rgb, width, height, outWidth, outHeight);
+        using Tensor tokens = finalNorm ? _encoder.Encode(backend, pixels) : _encoder.EncodeBlocks(backend, pixels, _encoder.Preset.NumLayers - 1);
+        Tensor cond = new(tokens.Shape, DType.F32);
+        backend.LayerNormNoAffine(cond, tokens, NormEps);
+        return cond;
+    }
+
     /// <summary>The network input <c>[1, 3, R, R]</c>: PIL-style Lanczos resize to 8 bits, then <c>(x / 255 − mean) / std</c>; with
     /// <paramref name="normalize"/> false the values stay in <c>[0, 1]</c>, the guide image Pixal3D's NAF upsampler reads.</summary>
-    internal static unsafe Tensor Pixels(ReadOnlySpan<byte> rgb, int width, int height, int resolution, bool normalize = true)
+    internal static Tensor Pixels(ReadOnlySpan<byte> rgb, int width, int height, int resolution, bool normalize = true)
+        => Pixels(rgb, width, height, resolution, resolution, normalize);
+
+    /// <summary>The network input <c>[1, 3, outHeight, outWidth]</c>, as the square one.</summary>
+    internal static unsafe Tensor Pixels(ReadOnlySpan<byte> rgb, int width, int height, int outWidth, int outHeight, bool normalize = true)
     {
         if (width <= 0 || height <= 0 || rgb.Length != width * height * 3)
             throw new ArgumentException($"RGB buffer of {rgb.Length} bytes does not fit {width}x{height}.", nameof(rgb));
-        int plane = resolution * resolution;
+        int plane = outWidth * outHeight;
         float[] resized = new float[plane * 3];
-        Resample.LanczosHwc8(rgb, width, height, 3, resized, resolution, resolution);
-        Tensor pixels = new(new TensorShape(1, 3, resolution, resolution), DType.F32);
+        Resample.LanczosHwc8(rgb, width, height, 3, resized, outWidth, outHeight);
+        Tensor pixels = new(new TensorShape(1, 3, outHeight, outWidth), DType.F32);
         float* p = (float*)pixels.DataPointer;
         for (int i = 0; i < plane; i++)
         {

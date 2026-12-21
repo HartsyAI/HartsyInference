@@ -16,8 +16,11 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
     /// <summary>Optional timestamped-decode delegate; left null by models with no timestamp tokens.</summary>
     internal Func<IBackend, float[], AudioRequest, IReadOnlyList<SttSegment>>? Timed { get; init; }
 
+    /// <summary>Optional timestamped decode that returns the transcript text beside the spans; when null, <see cref="Timed"/>'s spans are joined.</summary>
+    internal Func<IBackend, float[], AudioRequest, CancellationToken, (string Text, IReadOnlyList<SttSegment> Segments)>? TimedWithText { get; init; }
+
     /// <summary>Optional score-transcription delegate; left null by every model but SheetSage2.</summary>
-    internal Func<IBackend, float[], AudioRequest, ScoreTranscriptResult>? Scored { get; init; }
+    internal Func<IBackend, float[], AudioRequest, CancellationToken, Action<int, int>?, ScoreTranscriptResult>? Scored { get; init; }
 
     /// <summary>Lists the model's device weights; null for a model that does not list them.</summary>
     internal Func<IEnumerable<Tensor>>? WeightSource { get; init; }
@@ -37,8 +40,19 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
         => Timed?.Invoke(backend, audioMono, request);
 
     /// <inheritdoc/>
-    public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request)
-        => Scored?.Invoke(backend, audioMono, request);
+    public (string? Text, IReadOnlyList<SttSegment> Segments)? TranscribeTimedWithText(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel = default)
+    {
+        if (TimedWithText is not null)
+        {
+            return TimedWithText(backend, audioMono, request, cancel);
+        }
+        IReadOnlyList<SttSegment>? segments = TranscribeTimed(backend, audioMono, request);
+        return segments is null ? null : (segments.Count > 0 ? SttSegment.Join(segments) : null, segments);
+    }
+
+    public ScoreTranscriptResult? TranscribeScore(IBackend backend, float[] audioMono, AudioRequest request, CancellationToken cancel = default,
+        Action<int, int>? progress = null)
+        => Scored?.Invoke(backend, audioMono, request, cancel, progress);
 
     /// <inheritdoc/>
     public void Dispose()

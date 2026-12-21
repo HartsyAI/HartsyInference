@@ -71,7 +71,6 @@ public sealed class MusicRequestChecksTests
     [InlineData("yue2", nameof(MusicRequest.ReferenceVocal))]
     [InlineData("yue2", nameof(MusicRequest.ReferenceInstrumental))]
     [InlineData("stableaudio", nameof(MusicRequest.Video))]
-    [InlineData("yue2", nameof(MusicRequest.Loras))]
     [InlineData("acestep", nameof(MusicRequest.Loras))]
     public void AnInputTheFamilyCannotHonourIsRefusedByNameWithTheModel(string family, string input)
     {
@@ -104,6 +103,31 @@ public sealed class MusicRequestChecksTests
         Assert.Equal(expected, MusicRequestValidator.CheckInputs(family, constraints, new MusicRequest { Prompt = "a", WholeSong = true }));
     }
 
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void CleanupIsTakenOrRefusedByNameAndOffIsNeither(string family)
+    {
+        MusicConstraints constraints = Recipe(family).Constraints;
+        MusicRequest request = MusicConsumerRequests.AudioLab() with { Genre = "pop" };
+        IReadOnlyList<string> untouched = MusicRequestValidator.CheckInputs(family, constraints, request);
+        foreach (string? off in (string?[])[null, "", " ", "off", "OFF"])
+        {
+            Assert.Equal(untouched, MusicRequestValidator.CheckInputs(family, constraints, request with { Cleanup = off }));
+        }
+        foreach (string level in (string[])["buzz", "light", "strong"])
+        {
+            if (constraints.Inputs!.Value.HasFlag(MusicInputs.Cleanup))
+            {
+                Assert.Equal(untouched, MusicRequestValidator.CheckInputs(family, constraints, request with { Cleanup = level }));
+                continue;
+            }
+            string message = Assert.Throws<NotSupportedException>(
+                () => MusicRequestValidator.CheckInputs(family, constraints, request with { Cleanup = level })).Message;
+            Assert.Contains(nameof(MusicRequest.Cleanup), message);
+            Assert.Contains("acemusicflash", message);
+        }
+    }
+
     [Fact]
     public void AnEmptyClipAndAnEmptyLoraStackCountAsUnset()
     {
@@ -124,6 +148,7 @@ public sealed class MusicRequestChecksTests
         MusicRequest loras = new() { Prompt = "a song", Loras = new LoraStack { Entries = [new LoraEntry { Model = "x", Weight = 1 }] } };
 
         Assert.Empty(MusicRequestValidator.CheckInputs("minimaxmusic3", Recipe("minimaxmusic3").Constraints, loras));
+        Assert.Empty(MusicRequestValidator.CheckInputs("yue2", Recipe("yue2").Constraints, loras));
         Assert.Empty(MusicRequestValidator.CheckInputs("acestep", Recipe("acestep").Constraints, new MusicRequest { Prompt = "a", Cover = Clip }));
     }
 

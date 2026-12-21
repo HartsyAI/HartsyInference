@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Layers;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
@@ -126,7 +127,7 @@ public sealed unsafe class VitsTextEncoder
         {
             int h = _cfg.HiddenChannels;
             Tensor attn = Attention(backend, x, t);
-            Tensor afterAttn = AddNorm(backend, x, attn, _norm1G!, _norm1B!, h, t); attn.Dispose();
+            Tensor afterAttn = ResidualChannelNorm.Apply(x, attn, _norm1G!, _norm1B!, h, t); attn.Dispose();
 
             // FFN: conv_1 (k3, same) → relu → conv_2 (k3, same).
             Tensor f1 = new(new TensorShape(1, _cfg.FilterChannels, t), DType.F32);
@@ -135,7 +136,7 @@ public sealed unsafe class VitsTextEncoder
             for (long n = 0; n < f1.ElementCount; n++) if (fp[n] < 0) fp[n] = 0;
             Tensor f2 = new(new TensorShape(1, h, t), DType.F32);
             backend.Conv1d(f2, f1, _ffn2W!, _ffn2B, 1, 1, 1, 1, 1); f1.Dispose();
-            Tensor outT = AddNorm(backend, afterAttn, f2, _norm2G!, _norm2B!, h, t);
+            Tensor outT = ResidualChannelNorm.Apply(afterAttn, f2, _norm2G!, _norm2B!, h, t);
             afterAttn.Dispose(); f2.Dispose();
             return outT;
         }
@@ -207,30 +208,6 @@ public sealed unsafe class VitsTextEncoder
             Tensor o = new(new TensorShape(1, h, t), DType.F32);
             backend.Conv1d(o, x, w, b, 1, 0, 0, 1, 1);
             return o;
-        }
-
-        /// <summary>Residual add + channel-dim LayerNorm (VITS normalizes over channels per time step).</summary>
-        private Tensor AddNorm(IBackend backend, Tensor x, Tensor delta, Tensor gamma, Tensor beta, int h, int t)
-        {
-            Tensor outT = new(new TensorShape(1, h, t), DType.F32);
-            float* xp = (float*)x.DataPointer, dp = (float*)delta.DataPointer, op = (float*)outT.DataPointer;
-            float* g = (float*)gamma.DataPointer, be = (float*)beta.DataPointer;
-            for (int j = 0; j < t; j++)
-            {
-                double mean = 0;
-                for (int c = 0; c < h; c++) mean += xp[(long)c * t + j] + dp[(long)c * t + j];
-                mean /= h;
-                double var = 0;
-                for (int c = 0; c < h; c++) { double d = xp[(long)c * t + j] + dp[(long)c * t + j] - mean; var += d * d; }
-                var /= h;
-                float inv = (float)(1.0 / Math.Sqrt(var + 1e-5));
-                for (int c = 0; c < h; c++)
-                {
-                    float val = xp[(long)c * t + j] + dp[(long)c * t + j];
-                    op[(long)c * t + j] = ((val - (float)mean) * inv) * g[c] + be[c];
-                }
-            }
-            return outT;
         }
 
         public IEnumerable<Tensor> EnumerateWeights()

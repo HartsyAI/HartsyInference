@@ -4,8 +4,7 @@ namespace HartsyInference.Audio.Models.Codecs.NeuCodec;
 /// <remarks>16 kHz in / 24 kHz out, 50 Hz token rate, one FSQ codebook of <c>4^8 = 65536</c> codes.
 /// The decoder (the path TTS needs) is Vocos-style: FSQ de-quant → 1024-d backbone (Conv embed + ResNet
 /// pre-net + 12 RoPE transformer blocks + ResNet post-net) → iSTFT head (no transposed-conv upsampling;
-/// the 480-sample hop on the 24 kHz grid does the rate expansion). See
-/// <c>docs/Research/KYUTAI_DSM_ARCHITECTURE.md</c>'s sibling notes; lineage is X-Codec2 / BigCodec.
+/// the 480-sample hop on the 24 kHz grid does the rate expansion). The codec descends from X-Codec2 / BigCodec.
 ///
 /// <para><b>Reuse:</b> FSQ index→codes via <c>Fsq.Dequantize</c>; iSTFT head via <c>IStft.Apply</c>; conv/
 /// norm/attention via <c>IBackend</c> ops. Net-new: the transformer backbone + ResNet blocks.</para></remarks>

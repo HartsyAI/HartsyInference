@@ -40,6 +40,10 @@ internal static class MusicArtifact
         {
             companions.Add(("abc", new UTF8Encoding(false).GetBytes(score)));
         }
+        if (result.StageBundle is { } bundle)
+        {
+            companions.Add(("stages.safetensors", bundle));
+        }
         GeneratedArtifact artifact = new()
         {
             Kind = ArtifactKind.Audio,
@@ -72,6 +76,30 @@ internal static class MusicArtifact
         if (notes.GetValueOrDefault("abcTruncated") == "true")
         {
             artifact.Meta["score truncated"] = "the score reached its token budget before it ended";
+        }
+        if (notes.GetValueOrDefault("transcriptionWindows") is { Length: > 0 } windows)
+        {
+            artifact.Meta["transcribed windows"] = windows;
+        }
+        if (notes.GetValueOrDefault("transcriptionTruncated") == "true")
+        {
+            artifact.Meta["transcription truncated"] = notes.GetValueOrDefault("transcriptionWarning", "the transcription was cut at the token limit");
+        }
+        if (notes.GetValueOrDefault("instrumentalLyricsDropped") == "true")
+        {
+            artifact.Meta["lyrics dropped"] = "the sung words of an instrumental song were not sent";
+        }
+        if (notes.GetValueOrDefault("resumedFrom") is { Length: > 0 } resumed)
+        {
+            artifact.Meta["resumed from"] = resumed;
+        }
+        if (notes.GetValueOrDefault("resumeChanges") is { Length: > 0 } changes)
+        {
+            artifact.Meta["resume changes"] = changes;
+        }
+        if (notes.GetValueOrDefault("resumeWarnings") is { Length: > 0 } warnings)
+        {
+            artifact.Meta["resume warnings"] = warnings;
         }
         if (notes.GetValueOrDefault("ignoredInputs") is { Length: > 0 } ignored)
         {

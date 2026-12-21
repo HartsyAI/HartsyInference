@@ -2,7 +2,7 @@ namespace HartsyInference.Audio.Models.ResembleEnhance;
 
 /// <summary>Configuration for Resemble AI's resemble-enhance speech enhancer. The LCFM enhancer = a latent
 /// CFM (a WaveNet velocity net solved by OT-CFM) + an IRMAE latent autoencoder, conditioned on a (lambda-
-/// blended, optionally denoised) mel, then a UnivNet vocoder. See <c>docs/Research/RESEMBLE_ENHANCE_ARCHITECTURE.md</c>.
+/// blended, optionally denoised) mel, then a UnivNet vocoder.
 ///
 /// <para><b>Solver:</b> a self-contained OT-CFM midpoint/rk4/euler solver with upstream's exponential-decay
 /// time mapping lives in <c>ResembleEnhancePipeline</c>; the velocity net is the DiffWave-style WN.</para></summary>

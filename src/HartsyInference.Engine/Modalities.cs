@@ -21,6 +21,7 @@ public static class Modalities
         Modality.Restore => "restore",
         Modality.Decision => "decision",
         Modality.Signal => "signal",
+        Modality.LiveMusic => "live-music",
         _ => modality.ToString().ToLowerInvariant(),
     };
 
@@ -54,6 +55,8 @@ public static class Modalities
             case "decide": modality = Modality.Decision; return true;
             case "signal":
             case "eeg": modality = Modality.Signal; return true;
+            case "live-music":
+            case "livemusic": modality = Modality.LiveMusic; return true;
             default: return false;
         }
     }
@@ -64,5 +67,6 @@ public static class Modalities
         Modality.Image, Modality.Text, Modality.Speech, Modality.Music, Modality.Transcribe,
         Modality.Vision, Modality.Video, Modality.Mesh, Modality.World, Modality.VoiceConvert, Modality.Fx,
         Modality.Embedding, Modality.Restore, Modality.Decision, Modality.Signal,
+        Modality.LiveMusic,
     };
 }

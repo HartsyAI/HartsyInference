@@ -46,6 +46,9 @@ public interface IInferenceEngine : IDisposable
     /// <summary>Text-to-music generation.</summary>
     IMusicService Music { get; }
 
+    /// <summary>The CPU score tools for the two-voice ABC dialect; they load no model.</summary>
+    IScoreService Score => new ScoreService();
+
     /// <summary>Text-to-speech synthesis.</summary>
     ISpeechService Speech { get; }
 
@@ -112,4 +115,7 @@ public interface IInferenceEngine : IDisposable
 
     /// <summary>Brain-signal encoders: a recording to tokens (Universal Brain, EEG).</summary>
     ISignalService Signals { get; }
+
+    /// <summary>Live music streams that take style changes while they run (Magenta RT).</summary>
+    ILiveMusicService LiveMusic { get; }
 }

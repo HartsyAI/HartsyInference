@@ -30,9 +30,19 @@ internal sealed class Grog3DFlowConditioning : IDisposable
     public static Grog3DFlowConditioning Create(
         IBackend backend, Trellis2FlowWeights weights, Grog3DSceneInput scene, Grog3DPackedPoints points, int[]? coords, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(scene);
+        return Create(backend, weights, scene.Tokens, scene.CameraTokens, points, coords, cancellationToken);
+    }
+
+    /// <summary>As above for views' <paramref name="tokens"/> and <paramref name="cameraTokens"/> given directly: the texture flow reads its own (square) DINOv3 tokens and points packed
+    /// over the mesh's cube, not the scene's.</summary>
+    public static Grog3DFlowConditioning Create(
+        IBackend backend, Trellis2FlowWeights weights, Tensor tokens, Tensor cameraTokens, Grog3DPackedPoints points, int[]? coords, CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(weights);
-        ArgumentNullException.ThrowIfNull(scene);
+        ArgumentNullException.ThrowIfNull(tokens);
+        ArgumentNullException.ThrowIfNull(cameraTokens);
         ArgumentNullException.ThrowIfNull(points);
         int resolution = weights.Config.Resolution;
         Trellis2ViewContext view = new(weights);
@@ -43,11 +53,11 @@ internal sealed class Grog3DFlowConditioning : IDisposable
         List<Tensor> residuals = [];
         try
         {
-            context = view.Pack(backend, scene.Tokens, scene.CameraTokens);
-            using (Tensor zeros = new(scene.Tokens.Shape, DType.F32))
+            context = view.Pack(backend, tokens, cameraTokens);
+            using (Tensor zeros = new(tokens.Shape, DType.F32))
             {
                 zeros.AsSpan<float>().Clear();
-                nullContext = view.Pack(backend, zeros, scene.CameraTokens);
+                nullContext = view.Pack(backend, zeros, cameraTokens);
             }
 
             using Tensor cells = perceiver.Encode(backend, points.Features, points.Lengths, cancellationToken);

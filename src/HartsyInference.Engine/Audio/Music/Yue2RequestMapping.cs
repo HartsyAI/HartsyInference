@@ -38,7 +38,7 @@ internal static class Yue2RequestMapping
             Lyrics = request.Prompt,
             Cot = ParseCot(request.Yue2Cot ?? string.Empty),
             Abc = request.Yue2Abc ?? string.Empty,
-            Seed = request.Seed,
+            Seed = request.Seed ?? 0,
             MaxDurationSeconds = request.Duration.Filled(),
             AbcSampling = abc,
             SemanticSampling = semantic,

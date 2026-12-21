@@ -20,9 +20,9 @@ internal static class TinyOobleck
     };
 
     /// <summary>The decoder's weights in <paramref name="dtype"/>; <paramref name="omit"/> leaves one key out.</summary>
-    internal static Dictionary<string, Tensor> Weights(DType dtype, string? omit = null, int channels = 4, int inputChannels = 4)
+    internal static Dictionary<string, Tensor> Weights(DType dtype, string? omit = null, int channels = 4, int inputChannels = 4, int seed = 7)
     {
-        Random random = new(7);
+        Random random = new(seed);
         Dictionary<string, Tensor> w = [];
         void Add(string key, params long[] dims)
         {
@@ -80,6 +80,56 @@ internal static class TinyOobleck
         Span<float> values = latent.AsSpan<float>();
         for (int i = 0; i < values.Length; i++) values[i] = MathF.Sin(i * 0.37f);
         return latent;
+    }
+
+    /// <summary>Decoder weights for <paramref name="config"/> in its real structure, built to make a dependency visible: every weight-norm gain is one, the
+    /// directions are random and the biases and snake logs are zero, so zero latents decode to exact zeros and one nonzero frame decodes to a response that
+    /// reaches as far as the stack's receptive field.</summary>
+    internal static Dictionary<string, Tensor> StrongWeights(OobleckConfig config, int seed = 11)
+    {
+        Random random = new(seed);
+        Dictionary<string, Tensor> w = [];
+        void Filled(string key, Func<float> value, params long[] dims)
+        {
+            Tensor tensor = new(new TensorShape(dims), DType.F32);
+            Span<float> values = tensor.AsSpan<float>();
+            for (int i = 0; i < values.Length; i++) values[i] = value();
+            w[key] = tensor;
+        }
+        float Direction() => (float)(2 * random.NextDouble() - 1);
+        void Conv(string prefix, long outCh, long inCh, long kernel, bool bias = true)
+        {
+            Filled($"{prefix}.weight_g", () => 1f, outCh, 1, 1);
+            Filled($"{prefix}.weight_v", Direction, outCh, inCh, kernel);
+            if (bias) Filled($"{prefix}.bias", () => 0f, outCh);
+        }
+        void Snake(string prefix, long dim)
+        {
+            Filled($"{prefix}.alpha", () => 0f, 1, dim, 1);
+            Filled($"{prefix}.beta", () => 0f, 1, dim, 1);
+        }
+
+        int[] widths = config.DecoderWidths(), strides = config.DecoderStrides();
+        Conv("decoder.layers.0", widths[0], config.DecoderInputChannels, 7);
+        for (int i = 0; i < strides.Length; i++)
+        {
+            string block = $"decoder.layers.{i + 1}";
+            Snake($"{block}.layers.0", widths[i]);
+            Filled($"{block}.layers.1.weight_g", () => 1f, widths[i], 1, 1);
+            Filled($"{block}.layers.1.weight_v", Direction, widths[i], widths[i + 1], 2 * strides[i]);
+            Filled($"{block}.layers.1.bias", () => 0f, widths[i + 1]);
+            for (int unit = 0; unit < 3; unit++)
+            {
+                string prefix = $"{block}.layers.{unit + 2}";
+                Snake($"{prefix}.layers.0", widths[i + 1]);
+                Conv($"{prefix}.layers.1", widths[i + 1], widths[i + 1], 7);
+                Snake($"{prefix}.layers.2", widths[i + 1]);
+                Conv($"{prefix}.layers.3", widths[i + 1], widths[i + 1], 1);
+            }
+        }
+        Snake($"decoder.layers.{strides.Length + 1}", widths[^1]);
+        Conv($"decoder.layers.{strides.Length + 2}", config.AudioChannels, widths[^1], 7, bias: false);
+        return w;
     }
 
     private static Tensor Copy(Tensor source)

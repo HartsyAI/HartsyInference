@@ -19,10 +19,17 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\HartsyInference.Engine\HartsyInference.Engine.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.API\HartsyInference.API.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.Cli\HartsyInference.Cli.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.Voice\HartsyInference.Voice.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.Meta\HartsyInference.Meta.csproj" />
+    <ProjectReference Include="..\..\src\HartsyInference.WorldViewer\HartsyInference.WorldViewer.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="Fixtures\Dexter1\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Nemotron\nemotron_decision_reference.json" Link="Fixtures\Nemotron\nemotron_decision_reference.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\HartsyInference.Diffusion.Tests\Fixtures\bernini_tiny\meta.json" Link="Fixtures\bernini_tiny\meta.json" CopyToOutputDirectory="PreserveNewest" />

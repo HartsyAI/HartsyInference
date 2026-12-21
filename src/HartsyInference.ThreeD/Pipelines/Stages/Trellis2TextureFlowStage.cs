@@ -91,25 +91,49 @@ public sealed class Trellis2TextureFlowStage : ITrellis2TextureFlowStage
         bool requireProjection,
         Tensor[] live,
         Func<Trellis2TextureFlow, Tensor, Tensor, float, bool, Tensor> forward)
+        => SampleFlow(
+            backend, () => Trellis2FlowWeights.Load(path), path, shape, s => SeedGenerator.CreateNoise(s, seed), parameters, onStep, shapeMean, shapeStd, textureMean, textureStd,
+            requireProjection, live, forward);
+
+    /// <summary>As above for a flow opened by <paramref name="open"/> (a checkpoint with its config in code, such as Grog3D's <c>.pt</c> files); <paramref name="label"/> names it in
+    /// messages. <paramref name="createNoise"/> makes the initial noise for the latent's shape <c>[1, N, C]</c>; <paramref name="prepare"/>, when given, runs on the opened weights
+    /// before the flow goes to the device (a point flow builds its conditioning from the same file there) and its result is disposed after the sampling.</summary>
+    internal static SparseTensor SampleFlow(
+        IBackend backend,
+        Func<Trellis2FlowWeights> open,
+        string label,
+        SparseTensor shape,
+        Func<TensorShape, Tensor> createNoise,
+        FlowSamplerParams parameters,
+        Action<int>? onStep,
+        ReadOnlySpan<float> shapeMean,
+        ReadOnlySpan<float> shapeStd,
+        ReadOnlySpan<float> textureMean,
+        ReadOnlySpan<float> textureStd,
+        bool requireProjection,
+        Tensor[] live,
+        Func<Trellis2TextureFlow, Tensor, Tensor, float, bool, Tensor> forward,
+        Func<Trellis2FlowWeights, IDisposable?>? prepare = null)
     {
         int n = shape.Count;
         if (shape.Feats.Shape.ElementCount != (long)n * shapeMean.Length)
             throw new ArgumentException($"The shape latent must hold {shapeMean.Length} channels per voxel; got {shape.Feats.Shape}.", nameof(shape));
 
         Trellis2DeviceMemory.ReleaseAll(backend, [.. live, shape.Feats]);
-        using Trellis2FlowWeights weights = Trellis2FlowWeights.Load(path);
+        using Trellis2FlowWeights weights = open();
         if (weights.Config.HasProjection != requireProjection)
         {
             throw new HartsyInferenceException(
-                $"'{path}' {(weights.Config.HasProjection ? "is" : "is not")} a projection flow; this stage needs a "
+                $"'{label}' {(weights.Config.HasProjection ? "is" : "is not")} a projection flow; this stage needs a "
                 + $"{(requireProjection ? "Pixal3D projection" : "TRELLIS.2 plain")} texture flow.");
         }
 
+        using IDisposable? prepared = prepare?.Invoke(weights);
         using Trellis2TextureFlow flow = new(weights);
         if (flow.ConcatChannels != shapeMean.Length || flow.LatentChannels != textureMean.Length)
         {
             throw new HartsyInferenceException(
-                $"'{path}' takes {flow.ConcatChannels} shape and {flow.LatentChannels} texture channels; expected "
+                $"'{label}' takes {flow.ConcatChannels} shape and {flow.LatentChannels} texture channels; expected "
                 + $"{shapeMean.Length} and {textureMean.Length}.");
         }
 
@@ -117,10 +141,10 @@ public sealed class Trellis2TextureFlowStage : ITrellis2TextureFlowStage
         shape.Feats.AsReadOnlySpan<float>().CopyTo(shapeNormalized.AsSpan<float>());
         Trellis2LatentNormalization.Normalize(shapeNormalized, shapeMean, shapeStd);
 
-        using Tensor noise = SeedGenerator.CreateNoise(new TensorShape(1, n, flow.LatentChannels), seed);
+        using Tensor noise = createNoise(new TensorShape(1, n, flow.LatentChannels));
         Tensor latent;
         backend.PreloadWeights(flow.EnumerateWeights());
-        using StageWatchdog watchdog = new(Path.GetFileNameWithoutExtension(path), backend.GetVramInfo, remedy: Trellis2DeviceMemory.StallRemedy);
+        using StageWatchdog watchdog = new(Path.GetFileNameWithoutExtension(label), backend.GetVramInfo, remedy: Trellis2DeviceMemory.StallRemedy);
         Action<int> watched = step =>
         {
             watchdog.Step();

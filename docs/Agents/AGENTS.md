@@ -63,9 +63,8 @@ Work through these steps in order:
    `Directory.Build.props`, one bump per PR. Small changes, docs-only ones included, skip both. In a multi-PR series
    leave both alone until the last PR, which carries the series' one line. A merge to `main` that touches `src/`
    publishes whatever version is already set, so a small change ships with the next bump and its changelog section.
-5. **Mark the PR ready for review.** `claude-code-review.yml` reviews on open, on each push and on ready. The Codex
-   connector reviews separately. If Codex reports a usage limit, no review happened: comment `@claude review pr` on the
-   PR and wait for `claude[bot]`.
+5. **Mark the PR ready for review.** Review the change yourself or request a Codex review by commenting
+   `@codex review PR`. Do not assume a review will start automatically. Address all findings before merging.
 6. **Resolve every comment.** Reviews and comments are separate API objects, so check all three surfaces:
 
    ```bash

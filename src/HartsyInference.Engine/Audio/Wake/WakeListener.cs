@@ -17,7 +17,7 @@ namespace HartsyInference.Engine.Audio.Wake;
 /// device's configuration, a ping/pong keeps half-open sockets from lingering invisibly (a satellite that lost
 /// its AP keeps a socket that looks alive to the sender indefinitely), and every per-connection failure is
 /// contained to that connection. The client half — backoff with jitter, hello on reconnect, a hardware watchdog
-/// — belongs to the device and is specified in <c>docs/Research/WAKE_SATELLITE_PROTOCOL.md</c>.</para></summary>
+/// — belongs to the device.</para></summary>
 public sealed class WakeListener : IDisposable
 {
     private readonly ConcurrentDictionary<string, WakeSession> _sessions;

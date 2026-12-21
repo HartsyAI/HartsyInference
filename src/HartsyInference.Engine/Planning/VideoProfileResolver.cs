@@ -14,6 +14,7 @@ using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.MiniMaxH3;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.Video.Encoding;
 
 namespace HartsyInference.Engine.Planning;
@@ -157,8 +158,8 @@ internal static class VideoProfileResolver
             return InvalidH3Plan(spec, request, recipe, issues);
         }
 
-        ValidateH3Structure(header.Descriptors, issues);
-        string quantization = DetectFormat(header.Descriptors);
+        ValidateH3Structure(header.Descriptors, issues, header.DecodedWeights);
+        string quantization = DetectFormat(header.Descriptors, header.DecodedWeights);
         componentPaths["transformer"] = checkpointPath;
         componentFormats["transformer"] = quantization;
         artifactMetadata["transformer"] = header.Metadata;
@@ -185,7 +186,7 @@ internal static class VideoProfileResolver
             // model field at a valid adapter/component hash and accidentally construct it under base semantics.
             if (known.Role == VideoProfileArtifactRole.Rejected)
             {
-                issues.Add(Error("video.checkpoint.incompatible_layout", known.RejectionReason!, nameof(ModelSpec.LocalPath)));
+                issues.Add(Error(known.RejectionCode, known.RejectionReason!, nameof(ModelSpec.LocalPath)));
                 profile = UnknownBaseProfile(header.Metadata, quantization, mainHash, familyDefaults, familyFeatures);
             }
             else if (known.Role != VideoProfileArtifactRole.Main)
@@ -473,7 +474,7 @@ internal static class VideoProfileResolver
             artifactHashes[role] = hash;
             componentPaths[role] = lora.FilePath;
             HeaderSnapshot? loraHeader = TryReadComponentHeader(lora.FilePath, issues, role);
-            componentFormats[role] = loraHeader is null ? "invalid" : DetectFormat(loraHeader.Descriptors);
+            componentFormats[role] = loraHeader is null ? "invalid" : DetectFormat(loraHeader.Descriptors, loraHeader.DecodedWeights);
             if (loraHeader is not null)
             {
                 artifactMetadata[role] = loraHeader.Metadata;
@@ -1173,7 +1174,7 @@ internal static class VideoProfileResolver
                 continue;
             }
             artifactMetadata[role] = controlHeader.Metadata;
-            string quantization = DetectFormat(controlHeader.Descriptors);
+            string quantization = DetectFormat(controlHeader.Descriptors, controlHeader.DecodedWeights);
             int? controlTimeDim = ValidateFunControlHeader(controlHeader.Descriptors, issues, role);
             try
             {
@@ -1659,15 +1660,20 @@ internal static class VideoProfileResolver
     private static HeaderSnapshot ReadHeader(string path)
     {
         CheckpointHeader header = CheckpointHeader.Read(path);
+        // A grouped INT8 weight (the w6a8 DiT) is checked at the [N, K] shape its load decodes to, not its packed width.
+        GroupedInt8Header grouped = GroupedInt8HeaderView.Apply(path, header);
         return new HeaderSnapshot(
-            new Dictionary<string, SafeTensorDescriptor>(header.Descriptors, StringComparer.Ordinal),
-            new Dictionary<string, string>(header.Metadata, StringComparer.Ordinal));
+            new Dictionary<string, SafeTensorDescriptor>(grouped.Descriptors, StringComparer.Ordinal),
+            new Dictionary<string, string>(header.Metadata, StringComparer.Ordinal), grouped.DecodedWeights);
     }
 
-    private static void ValidateH3Structure(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
-        List<VideoPlanIssue> issues)
+    /// <param name="decodedWeights">The <c>.weight</c> keys <see cref="GroupedInt8HeaderView"/> recognised as grouped INT8
+    /// layers, whose companions it checked; every other I8 weight needs a <c>weight_scale</c>.</param>
+    internal static void ValidateH3Structure(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
+        List<VideoPlanIssue> issues, IReadOnlySet<string>? decodedWeights = null)
     {
         Dictionary<string, SafeTensorDescriptor> normalized = NormalizeDescriptors(descriptors);
+        HashSet<string> grouped = new((decodedWeights ?? (IEnumerable<string>)[]).Select(NormalizeKey), StringComparer.Ordinal);
         ValidateH3Shape(normalized, "video_patch_proj.weight", issues, 5376, 96);
         ValidateH3Shape(normalized, "video_patch_proj.bias", issues, 5376);
         ValidateH3Shape(normalized, "audio_patch_proj.weight", issues, 5376, 32);
@@ -1739,7 +1745,10 @@ internal static class VideoProfileResolver
                     $"MiniMax-H3 transformer tensor '{entry.Key}' uses unsupported U8 packed weights.",
                     nameof(ModelSpec.LocalPath)));
             }
-            if (entry.Value.DType == DType.I8)
+            // A grouped INT8 layer carries s_rel and s_channel instead of weight_scale, and GroupedInt8HeaderView checked
+            // them when it gave the weight its logical shape. Only a layer it recognised skips the weight_scale check: an
+            // s_rel key beside some other descriptor is still an int8_tensorwise layer that needs its scale.
+            if (entry.Value.DType == DType.I8 && !grouped.Contains(entry.Key))
             {
                 ValidateInt8Companions(normalized, stem, entry.Value, "video.checkpoint", nameof(ModelSpec.LocalPath),
                     issues);
@@ -2249,18 +2258,22 @@ internal static class VideoProfileResolver
         Dictionary<string, SafeTensorDescriptor> normalized = new Dictionary<string, SafeTensorDescriptor>(StringComparer.Ordinal);
         foreach (KeyValuePair<string, SafeTensorDescriptor> entry in descriptors)
         {
-            string key = entry.Key;
-            foreach (string prefix in new[] { "model.diffusion_model.", "diffusion_model.", "transformer." })
-            {
-                if (key.StartsWith(prefix, StringComparison.Ordinal))
-                {
-                    key = key[prefix.Length..];
-                    break;
-                }
-            }
-            normalized[key] = entry.Value;
+            normalized[NormalizeKey(entry.Key)] = entry.Value;
         }
         return normalized;
+    }
+
+    /// <summary>A transformer key without its bundle prefix, as <see cref="NormalizeDescriptors"/> keys it.</summary>
+    private static string NormalizeKey(string key)
+    {
+        foreach (string prefix in new[] { "model.diffusion_model.", "diffusion_model.", "transformer." })
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return key[prefix.Length..];
+            }
+        }
+        return key;
     }
 
     private static void ValidateH3Shape(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, string key,
@@ -2360,7 +2373,8 @@ internal static class VideoProfileResolver
     /// <remarks>A GGUF's block quants are reported as <c>gguf-q4_k</c> and the like, named by the dtype most of the
     /// file's bytes are in: a GGUF keeps its norms and biases wide, so counting tensors would call a file that is
     /// overwhelmingly Q4_K an F32 one.</remarks>
-    internal static string DetectFormat(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
+    internal static string DetectFormat(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors,
+        IReadOnlySet<string>? decodedWeights = null)
     {
         string? ggufQuant = DominantGgufQuant(descriptors);
         if (ggufQuant is not null)
@@ -2378,6 +2392,11 @@ internal static class VideoProfileResolver
         bool hasConvRot = descriptors.Keys.Any(key => key.EndsWith(".comfy_quant", StringComparison.Ordinal));
         if (hasInt8)
         {
+            if (decodedWeights is { Count: > 0 })
+            {
+                // ComfyUI's grouped INT8 layouts (w6a8_int8, asym_w4a8_int8); the header alone cannot tell 4 from 6 bits.
+                return "grouped-int8-convrot";
+            }
             return hasConvRot ? "int8-convrot" : "int8";
         }
         if (descriptors.Values.Any(descriptor => descriptor.DType == DType.F8E4M3 || descriptor.DType == DType.F8E5M2))
@@ -2602,7 +2621,7 @@ internal static class VideoProfileResolver
         }
         componentPaths[role] = path;
         HeaderSnapshot? snapshot = TryReadComponentHeader(path, issues, role);
-        componentFormats[role] = snapshot is null ? "invalid" : DetectFormat(snapshot.Descriptors);
+        componentFormats[role] = snapshot is null ? "invalid" : DetectFormat(snapshot.Descriptors, snapshot.DecodedWeights);
         if (snapshot is not null)
         {
             ValidateComponentStructure(role, snapshot.Descriptors, issues);
@@ -3127,5 +3146,5 @@ internal static class VideoProfileResolver
         new VideoPlanIssue { Code = code, Severity = VideoPlanIssueSeverity.Warning, Message = message, Field = field };
 
     private sealed record HeaderSnapshot(IReadOnlyDictionary<string, SafeTensorDescriptor> Descriptors,
-        IReadOnlyDictionary<string, string> Metadata);
+        IReadOnlyDictionary<string, string> Metadata, IReadOnlySet<string> DecodedWeights);
 }

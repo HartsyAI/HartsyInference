@@ -24,12 +24,14 @@ git preserves removed history.
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |
+| Qwen-VL image resize: PIL bicubic as the Hugging Face processor, measured on the Qwen3.5 tower, per caller | [Research/QWEN_VL_IMAGE_RESAMPLE.md](Research/QWEN_VL_IMAGE_RESAMPLE.md) |
 | Packed INT8 Qwen3-VL decode with a LoRA adjunct: a false alarm (each side decoded its own argmax), closed | [Research/QWEN3VL_INT8_LORA_DECODE.md](Research/QWEN3VL_INT8_LORA_DECODE.md) |
 | Hunyuan3D-2.1 shape model: source spike, MoE and reuse map, licence | [Research/HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md](Research/HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md) |
 | Hunyuan3D shape models: pins, licence terms, upstream-to-C# stage map, findings | [Research/HUNYUAN3D_ARCHITECTURE.md](Research/HUNYUAN3D_ARCHITECTURE.md) |
 | Hunyuan3D Paint (texturing): pins, hashes, licence, 2.5D UNet, renderer and bake, reuse map | [Research/HUNYUAN3D_PAINT_ARCHITECTURE.md](Research/HUNYUAN3D_PAINT_ARCHITECTURE.md) |
 | Hunyuan3D Part (P3-SAM segmentation, X-Part decomposition): pins, weights, licence, reuse map | [Research/HUNYUAN3D_PART_ARCHITECTURE.md](Research/HUNYUAN3D_PART_ARCHITECTURE.md) |
 | FLUX.3 Image Klein: architecture, gap analysis against BFL code, licence and gating, file sizes, real-weight results | [Research/FLUX3_KLEIN_ARCHITECTURE.md](Research/FLUX3_KLEIN_ARCHITECTURE.md) |
+| Magenta RealTime 3 (live music with style changes while it plays): CLI, engine stream, WebSocket protocol, measured speed, what is missing | [Checklists/MODEL_STATUS_AUDIO.md](Checklists/MODEL_STATUS_AUDIO.md#magenta-realtime-3) |
 | ACE Music V1 Flash (songs from a description and lyrics): stages, licence limits and credit, options, known static, what is missing | [Checklists/MODEL_STATUS_AUDIO.md](Checklists/MODEL_STATUS_AUDIO.md#ace-music-v1-flash) |
 | Unlimited-SVG (image to SVG text): pins, licence, tower and decoder shape, reference method, evidence, what the pictures show, limits | [Research/UNLIMITED_SVG_ARCHITECTURE.md](Research/UNLIMITED_SVG_ARCHITECTURE.md) |
 | Haru-4B and Haru-122B (full-duplex speech-to-speech): pins, constants, frame loop, codec key map, reuse map, the NVFP4 mixture-of-experts trunk, evidence | [Research/HARU_ARCHITECTURE.md](Research/HARU_ARCHITECTURE.md) |

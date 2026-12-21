@@ -1,8 +1,8 @@
 using HartsyInference.Audio.Dsp;
 using HartsyInference.Audio.Io;
 using HartsyInference.Audio.Models.IndexTts;
-using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Preprocessing;
+using HartsyInference.Audio.Weights;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.PyTorch;
@@ -11,8 +11,7 @@ using HartsyInference.ModelAssets.Tokenizers;
 namespace HartsyInference.Audio.Pipelines;
 
 /// <summary>IndexTTS-1.5 zero-shot voice-cloning pipeline. Call graph (matches the reference <c>infer()</c>,
-/// ground-truthed against the real checkpoint and upstream source — see
-/// <c>docs/Research/INDEX_TTS_ARCHITECTURE.md</c> for the full trail):
+/// grounded in the real checkpoint and upstream source):
 /// <code>
 ///   refMel   = mel(referenceAudio)                                   # [1, T_ref, 100], reused for both paths below
 ///   prefix   = Perceiver(Conformer(refMel))                          # [1, 32, 1280], no position embedding
@@ -82,21 +81,10 @@ public sealed class IndexTtsPipeline : IDisposable
         {
             tokenizer = new IndexTtsTokenizer(tokenizerPath);
 
-            // The loaders must outlive this method: whatever's still natively F32 passes through WhisperOps.
-            // EnsureF32 unchanged, so the loader is that tensor's only owner. But the real gpt.pth/bigvgan_*.pth
-            // are entirely BF16 (verified directly), so EVERY EnsureF32 call below actually allocates a new F32
-            // tensor the loader does NOT own -- converting the whole dictionary to F32 here, once, and tracking
-            // every genuinely-new conversion in `converted` means every downstream EnsureF32 call (scattered
-            // across GptBlock, the Conformer/Perceiver encoder, ECAPA-TDNN, BigVGAN's resblocks, ...) becomes a
-            // guaranteed no-op passthrough again, restoring the single-owner assumption all of that code was
-            // written against instead of requiring each of those classes to track its own conversions. Both
-            // loaders are still kept as fields for the (now BF16-only) originals, disposed only in
-            // IndexTtsPipeline.Dispose() on the success path -- or right here, alongside every other component
-            // already constructed, if a later step throws. Either file may be a converted safetensors standing in at
-            // the .pth path, which carries the keys the recursive flatten would give.
+            // Widen once so layers borrow F32 weights; loaders own originals and converted owns copies.
             gptLoader = new AnyFormatCheckpointLoader();
             gptLoader.Load(gptPath, recursiveFlatten: true);
-            Dictionary<string, Tensor> gptWeights = ToF32(gptLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> gptWeights = AudioWeightConversion.ToF32(gptLoader.GetAllTensors(), converted);
 
             speakerEncoder = new IndexTtsSpeakerEncoder(resolved.ConditioningEncoder, resolved.Gpt.Hidden);
             speakerEncoder.LoadWeights(gptWeights, "model.conditioning_encoder", "model.perceiver_encoder");
@@ -106,9 +94,9 @@ public sealed class IndexTtsPipeline : IDisposable
 
             bigVganLoader = new AnyFormatCheckpointLoader();
             bigVganLoader.Load(bigVganPath, recursiveFlatten: true);
-            Dictionary<string, Tensor> bigVganWeights = ToF32(bigVganLoader.GetAllTensors(), converted);
+            Dictionary<string, Tensor> bigVganWeights = AudioWeightConversion.ToF32(bigVganLoader.GetAllTensors(), converted);
             bigVgan = new IndexTtsBigVganGenerator(resolved.BigVgan);
-            bigVgan.LoadWeights(bigVganWeights, "generator", "generator.speaker_encoder");
+            bigVgan.LoadWeights(NormalizeVocoderKeys(bigVganWeights), "generator", "generator.speaker_encoder");
 
             return Task.FromResult(new IndexTtsPipeline(resolved, tokenizer, speakerEncoder, t2s, bigVgan, gptLoader, bigVganLoader, converted,
                 textNormalizers));
@@ -126,29 +114,20 @@ public sealed class IndexTtsPipeline : IDisposable
         }
     }
 
-    /// <summary>Converts every floating-point tensor in <paramref name="raw"/> to F32, appending any tensor that
-    /// was genuinely newly-allocated (i.e. not already F32) to <paramref name="converted"/> so the caller can
-    /// dispose it later — <see cref="WhisperOps.EnsureF32"/>'s passthrough-when-already-F32 contract means a
-    /// reference check is enough to tell the two cases apart. Non-floating-point tensors (e.g. a GPT-2-style
-    /// checkpoint's integer position-id or boolean causal-mask buffers) pass through untouched: nothing downstream
-    /// reads them as weights, and <see cref="WhisperOps.EnsureF32"/> only knows how to cast floating-point
-    /// source dtypes. Internal (not private) so <see cref="IndexTts2Pipeline"/> shares the exact same
-    /// BF16-checkpoint-loading convenience instead of duplicating it.</summary>
-    internal static Dictionary<string, Tensor> ToF32(IReadOnlyDictionary<string, Tensor> raw, List<Tensor> converted)
+    /// <summary>Accepts both wrapped and flat vocoder keys without changing tensor ownership.</summary>
+    internal static Dictionary<string, Tensor> NormalizeVocoderKeys(Dictionary<string, Tensor> weights)
     {
-        Dictionary<string, Tensor> result = new(raw.Count);
-        foreach ((string key, Tensor tensor) in raw)
+        if (weights.ContainsKey("generator.conv_pre.bias")) return weights;
+        if (!weights.ContainsKey("conv_pre.bias"))
         {
-            if (!tensor.DType.IsFloatingPoint)
-            {
-                result[key] = tensor;
-                continue;
-            }
-            Tensor f32 = WhisperOps.EnsureF32(tensor);
-            if (!ReferenceEquals(f32, tensor)) converted.Add(f32);
-            result[key] = f32;
+            throw new InvalidDataException("IndexTTS vocoder needs conv_pre.bias or generator.conv_pre.bias.");
         }
-        return result;
+        Dictionary<string, Tensor> prefixed = new(weights.Count, StringComparer.Ordinal);
+        foreach ((string key, Tensor tensor) in weights)
+        {
+            prefixed.Add("generator." + key, tensor);
+        }
+        return prefixed;
     }
 
     /// <summary>Default per-segment text budget, matching the reference CLI's own <c>infer()</c> default
@@ -156,7 +135,7 @@ public sealed class IndexTtsPipeline : IDisposable
     /// <see cref="IndexTtsConfig.MaxTextTokens"/> (600, the GPT's actual trained text-position-table size).</summary>
     private const int DefaultMaxTextTokensPerSegment = 120;
 
-    /// <summary>Tail fade-out length, matching the reference's own <c>TAIL_FADE_MS</c> (<c>utils/common.py</c>).</summary>
+    /// <summary>Reference tail fade length; applied unconditionally because the stop token can end mid-waveform.</summary>
     private const float TailFadeMs = 20.0f;
 
     /// <summary>Clones the voice in <paramref name="referenceAudioMono"/> speaking <paramref name="text"/>.
@@ -187,7 +166,8 @@ public sealed class IndexTtsPipeline : IDisposable
         try
         {
             if (segments.Count == 1)
-                return FadeOutTail(SynthesizeSegment(backend, prefix, refMel, refMelLen, segments[0], opts, opts.Seed), _cfg.SampleRate);
+                return WaveCrossFade.FadeOutTail(
+                    SynthesizeSegment(backend, prefix, refMel, refMelLen, segments[0], opts, opts.Seed), _cfg.SampleRate, TailFadeMs);
 
             List<float[]> pieces = new(segments.Count);
             for (int i = 0; i < segments.Count; i++)
@@ -203,36 +183,13 @@ public sealed class IndexTtsPipeline : IDisposable
             float[] joined = new float[total];
             int offset = 0;
             foreach (float[] p in pieces) { p.CopyTo(joined, offset); offset += p.Length; }
-            return FadeOutTail(joined, _cfg.SampleRate);
+            return WaveCrossFade.FadeOutTail(joined, _cfg.SampleRate, TailFadeMs);
         }
         finally
         {
             prefix.Dispose();
             refMel.Dispose();
         }
-    }
-
-    /// <summary>Ramps the final <paramref name="fadeMs"/> of <paramref name="pcm"/> down to zero with a
-    /// raised-cosine (zero slope at the end, so the fade introduces no new derivative discontinuity) — matching
-    /// the reference's own <c>fade_out_tail</c> (<c>utils/common.py</c>). IndexTTS's output length is derived from
-    /// the sampled stop token, not from acoustic content; decoding is stochastic, so the stop token occasionally
-    /// lands early and the waveform's last sample is far from zero, producing an audible click (and, since BigVGAN's
-    /// receptive field is incomplete right at that boundary, sometimes a burst of noise on top of it). On a normal
-    /// generation this is free — the tail is already silence — so it's applied unconditionally rather than gated
-    /// behind a detection threshold. Mutates and returns <paramref name="pcm"/> (the caller is this method's only
-    /// owner at the call site, unlike the reference which returns a new tensor).</summary>
-    private static float[] FadeOutTail(float[] pcm, int sampleRate, float fadeMs = TailFadeMs)
-    {
-        if (pcm.Length == 0 || fadeMs <= 0f) return pcm;
-        int n = Math.Min((int)(sampleRate * fadeMs / 1000.0), pcm.Length);
-        if (n <= 1) return pcm;
-        int start = pcm.Length - n;
-        for (int i = 0; i < n; i++)
-        {
-            float ramp = 0.5f * (1f + MathF.Cos(i / (float)(n - 1) * MathF.PI));
-            pcm[start + i] *= ramp;
-        }
-        return pcm;
     }
 
     /// <summary>Runs the AR decode + vocoder for one already-tokenized segment against a shared speaker

@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Notation;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine;
@@ -81,6 +82,19 @@ public static class AudioEndpoints
         app.MapPost("/v1/native/music/stream", async Task<IResult> (NativeMusicRequest req, IInferenceEngine engine,
             [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue, HttpContext ctx, CancellationToken ct) =>
         {
+            // A LoRA request's checkpoint header is read before any stream opens, so a file that is not a checkpoint gets the plain route's status.
+            // Requests without LoRAs skip the check, so a family that never reads its file here is not affected.
+            ModelSpec spec;
+            try
+            {
+                spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
+                if (req.Request.Loras is { Entries.Count: > 0 })
+                    engine.Music.CheckCheckpoint(spec, req.Request);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return GenerationErrors.Map(ex);
+            }
             await SseHelpers.RunAsync(ctx, queue, async (writer, jsonOptions) =>
             {
                 bool written = false;
@@ -91,7 +105,6 @@ public static class AudioEndpoints
                 });
                 try
                 {
-                    ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Music);
                     AudioResult result = await engine.Music.GenerateAsync(spec, req.Request, progress, ct);
                     writer.TryWrite(SseHelpers.Event("complete",
                         WithSavedPath(result, ArtifactPersistence.Save(req, result.Data, req.Request.Prompt, result.Format)), jsonOptions));
@@ -139,12 +152,79 @@ public static class AudioEndpoints
             }
         });
 
+        // The score tools are short CPU jobs that load no model, so they stay off the long-running queue.
+        app.MapPost("/v1/native/music/score/validate", (NativeScoreValidateRequest req, IInferenceEngine engine) =>
+        {
+            try
+            {
+                return Results.Ok(engine.Score.Validate(req.Text));
+            }
+            catch (Exception ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
+        });
+
+        app.MapPost("/v1/native/music/score/transform", (NativeScoreTransformRequest req, IInferenceEngine engine) =>
+        {
+            try
+            {
+                switch (req.Operation)
+                {
+                    case "stripChords":
+                        if (req.Overlap is not null) throw new ArgumentException("overlap does not apply to stripChords.");
+                        if (req.DropChords) throw new ArgumentException("dropChords does not apply to stripChords.");
+                        ScoreVoiceName? keep = null;
+                        if (req.KeepVoice is not null)
+                        {
+                            if (!ScoreNames.TryVoice(req.KeepVoice, out ScoreVoiceName voice))
+                                throw new ArgumentException("keepVoice must be vocal or ins.");
+                            keep = voice;
+                        }
+                        return Results.Ok(new NativeScoreTransformResponse { Text = engine.Score.StripChords(req.Text, keep) });
+                    case "instrumental":
+                        if (req.KeepVoice is not null) throw new ArgumentException("keepVoice does not apply to instrumental.");
+                        OverlapPolicy overlap = OverlapPolicy.Vocal;
+                        if (req.Overlap is not null && !ScoreNames.TryOverlap(req.Overlap, out overlap))
+                            throw new ArgumentException("overlap must be vocal or error.");
+                        InstrumentalResult result = engine.Score.Instrumental(req.Text, overlap, !req.DropChords);
+                        return Results.Ok(new NativeScoreTransformResponse
+                        {
+                            Text = result.Text,
+                            Instrumental = new InstrumentalSummary(result.VocalNotes, result.InsNotes, result.UnalteredInsNotes, result.OutputInsNotes,
+                                result.ChordsKept, result.Changed, result.DurationSeconds),
+                        });
+                    default:
+                        throw new ArgumentException("operation must be stripChords or instrumental.");
+                }
+            }
+            catch (Exception ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
+        });
+
         app.MapPost("/v1/native/transcribe", async (NativeTranscribeRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
         {
             ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Transcribe);
             try
             {
                 TranscriptResult result = await queue.EnqueueAsync(() => engine.Transcribe.RunAsync(spec, req.Request, ct), ct);
+                return Results.Ok(result);
+            }
+            catch (Exception ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
+        });
+
+        // The whole score of a recording, for reading and editing: both renderings, the seconds, the window count and whether it was cut. The model must write scores (sheetsage2).
+        app.MapPost("/v1/native/transcribe/score", async (NativeTranscribeRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
+        {
+            ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Transcribe);
+            try
+            {
+                ScoreTranscriptResult result = await queue.EnqueueAsync(() => engine.Transcribe.RunScoreAsync(spec, req.Request, ct), ct);
                 return Results.Ok(result);
             }
             catch (Exception ex)
@@ -206,6 +286,7 @@ public static class AudioEndpoints
         SampleRate = result.SampleRate,
         Turns = result.Turns,
         Meta = result.Meta,
+        StageBundle = result.StageBundle,
         SavedPath = savedPath,
     };
 

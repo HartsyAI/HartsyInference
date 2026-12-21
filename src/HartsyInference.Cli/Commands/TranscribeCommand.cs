@@ -5,7 +5,7 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Commands;
 
-/// <summary>Transcribes a WAV file to text with Whisper (downloaded and cached on first use).</summary>
+/// <summary>Transcribes a WAV file to text with Whisper (downloaded and cached on first use), or music into an ABC score with SheetSage2 (name.abc, name.melody.abc).</summary>
 public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 {
     /// <summary>Options for <c>hartsy transcribe</c>.</summary>
@@ -38,13 +38,23 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 
         /// <summary>Emit segment timestamps.</summary>
         [CommandOption("--timestamps")]
-        [Description("Include segment timestamps.")]
+        [Description("Include segment timestamps (a start and end per word on Whisper and Cohere Transcribe).")]
         public bool Timestamps { get; init; }
+
+        /// <summary>The words spoken, when already known.</summary>
+        [CommandOption("--align-text")]
+        [Description("With --timestamps: time this known text (lyrics, a script) instead of transcribing; '@file.txt' reads it from a file. The clip must fit one chunk (35 s for Cohere Transcribe; one window for Whisper), and the text is assumed to be in the audio.")]
+        public string? AlignText { get; init; }
 
         /// <summary>Directory to save the transcript to.</summary>
         [CommandOption("-o|--output")]
         [Description("Directory to save the transcript (.txt).")]
         public string? Output { get; init; }
+
+        /// <summary>Print the whole score result as JSON.</summary>
+        [CommandOption("--json")]
+        [Description("SheetSage2: print the whole score result (both scores, seconds, window count, whether it was cut) as JSON; the scores are still written as name.abc and name.melody.abc.")]
+        public bool Json { get; init; }
 
         /// <summary>Suppress progress output; print only the transcript.</summary>
         [CommandOption("-q|--quiet")]
@@ -61,7 +71,12 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
         ParamState parameters = new ParamState(Modality.Transcribe) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         parameters.Put("language", settings.Language);
         parameters.Put("translate", settings.Translate ? "true" : "false");
-        parameters.Put("timestamps", settings.Timestamps ? "true" : "false");
+        parameters.Put("timestamps", settings.Timestamps || !string.IsNullOrWhiteSpace(settings.AlignText) ? "true" : "false");
+        if (!string.IsNullOrWhiteSpace(settings.AlignText))
+        {
+            parameters.Put("align-text", settings.AlignText);
+        }
+        parameters.Put("json", settings.Json ? "true" : "false");
 
         // Transcribe models are HF repo ids resolved by the handler, not local paths.
         ModelSpec spec = new ModelSpec { Requested = settings.Model, Modality = Modality.Transcribe, Catalog = ModelCatalog.Find(settings.Model) };

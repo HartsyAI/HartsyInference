@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Audio.Layers;
 
 namespace HartsyInference.Audio.Models.VibeVoice;
 
@@ -66,21 +67,7 @@ internal static unsafe class VibeVoiceOps
     // an AR loop over per-frame acoustic-VAE latents with CFG-batched DDPM denoising.
 
     /// <summary>[B, T, dim] → [B, 1, dim] of the last T position.</summary>
-    public static Tensor SliceLastFrame(Tensor hidden, int dim)
-    {
-        int batch = (int)hidden.Shape[0];
-        int t = (int)hidden.Shape[1];
-        Tensor result = new(new TensorShape(batch, 1, dim), DType.F32);
-        float* sp = (float*)hidden.DataPointer;
-        float* dp = (float*)result.DataPointer;
-        for (int b = 0; b < batch; b++)
-        {
-            long srcOff = ((long)b * t + (t - 1)) * dim;
-            long dstOff = (long)b * dim;
-            Buffer.MemoryCopy(sp + srcOff, dp + dstOff, dim * 4, dim * 4);
-        }
-        return result;
-    }
+    public static Tensor SliceLastFrame(Tensor hidden, int dim) => LastFrame.Copy(hidden, dim);
 
     /// <summary>Ensures shape <c>[1, 1, dim]</c>; clones if already so.</summary>
     public static Tensor ExpandTo3D(Tensor x, int dim)

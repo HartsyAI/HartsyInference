@@ -20,8 +20,7 @@ namespace HartsyInference.Engine.Audio;
 /// attending to the first model's per-layer KV cache; an Oobleck VAE decodes those to audio.
 ///
 /// <para>Despite the name this shares no architecture with <see cref="YueMusicModel">YuE v1</see> — different
-/// stack, different tokenizer, different codec, different sample rate. See
-/// <c>docs/Research/YUE2_ARCHITECTURE.md</c>.</para>
+/// stack, different tokenizer, different codec, different sample rate.</para>
 ///
 /// <para>The whole model is one file: the Comfy-Org repack carries the AR stack, the acoustic stack, the VAE and
 /// even the tokenizer, so there is no subfolder fetching and no side assets. Weights are CC BY-NC 4.0.</para></summary>
@@ -40,13 +39,29 @@ internal static class Yue2MusicModel
         CacheKey = selector => $"yue2|{ResolveFile(selector.Variant)}|{selector.LocalPath ?? ""}",
         LoadAsync = (context, selector, cancel) => LoadAsync(context, ResolveFile(selector.Variant), selector.LocalPath, cancel),
         Stages = Stages,
+        StageSchema = Yue2StageSchema.Schema,
+        ResumeFootprintBytes = stage => stage == Yue2StageSchema.Decode ? Yue2LegacyVae.Size : null,
+        FetchDecoderAsync = (name, cancel) => string.Equals(name, LegacyDecoder, StringComparison.OrdinalIgnoreCase)
+            ? Yue2LegacyVae.FetchAsync(cancel)
+            : throw new ArgumentException($"'{name}' is not a YuE2 decoder.", nameof(name)),
     };
+
+    /// <summary>The name of the legacy VAE decoder in <see cref="MusicRequest.Decoder"/>.</summary>
+    internal const string LegacyDecoder = Yue2LegacyVae.Name;
 
     /// <summary>The stages a run reports: the score only when the run plans it, so the count matches what is ticked. Weights are estimates, not measurements.</summary>
     internal static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
-        => Yue2RequestMapping.Build(request).PlansScore
+        => request.Resume is { } resume ? [.. Yue2StageSchema.RunStages(resume.Stage).Select(name => (name, StageWeight(name)))]
+        : Yue2RequestMapping.Build(request).PlansScore
             ? [(MusicStageNames.Score, 10), (MusicStageNames.Semantic, 45), (MusicStageNames.Acoustic, 40), (MusicStageNames.Decode, 5)]
             : [(MusicStageNames.Semantic, 45), (MusicStageNames.Acoustic, 40), (MusicStageNames.Decode, 5)];
+
+    private static double StageWeight(string name) => name switch
+    {
+        MusicStageNames.Semantic => 45,
+        MusicStageNames.Acoustic => 40,
+        _ => 5,
+    };
 
     /// <summary>Maps a variant suffix to one of the two published checkpoint files.</summary>
     /// <remarks>Both builds load through the same container: <c>int8_convrot</c>'s <c>.weight_scale</c> and
@@ -84,6 +99,16 @@ internal static class Yue2MusicModel
                 + "(text_encoders. / model.diffusion_model. / vae. prefixes).");
         }
         Yue2Weights weights = scope.Add(Yue2CheckpointConverter.Convert(source.Weights));
+        return Build(context, scope, source, weights, Yue2Config.V1, OobleckConfig.Yue2, CheckpointIdentity.Of(path));
+    }
+
+    /// <summary>Merges the request's LoRAs into the converted stacks, prepares them for the backend, builds the model and hands every part to the runner. The scope frees what was built if any step fails.</summary>
+    /// <param name="source">What the weights borrow from; the runner disposes it with the rest.</param>
+    internal static IMusicRunner Build(MusicLoadContext context, LoadScope scope, IDisposable? source, Yue2Weights weights,
+        Yue2Config config, OobleckConfig vaeConfig, CheckpointIdentity? identity = null)
+    {
+        // Before the preparation: a dense weight is patched in place, and an int8 one keeps its bytes and carries the delta, which a widening copy keeps.
+        ModelAssets.Lora.LoraStack? loras = scope.Add(MusicLoras.Merge(context, "YuE2", weights.Ar, weights.Nar));
 
         // Both stacks run on the primary backend — YuE2 reads no ShardStages — so any quant it has no packed-weight
         // kernel for widens here rather than failing inside the first GEMM, minutes into a song.
@@ -92,23 +117,26 @@ internal static class Yue2MusicModel
         QuantizedWeightPolicy.PreparedWeights preparedNar =
             scope.Add(QuantizedWeightPolicy.PrepareForBackend(weights.Nar, context.Backend));
 
-        Yue2Config config = Yue2Config.V1;
         Yue2Tokenizer tokenizer = new Yue2Tokenizer(weights.TokenizerJson);
         Yue2ArLm ar = scope.Add(new Yue2ArLm(config));
         ar.LoadWeights(weights.Ar);
         Yue2AcousticTransformer acoustic = scope.Add(new Yue2AcousticTransformer(config));
         acoustic.LoadWeights(weights.Nar);
-        OobleckVae vae = scope.Add(new OobleckVae(OobleckConfig.Yue2));
+        OobleckVae vae = scope.Add(new OobleckVae(vaeConfig));
         vae.LoadWeights(weights.Vae);
         Yue2Pipeline pipeline = new Yue2Pipeline(config, tokenizer, ar, acoustic, vae);
-        IDisposable held = new CompositeDisposable(preparedAr, preparedNar, weights, source);
+        Yue2DecoderCache decoders = new(pipeline, weights.Vae);
+        IDisposable held = new CompositeDisposable(loras, preparedAr, preparedNar, weights, source);
         scope.Commit();
 
         MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
         {
             Yue2Request yue2 = Yue2RequestMapping.Build(request);
+            Yue2Resume? resume = request.Resume is { } saved
+                ? new Yue2Resume(Yue2StageSchema.StageOf(saved.Stage), Yue2StageSchema.ToStages(saved.Bundle.Outputs)) : null;
+            OobleckVae? decoder = request.DecoderFile is { } decoderFile ? decoders.Get(backend, decoderFile) : null;
             Yue2Result result = pipeline.Generate(backend, yue2,
-                progress is null ? null : (stage, done, total) => progress.Report(StageName(stage), done, total), ct);
+                progress is null ? null : (stage, done, total) => progress.Report(StageName(stage), done, total), ct, resume, decoder);
             if (result.BudgetSeconds < yue2.MaxDurationSeconds - 0.001)
             {
                 Logs.Warning($"[YuE2] the prompt and score left room for only {result.BudgetSeconds:F1}s of the "
@@ -129,7 +157,8 @@ internal static class Yue2MusicModel
                 ["budgetSeconds"] = result.BudgetSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture),
             };
             if (result.Abc is { Length: > 0 } score) meta["abc"] = score;
-            return MusicAudio.Stereo(result.Left, result.Right) with { Meta = meta };
+            StageOutputs? stages = request.SaveStages && result.Stages is { } made ? Yue2StageSchema.ToOutputs(made, config.LatentDim) : null;
+            return MusicAudio.Stereo(result.Left, result.Right) with { Meta = meta, Stages = stages };
         }
 
         // Planning is the whole song's first pass and costs seconds where the render costs minutes, so it is worth
@@ -145,8 +174,11 @@ internal static class Yue2MusicModel
             {
                 Logs.Warning("[YuE2] the score reached its token budget before ending naturally.");
             }
+            StageOutputs? outputs = request.SaveStages
+                ? Yue2StageSchema.ToOutputs(new Yue2Stages { ScoreText = abc, ScoreIds = ids, ScoreTruncated = truncated }, config.LatentDim) : null;
             return new ScorePlanResult
             {
+                Outputs = outputs,
                 Abc = abc,
                 Truncated = truncated,
                 ScoreTokens = ids.Length,
@@ -170,8 +202,9 @@ internal static class Yue2MusicModel
             };
         }
 
-        return new MusicRunner(Yue2Config.V1.SampleRate, Synth, pipeline, held)
+        return new MusicRunner(config.SampleRate, Synth, pipeline, decoders, held)
         {
+            Identity = identity ?? new CheckpointIdentity("in-memory", 0, string.Empty),
             Planner = Plan,
             Budgeter = Budget,
         };
