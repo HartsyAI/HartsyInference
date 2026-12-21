@@ -11,6 +11,7 @@
 // disjoint slots, so only the stage boundaries need a barrier.
 
 #include <cuda_fp16.h>
+#include "row_int8.cuh"
 
 #define CONVROT_STAGE(SH, GROUP, QUARTER, WORK)                                        \
     for (unsigned int stride = 1; stride < (GROUP); stride <<= 2)                      \
@@ -82,7 +83,7 @@ extern "C" __global__ void convrot_rotate_f32(
 #define CONVROT_QUANT_BODY(LOADEXPR, ROUNDEXPR)                                               \
     extern __shared__ float sh[];                                                             \
     __shared__ float sm[256];                                                                 \
-    __shared__ float sInv;                                                                    \
+    __shared__ RowInt8Scale rowFactors;                                                       \
     unsigned int row = blockIdx.x;                                                            \
     unsigned int tid = threadIdx.x;                                                           \
     signed char* qr = q + (unsigned long long)row * cols;                                     \
@@ -107,18 +108,14 @@ extern "C" __global__ void convrot_rotate_f32(
     }                                                                                         \
     if (tid == 0)                                                                             \
     {                                                                                         \
-        float amax = sm[0];                                                                   \
-        rowScale[row] = amax > 0.0f ? amax / 127.0f : 1.0f;                                   \
-        sInv = amax > 0.0f ? 127.0f / amax : 0.0f;                                            \
+        rowFactors = row_int8_scale(sm[0]);                                                   \
+        rowScale[row] = rowFactors.scale;                                                     \
     }                                                                                         \
     __syncthreads();                                                                          \
-    float inv = sInv;                                                                         \
+    const RowInt8Scale factors = rowFactors;                                                  \
     for (unsigned int i = tid; i < cols; i += blockDim.x)                                     \
     {                                                                                         \
-        int iv = __float2int_rn(sh[i] * inv);                                                 \
-        if (iv > 127) iv = 127;                                                               \
-        if (iv < -127) iv = -127;                                                             \
-        qr[i] = (signed char)iv;                                                              \
+        qr[i] = row_int8_code(sh[i], factors);                                                \
     }
 
 extern "C" __global__ void convrot_quant_rowwise_f16(
@@ -185,7 +182,7 @@ extern "C" __global__ void convrot_quant_rowwise_wide_f16(
     float* scratch = smem;
     __half* row = (__half*)(smem + tile);
     __shared__ float sm[256];
-    __shared__ float sInv;
+    __shared__ RowInt8Scale rowFactors;
     unsigned int tid = threadIdx.x;
     const __half* xr = x + (unsigned long long)blockIdx.x * cols;
     signed char* qr = q + (unsigned long long)blockIdx.x * cols;
@@ -215,17 +212,13 @@ extern "C" __global__ void convrot_quant_rowwise_wide_f16(
     }
     if (tid == 0)
     {
-        float amax = sm[0];
-        rowScale[blockIdx.x] = amax > 0.0f ? amax / 127.0f : 1.0f;
-        sInv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        rowFactors = row_int8_scale(sm[0]);
+        rowScale[blockIdx.x] = rowFactors.scale;
     }
     __syncthreads();
-    float inv = sInv;
+    const RowInt8Scale factors = rowFactors;
     for (unsigned int i = tid; i < cols; i += blockDim.x)
     {
-        int iv = __float2int_rn(__half2float(row[i]) * inv);
-        if (iv > 127) iv = 127;
-        if (iv < -127) iv = -127;
-        qr[i] = (signed char)iv;
+        qr[i] = row_int8_code(__half2float(row[i]), factors);
     }
 }
