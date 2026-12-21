@@ -20,6 +20,7 @@ public sealed class BroadcastAddContractTests
         Assert.Equal(1u, VulkanBackend.BroadcastAddGroups(1, MaxGroups));
         Assert.Equal(MaxGroups, VulkanBackend.BroadcastAddGroups(MaxElements, MaxGroups));
         Assert.Throws<ArgumentOutOfRangeException>(() => VulkanBackend.BroadcastAddGroups(MaxElements + 1, MaxGroups));
+        Assert.Equal(16777216u, VulkanBackend.BroadcastAddGroups(uint.MaxValue, uint.MaxValue));
         Assert.Throws<ArgumentOutOfRangeException>(() => VulkanBackend.BroadcastAddGroups((long)uint.MaxValue + 1, uint.MaxValue));
         Assert.Throws<ArgumentOutOfRangeException>(() => VulkanBackend.BroadcastAddGroups(1, 0));
     }
