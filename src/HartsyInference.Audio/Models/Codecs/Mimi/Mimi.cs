@@ -128,7 +128,7 @@ public sealed unsafe class Mimi
         emb.Dispose();
         // Same crop-and-discard tail problem as the 4 SEANet decoder upsample stages below — carried the same
         // way (slot 4 of the shared decoder state) rather than being silently dropped every chunk boundary.
-        Tensor up = state.Decoder.SplitTransposeOutput(4, upRawFull, latent, tUp, upOverlap, batch);
+        Tensor up = state.Decoder.SplitTranspose(4, upRawFull, tUp, upOverlap);
 
         Tensor cl = new(new TensorShape(batch, tUp, latent), DType.F32);
         backend.Transpose2D(cl, up, latent, tUp);
