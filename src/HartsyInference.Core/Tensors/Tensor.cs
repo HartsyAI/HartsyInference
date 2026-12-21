@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu.Kernels;
+using HartsyInference.Core.Backends.Latent;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Numerics;
@@ -1019,32 +1020,11 @@ public sealed unsafe class Tensor : IDisposable
         }
     }
 
-    // E4M3FN: sign(1) + exponent(4) + mantissa(3), bias=7, no NaN/Inf, max=448, min_subnormal=2^-9
+    // E4M3FN: sign(1) + exponent(4) + mantissa(3), bias=7, no Inf, 0x7F/0xFF = NaN, max=448, min_subnormal=2^-9.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float Fp8E4M3ToFloat(byte fp8)
-    {
-        uint sign = (uint)(fp8 >> 7) & 1;
-        uint exp = (uint)(fp8 >> 3) & 0xF;
-        uint mant = (uint)(fp8 & 0x7);
+    private static float Fp8E4M3ToFloat(byte fp8) => LatentCodec.DecodeE4M3(fp8);
 
-        if (exp == 0 && mant == 0)
-            return sign != 0 ? -0.0f : 0.0f;
-
-        float value;
-        if (exp == 0)
-        {
-            // Subnormal: value = (-1)^sign * 2^(1-bias) * (mant / 8)
-            value = MathF.Pow(2.0f, 1 - 7) * (mant / 8.0f);
-        }
-        else
-        {
-            // Normal: value = (-1)^sign * 2^(exp-bias) * (1 + mant/8)
-            value = MathF.Pow(2.0f, (int)exp - 7) * (1.0f + mant / 8.0f);
-        }
-
-        return sign != 0 ? -value : value;
-    }
-
+    // Saturating like cvt.rn.satfinite: |f| > 448 and ±Inf give ±448 (0x7E/0xFE); only NaN gives the NaN code 0x7F/0xFF.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte FloatToFp8E4M3(float f)
     {
@@ -1054,7 +1034,7 @@ public sealed unsafe class Tensor : IDisposable
         uint f32Mant = bits & 0x7FFFFF;
 
         if (float.IsNaN(f))
-            return (byte)((sign << 7) | 0x7F); // Max magnitude in E4M3FN (no NaN encoding)
+            return (byte)((sign << 7) | 0x7F); // E4M3FN NaN
 
         float absF = MathF.Abs(f);
         if (absF == 0.0f)

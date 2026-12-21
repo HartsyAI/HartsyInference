@@ -22,9 +22,11 @@ __device__ __forceinline__ unsigned long long swizzled_scale_index(
     return (g * 32ull + b) * 16ull + a * 4u + d;
 }
 
-// E4M3 byte -> float. This repo's E4M3FN convention has no NaN encoding — 0x7F is the maximum magnitude 480.
+// E4M3FN byte -> float, as torch.float8_e4m3fn, OCP and cuBLASLt's VEC16_UE4M3 define it: max 448, 0x7F/0xFF are NaN.
+// The host twin is HartsyInference.Core.Backends.Latent.LatentCodec.DecodeE4M3.
 __device__ __forceinline__ float nvfp4_e4m3_decode(unsigned int b)
 {
+    if ((b & 0x7Fu) == 0x7Fu) return __uint_as_float(0x7FC00000u | ((b & 0x80u) << 24));
     unsigned int exponent = (b >> 3) & 0xFu;
     unsigned int mantissa = b & 0x7u;
     float magnitude;
