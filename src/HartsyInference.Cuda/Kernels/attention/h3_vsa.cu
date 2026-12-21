@@ -189,7 +189,9 @@ extern "C" __global__ void h3_vsa_routes_f32(
                  candidate < blocks;
                  candidate += (int)blockDim.x)
             {
-                if (original[candidate] > threshold) selected[candidate] = 1;
+                // The candidate owner also selects self and neighbours. No second writer from thread zero.
+                if (original[candidate] > threshold || (candidate >= query_block - 1 && candidate <= query_block + 1))
+                    selected[candidate] = 1;
             }
         }
     }
@@ -197,21 +199,12 @@ extern "C" __global__ void h3_vsa_routes_f32(
     {
         for (int rank = (int)threadIdx.x; rank < keep_blocks; rank += (int)blockDim.x)
         {
-            selected[order[rank]] = 1;
+            if (order[rank] >= prefix_blocks) selected[order[rank]] = 1;
         }
     }
     for (int candidate = (int)threadIdx.x; candidate < prefix_blocks; candidate += (int)blockDim.x)
     {
         selected[candidate] = 1;
-    }
-    if (threadIdx.x == 0)
-    {
-        if (profile == 1)
-        {
-            selected[query_block] = 1;
-            if (query_block > 0) selected[query_block - 1] = 1;
-            if (query_block + 1 < blocks) selected[query_block + 1] = 1;
-        }
     }
     __syncthreads();
 
