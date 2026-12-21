@@ -13,6 +13,18 @@ namespace HartsyInference.Core.Tests.Backends;
 public sealed class BroadcastAddContractTests
 {
     [Fact]
+    public void VulkanDispatchChecksTheDeviceGroupLimitBeforeAllocation()
+    {
+        const uint MaxGroups = 65535;
+        const long MaxElements = (long)MaxGroups * 256;
+        Assert.Equal(1u, VulkanBackend.BroadcastAddGroups(1, MaxGroups));
+        Assert.Equal(MaxGroups, VulkanBackend.BroadcastAddGroups(MaxElements, MaxGroups));
+        Assert.Throws<ArgumentOutOfRangeException>(() => VulkanBackend.BroadcastAddGroups(MaxElements + 1, MaxGroups));
+        Assert.Throws<ArgumentOutOfRangeException>(() => VulkanBackend.BroadcastAddGroups((long)uint.MaxValue + 1, uint.MaxValue));
+        Assert.Throws<ArgumentOutOfRangeException>(() => VulkanBackend.BroadcastAddGroups(1, 0));
+    }
+
+    [Fact]
     public void CpuChecksShapeBeforeReadingBias()
     {
         using CpuBackend backend = new();

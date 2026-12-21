@@ -2927,8 +2927,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         string shader = "broadcast_add" + DtypeSuffix(hidden.DType);
         bool castBias = bias.DType == DType.F32 || bias.DType == DType.F16 || bias.DType == DType.BF16 || bias.DType == DType.F8E4M3;
         BroadcastAddContract.Validate(hidden, bias, channels, spatial, allowSharedRow: true, castBias: castBias);
-        if (hidden.ElementCount > uint.MaxValue)
-            throw new ArgumentOutOfRangeException(nameof(hidden), "Vulkan BroadcastAdd exceeds the dispatch element limit.");
+        uint groups = BroadcastAddGroups(hidden.ElementCount, Vk.MaxComputeWorkGroupCountX);
         VulkanBuffer hBuf = GetBuffer(hidden);
         VulkanBuffer bBuf = GetBuffer(bias);
 
@@ -2947,7 +2946,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             BinaryWriteUInt(pc, 8, (uint)hidden.ElementCount);
             BinaryWriteUInt(pc, 12, bias.ElementCount > channels ? 1u : 0u);
             Span<ulong> bufs = stackalloc ulong[] { hBuf.Handle, bEff.Handle };
-            Dispatch(k, bufs, pc, GroupCount(hidden.ElementCount, LocalX1D));
+            Dispatch(k, bufs, pc, groups);
             // hidden's GPU contents just changed — re-cache so CPU readback (lazy-sync callback)
             // and subsequent GetBuffer hits return the post-add values, not the pre-upload CPU bytes.
             // CacheActivation handles idempotent re-cache for in-place ops; see PHASE_3_DEVIATIONS #17.
@@ -2957,6 +2956,14 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         {
             if (bOwned is not null) _xfer.FreeDevice(bOwned);
         }
+    }
+
+    /// <summary>Returns the dispatch width after checking shader indexing and the device's X-axis limit.</summary>
+    internal static uint BroadcastAddGroups(long elements, uint maxGroupsX)
+    {
+        if (elements <= 0 || elements > uint.MaxValue || elements > (long)maxGroupsX * LocalX1D)
+            throw new ArgumentOutOfRangeException("hidden", "Vulkan BroadcastAdd exceeds the device dispatch limit.");
+        return GroupCount(elements, LocalX1D);
     }
 
     #endregion
