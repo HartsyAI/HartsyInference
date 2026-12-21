@@ -4194,15 +4194,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (pInputScale == 0) return false;
 
         using NvtxRange _nvtx = NvtxRange.Push("AffineBroadcastRowIndexedToFp8");
-        int rank = input.Shape.Rank;
-        int dim = (int)input.Shape[rank - 1];
+        int dim = ValidateIndexedModulation(outputFp8, input, null, scaleTable, shiftTable, rowIndex);
         ulong pOut = 0, pIn = 0, pScale = 0, pShift = 0, pIdx = 0;
         bool cachedOutput = false;
         try
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             pScale = GpuTransferHelper.CopyToDevice(scaleTable);
-            pShift = shiftTable is not null ? GpuTransferHelper.CopyToDevice(shiftTable) : 0;
+            if (shiftTable is not null)
+                pShift = ReferenceEquals(shiftTable, scaleTable) ? pScale : GpuTransferHelper.CopyToDevice(shiftTable);
             pIdx = GpuTransferHelper.CopyToDevice(rowIndex);
             nuint outBytes = GpuTransferHelper.ByteSize(outputFp8);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -4216,7 +4216,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pIn);
             GpuTransferHelper.FreeDevice(pScale);
-            if (shiftTable is not null) GpuTransferHelper.FreeDevice(pShift);
+            if (pShift != pScale) GpuTransferHelper.FreeDevice(pShift);
             GpuTransferHelper.FreeDevice(pIdx);
         }
         return true;
@@ -4233,18 +4233,16 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if ((!f16 && !bf16 && !mixed && (output.DType != DType.F32 || residual.DType != DType.F32 || value.DType != DType.F32))
             || gate.DType != DType.F32)
             throw new NotSupportedException($"CUDA GatedResidualLastDim supports F32, F16/BF16 activations, or an F16 value on an F32 residual, with an F32 gate — got output={output.DType}, residual={residual.DType}, value={value.DType}, gate={gate.DType}.");
+        (int seqLen, int dim) = ValidateGatedResidual(output, residual, value, gate);
         using OpScope _op = EnterOp();
         EnsureKernels();
-        int rank = value.Shape.Rank;
-        int dim = (int)value.Shape[rank - 1];
-        int seqLen = rank >= 2 ? (int)value.Shape[rank - 2] : 1;
 
         ulong pOut = 0, pRes = 0, pVal = 0, pGate = 0;
         bool cachedOutput = false;
         try
         {
             pRes = GpuTransferHelper.CopyToDevice(residual);
-            pVal = GpuTransferHelper.CopyToDevice(value);
+            pVal = ReferenceEquals(value, residual) ? pRes : GpuTransferHelper.CopyToDevice(value);
             pGate = GpuTransferHelper.CopyToDevice(gate);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -4263,7 +4261,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pRes);
-            GpuTransferHelper.FreeDevice(pVal);
+            if (pVal != pRes) GpuTransferHelper.FreeDevice(pVal);
             GpuTransferHelper.FreeDevice(pGate);
         }
     }
@@ -4274,10 +4272,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         DType act = ValidateRowIndexedDtypes("GatedResidualRowIndexed", output, value, gateTable, null, rowIndex);
         if (residual.DType != act)
             throw new NotSupportedException($"CUDA GatedResidualRowIndexed needs residual in the activation dtype {act}, got {residual.DType}.");
-        int dim = (int)value.Shape[value.Shape.Rank - 1];
+        int dim = ValidateIndexedModulation(output, value, residual, gateTable, null, rowIndex);
         long total = value.ElementCount;
-        if (rowIndex.ElementCount < total / dim)
-            throw new ArgumentException($"GatedResidualRowIndexed rowIndex has {rowIndex.ElementCount} entries, need {total / dim}.", nameof(rowIndex));
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -4286,7 +4282,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         try
         {
             pRes = GpuTransferHelper.CopyToDevice(residual);
-            pVal = GpuTransferHelper.CopyToDevice(value);
+            pVal = ReferenceEquals(value, residual) ? pRes : GpuTransferHelper.CopyToDevice(value);
             pGate = GpuTransferHelper.CopyToDevice(gateTable);
             pIdx = GpuTransferHelper.CopyToDevice(rowIndex);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
@@ -4304,7 +4300,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pRes);
-            GpuTransferHelper.FreeDevice(pVal);
+            if (pVal != pRes) GpuTransferHelper.FreeDevice(pVal);
             GpuTransferHelper.FreeDevice(pGate);
             GpuTransferHelper.FreeDevice(pIdx);
         }
