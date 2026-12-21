@@ -88,6 +88,34 @@ public sealed class DownloadPermissionTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MusicGenUsesTheInstalledCombinedFileOffline(bool hasSafeTensors)
+    {
+        string repo = $"hartsy-tests/musicgen-medium-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "music");
+        string bin = Path.Combine(folder, "pytorch_model.bin");
+        string safe = Path.Combine(folder, "model.safetensors");
+        try
+        {
+            await File.WriteAllBytesAsync(bin, [1]);
+            if (hasSafeTensors)
+            {
+                await File.WriteAllBytesAsync(safe, [2]);
+            }
+            using IDisposable local = DownloadPermission.LocalOnly();
+            Assert.Equal(hasSafeTensors ? safe : bin, await MusicCatalog.ResolveMusicGenCombinedAsync(repo, default));
+            Assert.Equal(0, _network.Requests);
+        }
+        finally
+        {
+            File.Delete(bin);
+            File.Delete(safe);
+            Directory.Delete(folder);
+        }
+    }
+
     [Fact]
     public async Task LocalOnlyAllowsLocalFilesAndRejectsRemoteWork()
     {
