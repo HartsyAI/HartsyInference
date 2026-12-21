@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Dsp;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Audio.Models.Dia;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Sampling;
@@ -68,7 +69,7 @@ public sealed unsafe class Text2Semantic : IDisposable
             for (int i = 0; i < _layers.Length; i++) { Tensor n = _layers[i].Forward(backend, hid, total, mask); hid.Dispose(); hid = n; }
             mask.Dispose();
 
-            Tensor last = SliceLast(hid, h); hid.Dispose();
+            Tensor last = LastFrame.Copy(hid, h); hid.Dispose();
             Tensor logitsT = WhisperOps.ProjectLinear(backend, last, _predW!, null, 1, 1, h, _cfg.SemanticVocab);
             last.Dispose();
             Span<float> logits = new((void*)logitsT.DataPointer, _cfg.SemanticVocab);
@@ -99,7 +100,7 @@ public sealed unsafe class Text2Semantic : IDisposable
         Tensor hid = seq;
         for (int i = 0; i < _layers.Length; i++) { Tensor n = _layers[i].Forward(backend, hid, total, mask); hid.Dispose(); hid = n; }
         mask.Dispose();
-        Tensor last = SliceLast(hid, h); hid.Dispose();
+        Tensor last = LastFrame.Copy(hid, h); hid.Dispose();
         Tensor logitsT = WhisperOps.ProjectLinear(backend, last, _predW!, null, 1, 1, h, _cfg.SemanticVocab);
         last.Dispose();
         float[] result = new float[_cfg.SemanticVocab];
@@ -176,14 +177,6 @@ public sealed unsafe class Text2Semantic : IDisposable
                 p[q * total + k] = allowed ? 0f : NegInf;
             }
         return mask;
-    }
-
-    private static Tensor SliceLast(Tensor hidden, int h)
-    {
-        int t = (int)hidden.Shape[1];
-        Tensor last = new(new TensorShape(1, 1, h), DType.F32);
-        Buffer.MemoryCopy((float*)hidden.DataPointer + (long)(t - 1) * h, (void*)last.DataPointer, h * 4, h * 4);
-        return last;
     }
 
     public void Dispose()

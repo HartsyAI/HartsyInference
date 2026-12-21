@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Io;
+using HartsyInference.Audio.Streaming;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Requests;
@@ -91,6 +92,53 @@ public static class AudioClipCodec
     /// <summary>The clip's duration in seconds at <paramref name="sampleRate"/>.</summary>
     public static double Seconds(int sampleCount, int sampleRate) => sampleRate <= 0 ? 0d : sampleCount / (double)sampleRate;
 
+    /// <summary>Streaming samples are interleaved. The engine WAV codec takes one array per channel.</summary>
+    public static AudioBuffer FromChunk(AudioChunk chunk)
+    {
+        int count = chunk.Channels;
+        float[] samples = chunk.Samples;
+        if (count < 1 || samples.Length % count != 0 || chunk.SampleRate <= 0)
+        {
+            throw new InvalidDataException("Invalid streaming audio format.");
+        }
+        if (count == 1)
+        {
+            // The producer can reuse the input array when the stream advances.
+            return AudioBuffer.FromChannels([samples.ToArray()], chunk.SampleRate);
+        }
+        float[][] channels = new float[count][];
+        for (int c = 0; c < count; c++)
+        {
+            channels[c] = new float[samples.Length / count];
+            for (int i = 0; i < channels[c].Length; i++)
+            {
+                channels[c][i] = samples[i * count + c];
+            }
+        }
+        return AudioBuffer.FromChannels(channels, chunk.SampleRate);
+    }
+
+    /// <summary>Validate and encode a complete stream with a consistent channel layout.</summary>
+    public static byte[] JoinWav(IReadOnlyList<AudioBuffer> chunks)
+    {
+        if (chunks.Count == 0)
+        {
+            throw new InvalidDataException("No streaming audio received.");
+        }
+        AudioBuffer first = chunks[0];
+        if (chunks.Any(c => c.IsEmpty || c.SampleRate != first.SampleRate || c.ChannelCount != first.ChannelCount))
+        {
+            throw new InvalidDataException("Inconsistent streaming audio format.");
+        }
+        float[][] channels = new float[first.ChannelCount][];
+        for (int c = 0; c < channels.Length; c++)
+        {
+            channels[c] = chunks.SelectMany(chunk => chunk.Channels[c]).ToArray();
+        }
+        return WavFile.Encode(channels, first.SampleRate, WavSampleFormat.Pcm16);
+    }
+
+    /// <summary>Success result for an audio-producing request (TTS / voice-conv / FX / music).</summary>
     private static WavFile.DecodedAudio Decode(AudioClip clip)
     {
         try
