@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.493
+
+- Piper supports resolved safetensors voices, checks both weights and voice configuration during prefetch, and honors speaking speed in regular and streaming speech.
+
 ## alpha.492
 
 - Offline audio installs now load MusicGen Medium and SheetSage2, fix Qwen3-TTS 0.6B voice cloning and CSM on CUDA, and include a donated Kyutai voice with room for the last word of slower speech.

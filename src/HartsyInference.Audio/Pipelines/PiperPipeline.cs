@@ -28,6 +28,9 @@ public sealed class PiperPipeline : IDisposable
 
     public int SampleRate => _cfg.SampleRate;
 
+    /// <summary>The length scale set by the voice configuration at normal speaking speed.</summary>
+    public float DefaultLengthScale => _lengthScale;
+
     public PiperPipeline(VitsConfig cfg)
     {
         _cfg = cfg;
@@ -175,8 +178,8 @@ public sealed class PiperPipeline : IDisposable
         };
     }
 
-    // "en_US-lessac-medium" -> "en/en_US/lessac/medium/en_US-lessac-medium". Pass a path directly to bypass.
-    private static string VoiceRepoPath(string voiceId)
+    /// <summary>Returns the path stem shared by a voice checkpoint and its configuration.</summary>
+    public static string VoiceRepoPath(string voiceId)
     {
         if (voiceId.Contains('/')) return voiceId;
         string[] dash = voiceId.Split('-');
