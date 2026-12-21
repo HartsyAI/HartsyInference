@@ -48,6 +48,7 @@ internal static class MiniMaxMusic3MusicModel
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
+        ResolveFiles = ResolveFilesAsync,
         CacheKey = selector =>
             $"{ResolveRepo(selector.Variant)}|{ResolveQuant(selector.Variant) ?? "bf16"}|{selector.LocalPath ?? ""}",
         LoadAsync = (context, selector, cancel) =>
@@ -76,9 +77,29 @@ internal static class MiniMaxMusic3MusicModel
         return null;
     }
 
+    private const string TokenizerFile = "tokenizer/tokenizer.json";
+
+    /// <summary>Only the components the runner opens. Each carries its own repo because the runtime cache key
+    /// includes the quantization and selected path. Keep the flow transformer last for installation.</summary>
+    private static async Task<IReadOnlyList<AudioModelFile>> ResolveFilesAsync(AudioModelSelector selector, CancellationToken cancel)
+    {
+        if (File.Exists(selector.LocalPath) || Directory.Exists(selector.LocalPath))
+        {
+            // A local flow file may already include the condition encoder. Never fetch a second flow checkpoint.
+            return [];
+        }
+        string repo = ResolveRepo(selector.Variant);
+        List<AudioModelFile> files = [new(TokenizerFile, Repo: repo)];
+        foreach (string component in new[] { "language_model", "rvq_depth_decoder", "condition_encoder", "vocoder", "transformer" })
+        {
+            files.AddRange(await AudioCheckpoints.ResolveSubfolderFilesAsync(repo, component, Category, cancel).ConfigureAwait(false));
+        }
+        return files;
+    }
+
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, string repo, string? quant, string? localPath, CancellationToken cancel)
     {
-        string tokenizerPath = await AudioModelCache.GetAsync(repo, "tokenizer/tokenizer.json", Category, ct: cancel).ConfigureAwait(false);
+        string tokenizerPath = await AudioModelCache.GetAsync(repo, TokenizerFile, Category, ct: cancel).ConfigureAwait(false);
         (IReadOnlyDictionary<string, Tensor> languageWeights, IDisposable[] languageLoaders) =
             await AudioCheckpoints.LoadSubfolderAsync(repo, "language_model", Category, cancel).ConfigureAwait(false);
         (IReadOnlyDictionary<string, Tensor> depthWeights, IDisposable[] depthLoaders) =

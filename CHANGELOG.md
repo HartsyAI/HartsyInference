@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.498
+
+- Added MiniMax-Music3 prefetch. Offline loading now recognizes single-file components under either supported filename.
+
 ## alpha.497
 
 - Added VibeVoice prefetch and support for single-file VibeVoice 1.5B checkpoints.

@@ -180,6 +180,10 @@ public sealed class ModelPrefetchService : IModelPrefetchService
         }
         string repo = descriptor.CacheKey(selector);
         IReadOnlyList<AudioModelFile> files = await descriptor.ResolveFiles(selector, cancel).ConfigureAwait(false);
+        if (files.Count == 0)
+        {
+            return ModelPrefetchResult.Unsupported(selector.Id, "the selected local checkpoint determines its dependencies");
+        }
         Logs.Info($"[Audio][Prefetch] Fetching {files.Count} file(s) for '{selector.Id}:{selector.Variant}' from '{repo}'.");
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
             .FetchAllAsync(repo, files, category: "music", progress: progress, ct: cancel).ConfigureAwait(false);
