@@ -6,7 +6,7 @@ shared float gInvStd;
 shared bool gCenter;
 shared float gScale;
 
-void reduceMoments(float sum, float sqsum, float invN) {
+void reduceMoments(float sum, float sqsum, uint count) {
     sum = subgroupAdd(sum);
     sqsum = subgroupAdd(sqsum);
     if (subgroupElect()) {
@@ -24,6 +24,7 @@ void reduceMoments(float sum, float sqsum, float invN) {
         w = subgroupAdd(w);
         w2 = subgroupAdd(w2);
         if (subgroupElect()) {
+            float invN = 1.0 / float(count);
             float mean = w * invN;
             float variance = w2 * invN - mean * mean;
             // Below 1% relative standard deviation the subtraction loses at least 13 bits.
@@ -61,6 +62,19 @@ void reduceCentered(float partial, float invN, bool squares) {
     barrier();
 }
 
+// Keep precise arithmetic local to the exceptional path. Referencing shared
+// statistics directly in precise expressions can also inhibit contraction
+// in the ordinary variance calculation that wrote them.
+float centeredValue(float value, float scale, float origin, float mean) {
+    precise float d = (value * scale - origin) - mean;
+    return d;
+}
+
+float scaledSquare(float d, float invN) {
+    precise float term = (d * invN) * d;
+    return term;
+}
+
 float normOrigin(uint baseOff, uint count) {
     float sum = 0.0, sqsum = 0.0;
     for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
@@ -68,12 +82,12 @@ float normOrigin(uint baseOff, uint count) {
         sum += v;
         sqsum += v * v;
     }
-    float invN = 1.0 / float(count);
-    reduceMoments(sum, sqsum, invN);
+    reduceMoments(sum, sqsum, count);
     // One shared decision, visible after the barrier to the entire workgroup.
     if (!gCenter) return 0.0;
 
     // Adding the shifted mean back into the offset could round it away.
+    float invN = 1.0 / float(count);
     float origin = TO_F32(x[baseOff]) * gScale;
     float shifted = 0.0;
     for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x)
@@ -82,10 +96,9 @@ float normOrigin(uint baseOff, uint count) {
 
     float squares = 0.0;
     for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
-        precise float d = (TO_F32(x[baseOff + i]) * gScale - origin) - gMean;
+        float d = centeredValue(TO_F32(x[baseOff + i]), gScale, origin, gMean);
         // Weight before reduction so even the sum of scaled squares fits in FP32.
-        precise float term = (d * invN) * d;
-        squares += term;
+        squares += scaledSquare(d, invN);
     }
     reduceCentered(squares, invN, true);
     return origin;
@@ -93,6 +106,6 @@ float normOrigin(uint baseOff, uint count) {
 
 float normalizeValue(float value, float origin) {
     if (!gCenter) return (value - gMean) * gInvStd;
-    precise float centered = (value * gScale - origin) - gMean;
+    float centered = centeredValue(value, gScale, origin, gMean);
     return centered * gInvStd;
 }
