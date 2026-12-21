@@ -29,4 +29,7 @@ internal static class MusicStageNames
 
     /// <summary>Turning latents or codes into a waveform.</summary>
     public const string Decode = "decode";
+
+    /// <summary>The optional cleanup of the finished waveform.</summary>
+    public const string Cleanup = "cleanup";
 }

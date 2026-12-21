@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.491
+
+- ACE Music V1 Flash offers optional cleanup of its decoder's repeating pattern and hiss in quiet moments; hiss reduction is unproven and can darken soft treble.
+
 ## alpha.490
 
 - Added local-only model resolution for individual host operations and streaming audio conversion across chunk boundaries.
