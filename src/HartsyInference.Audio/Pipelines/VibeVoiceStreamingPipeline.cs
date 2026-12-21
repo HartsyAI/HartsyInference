@@ -98,14 +98,16 @@ public sealed class VibeVoiceStreamingPipeline : IDisposable
         _speechScalingFactor = scaling; _speechBiasFactor = bias;
     }
 
+    /// <summary>The repository for the low-latency variant.</summary>
+    public const string Repo = "microsoft/VibeVoice-Realtime-0.5B";
+
+    /// <summary>Files for prefetch and streaming synthesis.</summary>
+    public static IReadOnlyList<AudioModelFile> ModelFiles { get; } = [new("model.safetensors"), new("config.json")];
+
     /// <summary>Loads VibeVoice-Realtime-0.5B from the HartsyInference cache (downloads on first use).</summary>
     public static async Task<VibeVoiceStreamingPipeline> LoadAsync(CancellationToken ct = default)
     {
-        const string repo = "microsoft/VibeVoice-Realtime-0.5B";
-        string repoDir = AudioModelCache.GetRepoDirectory(repo, "tts");
-        await Task.WhenAll(
-            AudioModelCache.GetAsync(repo, "model.safetensors", category: "tts", ct: ct),
-            AudioModelCache.GetAsync(repo, "config.json", category: "tts", ct: ct))
+        IReadOnlyDictionary<string, string> paths = await AudioModelCache.FetchAllAsync(Repo, ModelFiles, "tts", ct: ct)
             .ConfigureAwait(false);
 
         VibeVoiceConfig cfg = VibeVoiceConfig.Streaming05B;
@@ -115,7 +117,7 @@ public sealed class VibeVoiceStreamingPipeline : IDisposable
         Qwen2Config ttsLmCfg = SubConfig(cfg.Decoder, cfg.TtsBackboneNumHiddenLayers);
 
         SafeTensorsShardLoader loader = new();
-        loader.LoadDirectory(repoDir);
+        loader.LoadShard(paths["model.safetensors"]);
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
 
         VibeVoiceTokenizer tokenizer = new();
