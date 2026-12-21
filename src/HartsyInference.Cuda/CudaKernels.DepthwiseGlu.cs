@@ -27,6 +27,10 @@ public sealed partial class CudaKernels
         _depthwiseGluBf16Vec = _depthwiseGluModule.GetFunction("depthwise_glu_bf16_vec");
     }
 
+    // The vector path loads float4 taps and bias and reads/writes uint4 activations. A null bias needs no load.
+    internal static bool DepthwisePointersAligned(ulong output, ulong input, ulong taps, ulong bias) =>
+        ((output | input | taps | bias) & 15UL) == 0;
+
     /// <summary>The depthwise conv and GLU. A BF16 3×3 with whole 8-channel groups and whole 4-pixel runs takes the vectorized
     /// kernel (one thread per 8 channels of an image row); anything else, one thread per output element.</summary>
     public unsafe void LaunchDepthwiseGlu(ulong output, ulong input, ulong taps, ulong bias, bool bf16, int frames, int height, int width,
@@ -37,7 +41,7 @@ public sealed partial class CudaKernels
         int siluA = inputSilu ? 1 : 0;
         // The vectorized kernel puts frames·height on gridDim.y, which CUDA caps at 65,535 blocks; a taller input takes the general kernel.
         if (bf16 && kernel == 3 && hidden % DepthwiseGluVec == 0 && width % DepthwiseGluRun == 0 && _depthwiseGluBf16Vec != 0
-            && (long)frames * height <= ChannelsLastLimits.MaxGridDimYZ)
+            && (long)frames * height <= ChannelsLastLimits.MaxGridDimYZ && DepthwisePointersAligned(output, input, taps, bias))
         {
             void** vec = stackalloc void*[9];
             vec[0] = &oA; vec[1] = &iA; vec[2] = &tA; vec[3] = &bA; vec[4] = &fA; vec[5] = &hA; vec[6] = &wA; vec[7] = &cA; vec[8] = &siluA;

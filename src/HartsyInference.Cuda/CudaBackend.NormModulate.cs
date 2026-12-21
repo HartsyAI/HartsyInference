@@ -54,9 +54,11 @@ public sealed partial class CudaBackend
     {
         using NvtxRange _nvtx = NvtxRange.Push("ChunkActivate");
         (long rows, int width) = ChunkActivateReference.Validate(outputs, input, activations);
+        CudaKernels.ValidateChunkLaunch(outputs.Length, activations.Length, rows, width);
         using OpScope _op = EnterOp();
         EnsureKernels();
         Span<ulong> pOuts = stackalloc ulong[outputs.Length];
+        pOuts.Clear(); // Cleanup also runs if upload or a later output allocation fails.
         ulong pIn = 0;
         int cached = 0;
         try
