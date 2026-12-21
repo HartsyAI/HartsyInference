@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.492
+
+- Offline audio installs now load MusicGen Medium and SheetSage2, fix Qwen3-TTS 0.6B voice cloning and CSM on CUDA, and include a donated Kyutai voice with room for the last word of slower speech.
+
 ## alpha.491
 
 - ACE Music V1 Flash offers optional cleanup of its decoder's repeating pattern and hiss in quiet moments; hiss reduction is unproven and can darken soft treble.
