@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Models.Whisper;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Layers.Attention;
@@ -136,14 +137,43 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
         Console.Error.WriteLine($"[qwen3vocoder] {stage,-18} {shape} rms={Math.Sqrt(ss / Math.Max(1, n)):0.0000} max={mx:0.0000}");
     }
 
-    public float[] Decode(IBackend backend, int[,] codeGrid)
+    public float[] Decode(IBackend backend, int[,] codeGrid) => DecodeCore(backend, codeGrid, null);
+
+    /// <summary>Creates independent state for an incremental codec stream.</summary>
+    public Qwen3TtsVocoderStreamState CreateStreamState() => new(this, _cfg);
+
+    /// <summary>Decodes one code frame and retains the context needed for the next frame.</summary>
+    public float[] DecodeStreaming(IBackend backend, int[,] codeGrid, Qwen3TtsVocoderStreamState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(codeGrid);
+        state.Validate(this);
+        if (codeGrid.GetLength(0) != _cfg.AcousticCodebooks + 1 || codeGrid.GetLength(1) != 1)
+            throw new ArgumentException("A streaming decode takes one frame from every codebook.", nameof(codeGrid));
+        if (state.Attention.Steps >= 8192) throw new InvalidOperationException("The codec stream exceeds the rotary table length.");
+        try
+        {
+            float[] result = DecodeCore(backend, codeGrid, state);
+            state.Attention.Advance();
+            return result;
+        }
+        catch
+        {
+            state.Fail();
+            throw;
+        }
+    }
+
+    private float[] DecodeCore(IBackend backend, int[,] codeGrid, Qwen3TtsVocoderStreamState? state)
     {
         int t = codeGrid.GetLength(1);
+        int convolutionSlot = 0, transposeSlot = 0;
         Tensor latent = Dequantize(backend, codeGrid, t);     // [1, latentDim(512), T]
         Dbg("dequant", latent);
 
         // pre_conv 512 -> 1024 (causal k3).
-        Tensor pre = CausalConv(backend, latent, _preConvW!, _preConvB, _cfg.ConvNeXtDim, t, _cfg.PreConvKernel, 1);
+        Tensor pre = CausalConvForStream(backend, latent, _preConvW!, _preConvB, _cfg.ConvNeXtDim, t, _cfg.PreConvKernel, 1,
+            state?.Convolutions, convolutionSlot++);
         Dbg("pre_conv", pre);
         latent.Dispose();
 
@@ -156,7 +186,7 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
         Tensor? mask = t > 1 ? BuildSlidingCausalMask(t, _cfg.SlidingWindow) : null;
         for (int i = 0; i < _layers.Length; i++)
         {
-            Tensor next = _layers[i].Forward(backend, seq, t, mask, _cos!, _sin!);
+            Tensor next = _layers[i].Forward(backend, seq, t, mask, _cos!, _sin!, state?.Attention, i);
             seq.Dispose();
             seq = next;
         }
@@ -175,7 +205,7 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
         Tensor up = afterTf;
         for (int i = 0; i < _upsample.Length; i++)
         {
-            Tensor next = _upsample[i].Forward(backend, up);
+            Tensor next = _upsample[i].Forward(backend, up, state?.Convolutions, convolutionSlot++, transposeSlot++);
             up.Dispose();
             up = next;
             Dbg($"upsample[{i}]", up);
@@ -183,12 +213,13 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
 
         // decoder.0 conv 1024 -> 1536.
         int upT = (int)up.Shape[2];
-        Tensor dec = CausalConv(backend, up, _decInW!, _decInB, _cfg.DecoderInChannels, upT, _cfg.DecoderInKernel, 1);
+        Tensor dec = CausalConvForStream(backend, up, _decInW!, _decInB, _cfg.DecoderInChannels, upT, _cfg.DecoderInKernel, 1,
+            state?.Convolutions, convolutionSlot++);
         up.Dispose();
         Dbg("decoder.in_conv", dec);
         for (int i = 0; i < _decoderBlocks.Length; i++)
         {
-            Tensor next = _decoderBlocks[i].Forward(backend, dec);
+            Tensor next = _decoderBlocks[i].Forward(backend, dec, state?.Convolutions, ref convolutionSlot, transposeSlot++);
             dec.Dispose();
             dec = next;
             Dbg($"decoder.block[{i}]", dec);
@@ -199,7 +230,8 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
         backend.Snake(act, dec, _finalAlpha!, _finalBeta);
         dec.Dispose();
         int finalT = (int)act.Shape[2];
-        Tensor wave = CausalConv(backend, act, _finalConvW!, _finalConvB, 1, finalT, _cfg.OutKernel, 1);
+        Tensor wave = CausalConvForStream(backend, act, _finalConvW!, _finalConvB, 1, finalT, _cfg.OutKernel, 1,
+            state?.Convolutions, convolutionSlot);
         act.Dispose();
         Tensor clamped = new(wave.Shape, DType.F32);
         backend.Clamp(clamped, wave, -1f, 1f);
@@ -308,6 +340,42 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
         return outT;
     }
 
+    private static Tensor CausalConvForStream(IBackend backend, Tensor x, Tensor weight, Tensor? bias, int outCh, int t,
+        int kernel, int dilation, StreamingConv1dState? state, int slot, int groups = 1)
+    {
+        if (state is null && groups == 1) return CausalConv(backend, x, weight, bias, outCh, t, kernel, dilation);
+        int history = (kernel - 1) * dilation;
+        Tensor augmented = state is null ? x : state.Prepend(slot, x, history);
+        Tensor output = new(new TensorShape(1, outCh, t), DType.F32);
+        backend.Conv1d(output, augmented, weight, bias, 1, state is null ? history : 0, 0, dilation, groups);
+        if (!ReferenceEquals(augmented, x)) augmented.Dispose();
+        return output;
+    }
+
+    private static Tensor TransposeForStream(IBackend backend, Tensor input, Tensor weight, Tensor? bias, int channels,
+        int stride, StreamingConv1dState? state, int slot)
+    {
+        int outputLength = (int)input.Shape[2] * stride;
+        int overlap = (int)weight.Shape[2] - stride;
+        if (state is null)
+        {
+            Tensor output = new(new TensorShape(1, channels, outputLength), DType.F32);
+            backend.ConvTranspose1d(output, input, weight, bias, stride, 0, overlap, 1, 1);
+            return output;
+        }
+        Tensor raw = new(new TensorShape(1, channels, outputLength + overlap), DType.F32);
+        backend.ConvTranspose1d(raw, input, weight, null, stride, 0, 0, 1, 1);
+        Tensor chunk = state.SplitTranspose(slot, raw, outputLength, overlap);
+        if (bias is not null)
+        {
+            float* samples = (float*)chunk.DataPointer;
+            float* offsets = (float*)bias.DataPointer;
+            for (int channel = 0; channel < channels; channel++)
+                for (int i = 0; i < outputLength; i++) samples[(long)channel * outputLength + i] += offsets[channel];
+        }
+        return chunk;
+    }
+
     /// <summary>Bidirectional sliding-window causal mask [1,1,T,T]: position q attends to k in
     /// <c>[q-window, q]</c> (causal + bounded look-back).</summary>
     internal static Tensor BuildSlidingCausalMask(int t, int window)
@@ -389,7 +457,7 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             _ls2 = WhisperOps.EnsureF32(w[$"{p}.mlp_layer_scale.scale"]);
         }
 
-        public Tensor Forward(IBackend backend, Tensor x, int t, Tensor? mask, float[] cos, float[] sin)
+        public Tensor Forward(IBackend backend, Tensor x, int t, Tensor? mask, float[] cos, float[] sin, RingKvCache? cache, int layer)
         {
             int dim = _cfg.TransformerDim, heads = _cfg.TransformerHeads, hd = _cfg.TransformerHeadDim;
             Tensor pre = new(new TensorShape(1, t, dim), DType.F32);
@@ -405,10 +473,22 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             Dia.DiaHeads.FlatToHeads(qM, q, t, heads, hd); q.Dispose();
             Dia.DiaHeads.FlatToHeads(kM, k, t, heads, hd); k.Dispose();
             Dia.DiaHeads.FlatToHeads(vM, v, t, heads, hd); v.Dispose();
-            Moonshine.RotaryEmbedding.ApplyInPlace(qM, heads, t, hd, hd, 0, cos, sin);
-            Moonshine.RotaryEmbedding.ApplyInPlace(kM, heads, t, hd, hd, 0, cos, sin);
+            int position = cache is null ? 0 : checked((int)cache.Steps);
+            Moonshine.RotaryEmbedding.ApplyInPlace(qM, heads, t, hd, hd, position, cos, sin);
+            Moonshine.RotaryEmbedding.ApplyInPlace(kM, heads, t, hd, hd, position, cos, sin);
 
-            Tensor attn = _attention.AttendHeadMajorOperands(backend, qM, kM, vM, new AttentionCallContext { Bias = mask });
+            Tensor attn;
+            if (cache is null)
+            {
+                attn = _attention.AttendHeadMajorOperands(backend, qM, kM, vM, new AttentionCallContext { Bias = mask });
+            }
+            else
+            {
+                cache.AppendKv(backend, layer, kM, vM);
+                kM.Dispose();
+                vM.Dispose();
+                attn = cache.Attend(backend, _attention, layer, qM);
+            }
             Tensor flat = new(new TensorShape(1, t, heads * hd), DType.F32);
             Dia.DiaHeads.HeadsToFlat(flat, attn, t, heads, hd); attn.Dispose();
             Tensor attnOut = WhisperOps.ProjectLinear(backend, flat, _oW!, _oB, 1, t, heads * hd, dim); flat.Dispose();
@@ -468,14 +548,11 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             _convnext.LoadWeights(w, $"{p}.1");
         }
 
-        public Tensor Forward(IBackend backend, Tensor x)
+        public Tensor Forward(IBackend backend, Tensor x, StreamingConv1dState? state, int convolutionSlot, int transposeSlot)
         {
             int tIn = (int)x.Shape[2];
-            int k = (int)_convW!.Shape[2];
-            int tOut = tIn * _rate;
-            Tensor up = new(new TensorShape(1, _channels, tOut), DType.F32);
-            backend.ConvTranspose1d(up, x, _convW!, _convB, _rate, 0, k - _rate, 1, 1);
-            Tensor outT = _convnext.Forward(backend, up);
+            Tensor up = TransposeForStream(backend, x, _convW!, _convB, _channels, _rate, state, transposeSlot);
+            Tensor outT = _convnext.Forward(backend, up, state, convolutionSlot);
             up.Dispose();
             return outT;
         }
@@ -503,12 +580,11 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             _gamma = TryGet(w, $"{p}.gamma");
         }
 
-        public Tensor Forward(IBackend backend, Tensor x)
+        public Tensor Forward(IBackend backend, Tensor x, StreamingConv1dState? state, int convolutionSlot)
         {
             int c = (int)x.Shape[1], t = (int)x.Shape[2];
             int k = (int)_dwW!.Shape[2];
-            Tensor h = new(new TensorShape(1, c, t), DType.F32);
-            backend.Conv1d(h, x, _dwW!, _dwB, 1, k - 1, 0, 1, c);
+            Tensor h = CausalConvForStream(backend, x, _dwW!, _dwB, c, t, k, 1, state, convolutionSlot, c);
             LayerNormChannels(h, _normW!, _normB, c, t);
 
             int hidden = (int)_pw1W!.Shape[0];
@@ -566,20 +642,17 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             for (int i = 0; i < _residuals.Length; i++) _residuals[i].LoadWeights(w, $"{p}.block.{i + 2}");
         }
 
-        public Tensor Forward(IBackend backend, Tensor x)
+        public Tensor Forward(IBackend backend, Tensor x, StreamingConv1dState? state, ref int convolutionSlot, int transposeSlot)
         {
             int tIn = (int)x.Shape[2];
             Tensor act = new(x.Shape, DType.F32);
             backend.Snake(act, x, _alpha!, _beta);
-            int k = (int)_convW!.Shape[2];
-            int tOut = tIn * _rate;
-            Tensor up = new(new TensorShape(1, _outCh, tOut), DType.F32);
-            backend.ConvTranspose1d(up, act, _convW!, _convB, _rate, 0, k - _rate, 1, 1);
+            Tensor up = TransposeForStream(backend, act, _convW!, _convB, _outCh, _rate, state, transposeSlot);
             act.Dispose();
             Tensor cur = up;
             for (int i = 0; i < _residuals.Length; i++)
             {
-                Tensor next = _residuals[i].Forward(backend, cur);
+                Tensor next = _residuals[i].Forward(backend, cur, state, convolutionSlot++);
                 cur.Dispose();
                 cur = next;
             }
@@ -611,11 +684,11 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
             _conv2W = WhisperOps.EnsureF32(w[$"{p}.conv2.conv.weight"]); _conv2B = TryGet(w, $"{p}.conv2.conv.bias");
         }
 
-        public Tensor Forward(IBackend backend, Tensor x)
+        public Tensor Forward(IBackend backend, Tensor x, StreamingConv1dState? state, int convolutionSlot)
         {
             int t = (int)x.Shape[2];
             Tensor a1 = new(x.Shape, DType.F32); backend.Snake(a1, x, _alpha1!, _beta1);
-            Tensor c1 = CausalConv(backend, a1, _conv1W!, _conv1B, _channels, t, _kernel, _dilation); a1.Dispose();
+            Tensor c1 = CausalConvForStream(backend, a1, _conv1W!, _conv1B, _channels, t, _kernel, _dilation, state, convolutionSlot); a1.Dispose();
             Tensor a2 = new(c1.Shape, DType.F32); backend.Snake(a2, c1, _alpha2!, _beta2); c1.Dispose();
             Tensor c2 = CausalConv(backend, a2, _conv2W!, _conv2B, _channels, t, 1, 1); a2.Dispose();
             // Residual add on-device: at the late decoder blocks these tensors are the full upsampled length
