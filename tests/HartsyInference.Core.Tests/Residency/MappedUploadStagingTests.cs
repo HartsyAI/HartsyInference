@@ -1,7 +1,9 @@
 using System.Runtime.InteropServices;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Gpu;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using Xunit;
 
 namespace HartsyInference.Core.Tests.Residency;
@@ -27,6 +29,43 @@ public sealed unsafe class MappedUploadStagingTests : IDisposable
         File.Delete(_path);
         foreach (string file in _extraFiles)
             File.Delete(file);
+    }
+
+    private static string PtxDirectory => Path.GetFullPath("../../../../../src/HartsyInference.Cuda/Ptx", AppContext.BaseDirectory);
+
+    private sealed class CudaFactAttribute : FactAttribute
+    {
+        public CudaFactAttribute()
+        {
+            if (!CudaContext.IsAvailable() || !Directory.Exists(PtxDirectory))
+            {
+                Skip = "CUDA or compiled PTX unavailable.";
+            }
+        }
+    }
+
+    [CudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public void CaptureWithMappedUpload_FallsBackAndKeepsTheStagingBufferUsable()
+    {
+        using CudaBackend cuda = new(0, PtxDirectory);
+        IBackend backend = cuda;
+        float[] values = Enumerable.Range(1, 256).Select(i => (float)i).ToArray();
+        File.WriteAllBytes(_path, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
+        using MmapHandle handle = MmapHandle.OpenRead(_path);
+        TensorShape shape = new(1, 256);
+        using Tensor input = new(handle.PointerAt(0), shape, DType.F32);
+        input.SetKeepAlive(handle);
+        using Tensor warm = new(shape, DType.F32);
+        using Tensor output = new(shape, DType.F32);
+        backend.Scale(output, warm, 2f);
+        using Tensor captured = new(shape, DType.F32);
+        object? graph = StepGraphCapture.TryCapture(backend, () => backend.Scale(captured, input, 2f),
+            new StepGraphFailureBudget(), "MappedUpload");
+        Assert.Null(graph);
+        using Tensor retry = new(shape, DType.F32);
+        backend.Scale(retry, input, 2f);
+        Assert.Equal(values.Select(value => value * 2f), retry.AsReadOnlySpan<float>().ToArray());
     }
 
     [Fact]
