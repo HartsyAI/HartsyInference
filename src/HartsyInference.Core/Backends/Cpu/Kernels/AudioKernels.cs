@@ -55,34 +55,41 @@ public static class AudioKernels
         }
     }
 
-    /// <summary>Short-time Fourier transform. Applies windowed FFT to overlapping frames of the input signal. Input: [T] (time-domain signal). Output: [NumFrames, FftSize] (complex interleaved).</summary>
+    /// <summary>Windowed FFT of [T] into interleaved real and imaginary components [frames, 2 * fftSize].</summary>
     public static unsafe void Stft(Tensor output, Tensor input, int fftSize, int hopLength, Tensor window)
     {
         CpuF32Operands.Require(nameof(Stft), output, input, window);
+        if (!BitOperations.IsPow2(fftSize) || fftSize > int.MaxValue / 2)
+            throw new ArgumentOutOfRangeException(nameof(fftSize), "A radix-2 FFT needs a power of two with an indexable complex row.");
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hopLength);
+        if (input.Shape.Rank == 0 || input.Shape[input.Shape.Rank - 1] != input.ElementCount || input.ElementCount < fftSize)
+            throw new ArgumentException("STFT needs one signal containing at least one complete frame.", nameof(input));
+        if (window.ElementCount < fftSize)
+            throw new ArgumentException("The STFT window must span a full frame.", nameof(window));
+        long numFrames = (input.ElementCount - fftSize) / hopLength + 1;
+        if (numFrames > output.ElementCount / (2L * fftSize))
+            throw new ArgumentException("Output must hold both components of every STFT bin.", nameof(output));
+
         float* signal = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
         float* windowPtr = (float*)window.DataPointer;
 
-        long signalLength = input.Shape[input.Shape.Rank - 1];
-        int numFrames = (int)((signalLength - fftSize) / hopLength) + 1;
-
         // Temporary buffer for windowed frame — heap allocate for large FFT sizes to avoid stack overflow
         const int MaxStackAllocFloats = 4096;
-        float* frameAlloc = fftSize > MaxStackAllocFloats ? (float*)NativeMemory.Alloc((nuint)(fftSize * sizeof(float)))
+        float* frameAlloc = fftSize > MaxStackAllocFloats ? (float*)NativeMemory.Alloc((nuint)fftSize, sizeof(float))
             : null;
         Span<float> frame = frameAlloc != null ? new Span<float>(frameAlloc, fftSize) : stackalloc float[fftSize];
 
         try
         {
-            for (int f = 0; f < numFrames; f++)
+            for (long f = 0; f < numFrames; f++)
             {
-                int frameStart = f * hopLength;
+                long frameStart = f * hopLength;
 
                 // Apply window
                 for (int i = 0; i < fftSize; i++)
                 {
-                    int sampleIdx = frameStart + i;
-                    frame[i] = sampleIdx < (int)signalLength ? signal[sampleIdx] * windowPtr[i] : 0f;
+                    frame[i] = signal[frameStart + i] * windowPtr[i];
                 }
 
                 // In-place FFT of the frame (write to output row)
