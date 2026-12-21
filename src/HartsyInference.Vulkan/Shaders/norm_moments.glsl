@@ -1,6 +1,6 @@
 // The elected writer for the final fold can be any lane of subgroup zero.
-shared float warp_sum[64];
-shared float warp_sqsum[64];
+shared float warp_sum[gl_WorkGroupSize.x];
+shared float warp_sqsum[gl_WorkGroupSize.x];
 shared float gMean;
 shared float gInvStd;
 shared bool gCenter;
