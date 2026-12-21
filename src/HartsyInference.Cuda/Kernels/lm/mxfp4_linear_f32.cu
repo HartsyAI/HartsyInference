@@ -1,5 +1,5 @@
-// y = x Â· Wáµ€ with W an MXFP4 weight kept packed: E2M1 nibbles (low nibble the even column) and one E8M0 scale per 32 columns, element
-// w = E2M1(nibble) Â· 2^(scale âˆ’ 127). One block per output row; its threads stride the columns for every input row, then reduce.
+// y = x · Wᵀ with W an MXFP4 weight kept packed: E2M1 nibbles (low nibble the even column) and one E8M0 scale per 32 columns, element
+// w = E2M1(nibble) · 2^(scale − 127). One block per output row; its threads stride the columns for every input row, then reduce.
 // Matches Mxfp4LinearReference.Apply (Core). Sums are tree-ordered, so values agree with the sequential reference to rounding.
 
 #define MXFP4_LINEAR_THREADS 256
