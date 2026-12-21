@@ -13,9 +13,8 @@
     <Compile Include="../../benchmarks/Shared/BenchmarkKnobProfiles.cs" Link="Shared/BenchmarkKnobProfiles.cs" />
     <ProjectReference Include="../../src/HartsyInference.Engine/HartsyInference.Engine.csproj" />
   </ItemGroup>
-  <!-- Compiled kernels beside the executable so BackendFactory resolves them the way the CLI does. -->
+  <!-- Compiled SPIR-V kernels beside the executable so BackendFactory resolves them the way the CLI does. -->
   <ItemGroup>
-    <None Include="../../src/HartsyInference.Cuda/Ptx/*.ptx" Link="Ptx\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../src/HartsyInference.Vulkan/Spirv/*.spv" Link="Spirv\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -24,9 +24,10 @@
   <ItemGroup>
     <!-- One item, two jobs: copy PTX next to THIS project's own output (local build/tests),
          AND pack it into the nupkg under ptx/. HartsyInference.Cuda.targets then copies it
-         into a *consumer's* output at build time. -->
+         into a *consumer's* output at build time. A restored stage can predate the
+         files in an incremental build, so compare file attributes in both directions. -->
     <Content Include="$(PtxRoot)/*.ptx" Link="Ptx/%(Filename)%(Extension)"
-             CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="ptx/" />
+             CopyToOutputDirectory="IfDifferent" Pack="true" PackagePath="ptx/" />
     <None Include="$(HartsyPtxStage)/ptx-manifest.json" Condition="'$(HartsyPtxStage)' != ''"
           Pack="true" PackagePath="/" Visible="false" />
     <!-- Ship the copy logic. build/ = direct package refs; buildTransitive/ = via meta-package. -->
