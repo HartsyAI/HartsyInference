@@ -119,6 +119,38 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
         finally { spkEmbed.Dispose(); }
     }
 
+    /// <summary>Streams audio for a built-in speaker as codec frames are generated.</summary>
+    public void StreamCustomVoice(IBackend backend, ReadOnlySpan<int> textTokens, int speakerToken, Action<float[]> onAudio,
+        int languageId = -1, int seed = 0, CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(onAudio);
+        cancel.ThrowIfCancellationRequested();
+        GenerateFromPrefill(backend, BuildPrefill(textTokens, speakerToken, languageId), seed, null, onAudio: onAudio, cancel: cancel);
+    }
+
+    /// <summary>Streams audio for a voice described by the supplied text tokens.</summary>
+    public void StreamVoiceDesign(IBackend backend, ReadOnlySpan<int> textTokens, Action<float[]> onAudio,
+        int languageId = -1, int seed = 0, CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(onAudio);
+        cancel.ThrowIfCancellationRequested();
+        GenerateFromPrefill(backend, BuildPrefill(textTokens, -1, languageId), seed, null, onAudio: onAudio, cancel: cancel);
+    }
+
+    /// <summary>Streams audio using the reference clip's speaker embedding.</summary>
+    public void StreamVoiceClone(IBackend backend, ReadOnlySpan<int> textTokens, ReadOnlySpan<float> refPcm24k, Action<float[]> onAudio,
+        int languageId = -1, int seed = 0, CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(onAudio);
+        cancel.ThrowIfCancellationRequested();
+        using Tensor mel = BuildEcapaMel(refPcm24k);
+        using Tensor speaker = _ecapa.Encode(backend, mel);
+        GenerateFromPrefill(backend, BuildPrefill(textTokens, SpeakerEmbedSentinel, languageId), seed, null, speaker, onAudio, cancel);
+    }
+
     /// <summary>Computes the ECAPA 128-bin log-mel <c>[1, 128, T]</c> from a mono 24 kHz reference clip.</summary>
     private Tensor BuildEcapaMel(ReadOnlySpan<float> pcm24k)
     {
@@ -188,7 +220,7 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
     /// previous frame's full 16-codebook codec feedback (talker codebook-0 embed + the 15 code-predictor acoustic
     /// embeds). The 16-code grid is then decoded to PCM.</summary>
     private float[] GenerateFromPrefill(IBackend backend, List<(int Text, int Codec)> prefill, int seed,
-        Action<GenerationProgress>? progress, Tensor? speakerEmbed = null)
+        Action<GenerationProgress>? progress, Tensor? speakerEmbed = null, Action<float[]>? onAudio = null, CancellationToken cancel = default)
     {
         Stopwatch sw = Stopwatch.StartNew();
         try
@@ -202,6 +234,7 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
             int maxFrames = Math.Min(_cfg.MaxNewTokens, 2048);
             int cap = Math.Min(_cfg.Talker.MaxPositionEmbeddings, prefillLen + maxFrames + 8);
             using IKvCache cache = _talker.Backbone.CreateDecodeCache(cap);
+            using Qwen3TtsVocoderStreamState? stream = onAudio is null ? null : _vocoder.CreateStreamState();
             uint rng = DeterministicRng.Seed(seed);
 
             // Build and run the prefill in one batched forward; the last position's hidden predicts codebook-0.
@@ -245,6 +278,7 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
 
             for (int f = 0; f < maxFrames; f++)
             {
+                cancel.ThrowIfCancellationRequested();
                 Tensor hid = curHidden!;
                 // EOS is masked until MinNewTokens frames exist (reference min_new_tokens=2); control ids other
                 // than EOS are always suppressed inside SampleCodebook0 (reference suppress_tokens).
@@ -265,7 +299,13 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
                 int[] frameCodes = new int[_cfg.NumCodeGroups];
                 frameCodes[0] = MapCodebook0(cb0);
                 for (int k = 0; k < acoustic.Length && k + 1 < _cfg.NumCodeGroups; k++) frameCodes[k + 1] = acoustic[k];
-                frames.Add(frameCodes);
+                if (stream is null) frames.Add(frameCodes);
+                else
+                {
+                    int[,] frameGrid = new int[_cfg.NumCodeGroups, 1];
+                    for (int k = 0; k < _cfg.NumCodeGroups; k++) frameGrid[k, 0] = frameCodes[k];
+                    onAudio!(_vocoder.DecodeStreaming(backend, frameGrid, stream));
+                }
 
                 if ((uint)cb0 < (uint)seen.Length && !seen[cb0]) { seen[cb0] = true; generated.Add(cb0); }
                 if (DebugCodes) Console.Error.WriteLine($"[qwen3gen] frame {f,3} cb0={cb0,5} acoustic[0..3]={acoustic[0]},{acoustic[1]},{acoustic[2]}");
@@ -279,7 +319,7 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
                 pos++;
             }
 
-            if (frames.Count == 0) return [];
+            if (stream is not null || frames.Count == 0) return [];
             int[,] grid = new int[_cfg.NumCodeGroups, frames.Count];
             for (int s = 0; s < frames.Count; s++)
                 for (int k = 0; k < _cfg.NumCodeGroups; k++)
@@ -291,6 +331,10 @@ public sealed unsafe class Qwen3TtsPipeline : IDisposable
             backend.FreeActivations();
             backend.TrimMemoryPool();
             return _vocoder.Decode(backend, grid);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

@@ -550,7 +550,6 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
 
         public Tensor Forward(IBackend backend, Tensor x, StreamingConv1dState? state, int convolutionSlot, int transposeSlot)
         {
-            int tIn = (int)x.Shape[2];
             Tensor up = TransposeForStream(backend, x, _convW!, _convB, _channels, _rate, state, transposeSlot);
             Tensor outT = _convnext.Forward(backend, up, state, convolutionSlot);
             up.Dispose();
@@ -644,7 +643,6 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
 
         public Tensor Forward(IBackend backend, Tensor x, StreamingConv1dState? state, ref int convolutionSlot, int transposeSlot)
         {
-            int tIn = (int)x.Shape[2];
             Tensor act = new(x.Shape, DType.F32);
             backend.Snake(act, x, _alpha!, _beta);
             Tensor up = TransposeForStream(backend, act, _convW!, _convB, _outCh, _rate, state, transposeSlot);

@@ -1,6 +1,8 @@
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.QwenTts;
 using HartsyInference.Audio.Pipelines;
+using HartsyInference.Audio.Streaming;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -54,23 +56,38 @@ internal static class Qwen3TtsModel
             Qwen3Tokenizer tokenizer = new Qwen3Tokenizer(maxLength: 512);
             Logs.Info($"[Audio][Qwen3-TTS] Loaded {repo} (mode={mode}, 12 Hz talker + MTP + codec, 24 kHz).");
 
-            IDisposable?[] keep = [pipeline, talkerLoader, codecLoader];
-            return new TtsRunner(pipeline.SampleRate, (backend, job) =>
+            float[] Run(IBackend backend, TtsJob job, Action<float[]>? onAudio, CancellationToken ct)
             {
+                ct.ThrowIfCancellationRequested();
                 // TTS needs the RAW byte-level token stream — the padded Encode (a diffusion text-encoder convention)
                 // floods the talker's text stream and yields wrong-length garbage audio.
                 int[] textTokens = [.. tokenizer.EncodeRaw(job.Text)];
-                return mode switch
+                switch (mode)
                 {
-                    "custom_voice" => pipeline.SynthesizeCustomVoice(backend, textTokens,
-                        ResolveSpeakerToken(job.Voice), seed: job.Seed),
-                    "voice_design" => pipeline.SynthesizeVoiceDesign(backend, textTokens, seed: job.Seed),
-                    "voice_clone" => job.ReferenceMono24k is { Length: > 0 }
-                        ? pipeline.SynthesizeVoiceClone(backend, textTokens, job.ReferenceMono24k, languageId: EnglishLanguageId, seed: job.Seed)
-                        : throw new NotSupportedException("Qwen3-TTS voice_clone needs a reference voice clip — attach a ~3 s+ sample."),
-                    _ => throw new InvalidOperationException($"Unknown Qwen3-TTS mode '{mode}'."),
-                };
-            }, keep);
+                    case "custom_voice":
+                        int speaker = ResolveSpeakerToken(job.Voice);
+                        if (onAudio is null) return pipeline.SynthesizeCustomVoice(backend, textTokens, speaker, seed: job.Seed);
+                        pipeline.StreamCustomVoice(backend, textTokens, speaker, onAudio, seed: job.Seed, cancel: ct);
+                        return [];
+                    case "voice_design":
+                        if (onAudio is null) return pipeline.SynthesizeVoiceDesign(backend, textTokens, seed: job.Seed);
+                        pipeline.StreamVoiceDesign(backend, textTokens, onAudio, seed: job.Seed, cancel: ct);
+                        return [];
+                    case "voice_clone":
+                        if (job.ReferenceMono24k is not { Length: > 0 } reference)
+                            throw new NotSupportedException("Qwen3-TTS voice_clone needs a reference voice clip — attach a ~3 s+ sample.");
+                        if (onAudio is null)
+                            return pipeline.SynthesizeVoiceClone(backend, textTokens, reference, languageId: EnglishLanguageId, seed: job.Seed);
+                        pipeline.StreamVoiceClone(backend, textTokens, reference, onAudio, EnglishLanguageId, job.Seed, ct);
+                        return [];
+                    default:
+                        throw new InvalidOperationException($"Unknown Qwen3-TTS mode '{mode}'.");
+                }
+            }
+            float[] Synthesize(IBackend backend, TtsJob job) => Run(backend, job, null, default);
+            IAsyncEnumerable<AudioChunk> Stream(IBackend backend, TtsJob job, CancellationToken ct) =>
+                AudioStreamer.FromProducer(onAudio => { Run(backend, job, onAudio, ct); }, pipeline.SampleRate, ct);
+            return new StreamingTtsRunner(pipeline.SampleRate, Synthesize, Stream, pipeline, talkerLoader, codecLoader);
         },
     };
 
