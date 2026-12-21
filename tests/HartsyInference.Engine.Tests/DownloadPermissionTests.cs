@@ -90,6 +90,26 @@ public sealed class DownloadPermissionTests : IDisposable
         }
     }
 
+    [Fact]
+    public void BarkPrefersAPackagedVocabularyWhenPresent()
+    {
+        string repo = $"hartsy-tests/bark-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "tts");
+        string path = Path.Combine(folder, "vocab.txt");
+        try
+        {
+            using IDisposable local = DownloadPermission.LocalOnly();
+            Assert.Equal("google-bert/bert-base-multilingual-cased", BarkTtsModel.VocabularyRepo(repo));
+            File.WriteAllText(path, "[PAD]\n[UNK]\n");
+            Assert.Equal(repo, BarkTtsModel.VocabularyRepo(repo));
+        }
+        finally
+        {
+            File.Delete(path);
+            Directory.Delete(folder);
+        }
+    }
+
     [Theory]
     [InlineData("model.safetensors")]
     [InlineData("pytorch_model.bin")]

@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.496
 
-- Bark uses the same checkpoint resolver for installation and speech, so an installed `pytorch_model.bin` loads offline without a missing-file error.
+- Added support for self-contained Bark voice packages with `vocab.txt` beside the checkpoint.
 
 ## alpha.495
 

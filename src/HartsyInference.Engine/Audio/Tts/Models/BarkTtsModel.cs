@@ -25,19 +25,23 @@ internal static class BarkTtsModel
 {
     private const string Repo = "suno/bark";
 
+    /// <summary>An offline Bark package carries the multilingual BERT vocabulary beside its weights.
+    /// Otherwise use the shared BERT vocabulary, as in an upstream installation.</summary>
+    internal static string VocabularyRepo(string repo)
+        => AudioModelCache.TryGetLocal(repo, "vocab.txt", "tts") is not null ? repo : "google-bert/bert-base-multilingual-cased";
+
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
     {
         ResolveRepo = _ => Repo,
         ResolveFiles = async (_, cancel) =>
         {
-            // Bark's text frontend borrows BERT's vocab from a third-party repo.
-            List<AudioModelFile> files = [new AudioModelFile("vocab.txt", Repo: "google-bert/bert-base-multilingual-cased")];
+            List<AudioModelFile> files = [new AudioModelFile("vocab.txt", Repo: VocabularyRepo(Repo))];
             files.AddRange(await AudioCheckpoints.ResolveCheckpointFilesAsync(Repo, "tts", cancel).ConfigureAwait(false));
             return files;
         },
         LoadAsync = async (_, _, cancel) =>
         {
-            string vocabPath = await AudioModelCache.GetAsync("google-bert/bert-base-multilingual-cased", "vocab.txt", category: "tts", ct: cancel).ConfigureAwait(false);
+            string vocabPath = await AudioModelCache.GetAsync(VocabularyRepo(Repo), "vocab.txt", category: "tts", ct: cancel).ConfigureAwait(false);
             (IReadOnlyDictionary<string, Tensor> dict, IDisposable[] loaders) =
                 await AudioCheckpoints.LoadAsync(Repo, "tts", cancel).ConfigureAwait(false);
             try
