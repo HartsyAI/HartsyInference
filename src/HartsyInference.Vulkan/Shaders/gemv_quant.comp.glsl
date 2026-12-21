@@ -42,9 +42,8 @@ layout(push_constant) uniform Push { uint N; uint K; } pc;
 
 float acc[M];
 
-// Row partials for SPLIT > 1: one slot per (row in the workgroup, activation row, subgroup of the row). A workgroup holds at most
-// 32 subgroups.
-shared float partials[32u * M];
+// Each activation row needs one slot per subgroup participating in the split.
+shared float partials[ROWS_PER_WG * M * SPLIT];
 
 #define WBUF w_data
 #define FN_READ32 readU32
@@ -61,7 +60,7 @@ void main() {
     // The grid holds ceil(N / ROWS_PER_WG) workgroups. A vocabulary-sized N exceeds the 65535 workgroups a dimension is
     // guaranteed, so the grid may be two-dimensional.
     uint row = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * ROWS_PER_WG + rowInWg;
-    bool live = row < pc.N;
+    bool live = rowInWg < ROWS_PER_WG && row < pc.N;
     uint lane = gl_SubgroupInvocationID;
     uint blocksPerRow = pc.K / BLOCK_ELEMS;
     uint units = blocksPerRow * UNITS_PER_BLOCK;
@@ -102,7 +101,7 @@ void main() {
     // invocation reaches the barrier (no early return above it), so the rows of a workgroup can be dead or live independently.
     for (uint m = 0u; m < M; m++) {
         float s = subgroupAdd(acc[m]);
-        if (subgroupElect()) partials[(rowInWg * M + m) * SPLIT + part] = s;
+        if (live && subgroupElect()) partials[(rowInWg * M + m) * SPLIT + part] = s;
     }
     barrier();
     if (live && part == 0u) {
