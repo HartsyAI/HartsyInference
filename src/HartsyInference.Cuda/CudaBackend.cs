@@ -8537,9 +8537,25 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     #region Transpose / Permute
 
+    /// <summary>Checks complete, equally sized batches before passing dimensions to the word-copy PTX.</summary>
+    internal static int ValidatePermutation(Tensor output, Tensor input, int rows, int columns, int width)
+    {
+        if (input.DType != output.DType || input.DType.IsQuantized || input.DType.SizeInBytes is not (2 or 4))
+            throw new NotSupportedException($"CUDA permutations require matching 16- or 32-bit words. Got {input.DType} and {output.DType}.");
+        long count = input.ElementCount;
+        if (count != output.ElementCount || count is <= 0 or > int.MaxValue)
+            throw new ArgumentException($"CUDA permutations require equal positive Int32 counts. Got {count} and {output.ElementCount}.");
+
+        // Callers may flatten heads or batches into other dimensions of the tensor.
+        if (rows <= 0 || columns <= 0 || width <= 0 || (long)rows * columns > count / width || count % ((long)rows * columns * width) != 0)
+            throw new ArgumentException($"CUDA cannot permute {count} elements as complete batches of [{rows}, {columns}, {width}].");
+        return (int)count;
+    }
+
     /// <summary>Batched 2D transpose: [B, D1, D2] -> [B, D2, D1] via PTX kernel.</summary>
     public void Transpose2D(Tensor output, Tensor input, int d1, int d2)
     {
+        int count = ValidatePermutation(output, input, d1, d2, 1);
         using NvtxRange _nvtxProf = NvtxRange.Push("Transpose2D");
         using OpScope _op = EnterOp();
         EnsureKernels();
@@ -8552,12 +8568,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
-            // BF16 piggy-backs on the F16 kernel — both are pure 16-bit byte shuffles
-            // (no math, no precision concern), so the same kernel produces correct output.
-            if (input.DType == DType.F16 || input.DType == DType.BF16)
-                _kernels!.LaunchTranspose2DF16(pOut, pIn, d1, d2, (int)output.ElementCount, _stream.Handle);
+            if (input.DType.SizeInBytes == 2)
+                _kernels!.LaunchTranspose2DF16(pOut, pIn, d1, d2, count, _stream.Handle);
             else
-                _kernels!.LaunchTranspose2D(pOut, pIn, d1, d2, (int)output.ElementCount, _stream.Handle);
+                _kernels!.LaunchTranspose2D(pOut, pIn, d1, d2, count, _stream.Handle);
 
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
@@ -8572,6 +8586,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>4D permute(0,2,1,3): [B, S, H, D] -> [B, H, S, D] via PTX kernel.</summary>
     public void Permute0213(Tensor output, Tensor input, int s, int h, int d)
     {
+        int count = ValidatePermutation(output, input, s, h, d);
         using NvtxRange _nvtx = NvtxRange.Push("Permute0213");
         using OpScope _op = EnterOp();
         EnsureKernels();
@@ -8584,11 +8599,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
-            // BF16 piggy-backs on the F16 kernel (pure 16-bit byte shuffle, see Transpose2D).
-            if (input.DType == DType.F16 || input.DType == DType.BF16)
-                _kernels!.LaunchPermute0213F16(pOut, pIn, s, h, d, (int)output.ElementCount, _stream.Handle);
+            if (input.DType.SizeInBytes == 2)
+                _kernels!.LaunchPermute0213F16(pOut, pIn, s, h, d, count, _stream.Handle);
             else
-                _kernels!.LaunchPermute0213(pOut, pIn, s, h, d, (int)output.ElementCount, _stream.Handle);
+                _kernels!.LaunchPermute0213(pOut, pIn, s, h, d, count, _stream.Handle);
             AttentionEvidence.Payload(AttentionEvidenceKind.Permute, "cuda.Permute0213", output);
 
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
