@@ -32,7 +32,7 @@ public sealed unsafe class BreezeTts2Pipeline : IDisposable
         _tokenizer = tokenizer;
         _textEncoder = new T5Gemma2TextEncoder(cfg.TextEncoder);
         _model = new BreezeTts2Model(cfg);
-        _vocoder = new Qwen3TtsVocoder(new Qwen3TtsVocoderConfig());
+        _vocoder = new Qwen3TtsVocoder(new Qwen3TtsVocoderConfig(), streamingParity: false);
         _referenceEncoder = new Mimi(cfg.Codec);
     }
 

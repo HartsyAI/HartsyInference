@@ -67,6 +67,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     private CudnnConv? _cudnnConv;
     private bool _cudnnConvDead;   // any cuDNN conv failure → session fallback to the im2col path
+    private bool _cudnnAudioExactDead;
+    internal bool CudnnAudioExactDead => _cudnnAudioExactDead;
     // The F32 route's own failure state: an F32 failure must not switch off the F16/BF16 2-D route, the 3-D route or the audio routes, which share _cudnnConvDead.
     private bool _cudnnConvF32Dead;
     private readonly HashSet<string> _cudnnConvF32Unsupported = new();   // F32 shapes cuDNN has no plan for: they run im2col without searching again
@@ -7300,7 +7302,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // Asymmetric (causal) pads ride the graph API's separate PRE/POST padding attributes, so the
         // HeartCodec/EnCodec-style left-padded convs qualify too. Output stays F32. Falls back to the direct
         // kernel on grouped convs or any cuDNN failure (session-sticky).
-        if (!_cudnnConvDead && groups == 1
+        if (!_cudnnConvDead && (!EngineKnobs.AudioConvExact.Value || !_cudnnAudioExactDead) && groups == 1
             && AudioConvCudnnOn && TryCudnnConv1d(output, input, weight, bias, batch, cIn, cOut, tIn, tOut, kernel, stride, padLeft, padRight, dilation))
         {
             return;
@@ -7338,7 +7340,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
-    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): F32 output via TF32 tensor cores; weights/inputs cast F32, bias added after.</summary>
+    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): weights and inputs cast to F32, bias added after.</summary>
     /// <remarks>Asymmetric (causal) pads pass straight through as PRE/POST paddings. Returns false (session-sticky) on any
     /// cuDNN failure so the caller falls back to the direct kernel.</remarks>
     private unsafe bool TryCudnnConv1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
@@ -7357,7 +7359,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // 1D → 2D: N,C,H=1,W=tIn ; filter K,C,R=1,S=kernel ; strideW=stride, padW=padLeft/padRight, dilationW=dilation.
             _cudnnConv.Execute(inF32, wF32, pOut,
-                batch, cIn, 1, tIn, cOut, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation);
+                batch, cIn, 1, tIn, cOut, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation, exactFloat: EngineKnobs.AudioConvExact.Value);
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
@@ -7375,7 +7377,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         catch (Exception ex)
         {
-            _cudnnConvDead = true;
+            if (EngineKnobs.AudioConvExact.Value) _cudnnAudioExactDead = true;
+            else _cudnnConvDead = true;
             HartsyInference.Core.Logging.Logs.Warning(
                 $"[cuDNN conv] audio conv1d disabled for the session (falling back to direct kernel) on shape "
                 + $"[{batch},{cIn},{tIn}]⊛[{cOut},{cIn},{kernel}] stride={stride} pad=({padLeft},{padRight}) dil={dilation}: {ex.Message}");
@@ -7409,7 +7412,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // weight is exactly cuDNN's dgrad filter layout [K=fwd-out, C=fwd-in, R=1, S=kernel], and the causal
         // right-crop (padRight = K − stride) maps onto the asymmetric PRE/POST paddings of the forward-conv
         // geometry. Same session-sticky fallback contract as the forward path.
-        if (!_cudnnConvDead && groups == 1
+        if (!_cudnnConvDead && (!EngineKnobs.AudioConvExact.Value || !_cudnnAudioExactDead) && groups == 1
             && AudioConvCudnnOn && TryCudnnConvTranspose1d(output, input, weight, bias, batch, cIn, cOut, tIn, tOut, kernel, stride, padLeft, padRight, dilation))
         {
             return;
@@ -7447,7 +7450,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
-    /// <summary>cuDNN transposed 1D convolution via convolution-backward-data (mapped to 2D, H=1): F32 output via TF32 tensor cores; bias is added F32 after. Returns false on a geometry mismatch (without disabling the route) or on any cuDNN failure (session-sticky) so the caller falls back to the direct kernel.</summary>
+    /// <summary>cuDNN transposed 1D convolution via convolution-backward-data (mapped to 2D, H=1), with F32 bias added after. Returns false on a geometry mismatch (without disabling the route) or on any cuDNN failure (session-sticky) so the caller falls back to the direct kernel.</summary>
     private unsafe bool TryCudnnConvTranspose1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int batch, int cIn, int cOut, int tIn, int tOut, int kernel, int stride, int padLeft, int padRight, int dilation)
     {
@@ -7467,7 +7470,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // DY = input [N, C_in, 1, tIn], W = [C_in, C_out, 1, K], DX = output [N, C_out, 1, tOut].
             _cudnnConv.ExecuteBackwardData(inF32, wF32, pOut,
-                batch, cIn, cOut, 1, tIn, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation);
+                batch, cIn, cOut, 1, tIn, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation, exactFloat: EngineKnobs.AudioConvExact.Value);
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
@@ -7485,7 +7488,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         catch (Exception ex)
         {
-            _cudnnConvDead = true;
+            if (EngineKnobs.AudioConvExact.Value) _cudnnAudioExactDead = true;
+            else _cudnnConvDead = true;
             HartsyInference.Core.Logging.Logs.Warning(
                 $"[cuDNN conv] audio conv_transpose1d disabled for the session (falling back to direct kernel) on shape "
                 + $"[{batch},{cIn},{tIn}]⊛ᵀ[{cIn},{cOut},{kernel}] stride={stride} pad=({padLeft},{padRight}) dil={dilation}: {ex.Message}");

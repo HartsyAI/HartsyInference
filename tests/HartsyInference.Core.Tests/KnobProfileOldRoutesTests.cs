@@ -46,6 +46,8 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.w8a8", "numerics.wanF16", "numerics.wanSolverOrder", "numerics.xpartFastDecode",
         // Qwen4 routes that are off by default (opt-in): at their default the old routes run, so the profile need not (and may not) pin them.
         "numerics.qwen4DensePaged", "numerics.qwen4SplitPasses",
+        // The exact audio-convolution route is also off by default.
+        "numerics.audioConvExact",
     };
 
     [Fact]

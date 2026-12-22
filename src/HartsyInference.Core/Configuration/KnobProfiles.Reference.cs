@@ -29,6 +29,7 @@ public static partial class KnobProfiles
         .With(EngineKnobs.AnimaF16, false)
         // cuDNN 1D-as-2D audio convs compute F32 output via TF32 tensor cores, corr 0.9999 vs the direct kernel it replaces.
         .With(EngineKnobs.AudioConvCudnn, false)
+        .With(EngineKnobs.AudioConvExact, true)
         // AudioLmQuantPolicy maps "off" to AudioLmQuant.Off (no weight quant); unset applies Q4_K on a single device.
         .With(EngineKnobs.AudioLmQuant, "off")
         // The fused GEMV keeps activations F32 with F32 accumulate; the cuBLAS fallback casts them to BF16, so ON is the accurate arm.

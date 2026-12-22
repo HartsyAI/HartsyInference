@@ -1,3 +1,5 @@
+using HartsyInference.Audio.Layers;
+
 namespace HartsyInference.Audio.Models.Codecs.Mimi;
 
 /// <summary>All carried state for one streamed-decode utterance: the decoder transformer's growing K/V history plus the SEANet decoder's causal-conv/upsample-overlap tails.</summary>
@@ -5,7 +7,7 @@ namespace HartsyInference.Audio.Models.Codecs.Mimi;
 public sealed class MimiDecoderStreamState : IDisposable
 {
     internal MimiTransformerCache Transformer { get; } = new();
-    internal MimiSeanetDecoderStreamState Decoder { get; } = new();
+    internal StreamingConv1dState Decoder { get; } = new(6, 5);
     private int _disposed;
 
     public void Dispose()

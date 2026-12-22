@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Models.Whisper;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
@@ -67,8 +68,7 @@ internal sealed unsafe class MimiSeanetDecoder
     }
 
     /// <summary>Streaming counterpart to <see cref="Forward"/>: same computation restructured so each causal conv's left context is <paramref name="state"/>'s carried real-audio tail, and each upsample stage's overlap-add tail carries across calls; z <c>[B, latentDim, t]</c> -> pcm <c>[B, 1, t*960]</c> for THIS chunk only.</summary>
-    /// <remarks>Verified equivalent (to float rounding) to a single monolithic <see cref="Forward"/> call over the whole utterance by <c>MimiStreamParityTests</c>.</remarks>
-    public Tensor ForwardStreaming(IBackend backend, Tensor z, int batch, int t, MimiSeanetDecoderStreamState state)
+    public Tensor ForwardStreaming(IBackend backend, Tensor z, int batch, int t, StreamingConv1dState state)
     {
         int mult = 1 << Ratios.Length;
         int dim = mult * NFilters;
@@ -88,7 +88,7 @@ internal sealed unsafe class MimiSeanetDecoder
             // whole emitted chunk below — that matches what a single monolithic call produces exactly.
             backend.ConvTranspose1d(rawFull, x, _upW[s]!, null, stride: ratio, padLeft: 0, padRight: 0, dilation: 1, groups: 1);
             x.Dispose();
-            x = state.SplitTransposeOutput(s, rawFull, outCh, tUp, overlap, batch);
+            x = state.SplitTranspose(s, rawFull, tUp, overlap);
             AddBiasInPlace(x, _upB[s]!, batch, outCh, tUp);
             curT = tUp;
             x = ResnetBlockStreaming(backend, state, slot: 1 + s, x, _r1W[s]!, _r1B[s]!, _r2W[s]!, _r2B[s]!, outCh, curT, batch);
@@ -100,7 +100,7 @@ internal sealed unsafe class MimiSeanetDecoder
         return pcm;
     }
 
-    private static Tensor ResnetBlockStreaming(IBackend backend, MimiSeanetDecoderStreamState state, int slot,
+    private static Tensor ResnetBlockStreaming(IBackend backend, StreamingConv1dState state, int slot,
         Tensor x, Tensor c1w, Tensor c1b, Tensor c2w, Tensor c2b, int dim, int t, int batch)
     {
         int hidden = dim / 2;
@@ -121,10 +121,10 @@ internal sealed unsafe class MimiSeanetDecoder
     }
 
     /// <summary>Left-pads with <paramref name="state"/>'s carried real tail (zero on the first chunk of an utterance) instead of the non-streaming path's virtual zero-pad.</summary>
-    private static Tensor CausalConvStreaming(IBackend backend, MimiSeanetDecoderStreamState state, int slot,
+    private static Tensor CausalConvStreaming(IBackend backend, StreamingConv1dState state, int slot,
         Tensor x, Tensor wt, Tensor b, int batch, int inDim, int outDim, int t, int kernel)
     {
-        Tensor augmented = state.Augment(slot, x, inDim, t, kernel, batch);
+        Tensor augmented = state.Prepend(slot, x, kernel - 1);
         Tensor o = new(new TensorShape(batch, outDim, t), DType.F32);
         backend.Conv1d(o, augmented, wt, b, stride: 1, padLeft: 0, padRight: 0, dilation: 1, groups: 1);
         if (!ReferenceEquals(augmented, x)) augmented.Dispose();   // kernel=1 path returns x itself, caller owns x

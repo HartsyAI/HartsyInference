@@ -109,10 +109,8 @@ public sealed unsafe class Mimi
         return pcm;
     }
 
-    /// <summary>Streaming counterpart to <see cref="Decode"/>: decodes one chunk of <c>[B,K,t]</c> codes, carrying <paramref name="state"/> across successive calls so the result matches a single monolithic <see cref="Decode"/> call over the whole utterance.</summary>
-    /// <remarks>Reconstructs to float rounding what a whole-utterance <see cref="Decode"/> call would have
-    /// produced — verified by <c>MimiStreamParityTests</c>. Batch must be 1 (the streaming state carries no batch
-    /// dimension bookkeeping; Mimi decode in this engine is always single-sequence in practice).</remarks>
+    /// <summary>Decodes one chunk of <c>[B,K,t]</c> codes, carrying <paramref name="state"/> across successive calls.</summary>
+    /// <remarks>Batch must be 1. Streaming and whole-utterance output have not met the real-weight CUDA parity gate.</remarks>
     public Tensor DecodeStreaming(IBackend backend, Tensor codes, int batch, int tFrames, MimiDecoderStreamState state)
     {
         if (_upsampleW is null) throw new InvalidOperationException("Mimi weights not loaded.");
@@ -128,7 +126,7 @@ public sealed unsafe class Mimi
         emb.Dispose();
         // Same crop-and-discard tail problem as the 4 SEANet decoder upsample stages below — carried the same
         // way (slot 4 of the shared decoder state) rather than being silently dropped every chunk boundary.
-        Tensor up = state.Decoder.SplitTransposeOutput(4, upRawFull, latent, tUp, upOverlap, batch);
+        Tensor up = state.Decoder.SplitTranspose(4, upRawFull, tUp, upOverlap);
 
         Tensor cl = new(new TensorShape(batch, tUp, latent), DType.F32);
         backend.Transpose2D(cl, up, latent, tUp);

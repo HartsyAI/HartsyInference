@@ -156,7 +156,7 @@ internal sealed class CudnnConv : IDisposable
         Plan plan = _plans.GetOrAdd(key, _ =>
         {
             string family = $"f|{n},{c},{h}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";
-            BucketRequest? bucket = Is1d(h, r, outH, strideH, padH, dilationH)
+            BucketRequest? bucket = !exactFloat && Is1d(h, r, outH, strideH, padH, dilationH)
                 ? BucketFor(new Conv1dGeometry(false, n, c, k, s, strideW, padWPre, padWPost, dilationW, dataType), wIn, outW, family)
                 : null;
             return BuildPlan(backwardData: false, n, c, h, wIn, k, r, s, outH, outW, strideH, strideW, padH, padWPre, padWPost,
@@ -210,18 +210,18 @@ internal sealed class CudnnConv : IDisposable
     public unsafe void ExecuteBackwardData(ulong dy, ulong w, ulong dx,
         long n, long k, long c, long h, long wIn, long r, long s,
         long outH, long outW, long strideH, long strideW, long padH, long padWPre, long padWPost, int dataType,
-        long dilationH = 1, long dilationW = 1)
+        long dilationH = 1, long dilationW = 1, bool exactFloat = false)
     {
-        string key = $"d|{n},{c},{h},{wIn}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";
+        string key = $"d|{n},{c},{h},{wIn}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}{(exactFloat ? "|x" : "")}";
         Plan plan = _plans.GetOrAdd(key, _ =>
         {
             string family = $"d|{n},{c},{h}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";
             // The transposed conv's data input is DY (k channels, length wIn); its output DX has c channels.
-            BucketRequest? bucket = Is1d(h, r, outH, strideH, padH, dilationH)
+            BucketRequest? bucket = !exactFloat && Is1d(h, r, outH, strideH, padH, dilationH)
                 ? BucketFor(new Conv1dGeometry(true, n, k, c, s, strideW, padWPre, padWPost, dilationW, dataType), wIn, outW, family)
                 : null;
             return BuildPlan(backwardData: true, n, c, outH, outW, k, r, s, h, wIn, strideH, strideW, padH, padWPre, padWPost,
-                dataType, dilationH, dilationW, family, bucket);
+                dataType, dilationH, dilationW, family, bucket, exactFloat);
         });
         Run(plan, dx, w, dy);
     }

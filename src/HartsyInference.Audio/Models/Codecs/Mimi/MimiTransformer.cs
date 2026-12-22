@@ -148,9 +148,6 @@ internal sealed unsafe class MimiTransformer
     }
 
     /// <summary>x channels-last <c>[1,t,dim]</c> -> <c>[1,t,dim]</c>, attending against <paramref name="cache"/>'s carried prefix instead of only the frames in this call; batch must be 1.</summary>
-    /// <remarks>Equivalent (to float rounding) to <see cref="Forward"/> run once over the full concatenated
-    /// sequence — verified by <c>MimiStreamParityTests</c>: this is NOT an approximation, it's the same
-    /// computation restructured to avoid recomputing the whole prefix every call.</remarks>
     public Tensor ForwardStreaming(IBackend backend, Tensor x, int t, MimiTransformerCache cache)
     {
         if (x.Shape[0] != 1) throw new NotSupportedException("MimiTransformer.ForwardStreaming supports batch=1 only.");
