@@ -57,6 +57,13 @@ public sealed class Qwen3Model : IDisposable
         return _transformer.ForwardEmbeds(backend, embeds, t, posStart, cache);
     }
 
+    /// <summary>Runs the decoder across the supplied contiguous layer stages.</summary>
+    public Tensor ForwardEmbedsStaged(LlmPlacement placement, Tensor embeds, int t, int posStart, IKvCache cache)
+    {
+        ThrowIfDisposed();
+        return _transformer.ForwardEmbedsStaged(placement, embeds, t, posStart, cache);
+    }
+
     /// <summary>Batched decode step: <paramref name="embeds"/> is <c>[1, B, hidden]</c> (one token per sequence), <paramref name="positions"/>[b] is sequence b's absolute position and <paramref name="caches"/>[b] its own cache; the projections run as one GEMM over all B rows, so the weights stream from HBM once instead of once per sequence.</summary>
     /// <returns>Final-normed <c>[1, B, hidden]</c>.</returns>
     public Tensor ForwardBatchDecode(IBackend backend, Tensor embeds, ReadOnlySpan<int> positions, IKvCache[] caches)
@@ -82,6 +89,10 @@ public sealed class Qwen3Model : IDisposable
 
     /// <summary>All weight tensors for GPU preloading.</summary>
     public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits = true) => _transformer.EnumerateWeights(includeRedundantSplits);
+
+    /// <summary>Weights owned by one stage of a layer-split decoder.</summary>
+    public IEnumerable<Tensor> EnumerateStageWeights(int startLayer, int endLayer, bool isFirstStage, bool isLastStage)
+        => _transformer.EnumerateStageWeights(startLayer, endLayer, isFirstStage, isLastStage, includeRedundantSplits: true);
 
     private void ThrowIfDisposed()
     {

@@ -42,6 +42,12 @@ public sealed unsafe class MiniMaxMusic3GlobalLm : IDisposable
     private Tensor? _semanticEnd;     // borrowed row AudioEndTokenId of the mapped head
     private int _disposed;
 
+    /// <summary>Optional layer placement for the global decoder. Null uses the caller's single backend.</summary>
+    public LlmPlacement? Placement { get; set; }
+
+    /// <summary>Number of global decoder layers.</summary>
+    public int NumLayers => _backbone.NumLayers;
+
     /// <param name="halfPrecisionKv">Store the KV cache as F16. A five-minute song reaches ~7500 frames, which is ~2.3 GB per branch at F32 and ~4.5 GB across the guided pair — more headroom than the quantized variants have on a 12 GB card. CUDA-only; the CPU path keeps F32, which is also what the parity runs compare.</param>
     public MiniMaxMusic3GlobalLm(bool halfPrecisionKv = false)
     {
@@ -146,7 +152,9 @@ public sealed unsafe class MiniMaxMusic3GlobalLm : IDisposable
         ArgumentNullException.ThrowIfNull(cache);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         int steps = (int)embeds.Shape[1];
-        using Tensor hidden = _backbone.ForwardEmbeds(backend, embeds, steps, cache.CurrentLength, cache);
+        using Tensor hidden = Placement is null
+            ? _backbone.ForwardEmbeds(backend, embeds, steps, cache.CurrentLength, cache)
+            : _backbone.ForwardEmbedsStaged(Placement, embeds, steps, cache.CurrentLength, cache);
         Tensor last = new Tensor(new TensorShape(1, HiddenSize), DType.F32);
         hidden.AsReadOnlySpan<float>()
             .Slice((steps - 1) * HiddenSize, HiddenSize)
@@ -212,6 +220,17 @@ public sealed unsafe class MiniMaxMusic3GlobalLm : IDisposable
         {
             yield return tensor;
         }
+        if (_semanticCodes is not null) { yield return _semanticCodes; }
+        if (_semanticEnd is not null) { yield return _semanticEnd; }
+    }
+
+    /// <summary>Decoder weights for one stage, excluding the separate semantic head.</summary>
+    public IEnumerable<Tensor> EnumerateStageWeights(LlmStage stage)
+        => _backbone.EnumerateStageWeights(stage.StartLayer, stage.EndLayer, stage.StartLayer == 0, stage.EndLayer == NumLayers);
+
+    /// <summary>Semantic head weights used on the primary backend independently of decoder placement.</summary>
+    public IEnumerable<Tensor> EnumerateHeadWeights()
+    {
         if (_semanticCodes is not null) { yield return _semanticCodes; }
         if (_semanticEnd is not null) { yield return _semanticEnd; }
     }
