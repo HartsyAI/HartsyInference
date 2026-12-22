@@ -2,7 +2,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Backends;
 
-/// <summary>Requires full mantissas for dense F32 linear and Conv2D projections in a synchronous component.</summary>
+/// <summary>Requires full mantissas for dense F32 linear, pointwise Conv1d and Conv2D projections in a synchronous component.</summary>
 /// <remarks>Use with <c>using</c> in stack order. The policy follows the issuing thread and backend. Attention,
 /// packed weights and mixed-precision operands retain their usual routes. No shared backend or tensor flags change.</remarks>
 public readonly ref struct F32ProjectionScope

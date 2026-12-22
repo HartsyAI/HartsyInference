@@ -20,13 +20,14 @@ public sealed class CohereAsrTranscriptTests(ITestOutputHelper output)
     [CudaRealWeightsFact("HARTSY_COHERE_ASR_DIR")]
     public void Full_TestClips_OnCuda() => Run("HARTSY_COHERE_ASR_DIR");
 
-    [CudaRealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR", "HARTSY_COHERE_ASR_DIR")]
+    [CudaRealWeightsFact("HARTSY_COHERE_ASR_NANO_DIR")]
     public void Nano_TestClips_OnCuda() => Run("HARTSY_COHERE_ASR_NANO_DIR");
 
     private void Run(string modelVariable)
     {
         string folder = Environment.GetEnvironmentVariable(modelVariable)!;
-        string samplesPath = Path.Combine(Environment.GetEnvironmentVariable("HARTSY_COHERE_ASR_DIR")!, "tests", "samples.json");
+        // Both releases use the same recordings but publish different transcripts.
+        string samplesPath = Path.Combine(folder, "tests", "samples.json");
         using JsonDocument samples = JsonDocument.Parse(File.ReadAllBytes(samplesPath));
         using CohereAsrModel model = CohereAsrModel.Load(folder);
         // HARTSY_COHERE_ASR_TF32=1 measures the engine-wide TF32 GEMMs instead of the exact float32 ones the model runs by default.

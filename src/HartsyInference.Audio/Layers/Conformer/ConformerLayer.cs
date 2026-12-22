@@ -297,6 +297,8 @@ public sealed class ConformerLayer
     {
         int tokens = (int)input.Shape[0];
         int dim = _config.Dim;
+        // Honor an exact encoder request on the two pointwise projections. The grouped depthwise filter is unchanged.
+        using F32ProjectionScope projections = new(backend, _exactProjections && backend.HighPrecisionGemm);
         int pad = _config.ConvKernel / 2;
         Norm(backend, scratch.Normed, input, _weights.ConvNormWeight, _weights.ConvNormBias);
         backend.Transpose2D(scratch.ConvChannels, scratch.Normed, tokens, dim);

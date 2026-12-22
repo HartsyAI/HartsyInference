@@ -7307,7 +7307,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // implicit-GEMM/Winograd engines run it — faster than the direct kernel on the wide vocoder convs.
         // Asymmetric (causal) pads ride the graph API's separate PRE/POST padding attributes, so the
         // HeartCodec/EnCodec-style left-padded convs qualify too. Output stays F32. Falls back to the direct
-        // kernel on grouped convs or any cuDNN failure (session-sticky).
+        // kernel on grouped convs or when no suitable plan is available.
         if (!_cudnnConvDead && groups == 1
             && AudioConvCudnnOn && TryCudnnConv1d(output, input, weight, bias, batch, cIn, cOut, tIn, tOut, kernel, stride, padLeft, padRight, dilation))
         {
@@ -7346,12 +7346,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
-    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): F32 output via TF32 tensor cores; weights/inputs cast F32, bias added after.</summary>
-    /// <remarks>Asymmetric (causal) pads pass straight through as PRE/POST paddings. Returns false (session-sticky) on any
-    /// cuDNN failure so the caller falls back to the direct kernel.</remarks>
+    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): F32 output, with full products for scoped pointwise projections.</summary>
+    /// <remarks>Asymmetric (causal) pads pass straight through as PRE/POST paddings. Returns false on a
+    /// cuDNN failure. An unavailable exact plan falls back to the direct kernel for this call only.</remarks>
     private unsafe bool TryCudnnConv1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int batch, int cIn, int cOut, int tIn, int tOut, int kernel, int stride, int padLeft, int padRight, int dilation)
     {
+        bool exact = kernel == 1 && F32ProjectionScope.RequiresF32(this, input.DType, weight.DType);
+        if (exact && StreamIsCapturing() && (_cudnnConv is null || padLeft != padRight || dilation != 1
+            || !_cudnnConv.HasForwardPlan(batch, cIn, 1, tIn, cOut, 1, kernel, 1, stride, 0, padLeft, CudnnApi.CUDNN_DATA_FLOAT, true)))
+            return false;
+
         ulong pIn = 0, pW = 0, pB = 0, pOut = 0, inCast = 0, wCast = 0, bCast = 0;
         bool cachedOutput = false;
         try
@@ -7365,7 +7370,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // 1D → 2D: N,C,H=1,W=tIn ; filter K,C,R=1,S=kernel ; strideW=stride, padW=padLeft/padRight, dilationW=dilation.
             _cudnnConv.Execute(inF32, wF32, pOut,
-                batch, cIn, 1, tIn, cOut, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation);
+                batch, cIn, 1, tIn, cOut, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation,
+                exactFloat: exact);
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
@@ -7380,6 +7386,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 HartsyInference.Core.Logging.Logs.Info($"[cuDNN conv] audio conv1d engine engaged (cuDNN {CudnnApi.cudnnGetVersion()})");
             }
             return true;
+        }
+        catch (Exception ex) when (exact && (ex is InvalidOperationException or CudnnStatusException or OutOfVramException or CudaException))
+        {
+            // A failed exact plan can use the direct F32 kernel without disabling unrelated cuDNN calls.
+            return false;
         }
         catch (Exception ex)
         {
