@@ -16,3 +16,6 @@ src/HartsyInference.Cuda/Ptx/*.ptx linguist-generated=true
 
 # The container build scripts run under bash on Linux and Git Bash; CRLF breaks them.
 tools/nvcc-container/*.sh text eol=lf
+
+# The Vulkan shader build runs under Linux and Git Bash.
+src/HartsyInference.Vulkan/Shaders/build.sh text eol=lf
