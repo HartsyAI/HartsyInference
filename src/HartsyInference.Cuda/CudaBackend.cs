@@ -7340,7 +7340,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
-    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): F32 output via TF32 tensor cores; weights/inputs cast F32, bias added after.</summary>
+    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): weights and inputs cast to F32, bias added after.</summary>
     /// <remarks>Asymmetric (causal) pads pass straight through as PRE/POST paddings. Returns false (session-sticky) on any
     /// cuDNN failure so the caller falls back to the direct kernel.</remarks>
     private unsafe bool TryCudnnConv1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
@@ -7450,7 +7450,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
-    /// <summary>cuDNN transposed 1D convolution via convolution-backward-data (mapped to 2D, H=1): F32 output via TF32 tensor cores; bias is added F32 after. Returns false on a geometry mismatch (without disabling the route) or on any cuDNN failure (session-sticky) so the caller falls back to the direct kernel.</summary>
+    /// <summary>cuDNN transposed 1D convolution via convolution-backward-data (mapped to 2D, H=1), with F32 bias added after. Returns false on a geometry mismatch (without disabling the route) or on any cuDNN failure (session-sticky) so the caller falls back to the direct kernel.</summary>
     private unsafe bool TryCudnnConvTranspose1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int batch, int cIn, int cOut, int tIn, int tOut, int kernel, int stride, int padLeft, int padRight, int dilation)
     {

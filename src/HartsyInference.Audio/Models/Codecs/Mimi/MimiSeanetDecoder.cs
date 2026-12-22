@@ -68,7 +68,6 @@ internal sealed unsafe class MimiSeanetDecoder
     }
 
     /// <summary>Streaming counterpart to <see cref="Forward"/>: same computation restructured so each causal conv's left context is <paramref name="state"/>'s carried real-audio tail, and each upsample stage's overlap-add tail carries across calls; z <c>[B, latentDim, t]</c> -> pcm <c>[B, 1, t*960]</c> for THIS chunk only.</summary>
-    /// <remarks>Verified equivalent (to float rounding) to a single monolithic <see cref="Forward"/> call over the whole utterance by <c>MimiStreamParityTests</c>.</remarks>
     public Tensor ForwardStreaming(IBackend backend, Tensor z, int batch, int t, StreamingConv1dState state)
     {
         int mult = 1 << Ratios.Length;
