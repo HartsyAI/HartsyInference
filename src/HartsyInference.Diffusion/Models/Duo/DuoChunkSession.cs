@@ -381,8 +381,8 @@ internal sealed class DuoChunkSession
     private static Forwarded ForwardTensors(MiniMaxH3Transformer transformer, IBackend backend, DuoLayout layout,
         IReadOnlyList<DuoGroup> refiner, Tensor text, Tensor video, Tensor? audio, float[] times, DuoStreamCache? cache, bool commit)
     {
-        // Prefill and clean commits feed the same persistent cache as the denoising steps.
-        using F32ProjectionScope projections = new(backend);
+        // Prefill, denoising and clean commits must agree. Mixed checkpoints keep their original projection policy.
+        using F32ProjectionScope projections = new(backend, transformer.HasOnlyDenseF32Projections);
         (Tensor v, Tensor? a) = cache is null
             ? transformer.ForwardDuo(backend, layout, DuoAttentionMode.Causal, refiner, text, video, audio, times)
             : transformer.ForwardDuoCached(backend, layout, DuoAttentionMode.Causal, refiner, text, video, audio, times, cache, commit);
