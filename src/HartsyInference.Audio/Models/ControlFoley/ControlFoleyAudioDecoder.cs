@@ -102,7 +102,7 @@ public sealed class ControlFoleyAudioDecoder : IDisposable
 
     private Dictionary<string, Tensor> Open(string path)
     {
-        if (path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        if (AnyFormatCheckpointLoader.IsSafeTensors(path))
         {
             SafeTensorsLoader loader = new();
             _sources.Add(loader);
