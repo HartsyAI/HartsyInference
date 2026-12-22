@@ -58,27 +58,7 @@ internal static class ProjectionOps
     }
 
     /// <summary>Concatenates weight (<c>[N,K]</c>) or bias (<c>[N]</c>) tensors along dim 0 (output rows) via a plain byte-level copy — correct for any dtype, including block-quantized formats, since a GGUF/our quant block never spans two output rows. Load-time only, used to fuse separate Q/K/V or gate/up projections into a single larger GEMV dispatch. All parts must share dtype and (for 2D) K.</summary>
-    public static unsafe Tensor ConcatRows(params Tensor[] parts)
-    {
-        DType dt = parts[0].DType;
-        long elementsPerRow = parts[0].ElementCount / parts[0].Shape[0];
-        long totalRows = 0;
-        foreach (Tensor p in parts) totalRows += p.Shape[0];
-        TensorShape outShape = parts[0].Shape.Rank == 1 ? new TensorShape(totalRows)
-            : new TensorShape(totalRows, parts[0].Shape[1]);
-        Tensor result = new(outShape, dt);
-        long rowBytes = dt.ComputeByteCount(elementsPerRow);
-        byte* dst = (byte*)result.DataPointer;
-        long offset = 0;
-        foreach (Tensor p in parts)
-        {
-            byte* src = (byte*)p.DataPointer;
-            long bytes = p.Shape[0] * rowBytes;
-            Buffer.MemoryCopy(src, dst + offset, bytes, bytes);
-            offset += bytes;
-        }
-        return result;
-    }
+    public static Tensor ConcatRows(params Tensor[] parts) => TensorRowPacking.Concatenate(parts);
 
     /// <summary>Uploads <paramref name="source"/> once via a cheap, backend-agnostic <c>Scale(_, _, 1f)</c> identity op and returns the resident
     /// replacement, which gets the ordinary activation-cache binding every op output gets: no new backend API, no change to any shared op.

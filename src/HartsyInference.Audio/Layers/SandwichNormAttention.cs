@@ -31,8 +31,8 @@ internal sealed class SandwichNormAttention
 
     /// <summary>The norm scales (<c>[W]</c>), Q/K/V (<c>[H·D, W]</c>, out by in), O (<c>[W, H·D]</c>) and the per-head sink logits
     /// (<c>[H]</c> F32, or null for none).</summary>
-    internal readonly record struct Weights(Tensor PreNorm, Tensor PostNorm, Tensor Query, Tensor Key, Tensor Value, Tensor Output,
-        Tensor? Sinks);
+    internal readonly record struct Weights(Tensor PreNorm, Tensor PostNorm, Tensor? Query, Tensor? Key, Tensor? Value, Tensor Output,
+        Tensor? Sinks, Tensor? PackedQkv = null);
 
     /// <summary>The weights the backend reads.</summary>
     public IEnumerable<Tensor> Tensors
@@ -41,9 +41,13 @@ internal sealed class SandwichNormAttention
         {
             yield return _w.PreNorm;
             yield return _w.PostNorm;
-            yield return _w.Query;
-            yield return _w.Key;
-            yield return _w.Value;
+            if (_w.PackedQkv is not null) yield return _w.PackedQkv;
+            else
+            {
+                yield return _w.Query!;
+                yield return _w.Key!;
+                yield return _w.Value!;
+            }
             yield return _w.Output;
             if (_w.Sinks is not null) yield return _w.Sinks;
         }
@@ -55,8 +59,32 @@ internal sealed class SandwichNormAttention
         DistanceWeightedValues? weighting = null)
     {
         using Tensor normed = Norm(backend, x);
-        using (Tensor key = Project(backend, normed, _w.Key, cos, sin))
-        using (Tensor value = Project(backend, normed, _w.Value, null, null))
+        if (_w.PackedQkv is not null)
+        {
+            int width = _heads * _headDim;
+            using Tensor packed = new(new TensorShape(1, 3 * width), DType.F32);
+            backend.Linear(packed, normed, _w.PackedQkv, null);
+            Tensor query = new(new TensorShape(1, _heads, 1, _headDim), DType.F32);
+            using Tensor key = new(query.Shape, DType.F32);
+            using Tensor value = new(query.Shape, DType.F32);
+            try
+            {
+                backend.SliceLastDim(query, packed, 0);
+                backend.SliceLastDim(key, packed, width);
+                backend.SliceLastDim(value, packed, 2 * width);
+                backend.Rotary(RotaryCall.HeadMajor(query, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
+                backend.Rotary(RotaryCall.HeadMajor(key, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
+                cache.AppendKv(backend, layer, key, value);
+            }
+            catch
+            {
+                query.Dispose();
+                throw;
+            }
+            return Attend(backend, x, normed, cache, layer, cos, sin, weighting, query);
+        }
+        using (Tensor key = Project(backend, normed, _w.Key!, cos, sin))
+        using (Tensor value = Project(backend, normed, _w.Value!, null, null))
             cache.AppendKv(backend, layer, key, value);
         return Attend(backend, x, normed, cache, layer, cos, sin, weighting);
     }
@@ -72,8 +100,8 @@ internal sealed class SandwichNormAttention
     /// <paramref name="layer"/> of <paramref name="cache"/>.</summary>
     public void AppendSource(IBackend backend, Tensor source, RingKvCache cache, int layer, Tensor cos, Tensor sin)
     {
-        using Tensor key = Project(backend, source, _w.Key, cos, sin);
-        using Tensor value = Project(backend, source, _w.Value, null, null);
+        using Tensor key = Project(backend, source, _w.Key!, cos, sin);
+        using Tensor value = Project(backend, source, _w.Value!, null, null);
         cache.AppendKv(backend, layer, key, value);
     }
 
@@ -85,9 +113,9 @@ internal sealed class SandwichNormAttention
     }
 
     private Tensor Attend(IBackend backend, Tensor x, Tensor normed, RingKvCache cache, int layer, Tensor cos, Tensor sin,
-        DistanceWeightedValues? weighting)
+        DistanceWeightedValues? weighting, Tensor? projectedQuery = null)
     {
-        Tensor query = Project(backend, normed, _w.Query, cos, sin);
+        Tensor query = projectedQuery ?? Project(backend, normed, _w.Query!, cos, sin);
         using Tensor attended = cache.Attend(backend, _attention, layer, query, _w.Sinks, weighting);
         using Tensor projected = new(x.Shape, DType.F32);
         backend.Linear(projected, attended, _w.Output, null);

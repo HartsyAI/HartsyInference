@@ -54,7 +54,7 @@ public sealed class MagentaDepthformer : IDisposable
             _temporalFeedForward = Build(config.Temporal.Layers, i => reader.FeedForward(
                 Ckpt.TemporalLayer(i) + "ffn/", config.Temporal, eps));
             _depthAttention = Build(config.Depth.Layers, i => reader.Attention(
-                Ckpt.DepthLayer(i) + "self_attention/", config.Depth, eps, sinks: false));
+                Ckpt.DepthLayer(i) + "self_attention/", config.Depth, eps, sinks: false, packQkv: true));
             _depthFeedForward = Build(config.Depth.Layers, i => reader.FeedForward(
                 Ckpt.DepthLayer(i) + "ffn/", config.Depth, eps));
         }

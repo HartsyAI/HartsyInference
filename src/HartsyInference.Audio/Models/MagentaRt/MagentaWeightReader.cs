@@ -49,11 +49,24 @@ internal sealed class MagentaWeightReader
     }
 
     /// <summary>The attention sublayer under <paramref name="prefix"/>, with its sink logits when <paramref name="sinks"/>.</summary>
-    public SandwichNormAttention Attention(string prefix, MagentaStackSpec spec, float eps, bool sinks) =>
-        new(new SandwichNormAttention.Weights(Float(prefix + "pre_norm/scale"), Float(prefix + "post_norm/scale"),
-            Kernel(prefix + "attention/query_projection/kernel"), Kernel(prefix + "attention/key_projection/kernel"),
-            Kernel(prefix + "attention/value_projection/kernel"), OutputKernel(prefix + "output_projection/kernel"),
-            sinks ? Float(prefix + "attention/sink_scalars") : null), spec.Heads, spec.HeadDim, eps);
+    public SandwichNormAttention Attention(string prefix, MagentaStackSpec spec, float eps, bool sinks, bool packQkv = false)
+    {
+        Tensor pre = Float(prefix + "pre_norm/scale"), post = Float(prefix + "post_norm/scale");
+        Tensor query = Kernel(prefix + "attention/query_projection/kernel");
+        Tensor key = Kernel(prefix + "attention/key_projection/kernel");
+        Tensor value = Kernel(prefix + "attention/value_projection/kernel");
+        Tensor? packed = null;
+        bool canPack = packQkv && query.DType == key.DType && key.DType == value.DType;
+        if (canPack)
+        {
+            packed = Own(TensorRowPacking.Concatenate(query, key, value));
+            _owned.Remove(query); _owned.Remove(key); _owned.Remove(value);
+            query.Dispose(); key.Dispose(); value.Dispose();
+        }
+        return new SandwichNormAttention(new SandwichNormAttention.Weights(pre, post, canPack ? null : query,
+            canPack ? null : key, canPack ? null : value, OutputKernel(prefix + "output_projection/kernel"),
+            sinks ? Float(prefix + "attention/sink_scalars") : null, packed), spec.Heads, spec.HeadDim, eps);
+    }
 
     /// <summary>The feed-forward sublayer under <paramref name="prefix"/>.</summary>
     public SandwichNormFeedForward FeedForward(string prefix, MagentaStackSpec spec, float eps) =>
