@@ -21,33 +21,51 @@ internal static class FishAudioS2Model
     private const string CodecFile = "codec.pth";
     private static readonly string[] WeightPrefixes = ["text_model.", "audio_decoder."];
 
+    private static string ResolveRepo(string variant) =>
+        (variant ?? string.Empty).Contains('/', StringComparison.Ordinal) ? variant! : Repo;
+
+    internal static bool UsesEmbeddedTokenizer(string repo) =>
+        repo == Repo && EmbeddedTokenizerResources.HasQwen3TokenizerJson;
+
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
     {
-        ResolveRepo = variant => (variant ?? string.Empty).Contains('/', StringComparison.Ordinal) ? variant! : Repo,
-        ResolveFiles = async (_, cancel) =>
+        ResolveRepo = ResolveRepo,
+        ResolveFiles = async (variant, cancel) =>
         {
+            string repo = ResolveRepo(variant);
             // Companions first, the weights last: the weights are the artifact that marks the model installed.
-            List<AudioModelFile> files = [new(TokenizerFile), new(CodecFile)];
-            files.AddRange(await AudioCheckpoints.ResolveCheckpointFilesAsync(Repo, "tts", cancel, WeightPrefixes).ConfigureAwait(false));
+            List<AudioModelFile> files = [];
+            if (!UsesEmbeddedTokenizer(repo)) files.Add(new(TokenizerFile));
+            files.Add(new(CodecFile));
+            files.AddRange(await AudioCheckpoints.ResolveCheckpointFilesAsync(repo, "tts", cancel, WeightPrefixes).ConfigureAwait(false));
             return files;
         },
-        LoadAsync = async (_, _, cancel) =>
+        LoadAsync = async (_, variant, cancel) =>
         {
-            string tokenizerPath = await AudioModelCache.GetAsync(Repo, TokenizerFile, category: "tts", ct: cancel).ConfigureAwait(false);
-            string codecPath = await AudioModelCache.GetAsync(Repo, CodecFile, category: "tts", ct: cancel).ConfigureAwait(false);
+            string repo = ResolveRepo(variant);
+            GgufTokenizer tokenizer;
+            if (UsesEmbeddedTokenizer(repo))
+            {
+                tokenizer = HfTokenizerJson.LoadFishAudioS2();
+            }
+            else
+            {
+                string path = await AudioModelCache.GetAsync(repo, TokenizerFile, category: "tts", ct: cancel).ConfigureAwait(false);
+                using FileStream json = File.OpenRead(path);
+                tokenizer = HfTokenizerJson.LoadByteLevelBpe(json);
+            }
+            string codecPath = await AudioModelCache.GetAsync(repo, CodecFile, category: "tts", ct: cancel).ConfigureAwait(false);
             (IReadOnlyDictionary<string, Tensor> model, IDisposable[] modelLoaders) =
-                await AudioCheckpoints.LoadAsync(Repo, "tts", cancel, WeightPrefixes).ConfigureAwait(false);
+                await AudioCheckpoints.LoadAsync(repo, "tts", cancel, WeightPrefixes).ConfigureAwait(false);
 
             AnyFormatCheckpointLoader codecLoader = new();
             codecLoader.Load(codecPath);
             Dictionary<string, Tensor> codec = codecLoader.GetAllTensors();
 
-            using FileStream json = File.OpenRead(tokenizerPath);
-            GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(json);
             FishAudioS2Pipeline pipeline = new(FishAudioS2Config.S2Pro, ModifiedDacConfig.S2,
                 text => tokenizer.Encode(text, addSpecial: true));
             pipeline.LoadWeights(model, codec);
-            Logs.Info("[Audio][FishAudioS2] Loaded fishaudio/s2-pro (Dual-AR 4B + ModifiedDAC, 44.1 kHz).");
+            Logs.Info($"[Audio][FishAudioS2] Loaded {repo} (Dual-AR 4B + ModifiedDAC, 44.1 kHz).");
 
             IDisposable?[] keep = [pipeline, codecLoader, .. modelLoaders];
             return new TtsRunner(pipeline.SampleRate, (backend, job) => Synthesize(pipeline, backend, job), keep);

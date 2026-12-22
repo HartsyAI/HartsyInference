@@ -1,4 +1,6 @@
 using System.Net;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.Denoise;
 using HartsyInference.Engine.Audio.Wake;
@@ -85,6 +87,140 @@ public sealed class DownloadPermissionTests : IDisposable
             File.Delete(checkpoint);
             Directory.Delete(encoder);
             Directory.Delete(folder);
+        }
+    }
+
+    [Fact]
+    public void BarkPrefersAPackagedVocabularyWhenPresent()
+    {
+        string repo = $"hartsy-tests/bark-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "tts");
+        string path = Path.Combine(folder, "vocab.txt");
+        try
+        {
+            using IDisposable local = DownloadPermission.LocalOnly();
+            Assert.Equal("google-bert/bert-base-multilingual-cased", BarkTtsModel.VocabularyRepo(repo));
+            File.WriteAllText(path, "[PAD]\n[UNK]\n");
+            Assert.Equal(repo, BarkTtsModel.VocabularyRepo(repo));
+        }
+        finally
+        {
+            File.Delete(path);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Theory]
+    [InlineData("model.safetensors")]
+    [InlineData("pytorch_model.bin")]
+    public async Task TtsPrefetchAndLoadingAgreeOnInstalledBarkWeights(string name)
+    {
+        string repo = $"hartsy-tests/bark-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "tts");
+        string path = Path.Combine(folder, name);
+        try
+        {
+            using Tensor marker = new(new TensorShape(1), DType.F32);
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { ["semantic.marker"] = marker });
+            using IDisposable local = DownloadPermission.LocalOnly();
+            AudioModelFile file = Assert.Single(await AudioCheckpoints.ResolveCheckpointFilesAsync(repo, "tts", default));
+            Assert.Equal(new AudioModelFile(name), file);
+            (IReadOnlyDictionary<string, Tensor> dict, IDisposable[] loaders) = await AudioCheckpoints.LoadAsync(repo, "tts", default);
+            try
+            {
+                Assert.Contains("semantic.marker", dict.Keys);
+            }
+            finally
+            {
+                foreach (IDisposable loader in loaders)
+                {
+                    loader.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MusicGenUsesTheInstalledCombinedFileOffline(bool hasSafeTensors)
+    {
+        string repo = $"hartsy-tests/musicgen-medium-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "music");
+        string bin = Path.Combine(folder, "pytorch_model.bin");
+        string safe = Path.Combine(folder, "model.safetensors");
+        try
+        {
+            await File.WriteAllBytesAsync(bin, [1]);
+            if (hasSafeTensors)
+            {
+                await File.WriteAllBytesAsync(safe, [2]);
+            }
+            using IDisposable local = DownloadPermission.LocalOnly();
+            Assert.Equal(hasSafeTensors ? safe : bin, await MusicCatalog.ResolveMusicGenCombinedAsync(repo, default));
+            Assert.Equal(0, _network.Requests);
+        }
+        finally
+        {
+            File.Delete(bin);
+            File.Delete(safe);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Music3PrefetchAndLoadingUseTheSameOfflineComponents(bool indexed)
+    {
+        string repo = $"hartsy-tests/music3-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "music");
+        try
+        {
+            using Tensor marker = new(new TensorShape(1), DType.F32);
+            foreach (string component in new[] { "condition_encoder", "rvq_depth_decoder", "vocoder", "transformer", "language_model" })
+            {
+                string directory = Directory.CreateDirectory(Path.Combine(folder, component)).FullName;
+                string name = component == "language_model" ? "model.safetensors" : "diffusion_pytorch_model.safetensors";
+                if (indexed && component == "language_model")
+                {
+                    await File.WriteAllTextAsync(Path.Combine(directory, name + ".index.json"),
+                        """{"weight_map":{"marker":"weights.safetensors"}}""");
+                    name = "weights.safetensors";
+                }
+                SafeTensorsWriter.Save(Path.Combine(directory, name), new Dictionary<string, Tensor> { ["marker"] = marker });
+            }
+            using IDisposable offline = DownloadPermission.LocalOnly();
+            using InferenceEngine engine = new("cpu");
+            ModelSpec spec = new() { Requested = $"minimaxmusic3:{repo}:q4", Modality = Modality.Music };
+            await Assert.ThrowsAsync<DownloadRefusedException>(() => engine.ModelPrefetch.PrefetchAsync(spec));
+            string tokenizer = Directory.CreateDirectory(Path.Combine(folder, "tokenizer")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(tokenizer, "tokenizer.json"), "{}");
+            ModelPrefetchResult result = await engine.ModelPrefetch.PrefetchAsync(spec);
+            Assert.True(result.Supported);
+            Assert.Equal(indexed ? 7 : 6, result.Files.Count);
+            Assert.Equal(Path.Combine(folder, "transformer", "diffusion_pytorch_model.safetensors"), Path.GetFullPath(result.PrimaryPath!));
+            (IReadOnlyDictionary<string, Tensor> tensors, IDisposable[] loaders) =
+                await AudioCheckpoints.LoadSubfolderAsync(repo, "language_model", "music", default);
+            try
+            {
+                Assert.Contains("marker", tensors.Keys);
+            }
+            finally
+            {
+                foreach (IDisposable loader in loaders) loader.Dispose();
+            }
+            ModelSpec local = spec with { LocalPath = result.PrimaryPath };
+            Assert.False((await engine.ModelPrefetch.PrefetchAsync(local)).Supported);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
         }
     }
 

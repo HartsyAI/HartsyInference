@@ -32,6 +32,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 #include "div_rn.glsl"
+#include "quant_scale.glsl"
 
 uint toE4M3(float f) {
     uint sign = (floatBitsToUint(f) >> 24) & 0x80u;
@@ -53,17 +54,30 @@ uint toE4M3(float f) {
     return sign | uint(qs);
 }
 
+shared uint gScaleBits;
 shared float gRs;
 
+uint quantOne(float x) {
+    if (gScaleBits >= 0x00800000u) return toE4M3(x * gRs);
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 24) & 0x80u;
+    uint mag = bits & 0x7fffffffu;
+    // Static scales can pair a tiny denominator with an arbitrarily large value.
+    if (mag >= 0x04e00000u) return sign | (mag > 0x7f800000u ? 0x7fu : 0x7eu);  // 448 * 2^-126
+    return sign | toE4M3(divRn(float(tinyUnits(mag)), float(gScaleBits)));
+}
+
 void main() {
-    // The exact reciprocal is computed once per workgroup, not per word.
-    if (gl_LocalInvocationIndex == 0u) gRs = divRn(1.0, pc.staticScale != 0.0 ? pc.staticScale : scale[pc.scaleIndex]);
+    if (gl_LocalInvocationIndex == 0u) {
+        uint bits = floatBitsToUint(pc.staticScale);
+        gScaleBits = (bits & 0x7fffffffu) == 0u ? floatBitsToUint(scale[pc.scaleIndex]) : bits;
+        gRs = gScaleBits >= 0x00800000u ? divRn(1.0, uintBitsToFloat(gScaleBits)) : 0.0;
+    }
     barrier();
     uint w = gl_GlobalInvocationID.x;
     if (w >= pc.paddedWords) return;
     if (w >= pc.words) { q[w] = 0u; return; }
-    float rs = gRs;
     uint e = w * 4u;
-    q[w] = toE4M3(float(x[e]) * rs) | (toE4M3(float(x[e + 1u]) * rs) << 8)
-         | (toE4M3(float(x[e + 2u]) * rs) << 16) | (toE4M3(float(x[e + 3u]) * rs) << 24);
+    q[w] = quantOne(float(x[e])) | (quantOne(float(x[e + 1u])) << 8)
+         | (quantOne(float(x[e + 2u])) << 16) | (quantOne(float(x[e + 3u])) << 24);
 }

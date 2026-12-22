@@ -209,13 +209,15 @@ public static unsafe partial class CpuExpertKernels
                     float a = MathF.Abs(v[k]);
                     if (a > absMax) absMax = a;
                 }
-                float scale = absMax / 127f;
+                float scale = absMax == 0f ? 0f : MathF.Max(float.Epsilon, absMax / 127f);
                 float inv = scale > 0f ? 1f / scale : 0f;
                 sbyte* c = codes + r * dim + b * QuantBlock;
                 int sum = 0;
                 for (int k = 0; k < QuantBlock; k++)
                 {
-                    int q = Math.Clamp((int)MathF.Round(v[k] * inv), -127, 127);
+                    // Tiny positive scales can overflow the reciprocal even when the quotient is finite.
+                    float scaled = float.IsPositiveInfinity(inv) ? v[k] / scale : v[k] * inv;
+                    int q = Math.Clamp((int)MathF.Round(scaled), -127, 127);
                     c[k] = (sbyte)q;
                     sum += q;
                 }

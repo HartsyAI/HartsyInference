@@ -17,6 +17,7 @@ KERNELS=(
 # CUDA 13.0.88 nvcc output: the ptxas register and spill check needs the toolchain the PTX came from.
 NVCC_BUILT=("int8_attn_v2")
 # --arch sm_89 adds int8_attn_v2.sm89.ptx, which the 4090 loads instead of the baseline.
+RELEASE_ARCH=89
 ARCH_VARIANTS=("int8_attn_v2")
 PTXAS_SPILL_CHECK=("int8_attn_v2")
 # cp.async and m16n8k16/k32 MMA: no Turing build. The Turing card takes the dense and tiled attention rows instead.

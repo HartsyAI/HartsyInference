@@ -4,6 +4,8 @@ using HartsyInference.Audio.Models.Vits;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Onnx;
+using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Audio.Phonemizer;
 using HartsyInference.Audio.Phonemizer.Espeak;
 
@@ -17,7 +19,7 @@ public sealed class PiperPipeline : IDisposable
 {
     private readonly VitsConfig _cfg;
     private readonly VitsSynthesizer _synth;
-    private readonly OnnxWeightLoader? _loader;
+    private readonly IDisposable? _loader;
     private readonly IPhonemizer? _phonemizer;
     private readonly PhonemeIdMap? _idMap;
     private readonly string _espeakVoice;
@@ -25,6 +27,9 @@ public sealed class PiperPipeline : IDisposable
     private int _disposed;
 
     public int SampleRate => _cfg.SampleRate;
+
+    /// <summary>The length scale set by the voice configuration at normal speaking speed.</summary>
+    public float DefaultLengthScale => _lengthScale;
 
     public PiperPipeline(VitsConfig cfg)
     {
@@ -35,7 +40,7 @@ public sealed class PiperPipeline : IDisposable
         _lengthScale = cfg.LengthScale;
     }
 
-    private PiperPipeline(VitsConfig cfg, VitsSynthesizer synth, OnnxWeightLoader loader, IPhonemizer phonemizer,
+    private PiperPipeline(VitsConfig cfg, VitsSynthesizer synth, IDisposable loader, IPhonemizer phonemizer,
         PhonemeIdMap idMap, string espeakVoice, float noiseScale, float lengthScale)
     {
         _cfg = cfg;
@@ -48,7 +53,7 @@ public sealed class PiperPipeline : IDisposable
         _lengthScale = lengthScale;
     }
 
-    /// <summary>Builds a pipeline from a local Piper <c>.onnx</c> + <c>.onnx.json</c>. The phonemizer defaults to the
+    /// <summary>Builds a pipeline from Piper ONNX or resolved safetensors weights and the original <c>.onnx.json</c>. The phonemizer defaults to the
     /// bundled pure-C# espeak port (<see cref="EspeakPhonemizer.FromCache"/>); pass one to override.</summary>
     public static PiperPipeline LoadFromFiles(string onnxPath, string configJsonPath, IPhonemizer? phonemizer = null)
     {
@@ -63,23 +68,62 @@ public sealed class PiperPipeline : IDisposable
         float noiseW = inf.GetProperty("noise_w").GetSingle();
         int numSymbols = root.TryGetProperty("num_symbols", out JsonElement ns) ? ns.GetInt32() : 256;
 
-        OnnxWeightLoader loader = new();
-        loader.Load(onnxPath);
-        Dictionary<string, Tensor> weights = loader.GetResolvedTensors();
+        IDisposable loader = LoadVoiceWeights(onnxPath, out Dictionary<string, Tensor> weights);
+        VitsSynthesizer? synth = null;
+        try
+        {
+            VitsConfig cfg = InferConfig(weights, sampleRate, numSymbols, noiseScale, lengthScale, noiseW);
+            synth = new VitsSynthesizer(cfg);
+            synth.LoadWeights(weights);
 
-        VitsConfig cfg = InferConfig(weights, sampleRate, numSymbols, noiseScale, lengthScale, noiseW);
-        VitsSynthesizer synth = new(cfg);
-        synth.LoadWeights(weights);
+            using FileStream cfgStream = File.OpenRead(configJsonPath);
+            PhonemeIdMap idMap = PhonemeIdMap.FromPiperConfig(cfgStream);
+            // Load the phonemizer for the VOICE's espeak language (e.g. "en-us"), not the default "en" (British):
+            // the phonemizer resolves rules/dictionary at load time and ignores the per-call language arg, so a
+            // default-"en" load fed an en_US voice British phonemes (fox → fɒks id52 instead of fɑːks id51+122),
+            // which the American-trained VITS renders as garbled vowels ("fext"/"dug").
+            IPhonemizer phon = phonemizer ?? EspeakPhonemizer.FromCache(espeakVoice);
 
-        using FileStream cfgStream = File.OpenRead(configJsonPath);
-        PhonemeIdMap idMap = PhonemeIdMap.FromPiperConfig(cfgStream);
-        // Load the phonemizer for the VOICE's espeak language (e.g. "en-us"), not the default "en" (British):
-        // the phonemizer resolves rules/dictionary at load time and ignores the per-call language arg, so a
-        // default-"en" load fed an en_US voice British phonemes (fox → fɒks id52 instead of fɑːks id51+122),
-        // which the American-trained VITS renders as garbled vowels ("fext"/"dug").
-        IPhonemizer phon = phonemizer ?? EspeakPhonemizer.FromCache(espeakVoice);
+            return new PiperPipeline(cfg, synth, loader, phon, idMap, espeakVoice, noiseScale, lengthScale);
+        }
+        catch
+        {
+            synth?.Dispose();
+            loader.Dispose();
+            throw;
+        }
+    }
 
-        return new PiperPipeline(cfg, synth, loader, phon, idMap, espeakVoice, noiseScale, lengthScale);
+    /// <summary>Opens the voice weights. Keep the loader alive for as long as the synthesizer uses its tensors.</summary>
+    internal static IDisposable LoadVoiceWeights(string path, out Dictionary<string, Tensor> weights)
+    {
+        // A Hartsy stand-in keeps the original .onnx cache path. Its tensor names were resolved
+        // during conversion, so it needs no ONNX graph at inference time.
+        IDisposable? loader = null;
+        try
+        {
+            if (AnyFormatCheckpointLoader.IsSafeTensors(path))
+            {
+                SafeTensorsLoader resolved = new();
+                loader = resolved;
+                resolved.Load(path);
+                weights = resolved.GetAllTensors();
+            }
+            else
+            {
+                OnnxWeightLoader original = new();
+                loader = original;
+                original.Load(path);
+                weights = original.GetResolvedTensors();
+            }
+
+            return loader;
+        }
+        catch
+        {
+            loader?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Downloads a Piper voice from HuggingFace (<c>rhasspy/piper-voices</c> by default) and loads it.
@@ -134,8 +178,8 @@ public sealed class PiperPipeline : IDisposable
         };
     }
 
-    // "en_US-lessac-medium" -> "en/en_US/lessac/medium/en_US-lessac-medium". Pass a path directly to bypass.
-    private static string VoiceRepoPath(string voiceId)
+    /// <summary>Returns the path stem shared by a voice checkpoint and its configuration.</summary>
+    public static string VoiceRepoPath(string voiceId)
     {
         if (voiceId.Contains('/')) return voiceId;
         string[] dash = voiceId.Split('-');

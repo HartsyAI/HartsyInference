@@ -44,10 +44,11 @@ internal static class MiniMaxMusic3MusicModel
     private static readonly (string Name, double Weight)[] Weights =
         [(MusicStageNames.Tokens, 60), (MusicStageNames.Flow, 30), (MusicStageNames.Decode, 10)];
 
-    /// <summary>A user-selected checkpoint (<see cref="AudioModelSelector.LocalPath"/>: any layout <see cref="MiniMaxMusic3FlowCheckpoint"/> reads) is honored for the flow transformer, and for the condition encoder when the file carries it — it participates in the cache key so switching checkpoints never serves the previous file's runner. The language model, depth decoder, vocoder, and tokenizer always come from the official repo (a DiT file does not carry them).</summary>
+    /// <summary>A user-selected checkpoint (<see cref="AudioModelSelector.LocalPath"/>: any layout <see cref="MiniMaxMusic3FlowCheckpoint"/> reads) is honored for the flow transformer, and for the condition encoder when the file carries it — it participates in the cache key so switching checkpoints never serves the previous file's runner. The other weights come from the selected repository.</summary>
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
+        ResolveFiles = ResolveFilesAsync,
         CacheKey = selector =>
             $"{ResolveRepo(selector.Variant)}|{ResolveQuant(selector.Variant) ?? "bf16"}|{selector.LocalPath ?? ""}",
         LoadAsync = (context, selector, cancel) =>
@@ -76,9 +77,47 @@ internal static class MiniMaxMusic3MusicModel
         return null;
     }
 
+    private const string TokenizerFile = "tokenizer/tokenizer.json";
+
+    /// <summary>Custom checkpoints can use a different vocabulary and must supply their tokenizer.</summary>
+    internal static bool UsesEmbeddedTokenizer(string repo) =>
+        repo == DefaultRepo && EmbeddedTokenizerResources.HasQwen3TokenizerJson;
+
+    /// <summary>Only the components the runner opens. Each carries its own repo because the runtime cache key
+    /// includes the quantization and selected path. Keep the flow transformer last for installation.</summary>
+    private static async Task<IReadOnlyList<AudioModelFile>> ResolveFilesAsync(AudioModelSelector selector, CancellationToken cancel)
+    {
+        if (File.Exists(selector.LocalPath) || Directory.Exists(selector.LocalPath))
+        {
+            // A local flow file may already include the condition encoder. Never fetch a second flow checkpoint.
+            return [];
+        }
+        string repo = ResolveRepo(selector.Variant);
+        List<AudioModelFile> files = [];
+        if (!UsesEmbeddedTokenizer(repo))
+        {
+            files.Add(new AudioModelFile(TokenizerFile, Repo: repo));
+        }
+        foreach (string component in new[] { "language_model", "rvq_depth_decoder", "condition_encoder", "vocoder", "transformer" })
+        {
+            files.AddRange(await AudioCheckpoints.ResolveSubfolderFilesAsync(repo, component, Category, cancel).ConfigureAwait(false));
+        }
+        return files;
+    }
+
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, string repo, string? quant, string? localPath, CancellationToken cancel)
     {
-        string tokenizerPath = await AudioModelCache.GetAsync(repo, "tokenizer/tokenizer.json", Category, ct: cancel).ConfigureAwait(false);
+        GgufTokenizer tokenizer;
+        if (UsesEmbeddedTokenizer(repo))
+        {
+            tokenizer = HfTokenizerJson.LoadMiniMaxMusic3();
+        }
+        else
+        {
+            string path = await AudioModelCache.GetAsync(repo, TokenizerFile, Category, ct: cancel).ConfigureAwait(false);
+            using FileStream json = File.OpenRead(path);
+            tokenizer = HfTokenizerJson.LoadByteLevelBpe(json);
+        }
         (IReadOnlyDictionary<string, Tensor> languageWeights, IDisposable[] languageLoaders) =
             await AudioCheckpoints.LoadSubfolderAsync(repo, "language_model", Category, cancel).ConfigureAwait(false);
         (IReadOnlyDictionary<string, Tensor> depthWeights, IDisposable[] depthLoaders) =
@@ -154,9 +193,6 @@ internal static class MiniMaxMusic3MusicModel
         dit.LoadWeights(preparedDit);
         MiniMaxMusic3Vocoder vocoder = new MiniMaxMusic3Vocoder();
         vocoder.LoadWeights(vocoderWeights);
-
-        using FileStream tokenizerJson = File.OpenRead(tokenizerPath);
-        GgufTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(tokenizerJson);
 
         MiniMaxMusic3ArPipeline autoregressive = new MiniMaxMusic3ArPipeline(languageModel, depthDecoder);
         MiniMaxMusic3FlowPipeline flow = new MiniMaxMusic3FlowPipeline(context.Backend, conditionEncoder, dit);

@@ -3,6 +3,38 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.499
+
+- MiniMax-Music3 and Fish Audio S2 Pro now use the built-in Qwen3 vocabulary for offline prompts.
+
+## alpha.498
+
+- Added MiniMax-Music3 prefetch. Offline loading now recognizes single-file components under either supported filename.
+
+## alpha.497
+
+- Added VibeVoice prefetch and support for single-file VibeVoice 1.5B checkpoints.
+
+## alpha.496
+
+- Added support for self-contained Bark voice packages with `vocab.txt` beside the checkpoint.
+
+## alpha.495
+
+- Speaker verification and diarization can share the CAM++ safetensors checkpoint installed for IndexTTS, even when its cache name ends in `.bin`.
+
+## alpha.494
+
+- IndexTTS 2.0 and 2.5 load both standalone and wrapped BigVGAN weights. Their emotion classifier can run offline with the packaged weights, configuration and tokenizer.
+
+## alpha.493
+
+- Piper supports resolved safetensors voices, checks both weights and voice configuration during prefetch, and honors speaking speed in regular and streaming speech.
+
+## alpha.492
+
+- Offline audio installs now load MusicGen Medium and SheetSage2, fix Qwen3-TTS 0.6B voice cloning and CSM on CUDA, and include a donated Kyutai voice with room for the last word of slower speech.
+
 ## alpha.491
 
 - ACE Music V1 Flash offers optional cleanup of its decoder's repeating pattern and hiss in quiet moments; hiss reduction is unproven and can darken soft treble.
