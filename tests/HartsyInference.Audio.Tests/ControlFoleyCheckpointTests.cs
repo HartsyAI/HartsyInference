@@ -9,6 +9,42 @@ namespace HartsyInference.Audio.Tests;
 public sealed class ControlFoleyCheckpointTests
 {
     [Theory]
+    [InlineData("F32")]
+    [InlineData("BF16")]
+    [InlineData("F16")]
+    public void LatentStatisticsAreWidenedBeforeHostNormalization(string dtypeName)
+    {
+        DType dtype = dtypeName == "BF16" ? DType.BF16 : dtypeName == "F16" ? DType.F16 : DType.F32;
+        using Tensor mean = new(new TensorShape(1, 1, 40), dtype);
+        using Tensor std = new(new TensorShape(1, 1, 40), dtype);
+        for (int i = 0; i < 40; i++)
+        {
+            float m = i % 2 == 0 ? 1f : -2f;
+            float s = i % 2 == 0 ? 2f : 4f;
+            if (dtype == DType.F32) { mean.AsSpan<float>()[i] = m; std.AsSpan<float>()[i] = s; }
+            else if (dtype == DType.F16) { mean.AsSpan<Half>()[i] = (Half)m; std.AsSpan<Half>()[i] = (Half)s; }
+            else { mean.AsSpan<ushort>()[i] = (ushort)(BitConverter.SingleToUInt32Bits(m) >> 16); std.AsSpan<ushort>()[i] = (ushort)(BitConverter.SingleToUInt32Bits(s) >> 16); }
+        }
+        using ControlFoleyNetwork network = new(ControlFoleyNetworkConfig.Large44k);
+        network.BindLatentStatistics(mean, std);
+        using Tensor latent = new(new TensorShape(1, 2, 40), DType.F32);
+        latent.AsSpan<float>().Fill(3f);
+        network.Unnormalize(latent);
+        for (int i = 0; i < 80; i++) Assert.Equal(i % 2 == 0 ? 7f : 10f, latent.AsSpan<float>()[i]);
+        network.Normalize(latent);
+        for (int i = 0; i < 80; i++) Assert.Equal(3f, latent.AsSpan<float>()[i]);
+    }
+
+    [Fact]
+    public void IncorrectLatentStatisticSizeIsRejected()
+    {
+        using Tensor wrong = new(new TensorShape(39), DType.BF16);
+        using Tensor valid = new(new TensorShape(40), DType.BF16);
+        using ControlFoleyNetwork network = new(ControlFoleyNetworkConfig.Large44k);
+        Assert.Throws<ArgumentException>(() => network.BindLatentStatistics(wrong, valid));
+    }
+
+    [Theory]
     [InlineData(".pth")]
     [InlineData(".pt")]
     [InlineData(".safetensors")]

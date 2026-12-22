@@ -98,8 +98,7 @@ public sealed class ControlFoleyNetwork : IDisposable
         _finalAdaB = T(w, "final_layer.adaLN_modulation.1.bias");
         _finalConvW = T(w, "final_layer.conv.weight");
         _finalConvB = T(w, "final_layer.conv.bias");
-        _latentMean = T(w, "latent_mean");
-        _latentStd = T(w, "latent_std");
+        BindLatentStatistics(w["latent_mean"], w["latent_std"]);
         _emptyString = T(w, "empty_string_feat");
         _emptyClip = T(w, "empty_clip_feat");
         _emptyVisual = T(w, "empty_visual_feat");
@@ -435,10 +434,23 @@ public sealed class ControlFoleyNetwork : IDisposable
     /// <summary>In-place <c>x * std + mean</c> of a <c>[B, N, LatentDim]</c> latent (the step before the VAE decode).</summary>
     public unsafe void Unnormalize(Tensor x) => ScaleShift(x, true);
 
+    /// <summary>Prepares the per-channel statistics for the host F32 normalization loop.</summary>
+    internal void BindLatentStatistics(Tensor mean, Tensor std)
+    {
+        if (mean.ElementCount != _cfg.LatentDim || std.ElementCount != _cfg.LatentDim)
+        {
+            throw new ArgumentException($"Expected {_cfg.LatentDim} latent mean and standard deviation values.");
+        }
+        _latentMean = WhisperOps.EnsureF32(mean);
+        _latentStd = WhisperOps.EnsureF32(std);
+        if (!ReferenceEquals(_latentMean, mean)) _owned.Add(_latentMean);
+        if (!ReferenceEquals(_latentStd, std)) _owned.Add(_latentStd);
+    }
+
     private unsafe void ScaleShift(Tensor x, bool inverse)
     {
         int c = _cfg.LatentDim;
-        if (x.Shape[2] != c)
+        if (x.DType != DType.F32 || x.Shape.Rank != 3 || x.Shape[2] != c)
         {
             throw new ArgumentException($"Expected {c} latent channels, got {x.Shape}.");
         }
