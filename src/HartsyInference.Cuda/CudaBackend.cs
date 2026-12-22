@@ -2493,7 +2493,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // weight.DataPointer BEFORE this call touches the transfer caches (a mid-forward DataPointer read on a
         // device-cached tensor trips the lazy-sync consume and the outer finally would double-free pWeight —
         // bisected 2026-07-23, W8A8ReproTemp).
-        bool w8a8 = !rowRange && EnableW8A8 && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
+        bool w8a8 = !rowRange && EnableW8A8 && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
+            && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
             && weight.Shape.Rank == 2 && k % 4 == 0 && n % 4 == 0
             && (weight.DType == DType.F16 || weight.DType == DType.BF16 || weight.DType == DType.F32)
             && (input.DType == DType.F16 || input.DType == DType.F32)
