@@ -33,6 +33,49 @@ public static class HfTokenizerJson
     /// off (the default) marks every added token as control, as before.</summary>
     public static GgufTokenizer LoadByteLevelBpe(Stream json, IReadOnlyList<int>? extraStopIds = null,
         string? bosToken = null, string? eosToken = null, bool plainAddedTokensAreText = false)
+        => ReadByteLevelBpe(json, extraStopIds, bosToken, eosToken, plainAddedTokensAreText, null);
+
+    /// <summary>Loads MiniMax-Music3's Qwen3 vocabulary with its seven audio control tokens.</summary>
+    public static GgufTokenizer LoadMiniMaxMusic3()
+    {
+        using Stream json = EmbeddedTokenizerResources.OpenQwen3TokenizerJson();
+        return ReadByteLevelBpe(json, null, null, null, false, new Dictionary<int, string>
+        {
+            [151654] = "<|audio_cfg|>", // Replaces the vision padding token.
+            [151669] = "<|audio_start|>",
+            [151670] = "<|audio_end|>",
+            [151671] = "<|caption_start|>",
+            [151672] = "<|caption_end|>",
+            [151673] = "<|lyrics_start|>",
+            [151674] = "<|lyrics_end|>",
+        });
+    }
+
+    /// <summary>Loads S2 Pro's Qwen3 vocabulary, followed by nine speech markers and 4096 codec IDs.</summary>
+    public static GgufTokenizer LoadFishAudioS2()
+    {
+        Dictionary<int, string> controls = new()
+        {
+            [151669] = "<|pad|>",
+            [151670] = "<|phoneme_start|>",
+            [151671] = "<|phoneme_end|>",
+            [151672] = "<|text|>",
+            [151673] = "<|voice|>",
+            [151674] = "<|interleave|>",
+            [151675] = "<|audio_start|>",
+            [151676] = "<|audio_end|>",
+            [151677] = "<|audio_pad|>",
+        };
+        for (int code = 0; code < 4096; code++)
+        {
+            controls.Add(151678 + code, FormattableString.Invariant($"<|semantic:{code}|>"));
+        }
+        using Stream json = EmbeddedTokenizerResources.OpenQwen3TokenizerJson();
+        return ReadByteLevelBpe(json, null, null, null, false, controls);
+    }
+
+    private static GgufTokenizer ReadByteLevelBpe(Stream json, IReadOnlyList<int>? extraStopIds, string? bosToken,
+        string? eosToken, bool plainAddedTokensAreText, IReadOnlyDictionary<int, string>? controlTokens)
     {
         ArgumentNullException.ThrowIfNull(json);
         using JsonDocument doc = JsonDocument.Parse(json);
@@ -64,6 +107,7 @@ public static class HfTokenizerJson
             foreach (JsonElement t in addedTokens.EnumerateArray())
             {
                 int id = t.GetProperty("id").GetInt32();
+                if (controlTokens?.ContainsKey(id) == true) continue;
                 string content = t.GetProperty("content").GetString()
                     ?? throw new InvalidOperationException("added_token has null content.");
                 if (plainAddedTokensAreText && t.TryGetProperty("special", out JsonElement special) && special.ValueKind == JsonValueKind.False)
@@ -83,6 +127,15 @@ public static class HfTokenizerJson
                 else if (eosToken is null && content == "<|end_of_text|>") eosId = id;
                 if (content == bosToken) bosId = id;
                 if (content == eosToken) eosId = id;
+            }
+        }
+
+        if (controlTokens is not null)
+        {
+            foreach ((int id, string token) in controlTokens)
+            {
+                added.Add((token, id));
+                entries.Add((token, id));
             }
         }
 
