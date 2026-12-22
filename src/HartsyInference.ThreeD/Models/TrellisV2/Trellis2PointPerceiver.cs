@@ -180,16 +180,14 @@ public sealed class Trellis2PointPerceiver
         string p = $"point_conditioning.block_adapters.{index}.";
         using Tensor normed = new(state.Shape, DType.F32);
         backend.LayerNormNoAffine(normed, state, AdapterNormEps);
+        // Rounding the final projection also changes the residual added to the flow.
+        using F32ProjectionScope projections = new(backend);
         using Tensor first = new(new TensorShape(n, _config.ConditioningWidth), DType.F32);
+        backend.Linear(first, normed, _weights[p + "1.weight"], null);
         using Tensor firstActive = new(first.Shape, DType.F32);
+        backend.Silu(firstActive, first);
         using Tensor second = new(new TensorShape(n, _config.AdapterRank), DType.F32);
-        // Protect both inputs to SiLU. The output projection keeps the backend's usual precision.
-        using (new F32ProjectionScope(backend))
-        {
-            backend.Linear(first, normed, _weights[p + "1.weight"], null);
-            backend.Silu(firstActive, first);
-            backend.Linear(second, firstActive, _weights[p + "3.weight"], null);
-        }
+        backend.Linear(second, firstActive, _weights[p + "3.weight"], null);
         using Tensor secondActive = new(second.Shape, DType.F32);
         backend.Silu(secondActive, second);
         Tensor residual = new(new TensorShape(1, n, _modelChannels), DType.F32);
