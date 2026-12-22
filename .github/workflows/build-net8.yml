@@ -7,7 +7,16 @@ name: Build net8.0
 # kept in sync. Nothing is pushed.
 on:
   pull_request:
-    paths: ['src/**', 'tools/ptx/**', 'Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', '.github/workflows/build-net8.yml']
+    paths:
+      - 'src/**'
+      - 'tools/ptx/**'
+      - 'tools/OpParity/OpParity.csproj'
+      - 'tools/GenCapture/GenCapture.csproj'
+      - 'benchmarks/HartsyInference.GpuBenchmarks/HartsyInference.GpuBenchmarks.csproj'
+      - 'Directory.Build.props'
+      - 'Directory.Build.targets'
+      - 'Directory.Packages.props'
+      - '.github/workflows/build-net8.yml'
   workflow_dispatch:
 permissions:
   contents: read

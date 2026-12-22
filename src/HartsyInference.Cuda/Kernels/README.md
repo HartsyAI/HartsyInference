@@ -45,6 +45,12 @@ python3 tools/ptx/ptx.py restore "$CUDA_NUPKG" "$SHA256" /tmp/ptx-cache
 dotnet build src/HartsyInference.Cuda -c Release -p:HartsyPtxStage=/tmp/ptx-cache
 ```
 
+OpParity, GenCapture and GpuBenchmarks take PTX from the referenced CUDA project. Pass the absolute stage path
+to both build and publish. For evidence runs, use fresh output directories and check each with
+`python3 tools/ptx/ptx.py verify /tmp/ptx-cache /path/to/output/Ptx`. Incremental MSBuild copies compare length
+and last-write time. They can miss different bytes with identical attributes. An alternate `AttentionProductionRoot`
+uses that checkout's CUDA project, so staging requires that checkout to support `HartsyPtxStage`.
+
 For a clean Linux rebuild, set `HARTSY_NVCC`, `CUDA_LIB` and `CUDA_INC` to the NVIDIA CUDA 13.0.88 compiler, NVRTC
 library directory and complete headers, with matching NVVM, ptxas, CCCL headers and a host C compiler available.
 The rebuild compiles the helper from source and keeps existing build intermediates out of the temporary tree.

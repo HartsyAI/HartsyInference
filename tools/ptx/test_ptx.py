@@ -1,6 +1,8 @@
-"""Regression tests for PTX staging. No CUDA runtime or compiler required."""
+"""Regression tests for PTX staging. Requires the .NET SDK. No CUDA runtime or compiler required."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -69,6 +71,27 @@ build_all "$@"
         ptx.verify(self.stage, self.output / "Ptx")
         with self.assertRaises(FileExistsError):
             ptx.restore(self.package, digest, self.output)
+
+    def test_only_cuda_project_copies_staged_ptx(self):
+        # A tracked glob in an executable can silently win over the project reference.
+        # Evaluate real SDK items against a stage whose names differ from the checkout.
+        root = Path(__file__).resolve().parents[2]
+        stage = self.stage.resolve()
+        cuda = "src/HartsyInference.Cuda"
+        for project in (cuda, "tools/OpParity", "tools/GenCapture", "benchmarks/HartsyInference.GpuBenchmarks"):
+            with self.subTest(project=project):
+                items = json.loads(subprocess.check_output([
+                    "dotnet", "msbuild", root / project / (Path(project).name + ".csproj"), "-nologo",
+                    "-p:TargetFramework=net10.0", f"-p:HartsyPtxStage={stage}", "-getItem:Content,None",
+                ], env=dict(os.environ, DOTNET_NOLOGO="1")))["Items"]
+                copies = [item for group in items.values() for item in group
+                          if item["Extension"].lower() == ".ptx"
+                          and any(item.get(k) not in (None, "", "Never")
+                                  for k in ("CopyToOutputDirectory", "CopyToPublishDirectory"))]
+                expected = list((stage / "Ptx").glob("*.ptx")) if project == cuda else []
+                self.assertCountEqual([Path(item["FullPath"]) for item in copies], expected)
+                for item in copies:
+                    self.assertEqual("IfDifferent", item["CopyToOutputDirectory"])
 
     def test_changed_include_fails_before_restore(self):
         digest = self.bundle()
