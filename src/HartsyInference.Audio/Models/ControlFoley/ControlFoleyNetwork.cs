@@ -89,7 +89,7 @@ public sealed class ControlFoleyNetwork : IDisposable
         _globalW1 = T(w, "global_cond_mlp.w1.weight");
         _globalW2 = T(w, "global_cond_mlp.w2.weight");
         _globalW3 = T(w, "global_cond_mlp.w3.weight");
-        _syncPos = T(w, "sync_pos_emb");
+        _syncPos = PrepareHostWeight(w["sync_pos_emb"]);
         _tW0 = T(w, "t_embed.mlp.0.weight");
         _tB0 = T(w, "t_embed.mlp.0.bias");
         _tW2 = T(w, "t_embed.mlp.2.weight");
@@ -98,14 +98,13 @@ public sealed class ControlFoleyNetwork : IDisposable
         _finalAdaB = T(w, "final_layer.adaLN_modulation.1.bias");
         _finalConvW = T(w, "final_layer.conv.weight");
         _finalConvB = T(w, "final_layer.conv.bias");
-        _latentMean = T(w, "latent_mean");
-        _latentStd = T(w, "latent_std");
-        _emptyString = T(w, "empty_string_feat");
-        _emptyClip = T(w, "empty_clip_feat");
-        _emptyVisual = T(w, "empty_visual_feat");
-        _emptySync = T(w, "empty_sync_feat");
-        _emptyAudio = T(w, "empty_audio_feat");
-        _emptyTimbre = T(w, "empty_timbre_feat");
+        BindLatentStatistics(w["latent_mean"], w["latent_std"]);
+        _emptyString = PrepareHostWeight(w["empty_string_feat"]);
+        _emptyClip = PrepareHostWeight(w["empty_clip_feat"]);
+        _emptyVisual = PrepareHostWeight(w["empty_visual_feat"]);
+        _emptySync = PrepareHostWeight(w["empty_sync_feat"]);
+        _emptyAudio = PrepareHostWeight(w["empty_audio_feat"]);
+        _emptyTimbre = PrepareHostWeight(w["empty_timbre_feat"]);
 
         int freqEmbed = (int)_tW0.Shape[1];
         float maxPeriod = _cfg.V2 ? 1f : 10000f;
@@ -435,10 +434,29 @@ public sealed class ControlFoleyNetwork : IDisposable
     /// <summary>In-place <c>x * std + mean</c> of a <c>[B, N, LatentDim]</c> latent (the step before the VAE decode).</summary>
     public unsafe void Unnormalize(Tensor x) => ScaleShift(x, true);
 
+    /// <summary>Prepares the per-channel statistics for the host F32 normalization loop.</summary>
+    internal void BindLatentStatistics(Tensor mean, Tensor std)
+    {
+        if (mean.ElementCount != _cfg.LatentDim || std.ElementCount != _cfg.LatentDim)
+        {
+            throw new ArgumentException($"Expected {_cfg.LatentDim} latent mean and standard deviation values.");
+        }
+        _latentMean = PrepareHostWeight(mean);
+        _latentStd = PrepareHostWeight(std);
+    }
+
+    /// <summary>Preserves the layout and widens a checkpoint tensor read directly by host F32 loops.</summary>
+    internal Tensor PrepareHostWeight(Tensor source)
+    {
+        Tensor result = WhisperOps.EnsureF32(source);
+        if (!ReferenceEquals(result, source)) _owned.Add(result);
+        return result;
+    }
+
     private unsafe void ScaleShift(Tensor x, bool inverse)
     {
         int c = _cfg.LatentDim;
-        if (x.Shape[2] != c)
+        if (x.DType != DType.F32 || x.Shape.Rank != 3 || x.Shape[2] != c)
         {
             throw new ArgumentException($"Expected {c} latent channels, got {x.Shape}.");
         }
