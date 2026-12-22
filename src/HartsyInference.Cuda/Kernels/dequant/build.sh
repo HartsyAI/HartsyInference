@@ -37,6 +37,7 @@ KERNELS_SM80=(
     "dequant_recipe_to_bf16"
 )
 # Carries arch-conditional device code (the e2m1 cvt on sm_100a/sm_120a); --arch builds its suffixed variant.
+RELEASE_ARCH=120a
 ARCH_VARIANTS=("block_quant")
 
 # shellcheck source=../build_common.sh

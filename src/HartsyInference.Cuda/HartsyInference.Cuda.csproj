@@ -3,6 +3,8 @@
   <PropertyGroup>
     <PackageId>HartsyInference.Cuda</PackageId>
     <Description>CUDA GPU inference backend for HartsyInference with PTX kernels and cuBLAS integration.</Description>
+    <PtxRoot Condition="'$(HartsyPtxStage)' == ''">Ptx</PtxRoot>
+    <PtxRoot Condition="'$(HartsyPtxStage)' != ''">$(HartsyPtxStage)/Ptx</PtxRoot>
     <RootNamespace>HartsyInference.Cuda</RootNamespace>
   </PropertyGroup>
 
@@ -23,7 +25,10 @@
     <!-- One item, two jobs: copy PTX next to THIS project's own output (local build/tests),
          AND pack it into the nupkg under ptx/. HartsyInference.Cuda.targets then copies it
          into a *consumer's* output at build time. -->
-    <Content Include="Ptx\*.ptx" CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="ptx/" />
+    <Content Include="$(PtxRoot)/*.ptx" Link="Ptx/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="ptx/" />
+    <None Include="$(HartsyPtxStage)/ptx-manifest.json" Condition="'$(HartsyPtxStage)' != ''"
+          Pack="true" PackagePath="/" Visible="false" />
     <!-- Ship the copy logic. build/ = direct package refs; buildTransitive/ = via meta-package. -->
     <None Include="HartsyInference.Cuda.targets" Pack="true" PackagePath="build/;buildTransitive/" Visible="false" />
   </ItemGroup>
