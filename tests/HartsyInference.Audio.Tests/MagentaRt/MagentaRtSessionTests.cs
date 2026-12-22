@@ -3,6 +3,7 @@ using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Audio.Sampling;
 using HartsyInference.Audio.Tests.SpectroStream;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using Xunit;
 
 namespace HartsyInference.Audio.Tests.MagentaRt;
@@ -18,6 +19,24 @@ public sealed class MagentaRtSessionTests : IDisposable
     private readonly CpuBackend _backend = new();
 
     public void Dispose() => _run.Dispose();
+
+    [Fact]
+    public void DepthRotary_ReusesPositionsUntilSessionDisposal()
+    {
+        using MagentaDepthformer model = _run.Tiny.Model(widen: false);
+        MagentaDepthformerSession session = model.CreateSession();
+        (Tensor Cos, Tensor Sin) first = session.DepthRotary(0);
+        (Tensor Cos, Tensor Sin) repeated = session.DepthRotary(0);
+        (Tensor Cos, Tensor Sin) next = session.DepthRotary(1);
+
+        Assert.Same(first.Cos, repeated.Cos);
+        Assert.Same(first.Sin, repeated.Sin);
+        Assert.NotSame(first.Cos, next.Cos);
+        model.BeginDepth(session);
+        Assert.Same(first.Cos, session.DepthRotary(0).Cos);
+        session.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => session.DepthRotary(0));
+    }
 
     [Fact]
     public void ASeededRun_RepeatsAndStreamsAsOneCallAndAsAWholeDecode()

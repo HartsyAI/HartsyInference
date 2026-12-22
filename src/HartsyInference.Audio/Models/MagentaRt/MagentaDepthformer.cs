@@ -250,13 +250,11 @@ public sealed class MagentaDepthformer : IDisposable
             throw new InvalidOperationException($"A frame has {c.Codebooks} depth steps; call BeginDepth for the next frame.");
         Tensor x = new(new TensorShape(1, c.Depth.Width), DType.F32);
         backend.Linear(x, input, _depthAdapter, null);
-        using (RotaryStep step = new(c.Depth, session.Depth.Steps, c.RopeWavelength))
+        (Tensor cos, Tensor sin) = session.DepthRotary(checked((int)session.Depth.Steps));
+        for (int layer = 0; layer < c.Depth.Layers; layer++)
         {
-            for (int layer = 0; layer < c.Depth.Layers; layer++)
-            {
-                x = Replace(x, _depthAttention[layer].SelfStep(backend, x, session.Depth, layer, step.Cos, step.Sin));
-                x = Replace(x, _depthFeedForward[layer].Forward(backend, x));
-            }
+            x = Replace(x, _depthAttention[layer].SelfStep(backend, x, session.Depth, layer, cos, sin));
+            x = Replace(x, _depthFeedForward[layer].Forward(backend, x));
         }
         session.Depth.Advance();
         Tensor hidden = new(x.Shape, DType.F32);

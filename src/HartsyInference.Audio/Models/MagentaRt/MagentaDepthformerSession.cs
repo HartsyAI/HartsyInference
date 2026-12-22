@@ -1,4 +1,6 @@
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.MagentaRt;
 
@@ -7,11 +9,13 @@ namespace HartsyInference.Audio.Models.MagentaRt;
 public sealed class MagentaDepthformerSession : IDisposable
 {
     private readonly MagentaDepthformerConfig _config;
+    private readonly (Tensor Cos, Tensor Sin)?[] _depthRotary;
     private bool _disposed;
 
     internal MagentaDepthformerSession(MagentaDepthformerConfig config)
     {
         _config = config;
+        _depthRotary = new (Tensor, Tensor)?[config.Codebooks];
         Encoder = new RingKvCache(config.Encoder.Layers, config.Encoder.Heads, config.EncoderPast + 1, config.Encoder.HeadDim);
         Temporal = new RingKvCache(config.Temporal.Layers, config.Temporal.Heads, config.TemporalPast + 1, config.Temporal.HeadDim);
         Cross = new RingKvCache(config.Temporal.Layers, config.Temporal.Heads, config.CrossPast + 1, config.Temporal.HeadDim);
@@ -36,6 +40,12 @@ public sealed class MagentaDepthformerSession : IDisposable
 
     internal DistanceWeightedValues Weighting { get; private set; }
 
+    internal (Tensor Cos, Tensor Sin) DepthRotary(int position)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _depthRotary[position] ??= SinglePrecisionRope.At(_config.Depth.HeadDim, position, _config.RopeWavelength);
+    }
+
     /// <summary>Sets the per-frame decay of the temporal self-attention's distance weighting (upstream's runtime
     /// <c>dropout_alpha</c>); lower values fade the decoder's own past faster.</summary>
     public void SetDistanceAlpha(float alpha)
@@ -57,6 +67,12 @@ public sealed class MagentaDepthformerSession : IDisposable
         Cross.Dispose();
         Depth.Dispose();
         Weighting.Dispose();
+        foreach ((Tensor Cos, Tensor Sin)? table in _depthRotary)
+        {
+            if (table is not { } pair) continue;
+            pair.Cos.Dispose();
+            pair.Sin.Dispose();
+        }
     }
 
     private DistanceWeightedValues BuildWeighting(float alpha)
