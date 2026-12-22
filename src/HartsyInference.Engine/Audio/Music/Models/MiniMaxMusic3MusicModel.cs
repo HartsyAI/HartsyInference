@@ -189,10 +189,6 @@ internal static class MiniMaxMusic3MusicModel
         // a five-minute song fitting and not.
         MiniMaxMusic3GlobalLm languageModel = new MiniMaxMusic3GlobalLm(halfPrecisionKv: quant is not null && context.Backend.SupportsF16KvCache);
         languageModel.LoadWeights(preparedLanguage);
-        if (context.IsSharded)
-        {
-            languageModel.Placement = BuildLanguagePlacement(context, languageModel);
-        }
         MiniMaxMusic3DepthDecoder depthDecoder = new MiniMaxMusic3DepthDecoder();
         depthDecoder.LoadWeights(preparedDepth);
         MiniMaxMusic3ConditionEncoder conditionEncoder = new MiniMaxMusic3ConditionEncoder();
@@ -221,10 +217,13 @@ internal static class MiniMaxMusic3MusicModel
             int steps = request.InferSteps.Filled();
             float cfgScale = (float)request.CfgScale.Filled();
 
-            if (languageModel.Placement is { } split)
+            if (context.IsSharded)
             {
-                VerifySplitMemory(split, backend, languageModel, depthDecoder, conditionEncoder, dit, vocoder,
-                    conditional.Length + frames + 2, quant is not null);
+                int cacheLength = conditional.Length + frames + 2;
+                languageModel.Placement = BuildLanguagePlacement(context, languageModel, depthDecoder,
+                    conditionEncoder, dit, vocoder, cacheLength, quant is not null);
+                VerifySplitMemory(languageModel.Placement, backend, languageModel, depthDecoder, conditionEncoder, dit,
+                    vocoder, cacheLength, quant is not null);
             }
 
             long autoregressiveStart = Environment.TickCount64;
@@ -337,7 +336,9 @@ internal static class MiniMaxMusic3MusicModel
     }
 
     /// <summary>Plans the decoder's contiguous stages using the engine's configured devices and ratios.</summary>
-    private static LlmPlacement BuildLanguagePlacement(MusicLoadContext context, MiniMaxMusic3GlobalLm model)
+    private static LlmPlacement BuildLanguagePlacement(MusicLoadContext context, MiniMaxMusic3GlobalLm model,
+        MiniMaxMusic3DepthDecoder depth, MiniMaxMusic3ConditionEncoder condition, MiniMaxMusic3Dit dit,
+        MiniMaxMusic3Vocoder vocoder, int cacheLength, bool quantized)
     {
         long totalBytes = model.EnumerateWeights().Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
         string[] devices = [.. context.ShardStages!.Select(stage => stage.Selector)];
@@ -349,9 +350,48 @@ internal static class MiniMaxMusic3MusicModel
             IBackend backend = context.ShardStages!.First(item => item.Selector == stage.Device).Backend;
             stages.Add(new LlmStage(backend, stage.StartLayer, stage.EndLayer));
         }
+        // The shared planner divides by available VRAM, but this pipeline also keeps the head and depth model
+        // on the primary. For automatic two-card placement, find the nearest cut that actually passes the
+        // same per-stage budget check used at admission. An explicit ratio is never silently overridden.
+        if (stages.Count == 2 && context.ShardRatios is null)
+        {
+            int preferred = stages[0].EndLayer;
+            int cut = SelectFeasibleCut(model.NumLayers, preferred, candidate =>
+            {
+                LlmPlacement trial = new([new LlmStage(stages[0].Backend, 0, candidate),
+                    new LlmStage(stages[1].Backend, candidate, model.NumLayers)]);
+                try
+                {
+                    VerifySplitMemory(trial, context.Backend, model, depth, condition, dit, vocoder, cacheLength, quantized);
+                    return true;
+                }
+                catch (OutOfVramException)
+                {
+                    return false;
+                }
+            });
+            if (cut > 0)
+            {
+                stages[0] = new LlmStage(stages[0].Backend, 0, cut);
+                stages[1] = new LlmStage(stages[1].Backend, cut, model.NumLayers);
+            }
+        }
         Logs.Info("[Audio][MiniMaxMusic3] Language model layer split: "
-            + string.Join(" + ", plan.Select(stage => $"{stage.Device}[{stage.StartLayer},{stage.EndLayer})")) + ".");
+            + string.Join(" + ", stages.Select((stage, i) => $"{plan[i].Device}[{stage.StartLayer},{stage.EndLayer})")) + ".");
         return new LlmPlacement(stages);
+    }
+
+    /// <summary>Finds the valid interior boundary closest to the shared planner's preferred cut.</summary>
+    internal static int SelectFeasibleCut(int layerCount, int preferred, Func<int, bool> fits)
+    {
+        for (int distance = 0; distance < layerCount; distance++)
+        {
+            int lower = preferred - distance;
+            if (lower > 0 && lower < layerCount && fits(lower)) return lower;
+            int upper = preferred + distance;
+            if (distance > 0 && upper > 0 && upper < layerCount && fits(upper)) return upper;
+        }
+        return -1;
     }
 
     /// <summary>Checks every participating device before uploading the split decoder. The estimate includes both

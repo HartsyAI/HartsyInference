@@ -11,6 +11,14 @@ namespace HartsyInference.Engine.Tests.Audio;
 public sealed class MiniMaxMusic3SplitMemoryTests
 {
     [Fact]
+    public void AutomaticSplitFindsClosestBoundaryThatFitsBothDevices()
+    {
+        Assert.Equal(21, MiniMaxMusic3MusicModel.SelectFeasibleCut(36, 25, cut => cut >= 19 && cut <= 21));
+        Assert.Equal(27, MiniMaxMusic3MusicModel.SelectFeasibleCut(36, 25, cut => cut >= 27 && cut <= 29));
+        Assert.Equal(-1, MiniMaxMusic3MusicModel.SelectFeasibleCut(36, 25, _ => false));
+    }
+
+    [Fact]
     public void RefusesUnknownAndInsufficientMemoryBeforeUpload()
     {
         const long gib = 1L << 30;
