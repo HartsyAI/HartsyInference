@@ -1485,6 +1485,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Audio cuDNN convolution is on: requested, and cuDNN is available. The first call resolves cuDNN, fetching it if needed.</summary>
     private bool AudioConvCudnnOn => _audioConvCudnnRequested && CudnnRuntime.EnsureAvailable();
 
+    private int ProjectionCompute(int gemmType, Tensor input, Tensor weight) =>
+        F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
+            ? CublasApi.CUBLAS_COMPUTE_32F
+            : Compute32F(gemmType);
+
     /// <summary>Compute type for a GEMM whose operands resolved to <paramref name="gemmType"/>.</summary>
     /// <remarks>FAST_TF32 for F32 operands when allowed (and <see cref="HighPrecisionGemm"/> — an explicit
     /// full-precision request — is off), otherwise plain 32F accumulate (mixed F16-in/F32-acc stays 32F).</remarks>
@@ -3036,7 +3041,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
 
             int gemmType = CublasDataTypeForGemm(gemmDtype, input.DType, weight.DType, output.DType, m, n, k);
-            int gemmCompute = forceF32 ? CublasApi.CUBLAS_COMPUTE_32F : Compute32F(gemmType);
+            int gemmCompute = forceF32 ? CublasApi.CUBLAS_COMPUTE_32F : ProjectionCompute(gemmType, input, weight);
             int outputType = CublasDataTypeForGemm(output.DType, input.DType, weight.DType, output.DType, m, n, k);
 
             // Bias prep shared by the fused-epilogue path and the separate-add fallback:
@@ -3351,6 +3356,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             ulong weightPtr = CastIfNeeded(pWeight, weight.DType, gemmDtype, weight.ElementCount, out pWeightCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
+            int convCompute = ProjectionCompute(gemmType, input, weight);
             int gemmOutType = CublasApi.DataTypeOf(output.DType);
 
             for (int b = 0; b < batch; b++)
@@ -3381,7 +3387,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                             weightPtr, gemmType, colRows,
                             &beta,
                             outBandPtr, gemmOutType, colCols,
-                            Compute32F(gemmType), CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                            convCompute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
                     }
                     continue;
                 }
@@ -3426,7 +3432,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     weightPtr, gemmType, colRows,
                     &beta,
                     outBatchPtr, gemmOutType, colCols,
-                    Compute32F(gemmType), CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                    convCompute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
 
             // Add bias (cast if dtype mismatch)
@@ -3668,7 +3674,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         ulong pInput = 0, pWeight = 0, pBias = 0, pOutput = 0, pBiasCast = 0;
         bool cachedOutput = false;
         bool f32Call = input.DType == DType.F32;
-        bool f32Exact = f32Call && (HighPrecisionGemm || !_allowTf32);
+        bool f32Exact = f32Call && (HighPrecisionGemm || !_allowTf32
+            || F32ProjectionScope.RequiresF32(this, input.DType, weight.DType));
         string f32Shape = f32Call ? $"{batch},{inCh},{inH},{inW},{outCh},{kH},{kW},{strideH},{strideW},{padH},{padW},{(f32Exact ? "x" : "t")}" : "";
         if (f32Call)
         {

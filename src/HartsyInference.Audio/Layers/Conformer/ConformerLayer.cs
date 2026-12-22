@@ -17,6 +17,7 @@ public sealed class ConformerLayer
 {
     private readonly ConformerLayerConfig _config;
     private readonly ConformerLayerWeights _weights;
+    private readonly bool _exactProjections;
     private readonly AttentionLayer _attention;
 
     /// <summary>Binds the layer to its weights after checking that every tensor the config needs is present.</summary>
@@ -27,6 +28,7 @@ public sealed class ConformerLayer
         config.Validate();
         RequireWeights(config, weights);
         _config = config;
+        _exactProjections = config.QkNorm && config.FeedForward == ConformerFeedForwardKind.Gated;
         _weights = weights;
         _attention = new AttentionLayer(new AttentionLayerConfig
         {
@@ -234,6 +236,7 @@ public sealed class ConformerLayer
     /// <summary>Pre-normed feed-forward folded into the residual at <see cref="ConformerLayerConfig.FeedForwardScale"/>.</summary>
     private void FeedForward(IBackend backend, Tensor input, Tensor output, ConformerScratch scratch, ConformerFeedForwardWeights weights)
     {
+        using F32ProjectionScope projections = new(backend, _exactProjections);
         Norm(backend, scratch.Normed, input, weights.NormWeight, weights.NormBias);
         if (_config.FeedForward == ConformerFeedForwardKind.Gated)
         {
@@ -257,6 +260,7 @@ public sealed class ConformerLayer
         int tokens = (int)input.Shape[0];
         int heads = _config.Heads;
         int headDim = _config.HeadDim;
+        using F32ProjectionScope projections = new(backend, _exactProjections);
         Norm(backend, scratch.Normed, input, _weights.AttentionNormWeight, _weights.AttentionNormBias);
         backend.Linear(scratch.Query, scratch.Normed, _weights.Query, _weights.QueryBias);
         backend.Linear(scratch.Key, scratch.Normed, _weights.Key, _weights.KeyBias);
