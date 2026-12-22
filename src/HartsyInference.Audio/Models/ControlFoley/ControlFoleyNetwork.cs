@@ -89,7 +89,7 @@ public sealed class ControlFoleyNetwork : IDisposable
         _globalW1 = T(w, "global_cond_mlp.w1.weight");
         _globalW2 = T(w, "global_cond_mlp.w2.weight");
         _globalW3 = T(w, "global_cond_mlp.w3.weight");
-        _syncPos = T(w, "sync_pos_emb");
+        _syncPos = PrepareHostWeight(w["sync_pos_emb"]);
         _tW0 = T(w, "t_embed.mlp.0.weight");
         _tB0 = T(w, "t_embed.mlp.0.bias");
         _tW2 = T(w, "t_embed.mlp.2.weight");
@@ -99,12 +99,12 @@ public sealed class ControlFoleyNetwork : IDisposable
         _finalConvW = T(w, "final_layer.conv.weight");
         _finalConvB = T(w, "final_layer.conv.bias");
         BindLatentStatistics(w["latent_mean"], w["latent_std"]);
-        _emptyString = T(w, "empty_string_feat");
-        _emptyClip = T(w, "empty_clip_feat");
-        _emptyVisual = T(w, "empty_visual_feat");
-        _emptySync = T(w, "empty_sync_feat");
-        _emptyAudio = T(w, "empty_audio_feat");
-        _emptyTimbre = T(w, "empty_timbre_feat");
+        _emptyString = PrepareHostWeight(w["empty_string_feat"]);
+        _emptyClip = PrepareHostWeight(w["empty_clip_feat"]);
+        _emptyVisual = PrepareHostWeight(w["empty_visual_feat"]);
+        _emptySync = PrepareHostWeight(w["empty_sync_feat"]);
+        _emptyAudio = PrepareHostWeight(w["empty_audio_feat"]);
+        _emptyTimbre = PrepareHostWeight(w["empty_timbre_feat"]);
 
         int freqEmbed = (int)_tW0.Shape[1];
         float maxPeriod = _cfg.V2 ? 1f : 10000f;
@@ -441,10 +441,16 @@ public sealed class ControlFoleyNetwork : IDisposable
         {
             throw new ArgumentException($"Expected {_cfg.LatentDim} latent mean and standard deviation values.");
         }
-        _latentMean = WhisperOps.EnsureF32(mean);
-        _latentStd = WhisperOps.EnsureF32(std);
-        if (!ReferenceEquals(_latentMean, mean)) _owned.Add(_latentMean);
-        if (!ReferenceEquals(_latentStd, std)) _owned.Add(_latentStd);
+        _latentMean = PrepareHostWeight(mean);
+        _latentStd = PrepareHostWeight(std);
+    }
+
+    /// <summary>Preserves the layout and widens a checkpoint tensor read directly by host F32 loops.</summary>
+    internal Tensor PrepareHostWeight(Tensor source)
+    {
+        Tensor result = WhisperOps.EnsureF32(source);
+        if (!ReferenceEquals(result, source)) _owned.Add(result);
+        return result;
     }
 
     private unsafe void ScaleShift(Tensor x, bool inverse)

@@ -44,6 +44,18 @@ public sealed class ControlFoleyCheckpointTests
         Assert.Throws<ArgumentException>(() => network.BindLatentStatistics(wrong, valid));
     }
 
+    [Fact]
+    public void HostFeaturesRetainLayoutAndWidenBfloatValues()
+    {
+        using Tensor source = new(new TensorShape(1, 2, 3), DType.BF16);
+        for (int i = 0; i < 6; i++) source.AsSpan<ushort>()[i] = (ushort)(BitConverter.SingleToUInt32Bits(i + 1f) >> 16);
+        using ControlFoleyNetwork network = new(ControlFoleyNetworkConfig.Large44k);
+        Tensor prepared = network.PrepareHostWeight(source);
+        Assert.Equal(source.Shape, prepared.Shape);
+        Assert.Equal(DType.F32, prepared.DType);
+        Assert.Equal(new float[] { 1, 2, 3, 4, 5, 6 }, prepared.AsReadOnlySpan<float>().ToArray());
+    }
+
     [Theory]
     [InlineData(".pth")]
     [InlineData(".pt")]
