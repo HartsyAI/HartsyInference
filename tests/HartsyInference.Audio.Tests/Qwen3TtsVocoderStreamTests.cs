@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.QwenTts;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using Xunit;
 
@@ -26,7 +27,11 @@ public sealed unsafe class Qwen3TtsVocoderStreamTests
             vocoder.LoadWeights(weights);
             IBackend backend = new CpuBackend();
             int[,] grid = { { 1, 3, 2, 0, 1, 2, 3 }, { 2, 1, 0, 3, 1, 2, 0 } };
+            KnobProfile outer = KnobProfile.Create("outer").With(EngineKnobs.AudioConvExact, false);
+            using IDisposable scope = KnobProfileScope.Push(outer);
             float[] full = vocoder.Decode(backend, grid);
+            Assert.Same(outer, KnobProfileScope.Current);
+            Assert.False(EngineKnobs.AudioConvExact.Value);
             using Qwen3TtsVocoderStreamState state = vocoder.CreateStreamState();
             List<float> streamed = [];
             List<float> independent = [];
@@ -34,6 +39,7 @@ public sealed unsafe class Qwen3TtsVocoderStreamTests
             {
                 int[,] frame = { { grid[0, i] }, { grid[1, i] } };
                 streamed.AddRange(vocoder.DecodeStreaming(backend, frame, state));
+                Assert.Same(outer, KnobProfileScope.Current);
                 independent.AddRange(vocoder.Decode(backend, frame));
             }
             Assert.Equal(full.Length, streamed.Count);

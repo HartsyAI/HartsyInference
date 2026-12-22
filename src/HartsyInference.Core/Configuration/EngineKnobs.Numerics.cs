@@ -11,9 +11,13 @@ public static partial class EngineKnobs
         Bool("numerics.flowF16Weights", false, KnobScope.Runtime, KnobDomain.Numerics,
             "Holds the TRELLIS.2 and Pixal3D flows' transformer linear weights as F16 instead of F32: half the memory, a faster forward, relative L2 about 2.6e-4 against F32 weights.");
 
-    /// <summary>Routes audio conv1d through cuDNN (1D-as-2D, TF32) instead of the direct kernel; 0 disables.</summary>
+    /// <summary>Routes audio conv1d through cuDNN (1D-as-2D) instead of the direct kernel; 0 disables.</summary>
     public static readonly Knob<bool> AudioConvCudnn =
-        Bool("numerics.audioConvCudnn", true, KnobScope.Runtime, KnobDomain.Numerics, "Routes audio conv1d through cuDNN (1D-as-2D, TF32) instead of the direct kernel; 0 disables.");
+        Bool("numerics.audioConvCudnn", true, KnobScope.Runtime, KnobDomain.Numerics, "Routes audio conv1d through cuDNN (1D-as-2D) instead of the direct kernel; 0 disables.");
+
+    /// <summary>Requests plain F32 cuDNN audio convolution plans, excluding reduced-precision algorithms.</summary>
+    public static readonly Knob<bool> AudioConvExact =
+        Bool("numerics.audioConvExact", false, KnobScope.Runtime, KnobDomain.Numerics, "Use plain F32 cuDNN plans for audio convolutions.");
 
     /// <summary>Picks an audio conv's cuDNN engine once per power-of-two length bucket (heuristic at the bucket's length)
     /// and plans every length in it from that choice; 0 runs the heuristic for every new length.</summary>

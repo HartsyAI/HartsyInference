@@ -30,6 +30,7 @@ namespace HartsyInference.Audio.Models.QwenTts;
 public sealed unsafe class Qwen3TtsVocoder : IDisposable
 {
     private readonly Qwen3TtsVocoderConfig _cfg;
+    private readonly bool _streamingParity;
 
     // Split-RVQ (EMA codebooks normalized at load; one shared output_proj per group).
     private Tensor? _semanticCodebook;          // [semSize, 256]
@@ -58,9 +59,15 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
     public Qwen3TtsVocoderConfig Config => _cfg;
     public int SampleRate => _cfg.SampleRate;
 
-    public Qwen3TtsVocoder(Qwen3TtsVocoderConfig cfg)
+    /// <summary>Creates a codec with full-versus-streaming precision enabled.</summary>
+    public Qwen3TtsVocoder(Qwen3TtsVocoderConfig cfg) : this(cfg, streamingParity: true) { }
+
+    /// <param name="cfg">Codec dimensions and layer geometry.</param>
+    /// <param name="streamingParity">Use the precision needed to compare full and incremental decodes. Disable for a whole-clip-only caller.</param>
+    public Qwen3TtsVocoder(Qwen3TtsVocoderConfig cfg, bool streamingParity)
     {
         _cfg = cfg;
+        _streamingParity = streamingParity;
         _acousticCodebook = new Tensor?[cfg.AcousticCodebooks];
         _layers = new TransformerLayer[cfg.TransformerLayers];
         for (int i = 0; i < _layers.Length; i++) _layers[i] = new TransformerLayer(cfg);
@@ -172,6 +179,11 @@ public sealed unsafe class Qwen3TtsVocoder : IDisposable
 
     private float[] DecodeCore(IBackend backend, int[,] codeGrid, Qwen3TtsVocoderStreamState? state)
     {
+        KnobProfile? profile = _streamingParity
+            ? (KnobProfileScope.Current ?? KnobProfile.Create("qwen-codec")).With(EngineKnobs.AudioConvExact, true)
+            : null;
+        using IDisposable precision = KnobProfileScope.Push(profile);
+        using ExactGemmScope gemm = new(backend, _streamingParity);
         int t = codeGrid.GetLength(1);
         int convolutionSlot = 0, transposeSlot = 0;
         Tensor latent = Dequantize(backend, codeGrid, t);     // [1, latentDim(512), T]
