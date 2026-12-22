@@ -51,6 +51,7 @@ internal static class MiniMaxMusic3MusicModel
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
+        SupportsLayerSharding = true,
         ResolveFiles = ResolveFilesAsync,
         CacheKey = selector =>
             $"{ResolveRepo(selector.Variant)}|{ResolveQuant(selector.Variant) ?? "bf16"}|{selector.LocalPath ?? ""}",
