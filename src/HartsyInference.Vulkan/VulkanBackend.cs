@@ -1064,6 +1064,33 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         return FinishCast(weight, DType.I8, q, _xfer.ShouldCacheCast(weight) && CastFitsCache((long)Int8RowsBytes(n, k)));
     }
 
+    /// <summary>Returns packed signed bytes followed by the FP32 row scales for device quantizer tests.</summary>
+    internal byte[] QuantizeInt8RowsForTest(Tensor input)
+    {
+        using OpScope _ = EnterOp();
+        if (input.DType != DType.F32 || input.Shape.Rank != 2 || input.Shape[1] % 4 != 0)
+        {
+            throw new ArgumentException("Expected an F32 matrix with a multiple of four columns.", nameof(input));
+        }
+        int rows = checked((int)input.Shape[0]);
+        int k = checked((int)input.Shape[1]);
+        int bytes = checked((int)Int8RowsBytes(rows, k));
+        using Tensor packed = new(new TensorShape(bytes), DType.I8);
+        VulkanBuffer buffer = _xfer.AllocateDevice((ulong)bytes);
+        try
+        {
+            QuantizeInt8Rows(GetBuffer(input), buffer, rows, k);
+            CacheOutput(packed, buffer);
+        }
+        catch
+        {
+            _xfer.FreeDevice(buffer);
+            throw;
+        }
+        Sync();
+        return packed.AsReadOnlySpan<byte>().ToArray();
+    }
+
     /// <summary>quant_int8_rowwise: one workgroup per row, the packed int8 at the front of <paramref name="dst"/> and the scales after them.</summary>
     private void QuantizeInt8Rows(VulkanBuffer src, VulkanBuffer dst, int rows, int k)
     {
