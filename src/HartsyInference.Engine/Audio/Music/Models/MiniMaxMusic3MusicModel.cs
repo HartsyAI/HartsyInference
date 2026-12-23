@@ -237,7 +237,7 @@ internal static class MiniMaxMusic3MusicModel
                 {
                     foreach (LlmStage stage in placement.Stages)
                     {
-                        stage.Backend.PreloadWeights(languageModel.EnumerateStageWeights(stage));
+                        stage.Backend.PreloadWeights(languageModel.EnumerateStageWeights(stage, includeRedundantSplits: quant is not null));
                     }
                     backend.PreloadWeights(languageModel.EnumerateHeadWeights());
                 }
@@ -403,7 +403,8 @@ internal static class MiniMaxMusic3MusicModel
         Dictionary<IBackend, long> needed = new(ReferenceEqualityComparer.Instance);
         foreach (LlmStage stage in placement.Stages)
         {
-            long weights = model.EnumerateStageWeights(stage).Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+            long weights = model.EnumerateStageWeights(stage, includeRedundantSplits: quantized)
+                .Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
             // Two branches, keys and values, eight KV heads of width 128. F16 is used only when supported.
             int elementBytes = quantized && primary.SupportsF16KvCache ? 2 : 4;
             long kv = (long)(stage.EndLayer - stage.StartLayer) * cacheLength * 2 * 2 * 8 * 128 * elementBytes;

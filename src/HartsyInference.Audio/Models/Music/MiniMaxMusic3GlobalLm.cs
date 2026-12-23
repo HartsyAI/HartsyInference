@@ -228,6 +228,11 @@ public sealed unsafe class MiniMaxMusic3GlobalLm : IDisposable
     public IEnumerable<Tensor> EnumerateStageWeights(LlmStage stage)
         => _backbone.EnumerateStageWeights(stage.StartLayer, stage.EndLayer, stage.StartLayer == 0, stage.EndLayer == NumLayers);
 
+    /// <summary>Decoder weights for one stage with optional split originals alongside fused projections.</summary>
+    public IEnumerable<Tensor> EnumerateStageWeights(LlmStage stage, bool includeRedundantSplits)
+        => _backbone.EnumerateStageWeights(stage.StartLayer, stage.EndLayer, stage.StartLayer == 0,
+            stage.EndLayer == NumLayers, includeRedundantSplits);
+
     /// <summary>Semantic head weights used on the primary backend independently of decoder placement.</summary>
     public IEnumerable<Tensor> EnumerateHeadWeights()
     {

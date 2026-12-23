@@ -94,6 +94,11 @@ public sealed class Qwen3Model : IDisposable
     public IEnumerable<Tensor> EnumerateStageWeights(int startLayer, int endLayer, bool isFirstStage, bool isLastStage)
         => _transformer.EnumerateStageWeights(startLayer, endLayer, isFirstStage, isLastStage, includeRedundantSplits: true);
 
+    /// <summary>Weights owned by one stage, with optional split originals alongside fused projections.</summary>
+    public IEnumerable<Tensor> EnumerateStageWeights(int startLayer, int endLayer, bool isFirstStage, bool isLastStage,
+        bool includeRedundantSplits)
+        => _transformer.EnumerateStageWeights(startLayer, endLayer, isFirstStage, isLastStage, includeRedundantSplits);
+
     private void ThrowIfDisposed()
     {
         if (_disposed != 0) throw new ObjectDisposedException(nameof(Qwen3Model));
