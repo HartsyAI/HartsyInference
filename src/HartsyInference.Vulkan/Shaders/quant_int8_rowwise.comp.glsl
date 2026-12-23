@@ -22,7 +22,7 @@ layout(push_constant) uniform Push {
 
 #include "quant_scale.glsl"
 
-shared uint warp_max[64];
+shared uint warp_max[gl_WorkGroupSize.x];
 shared uint gScaleBits;
 
 int quantOne(float v, float inv) {
