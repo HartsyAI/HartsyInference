@@ -110,7 +110,7 @@ internal static class FishAudioDrama3Model
             owned.Insert(0, pipeline);
             pipeline.LoadWeights(model, codecWeights,
                 FishAudioDrama3Config.MaxPromptRows + FishAudioDrama3Config.DefaultMaxNewFrames);
-            MoeExpertOffload? offload = Place(backend, pipeline.Model!, CodecWeightBudget(codecWeights.Values));
+            MoeExpertOffload? offload = Place(backend, pipeline.Model!, CodecWeightBudget(codecWeights));
             if (offload is not null) owned.Insert(1, offload);
             Logs.Info($"{LogTag} Loaded {variant.Repo} at {variant.Precision} (Qwen3.5-MoE + codebook tower + ModifiedDAC, 44.1 kHz).");
 
@@ -203,11 +203,13 @@ internal static class FishAudioDrama3Model
     }
 
     /// <summary>Conservatively budgets F32 codec weights for the encoder and decoder, including composed weight-norm copies.</summary>
-    internal static long CodecWeightBudget(IEnumerable<Tensor> weights)
+    internal static long CodecWeightBudget(IReadOnlyDictionary<string, Tensor> weights)
     {
         long bytes = 0;
-        foreach (Tensor weight in weights)
+        foreach ((string name, Tensor weight) in weights)
         {
+            // DacOps constructs its attention window, so stored causal masks are never loaded.
+            if (weight.DType == DType.Bool && name.EndsWith(".causal_mask", StringComparison.Ordinal)) continue;
             bytes = checked(bytes + checked(weight.ElementCount * sizeof(float) * 2));
         }
         return bytes;

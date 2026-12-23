@@ -32,8 +32,13 @@ public sealed class Drama3PlacementBudgetTests
     {
         using Tensor a = new(new TensorShape(2, 3), DType.BF16);
         using Tensor b = new(new TensorShape(7), DType.F32);
-        long codec = FishAudioDrama3Model.CodecWeightBudget([a, b]);
+        using Tensor mask = new(new TensorShape(16, 16), DType.Bool);
+        long codec = FishAudioDrama3Model.CodecWeightBudget(new Dictionary<string, Tensor>
+        {
+            ["weight_a"] = a, ["weight_b"] = b, ["quantizer.post_module.causal_mask"] = mask,
+        });
         Assert.Equal(104, codec);
+        Assert.Equal(2048, FishAudioDrama3Model.CodecWeightBudget(new Dictionary<string, Tensor> { ["other_bool"] = mask }));
         const long gib = 1L << 30;
         TextPlacementDemand baseline = new(4 * gib, 20 * gib, 4, 1024, 1024);
         TextPlacementDemand withCodec = baseline with { DenseBytes = baseline.DenseBytes + codec, KvFixedBytes = 1312 };
