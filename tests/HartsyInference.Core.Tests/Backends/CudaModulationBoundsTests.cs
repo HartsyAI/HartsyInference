@@ -84,6 +84,34 @@ public sealed class CudaModulationBoundsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => CudaBackend.ValidateIndexedModulation(residual, value, residual, table, null, ids));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(153)]
+    [InlineData(8192)]
+    [InlineData(16387)]
+    public void IndexScanReportsFirstInvalidRowAfterEachEdit(int rows)
+    {
+        using Tensor table = new(new TensorShape(7, 3), DType.F32);
+        using Tensor ids = new(new TensorShape(rows + 1), DType.I32);
+        ModulationSpec mod = ModulationSpec.RowIndexed(table, null, 3, ids, ScaleMode.Raw);
+        Span<int> data = ids.AsSpan<int>();
+        data.Fill(6);
+        data[rows] = -1;
+        CudaBackend.ValidateModulationIndices(mod, rows, 3);
+
+        data[rows - 1] = 7;
+        ArgumentOutOfRangeException tail = Assert.Throws<ArgumentOutOfRangeException>(
+            () => CudaBackend.ValidateModulationIndices(mod, rows, 3));
+        Assert.Equal(7, tail.ActualValue);
+        Assert.Contains($"Modulation row {rows - 1} ", tail.Message);
+
+        data[rows / 2] = int.MinValue;
+        ArgumentOutOfRangeException first = Assert.Throws<ArgumentOutOfRangeException>(
+            () => CudaBackend.ValidateModulationIndices(mod, rows, 3));
+        Assert.Equal(int.MinValue, first.ActualValue);
+        Assert.Contains($"Modulation row {rows / 2} ", first.Message);
+    }
+
     [Fact]
     public void PackedFallbackRespectsBothOffsetsAndStride()
     {
