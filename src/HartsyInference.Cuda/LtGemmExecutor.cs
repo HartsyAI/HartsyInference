@@ -1,8 +1,9 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HeuristicResult = HartsyInference.Cuda.CublasLtApi.HeuristicResult;
+using MatmulAlgo = HartsyInference.Cuda.CublasLtApi.MatmulAlgo;
 
 namespace HartsyInference.Cuda;
 
@@ -56,24 +57,6 @@ public sealed unsafe class LtGemmExecutor : IDisposable
     internal readonly record struct PlanKey(int M, int N, int K, int AbType, int DType, int ComputeType, int ScaleType,
         int Epilogue, bool HasBias, uint AlignA, uint AlignB, uint AlignC, uint AlignD, ulong AlignBias,
         ulong WorkspaceLimitBytes);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MatmulAlgo
-    {
-        public fixed ulong Data[8];
-    }
-
-    // Native cublasLtMatmulHeuristicResult_t. CUDA 12/13 use a 64-byte algo, size_t workspace,
-    // cublasStatus_t state, float wavesCount, and four reserved ints (96 bytes on the supported x64 targets).
-    [StructLayout(LayoutKind.Sequential)]
-    private struct HeuristicResult
-    {
-        public MatmulAlgo Algo;
-        public nuint WorkspaceSize;
-        public int State;
-        public float WavesCount;
-        public fixed int Reserved[4];
-    }
 
     private sealed class Plan
     {

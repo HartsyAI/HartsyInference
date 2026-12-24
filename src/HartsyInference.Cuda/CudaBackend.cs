@@ -1963,10 +1963,16 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>The int8 IMMA GEMM into an int32 accumulator, then the dequant+bias(+GELU) epilogue — the step the W8A8 branch and the resident int8 chain share. <paramref name="gemmRows"/> is what the GEMM runs over (the resident chain pads it to 32); the epilogue reads only <paramref name="rows"/>.</summary>
     private void RunInt8GemmDequant(ulong weight, ulong act8, ulong out32, int gemmRows, ulong rowScale, ulong weightScale,
-        ulong biasF32, ulong output, int rows, int n, int k, bool outF16, uint actMode)
+        ulong biasF32, ulong output, int rows, int n, int k, bool outF16, uint actMode,
+        in Int8GemmExecutor.PreparedMatmul plan = default)
     {
         using (NvtxRange.PushFine("Int8.Gemm"))
-            Int8Gemm.Run(weight, act8, out32, gemmRows, n, k, _stream.Handle);
+        {
+            if (plan.IsSupported)
+                Int8Gemm.RunPrepared(weight, act8, out32, in plan, _stream.Handle);
+            else
+                Int8Gemm.Run(weight, act8, out32, gemmRows, n, k, _stream.Handle);
+        }
         using (NvtxRange.PushFine("Int8.Dequant"))
             _kernels!.LaunchW8A8DequantBias(output, out32, rowScale, weightScale, biasF32,
                 rows, n, _stream.Handle, outF16: outF16, actMode: actMode);
@@ -2493,12 +2499,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // weight.DataPointer BEFORE this call touches the transfer caches (a mid-forward DataPointer read on a
         // device-cached tensor trips the lazy-sync consume and the outer finally would double-free pWeight —
         // bisected 2026-07-23, W8A8ReproTemp).
-        bool w8a8 = !rowRange && EnableW8A8 && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
+        bool w8a8Candidate = !rowRange && EnableW8A8 && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
             && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
             && weight.Shape.Rank == 2 && k % 4 == 0 && n % 4 == 0
             && (weight.DType == DType.F16 || weight.DType == DType.BF16 || weight.DType == DType.F32)
             && (input.DType == DType.F16 || input.DType == DType.F32)
             && (output.DType == DType.F16 || output.DType == DType.F32);
+        using Int8GemmExecutor.PreparedMatmul w8a8Plan = w8a8Candidate ? Int8Gemm.TryPrepare(m, n, k) : default;
+        bool w8a8 = w8a8Plan.IsSupported;
         if (w8a8 && CaptureW8A8Operands is { } capture)
         {
             CaptureW8A8Operands = null;
@@ -2891,7 +2899,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         biasF32 = CastIfNeeded(pBias, bias.DType, DType.F32, bias.ElementCount, out pBiasCast);
                     // Unpadded and unchunked: m >= 32 here, and the whole [m, n] int32 accumulator is one buffer.
                     RunInt8GemmDequant(w8Combined, pAct8, pOut32, m, pRowScale, wScaleDev, biasF32,
-                        pOutput, m, n, k, output.DType == DType.F16, actMode: 0);
+                        pOutput, m, n, k, output.DType == DType.F16, actMode: 0, plan: in w8a8Plan);
                 }
                 finally
                 {
