@@ -90,7 +90,9 @@ public sealed unsafe class MiniMaxMusic3ArPipeline : IDisposable
         // request changed the setting between them. Once per generation is also what the knob's Runtime scope
         // means; this was a readonly field bound in the constructor, and the pipeline is built during model load
         // and then cached and reused, so every later request inherited whatever the first load happened to see.
-        bool batchCfg = EngineKnobs.Mm3CfgBatch.Value;
+        // Batched and graph decode currently execute on one backend. Staged decode runs each branch
+        // through the shared layer-split transformer instead.
+        bool batchCfg = _languageModel.Placement is null && EngineKnobs.Mm3CfgBatch.Value;
         int codebooks = MiniMaxMusic3DepthDecoder.NumCodebooks;
         int hidden = MiniMaxMusic3GlobalLm.HiddenSize;
         List<float[]> frames = new List<float[]>(Math.Min(frameLimit, 1024));

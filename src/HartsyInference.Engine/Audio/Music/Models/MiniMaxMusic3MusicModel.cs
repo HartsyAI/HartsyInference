@@ -4,6 +4,7 @@ using HartsyInference.Audio.Models.Music;
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -12,6 +13,8 @@ using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Placement;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -48,6 +51,7 @@ internal static class MiniMaxMusic3MusicModel
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
+        SupportsLayerSharding = true,
         ResolveFiles = ResolveFilesAsync,
         CacheKey = selector =>
             $"{ResolveRepo(selector.Variant)}|{ResolveQuant(selector.Variant) ?? "bf16"}|{selector.LocalPath ?? ""}",
@@ -213,6 +217,15 @@ internal static class MiniMaxMusic3MusicModel
             int steps = request.InferSteps.Filled();
             float cfgScale = (float)request.CfgScale.Filled();
 
+            if (context.IsSharded)
+            {
+                int cacheLength = conditional.Length + frames + 2;
+                languageModel.Placement = BuildLanguagePlacement(context, languageModel, depthDecoder,
+                    conditionEncoder, dit, vocoder, cacheLength, quant is not null);
+                VerifySplitMemory(languageModel.Placement, backend, languageModel, depthDecoder, conditionEncoder, dit,
+                    vocoder, cacheLength, quant is not null);
+            }
+
             long autoregressiveStart = Environment.TickCount64;
             float[] frameHiddens;
             int produced;
@@ -220,7 +233,18 @@ internal static class MiniMaxMusic3MusicModel
             // batch (the finally would never run), leaving the card full for all later generations.
             try
             {
-                backend.PreloadWeights(languageModel.EnumerateWeights());
+                if (languageModel.Placement is { } placement)
+                {
+                    foreach (LlmStage stage in placement.Stages)
+                    {
+                        stage.Backend.PreloadWeights(languageModel.EnumerateStageWeights(stage, includeRedundantSplits: quant is not null));
+                    }
+                    backend.PreloadWeights(languageModel.EnumerateHeadWeights());
+                }
+                else
+                {
+                    backend.PreloadWeights(languageModel.EnumerateWeights());
+                }
                 backend.PreloadWeights(depthDecoder.EnumerateWeights());
                 (frameHiddens, produced) = autoregressive.Generate(backend, conditional, unconditional, frames,
                     request.Seed ?? 0,
@@ -229,7 +253,24 @@ internal static class MiniMaxMusic3MusicModel
             finally
             {
                 backend.Sync();
-                backend.FreeWeights(languageModel.EnumerateWeights());
+                if (languageModel.Placement is { } placement)
+                {
+                    foreach (LlmStage stage in placement.Stages)
+                    {
+                        stage.Backend.Sync();
+                        stage.Backend.FreeWeights(languageModel.EnumerateStageWeights(stage));
+                        if (!ReferenceEquals(stage.Backend, backend))
+                        {
+                            stage.Backend.FreeActivations();
+                            stage.Backend.TrimMemoryPool();
+                        }
+                    }
+                    backend.FreeWeights(languageModel.EnumerateHeadWeights());
+                }
+                else
+                {
+                    backend.FreeWeights(languageModel.EnumerateWeights());
+                }
                 backend.FreeWeights(depthDecoder.EnumerateWeights());
             }
             long autoregressiveMs = Environment.TickCount64 - autoregressiveStart;
@@ -292,6 +333,110 @@ internal static class MiniMaxMusic3MusicModel
             .. languageLoaders, .. depthLoaders, .. conditionLoaders, .. ditLoaders, .. vocoderLoaders,
         ];
         return new MusicRunner(vocoder.SampleRate, Synth, keep);
+    }
+
+    /// <summary>Plans the decoder's contiguous stages using the engine's configured devices and ratios.</summary>
+    private static LlmPlacement BuildLanguagePlacement(MusicLoadContext context, MiniMaxMusic3GlobalLm model,
+        MiniMaxMusic3DepthDecoder depth, MiniMaxMusic3ConditionEncoder condition, MiniMaxMusic3Dit dit,
+        MiniMaxMusic3Vocoder vocoder, int cacheLength, bool quantized)
+    {
+        long totalBytes = model.EnumerateWeights().Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+        string[] devices = [.. context.ShardStages!.Select(stage => stage.Selector)];
+        IReadOnlyList<LlmStagePlan> plan = PlacementPlanner.LlmSplitPlan(
+            devices, context.ShardRatios, model.NumLayers, totalBytes / model.NumLayers);
+        List<LlmStage> stages = new(plan.Count);
+        foreach (LlmStagePlan stage in plan)
+        {
+            IBackend backend = context.ShardStages!.First(item => item.Selector == stage.Device).Backend;
+            stages.Add(new LlmStage(backend, stage.StartLayer, stage.EndLayer));
+        }
+        // The shared planner divides by available VRAM, but this pipeline also keeps the head and depth model
+        // on the primary. For automatic two-card placement, find the nearest cut that actually passes the
+        // same per-stage budget check used at admission. An explicit ratio is never silently overridden.
+        if (stages.Count == 2 && context.ShardRatios is null)
+        {
+            int preferred = stages[0].EndLayer;
+            int cut = SelectFeasibleCut(model.NumLayers, preferred, candidate =>
+            {
+                LlmPlacement trial = new([new LlmStage(stages[0].Backend, 0, candidate),
+                    new LlmStage(stages[1].Backend, candidate, model.NumLayers)]);
+                try
+                {
+                    VerifySplitMemory(trial, context.Backend, model, depth, condition, dit, vocoder, cacheLength, quantized);
+                    return true;
+                }
+                catch (OutOfVramException)
+                {
+                    return false;
+                }
+            });
+            if (cut > 0)
+            {
+                stages[0] = new LlmStage(stages[0].Backend, 0, cut);
+                stages[1] = new LlmStage(stages[1].Backend, cut, model.NumLayers);
+            }
+        }
+        Logs.Info("[Audio][MiniMaxMusic3] Language model layer split: "
+            + string.Join(" + ", stages.Select((stage, i) => $"{plan[i].Device}[{stage.StartLayer},{stage.EndLayer})")) + ".");
+        return new LlmPlacement(stages);
+    }
+
+    /// <summary>Finds the valid interior boundary closest to the shared planner's preferred cut.</summary>
+    internal static int SelectFeasibleCut(int layerCount, int preferred, Func<int, bool> fits)
+    {
+        for (int distance = 0; distance < layerCount; distance++)
+        {
+            int lower = preferred - distance;
+            if (lower > 0 && lower < layerCount && fits(lower)) return lower;
+            int upper = preferred + distance;
+            if (distance > 0 && upper > 0 && upper < layerCount && fits(upper)) return upper;
+        }
+        return -1;
+    }
+
+    /// <summary>Checks every participating device before uploading the split decoder. The estimate includes both
+    /// guidance caches, the primary's semantic head and depth decoder, and the shared decoder's device headroom.</summary>
+    private static void VerifySplitMemory(LlmPlacement placement, IBackend primary, MiniMaxMusic3GlobalLm model,
+        MiniMaxMusic3DepthDecoder depth, MiniMaxMusic3ConditionEncoder condition, MiniMaxMusic3Dit dit,
+        MiniMaxMusic3Vocoder vocoder, int cacheLength, bool quantized)
+    {
+        Dictionary<IBackend, long> needed = new(ReferenceEqualityComparer.Instance);
+        foreach (LlmStage stage in placement.Stages)
+        {
+            long weights = model.EnumerateStageWeights(stage, includeRedundantSplits: quantized)
+                .Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+            // Two branches, keys and values, eight KV heads of width 128. F16 is used only when supported.
+            int elementBytes = quantized && primary.SupportsF16KvCache ? 2 : 4;
+            long kv = (long)(stage.EndLayer - stage.StartLayer) * cacheLength * 2 * 2 * 8 * 128 * elementBytes;
+            needed.TryGetValue(stage.Backend, out long prior);
+            needed[stage.Backend] = checked(prior + weights + kv);
+        }
+        needed.TryGetValue(primary, out long primaryStage);
+        long heads = model.EnumerateHeadWeights().Concat(depth.EnumerateWeights())
+            .Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+        long flow = condition.EnumerateWeights().Concat(dit.EnumerateWeights())
+            .Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+        long decode = vocoder.EnumerateWeights().Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+        needed[primary] = Math.Max(primaryStage + heads, Math.Max(flow, decode));
+        foreach ((IBackend device, long bytes) in needed)
+        {
+            (long free, long total) = device.GetVramInfo();
+            VerifyDeviceBudget(free, total, bytes, device.Capabilities.Name);
+        }
+    }
+
+    /// <summary>Refuses unknown or insufficient memory for the split before any device weights are uploaded.</summary>
+    internal static void VerifyDeviceBudget(long free, long total, long bytes, string deviceName)
+    {
+        long budget = LlmPlacement.DeviceBudget(free, total, allWeights: true);
+        // Account for cache allocator rounding and transient conversions as well as the four-GiB runtime reserve.
+        long estimate = checked(bytes + bytes / 4);
+        if (total <= 0 || free <= 0 || estimate > budget)
+        {
+            throw new OutOfVramException($"MiniMax Music 3 cannot verify enough memory for its split on {deviceName}: "
+                + $"estimated {estimate >> 20} MiB plus runtime headroom, {free >> 20} MiB free. "
+                + "Wait for GPU memory or choose a smaller variant.");
+        }
     }
 
     /// <summary>The lyrics the model is sent: the caller's, or the model's own instrumental tag when the song is to have none (an empty prompt, or <c>Instrumental</c>).</summary>
