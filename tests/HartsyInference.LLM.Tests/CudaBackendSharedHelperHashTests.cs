@@ -72,6 +72,49 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         output.WriteLine($"EXERCISED: cuBLASLt declined {m}x{n}x{k} and dense output matched the default.");
     }
 
+    /// <summary>High precision protects a dense F32 projection even with a warm INT8 cache. F16 keeps its usual route.</summary>
+    [CudaDeviceFact]
+    public void HighPrecisionGemm_ProtectsF32AndKeepsF16W8A8()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        const int m = 64, k = 128;
+        using Tensor input = RandomF32(new TensorShape(m, k), 17);
+        using Tensor weight = RandomF32(new TensorShape(Rows, k), 18, 0.05f);
+        using Tensor halfInput = input.CastTo(DType.F16);
+        using Tensor halfWeight = weight.CastTo(DType.F16);
+
+        float[] Project(Tensor x, Tensor w, bool highPrecision, bool expectInt8)
+        {
+            backend.HighPrecisionGemm = highPrecision;
+            bool captured = false;
+            CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, _) => captured = true;
+            try
+            {
+                float[] values = RunLinear(backend, x, w, null, m);
+                Assert.Equal(expectInt8, captured);
+                Assert.All(values, value => Assert.True(float.IsFinite(value)));
+                return values;
+            }
+            finally
+            {
+                CudaBackend.CaptureW8A8Operands = null;
+            }
+        }
+
+        backend.EnableW8A8 = false;
+        float[] reference = Project(input, weight, true, false);
+        float[] halfReference = Project(halfInput, halfWeight, true, false);
+        backend.EnableW8A8 = true;
+        Assert.Equal(reference, Project(input, weight, true, false));
+        float[] quantized = Project(input, weight, false, true);
+        Assert.False(reference.AsSpan().SequenceEqual(quantized));
+        Assert.Equal(reference, Project(input, weight, true, false));
+        Assert.Equal(quantized, Project(input, weight, false, true));
+        float[] halfQuantized = Project(halfInput, halfWeight, false, true);
+        Assert.False(halfReference.AsSpan().SequenceEqual(halfQuantized));
+        Assert.Equal(halfQuantized, Project(halfInput, halfWeight, true, true));
+    }
+
     /// <summary>Scoped dense F32 products bypass W8A8 both before and after the same weight has an int8 cache entry.</summary>
     [CudaDeviceFact]
     public void F32Projection_BypassesW8A8AndRestoresIt()
