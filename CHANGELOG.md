@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.501
+
+- MiniMax Music 3 can split its autoregressive model across GPUs when it does not fit on one device.
+
 ## alpha.500
 
 - ControlFoley accepts converted safetensors for its VAE and vocoder at their original cache paths.
