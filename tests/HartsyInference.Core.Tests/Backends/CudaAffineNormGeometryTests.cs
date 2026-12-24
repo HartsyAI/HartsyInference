@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using Xunit;
@@ -6,6 +7,45 @@ namespace HartsyInference.Core.Tests.Backends;
 
 public sealed class CudaAffineNormGeometryTests
 {
+    [Fact]
+    public void OnlySignedBlockStrideRowsNeedTheLastIncrementToFit()
+    {
+        const int lastSafe = int.MaxValue - 255;
+        foreach (NormKind kind in new[] { NormKind.LayerNorm, NormKind.RmsNorm, NormKind.L2Norm })
+        {
+            CudaKernels.ValidateNormModulateWidth(kind, NormAxis.LastDim, lastSafe);
+            Assert.Throws<ArgumentOutOfRangeException>("width", () =>
+                CudaKernels.ValidateNormModulateWidth(kind, NormAxis.LastDim, lastSafe + 1));
+            CudaKernels.ValidateNormModulateWidth(kind, NormAxis.Channel, int.MaxValue);
+        }
+        CudaKernels.ValidateNormModulateWidth(NormKind.None, NormAxis.LastDim, int.MaxValue);
+
+        // Only inspect metadata. The ordinary F32 kernel uses unsigned loop indices.
+        using Tensor x = new(new TensorShape(1, lastSafe + 1), DType.F32);
+        using Tensor y = new(x.Shape, DType.F16);
+        CudaBackend.AffineNormGeometry(x, x, x, x, null);
+        Assert.Throws<ArgumentOutOfRangeException>("width", () => CudaBackend.AffineNormGeometry(y, x, x, x, null));
+        Assert.True(x.HostStorageNeverMaterialized);
+        Assert.True(y.HostStorageNeverMaterialized);
+    }
+
+    [Fact]
+    public void RequireBoundDequantizersAndRejectExternalScaleTensors()
+    {
+        using Tensor x = new(new TensorShape(1, 32), DType.F32);
+        using Tensor q = new(new TensorShape(32), DType.Q4_0);
+        using Tensor missing = new(q.Shape, DType.Q4_1);
+        using Tensor fp8 = new(q.Shape, DType.F8E4M3);
+        using Tensor scale = new(new TensorShape(1), DType.U8);
+        DType[] bound = [DType.Q4_0];
+        CudaBackend.AffineNormGeometry(x, x, q, fp8, null, bound);
+        Assert.Throws<NotSupportedException>(() => CudaBackend.AffineNormGeometry(x, x, missing, q, null, bound));
+        Assert.Throws<NotSupportedException>(() => CudaBackend.AffineNormGeometry(x, x, q, q, null, []));
+        fp8.QuantInfo = new QuantWeightInfo { Format = "mxfp8", BlockScale = scale };
+        Assert.Throws<NotSupportedException>(() => CudaBackend.AffineNormGeometry(x, x, q, fp8, 1, bound));
+        Assert.True(fp8.HostStorageNeverMaterialized);
+    }
+
     [Fact]
     public void PreserveFusedLayerNormAndUseTheKernelStorageForOtherPairs()
     {

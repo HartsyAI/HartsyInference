@@ -33,7 +33,7 @@ public sealed partial class CudaBackend
 
     /// <summary>Checks the 32-bit element offsets and grid used by the affine PTX kernels before uploading operands.</summary>
     internal static (int Rows, int Width, int Spatial, DType Storage) AffineNormGeometry(
-        Tensor output, Tensor input, Tensor weight, Tensor bias, int? groups)
+        Tensor output, Tensor input, Tensor weight, Tensor bias, int? groups, IReadOnlyCollection<DType>? ggufDequantTypes = null)
     {
         int rank = input.Shape.Rank;
         if (rank < (groups.HasValue ? 2 : 1))
@@ -52,8 +52,8 @@ public sealed partial class CudaBackend
         if (output.ElementCount != count)
             throw new ArgumentException($"Normalization needs {count} outputs, got {output.ElementCount}.", nameof(output));
         int width = (int)input.Shape[groups.HasValue ? 1 : rank - 1];
-        RequireAffine(weight, width, nameof(weight));
-        RequireAffine(bias, width, nameof(bias));
+        RequireAffine(weight, width, nameof(weight), ggufDequantTypes);
+        RequireAffine(bias, width, nameof(bias), ggufDequantTypes);
 
         if (groups is int g)
         {
@@ -70,17 +70,23 @@ public sealed partial class CudaBackend
         if (count / width > int.MaxValue)
             throw new ArgumentException("Too many LayerNorm rows for a CUDA launch.", nameof(input));
         // Preserve the single-pass NormModulate conversion used for F32 residuals feeding F16 branches.
-        DType storage = input.DType == DType.F32 && output.DType == DType.F16 ? DType.F16 : input.DType;
-        return ((int)(count / width), width, 1, storage);
+        bool fused = input.DType == DType.F32 && output.DType == DType.F16;
+        if (fused) CudaKernels.ValidateNormModulateWidth(NormKind.LayerNorm, NormAxis.LastDim, width);
+        return ((int)(count / width), width, 1, fused ? DType.F16 : input.DType);
 
         static bool Activation(DType type) => type == DType.F32 || type == DType.F16 || type == DType.BF16;
 
-        static void RequireAffine(Tensor tensor, int length, string name)
+        static void RequireAffine(Tensor tensor, int length, string name, IReadOnlyCollection<DType>? dequantTypes)
         {
             if (tensor.ElementCount != length)
                 throw new ArgumentException($"Normalization needs {length} elements in {name}, got {tensor.ElementCount}.", name);
-            if (Activation(tensor.DType) || (tensor.DType == DType.F8E4M3 && tensor.Fp8ScaleFactor == 1f)) return;
-            if (tensor.DType.IsQuantized && tensor.DType.BlockElementCount > 0 && length % tensor.DType.BlockElementCount == 0)
+            if (Activation(tensor.DType)) return;
+            // CastIfNeeded sees only the dtype. It cannot apply checkpoint scale tensors.
+            if (tensor.QuantInfo is not null)
+                throw new NotSupportedException($"CUDA normalization cannot unpack {name} with {tensor.QuantInfo.Format} metadata.");
+            if (tensor.DType == DType.F8E4M3 && tensor.Fp8ScaleFactor == 1f) return;
+            if (tensor.DType.IsQuantized && dequantTypes?.Contains(tensor.DType) == true
+                && tensor.DType.BlockElementCount > 0 && length % tensor.DType.BlockElementCount == 0)
                 return;
             throw new NotSupportedException($"Unsupported CUDA normalization {name} format {tensor.DType}.");
         }
@@ -88,7 +94,8 @@ public sealed partial class CudaBackend
 
     private void AffineNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, int? groups, float eps, bool silu)
     {
-        (int rows, int width, int spatial, DType storage) = AffineNormGeometry(output, input, weight, bias, groups);
+        (int rows, int width, int spatial, DType storage) = AffineNormGeometry(output, input, weight, bias, groups,
+            _kernels?.GgufDequantTypes);
         EnsureKernels();
         ulong x = 0, w = 0, b = 0, wCast = 0, bCast = 0, result = 0, temp = 0;
         try
