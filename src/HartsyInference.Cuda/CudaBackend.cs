@@ -2410,10 +2410,12 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         using (dequantized)
         {
             dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
+            // A host unpack drops QuantInfo. Keep the checkpoint's dense GEMM requirement on the recursive call.
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
-                    fuseGelu, preGate, preGateHeads, preGateHeadDim);
+                    fuseGelu, preGate, preGateHeads, preGateHeadDim,
+                    checkpointRequiresDenseGemm: weight.QuantInfo?.FullPrecisionMatMul == true);
             }
             finally
             {
@@ -2425,7 +2427,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     private unsafe void LinearCore(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
         int weightRowOffset, int weightRowCount, bool fuseGelu,
-        Tensor? preGate, int preGateHeads, int preGateHeadDim)
+        Tensor? preGate, int preGateHeads, int preGateHeadDim, bool checkpointRequiresDenseGemm = false)
     {
         using NvtxRange _nvtx = NvtxRange.Push(NvtxRange.ProfileShapes
             ? $"Linear m={input.ElementCount / weight.Shape[weight.Shape.Rank - 1]}x{weight.Shape[0]}x{weight.Shape[weight.Shape.Rank - 1]}"
@@ -2499,7 +2501,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // weight.DataPointer BEFORE this call touches the transfer caches (a mid-forward DataPointer read on a
         // device-cached tensor trips the lazy-sync consume and the outer finally would double-free pWeight —
         // bisected 2026-07-23, W8A8ReproTemp).
-        bool w8a8Candidate = !rowRange && EnableW8A8 && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
+        bool w8a8Candidate = !rowRange && EnableW8A8 && !checkpointRequiresDenseGemm && !weight.ForceF32Gemm
+            && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
             && !(HighPrecisionGemm && ResolveGemmDtype(input.DType, weight.DType) == DType.F32)
             && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
             && weight.Shape.Rank == 2 && k % 4 == 0 && n % 4 == 0
