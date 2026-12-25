@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.504
+
+- List local stem separators with their sample rates, checkpoint names and ordered sources. Separate stereo float samples with an installed Demucs checkpoint without downloading weights or converting to PCM16.
+
 ## alpha.503
 
 - Generate base color, roughness, ambient occlusion, 16-bit height and normal maps from a texture with Comfy Tatami.

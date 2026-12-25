@@ -24,6 +24,30 @@ public sealed class FxService : IFxService
     internal FxService(InferenceEngine engine) => _engine = engine;
 
     /// <inheritdoc/>
+    public (float[] Left, float[] Right)[] SeparateLocal(StemSeparatorInfo separator, string checkpoint,
+        float[] left, float[] right, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(separator);
+        ArgumentException.ThrowIfNullOrWhiteSpace(checkpoint);
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        cancel.ThrowIfCancellationRequested();
+        if (left.Length == 0 || left.Length != right.Length)
+            throw new ArgumentException("Expected two non-empty channels of the same length.");
+        if (!ModelCatalog.StemSeparators.Contains(separator) || separator.Family != "demucs")
+            throw new ArgumentException("Choose a supported separator from ModelCatalog.StemSeparators.", nameof(separator));
+        // A desktop editor can lose its local file after listing the inventory. Never fall back to a network fetch.
+        using DemucsRunner runner = FxCatalog.LoadDemucs(checkpoint, separator.Id);
+        cancel.ThrowIfCancellationRequested();
+        using IBackend backend = BackendFactory.Create("cpu");
+        (float[] Left, float[] Right)[] stems = runner.Separate(backend, left, right, cancel: cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (stems.Length != separator.Sources.Count || !runner.Sources.SequenceEqual(separator.Sources))
+            throw new InvalidDataException("The checkpoint's stem layout differs from its catalog entry.");
+        return stems;
+    }
+
+    /// <inheritdoc/>
     public Task<StemsResult> SeparateAsync(ModelSpec spec, FxSeparateRequest request, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -57,7 +81,7 @@ public sealed class FxService : IFxService
                 .GetOrLoadAsync(cacheKey, _ => Task.FromResult(FxCatalog.LoadDemucs(path, modelName)), ct).ConfigureAwait(false);
             long started = Environment.TickCount64;
             (float[] Left, float[] Right)[] stems = runner.Separate(backend, left, right,
-                request.Shifts, request.Overlap, request.Segment, request.Seed);
+                request.Shifts, request.Overlap, request.Segment, request.Seed, ct);
             IReadOnlyList<string> names = runner.Sources;
             Dictionary<string, byte[]> encoded = new Dictionary<string, byte[]>(stems.Length, StringComparer.Ordinal);
             for (int i = 0; i < stems.Length; i++)
