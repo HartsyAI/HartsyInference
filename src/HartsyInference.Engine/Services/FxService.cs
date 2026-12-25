@@ -40,7 +40,7 @@ public sealed class FxService : IFxService
         using DemucsRunner runner = FxCatalog.LoadDemucs(checkpoint, separator.Id);
         cancel.ThrowIfCancellationRequested();
         using IBackend backend = BackendFactory.Create("cpu");
-        (float[] Left, float[] Right)[] stems = runner.Separate(backend, left, right);
+        (float[] Left, float[] Right)[] stems = runner.Separate(backend, left, right, cancel: cancel);
         cancel.ThrowIfCancellationRequested();
         if (stems.Length != separator.Sources.Count || !runner.Sources.SequenceEqual(separator.Sources))
             throw new InvalidDataException("The checkpoint's stem layout differs from its catalog entry.");
@@ -81,7 +81,7 @@ public sealed class FxService : IFxService
                 .GetOrLoadAsync(cacheKey, _ => Task.FromResult(FxCatalog.LoadDemucs(path, modelName)), ct).ConfigureAwait(false);
             long started = Environment.TickCount64;
             (float[] Left, float[] Right)[] stems = runner.Separate(backend, left, right,
-                request.Shifts, request.Overlap, request.Segment, request.Seed);
+                request.Shifts, request.Overlap, request.Segment, request.Seed, ct);
             IReadOnlyList<string> names = runner.Sources;
             Dictionary<string, byte[]> encoded = new Dictionary<string, byte[]>(stems.Length, StringComparer.Ordinal);
             for (int i = 0; i < stems.Length; i++)

@@ -1,3 +1,6 @@
+using HartsyInference.Audio.Models.Demucs;
+using HartsyInference.Audio.Pipelines;
+using HartsyInference.Core.Backends;
 using HartsyInference.Engine.Registry;
 
 namespace HartsyInference.Engine.Tests;
@@ -15,6 +18,19 @@ public sealed class StemSeparatorTests
         Assert.Equal(names.Split(','), model.Sources);
         Assert.Equal(new[] { id + ".th", id + ".safetensors" }, model.CheckpointFiles);
         Assert.DoesNotContain(ModelCatalog.StemSeparators, item => item.Id == "htdemucs_ft");
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void CancellationReachesThePipelineBeforeTheFirstInference(int shifts)
+    {
+        using IBackend backend = BackendFactory.Create("cpu");
+        using DemucsPipeline pipeline = new(HtDemucsConfig.Htdemucs);
+        CancellationToken cancelled = new(true);
+        OperationCanceledException error = Assert.Throws<OperationCanceledException>(() =>
+            pipeline.Separate(backend, [0], [0], shifts, null, null, 0, cancelled));
+        Assert.Equal(cancelled, error.CancellationToken);
     }
 
     [Fact]
