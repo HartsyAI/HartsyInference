@@ -82,8 +82,8 @@ public partial interface IBackend : IDisposable
     void Linear(Tensor output, Tensor input, Tensor weight, Tensor? bias);
 
     /// <summary><see cref="Linear"/> without a bias, keeping the F32 input as it is: a backend whose quantized decode GEMV would round the
-    /// input to 8 bits first (CUDA's dp4a Q8_1 route) takes a kernel that reads it in F32 instead. Every other backend runs
-    /// <see cref="Linear"/>.</summary>
+    /// input to 8 bits first (CUDA's dp4a Q8_1 route) takes a kernel that reads it in F32 instead. CUDA dense F32 projections keep
+    /// their ordinary floating-point compute policy. Every other backend runs <see cref="Linear"/>.</summary>
     void LinearF32Input(Tensor output, Tensor input, Tensor weight) => Linear(output, input, weight, null);
 
     /// <summary>GEMM against a contiguous ROW RANGE of <paramref name="weight"/> — rows <c>[weightRowOffset,

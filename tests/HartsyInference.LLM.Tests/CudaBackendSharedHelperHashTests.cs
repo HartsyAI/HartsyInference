@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -414,6 +415,120 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         });
         Assert.Equal(before + 2, backend.HostDequantCount);
         Log("int8-hostdequant-bf16", int8Values);
+    }
+
+    [CudaDeviceFact]
+    public void ActiveAdjunctKeepsF32InputThroughHostUnpack()
+    {
+        const int k = 128, blocks = k / Nvfp4ResidentCodec.GroupSize;
+        using Tensor packed = new(new TensorShape(Rows, k), DType.F4E2M1);
+        // The scale grid addresses all logical rows but lacks the final row of the device tile.
+        using Tensor scale = new(new TensorShape(127, blocks), DType.F8E4M3);
+        using Tensor global = new(new TensorShape(1), DType.F32);
+        global.AsSpan<float>()[0] = 0.5f;
+        Random random = new(115);
+        random.NextBytes(packed.AsSpan<byte>());
+        scale.AsSpan<byte>().Fill(0x30);
+        packed.QuantInfo = new QuantWeightInfo { Format = "nvfp4", BlockScale = scale, GlobalScale = global };
+        using Tensor input = RandomF32(new TensorShape(Rows, k), 116);
+        using Tensor delta = RandomF32(new TensorShape(Rows, k), 117, scale: 0.05f);
+        using Tensor carried = packed.WithLowRankAdjunct(new LowRankAdjunct
+        {
+            Terms = [new LowRankAdjunctTerm { Down = delta, Scale = 1f }],
+        });
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        backend.EnableW8A8 = false;
+        float[] reference = RunLinear(backend, input, carried, null, Rows);
+        backend.EnableW8A8 = true;
+        long before = backend.HostDequantCount;
+        (float[] active, DType? captured) = RunWithCapture(backend, input, carried, null, Rows);
+        Assert.Equal(1L, backend.HostDequantCount - before);
+        Assert.Null(captured);
+        Assert.True(SameBytes(reference, active));
+        Assert.Equal(DType.BF16, RunWithCapture(backend, input, packed, null, Rows).CapturedWeight);
+    }
+
+    [CudaDeviceFact]
+    public void ActiveAdjunctKeepsF32InputAndReleasesTheOrdinaryRoute()
+    {
+        const int k = 128, n = 128, rank = 32;
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        using Tensor input = RandomF32(new TensorShape(Rows, k), 101);
+        using Tensor weight = RandomF32(new TensorShape(n, k), 102, scale: 0.05f);
+        using Tensor down = RandomF32(new TensorShape(rank, k), 103, scale: 0.1f);
+        using Tensor up = RandomF32(new TensorShape(n, rank), 104, scale: 0.1f);
+        AdjunctGate gate = new();
+        using Tensor carried = weight.WithLowRankAdjunct(new LowRankAdjunct
+        {
+            Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 1f, Gate = gate }],
+        });
+
+        backend.EnableW8A8 = true;
+        (float[] before, DType? initial) = RunWithCapture(backend, input, carried, null, Rows);
+        Assert.Equal(DType.F32, initial);
+        using (gate.Enable(1f))
+        {
+            backend.EnableW8A8 = false;
+            float[] reference = RunLinear(backend, input, carried, null, Rows);
+            backend.EnableW8A8 = true;
+            (float[] active, DType? captured) = RunWithCapture(backend, input, carried, null, Rows);
+            Assert.Null(captured);
+            Assert.True(SameBytes(reference, active));
+            Assert.False(SameBytes(before, active));
+        }
+        (float[] after, DType? resumed) = RunWithCapture(backend, input, carried, null, Rows);
+        Assert.Equal(DType.F32, resumed);
+        Assert.True(SameBytes(before, after));
+    }
+
+    [CudaDeviceFact]
+    public void HcGatedManyRowsKeepsF32Input()
+        => AssertHcReadKeepsF32Input(composed: false);
+
+    [CudaDeviceFact]
+    public void HcGatedComposedReadKeepsF32Input()
+        => AssertHcReadKeepsF32Input(composed: true);
+
+    private void AssertHcReadKeepsF32Input(bool composed)
+    {
+        const int groups = 4, dim = 32, width = groups * dim, rank = 128;
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        using Tensor input = RandomF32(new TensorShape(Rows, groups, dim), 91);
+        using Tensor norm = RandomF32(new TensorShape(width), 92, scale: 0.05f, offset: 1f);
+        using Tensor down = RandomF32(new TensorShape(rank, width), 93, scale: 0.02f);
+        using Tensor up = RandomF32(new TensorShape(width, rank), 94, scale: 0.05f);
+        using Tensor injectWeight = RandomF32(new TensorShape(groups, width), 95, scale: 0.02f);
+        using Tensor mixed = new(new TensorShape(Rows, dim), DType.F32);
+        using Tensor inject = new(new TensorShape(Rows, groups), DType.F32);
+        if (!composed)
+        {
+            Assert.False(backend.HcGatedReadIsFused(Rows, groups, dim, rank));
+            bool rowsLoaded = backend.Kernels!.HasHcGatedRowsKernels;
+            output.WriteLine($"HC rows module loaded {rowsLoaded}, enabled {EngineKnobs.HcGatedRows.Value}.");
+        }
+        bool w8a8Enabled = backend.EnableW8A8;
+        bool gatedQuantized = false;
+        CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, _) => gatedQuantized = true;
+        try
+        {
+            if (composed)
+                HcGatedCompose.Read(backend, mixed, inject, input, norm, down, up, injectWeight, 1e-6f);
+            else
+                backend.HcGatedRead(mixed, inject, input, norm, down, up, injectWeight, 1e-6f);
+        }
+        finally
+        {
+            CudaBackend.CaptureW8A8Operands = null;
+        }
+
+        DType? ordinaryWeight = RunWithCapture(backend, input, down, null, Rows).CapturedWeight;
+        Assert.Equal(w8a8Enabled, backend.EnableW8A8);
+        Assert.Equal(w8a8Enabled ? DType.F32 : (DType?)null, ordinaryWeight);
+        Assert.False(gatedQuantized, "The gated residual read dynamically quantized a floating-point projection.");
+        Assert.All(mixed.AsReadOnlySpan<float>().ToArray(), value => Assert.True(float.IsFinite(value)));
+        Assert.All(inject.AsReadOnlySpan<float>().ToArray(), value => Assert.True(float.IsFinite(value)));
     }
 
     private float[] RunFallback(CudaBackend backend, string name, Tensor input, Tensor weight, Tensor? bias, int m)

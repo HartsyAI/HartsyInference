@@ -2105,6 +2105,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// the F32 input read as it is).</remarks>
     public void LinearF32Input(Tensor output, Tensor input, Tensor weight)
     {
+        if (input.DType == DType.F32 && weight.DType == DType.F32)
+        {
+            LinearImpl(output, input, weight, null, cacheWeightCast: true, skipDynamicW8A8: true);
+            return;
+        }
         bool dp4a = EnableDp4aGemv;
         EnableDp4aGemv = false;
         try
@@ -2363,11 +2368,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// themselves when an adjunct is present, since the adjunct belongs between the GEMM and the activation.</remarks>
     private unsafe void LinearImpl(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
         int weightRowOffset = 0, int weightRowCount = -1, bool fuseGelu = false,
-        Tensor? preGate = null, int preGateHeads = 0, int preGateHeadDim = 0)
+        Tensor? preGate = null, int preGateHeads = 0, int preGateHeadDim = 0, bool skipDynamicW8A8 = false)
     {
+        LowRankAdjunct? adjunct = weight.LowRankAdjunct is { IsActive: true } active ? active : null;
+        // The base and the added factors share one F32 activation. Quantizing either path independently
+        // loses the agreement with a merged projection. Leave TF32 selection to the normal GEMM planner.
+        skipDynamicW8A8 |= adjunct is not null && input.DType == DType.F32 && output.DType == DType.F32;
         LinearCore(output, input, weight, bias, cacheWeightCast, weightRowOffset, weightRowCount, fuseGelu,
-            preGate, preGateHeads, preGateHeadDim);
-        if (weight.LowRankAdjunct is not { IsActive: true } adjunct)
+            preGate, preGateHeads, preGateHeadDim, skipDynamicW8A8);
+        if (adjunct is null)
         {
             return;
         }
@@ -2405,7 +2414,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Runs <see cref="LinearCore"/> on a host-dequantized copy of <paramref name="weight"/>, then releases it. Takes ownership of <paramref name="dequantized"/>.</summary>
     private void LinearOnHostDequant(Tensor dequantized, Tensor weight, Tensor output, Tensor input, Tensor? bias,
-        int weightRowOffset, int weightRowCount, bool fuseGelu, Tensor? preGate, int preGateHeads, int preGateHeadDim)
+        int weightRowOffset, int weightRowCount, bool fuseGelu, Tensor? preGate, int preGateHeads, int preGateHeadDim,
+        bool skipDynamicW8A8)
     {
         using (dequantized)
         {
@@ -2415,7 +2425,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
                     fuseGelu, preGate, preGateHeads, preGateHeadDim,
-                    checkpointRequiresDenseGemm: weight.QuantInfo?.FullPrecisionMatMul == true);
+                    skipDynamicW8A8: skipDynamicW8A8 || weight.QuantInfo?.FullPrecisionMatMul == true);
             }
             finally
             {
@@ -2427,7 +2437,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     private unsafe void LinearCore(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
         int weightRowOffset, int weightRowCount, bool fuseGelu,
-        Tensor? preGate, int preGateHeads, int preGateHeadDim, bool checkpointRequiresDenseGemm = false)
+        Tensor? preGate, int preGateHeads, int preGateHeadDim, bool skipDynamicW8A8)
     {
         using NvtxRange _nvtx = NvtxRange.Push(NvtxRange.ProfileShapes
             ? $"Linear m={input.ElementCount / weight.Shape[weight.Shape.Rank - 1]}x{weight.Shape[0]}x{weight.Shape[weight.Shape.Rank - 1]}"
@@ -2449,7 +2459,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             LinearOnHostDequant(Int8RoundingMode(weight) == 2
                     ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
                     : Int8ConvRotCodec.DequantToBf16(weight, int8Info.RowScale, int8Info.ConvRotGroupSize, int8Info.ReferenceRounding),
-                weight, output, input, bias, weightRowOffset, weightRowCount, fuseGelu, preGate, preGateHeads, preGateHeadDim);
+                weight, output, input, bias, weightRowOffset, weightRowCount, fuseGelu, preGate, preGateHeads, preGateHeadDim,
+                skipDynamicW8A8);
             return;
         }
 
@@ -2467,7 +2478,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     : packedInfo.DenseDType is { } dense
                         ? Nvfp4ResidentCodec.DequantToDense(weight, packedInfo.BlockScale, packedInfo.GlobalScale!, dense)
                         : Nvfp4ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale, packedInfo.GlobalScale!),
-                weight, output, input, bias, weightRowOffset, weightRowCount, fuseGelu, preGate, preGateHeads, preGateHeadDim);
+                weight, output, input, bias, weightRowOffset, weightRowCount, fuseGelu, preGate, preGateHeads, preGateHeadDim,
+                skipDynamicW8A8);
             return;
         }
 
@@ -2501,7 +2513,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // weight.DataPointer BEFORE this call touches the transfer caches (a mid-forward DataPointer read on a
         // device-cached tensor trips the lazy-sync consume and the outer finally would double-free pWeight —
         // bisected 2026-07-23, W8A8ReproTemp).
-        bool w8a8Candidate = !rowRange && EnableW8A8 && !checkpointRequiresDenseGemm && !weight.ForceF32Gemm
+        bool w8a8Candidate = !rowRange && EnableW8A8 && !skipDynamicW8A8 && !weight.ForceF32Gemm
             && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
             && !(HighPrecisionGemm && ResolveGemmDtype(input.DType, weight.DType) == DType.F32)
             && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
