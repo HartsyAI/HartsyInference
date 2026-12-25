@@ -4,6 +4,7 @@ using Xunit;
 namespace HartsyInference.Audio.Tests.Dsp;
 
 /// <summary>Checks the released checkpoints' spectral layout and inverse using impulses on different channels.</summary>
+[Trait("Category", "SyntheticSmoke")]
 public sealed class DeFormerSpectrumTests
 {
     [Fact]

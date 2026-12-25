@@ -22,4 +22,7 @@ public enum CatalogFeatures
 
     /// <summary>A speech isolator <c>fx separate</c> runs on the voice-isolator network (voice and background stems); it takes a backend choice.</summary>
     VoiceIsolator = 16,
+
+    /// <summary>A local checkpoint separator whose network runs on the selected device.</summary>
+    LocalDeviceSeparator = 32,
 }

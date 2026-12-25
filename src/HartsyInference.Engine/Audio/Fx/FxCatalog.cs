@@ -79,7 +79,8 @@ internal static class FxCatalog
         {
             HtDemucsConfig config = ConfigFor(id);
             return new StemSeparatorInfo("demucs", id, config.Sources, config.SampleRate, ".th", ".safetensors");
-        }).ToArray());
+        }).Concat(new[] { "deformer_s", "deformer_m" }.Select(id =>
+            new StemSeparatorInfo("deformer", id, DeFormerPipeline.Sources, DeFormerPipeline.SampleRate, ".pt"))).ToArray());
 
     /// <summary>Resolves the Demucs checkpoint path for a variant name (default <c>htdemucs</c>), auto-downloading the official Meta checkpoint on first use unless a local file (direct <paramref name="localPath"/>, or a user-placed <c>.th</c>/<c>.safetensors</c> already in the fx weights folder) is present.</summary>
     internal static async Task<string> EnsureDemucsPathAsync(string? modelName, string? localPath, CancellationToken cancel)

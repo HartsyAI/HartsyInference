@@ -7,7 +7,7 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Commands;
 
-/// <summary>Splits a mixed audio clip into stems with Demucs, saving one WAV per stem.</summary>
+/// <summary>Splits a mixed audio clip into stems, saving one WAV per stem.</summary>
 public sealed class FxSeparateCommand : Command<FxSeparateCommand.Settings>
 {
     /// <summary>Options for <c>hartsy fx separate</c>.</summary>
@@ -20,18 +20,18 @@ public sealed class FxSeparateCommand : Command<FxSeparateCommand.Settings>
 
         /// <summary>Model id, optionally with a variant (e.g. demucs:htdemucs_6s).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model: demucs, optionally 'demucs:<variant>' (htdemucs, htdemucs_6s, htdemucs_ft); kim-vocal-2; voice-isolator or voice-isolator-realtime (voice and background stems).")]
+        [Description("Model: demucs, optionally 'demucs:<variant>' (htdemucs, htdemucs_6s, htdemucs_ft); deformer:deformer_s or deformer:deformer_m (local CC BY-NC 4.0 checkpoint required); kim-vocal-2; voice-isolator or voice-isolator-realtime (voice and background stems).")]
         public string Model { get; init; } = "demucs";
 
-        /// <summary>Path to a local htdemucs checkpoint (.th/.safetensors).</summary>
+        /// <summary>Path to the local separator checkpoint.</summary>
         [CommandOption("--model-path")]
-        [Description("Path to a local htdemucs checkpoint (.th/.safetensors).")]
+        [Description("Path to a local checkpoint. DeFormer requires the original deformer_s.pt or deformer_m.pt.")]
         public string? ModelPath { get; init; }
 
-        /// <summary>Compute backend selector. Honoured by kim-vocal-2 (MDX-Net) and the voice isolator; Demucs always runs on the CPU.</summary>
+        /// <summary>Compute backend selector. Honoured by DeFormer, kim-vocal-2 (MDX-Net) and the voice isolator; Demucs always runs on the CPU.</summary>
         /// <remarks>Demucs' STFT/ISTFT has no CUDA/Vulkan implementation yet. The voice isolator runs on the engine's backend (CUDA or Vulkan), with a CPU rerun when the card is full.</remarks>
         [CommandOption("-b|--backend")]
-        [Description("Backend selector for kim-vocal-2 and the voice isolator (auto, cpu, cuda, vulkan). auto, the default, uses the GPU when there is one; pass cpu to keep the work off it. Demucs always runs on the CPU (its STFT has no GPU path).")]
+        [Description("Backend selector for DeFormer, kim-vocal-2 and the voice isolator (auto, cpu, cuda, vulkan). auto, the default, uses the GPU when there is one; pass cpu to keep the work off it. Demucs always runs on the CPU (its STFT has no GPU path).")]
         public string Backend { get; init; } = "auto";
 
         /// <summary>Directory to write the stems into.</summary>
@@ -52,15 +52,16 @@ public sealed class FxSeparateCommand : Command<FxSeparateCommand.Settings>
             return exitCode;
 
         // Demucs' STFT/ISTFT (DemucsSpec.Spec) only has a CPU implementation (CudaBackend.Stft throws
-        // NotSupportedException), so Demucs forces CPU whatever -b says. The MDX-Net separator and the voice isolator take -b:
+        // NotSupportedException), so Demucs forces CPU whatever -b says. DeFormer, the MDX-Net separator and the voice isolator take -b:
         // the isolator's STFT stays on the host, but its network runs on the requested backend.
-        CatalogFeatures features = ModelCatalog.Find(settings.Model)?.Features ?? CatalogFeatures.None;
-        bool usesBackend = features.HasFlag(CatalogFeatures.MdxNetSeparator) || features.HasFlag(CatalogFeatures.VoiceIsolator);
+        ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Fx);
+        CatalogFeatures features = spec.Catalog?.Features ?? CatalogFeatures.None;
+        bool usesBackend = features.HasFlag(CatalogFeatures.MdxNetSeparator) || features.HasFlag(CatalogFeatures.VoiceIsolator)
+            || features.HasFlag(CatalogFeatures.LocalDeviceSeparator);
         string backend = usesBackend ? settings.Backend : "cpu";
         ParamState parameters = new ParamState(Modality.Fx) { Backend = backend, Model = settings.Model, OutputDir = settings.Output };
         parameters.Put("mode", "separate");
 
-        ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Fx);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
 
         return CommandRunner.Run(Modality.Fx, spec, settings.Audio, parameters, backend, settings.Quiet,

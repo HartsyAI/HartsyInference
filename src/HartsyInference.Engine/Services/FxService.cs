@@ -9,8 +9,8 @@ using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>Audio-effects service: Demucs stem separation from a placed checkpoint, and Resemble-Enhance speech enhancement, both run on the shared audio device under the generation lock.</summary>
-public sealed class FxService : IFxService
+/// <summary>Audio-effects service: Demucs and DeFormer stem separation, and Resemble-Enhance speech enhancement, both run on the shared audio device under the generation lock.</summary>
+public sealed partial class FxService : IFxService
 {
     private readonly InferenceEngine _engine;
 
@@ -34,8 +34,12 @@ public sealed class FxService : IFxService
         cancel.ThrowIfCancellationRequested();
         if (left.Length == 0 || left.Length != right.Length)
             throw new ArgumentException("Expected two non-empty channels of the same length.");
-        if (!ModelCatalog.StemSeparators.Contains(separator) || separator.Family != "demucs")
+        if (!ModelCatalog.StemSeparators.Contains(separator))
             throw new ArgumentException("Choose a supported separator from ModelCatalog.StemSeparators.", nameof(separator));
+        if (separator.Family == "deformer")
+        {
+            return SeparateDeFormerAsync(separator, checkpoint, left, right, 0.5, cancel).GetAwaiter().GetResult();
+        }
         // A desktop editor can lose its local file after listing the inventory. Never fall back to a network fetch.
         using DemucsRunner runner = FxCatalog.LoadDemucs(checkpoint, separator.Id);
         cancel.ThrowIfCancellationRequested();
@@ -52,6 +56,10 @@ public sealed class FxService : IFxService
     {
         ArgumentNullException.ThrowIfNull(request);
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
+        if (DeFormerVariant(spec, selector, request) is { } variant)
+        {
+            return SeparateDeFormerClipAsync(variant, selector.LocalPath, request, cancel);
+        }
         if (IsMdxSeparator(selector, request))
         {
             return SeparateVocalsAsync(selector, request, cancel);
@@ -265,9 +273,9 @@ public sealed class FxService : IFxService
     {
         if (request.Shifts != 0 || request.Segment is not null)
         {
-            throw new ArgumentException("Shifts and Segment are Demucs options; Kim_Vocal_2 takes only Overlap.", nameof(request));
+            throw new ArgumentException("Shifts and Segment are Demucs options. This separator takes only Overlap.", nameof(request));
         }
-        if (request.Overlap is < 0 or >= 1)
+        if (request.Overlap is < 0 or >= 1 or double.NaN)
         {
             throw new ArgumentOutOfRangeException(nameof(request), "Overlap must be in [0, 1).");
         }

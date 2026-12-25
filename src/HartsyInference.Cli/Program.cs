@@ -167,9 +167,9 @@ public static class Program
             });
             config.AddBranch("fx", fx =>
             {
-                fx.SetDescription("Audio effects: stem separation (Demucs) and speech enhancement (Resemble-Enhance).");
+                fx.SetDescription("Audio effects: stem separation (Demucs, DeFormer) and speech enhancement (Resemble-Enhance).");
                 fx.AddCommand<FxSeparateCommand>("separate")
-                    .WithDescription("Split a mix into stems with Demucs (saves one WAV per stem).")
+                    .WithDescription("Split a mix into stems (saves one WAV per stem).")
                     .WithExample("fx", "separate", "mix.wav", "-m", "demucs");
                 fx.AddCommand<FxEnhanceCommand>("enhance")
                     .WithDescription("Denoise and enhance a recording with Resemble-Enhance (saves a WAV).")
