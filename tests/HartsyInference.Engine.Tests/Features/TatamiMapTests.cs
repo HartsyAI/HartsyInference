@@ -1,12 +1,35 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Tests;
 
 [Trait("Category", "SyntheticSmoke")]
 public sealed class TatamiMapTests
 {
+    [Fact]
+    public void RequestRejectsInvalidTexturesAndMapsBeforeLoadingWeights()
+    {
+        ImageData texture = new() { Width = 32, Height = 16, Rgb = new byte[32 * 16 * 3] };
+        MaterialRequest request = new() { Texture = texture, Maps = ["height", "normal", "ao"] };
+        Assert.Equal(request.Maps, TatamiMaterial.Validate(request).Select(map => map.Name));
+        Assert.Throws<ArgumentException>(() => TatamiMaterial.Validate(request with { Maps = [] }));
+        Assert.Throws<ArgumentException>(() => TatamiMaterial.Validate(request with { Maps = ["normal", "normal"] }));
+        Assert.Throws<ArgumentException>(() => TatamiMaterial.Validate(request with { Maps = ["../height"] }));
+        Assert.Throws<ArgumentException>(() => TatamiMaterial.Validate(request with { Texture = texture with { Width = 8, Height = 64 } }));
+        Assert.Throws<ArgumentException>(() => TatamiMaterial.Validate(request with { Texture = texture with { Rgb = [] } }));
+    }
+
+    [Fact]
+    public async Task CancelledSelectionNeverLoadsModels()
+    {
+        using InferenceEngine engine = new("cpu");
+        MaterialRequest request = new() { Texture = new() { Width = 16, Height = 16, Rgb = new byte[768] } };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.Images.GenerateMaterialAsync(request, new CancellationToken(true)));
+    }
+
     [Theory]
     [InlineData("basecolor", "albedo", "albedo", 3, 8)]
     [InlineData("normal", "normals", "normals", 3, 8)]

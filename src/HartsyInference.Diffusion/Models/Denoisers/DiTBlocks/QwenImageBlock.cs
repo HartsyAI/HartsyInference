@@ -11,6 +11,8 @@ namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 /// <summary>Qwen-Image dual-stream MMDiT block (<c>QwenImageTransformerBlock</c>). Maintains separate image and text streams with independent AdaLN-Zero modulation (12 params each: <c>shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp</c> for both <c>mod1</c> and <c>mod2</c>), QK-norm, and GELU(approximate) FFNs. Joint attention concatenates <c>[txt, img]</c> along the sequence dim and applies precomputed RoPE separately to image and text (image-only RoPE for image tokens; zero-position RoPE rows for text tokens). Mirrors <c>diffusers/models/transformers/transformer_qwenimage.py:QwenImageTransformerBlock.forward</c> 1:1.</summary>
 public sealed unsafe class QwenImageBlock : IStreamingBlock
 {
+    internal int? MaterialLayer { get; set; }
+
     /// <inheritdoc/>
     /// <remarks>Via <see cref="DType.ComputeByteCount"/>, not <c>ElementCount * SizeInBytes</c>: Qwen-Image ships as a
     /// Q4_K GGUF, and block-quantized dtypes report <c>SizeInBytes == 0</c> — the naive form would total this 20B
@@ -263,7 +265,15 @@ public sealed unsafe class QwenImageBlock : IStreamingBlock
         //         carries the global positions of its rows), the CP K/V rendezvous (queries stay local, keys cover the whole
         //         sequence), attention (QK RMS-norm bounds the scores), split, output projections, gated residuals ──
         AttentionCallContext joint;
-        if (batch == 1)
+        IJointAttentionWindows? windows = null;
+        if (MaterialLayer is int layer)
+        {
+            if (batch != 1 || cp is not null || refGrids is { Length: > 0 })
+                throw new NotSupportedException("Material attention requires one texture grid on one device.");
+            windows = new QwenMaterialWindows(rope, imgPackedH, imgPackedW, txtSeqLen, txtPositionStart, layer);
+            joint = default;
+        }
+        else if (batch == 1)
         {
             (Tensor ropeCos, Tensor ropeSin) = cp is null
                 ? rope.GetOrBuildJointTables(backend, imgPackedH, imgPackedW, txtSeqLen, txtPositionStart, refGrids ?? [])
@@ -284,7 +294,7 @@ public sealed unsafe class QwenImageBlock : IStreamingBlock
             };
         }
         Span<Tensor?> attended = [null, null];
-        _attention!.Attend(backend, [imgModulated, txtModulated], attended, new JointCallContext { Joint = joint, ReleaseInputs = true });
+        _attention!.Attend(backend, [imgModulated, txtModulated], attended, new JointCallContext { Joint = joint, Windows = windows, ReleaseInputs = true });
         Tensor imgAttnProj = _attention.ProjectOutput(backend, 0, attended[0]!);
         Tensor imgAfterAttn = imgModZero is null ? GatedResidual(backend, image, imgAttnProj, imgMod[2], imgShape)
             : GatedResidualSplit(backend, image, imgAttnProj, imgMod[2], imgModZero[2], imgShape, timestepZeroIndex);
