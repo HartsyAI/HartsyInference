@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.508
+
+- Improved Tatami height and roughness maps by giving the autoencoder the same wrapped border as ComfyUI.
+
 ## alpha.507
 
 - Added VRM 1.0 export for rigged GLBs with user-assigned humanoid joints and optional expression bindings.

@@ -23,10 +23,12 @@ Use one conditional branch with the stored embedding, noise disabled and Euler s
 | Path | Reuse | Material behavior |
 |---|---|---|
 | Qwen backbone | Swarm's `qwen-image-edit-plus` class, `QwenImageVariants`, `QwenImageRecipe`, `QuantizedWeightPolicy`, `QwenImageTransformer` | Use the 16-channel latent, two-by-two patches and timestep 0.5 from [Comfy's transformer](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/qwen_image/model.py). Generic Qwen editing uses a different conditioning path. |
-| Conditioning and loading | `CheckpointSource`, `LoraStack`, `QwenImagePipeline` and the VAE seamless scope | Start each pass on a copy of the base weight dictionary. Runtime LoRA terms stay with their map. Cancel at map and transformer block boundaries. |
+| Conditioning and loading | `CheckpointSource`, `LoraStack`, `QwenImagePipeline` and `VaeTiling` | Start each pass on a copy of the base weight dictionary. Runtime LoRA terms stay with their map. Cancel at map and transformer block boundaries. |
 | Outputs | `TatamiMap`, `Srgb`, `PngEncoder` | `IImagesService.GenerateMaterialAsync` returns the selected PNGs in request order. ThreeD stores those originals and records a separate per-step viewer assignment. |
 
 The material path uses the existing joint projections and attention layer. Image query blocks see a complete period of keys centered on the block. The rotary positions of wrapped keys change by one grid period. Text keys shift with the window. Text queries use the ordinary joint grid. See [ComfyUI's torus implementation](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/modules/torus.py). The CPU test compares the result to direct attention on a rolled 4×4 grid.
+
+The [reference VAE](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/sd.py#L1303-L1317) repeats the image on both axes before the encoder and the latent before the decoder. Repeat by 18 latent cells, or 144 pixels, on each side. Crop those cells after encoding and the corresponding pixels after decoding. Both attention and normalization see the extended field. Keep ordinary convolution padding inside each VAE pass. A 512² texture becomes 800² inside the VAE. The transformer still processes the original latent grid.
 
 ### Reproducing the check
 
@@ -37,6 +39,8 @@ For a real-weight run, set `HARTSY_GPU_TEST_KNOBS=paths.modelsRoot=<model root>`
 All twelve local files matched the hashes below. The base contains 3,613 entries including quantization metadata. Every adapter contains 723 rank-128 A/B pairs. Each pair's dimensions match the targeted base tensor after removing the `diffusion_model.` prefix. Each VAE contains 194 tensors. Stored albedo, depth and normals conditionings have 359, 338 and 354 tokens respectively, each of width 3,584.
 
 ### Reference comparison
+
+The measurements in this section and the larger comparisons below record the original convolution-only wrapping. See [the updated results](#whole-image-wrapping) for alpha.508.
 
 On 2026-12-24 an RTX 3060 12 GB ran all five adapters in the order below. Each pass matched 723 of 723 weights. The native run took 29 m 52 s with streamed weights. The highest of 835 device-wide memory samples was 3,458 MiB. Sampling can miss brief peaks and includes other GPU users. The pinned ComfyUI workflow took 22 m 17 s using PyTorch 2.6.0+cu124, with VRAM offload, asynchronous offload disabled and 4 GB reserved. Both used the same 256×256 input.
 
@@ -50,7 +54,7 @@ Values are decoded PNG samples divided by their integer maximum. The edge statis
 | Ambient occlusion | 8 | 0.010155 | 0.21569 | 0.97246 | 0.0102 / 0.0123 |
 | Normal | 8 | 0.001535 | 0.02353 | 0.99994 | 0.0009 / 0.0013 |
 
-Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The cause of this offset remains open.
+Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The whole-image comparison below isolates the effect of the VAE boundary treatment.
 
 ### Larger material comparisons
 
@@ -71,9 +75,49 @@ On 2026-12-24 the same RTX 3060 ran the five-map sequence on the 512×512 graysc
 
 Mean normal errors were 0.958° and 1.942°. Both height outputs preserved 16 bits. A repeat of the 256² diagnostic after these tests reproduced all five original native PNGs byte for byte. For each input, the native roughness-only run matched the roughness PNG in its five-map run. The signed mean difference (native minus upstream) was +0.03963 on the diagnostic, +0.03317 on brick and −0.00133 on grass. Switching the upstream VAE to FP32 gave roughness mean absolute errors of 0.041479, 0.030338 and 0.001626 respectively.
 
-These checks leave a material-dependent discrepancy, particularly on brick height. Neither the isolated adapter run nor the FP32 reference eliminated it. Avoid a global roughness correction. Compare encoded latents, velocity prediction and pre-normalization height samples next. The measurements describe agreement with ComfyUI, not physical material accuracy.
+Neither the isolated adapter run nor the FP32 VAE reference eliminated the roughness discrepancy on brick. The signed differences rule out a uniform correction. These measurements describe agreement with ComfyUI. They do not establish physical material accuracy.
 
 The isolated ThreeD consumer imported all five upstream maps. The saved files matched SHA-256, including the 16-bit height PNG. A browser check assigned them to a UV-mapped GLB, reloaded the project and restored its original material.
+
+### Whole-image wrapping
+
+On 2026-12-24 and 25 the RTX 3060 ran the same inputs with whole-image VAE wrapping at `8601e9002`. The reference PNGs and original native outputs above were unchanged. Each five-map run reproduced the new height and roughness pixels from the corresponding two-map run. Every map loaded 723 of 723 adapter tensors. All three height maps retained 16 bits.
+
+MAE is the mean absolute error against the upstream PNG, including every channel. Rim MAE uses only the outermost rows and columns, counting corners once. This differs from the opposing-edge statistic above. Maximum error and Pearson r describe the new output.
+
+| Input | Map | Old MAE | New MAE | Maximum error | Pearson r | Old rim MAE | New rim MAE |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Diagnostic | Base color | 0.007062 | 0.004643 | 0.149020 | 0.999808 | 0.089899 | 0.008221 |
+| Diagnostic | Roughness | 0.039627 | 0.006530 | 0.031373 | 0.996386 | 0.046636 | 0.006009 |
+| Diagnostic | Height | 0.033483 | 0.030946 | 0.123140 | 0.991329 | 0.027361 | 0.040111 |
+| Diagnostic | AO | 0.010155 | 0.005546 | 0.086275 | 0.996802 | 0.024560 | 0.006055 |
+| Diagnostic | Normal | 0.001535 | 0.000652 | 0.023529 | 0.999976 | 0.002125 | 0.000491 |
+| Brick | Base color | 0.006771 | 0.003873 | 0.023529 | 0.999621 | 0.032347 | 0.004242 |
+| Brick | Roughness | 0.033222 | 0.011380 | 0.047059 | 0.998255 | 0.038650 | 0.010310 |
+| Brick | Height | 0.056733 | 0.006525 | 0.141314 | 0.999722 | 0.137013 | 0.007554 |
+| Brick | AO | 0.001655 | 0.002621 | 0.019608 | 0.984390 | 0.012060 | 0.002214 |
+| Brick | Normal | 0.003302 | 0.001355 | 0.031373 | 0.999927 | 0.005244 | 0.001470 |
+| Grass | Base color | 0.003304 | 0.002271 | 0.023529 | 0.999106 | 0.029017 | 0.002355 |
+| Grass | Roughness | 0.001920 | 0.001006 | 0.007843 | 0.994436 | 0.010063 | 0.001128 |
+| Grass | Height | 0.019169 | 0.009964 | 0.164996 | 0.995243 | 0.059248 | 0.009090 |
+| Grass | AO | 0.019891 | 0.018093 | 0.254902 | 0.995889 | 0.035204 | 0.017428 |
+| Grass | Normal | 0.007818 | 0.003540 | 0.109804 | 0.999706 | 0.025014 | 0.003439 |
+
+Whole-image MAE decreased in 14 of 15 cases. Brick AO increased by 0.000966 despite improved maximum and rim errors. Diagnostic height improved overall but worsened at its rim. Mean normal errors were 0.207°, 0.407° and 0.898° for the diagnostic, brick and grass respectively. Roughness still differs by material. Against the FP32 VAE reference the new roughness MAEs were 0.004727, 0.014192 and 0.001185.
+
+Two alternating height-only comparisons on brick against `63a72f778` gave identical decoded samples within each build. The highest device-wide readings at 250 ms intervals rose from 2,572 to 2,710 MiB. The extra VAE context increases intermediate sizes. Caching and streaming make elapsed times variable. See [the run table](https://github.com/HartsyAI/HartsyInference/pull/2006) for the timings and digests.
+
+#### Height intermediates
+
+On 2026-12-25 a separate trace of the height adapter reproduced the prior native PNGs byte for byte and the reference height samples exactly. Compare the encoder output and denoised latent in the same 16-channel space. Apply [Wan21.process_in](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/latent_formats.py#L803-L851) to each ComfyUI latent in float32. Infer the reference velocity by subtracting the denoised result from the encoded input for this single noise-free step. Compare with the unpacked native transformer prediction. For depth, average the clamped RGB channels after decoding, before range normalization.
+
+| Input | Encoded MAE | Velocity MAE | Denoised MAE | Depth MAE | Depth range width, native / reference |
+|---|---:|---:|---:|---:|---:|
+| Diagnostic | 0.004046 | 0.080899 | 0.081309 | 0.026180 | 0.283849 / 0.213949 |
+| Brick | 0.002099 | 0.040248 | 0.040644 | 0.005244 | 0.910517 / 0.908854 |
+| Grass | 0.001883 | 0.081396 | 0.081108 | 0.007851 | 0.612455 / 0.642415 |
+
+Differences already exist before normalization. The latent and pixel columns use different units. These measurements do not isolate the contribution of transformer math from differences in its inputs or precision. A controlled follow-up would use the same encoded values for both predictions.
 
 ## Asset pins
 
