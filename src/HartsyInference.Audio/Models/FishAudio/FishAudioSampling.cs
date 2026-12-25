@@ -4,9 +4,8 @@ namespace HartsyInference.Audio.Models.FishAudio;
 
 /// <summary>Port of fish-speech's top-k / top-p draw for the Fish Audio models. Candidates are ranked by logit; the highest-ranked
 /// one is always kept, and a lower one only while it ranks under top-k and the inclusive cumulative probability up to it stays
-/// within top-p. The two models differ in which distribution that cumulative reads: S2 (<c>logits_to_probs</c>) filters the
-/// untempered distribution and applies temperature afterwards, Drama 3 (<c>sample_top_k_top_p</c>) tempers first and filters the
-/// tempered one (<paramref name="temperatureFirst"/>).</summary>
+/// within top-p. Drama 3's main-token draws can instead retain the token that crosses top-p, so end-of-speech remains selectable
+/// when it crosses the cutoff. S2 filters the untempered distribution and applies temperature afterwards; Drama 3 tempers first.</summary>
 public static class FishAudioSampling
 {
     /// <summary>Floor on the temperature, as upstream clamps it.</summary>
@@ -28,6 +27,11 @@ public static class FishAudioSampling
     /// <paramref name="logits"/> when no restriction is given). <paramref name="scratch"/> must hold every candidate.</summary>
     public static int Sample(ReadOnlySpan<float> logits, float temperature, float topP, int topK, ref uint rng, Scratch scratch,
         bool temperatureFirst, ReadOnlySpan<int> allowed = default)
+        => Sample(logits, temperature, topP, topK, ref rng, scratch, temperatureFirst, retainCrossing: false, allowed);
+
+    /// <summary>Draws a candidate with an explicit rule for the token that crosses the top-p boundary.</summary>
+    internal static int Sample(ReadOnlySpan<float> logits, float temperature, float topP, int topK, ref uint rng, Scratch scratch,
+        bool temperatureFirst, bool retainCrossing, ReadOnlySpan<int> allowed = default)
     {
         ArgumentNullException.ThrowIfNull(scratch);
         int n = allowed.IsEmpty ? logits.Length : allowed.Length;
@@ -52,8 +56,13 @@ public static class FishAudioSampling
         int kept = 0;
         for (; kept < keep; kept++)
         {
+            double before = cumulative;
             cumulative += Math.Exp((scratch.Values[kept] - max) * filterScale) / normalizer;
-            if (kept > 0 && cumulative > topP) break;
+            if (kept > 0 && cumulative > topP)
+            {
+                if (retainCrossing && before < topP) kept++;
+                break;
+            }
         }
 
         double total = 0;
