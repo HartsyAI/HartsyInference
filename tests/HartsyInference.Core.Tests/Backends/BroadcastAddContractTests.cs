@@ -26,6 +26,57 @@ public sealed class BroadcastAddContractTests
     }
 
     [Fact]
+    public void VulkanStorageChecksActualDescriptorSpanIncludingWordPadding()
+    {
+        const uint Limit = 128 * 1024 * 1024;
+        Assert.True(VulkanBackend.BroadcastAddGroups(Limit / 4L + 1, uint.MaxValue) > 0);
+        VulkanBackend.ValidateBroadcastAddStorage(Limit, 4, Limit, null, DType.F32, DType.F32);
+        Assert.Equal("hidden", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(Limit + 4, 4, Limit, null, DType.F32, DType.F32)).ParamName);
+        Assert.Equal("bias", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(Limit, Limit + 4, Limit, null, DType.F32, DType.F32)).ParamName);
+
+        VulkanBackend.ValidateBroadcastAddStorage(6, 2, 8, null, DType.F16, DType.F16);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(6, 2, 7, null, DType.F16, DType.F16));
+        VulkanBackend.ValidateBroadcastAddStorage(uint.MaxValue - 3, 4, uint.MaxValue, null, DType.F16, DType.F16);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(uint.MaxValue - 1, 4, uint.MaxValue, null, DType.F16, DType.F16));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(ulong.MaxValue, 4, uint.MaxValue, null, DType.F32, DType.F32));
+    }
+
+    [Fact]
+    public void VulkanStorageChecksSourceAndDestinationOfBiasCasts()
+    {
+        VulkanBackend.ValidateBroadcastAddStorage(12, 24, 24, 6, DType.F32, DType.F16);
+        Assert.Equal("bias", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(12, 24, 20, 6, DType.F32, DType.F16)).ParamName);
+        VulkanBackend.ValidateBroadcastAddStorage(12, 6, 12, 3, DType.F16, DType.F32);
+        VulkanBackend.ValidateBroadcastAddStorage(6, 3, 8, 3, DType.F8E4M3, DType.F16);
+        VulkanBackend.ValidateBroadcastAddStorage(12, 3, 12, 3, DType.F8E4M3, DType.F32);
+        Assert.Equal("bias", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(8, 3, 10, 3, DType.F8E4M3, DType.F32)).ParamName);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(4, 4, uint.MaxValue, long.MaxValue, DType.F16, DType.F32));
+    }
+
+    [Fact]
+    public void VulkanStorageChecksF32IntermediateOnlyForAnUncachedHalfToHalfBiasCast()
+    {
+        VulkanBackend.ValidateBroadcastAddStorage(12, 12, 24, 6, DType.BF16, DType.F16);
+        VulkanBackend.ValidateBroadcastAddStorage(12, 12, 24, 6, DType.F16, DType.BF16);
+        Assert.Equal("bias", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(12, 12, 20, 6, DType.BF16, DType.F16)).ParamName);
+        Assert.Equal("bias", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(12, 12, 20, 6, DType.F16, DType.BF16)).ParamName);
+
+        VulkanBackend.ValidateBroadcastAddStorage(12, 12, 20, null, DType.BF16, DType.F16);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            VulkanBackend.ValidateBroadcastAddStorage(12, 24, 20, null, DType.BF16, DType.F16));
+    }
+
+    [Fact]
     public void CpuChecksShapeBeforeReadingBias()
     {
         using CpuBackend backend = new();

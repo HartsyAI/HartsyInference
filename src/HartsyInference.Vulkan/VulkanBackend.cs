@@ -2951,13 +2951,18 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         bool castBias = bias.DType == DType.F32 || bias.DType == DType.F16 || bias.DType == DType.BF16 || bias.DType == DType.F8E4M3;
         BroadcastAddContract.Validate(hidden, bias, channels, spatial, allowSharedRow: true, castBias: castBias);
         uint groups = BroadcastAddGroups(hidden.ElementCount, Vk.MaxComputeWorkGroupCountX);
-        VulkanBuffer hBuf = GetBuffer(hidden);
-        VulkanBuffer bBuf = GetBuffer(bias);
 
-        // bias dtype must match hidden — cast if not
+        bool needsBiasCast = bias.DType != hidden.DType;
+        VulkanBuffer? cachedBias = null;
+        if (needsBiasCast) _xfer.TryGetWeightCast(bias, hidden.DType, out cachedBias);
+        bool runBiasCast = needsBiasCast && cachedBias is null;
+        ValidateBroadcastAddStorage(BroadcastAddOperandBytes(hidden), cachedBias?.Size ?? BroadcastAddOperandBytes(bias),
+            Vk.MaxStorageBufferRange, runBiasCast ? bias.ElementCount : null, bias.DType, hidden.DType);
+
+        VulkanBuffer hBuf = GetBuffer(hidden);
         VulkanBuffer? bOwned = null;
-        VulkanBuffer bEff = bBuf;
-        if (bias.DType != hidden.DType) (bEff, bOwned) = CastIfNeeded(bias, bBuf, hidden.DType);
+        VulkanBuffer bEff = cachedBias ?? GetBuffer(bias);
+        if (runBiasCast) (bEff, bOwned) = CastIfNeeded(bias, bEff, hidden.DType);
 
         try
         {
@@ -2987,6 +2992,33 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         if (elements <= 0 || elements > uint.MaxValue || elements > (long)maxGroupsX * LocalX1D)
             throw new ArgumentOutOfRangeException("hidden", "Vulkan BroadcastAdd exceeds the device dispatch limit.");
         return GroupCount(elements, LocalX1D);
+    }
+
+    private ulong BroadcastAddOperandBytes(Tensor tensor)
+        => _xfer.TryGetCached(tensor, out VulkanBuffer? resident) && resident is not null
+            ? resident.Size : (ulong)VulkanGpuTransferHelper.ByteSize(tensor);
+
+    /// <summary>Checks the whole-buffer descriptors used by the add and any required bias cast.</summary>
+    internal static void ValidateBroadcastAddStorage(ulong hiddenBytes, ulong biasBytes, uint maxBytes,
+        long? castElements, DType biasType, DType hiddenType)
+    {
+        ValidateBroadcastAddBufferRange(hiddenBytes, maxBytes, "hidden");
+        ValidateBroadcastAddBufferRange(biasBytes, maxBytes, "bias");
+        if (castElements is not long elements) return;
+
+        // CastIfNeeded converts between F16 and BF16 through F32. Other casts never bind a wider intermediate.
+        uint widestCast = (uint)(biasType == DType.F16 && hiddenType == DType.BF16 ||
+            biasType == DType.BF16 && hiddenType == DType.F16 ? DType.F32.SizeInBytes : hiddenType.SizeInBytes);
+        if (elements <= 0 || (ulong)elements > maxBytes / widestCast)
+            throw new ArgumentOutOfRangeException("bias", "Vulkan BroadcastAdd bias cast exceeds the device storage-buffer range.");
+        ValidateBroadcastAddBufferRange((ulong)elements * widestCast, maxBytes, "bias");
+    }
+
+    private static void ValidateBroadcastAddBufferRange(ulong bytes, uint maxBytes, string parameterName)
+    {
+        if (bytes == 0 || bytes > maxBytes || VulkanBufferFactory.VkBufferBytes(bytes) > maxBytes)
+            throw new ArgumentOutOfRangeException(parameterName,
+                $"Vulkan BroadcastAdd {parameterName} exceeds the device storage-buffer range of {maxBytes} bytes.");
     }
 
     #endregion

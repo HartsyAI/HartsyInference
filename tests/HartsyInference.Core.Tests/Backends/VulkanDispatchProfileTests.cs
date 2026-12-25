@@ -105,6 +105,48 @@ public sealed class VulkanDispatchProfileTests
         if (captured) AssertRow(profile, "Silu", 1, 1);
     }
 
+    [VulkanF16DeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void VulkanBroadcastAddReusesPreloadedBf16BiasCast()
+    {
+        string[] profile = RecordProfile(() =>
+        {
+            const int Channels = 3, Spatial = 43;
+            using VulkanBackend backend = GpuDevices.OpenVulkan();
+            backend.CacheWeightCasts = true;
+            using Tensor bias = new(new TensorShape(2, Channels), DType.BF16);
+            float[] offsets = [1.5f, -2.5f, 0.75f, 3f, 4.25f, -0.5f];
+            for (int i = 0; i < offsets.Length; i++)
+                bias.AsSpan<ushort>()[i] = TensorCasts.F32ToBf16Bits(offsets[i]);
+            long emptyCache = backend.MemoryStats.cachedTensorBytes;
+            backend.PreloadWeights([bias]);
+            long preloadedCache = backend.MemoryStats.cachedTensorBytes;
+
+            CheckCall(-1f, expectCached: false);
+            long convertedCache = backend.MemoryStats.cachedTensorBytes;
+            Assert.Equal(preloadedCache + bias.ElementCount * (sizeof(float) + sizeof(ushort)), convertedCache);
+            CheckCall(2f, expectCached: true);
+            Assert.Equal(convertedCache, backend.MemoryStats.cachedTensorBytes);
+            backend.FreeWeights([bias]);
+            Assert.Equal(emptyCache, backend.MemoryStats.cachedTensorBytes);
+
+            void CheckCall(float initial, bool expectCached)
+            {
+                using Tensor hidden = new(new TensorShape(2, Channels, Spatial), DType.F16);
+                hidden.AsSpan<Half>().Fill((Half)initial);
+                (long hits, long misses) = backend.GetTransferCacheStats();
+                backend.BroadcastAdd(hidden, bias, Channels, Spatial);
+                if (expectCached)
+                    Assert.Equal((hits + 1, misses + 1), backend.GetTransferCacheStats());
+                ReadOnlySpan<Half> result = hidden.AsReadOnlySpan<Half>();
+                for (int i = 0; i < result.Length; i++)
+                    Assert.Equal((Half)(initial + offsets[i / Spatial]), result[i]);
+            }
+        });
+        // The first call records BF16 -> F32 -> F16 and the add; the second only records the add.
+        AssertRow(profile, "BroadcastAdd", 2, 4);
+    }
+
     private static string[] RecordProfile(Action record)
     {
         string path = Path.GetTempFileName();
