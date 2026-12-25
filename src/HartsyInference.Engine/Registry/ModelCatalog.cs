@@ -9,6 +9,9 @@ public static class ModelCatalog
 {
     private static readonly List<CatalogEntry> Entries = Build();
 
+    /// <summary>Available single-checkpoint stereo music separators. Reading capabilities requires no device or weights.</summary>
+    public static IReadOnlyList<StemSeparatorInfo> StemSeparators => FxCatalog.StemSeparators;
+
     /// <summary>Every catalogued model in display order.</summary>
     public static IReadOnlyList<CatalogEntry> All => Entries;
 

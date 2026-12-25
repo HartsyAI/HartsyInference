@@ -7,6 +7,7 @@ using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Registry;
 using HartsyInference.ModelAssets.CheckpointConverters;
 
 namespace HartsyInference.Engine.Audio;
@@ -72,6 +73,14 @@ internal static class FxCatalog
         ["htdemucs_6s"] = "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
     };
 
+    /// <summary>Build from the same single-file variants and architecture configs that the loader actually supports.</summary>
+    internal static IReadOnlyList<StemSeparatorInfo> StemSeparators { get; } = Array.AsReadOnly(
+        DemucsCdnUrls.Keys.Select(id =>
+        {
+            HtDemucsConfig config = ConfigFor(id);
+            return new StemSeparatorInfo("demucs", id, config.Sources, config.SampleRate, ".th", ".safetensors");
+        }).ToArray());
+
     /// <summary>Resolves the Demucs checkpoint path for a variant name (default <c>htdemucs</c>), auto-downloading the official Meta checkpoint on first use unless a local file (direct <paramref name="localPath"/>, or a user-placed <c>.th</c>/<c>.safetensors</c> already in the fx weights folder) is present.</summary>
     internal static async Task<string> EnsureDemucsPathAsync(string? modelName, string? localPath, CancellationToken cancel)
     {
@@ -123,9 +132,18 @@ internal static class FxCatalog
         (IReadOnlyDictionary<string, Tensor> weights, IDisposable loader) = AudioCheckpoints.LoadFile(path);
         HtDemucsConfig config = ConfigFor(modelName);
         DemucsPipeline pipeline = new DemucsPipeline(config);
-        pipeline.LoadWeights(weights);
-        Logs.Info($"[Audio][Demucs] Loaded '{Path.GetFileName(path)}' ({config.NumSources} stems, 44.1 kHz).");
-        return new DemucsRunner(pipeline, loader);
+        try
+        {
+            pipeline.LoadWeights(weights);
+            Logs.Info($"[Audio][Demucs] Loaded '{Path.GetFileName(path)}' ({config.NumSources} stems, 44.1 kHz).");
+            return new DemucsRunner(pipeline, loader);
+        }
+        catch
+        {
+            pipeline.Dispose();
+            loader.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Resolves Kim_Vocal_2's <c>.onnx</c>: an explicit local path, else a file already in the fx weights folder, else the repo copy
