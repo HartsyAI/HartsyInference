@@ -33,8 +33,8 @@ layout(push_constant) uniform Push {
 
 const float MIN_NORMAL = 1.17549435e-38;
 
-shared float warp_max[64];   // one slot per subgroup of the workgroup, as in quant_int8_rowwise
-shared uint warp_nan[64];
+shared float warp_max[gl_WorkGroupSize.x];   // one slot per subgroup of the workgroup, as in quant_int8_rowwise
+shared uint warp_nan[gl_WorkGroupSize.x];
 shared float gScale;
 shared uint gNan;
 

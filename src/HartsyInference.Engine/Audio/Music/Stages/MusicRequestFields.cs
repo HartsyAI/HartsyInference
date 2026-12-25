@@ -24,6 +24,7 @@ internal static class MusicRequestFields
         Number(nameof(MusicRequest.TopP), r => r.TopP, (r, v) => r with { TopP = v }),
         Number(nameof(MusicRequest.RepetitionPenalty), r => r.RepetitionPenalty, (r, v) => r with { RepetitionPenalty = v }),
         Flag(nameof(MusicRequest.WholeSong), r => r.WholeSong, r => r with { WholeSong = true }),
+        Text(nameof(MusicRequest.Cleanup), r => r.Cleanup, (r, v) => r with { Cleanup = v }),
         Whole(nameof(MusicRequest.Bpm), r => r.Bpm, (r, v) => r with { Bpm = v }),
         Text(nameof(MusicRequest.KeyScale), r => r.KeyScale, (r, v) => r with { KeyScale = v }),
         Text(nameof(MusicRequest.TimeSignature), r => r.TimeSignature, (r, v) => r with { TimeSignature = v }),

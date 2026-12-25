@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Frontends;
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Audio.Streaming;
@@ -16,22 +17,38 @@ internal static class PiperModel
     /// <summary>Default English voice; its <c>.onnx</c> and <c>.onnx.json</c> auto-download on first use.</summary>
     private const string DefaultVoice = "en_US-lessac-medium";
 
+    private static string ResolveVoice(string variant) =>
+        string.IsNullOrWhiteSpace(variant) || variant.Equals("default", StringComparison.OrdinalIgnoreCase)
+            ? DefaultVoice : variant;
+
+    /// <summary>VITS scales duration, so a higher speaking speed needs a shorter length scale.</summary>
+    internal static float LengthScale(float normal, double? speed) =>
+        speed is > 0 && double.IsFinite(speed.Value) ? (float)(normal / Math.Clamp(speed.Value, 0.25, 4.0)) : normal;
+
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
     {
         ResolveRepo = _ => "rhasspy/piper-voices",
         VoiceSelectsWeights = true,
+        ResolveFiles = (variant, _) =>
+        {
+            string path = PiperPipeline.VoiceRepoPath(ResolveVoice(variant));
+            return Task.FromResult<IReadOnlyList<AudioModelFile>>(
+            [
+                new AudioModelFile($"{path}.onnx.json"),
+                new AudioModelFile($"{path}.onnx"),
+            ]);
+        },
         LoadAsync = async (_, variant, cancel) =>
         {
             // The variant IS the voice here (VoiceSelectsWeights) — each voice is its own .onnx download.
-            string voice = string.IsNullOrWhiteSpace(variant) || variant.Equals("default", StringComparison.OrdinalIgnoreCase)
-                ? DefaultVoice : variant;
+            string voice = ResolveVoice(variant);
             PiperPipeline pipeline = await PiperPipeline.LoadAsync(voice, ct: cancel).ConfigureAwait(false);
             Logs.Info($"[Audio][Piper] Loaded rhasspy/piper-voices {voice} (VITS 22.05 kHz).");
             return new StreamingTtsRunner(pipeline.SampleRate,
-                (backend, job) => pipeline.SynthesizeText(backend, job.Text, seed: job.Seed),
+                (backend, job) => pipeline.SynthesizeText(backend, job.Text, lengthScale: LengthScale(pipeline.DefaultLengthScale, job.Speed), seed: job.Seed),
                 // Synthesis is a long synchronous burn across every core; Task.Run keeps it off the consumer's thread.
                 (backend, job, ct) => SentenceChunkedSynthesis.StreamBySentence(job.Text, pipeline.SampleRate,
-                    (sentence, _) => pipeline.SynthesizeText(backend, sentence, seed: job.Seed),
+                    (sentence, _) => pipeline.SynthesizeText(backend, sentence, lengthScale: LengthScale(pipeline.DefaultLengthScale, job.Speed), seed: job.Seed),
                     static (work, token) => Task.Run(work, token),
                     SentenceSplitter.MinSentenceLength, SentenceChunkedSynthesis.NoClauseLimit, ct),
                 pipeline);

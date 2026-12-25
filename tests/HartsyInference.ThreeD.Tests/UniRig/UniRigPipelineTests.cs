@@ -2,7 +2,9 @@ using System.Buffers.Binary;
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.ThreeD.Document;
 using HartsyInference.ThreeD.Geometry;
+using HartsyInference.ThreeD.Io;
 using HartsyInference.ThreeD.Models.UniRig;
 using HartsyInference.ThreeD.Pipelines;
 
@@ -63,7 +65,22 @@ public sealed class UniRigPipelineRealWeightsTests
         using UniRigPipeline pipeline = new(backend, root);
         Mesh mesh = Humanoid();
 
-        UniRigResult result = pipeline.Generate(mesh, seed: 3);
+        mesh.Uvs = new float[2 * mesh.VertexCount];
+        for (int v = 0; v < mesh.VertexCount; v++)
+        {
+            mesh.Uvs[2 * v] = 0.5f + mesh.Vertices[3 * v] * 0.5f;
+            mesh.Uvs[2 * v + 1] = mesh.Vertices[3 * v + 1] * 0.5f;
+        }
+        MeshImage image = UniRigMaterialTests.Pixel();
+        MeshDocument input = new()
+        {
+            Primitives = [new() { Geometry = mesh, Material = 0 }],
+            Materials = [new() { BaseColor = image }]
+        };
+        UniRigResult result = pipeline.GenerateDocument(input, seed: 3);
+        MeshDocument output = GlbReader.ParseDocument(result.Glb);
+        Assert.Equal(mesh.Uvs, output.Primitives[0].Geometry.Uvs);
+        Assert.Equal(image.Data, output.Materials[0].BaseColor!.Data);
 
         Assert.True(result.Skeleton.JointCount >= 3);
         int jsonLength = (int)BinaryPrimitives.ReadUInt32LittleEndian(result.Glb.AsSpan(12));

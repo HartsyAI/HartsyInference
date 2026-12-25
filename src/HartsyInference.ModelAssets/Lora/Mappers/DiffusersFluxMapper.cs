@@ -32,6 +32,11 @@ public static class DiffusersFluxMapper
                 body = root["transformer.".Length..];
                 target = LoraTarget.Transformer;
             }
+            else if (!bareRoots && root.StartsWith("diffusion_model.", StringComparison.Ordinal))
+            {
+                body = root["diffusion_model.".Length..];
+                target = LoraTarget.Transformer;
+            }
             else if (root.StartsWith("text_encoder_2.", StringComparison.Ordinal))
             {
                 // Neither prefix is a prefix of the other (the twelfth character is '_' against '.'), so the order

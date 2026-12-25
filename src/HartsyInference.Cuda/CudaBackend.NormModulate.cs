@@ -14,8 +14,11 @@ public sealed partial class CudaBackend
     public void NormModulate(in NormModulateCall call)
     {
         using NvtxRange _nvtx = NvtxRange.Push("NormModulate");
+        if (call.Modulation.RowIndex is not null && call.Axis == NormAxis.LastDim)
+            ValidateModulationWidth(call.Input);
         NormModulateGeometry g = NormModulateContract.Validate(call);
         if (g.Rows == 0) return;
+        if (call.Modulation.RowIndex is not null) ValidateModulationIndices(call.Modulation, g.Rows, g.Width);
         using OpScope _op = EnterOp();
         EnsureKernels();
         if (!_kernels!.HasNormModulate(call.Input.DType, call.Output.DType))

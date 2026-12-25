@@ -5,11 +5,13 @@ using HartsyInference.ThreeD.Geometry;
 
 namespace HartsyInference.ThreeD.Io;
 
-/// <summary>Writes a <see cref="MeshDocument"/> as a binary glTF 2.0: one node holding one mesh with a primitive per document primitive (POSITION, NORMAL, TEXCOORD_0, COLOR_0, 32-bit indices), the materials with their images embedded as they came, and the document's <c>asset.extras</c>. Animation and skins are not written; the document does not hold them.</summary>
+/// <summary>Writes a <see cref="MeshDocument"/> as a binary glTF 2.0: one node holding one mesh with a primitive per document primitive (POSITION, NORMAL, TEXCOORD_0, COLOR_0, 32-bit indices), the materials with their images embedded as they came, and the document's <c>asset.extras</c>. The document is static. A new skin can be supplied by <see cref="SkinnedGlbWriter"/>.</summary>
 public static class MeshDocumentGlbWriter
 {
     /// <summary>Serializes <paramref name="document"/>.</summary>
-    public static byte[] Write(MeshDocument document)
+    public static byte[] Write(MeshDocument document) => Write(document, null);
+
+    internal static byte[] Write(MeshDocument document, SkinnedGlbWriter.Binding? skin)
     {
         ArgumentNullException.ThrowIfNull(document);
         if (document.Primitives.Count == 0)
@@ -18,16 +20,30 @@ public static class MeshDocumentGlbWriter
         BufferBuilder bin = new();
         List<AccessorInfo> accessors = [];
         List<int[]> primitiveAccessors = [];
+        int influenceOffset = 0;
         foreach (MeshPrimitive primitive in document.Primitives)
         {
             Mesh g = primitive.Geometry;
             int position = AddAccessor(bin, accessors, FloatBytes(g.Vertices), 5126, g.VertexCount, "VEC3", 34962, Bounds(g.Vertices));
-            int normal = g.Normals is null ? -1 : AddAccessor(bin, accessors, FloatBytes(g.Normals), 5126, g.VertexCount, "VEC3", 34962, null);
-            int uv = g.Uvs is null ? -1 : AddAccessor(bin, accessors, FloatBytes(g.Uvs), 5126, g.VertexCount, "VEC2", 34962, null);
-            int colour = g.VertexColors is null ? -1 : AddAccessor(bin, accessors, FloatBytes(g.VertexColors), 5126, g.VertexCount, "VEC3", 34962, null);
+            int normal = g.Normals?.Length != 3 * g.VertexCount ? -1 : AddAccessor(bin, accessors, FloatBytes(g.Normals), 5126, g.VertexCount, "VEC3", 34962, null);
+            int uv = g.Uvs?.Length != 2 * g.VertexCount ? -1 : AddAccessor(bin, accessors, FloatBytes(g.Uvs), 5126, g.VertexCount, "VEC2", 34962, null);
+            int colour = g.VertexColors?.Length != 3 * g.VertexCount ? -1 : AddAccessor(bin, accessors, FloatBytes(g.VertexColors), 5126, g.VertexCount, "VEC3", 34962, null);
             int index = AddAccessor(bin, accessors, IntBytes(g.Indices), 5125, g.Indices.Length, "SCALAR", 34963, null);
-            primitiveAccessors.Add([position, normal, uv, colour, index]);
+            int joints = -1, weights = -1;
+            if (skin is not null)
+            {
+                int count = checked(g.VertexCount * SkinnedGlbWriter.Influences);
+                joints = AddAccessor(bin, accessors, SkinnedGlbWriter.JointBytes(skin.Joints.AsSpan(influenceOffset, count)),
+                    5123, g.VertexCount, "VEC4", 34962, null);
+                weights = AddAccessor(bin, accessors, FloatBytes(skin.Weights.AsSpan(influenceOffset, count)),
+                    5126, g.VertexCount, "VEC4", 34962, null);
+                influenceOffset += count;
+            }
+            primitiveAccessors.Add([position, normal, uv, colour, index, joints, weights]);
         }
+
+        int bind = skin is null ? -1 : AddAccessor(bin, accessors, FloatBytes(SkinnedGlbWriter.InverseBind(skin.Bones)),
+            5126, skin.Bones.Count, "MAT4", null, null);
 
         Dictionary<MeshImage, int> imageIndex = new(ReferenceEqualityComparer.Instance);
         List<(MeshImage Image, int View)> images = [];
@@ -53,19 +69,24 @@ public static class MeshDocumentGlbWriter
                 extras.RootElement.WriteTo(w);
             }
             w.WriteEndObject();
-            w.WriteNumber("scene", 0);
-            w.WriteStartArray("scenes");
-            w.WriteStartObject();
-            w.WriteStartArray("nodes");
-            w.WriteNumberValue(0);
-            w.WriteEndArray();
-            w.WriteEndObject();
-            w.WriteEndArray();
-            w.WriteStartArray("nodes");
-            w.WriteStartObject();
-            w.WriteNumber("mesh", 0);
-            w.WriteEndObject();
-            w.WriteEndArray();
+            if (skin is not null)
+                SkinnedGlbWriter.WriteNodes(w, skin.Bones, bind);
+            else
+            {
+                w.WriteNumber("scene", 0);
+                w.WriteStartArray("scenes");
+                w.WriteStartObject();
+                w.WriteStartArray("nodes");
+                w.WriteNumberValue(0);
+                w.WriteEndArray();
+                w.WriteEndObject();
+                w.WriteEndArray();
+                w.WriteStartArray("nodes");
+                w.WriteStartObject();
+                w.WriteNumber("mesh", 0);
+                w.WriteEndObject();
+                w.WriteEndArray();
+            }
 
             w.WriteStartArray("meshes");
             w.WriteStartObject();
@@ -79,6 +100,11 @@ public static class MeshDocumentGlbWriter
                 if (a[1] >= 0) w.WriteNumber("NORMAL", a[1]);
                 if (a[2] >= 0) w.WriteNumber("TEXCOORD_0", a[2]);
                 if (a[3] >= 0) w.WriteNumber("COLOR_0", a[3]);
+                if (skin is not null)
+                {
+                    w.WriteNumber("JOINTS_0", a[5]);
+                    w.WriteNumber("WEIGHTS_0", a[6]);
+                }
                 w.WriteEndObject();
                 w.WriteNumber("indices", a[4]);
                 if ((uint)document.Primitives[p].Material < (uint)document.Materials.Count)
@@ -205,7 +231,7 @@ public static class MeshDocumentGlbWriter
         w.WriteEndArray();
     }
 
-    private static int AddAccessor(BufferBuilder bin, List<AccessorInfo> accessors, byte[] data, int componentType, int count, string type, int target, (float[] Min, float[] Max)? bounds)
+    private static int AddAccessor(BufferBuilder bin, List<AccessorInfo> accessors, byte[] data, int componentType, int count, string type, int? target, (float[] Min, float[] Max)? bounds)
     {
         accessors.Add(new AccessorInfo(bin.AddView(data, target), componentType, count, type, bounds));
         return accessors.Count - 1;
@@ -225,7 +251,7 @@ public static class MeshDocumentGlbWriter
         return (min, max);
     }
 
-    private static byte[] FloatBytes(float[] values)
+    private static byte[] FloatBytes(ReadOnlySpan<float> values)
     {
         byte[] bytes = new byte[values.Length * 4];
         for (int i = 0; i < values.Length; i++)

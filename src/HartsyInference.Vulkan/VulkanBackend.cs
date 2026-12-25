@@ -314,10 +314,6 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
     /// <summary>Recorded dispatches since last submit — flushed periodically so deferred-free buffers can be reclaimed.</summary>
     // Otherwise large models accumulate hundreds of allocations between submits and exhaust the heap.
     private int _dispatchesSinceSubmit;
-    /// <summary>Dispatches recorded by the current outermost op — reset at op entry, read by the profiler.</summary>
-    // Kept separate from _dispatchesSinceSubmit (which resets only on an actual submit) so batching
-    // submits across ops doesn't corrupt the per-op dispatch count the profiler reports.
-    private int _dispatchesThisOp;
     private const int FlushThreshold = 8;
 
     /// <summary>When set, submits a command buffer per op instead of batching until <see cref="FlushThreshold"/> dispatches accumulate.</summary>
@@ -373,8 +369,8 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             }
             VulkanApi.vkCmdDispatch(capCb, groupX, groupY, groupZ);
             VulkanCommandStream.RecordGlobalComputeBarrierOn(capCb);
-            // No dispatch-count/flush bookkeeping: this buffer isn't part of the normal stream's tick/submit
-            // lifecycle at all — it's ended and submitted explicitly by StepGraphEndAndLaunch/Launch.
+            // Profile the recording once. Graph launches resubmit it outside normal stream batching.
+            CountDispatch();
             return;
         }
 
@@ -423,7 +419,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         _stream.RecordGlobalComputeBarrier();
 
         _dispatchesSinceSubmit++;
-        _dispatchesThisOp++;
+        CountDispatch();
         // CRITICAL: do NOT drain transients here. Multi-dispatch ops like SDPA (24 heads × 3
         // dispatches) reference the same Q/K/V upload buffers across many dispatches. Draining
         // mid-op would tag those buffers for deferred-free, then the next flush completes them
@@ -1066,6 +1062,33 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         try { QuantizeInt8Rows(GetBuffer(weight), q, n, k); }
         catch { q.Dispose(); throw; }
         return FinishCast(weight, DType.I8, q, _xfer.ShouldCacheCast(weight) && CastFitsCache((long)Int8RowsBytes(n, k)));
+    }
+
+    /// <summary>Returns packed signed bytes followed by the FP32 row scales for device quantizer tests.</summary>
+    internal byte[] QuantizeInt8RowsForTest(Tensor input)
+    {
+        using OpScope _ = EnterOp();
+        if (input.DType != DType.F32 || input.Shape.Rank != 2 || input.Shape[1] % 4 != 0)
+        {
+            throw new ArgumentException("Expected an F32 matrix with a multiple of four columns.", nameof(input));
+        }
+        int rows = checked((int)input.Shape[0]);
+        int k = checked((int)input.Shape[1]);
+        int bytes = checked((int)Int8RowsBytes(rows, k));
+        using Tensor packed = new(new TensorShape(bytes), DType.I8);
+        VulkanBuffer buffer = _xfer.AllocateDevice((ulong)bytes);
+        try
+        {
+            QuantizeInt8Rows(GetBuffer(input), buffer, rows, k);
+            CacheOutput(packed, buffer);
+        }
+        catch
+        {
+            _xfer.FreeDevice(buffer);
+            throw;
+        }
+        Sync();
+        return packed.AsReadOnlySpan<byte>().ToArray();
     }
 
     /// <summary>quant_int8_rowwise: one workgroup per row, the packed int8 at the front of <paramref name="dst"/> and the scales after them.</summary>
@@ -2916,17 +2939,26 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
     public void BroadcastAdd(Tensor hidden, Tensor bias, int channels, int spatial)
     {
         using OpScope _op = EnterOp();
-        VulkanBuffer hBuf = GetBuffer(hidden);
-        VulkanBuffer bBuf = GetBuffer(bias);
+        // The shader also accepts a shared row. Convert supported biases before binding them to the typed shader.
+        string shader = "broadcast_add" + DtypeSuffix(hidden.DType);
+        bool castBias = bias.DType == DType.F32 || bias.DType == DType.F16 || bias.DType == DType.BF16 || bias.DType == DType.F8E4M3;
+        BroadcastAddContract.Validate(hidden, bias, channels, spatial, allowSharedRow: true, castBias: castBias);
+        uint groups = BroadcastAddGroups(hidden.ElementCount, Vk.MaxComputeWorkGroupCountX);
 
-        // bias dtype must match hidden — cast if not
+        bool needsBiasCast = bias.DType != hidden.DType;
+        VulkanBuffer? cachedBias = null;
+        if (needsBiasCast) _xfer.TryGetWeightCast(bias, hidden.DType, out cachedBias);
+        bool runBiasCast = needsBiasCast && cachedBias is null;
+        ValidateBroadcastAddStorage(BroadcastAddOperandBytes(hidden), cachedBias?.Size ?? BroadcastAddOperandBytes(bias),
+            Vk.MaxStorageBufferRange, runBiasCast ? bias.ElementCount : null, bias.DType, hidden.DType);
+
+        VulkanBuffer hBuf = GetBuffer(hidden);
         VulkanBuffer? bOwned = null;
-        VulkanBuffer bEff = bBuf;
-        if (bias.DType != hidden.DType) (bEff, bOwned) = CastIfNeeded(bias, bBuf, hidden.DType);
+        VulkanBuffer bEff = cachedBias ?? GetBuffer(bias);
+        if (runBiasCast) (bEff, bOwned) = CastIfNeeded(bias, bEff, hidden.DType);
 
         try
         {
-            string shader = "broadcast_add" + DtypeSuffix(hidden.DType);
             VulkanKernel k = GetKernel(shader, 2, _default1DSpec);
             // bias is [B, C] per the contract; a [C] bias is shared by every batch item.
             Span<byte> pc = stackalloc byte[4 * 4];
@@ -2935,7 +2967,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             BinaryWriteUInt(pc, 8, (uint)hidden.ElementCount);
             BinaryWriteUInt(pc, 12, bias.ElementCount > channels ? 1u : 0u);
             Span<ulong> bufs = stackalloc ulong[] { hBuf.Handle, bEff.Handle };
-            Dispatch(k, bufs, pc, GroupCount(hidden.ElementCount, LocalX1D));
+            Dispatch(k, bufs, pc, groups);
             // hidden's GPU contents just changed — re-cache so CPU readback (lazy-sync callback)
             // and subsequent GetBuffer hits return the post-add values, not the pre-upload CPU bytes.
             // CacheActivation handles idempotent re-cache for in-place ops; see PHASE_3_DEVIATIONS #17.
@@ -2945,6 +2977,41 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         {
             if (bOwned is not null) _xfer.FreeDevice(bOwned);
         }
+    }
+
+    /// <summary>Returns the dispatch width after checking shader indexing and the device's X-axis limit.</summary>
+    internal static uint BroadcastAddGroups(long elements, uint maxGroupsX)
+    {
+        if (elements <= 0 || elements > uint.MaxValue || elements > (long)maxGroupsX * LocalX1D)
+            throw new ArgumentOutOfRangeException("hidden", "Vulkan BroadcastAdd exceeds the device dispatch limit.");
+        return GroupCount(elements, LocalX1D);
+    }
+
+    private ulong BroadcastAddOperandBytes(Tensor tensor)
+        => _xfer.TryGetCached(tensor, out VulkanBuffer? resident) && resident is not null
+            ? resident.Size : (ulong)VulkanGpuTransferHelper.ByteSize(tensor);
+
+    /// <summary>Checks the whole-buffer descriptors used by the add and any required bias cast.</summary>
+    internal static void ValidateBroadcastAddStorage(ulong hiddenBytes, ulong biasBytes, uint maxBytes,
+        long? castElements, DType biasType, DType hiddenType)
+    {
+        ValidateBroadcastAddBufferRange(hiddenBytes, maxBytes, "hidden");
+        ValidateBroadcastAddBufferRange(biasBytes, maxBytes, "bias");
+        if (castElements is not long elements) return;
+
+        // CastIfNeeded converts between F16 and BF16 through F32. Other casts never bind a wider intermediate.
+        uint widestCast = (uint)(biasType == DType.F16 && hiddenType == DType.BF16 ||
+            biasType == DType.BF16 && hiddenType == DType.F16 ? DType.F32.SizeInBytes : hiddenType.SizeInBytes);
+        if (elements <= 0 || (ulong)elements > maxBytes / widestCast)
+            throw new ArgumentOutOfRangeException("bias", "Vulkan BroadcastAdd bias cast exceeds the device storage-buffer range.");
+        ValidateBroadcastAddBufferRange((ulong)elements * widestCast, maxBytes, "bias");
+    }
+
+    private static void ValidateBroadcastAddBufferRange(ulong bytes, uint maxBytes, string parameterName)
+    {
+        if (bytes == 0 || bytes > maxBytes || VulkanBufferFactory.VkBufferBytes(bytes) > maxBytes)
+            throw new ArgumentOutOfRangeException(parameterName,
+                $"Vulkan BroadcastAdd {parameterName} exceeds the device storage-buffer range of {maxBytes} bytes.");
     }
 
     #endregion
@@ -2994,17 +3061,14 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             curDim += t.Shape[dim];
         }
 
-        if (_capturingStepGraph)
-        {
-            VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
-            CacheOutput(output, outBuf);
-            return;
-        }
-
         VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
-        _dispatchesSinceSubmit++;
-        _dispatchesThisOp++;
-        if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
+        // One logical copy per concat, even though each input has its own copy command.
+        if (inputs.Length > 0) CountDispatch();
+        if (!_capturingStepGraph)
+        {
+            _dispatchesSinceSubmit++;
+            if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
+        }
         CacheOutput(output, outBuf);
     }
 
@@ -3048,10 +3112,10 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             VulkanApi.vkCmdCopyBuffer(cb, inBuf.Handle, outBuf.Handle, (uint)heads, (nint)pRegions);
         VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
 
+        CountDispatch();
         if (!_capturingStepGraph)
         {
             _dispatchesSinceSubmit++;
-            _dispatchesThisOp++;
             // Same bookkeeping block the other copy-recording ops carry. The flush itself cannot fire from here —
             // an op holding a scope has InOp true — but the increment is what OnOpEnd reads, so a run of chunk
             // calls still submits every FlushThreshold of them at the op boundary.
@@ -3356,7 +3420,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
                     postStage: VkPipelineStageFlags2.ComputeShader,
                     postAccess: VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite);
                 _dispatchesSinceSubmit++;
-                _dispatchesThisOp++;
+                CountDispatch();
                 if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
                 CacheOutput(destination, dstBuf);
             }
@@ -3402,7 +3466,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             postStage: VkPipelineStageFlags2.ComputeShader,
             postAccess: VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite);
         _dispatchesSinceSubmit++;
-        _dispatchesThisOp++;
+        CountDispatch();
         if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
         // In-place re-assert (the GuidedEulerStep pattern): dst keeps this buffer across the copy. Clear stale
         // callbacks BEFORE re-caching — skipping this reproduces a stale-callback bug on the next dispose/sync.

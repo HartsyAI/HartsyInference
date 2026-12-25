@@ -33,8 +33,8 @@ layout(push_constant) uniform Push {
     uint baseOffset;   // element offset for batched dispatches
 } pc;
 
-shared float warp_max[64];
-shared float warp_sum[64];
+shared float warp_max[gl_WorkGroupSize.x];
+shared float warp_sum[gl_WorkGroupSize.x];
 shared float gMax;
 shared float gSum;
 

@@ -19,6 +19,14 @@ namespace HartsyInference.Audio.Models.IndexTts2;
 /// JSON-mode caller in this codebase.</summary>
 public sealed class IndexTts2QwenEmotion
 {
+    /// <summary>Both published classifiers use the same two-message format. Keep a local template when supplied.</summary>
+    internal static JinjaChatTemplate Template(string directory)
+    {
+        string path = Path.Combine(directory, "chat_template.jinja");
+        return new JinjaChatTemplate(File.Exists(path) ? File.ReadAllText(path)
+            : "System: {{ messages[0].content }}<|endoftext|>\nHuman: {{ messages[1].content }}<|endoftext|>\nAssistant:");
+    }
+
     private const string SystemPrompt = "文本情感分类";
     private const float MinScore = 0f, MaxScore = 1.2f;
 

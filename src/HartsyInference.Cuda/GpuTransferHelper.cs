@@ -1259,6 +1259,16 @@ internal static unsafe class GpuTransferHelper
     /// <paramref name="stream"/>, waiting for each copy before the buffer is reused; returns once the last copy is done.</summary>
     internal static unsafe void StageMappedUpload(State s, ulong destination, Tensor source, nuint byteSize, nint stream)
     {
+        // A captured copy cannot fence the reusable host buffer until replay. Decline before
+        // taking a chunk so the eager retry can still use it.
+        if (stream != 0)
+        {
+            CudaDriverApi.cuStreamIsCapturing(stream, out int captureStatus).ThrowOnError();
+            if (captureStatus != 0)
+            {
+                throw new InvalidOperationException("Mapped weight uploads require an eager step.");
+            }
+        }
         long total = (long)byteSize;
         lock (s.MappedStaging)
         {

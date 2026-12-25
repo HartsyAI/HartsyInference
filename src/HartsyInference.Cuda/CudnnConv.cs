@@ -156,7 +156,8 @@ internal sealed class CudnnConv : IDisposable
         Plan plan = _plans.GetOrAdd(key, _ =>
         {
             string family = $"f|{n},{c},{h}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";
-            BucketRequest? bucket = Is1d(h, r, outH, strideH, padH, dilationH)
+            // Length buckets store an unconstrained engine choice. Exact plans must apply the numerical-note filter.
+            BucketRequest? bucket = !exactFloat && Is1d(h, r, outH, strideH, padH, dilationH)
                 ? BucketFor(new Conv1dGeometry(false, n, c, k, s, strideW, padWPre, padWPost, dilationW, dataType), wIn, outW, family)
                 : null;
             return BuildPlan(backwardData: false, n, c, h, wIn, k, r, s, outH, outW, strideH, strideW, padH, padWPre, padWPost,

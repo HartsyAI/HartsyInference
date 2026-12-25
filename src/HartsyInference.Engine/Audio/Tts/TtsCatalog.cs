@@ -84,7 +84,9 @@ internal static class TtsCatalog
     /// <summary>VibeVoice — long-form multi-speaker synthesis (default, 1.5B) or the single-speaker low-latency Realtime-0.5B variant (<c>vibevoice:realtime</c>). Both need a 24 kHz voice reference.</summary>
     internal static TtsModelDescriptor VibeVoice { get; } = new TtsModelDescriptor
     {
-        ResolveRepo = variant => IsRealtimeVariant(variant) ? "microsoft/VibeVoice-Realtime-0.5B" : "microsoft/VibeVoice-1.5B",
+        ResolveRepo = variant => IsRealtimeVariant(variant) ? VibeVoiceStreamingPipeline.Repo : VibeVoicePipeline.Repo,
+        ResolveFiles = (variant, _) => Task.FromResult(IsRealtimeVariant(variant)
+            ? VibeVoiceStreamingPipeline.ModelFiles : VibeVoicePipeline.ModelFiles),
         LoadAsync = async (_, variant, cancel) =>
         {
             if (IsRealtimeVariant(variant))

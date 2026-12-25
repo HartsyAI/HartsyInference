@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests.Duo;
@@ -19,6 +20,36 @@ public sealed class DuoChunkSessionTests
     private const float Tolerance = 1e-4f;
     /// <summary>A wrong history must move the output this far, or the agreement check would pass it.</summary>
     private const float Sensitivity = 1e-2f;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProjectionPrecisionFollowsTheTransformerWeightsAcrossCachedForwards(bool mixed)
+    {
+        using MiniMaxH3Transformer transformer = Transformer(mixed);
+        IBackend backend = TestBackends.Cpu;
+        int denseCalls = 0, mixedCalls = 0;
+        backend = ForwardingBackend.Create(backend, (output, input, weight, bias) =>
+        {
+            bool dense = input.DType == DType.F32 && weight.DType == DType.F32;
+            Assert.Equal(!mixed && dense, F32ProjectionScope.RequiresF32(backend, input.DType, weight.DType));
+            if (dense) denseCalls++;
+            if (weight.DType != DType.BF16) return false;
+            mixedCalls++;
+            using Tensor widened = weight.CastTo(DType.F32);
+            TestBackends.Cpu.Linear(output, input, widened, bias);
+            return true;
+        });
+        using DuoStreamCache cache = new(backend, blocks: Layers, width: Inner, capacityRows: 64);
+        DuoChunkSession session = new(transformer, backend, Sample(), DuoRopePolicy.Old, cache);
+        session.Prefill(Shared0(), Values(30, RefRows * VideoIn));
+        Assert.True(denseCalls > 0);
+        int prefillCalls = denseCalls;
+        session.GenerateBlock(0, Body(0), Noise(40, VideoRows), Values(41, AudioRows * AudioIn), 2, 1.0);
+        Assert.True(denseCalls > prefillCalls);
+        Assert.Equal(mixed, mixedCalls > 0);
+        Assert.False(F32ProjectionScope.RequiresF32(backend, DType.F32, DType.F32));
+    }
 
     [Fact]
     public void CachedBlocksMatchTheFullForwardOverTheSameHistory()
@@ -389,7 +420,7 @@ public sealed class DuoChunkSessionTests
         Assert.True(max <= tolerance, $"{what} differs from the full forward by {max}.");
     }
 
-    private static MiniMaxH3Transformer Transformer()
+    private static MiniMaxH3Transformer Transformer(bool mixed = false)
     {
         MiniMaxH3Transformer transformer = new(new MiniMaxH3Config
         {
@@ -440,6 +471,13 @@ public sealed class DuoChunkSessionTests
             weights[$"{p}.attn.out_proj.weight"] = Weight(Hidden, Inner, 21 + s, 1f);
             weights[$"{p}.mlp.fc1.weight"] = Weight(2 * Ffn, Hidden, 22 + s, 1f);
             weights[$"{p}.mlp.fc2.weight"] = Weight(Hidden, Ffn, 23 + s, 1f);
+        }
+        if (mixed)
+        {
+            // Leave the patch, timestep and output projections in F32 as in the mixed release.
+            string key = $"blocks.{Layers - 1}.mlp.fc2.weight";
+            using Tensor original = weights[key];
+            weights[key] = original.CastTo(DType.BF16);
         }
         transformer.LoadWeights(weights);
         return transformer;

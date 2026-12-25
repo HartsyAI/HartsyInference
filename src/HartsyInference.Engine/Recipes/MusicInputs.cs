@@ -103,4 +103,6 @@ public enum MusicInputs
     /// <summary>Instrumental, through the family's score: the service moves the vocal melody to the instrumental voice and sends only section tags as lyrics.
     /// Needs <see cref="ScorePlanning"/> and <see cref="ScoreAlone"/>, because the service plans a missing score through the same runner.</summary>
     ScoreInstrumental = 1 << 30,
+    /// <summary>Cleanup of the finished audio.</summary>
+    Cleanup = 1 << 31,
 }

@@ -1464,7 +1464,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
     }
 
     /// <summary>Packs a latent tensor from <c>[B, C, H, W]</c> to <c>[B, (H/p)*(W/p), p² * C]</c> by interleaving p×p spatial blocks into the feature dim. Diffusers uses <c>view → permute(0,2,4,1,3,5) → reshape</c>; we replicate the resulting layout where each p×p patch contributes channels C × p² to the token, ordered <c>(c, py, px)</c> so the inverse <see cref="UnpackLatent"/> is exact.</summary>
-    private static Tensor PackLatent(Tensor latent, int h, int w, int channels, int patchSize)
+    internal static Tensor PackLatent(Tensor latent, int h, int w, int channels, int patchSize)
     {
         int batch = (int)latent.Shape[0];
         int hPacked = h / patchSize;
@@ -1530,7 +1530,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
     }
 
     /// <summary>Inverse of <see cref="PackLatent"/>.</summary>
-    private static Tensor UnpackLatent(Tensor packed, int h, int w, int channels, int patchSize)
+    internal static Tensor UnpackLatent(Tensor packed, int h, int w, int channels, int patchSize)
     {
         int batch = (int)packed.Shape[0];
         int hPacked = h / patchSize;

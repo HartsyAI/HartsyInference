@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
@@ -70,7 +71,7 @@ public sealed partial class MusicService : IMusicService
         ThrottledProgress throttle = new ThrottledProgress(progress ?? new LoggedProgress(LogTag));
         WavSampleFormat wavFormat = request.WavFormat ?? WavSampleFormat.Pcm16;
         IBackend backend = _engine.Backend;
-        MusicLoadContext loadContext = BuildLoadContext(backend, request);
+        MusicLoadContext loadContext = BuildLoadContext(backend, request, descriptor.SupportsLayerSharding);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
@@ -311,7 +312,7 @@ public sealed partial class MusicService : IMusicService
         }
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
-        MusicLoadContext loadContext = BuildLoadContext(backend, request);
+        MusicLoadContext loadContext = BuildLoadContext(backend, request, descriptor.SupportsLayerSharding);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
         ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
@@ -355,10 +356,10 @@ public sealed partial class MusicService : IMusicService
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>
-    internal MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request)
+    internal MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request, bool supportsLayerSharding = true)
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
-        bool sharded = shardDevices.Count >= 2;
+        bool sharded = supportsLayerSharding && shardDevices.Count >= 2;
         List<(string Selector, IBackend Backend)>? stages = null;
         if (sharded)
         {
@@ -390,8 +391,8 @@ public sealed partial class MusicService : IMusicService
         return resolved;
     }
 
-    /// <summary>Refuses a step count or guidance scale no sampler can run, by name, instead of passing it to the
-    /// pipeline or quietly substituting the recipe's value.</summary>
+    /// <summary>Refuses a step count or guidance scale no sampler can run, and a word that names no cleanup level, by name,
+    /// instead of passing it to the pipeline or quietly substituting the recipe's value.</summary>
     internal static void RejectInvalidTunables(MusicRequest request)
     {
         if (request.InferSteps is int steps && steps < 1)
@@ -410,6 +411,7 @@ public sealed partial class MusicService : IMusicService
             throw new ArgumentOutOfRangeException(nameof(MusicRequest.Duration), seconds,
                 "Music duration must be a positive number of seconds; leave it unset to use the model's default.");
         }
+        _ = AudioCleanupSettings.Parse(request.Cleanup);
     }
 
     /// <summary>Refuses two editing modes at once. Which families have an edit path is each recipe's <see cref="MusicInputs"/> declaration, checked by <see cref="MusicRequestValidator"/>. <b>Parity-pending:</b> the ACE-Step edit modes have not been validated against real weights, and cover approximates upstream's FSQ-detokenized 5 Hz hints with raw 25 Hz Oobleck latents.</summary>

@@ -16,7 +16,8 @@ public readonly record struct DType(string Name, int SizeInBytes, bool IsQuantiz
     /// <summary>16-bit Brain floating point (bfloat16).</summary>
     public static readonly DType BF16 = new("BF16", 2, false);
 
-    /// <summary>8-bit floating point E4M3 (4-bit exponent, 3-bit mantissa, no NaN). Standard for FP8 inference weights.</summary>
+    /// <summary>8-bit floating point E4M3 (4-bit exponent, 3-bit mantissa, bias 7, no infinities; 0x7F/0xFF are NaN and ±448 is the largest finite value, as
+    /// <c>torch.float8_e4m3fn</c>). Standard for FP8 inference weights.</summary>
     public static readonly DType F8E4M3 = new("F8_E4M3", 1, false);
 
     /// <summary>8-bit floating point E5M2 (5-bit exponent, 2-bit mantissa). Wider range, lower precision than E4M3.</summary>

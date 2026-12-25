@@ -11,6 +11,46 @@ namespace HartsyInference.Diffusion.Models.Vae;
 /// (RRDBNet tiling), where the spatial scale factor is the upscale ratio rather than the VAE's 8x.</summary>
 public static unsafe class VaeTiling
 {
+    /// <summary>Extends each side of an F32 NCHW image or latent by repeating the opposite edge.
+    /// A border can span multiple periods when the source is small.</summary>
+    internal static Tensor WrapBorder(Tensor source, int border)
+    {
+        if (source.DType != DType.F32 || source.Shape.Rank != 4 || source.Shape[2] <= 0 || source.Shape[3] <= 0 || border < 0)
+            throw new ArgumentException("Expected F32 [B,C,H,W], positive spatial dimensions and a nonnegative border.");
+        int planes = checked((int)(source.Shape[0] * source.Shape[1]));
+        int h = checked((int)source.Shape[2]), w = checked((int)source.Shape[3]);
+        int height = checked(h + 2 * border), width = checked(w + 2 * border);
+        int first = (w - border % w) % w;
+        ReadOnlySpan<float> input = source.AsSpan<float>();
+        Tensor output = new(new TensorShape(source.Shape[0], source.Shape[1], height, width), DType.F32);
+        try
+        {
+            Span<float> pixels = output.AsSpan<float>();
+            for (int p = 0; p < planes; p++)
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    int row = (y - border) % h;
+                    if (row < 0) row += h;
+                    ReadOnlySpan<float> src = input.Slice((p * h + row) * w, w);
+                    Span<float> dest = pixels.Slice((p * height + y) * width, width);
+                    for (int x = 0, start = first; x < width; start = 0)
+                    {
+                        int count = Math.Min(w - start, width - x);
+                        src.Slice(start, count).CopyTo(dest[x..]);
+                        x += count;
+                    }
+                }
+            }
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Extracts a tile [B, C, tileH, tileW] from <paramref name="source"/> at position (startH, startW).</summary>
     public static Tensor ExtractTile(Tensor source, int batch, int channels, int startH, int startW, int tileH, int tileW)
     {

@@ -14,8 +14,8 @@ internal sealed class DemucsRunner(DemucsPipeline pipeline, IDisposable loader) 
 
     /// <summary>Separates a stereo mix into its stems, with demucs's apply_model knobs.</summary>
     internal (float[] Left, float[] Right)[] Separate(IBackend backend, float[] left, float[] right,
-        int shifts = 0, double? overlap = null, double? segmentSeconds = null, int seed = 0) =>
-        pipeline.Separate(backend, left, right, shifts, overlap, segmentSeconds, seed);
+        int shifts = 0, double? overlap = null, double? segmentSeconds = null, int seed = 0, CancellationToken cancel = default) =>
+        pipeline.Separate(backend, left, right, shifts, overlap, segmentSeconds, seed, cancel);
 
     /// <inheritdoc/>
     public void Dispose()

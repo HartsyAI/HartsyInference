@@ -92,10 +92,12 @@ public sealed class LoraFlux1MappingTests : IDisposable
         });
     }
 
-    [Fact]
-    public void ADiffusersFlux1FileKeepsItsFormatAndPassesItsNamesThrough()
+    [Theory]
+    [InlineData("transformer.")]
+    [InlineData("diffusion_model.")]
+    public void DiffusersAndComfyWrappersPreserveCanonicalTargets(string wrapper)
     {
-        string path = Save("diffusers", "transformer.", ".lora_A.weight", ".lora_B.weight",
+        string path = Save("diffusers", wrapper, ".lora_A.weight", ".lora_B.weight",
         [
             ("transformer_blocks.0.attn.to_q", Hidden, Hidden),
             ("transformer_blocks.0.ff.net.0.proj", 4 * Hidden, Hidden),

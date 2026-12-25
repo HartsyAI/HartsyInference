@@ -23,7 +23,7 @@ layout(push_constant) uniform Push {
     float eps;
 } pc;
 
-shared float warpSum[64];
+shared float warpSum[gl_WorkGroupSize.x];
 shared float gMean;
 shared float gInvStd;
 

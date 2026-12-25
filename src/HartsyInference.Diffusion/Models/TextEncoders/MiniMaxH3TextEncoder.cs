@@ -643,6 +643,8 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         public Tensor Forward(IBackend backend, Tensor hidden, Tensor ropeCos, Tensor ropeSin,
             int seqLen, MiniMaxH3TextEncoder owner, Tensor? dequantScratch)
         {
+            // Rounding compounds across the language blocks before the conditioning reaches the denoiser.
+            using F32ProjectionScope projections = new(backend);
             int hiddenSize = owner._hiddenSize;
             int queryHeads = owner._queryHeads;
             int kvHeads = owner._kvHeads;

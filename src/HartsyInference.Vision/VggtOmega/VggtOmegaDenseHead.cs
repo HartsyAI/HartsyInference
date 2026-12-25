@@ -170,7 +170,11 @@ public sealed class VggtOmegaDenseHead
     {
         int views = (int)fused.Shape[0], h = (int)fused.Shape[2], w = (int)fused.Shape[3], f = ShuffleFactor;
         using Tensor packed = new(new TensorShape(views, (long)f * f, h, w), DType.F32);
-        backend.Conv2D(packed, fused, weight, bias, 1, 1, 0, 0);
+        // These logits are exponentiated to recover depth and confidence.
+        using (new F32ProjectionScope(backend))
+        {
+            backend.Conv2D(packed, fused, weight, bias, 1, 1, 0, 0);
+        }
         Tensor output = new(new TensorShape(views, 1, (long)h * f, (long)w * f), DType.F32);
         PixelShuffles.DepthToSpace(backend, output, packed, ShuffleSpec.ChannelsFirst(views, 1, h, w, 1, 1, f, f, ChannelOrder.CTHW));
         return output;

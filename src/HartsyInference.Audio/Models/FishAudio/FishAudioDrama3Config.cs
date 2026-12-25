@@ -41,9 +41,9 @@ public sealed record FishAudioDrama3Config
     /// <summary>Edge of an FP8 scale block (FP8 builds).</summary>
     public int Fp8BlockSize { get; init; } = 128;
 
-    // Sampling defaults of the official Fish Audio SDK, which fish-speech uses for Drama 3; the RAS retry is fixed.
-    public float Temperature { get; init; } = 0.7f;
-    public float TopP { get; init; } = 0.7f;
+    // Fish's published Drama 3 serving settings; the RAS retry is fixed independently of the request settings.
+    public float Temperature { get; init; } = 1.0f;
+    public float TopP { get; init; } = 0.9f;
     public int TopK { get; init; } = 30;
     public float RasTemperature { get; init; } = 1.0f;
     public float RasTopP { get; init; } = 0.95f;

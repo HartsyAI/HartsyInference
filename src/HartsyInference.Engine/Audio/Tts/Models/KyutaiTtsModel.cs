@@ -29,11 +29,39 @@ internal static class KyutaiTtsModel
     private const string MimiFile = "tokenizer-e351c8d8-checkpoint125.safetensors";
     private const string SpmFile = "tokenizer_spm_8k_en_fr_audio.model";
     private const string VoiceSuffix = ".1e68beda@240.safetensors";
-    private const string DefaultVoice = "expresso/ex03-ex01_happy_001_channel1_334s.wav";
+    // Kyutai's CC0 voice donations can ship with offline installations.
+    private const string DefaultVoice = "voice-donations/0a67_enhanced.wav";
+
+    private const int InitialPadding = 2;
+    private const int MaxPadding = 8;
+
+    /// <summary>Allow the slowest scheduler path to reach EndStep and flush the delayed audio.
+    /// The first token shares the new-word step. Later tokens and forced padding overlap.</summary>
+    internal static int FrameBudget(IEnumerable<KyutaiTextScheduler.Entry> entries)
+    {
+        const int endStep = 1, textLead = 16, finalPadding = 4, positionLimit = 499;
+        int frames = InitialPadding + endStep + textLead + finalPadding;
+        foreach (KyutaiTextScheduler.Entry entry in entries)
+        {
+            frames += 1 + Math.Max(MaxPadding, Math.Max(entry.Tokens.Count - 1, entry.Padding));
+            if (frames >= positionLimit)
+            {
+                return positionLimit;
+            }
+        }
+        return frames;
+    }
 
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
     {
         ResolveRepo = _ => Repo,
+        ResolveFiles = (_, _) => Task.FromResult<IReadOnlyList<AudioModelFile>>(
+        [
+            new AudioModelFile(SpmFile),
+            new AudioModelFile(MimiFile),
+            new AudioModelFile(DefaultVoice + VoiceSuffix, Repo: VoicesRepo),
+            new AudioModelFile(BackboneFile),
+        ]),
         LoadAsync = async (_, _, cancel) =>
         {
             string dsmPath = await AudioModelCache.GetAsync(Repo, BackboneFile, category: "tts", ct: cancel).ConfigureAwait(false);
@@ -128,20 +156,12 @@ internal static class KyutaiTtsModel
                 return null;
             }
 
-            // Frame budget: the 16-frame text lead + per-word tokens/padding + tail, capped at the 500-position budget.
-            int maxFrames = 16 + 8;
-            foreach (KyutaiTextScheduler.Entry entry in entries)
-            {
-                maxFrames += entry.Tokens.Count + entry.Padding + 2;
-            }
-            maxFrames = Math.Min(499, maxFrames);
-
             Tensor cross = _generator.Conditioner.ComputeCross(backend, voice);
             // CFG-distilled model: guidance is a conditioning input and moshi's TTS default is 2.0. A coefficient of
             // 1.0 means no guidance, so the text is not enforced.
             Tensor sumCond = _generator.Conditioner.ComputeSum(backend, MoshiConditioner.CfgBin(2.0f));
-            KyutaiTextScheduler scheduler = new KyutaiTextScheduler(secondStreamAhead: 2, maxPadding: 8, initialPadding: 2);
-            return new GenerationPrep(cross, sumCond, entries, maxFrames, scheduler);
+            KyutaiTextScheduler scheduler = new KyutaiTextScheduler(secondStreamAhead: 2, maxPadding: MaxPadding, initialPadding: InitialPadding);
+            return new GenerationPrep(cross, sumCond, entries, FrameBudget(entries), scheduler);
         }
 
         public float[] Synthesize(IBackend backend, TtsJob job)
