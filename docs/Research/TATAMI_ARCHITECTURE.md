@@ -50,7 +50,28 @@ Values are decoded PNG samples divided by their integer maximum. The edge statis
 | Ambient occlusion | 8 | 0.010155 | 0.21569 | 0.97246 | 0.0102 / 0.0123 |
 | Normal | 8 | 0.001535 | 0.02353 | 0.99994 | 0.0009 / 0.0013 |
 
-Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The cause of this offset remains open. One diagnostic texture establishes the map routing and precision but leaves accuracy on natural materials and larger resolutions unmeasured.
+Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The cause of this offset remains open.
+
+### Larger material comparisons
+
+On 2026-12-24 the same RTX 3060 ran the five-map sequence on the 512×512 grayscale [brick](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.brick) and [grass](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.grass) PNGs from scikit-image 0.25.2. Input SHA-256 values are `7966caf324f6ba843118d98f7a07746d22f6a343430add0233eca5f6eaaa8fcf` and `b6b6022426b38936c43a4ac09635cd78af074e90f42ffa8227ac8b7452d39f89`, respectively. The native alpha.505 build at `f3b3d5756` took 11 m 57 s and 7 m 35 s. The same pinned ComfyUI workflow reported 455.11 s and 542.40 s with `--novram --disable-pinned-memory --disable-dynamic-vram --disable-async-offload`. Disk cache and offloading affect these timings.
+
+| Input | Map | Mean absolute error | Maximum error | Pearson r | Edge difference, native / reference |
+|---|---|---:|---:|---:|---:|
+| Brick | Base color | 0.006771 | 0.20784 | 0.99761 | 0.0319 / 0.0719 |
+| Brick | Roughness | 0.033222 | 0.15294 | 0.99593 | 0.0219 / 0.0315 |
+| Brick | Height | 0.056733 | 0.58412 | 0.97804 | 0.1294 / 0.3719 |
+| Brick | Ambient occlusion | 0.001655 | 0.04314 | 0.96654 | 0.0052 / 0.0095 |
+| Brick | Normal | 0.003302 | 0.08628 | 0.99969 | 0.0060 / 0.0077 |
+| Grass | Base color | 0.003304 | 0.13725 | 0.99528 | 0.0195 / 0.0386 |
+| Grass | Roughness | 0.001920 | 0.03137 | 0.98697 | 0.0053 / 0.0070 |
+| Grass | Height | 0.019169 | 0.22840 | 0.98219 | 0.0207 / 0.0293 |
+| Grass | Ambient occlusion | 0.019891 | 0.38431 | 0.99051 | 0.0241 / 0.0404 |
+| Grass | Normal | 0.007818 | 0.39216 | 0.99843 | 0.0239 / 0.0306 |
+
+Mean normal errors were 0.958° and 1.942°. Both height outputs preserved 16 bits. A repeat of the 256² diagnostic after these tests reproduced all five original native PNGs byte for byte. For each input, the native roughness-only run matched the roughness PNG in its five-map run. The signed mean difference (native minus upstream) was +0.03963 on the diagnostic, +0.03317 on brick and −0.00133 on grass. Switching the upstream VAE to FP32 gave roughness mean absolute errors of 0.041479, 0.030338 and 0.001626 respectively.
+
+These checks leave a material-dependent discrepancy, particularly on brick height. Neither the isolated adapter run nor the FP32 reference eliminated it. Avoid a global roughness correction. Compare encoded latents, velocity prediction and pre-normalization height samples next. The measurements describe agreement with ComfyUI, not physical material accuracy.
 
 The isolated ThreeD consumer imported all five upstream maps. The saved files matched SHA-256, including the 16-bit height PNG. A browser check assigned them to a UV-mapped GLB, reloaded the project and restored its original material.
 
