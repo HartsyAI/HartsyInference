@@ -37,6 +37,25 @@ public sealed partial class FfmpegProcessDecoder
         return new EditSource(width, height, duration);
     }
 
+    /// <summary>Checks the first audio stream against the installed MP4 muxer before an expensive edit.</summary>
+    public async Task ValidateEditAudioAsync(string source, string scratchPath, CancellationToken cancel)
+    {
+        string audio = await RunEditToolAsync(_ffprobePath, ["-v", "error", "-protocol_whitelist", "file",
+            "-format_whitelist", SourceFormats, "-select_streams", "a:0", "-show_entries", "stream=index",
+            "-of", "csv=p=0", source], cancel).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(audio)) return;
+        try
+        {
+            await RunEditToolAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                "-format_whitelist", SourceFormats, "-i", source, "-map", "0:a:0", "-c:a", "copy",
+                "-frames:a", "1", "-f", "mp4", scratchPath], cancel).ConfigureAwait(false);
+        }
+        catch (InvalidDataException error)
+        {
+            throw new NotSupportedException("Cannot preserve the first audio track in MP4. Disable audio preservation or convert the track to AAC.", error);
+        }
+    }
+
     /// <summary>Extracts the requested interval as a constant-rate input for a reference-conditioned model.</summary>
     public Task ExtractEditAsync(string source, string target, double start, double end, int fps, CancellationToken cancel) =>
         RunEditToolAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-noautorotate", "-protocol_whitelist", "file", "-format_whitelist", SourceFormats, "-i", source, "-map", "0:v:0", "-an",

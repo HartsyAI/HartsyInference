@@ -58,6 +58,29 @@ public sealed class VideoRangeEditorTests
     }
 
     [FfmpegFact]
+    public async Task IncompatibleAudioFailsBeforeInferenceOnlyWhenPreserved()
+    {
+        DirectoryInfo dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            string source = Path.Combine(dir.FullName, "mulaw.mov");
+            await RunAsync("ffmpeg", "-v error -f lavfi -i color=size=64x48:rate=10:duration=2 "
+                + $"-f lavfi -i anullsrc=duration=2 -c:a pcm_mulaw -c:v libx264 \"{source}\"");
+            VideoRequest input = Input(await File.ReadAllBytesAsync(source));
+            Task<VideoGenerationResult> Stop(VideoRequest _) => throw new OperationCanceledException("Reached inference");
+            NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(() =>
+                VideoRangeEditor.RenderAsync(input, new(0.5, 1.5), 10, Stop, default));
+            Assert.Contains("audio", error.Message);
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                VideoRangeEditor.RenderAsync(input, new(0.5, 1.5, false), 10, Stop, default));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [FfmpegFact]
     public async Task EditKeepsSourceTimelineAndUnselectedFrames()
     {
         foreach (bool variable in new[] { false, true })

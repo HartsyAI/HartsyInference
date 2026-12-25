@@ -64,6 +64,8 @@ internal static class VideoRangeEditor
             FfmpegProcessDecoder.EditSource info = await codec.ProbeEditSourceAsync(source, cancel).ConfigureAwait(false);
             if (range.EndSeconds > info.DurationSeconds + 0.000001)
                 throw new ArgumentException("The edit ends after the source video.", nameof(range));
+            if (range.PreserveAudio)
+                await codec.ValidateEditAudioAsync(source, Path.Combine(dir.FullName, "audio-check.mp4"), cancel).ConfigureAwait(false);
             await codec.ExtractEditAsync(source, cut, range.StartSeconds, range.EndSeconds, fps, cancel).ConfigureAwait(false);
             videos[0] = new ReferenceVideo { Video = new VideoClip { Data = await File.ReadAllBytesAsync(cut, cancel).ConfigureAwait(false), Format = "mkv" } };
             cancel.ThrowIfCancellationRequested();
