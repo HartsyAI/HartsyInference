@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.507
+
+- Added VRM 1.0 export for rigged GLBs with user-assigned humanoid joints and optional expression bindings.
+
 ## alpha.506
 
 - UniRig keeps the input GLB's primitive boundaries, UVs, vertex colors and supported embedded materials when adding a skeleton. OBJ input keeps UV seams and normals.
