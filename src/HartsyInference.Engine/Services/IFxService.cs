@@ -4,7 +4,7 @@ using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>Typed audio-effects surface: stem separation (Demucs) and speech enhancement (Resemble-Enhance).</summary>
+/// <summary>Typed audio-effects surface: stem separation (Demucs, DeFormer) and speech enhancement (Resemble-Enhance).</summary>
 public interface IFxService
 {
     /// <summary>Separates stereo float PCM at the variant's sample rate in source order, opening only the supplied local file.</summary>

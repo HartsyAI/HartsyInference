@@ -3001,6 +3001,11 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                Id = "deformer", Modality = fx, DisplayName = "DeFormer (12 stems)", Architecture = "band-split axial transformer",
+                Status = ok, Licence = "CC-BY-NC-4.0", Features = CatalogFeatures.LocalDeviceSeparator, CliDrivable = true,
+            },
+            new CatalogEntry
+            {
                 Id = "demucs", Modality = fx, DisplayName = "Demucs (htdemucs)", Architecture = "hybrid transformer/conv separator", Status = ok,
                 CliDrivable = true, // `hartsy fx separate <wav>` — fixed + verified 2026-07-21: not on HuggingFace
                 // as a single-file checkpoint, so FxCatalog now auto-downloads the official Meta checkpoint

@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.505
+
+- Add local DeFormer-S and DeFormer-M separation for 12 stereo sources. The upstream checkpoints require a separate noncommercial license and are never downloaded or bundled.
+
 ## alpha.504
 
 - List local stem separators with their sample rates, checkpoint names and ordered sources. Separate stereo float samples with an installed Demucs checkpoint without downloading weights or converting to PCM16.
