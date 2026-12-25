@@ -45,6 +45,14 @@ public sealed class FxSeparateCommand : Command<FxSeparateCommand.Settings>
         public bool Quiet { get; init; }
     }
 
+    /// <summary>FX variants keep their raw selector, so look up the family when the resolver leaves the catalog empty.</summary>
+    internal static string SelectBackend(ModelSpec spec, string backend)
+    {
+        CatalogEntry? entry = spec.Catalog ?? ModelCatalog.Find(ModelSelector.Parse(spec.Requested).Id);
+        const CatalogFeatures supported = CatalogFeatures.MdxNetSeparator | CatalogFeatures.VoiceIsolator | CatalogFeatures.LocalDeviceSeparator;
+        return ((entry?.Features ?? CatalogFeatures.None) & supported) != 0 ? backend : "cpu";
+    }
+
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
@@ -55,10 +63,7 @@ public sealed class FxSeparateCommand : Command<FxSeparateCommand.Settings>
         // NotSupportedException), so Demucs forces CPU whatever -b says. DeFormer, the MDX-Net separator and the voice isolator take -b:
         // the isolator's STFT stays on the host, but its network runs on the requested backend.
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Fx);
-        CatalogFeatures features = spec.Catalog?.Features ?? CatalogFeatures.None;
-        bool usesBackend = features.HasFlag(CatalogFeatures.MdxNetSeparator) || features.HasFlag(CatalogFeatures.VoiceIsolator)
-            || features.HasFlag(CatalogFeatures.LocalDeviceSeparator);
-        string backend = usesBackend ? settings.Backend : "cpu";
+        string backend = SelectBackend(spec, settings.Backend);
         ParamState parameters = new ParamState(Modality.Fx) { Backend = backend, Model = settings.Model, OutputDir = settings.Output };
         parameters.Put("mode", "separate");
 
