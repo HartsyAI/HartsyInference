@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Video.Encoding;
 
 namespace HartsyInference.Engine.Tests;
 
@@ -30,6 +31,30 @@ public sealed class VideoRangeEditorTests
         Assert.Throws<ArgumentException>(() => VideoRangeEditor.Validate(input with { VideoBoomerang = true }, range));
         Assert.Throws<ArgumentException>(() => VideoRangeEditor.Validate(input with { TrimVideoEndFrames = 1 }, range));
         Assert.Throws<ArgumentException>(() => VideoRangeEditor.Validate(input with { DrivingVideo = input.ReferenceVideos![0].Video }, range));
+    }
+
+    [FfmpegFact]
+    public async Task ExtractionKeepsFirstTrackEvenWhenSecondTrackIsLarger()
+    {
+        DirectoryInfo dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            string source = Path.Combine(dir.FullName, "two-tracks.mp4");
+            string selection = Path.Combine(dir.FullName, "selection.mkv");
+            await RunAsync("ffmpeg", "-v error -f lavfi -i color=red:size=64x48:rate=10:duration=1 "
+                + "-f lavfi -i color=blue:size=128x96:rate=10:duration=1 "
+                + $"-map 0:v -map 1:v -disposition:v:0 0 -disposition:v:1 default -c:v libx264 \"{source}\"");
+            FfmpegProcessDecoder decoder = new();
+            FfmpegProcessDecoder.EditSource info = await decoder.ProbeEditSourceAsync(source, default);
+            Assert.Equal((64, 48), (info.Width, info.Height));
+            await decoder.ExtractEditAsync(source, selection, 0, 0.5, 10, default);
+            FfmpegProcessDecoder.StreamInfo clip = await decoder.ProbeStreamAsync(selection);
+            Assert.Equal((info.Width, info.Height), (clip.Width, clip.Height));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
     }
 
     [FfmpegFact]

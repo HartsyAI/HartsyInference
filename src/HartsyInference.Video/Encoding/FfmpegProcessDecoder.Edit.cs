@@ -39,7 +39,7 @@ public sealed partial class FfmpegProcessDecoder
 
     /// <summary>Extracts the requested interval as a constant-rate input for a reference-conditioned model.</summary>
     public Task ExtractEditAsync(string source, string target, double start, double end, int fps, CancellationToken cancel) =>
-        RunEditToolAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-noautorotate", "-protocol_whitelist", "file", "-format_whitelist", SourceFormats, "-i", source, "-an",
+        RunEditToolAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-noautorotate", "-protocol_whitelist", "file", "-format_whitelist", SourceFormats, "-i", source, "-map", "0:v:0", "-an",
             "-vf", FormattableString.Invariant($"trim=start={start:F6}:end={end:F6},setpts=PTS-STARTPTS,fps={fps}"),
             "-c:v", "ffv1", target], cancel);
 
