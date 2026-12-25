@@ -107,6 +107,18 @@ Whole-image MAE decreased in 14 of 15 cases. Brick AO increased by 0.000966 desp
 
 Two alternating height-only comparisons on brick against `63a72f778` gave identical decoded samples within each build. The highest device-wide readings at 250 ms intervals rose from 2,572 to 2,710 MiB. The extra VAE context increases intermediate sizes. Caching and streaming make elapsed times variable. See [the run table](https://github.com/HartsyAI/HartsyInference/pull/2006) for the timings and digests.
 
+#### Height intermediates
+
+On 2026-12-25 a separate trace of the height adapter reproduced the prior native PNGs byte for byte and the reference height samples exactly. Compare the encoder output and denoised latent in the same 16-channel space. Apply [Wan21.process_in](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/latent_formats.py#L803-L851) to each ComfyUI latent in float32. Infer the reference velocity by subtracting the denoised result from the encoded input for this single noise-free step. Compare with the unpacked native transformer prediction. For depth, average the clamped RGB channels after decoding, before range normalization.
+
+| Input | Encoded MAE | Velocity MAE | Denoised MAE | Depth MAE | Depth range width, native / reference |
+|---|---:|---:|---:|---:|---:|
+| Diagnostic | 0.004046 | 0.080899 | 0.081309 | 0.026180 | 0.283849 / 0.213949 |
+| Brick | 0.002099 | 0.040248 | 0.040644 | 0.005244 | 0.910517 / 0.908854 |
+| Grass | 0.001883 | 0.081396 | 0.081108 | 0.007851 | 0.612455 / 0.642415 |
+
+Differences already exist before normalization. The latent and pixel columns use different units. These measurements do not isolate the contribution of transformer math from differences in its inputs or precision. A controlled follow-up would use the same encoded values for both predictions.
+
 ## Asset pins
 
 Expected SHA-256 values follow the [Hugging Face LFS inventory](https://huggingface.co/api/models/Comfy-Org/Comfy-Tatami/revision/d80a590524a01086eb7b2dd6af3bdcbc0a3dd085?blobs=true). Total size is 29,786,859,674 bytes.
