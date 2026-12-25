@@ -61,39 +61,27 @@ __device__ __forceinline__ bool h3_vsa_better(float a_score, int a_index, float 
     return a_score > b_score || (a_score == b_score && a_index < b_index);
 }
 
-__device__ __forceinline__ float h3_vsa_centroid_score(
-    const float* q,
-    const float* k,
-    const float* k_mean,
-    int profile)
+// A warp covers a 128-element centroid in four coalesced loads per lane.
+// Keep the original division and nearest-even rounding for both Q and centered K.
+__device__ __forceinline__ float h3_vsa_quantize_centroid(
+    const float* values, const float* mean, int codes[4])
 {
-    if (profile != 1)
-    {
-        float score = 0.0f;
-        #pragma unroll
-        for (int dim = 0; dim < 128; ++dim) score += q[dim] * k[dim];
-        return score;
-    }
-
-    float q_absmax = 0.0f;
-    float k_absmax = 0.0f;
+    float v[4];
+    float peak = 0.0f;
     #pragma unroll
-    for (int dim = 0; dim < 128; ++dim)
+    for (int i = 0; i < 4; ++i)
     {
-        q_absmax = fmaxf(q_absmax, fabsf(q[dim]));
-        k_absmax = fmaxf(k_absmax, fabsf(k[dim] - k_mean[dim]));
+        int dim = (threadIdx.x & 31) + 32 * i;
+        v[i] = mean ? values[dim] - mean[dim] : values[dim];
+        peak = fmaxf(peak, fabsf(v[i]));
     }
-    float q_scale = q_absmax == 0.0f ? 1.0f : q_absmax / 127.0f;
-    float k_scale = k_absmax == 0.0f ? 1.0f : k_absmax / 127.0f;
-    int integer_dot = 0;
+    // Nonnegative floats have the same ordering as their unsigned bit patterns.
+    peak = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(peak)));
+    float scale = peak == 0.0f ? 1.0f : peak / 127.0f;
     #pragma unroll
-    for (int dim = 0; dim < 128; ++dim)
-    {
-        int q_int = max(-127, min(127, __float2int_rn(q[dim] / q_scale)));
-        int k_int = max(-127, min(127, __float2int_rn((k[dim] - k_mean[dim]) / k_scale)));
-        integer_dot += q_int * k_int;
-    }
-    return (float)integer_dot * q_scale * k_scale;
+    for (int i = 0; i < 4; ++i)
+        codes[i] = max(-127, min(127, __float2int_rn(v[i] / scale)));
+    return scale;
 }
 
 extern "C" __global__ void h3_vsa_routes_f32(
@@ -127,19 +115,45 @@ extern "C" __global__ void h3_vsa_routes_f32(
     const float* q = q_centroids + ((long long)query_block * 56 + head) * 128;
     const float* k_mean = key_means + head * 128;
 
-    for (int candidate = (int)threadIdx.x; candidate < padded_blocks; candidate += (int)blockDim.x)
+    // ComfySol uses a warp per key. FastVideo keeps the original serial FP32
+    // accumulation order in one thread per key, including at the ranking cutoff.
+    bool quantized = profile == 1;
+    int q_codes[4];
+    float q_scale = quantized ? h3_vsa_quantize_centroid(q, nullptr, q_codes) : 0.0f;
+    int first = quantized ? (int)threadIdx.x / 32 : (int)threadIdx.x;
+    int step = quantized ? (int)blockDim.x / 32 : (int)blockDim.x;
+    for (int candidate = first; candidate < padded_blocks; candidate += step)
     {
         float score = -__int_as_float(0x7f800000);
-        // Prefix blocks are exempt sinks and never consume the 10% video-tile budget.
+        // Prefix blocks are exempt sinks and never consume the video-tile budget.
         if (candidate >= prefix_blocks && candidate < blocks)
         {
             const float* k = k_centroids + ((long long)candidate * 56 + head) * 128;
-            score = h3_vsa_centroid_score(q, k, k_mean, profile);
+            if (quantized)
+            {
+                int k_codes[4];
+                float k_scale = h3_vsa_quantize_centroid(k, k_mean, k_codes);
+                int partial = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) partial += q_codes[i] * k_codes[i];
+                // 128 * 127 * 127 fits in int32, so reducing in parallel is exact.
+                int dot = __reduce_add_sync(0xffffffffu, partial);
+                score = (float)dot * q_scale * k_scale;
+            }
+            else
+            {
+                score = 0.0f;
+                #pragma unroll 4
+                for (int dim = 0; dim < 128; ++dim) score += q[dim] * k[dim];
+            }
         }
-        original[candidate] = score;
-        sorted[candidate] = score;
-        order[candidate] = candidate;
-        selected[candidate] = 0;
+        if (!quantized || (threadIdx.x & 31) == 0)
+        {
+            original[candidate] = score;
+            sorted[candidate] = score;
+            order[candidate] = candidate;
+            selected[candidate] = 0;
+        }
     }
     __syncthreads();
 
@@ -189,7 +203,9 @@ extern "C" __global__ void h3_vsa_routes_f32(
                  candidate < blocks;
                  candidate += (int)blockDim.x)
             {
-                if (original[candidate] > threshold) selected[candidate] = 1;
+                // The candidate owner also selects self and neighbours. No second writer from thread zero.
+                if (original[candidate] > threshold || (candidate >= query_block - 1 && candidate <= query_block + 1))
+                    selected[candidate] = 1;
             }
         }
     }
@@ -197,21 +213,12 @@ extern "C" __global__ void h3_vsa_routes_f32(
     {
         for (int rank = (int)threadIdx.x; rank < keep_blocks; rank += (int)blockDim.x)
         {
-            selected[order[rank]] = 1;
+            if (order[rank] >= prefix_blocks) selected[order[rank]] = 1;
         }
     }
     for (int candidate = (int)threadIdx.x; candidate < prefix_blocks; candidate += (int)blockDim.x)
     {
         selected[candidate] = 1;
-    }
-    if (threadIdx.x == 0)
-    {
-        if (profile == 1)
-        {
-            selected[query_block] = 1;
-            if (query_block > 0) selected[query_block - 1] = 1;
-            if (query_block + 1 < blocks) selected[query_block + 1] = 1;
-        }
     }
     __syncthreads();
 
