@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ThreeD.Document;
 using HartsyInference.ThreeD.Geometry;
 using HartsyInference.ThreeD.Io;
 using HartsyInference.ThreeD.Models.UniRig;
@@ -59,19 +60,38 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
         }
     }
 
+    /// <summary>Checks all primitives before loading the prediction models.</summary>
+    public static void ValidateDocument(MeshDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (document.Primitives.Count == 0)
+            throw new HartsyInferenceException("UniRig needs a mesh with at least one triangle.");
+        foreach (MeshPrimitive primitive in document.Primitives)
+            ValidateMesh(primitive.Geometry);
+    }
+
     /// <summary>Rigs <paramref name="mesh"/>.</summary>
     /// <param name="seed">Seed of point sampling and token sampling; <c>null</c> draws one.</param>
     public UniRigResult Generate(Mesh mesh, int? seed = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         ThrowIfDisposed();
         ValidateMesh(mesh);
+        return GenerateDocument(new MeshDocument { Primitives = [new MeshPrimitive { Geometry = mesh }] }, seed, onProgress, cancel);
+    }
+
+    /// <summary>Predicts one rig on joined geometry and applies it to each original primitive in document order.</summary>
+    public UniRigResult GenerateDocument(MeshDocument document, int? seed = null, Action<GenerationProgress>? onProgress = null,
+        CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        ValidateDocument(document);
         int resolvedSeed = seed ?? Random.Shared.Next();
 
         // One run at a time: each run holds a stage's checkpoint (up to 4.4 GB) while it works.
         _run.Wait(cancel);
         try
         {
-            return Run(mesh, resolvedSeed, onProgress, cancel);
+            return Run(document, resolvedSeed, onProgress, cancel);
         }
         finally
         {
@@ -79,10 +99,11 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
         }
     }
 
-    private UniRigResult Run(Mesh mesh, int resolvedSeed, Action<GenerationProgress>? onProgress, CancellationToken cancel)
+    private UniRigResult Run(MeshDocument document, int resolvedSeed, Action<GenerationProgress>? onProgress, CancellationToken cancel)
     {
         Stopwatch clock = Stopwatch.StartNew();
 
+        Mesh mesh = document.Primitives.Count == 1 ? document.Primitives[0].Geometry : document.MergeGeometry();
         UniRigPreparedMesh prepared = UniRigMeshPrep.Prepare(mesh);
         Report(onProgress, 1, clock, cancel);
 
@@ -106,7 +127,7 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
         Report(onProgress, 3, clock, cancel);
 
         UniRigSkeleton inSource = ToSource(skeleton, prepared);
-        byte[] glb = WriteGlb(mesh, prepared, inSource, skin);
+        byte[] glb = WriteGlb(document, prepared, inSource, skin);
         Report(onProgress, 4, clock, cancel);
         return new UniRigResult { Glb = glb, Skeleton = inSource, Seed = resolvedSeed };
     }
@@ -115,7 +136,7 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
     internal static UniRigSkeleton ToSource(UniRigSkeleton skeleton, UniRigPreparedMesh prepared) =>
         skeleton with { Joints = prepared.ToSource(skeleton.Joints), Tails = prepared.ToSource(skeleton.Tails) };
 
-    private static byte[] WriteGlb(Mesh mesh, UniRigPreparedMesh prepared, UniRigSkeleton skeleton, UniRigSkinResult skin)
+    internal static byte[] WriteGlb(MeshDocument document, UniRigPreparedMesh prepared, UniRigSkeleton skeleton, UniRigSkinResult skin)
     {
         SkinnedBone[] bones = new SkinnedBone[skeleton.JointCount];
         for (int i = 0; i < bones.Length; i++)
@@ -128,9 +149,10 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
         }
 
         (int[] welded, float[] weldedWeights) = skin.Limit(4);
-        int[] joints = new int[4 * mesh.VertexCount];
-        float[] weights = new float[4 * mesh.VertexCount];
-        for (int v = 0; v < mesh.VertexCount; v++)
+        int vertices = checked((int)document.VertexCount);
+        int[] joints = new int[checked(4 * vertices)];
+        float[] weights = new float[joints.Length];
+        for (int v = 0; v < vertices; v++)
         {
             int source = prepared.SourceVertex[v];
             if (source < 0)
@@ -143,7 +165,7 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
             Array.Copy(weldedWeights, 4 * source, weights, 4 * v, 4);
         }
 
-        return SkinnedGlbWriter.Write(mesh, bones, joints, weights);
+        return SkinnedGlbWriter.WriteDocument(document, bones, joints, weights);
     }
 
     private static void Report(Action<GenerationProgress>? onProgress, int step, Stopwatch clock, CancellationToken cancel)

@@ -5,6 +5,7 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ThreeD.Document;
 using HartsyInference.ThreeD.Geometry;
 using HartsyInference.ThreeD.Geometry.Ops;
 using HartsyInference.ThreeD.Io;
@@ -383,15 +384,15 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     /// <summary>Rigging: one GLB holding the input mesh, a generated skeleton and per-vertex skin weights.</summary>
     private Task<MeshResult> GenerateRiggedAsync(ModelSpec spec, string id, MeshRequest request, IProgress<StepPreview>? progress, CancellationToken cancel)
     {
-        Mesh input = SceneMeshReader.Read(request.SceneMesh!.Data, request.SceneMesh.Format);
-        UniRigPipeline.ValidateMesh(input);
+        MeshDocument input = MeshDocumentReader.Read(request.SceneMesh!.Data, request.SceneMesh.Format);
+        UniRigPipeline.ValidateDocument(input);
 
         return Task.Run(
             () =>
             {
                 cancel.ThrowIfCancellationRequested();
                 UniRigPipeline pipeline = GetOrLoadRig(spec, id);
-                UniRigResult result = pipeline.Generate(input, MeshSeed.ForSampler(request.Seed), p =>
+                UniRigResult result = pipeline.GenerateDocument(input, MeshSeed.ForSampler(request.Seed), p =>
                 {
                     cancel.ThrowIfCancellationRequested();
                     progress?.Report(MeshProgress.Plain(p.Step, p.TotalSteps));
