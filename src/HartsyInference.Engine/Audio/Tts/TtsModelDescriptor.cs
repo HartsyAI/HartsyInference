@@ -5,6 +5,9 @@ namespace HartsyInference.Engine.Audio;
 /// <summary>Per-model specifics for the generic speech path: how to turn a variant hint into a HuggingFace repo (a constant when the pipeline resolves its own weights), and how to load it into an <see cref="ITtsRunner"/>.</summary>
 internal sealed class TtsModelDescriptor
 {
+    /// <summary>Whether this loader places language-model layers across the supplied shard devices.</summary>
+    internal bool SupportsLayerSharding { get; init; }
+
     /// <summary>Maps the request's variant hint to a HuggingFace repo id.</summary>
     internal required Func<string, string> ResolveRepo { get; init; }
 

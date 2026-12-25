@@ -191,7 +191,7 @@ public sealed class SpeechService : ISpeechService
         string variant = ResolveVariant(selector, descriptor, voice);
         string repo = descriptor.ResolveRepo(variant);
         IBackend backend = _engine.Backend;
-        TtsLoadContext loadContext = BuildLoadContext(backend);
+        TtsLoadContext loadContext = BuildLoadContext(backend, descriptor.SupportsLayerSharding);
         string tag = descriptor.ResolveCacheTag?.Invoke(variant) ?? "";
         string key = repo + (tag.Length > 0 ? "|" + tag : "") + (descriptor.VoiceSelectsWeights ? "|" + variant : "") + loadContext.CacheSuffix();
         IReadOnlyList<IBackend>? stageBackends = loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null;
@@ -431,10 +431,10 @@ public sealed class SpeechService : ISpeechService
     };
 
     /// <summary>Builds the load-time context: single-device (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case CosyVoice's Qwen2 LM gets the resolved shard backends and layer-splits across them; every other TTS family ignores the shard stages. Mirrors <c>MusicService.BuildLoadContext</c>.</summary>
-    private TtsLoadContext BuildLoadContext(IBackend primary)
+    internal TtsLoadContext BuildLoadContext(IBackend primary, bool supportsLayerSharding)
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
-        bool sharded = shardDevices.Count >= 2;
+        bool sharded = supportsLayerSharding && shardDevices.Count >= 2;
         List<(string Selector, IBackend Backend)>? stages = null;
         if (sharded)
         {

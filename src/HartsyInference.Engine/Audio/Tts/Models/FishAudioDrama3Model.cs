@@ -47,6 +47,7 @@ internal static class FishAudioDrama3Model
     private const string TokenizerFile = "tokenizer.json";
     private const string CodecFile = "codec.pth";
     private const string LogTag = "[Audio][Drama3]";
+    private const long CodecWorkspaceBytes = 512L << 20;
 
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
     {
@@ -103,12 +104,13 @@ internal static class FishAudioDrama3Model
             AnyFormatCheckpointLoader codecLoader = new();
             owned.Add(codecLoader);
             codecLoader.Load(paths[CodecFile]);
+            IReadOnlyDictionary<string, Tensor> codecWeights = codecLoader.GetAllTensors();
 
             FishAudioDrama3Pipeline pipeline = new(config, ModifiedDacConfig.S2, text => tokenizer.Encode(text, addSpecial: true));
             owned.Insert(0, pipeline);
-            pipeline.LoadWeights(model, codecLoader.GetAllTensors(),
+            pipeline.LoadWeights(model, codecWeights,
                 FishAudioDrama3Config.MaxPromptRows + FishAudioDrama3Config.DefaultMaxNewFrames);
-            MoeExpertOffload? offload = Place(backend, pipeline.Model!);
+            MoeExpertOffload? offload = Place(backend, pipeline.Model!, CodecWeightBudget(codecWeights));
             if (offload is not null) owned.Insert(1, offload);
             Logs.Info($"{LogTag} Loaded {variant.Repo} at {variant.Precision} (Qwen3.5-MoE + codebook tower + ModifiedDAC, 44.1 kHz).");
 
@@ -164,7 +166,7 @@ internal static class FishAudioDrama3Model
     /// <summary>Makes the model resident on <paramref name="backend"/>: everything when it fits, else the dense weights plus a CUDA
     /// expert cache. Returns the offload when one was attached; null when everything is resident or the backend has no device memory.</summary>
     /// <exception cref="HartsyInferenceException">Neither placement fits.</exception>
-    private static MoeExpertOffload? Place(IBackend backend, FishAudioDrama3Lm lm)
+    private static MoeExpertOffload? Place(IBackend backend, FishAudioDrama3Lm lm, long codecBytes)
     {
         (long free, long total) = backend.GetVramInfo();
         if (total <= 0)
@@ -178,8 +180,10 @@ internal static class FishAudioDrama3Model
         string? hostReason = TextPlacementDemandReader.ExpertsHostReason(experts.Select(static t => t.DType),
             lm.Backbone.ExpertHiddenSize, lm.Backbone.ExpertIntermediateSize);
         // Prefill runs in chunks of PrefillChunk rows, whose activations the planner's reserve covers, so none are charged per row.
-        TextPlacementDemand demand = new(denseBytes, expertBytes, lm.Config.Backbone.NumLayers, lm.KvBytesPerRow, lm.Capacity)
+        TextPlacementDemand demand = new(checked(denseBytes + codecBytes + CodecWorkspaceBytes), expertBytes,
+            lm.Config.Backbone.NumLayers, lm.KvBytesPerRow, lm.Capacity)
         {
+            KvFixedBytes = lm.FixedStateBytes,
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
         };
@@ -196,6 +200,19 @@ internal static class FishAudioDrama3Model
             return null;
         }
         return ExpertOffloadSetup.Attach(backend, lm.Backbone, lm.EnumerateWeightGroups(includeExperts: false), plan.ExpertBudgetBytes, LogTag);
+    }
+
+    /// <summary>Conservatively budgets F32 codec weights for the encoder and decoder, including composed weight-norm copies.</summary>
+    internal static long CodecWeightBudget(IReadOnlyDictionary<string, Tensor> weights)
+    {
+        long bytes = 0;
+        foreach ((string name, Tensor weight) in weights)
+        {
+            // DacOps constructs its attention window, so stored causal masks are never loaded.
+            if (weight.DType == DType.Bool && name.EndsWith(".causal_mask", StringComparison.Ordinal)) continue;
+            bytes = checked(bytes + checked(weight.ElementCount * sizeof(float) * 2));
+        }
+        return bytes;
     }
 
     /// <summary>Turns a request turn into the model's own: its codes as given, or its audio encoded by the codec.</summary>

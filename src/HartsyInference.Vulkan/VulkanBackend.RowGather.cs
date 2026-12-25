@@ -51,6 +51,7 @@ public sealed partial class VulkanBackend
                 VulkanCommandStream.RecordComputeToCopyBarrierOn(cb);
                 VulkanApi.vkCmdCopyBuffer(cb, src.Handle, outBuf.Handle, (uint)rowIndices.Length, (nint)regions);
                 VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
+                CountDispatch();
             }
             CacheOutput(output, outBuf);
         }

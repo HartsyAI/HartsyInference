@@ -4,6 +4,7 @@
 // binding, so one buffer can carry [packed int8 | scales] and be bound as both. One workgroup per row.
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic      : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -19,10 +20,16 @@ layout(push_constant) uniform Push {
     uint scaleOffset;   // float offset of the scale region in the scale binding
 } pc;
 
-shared float warp_max[64];   // one slot per subgroup of the 256-invocation workgroup: 64 covers any subgroup size of 4 or more (softmax.comp.glsl's idiom)
-shared float gScale;
+#include "quant_scale.glsl"
+
+shared uint warp_max[gl_WorkGroupSize.x];
+shared uint gScaleBits;
 
 int quantOne(float v, float inv) {
+    if (gScaleBits < 0x00800000u) {
+        int q = int(min(127u, roundedRatio(tinyUnits(magnitudeBits(v)), gScaleBits)));
+        return (floatBitsToUint(v) >> 31) != 0u ? -q : q;
+    }
     return clamp(int(roundEven(v * inv)), -127, 127);
 }
 
@@ -31,23 +38,27 @@ void main() {
     if (row >= pc.rows) return;
     uint base = row * pc.K;
 
-    float maxv = 0.0;
+    uint maxv = 0u;
     for (uint i = gl_LocalInvocationIndex; i < pc.K; i += gl_WorkGroupSize.x)
-        maxv = max(maxv, abs(x[base + i]));
+        maxv = max(maxv, magnitudeBits(x[base + i]));
     maxv = subgroupMax(maxv);
     if (subgroupElect()) warp_max[gl_SubgroupID] = maxv;
     barrier();
     if (gl_SubgroupID == 0u) {
-        float v = 0.0;
+        uint v = 0u;
         for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize)
             v = max(v, warp_max[k]);
         v = subgroupMax(v);
-        if (subgroupElect()) gScale = v > 0.0 ? v / 127.0 : 1.0;
+        if (subgroupElect()) {
+            if (v == 0u) gScaleBits = floatBitsToUint(1.0);
+            else if (v < 0x03fe0000u) gScaleBits = tinyScaleBits(v, 127u);  // 127 * 2^-126
+            else gScaleBits = floatBitsToUint(uintBitsToFloat(v) / 127.0);
+        }
     }
     barrier();
 
-    float scale = gScale;
-    float inv = 1.0 / scale;
+    float scale = uintBitsToFloat(gScaleBits);
+    float inv = gScaleBits < 0x00800000u ? 0.0 : 1.0 / scale;
     uint words = pc.K / 4u;
     for (uint w = gl_LocalInvocationIndex; w < words; w += gl_WorkGroupSize.x) {
         uint e = base + w * 4u;

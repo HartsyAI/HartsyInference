@@ -4,7 +4,8 @@
 # using glslangValidator. Each output is also validated via spirv-val.
 #
 # Per [SPIRV_COMPUTE_SHADERS.md], we target Vulkan 1.3 with GL_KHR_shader_subgroup_*
-# and explicit FP16 types. -O is safe (driver re-optimizes after spec consts anyway).
+# and explicit FP16 types.
+# Run with --check to compile and validate the packaged set in an empty directory.
 #
 # Specialized variants are produced via -DUSE_FP16=1 / -DUSE_FP16=0 so a single
 # .comp.glsl file emits both <name>_f32.spv and <name>_f16.spv.
@@ -25,7 +26,16 @@ if ! command -v "$GLSLANG" >/dev/null; then
     exit 127
 fi
 
-mkdir -p "$OUT"
+if [[ "${1:-}" == "--check" ]]; then
+    if ! command -v "$SPIRVVAL" >/dev/null; then
+        echo "error: --check requires spirv-val" >&2
+        exit 127
+    fi
+    OUT=$(mktemp -d)
+    trap 'rm -f -- "$OUT"/*.spv; rmdir -- "$OUT"' EXIT
+else
+    mkdir -p "$OUT"
+fi
 
 # Kernels this run could not build. Collected rather than fatal; see compile_one.
 FAILED=()
@@ -42,6 +52,7 @@ compile_one() {
     local dst="$OUT/${base}${suffix}.spv"
 
     if [[ ! -f "$src" ]]; then
+        FAILED+=("$base$suffix (missing source)")
         echo "  skip $base${suffix}.spv  (missing $src)"
         return
     fi
@@ -122,7 +133,7 @@ SINGLE_KERNELS=(
     dequant_recipe_bf16
     gated_residual_row_indexed
     guided_euler
-    norm_modulate_channel
+    mxfp4_linear
     chunk_activate
     oklab_clip_gamut
     cast_f32_f16
@@ -179,6 +190,7 @@ SINGLE_KERNELS=(
     ssm_l2norm_rows
     ssm_conv_history_update
     ssm_delta_prefill
+    ssm_channel_decay_prefill
     ssm_gated_norm_prefill
     ssm_selective_scan
     conv_transpose2d
@@ -195,6 +207,7 @@ done
 
 # F32-only kernel. The backend asks for it with the _f32 suffix it uses for every dtype variant.
 compile_one "adain1d" -- "_f32"
+compile_one "norm_modulate_channel" -- "_f32"
 
 # Generic strided copy and pad: one module per word width (IBackend.CopyStrided / Pad; docs/BACKEND_OPS.md).
 for k in copy_strided pad_strided; do
@@ -314,4 +327,10 @@ if [[ "${#FAILED[@]}" -gt 0 ]]; then
     exit 1
 fi
 
-echo "Done. SPIR-V files in $(realpath "$OUT")"
+if [[ "${1:-}" == "--check" ]]; then
+    # Compare filenames in both directions so a stale artifact cannot mask an omitted variant.
+    diff -u <(cd ../Spirv && printf '%s\n' *.spv) <(cd "$OUT" && printf '%s\n' *.spv)
+    echo "Rebuilt and validated every packaged shader."
+else
+    echo "Done. SPIR-V files in $(realpath "$OUT")"
+fi

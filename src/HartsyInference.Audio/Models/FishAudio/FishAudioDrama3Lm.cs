@@ -77,6 +77,21 @@ public sealed unsafe class FishAudioDrama3Lm : IDisposable
         }
     }
 
+    /// <summary>Device bytes for the backbone's fixed-size Gated DeltaNet history and recurrent state.</summary>
+    public long FixedStateBytes => EstimateFixedStateBytes(_config.Backbone);
+
+    /// <summary>F32 history and recurrent-state bytes for every Gated DeltaNet layer.</summary>
+    public static long EstimateFixedStateBytes(Qwen35HfConfig cfg)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        long linearLayers = Enumerable.Range(0, cfg.NumLayers).LongCount(cfg.IsLinearLayer);
+        long convWidth = 2L * cfg.LinearNumKeyHeads * cfg.LinearKeyHeadDim
+            + (long)cfg.LinearNumValueHeads * cfg.LinearValueHeadDim;
+        long history = (cfg.LinearConvKernel - 1L) * convWidth;
+        long recurrent = (long)cfg.LinearNumValueHeads * cfg.LinearValueHeadDim * cfg.LinearValueHeadDim;
+        return checked(linearLayers * (history + recurrent) * sizeof(float));
+    }
+
     public FishAudioDrama3Config Config => _config;
 
     /// <summary>The backbone's weights grouped for <see cref="IBackend.PreloadWeightGroups"/> (each MoE layer's experts per projection,

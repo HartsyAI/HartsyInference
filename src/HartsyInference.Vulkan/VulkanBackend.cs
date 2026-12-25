@@ -314,10 +314,6 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
     /// <summary>Recorded dispatches since last submit — flushed periodically so deferred-free buffers can be reclaimed.</summary>
     // Otherwise large models accumulate hundreds of allocations between submits and exhaust the heap.
     private int _dispatchesSinceSubmit;
-    /// <summary>Dispatches recorded by the current outermost op — reset at op entry, read by the profiler.</summary>
-    // Kept separate from _dispatchesSinceSubmit (which resets only on an actual submit) so batching
-    // submits across ops doesn't corrupt the per-op dispatch count the profiler reports.
-    private int _dispatchesThisOp;
     private const int FlushThreshold = 8;
 
     /// <summary>When set, submits a command buffer per op instead of batching until <see cref="FlushThreshold"/> dispatches accumulate.</summary>
@@ -373,8 +369,8 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             }
             VulkanApi.vkCmdDispatch(capCb, groupX, groupY, groupZ);
             VulkanCommandStream.RecordGlobalComputeBarrierOn(capCb);
-            // No dispatch-count/flush bookkeeping: this buffer isn't part of the normal stream's tick/submit
-            // lifecycle at all — it's ended and submitted explicitly by StepGraphEndAndLaunch/Launch.
+            // Profile the recording once. Graph launches resubmit it outside normal stream batching.
+            CountDispatch();
             return;
         }
 
@@ -423,7 +419,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         _stream.RecordGlobalComputeBarrier();
 
         _dispatchesSinceSubmit++;
-        _dispatchesThisOp++;
+        CountDispatch();
         // CRITICAL: do NOT drain transients here. Multi-dispatch ops like SDPA (24 heads × 3
         // dispatches) reference the same Q/K/V upload buffers across many dispatches. Draining
         // mid-op would tag those buffers for deferred-free, then the next flush completes them
@@ -1066,6 +1062,33 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         try { QuantizeInt8Rows(GetBuffer(weight), q, n, k); }
         catch { q.Dispose(); throw; }
         return FinishCast(weight, DType.I8, q, _xfer.ShouldCacheCast(weight) && CastFitsCache((long)Int8RowsBytes(n, k)));
+    }
+
+    /// <summary>Returns packed signed bytes followed by the FP32 row scales for device quantizer tests.</summary>
+    internal byte[] QuantizeInt8RowsForTest(Tensor input)
+    {
+        using OpScope _ = EnterOp();
+        if (input.DType != DType.F32 || input.Shape.Rank != 2 || input.Shape[1] % 4 != 0)
+        {
+            throw new ArgumentException("Expected an F32 matrix with a multiple of four columns.", nameof(input));
+        }
+        int rows = checked((int)input.Shape[0]);
+        int k = checked((int)input.Shape[1]);
+        int bytes = checked((int)Int8RowsBytes(rows, k));
+        using Tensor packed = new(new TensorShape(bytes), DType.I8);
+        VulkanBuffer buffer = _xfer.AllocateDevice((ulong)bytes);
+        try
+        {
+            QuantizeInt8Rows(GetBuffer(input), buffer, rows, k);
+            CacheOutput(packed, buffer);
+        }
+        catch
+        {
+            _xfer.FreeDevice(buffer);
+            throw;
+        }
+        Sync();
+        return packed.AsReadOnlySpan<byte>().ToArray();
     }
 
     /// <summary>quant_int8_rowwise: one workgroup per row, the packed int8 at the front of <paramref name="dst"/> and the scales after them.</summary>
@@ -3013,17 +3036,14 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             curDim += t.Shape[dim];
         }
 
-        if (_capturingStepGraph)
-        {
-            VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
-            CacheOutput(output, outBuf);
-            return;
-        }
-
         VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
-        _dispatchesSinceSubmit++;
-        _dispatchesThisOp++;
-        if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
+        // One logical copy per concat, even though each input has its own copy command.
+        if (inputs.Length > 0) CountDispatch();
+        if (!_capturingStepGraph)
+        {
+            _dispatchesSinceSubmit++;
+            if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
+        }
         CacheOutput(output, outBuf);
     }
 
@@ -3067,10 +3087,10 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             VulkanApi.vkCmdCopyBuffer(cb, inBuf.Handle, outBuf.Handle, (uint)heads, (nint)pRegions);
         VulkanCommandStream.RecordCopyToComputeBarrierOn(cb);
 
+        CountDispatch();
         if (!_capturingStepGraph)
         {
             _dispatchesSinceSubmit++;
-            _dispatchesThisOp++;
             // Same bookkeeping block the other copy-recording ops carry. The flush itself cannot fire from here —
             // an op holding a scope has InOp true — but the increment is what OnOpEnd reads, so a run of chunk
             // calls still submits every FlushThreshold of them at the op boundary.
@@ -3375,7 +3395,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
                     postStage: VkPipelineStageFlags2.ComputeShader,
                     postAccess: VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite);
                 _dispatchesSinceSubmit++;
-                _dispatchesThisOp++;
+                CountDispatch();
                 if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
                 CacheOutput(destination, dstBuf);
             }
@@ -3421,7 +3441,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             postStage: VkPipelineStageFlags2.ComputeShader,
             postAccess: VkAccessFlags2.ShaderStorageRead | VkAccessFlags2.ShaderStorageWrite);
         _dispatchesSinceSubmit++;
-        _dispatchesThisOp++;
+        CountDispatch();
         if (_dispatchesSinceSubmit >= FlushThreshold && !InOp) DrainAndFlush();
         // In-place re-assert (the GuidedEulerStep pattern): dst keeps this buffer across the copy. Clear stale
         // callbacks BEFORE re-caching — skipping this reproduces a stale-callback bug on the next dispose/sync.

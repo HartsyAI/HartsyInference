@@ -148,7 +148,12 @@ public sealed class AceFlashDecoder : IDisposable
         int frames = (int)latents.Shape[0];
         TensorShape side = new(1, _weights["pre_split_block.conv1.bias"].ElementCount / 2, frames, FirstBins);
         using Tensor left = new(side, DType.F32), right = new(side, DType.F32);
-        using (Tensor both = RunBlock(backend, Bottleneck(backend, latents), _first)) backend.Split([left, right], both, 1);
+        // Shared features feed both channels before temporal upsampling.
+        using (new F32ProjectionScope(backend))
+        using (Tensor both = RunBlock(backend, Bottleneck(backend, latents), _first))
+        {
+            backend.Split([left, right], both, 1);
+        }
         return [Side(backend, left, frames), Side(backend, right, frames)];
     }
 
@@ -198,7 +203,12 @@ public sealed class AceFlashDecoder : IDisposable
         long rows = x.Shape[2], columns = x.Shape[3], channels = _weights[block.Name + ".conv1.bias"].ElementCount;
         TensorShape small = new(1, channels, rows, columns);
         // Projecting before the upsampling is the same for a 1x1 convolution, and smaller.
-        Tensor shortcut = Convolve(backend, x, block.Name + ".projection", small, 0);
+        Tensor shortcut;
+        // Temporal expansion repeats the shortcut error across adjacent audio frames.
+        using (new F32ProjectionScope(backend, block.Rows > 1))
+        {
+            shortcut = Convolve(backend, x, block.Name + ".projection", small, 0);
+        }
         try
         {
             if (block is not { Rows: 1, Columns: 1 })
