@@ -14,6 +14,9 @@ internal sealed class MusicModelDescriptor
     /// <summary>True for HF-auto-downloaded models (MusicGen/AudioGen/HeartMuLa); false for placed checkpoints.</summary>
     internal required bool ManagesOwnWeights { get; init; }
 
+    /// <summary>Whether this loader actually places language-model layers across the supplied shard devices.</summary>
+    internal bool SupportsLayerSharding { get; init; }
+
     /// <summary>Stable cache key for a resolved selector (an HF repo id, or the local checkpoint path).</summary>
     internal required Func<AudioModelSelector, string> CacheKey { get; init; }
 

@@ -28,6 +28,10 @@ public sealed unsafe class QwenImageRope : IDisposable
     // true → Qwen-Image-Layered's layer-3D layout: the last reference grid is the condition image at frame -1.
     private readonly bool _layer3d;
     private readonly RopeFrequencyPlan _plan;
+
+    internal (Tensor Cos, Tensor Sin) WindowTables(ReadOnlySpan<float> positions) =>
+        MultiAxisRopeTables.BuildTensors(_plan, positions, positions.Length / QwenImagePosEmbed.NumAxes,
+            DeviceTableSettings.AngleOrder, DeviceTableSettings.Layout, _headDim, RopeTablePadding.Identity);
     private readonly RopeTableCache _deviceTables;
 
     // Joint device tables are keyed by the full sequence layout, one held lease per backend. DiT sharding runs blocks on a

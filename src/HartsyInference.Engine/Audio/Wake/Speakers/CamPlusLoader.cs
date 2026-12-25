@@ -10,7 +10,7 @@ namespace HartsyInference.Engine.Audio.Wake.Speakers;
 /// <summary>The CAM++ checkpoint load and fbank→embedding pass shared by the wake-word speaker path and the STT diarizer; each caller keeps its own log tag and its own span/clip guards.</summary>
 internal static class CamPlusLoader
 {
-    /// <summary>Opens a CAM++ checkpoint (safetensors or PyTorch pickle, chosen by extension) and loads the encoder, auto-detecting whether the file is a standalone <c>campplus</c> or a CosyVoice/Chatterbox bundle that nests it under <c>speaker_encoder</c>. The returned loaders own the weight memory and must outlive the encoder.</summary>
+    /// <summary>Opens a CAM++ checkpoint (safetensors or PyTorch pickle, identified by the file header) and loads the encoder, auto-detecting whether the file is a standalone <c>campplus</c> or a CosyVoice/Chatterbox bundle that nests it under <c>speaker_encoder</c>. The returned loaders own the weight memory and must outlive the encoder.</summary>
     internal static (CamPlusSpeakerEncoder Encoder, IDisposable[] Loaders) Load(string path, string logTag, int embeddingDimension)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -18,7 +18,7 @@ internal static class CamPlusLoader
         IReadOnlyDictionary<string, Tensor> weights;
         try
         {
-            if (path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+            if (AnyFormatCheckpointLoader.IsSafeTensors(path))
             {
                 SafeTensorsLoader safetensors = new SafeTensorsLoader();
                 safetensors.Load(path);

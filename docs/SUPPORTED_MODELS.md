@@ -97,6 +97,7 @@ Per-model evidence and known gaps stay in the status documents linked below. A b
 | Speech to text | `coheretranscribenano` | validation pending |
 | Voice conversion | `rvc`, `openvoice` | verified |
 | Audio effects and separation | `demucs`, `kim-vocal-2` | verified |
+| 12-source separation | [`deformer:deformer_s`, `deformer:deformer_m`](Research/DEFORMER.md) | verified FP32, local files only, CC BY-NC 4.0 |
 | Audio effects and separation | `voice-isolator`, `voice-isolator-realtime`, `resemble-enhance` | validation pending |
 
 ## Vision and utilities

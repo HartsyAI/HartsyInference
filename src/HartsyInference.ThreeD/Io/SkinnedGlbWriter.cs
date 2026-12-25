@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text.Json;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.ThreeD.Document;
 using HartsyInference.ThreeD.Geometry;
 
 namespace HartsyInference.ThreeD.Io;
@@ -12,15 +13,9 @@ namespace HartsyInference.ThreeD.Io;
 /// </summary>
 public static class SkinnedGlbWriter
 {
-    private const uint Magic = 0x46546C67;
-    private const uint JsonChunk = 0x4E4F534A;
-    private const uint BinChunk = 0x004E4942;
-    private const int Influences = 4;
-    private const int FloatType = 5126;
-    private const int UnsignedShortType = 5123;
-    private const int UnsignedIntType = 5125;
-    private const int ArrayBuffer = 34962;
-    private const int ElementBuffer = 34963;
+    internal const int Influences = 4;
+
+    internal sealed record Binding(IReadOnlyList<SkinnedBone> Bones, int[] Joints, float[] Weights);
 
     /// <param name="mesh">The mesh to export, in the same space as the bone positions.</param>
     /// <param name="bones">Rest-pose bones; at least one.</param>
@@ -29,46 +24,18 @@ public static class SkinnedGlbWriter
     public static byte[] Write(Mesh mesh, IReadOnlyList<SkinnedBone> bones, int[] joints, float[] weights)
     {
         ArgumentNullException.ThrowIfNull(mesh);
+        return WriteDocument(new MeshDocument { Primitives = [new MeshPrimitive { Geometry = mesh }] }, bones, joints, weights);
+    }
+
+    /// <summary>Writes one skin across the document's primitives. Influences follow the vertex order of
+    /// <see cref="MeshDocument.Merge"/>. Each primitive keeps its own indices, UVs and material.</summary>
+    public static byte[] WriteDocument(MeshDocument document, IReadOnlyList<SkinnedBone> bones, int[] joints, float[] weights)
+    {
+        ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(bones);
         ArgumentNullException.ThrowIfNull(joints);
         ArgumentNullException.ThrowIfNull(weights);
-        Validate(mesh, bones, joints, weights);
-
-        List<View> views = [];
-        using MemoryStream bin = new();
-        int Add(ReadOnlySpan<byte> bytes, int target, int componentType, int count, string type, string? name, float[]? min = null,
-            float[]? max = null)
-        {
-            while (bin.Length % 4 != 0)
-            {
-                bin.WriteByte(0);
-            }
-
-            views.Add(new View((int)bin.Length, bytes.Length, target, componentType, count, type, name, min, max));
-            bin.Write(bytes);
-            return views.Count - 1;
-        }
-
-        int position = Add(Floats(mesh.Vertices), ArrayBuffer, FloatType, mesh.VertexCount, "VEC3", "POSITION", Bounds(mesh.Vertices,
-            true), Bounds(mesh.Vertices, false));
-        int normal = mesh.Normals is { } n && n.Length == mesh.Vertices.Length ? Add(Floats(n), ArrayBuffer, FloatType,
-            mesh.VertexCount, "VEC3", "NORMAL") : -1;
-        int uv = mesh.Uvs is { } t && t.Length == 2 * mesh.VertexCount ? Add(Floats(t), ArrayBuffer, FloatType, mesh.VertexCount,
-            "VEC2", "TEXCOORD_0") : -1;
-        int color = mesh.VertexColors is { } c && c.Length == mesh.Vertices.Length ? Add(Floats(c), ArrayBuffer, FloatType,
-            mesh.VertexCount, "VEC3", "COLOR_0") : -1;
-        int jointsView = Add(UShorts(joints), ArrayBuffer, UnsignedShortType, mesh.VertexCount, "VEC4", "JOINTS_0");
-        int weightsView = Add(Floats(weights), ArrayBuffer, FloatType, mesh.VertexCount, "VEC4", "WEIGHTS_0");
-        int indices = Add(UInts(mesh.Indices), ElementBuffer, UnsignedIntType, mesh.Indices.Length, "SCALAR", null);
-        int bind = Add(Floats(InverseBind(bones)), 0, FloatType, bones.Count, "MAT4", null);
-
-        byte[] json = BuildJson(views, bones, position, normal, uv, color, jointsView, weightsView, indices, bind, (int)bin.Length);
-        return Frame(json, bin.ToArray());
-    }
-
-    private static void Validate(Mesh mesh, IReadOnlyList<SkinnedBone> bones, int[] joints, float[] weights)
-    {
-        if (mesh.VertexCount == 0 || mesh.TriangleCount == 0)
+        if (document.Primitives.Count == 0 || document.Primitives.Any(p => p.Geometry.VertexCount == 0 || p.Geometry.TriangleCount == 0))
         {
             throw new HartsyInferenceException("Skinned GLB needs a mesh with geometry.");
         }
@@ -78,11 +45,11 @@ public static class SkinnedGlbWriter
             throw new HartsyInferenceException("Skinned GLB needs at least one bone.");
         }
 
-        if (joints.Length != Influences * mesh.VertexCount || weights.Length != joints.Length)
+        if (joints.Length != Influences * document.VertexCount || weights.Length != joints.Length)
         {
             throw new HartsyInferenceException(
                 $"Skinned GLB needs {Influences} influences per vertex; "
-                + $"got {joints.Length} joints, {weights.Length} weights, {mesh.VertexCount} vertices.");
+                + $"got {joints.Length} joints, {weights.Length} weights, {document.VertexCount} vertices.");
         }
 
         for (int i = 0; i < bones.Count; i++)
@@ -100,145 +67,57 @@ public static class SkinnedGlbWriter
                 throw new HartsyInferenceException($"Skin joint index {joint} is outside the {bones.Count} bones.");
             }
         }
+
+        return MeshDocumentGlbWriter.Write(document, new Binding(bones, joints, weights));
     }
 
-    private static byte[] BuildJson(List<View> views, IReadOnlyList<SkinnedBone> bones, int position, int normal, int uv, int color,
-        int jointsView, int weightsView, int indices, int bind, int binLength)
+    internal static void WriteNodes(Utf8JsonWriter w, IReadOnlyList<SkinnedBone> bones, int bind)
     {
-        using MemoryStream stream = new();
-        using (Utf8JsonWriter w = new(stream))
+        w.WriteNumber("scene", 0);
+        w.WriteStartArray("scenes");
+        w.WriteStartObject();
+        w.WriteStartArray("nodes");
+        w.WriteNumberValue(0);
+        for (int i = 0; i < bones.Count; i++)
         {
-            w.WriteStartObject();
-            w.WriteStartObject("asset");
-            w.WriteString("version", "2.0");
-            w.WriteString("generator", "HartsyInference");
-            w.WriteEndObject();
-            w.WriteNumber("scene", 0);
-            w.WriteStartArray("scenes");
-            w.WriteStartObject();
-            w.WriteStartArray("nodes");
-            w.WriteNumberValue(0);
-            for (int i = 0; i < bones.Count; i++)
-            {
-                if (bones[i].Parent < 0)
-                {
-                    w.WriteNumberValue(1 + i);
-                }
-            }
-
-            w.WriteEndArray();
-            w.WriteEndObject();
-            w.WriteEndArray();
-
-            w.WriteStartArray("nodes");
-            w.WriteStartObject();
-            w.WriteString("name", "mesh");
-            w.WriteNumber("mesh", 0);
-            w.WriteNumber("skin", 0);
-            w.WriteEndObject();
-            for (int i = 0; i < bones.Count; i++)
-            {
-                WriteBoneNode(w, bones, i);
-            }
-
-            w.WriteEndArray();
-
-            w.WriteStartArray("skins");
-            w.WriteStartObject();
-            w.WriteNumber("inverseBindMatrices", bind);
-            int root = 0;
-            while (bones[root].Parent >= 0)
-            {
-                root++;
-            }
-
-            w.WriteNumber("skeleton", 1 + root);
-            w.WriteStartArray("joints");
-            for (int i = 0; i < bones.Count; i++)
+            if (bones[i].Parent < 0)
             {
                 w.WriteNumberValue(1 + i);
             }
-
-            w.WriteEndArray();
-            w.WriteEndObject();
-            w.WriteEndArray();
-
-            w.WriteStartArray("meshes");
-            w.WriteStartObject();
-            w.WriteStartArray("primitives");
-            w.WriteStartObject();
-            w.WriteStartObject("attributes");
-            w.WriteNumber("POSITION", position);
-            if (normal >= 0)
-            {
-                w.WriteNumber("NORMAL", normal);
-            }
-
-            if (uv >= 0)
-            {
-                w.WriteNumber("TEXCOORD_0", uv);
-            }
-
-            if (color >= 0)
-            {
-                w.WriteNumber("COLOR_0", color);
-            }
-
-            w.WriteNumber("JOINTS_0", jointsView);
-            w.WriteNumber("WEIGHTS_0", weightsView);
-            w.WriteEndObject();
-            w.WriteNumber("indices", indices);
-            w.WriteNumber("mode", 4);
-            w.WriteEndObject();
-            w.WriteEndArray();
-            w.WriteEndObject();
-            w.WriteEndArray();
-
-            w.WriteStartArray("accessors");
-            for (int i = 0; i < views.Count; i++)
-            {
-                View v = views[i];
-                w.WriteStartObject();
-                w.WriteNumber("bufferView", i);
-                w.WriteNumber("componentType", v.ComponentType);
-                w.WriteNumber("count", v.Count);
-                w.WriteString("type", v.Type);
-                if (v.Min is not null && v.Max is not null)
-                {
-                    WriteFloatArray(w, "min", v.Min);
-                    WriteFloatArray(w, "max", v.Max);
-                }
-
-                w.WriteEndObject();
-            }
-
-            w.WriteEndArray();
-
-            w.WriteStartArray("bufferViews");
-            foreach (View v in views)
-            {
-                w.WriteStartObject();
-                w.WriteNumber("buffer", 0);
-                w.WriteNumber("byteOffset", v.Offset);
-                w.WriteNumber("byteLength", v.Length);
-                if (v.Target != 0)
-                {
-                    w.WriteNumber("target", v.Target);
-                }
-
-                w.WriteEndObject();
-            }
-
-            w.WriteEndArray();
-            w.WriteStartArray("buffers");
-            w.WriteStartObject();
-            w.WriteNumber("byteLength", binLength);
-            w.WriteEndObject();
-            w.WriteEndArray();
-            w.WriteEndObject();
         }
 
-        return stream.ToArray();
+        w.WriteEndArray();
+        w.WriteEndObject();
+        w.WriteEndArray();
+
+        w.WriteStartArray("nodes");
+        w.WriteStartObject();
+        w.WriteString("name", "mesh");
+        w.WriteNumber("mesh", 0);
+        w.WriteNumber("skin", 0);
+        w.WriteEndObject();
+        for (int i = 0; i < bones.Count; i++)
+        {
+            WriteBoneNode(w, bones, i);
+        }
+
+        w.WriteEndArray();
+
+        w.WriteStartArray("skins");
+        w.WriteStartObject();
+        w.WriteNumber("inverseBindMatrices", bind);
+        // A skeleton node must be a common ancestor. Independent roots have no such bone.
+        if (bones.Count(bone => bone.Parent < 0) == 1)
+            w.WriteNumber("skeleton", 1);
+        w.WriteStartArray("joints");
+        for (int i = 0; i < bones.Count; i++)
+        {
+            w.WriteNumberValue(1 + i);
+        }
+
+        w.WriteEndArray();
+        w.WriteEndObject();
+        w.WriteEndArray();
     }
 
     private static void WriteBoneNode(Utf8JsonWriter w, IReadOnlyList<SkinnedBone> bones, int i)
@@ -285,7 +164,7 @@ public static class SkinnedGlbWriter
         w.WriteEndArray();
     }
 
-    private static float[] InverseBind(IReadOnlyList<SkinnedBone> bones)
+    internal static float[] InverseBind(IReadOnlyList<SkinnedBone> bones)
     {
         float[] matrices = new float[16 * bones.Count];
         for (int i = 0; i < bones.Count; i++)
@@ -300,29 +179,7 @@ public static class SkinnedGlbWriter
         return matrices;
     }
 
-    private static float[] Bounds(float[] positions, bool min)
-    {
-        float[] result = min ? [float.MaxValue, float.MaxValue, float.MaxValue] : [float.MinValue, float.MinValue, float.MinValue];
-        for (int i = 0; i < positions.Length; i++)
-        {
-            result[i % 3] = min ? Math.Min(result[i % 3], positions[i]) : Math.Max(result[i % 3], positions[i]);
-        }
-
-        return result;
-    }
-
-    private static byte[] Floats(float[] values)
-    {
-        byte[] bytes = new byte[4 * values.Length];
-        for (int i = 0; i < values.Length; i++)
-        {
-            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(4 * i), values[i]);
-        }
-
-        return bytes;
-    }
-
-    private static byte[] UShorts(int[] values)
+    internal static byte[] JointBytes(ReadOnlySpan<int> values)
     {
         byte[] bytes = new byte[2 * values.Length];
         for (int i = 0; i < values.Length; i++)
@@ -332,57 +189,4 @@ public static class SkinnedGlbWriter
 
         return bytes;
     }
-
-    private static byte[] UInts(int[] values)
-    {
-        byte[] bytes = new byte[4 * values.Length];
-        for (int i = 0; i < values.Length; i++)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4 * i), (uint)values[i]);
-        }
-
-        return bytes;
-    }
-
-    private static byte[] Frame(byte[] json, byte[] bin)
-    {
-        byte[] jsonPadded = Pad(json, 0x20);
-        byte[] binPadded = Pad(bin, 0x00);
-        byte[] glb = new byte[12 + 8 + jsonPadded.Length + 8 + binPadded.Length];
-        int p = 0;
-        Write(glb, ref p, Magic);
-        Write(glb, ref p, 2);
-        Write(glb, ref p, (uint)glb.Length);
-        Write(glb, ref p, (uint)jsonPadded.Length);
-        Write(glb, ref p, JsonChunk);
-        jsonPadded.CopyTo(glb, p);
-        p += jsonPadded.Length;
-        Write(glb, ref p, (uint)binPadded.Length);
-        Write(glb, ref p, BinChunk);
-        binPadded.CopyTo(glb, p);
-        return glb;
-    }
-
-    private static byte[] Pad(byte[] data, byte fill)
-    {
-        int padded = (data.Length + 3) & ~3;
-        if (padded == data.Length)
-        {
-            return data;
-        }
-
-        byte[] result = new byte[padded];
-        data.CopyTo(result, 0);
-        Array.Fill(result, fill, data.Length, padded - data.Length);
-        return result;
-    }
-
-    private static void Write(byte[] target, ref int offset, uint value)
-    {
-        BinaryPrimitives.WriteUInt32LittleEndian(target.AsSpan(offset), value);
-        offset += 4;
-    }
-
-    private sealed record View(int Offset, int Length, int Target, int ComponentType, int Count, string Type, string? Name,
-        float[]? Min, float[]? Max);
 }

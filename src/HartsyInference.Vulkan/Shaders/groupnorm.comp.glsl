@@ -6,6 +6,7 @@
 //
 // Bindings: 0=x (in), 1=weight (per-channel, fp32), 2=bias (per-channel, fp32), 3=y (out)
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic      : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -41,10 +42,7 @@ layout(push_constant) uniform Push {
     float eps;
 } pc;
 
-shared float warp_sum[64];
-shared float warp_sqsum[64];
-shared float gMean;
-shared float gInvStd;
+#include "norm_moments.glsl"
 
 void main() {
     uint nGroup    = gl_WorkGroupID.x;
@@ -54,51 +52,10 @@ void main() {
     uint groupSize = cPerGroup * pc.H * pc.W;
     uint baseOff   = (b * pc.C + g * cPerGroup) * pc.H * pc.W;
 
-    // Phase 1: per-thread sum + sqsum
-    float sum = 0.0;
-    float sqsum = 0.0;
-    for (uint i = gl_LocalInvocationIndex; i < groupSize; i += gl_WorkGroupSize.x) {
-        float v = TO_F32(x[baseOff + i]);
-        sum   += v;
-        sqsum += v * v;
-    }
-
-    // Phase 2: subgroup reduction
-    sum   = subgroupAdd(sum);
-    sqsum = subgroupAdd(sqsum);
-
-    // Phase 3: cross-subgroup via shared mem (one slot per subgroup)
-    if (subgroupElect()) {
-        warp_sum[gl_SubgroupID] = sum;
-        warp_sqsum[gl_SubgroupID] = sqsum;
-    }
-    barrier();
-
-    if (gl_SubgroupID == 0u) {
-        // Strided fold so gl_NumSubgroups > gl_SubgroupSize is handled (small-subgroup GPUs).
-        float w = 0.0, w2 = 0.0;
-        for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize) {
-            w  += warp_sum[k];
-            w2 += warp_sqsum[k];
-        }
-        w  = subgroupAdd(w);
-        w2 = subgroupAdd(w2);
-        if (subgroupElect()) {
-            float invN = 1.0 / float(groupSize);
-            float mean = w * invN;
-            float var  = w2 * invN - mean * mean;
-            gMean   = mean;
-            gInvStd = inversesqrt(var + pc.eps);
-        }
-    }
-    barrier();
-
-    // Phase 4: normalize + affine
-    float mean   = gMean;
-    float invStd = gInvStd;
+    float origin = normOrigin(baseOff, groupSize);
     for (uint i = gl_LocalInvocationIndex; i < groupSize; i += gl_WorkGroupSize.x) {
         uint cIdx = (i / (pc.H * pc.W)) + g * cPerGroup;
-        float v = (TO_F32(x[baseOff + i]) - mean) * invStd;
+        float v = normalizeValue(TO_F32(x[baseOff + i]), origin);
         v = v * weight[cIdx] + bias[cIdx];
         y[baseOff + i] = FROM_F32(v);
     }

@@ -92,8 +92,7 @@ internal sealed class SandwichNormAttention
         using Tensor projected = new(x.Shape, DType.F32);
         backend.Linear(projected, attended, _w.Output, null);
         Tensor result = new(x.Shape, DType.F32);
-        backend.RmsNorm(result, projected, _w.PostNorm, _eps);
-        backend.Add(result, result, x);
+        backend.RmsNormAdd(result, x, projected, _w.PostNorm, _eps);
         return result;
     }
 

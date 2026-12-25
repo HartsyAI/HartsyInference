@@ -12,6 +12,11 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
 {
     private readonly QwenImageConfig _config;
     private readonly QwenImageBlock[] _blocks;
+
+    internal void SetMaterialWindows(bool enabled)
+    {
+        for (int i = 0; i < _blocks.Length; i++) _blocks[i].MaterialLayer = enabled ? i : null;
+    }
     private readonly QwenImageRope _rope;
 
     private int _disposed;

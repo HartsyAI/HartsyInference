@@ -10,6 +10,51 @@ namespace HartsyInference.Core.Tests.Backends;
 public sealed class ResidualRmsNormStorageTests
 {
     [CudaDeviceFact]
+    public void InPlaceNormReleasesARepeatedResidentInputOnce()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using IBackend cpu = new CpuBackend();
+        const float eps = 1e-6f;
+        using Tensor seed = new(new TensorShape(512), DType.F32);
+        for (int i = 0; i < seed.ElementCount; i++) seed.AsSpan<float>()[i] = 0.25f + (i % 11) * 0.0625f;
+        using Tensor resident = new(seed.Shape, DType.F32);
+        using Tensor source = new(seed.Shape, DType.F32);
+        using Tensor expected = new(seed.Shape, DType.F32);
+        using Tensor expectedSum = new(seed.Shape, DType.F32);
+        using Tensor sum = new(seed.Shape, DType.F32);
+        cpu.Add(source, seed, seed);
+        cpu.RmsNorm(expected, source, source, eps);
+        cuda.Add(resident, seed, seed);
+        Assert.False(resident.HostBytesCurrent);
+        cuda.RmsNorm(resident, resident, resident, eps);
+        Assert.False(resident.HostBytesCurrent);
+        AssertClose(expected, resident);
+
+        cpu.AddRmsNorm(expectedSum, expected, source, source, source, eps);
+        cuda.Add(resident, seed, seed);
+        Assert.False(resident.HostBytesCurrent);
+        cuda.AddRmsNorm(sum, resident, resident, resident, resident, eps);
+        Assert.False(resident.HostBytesCurrent);
+        AssertClose(expectedSum, sum);
+        AssertClose(expected, resident);
+
+        cpu.RmsNormAdd(expected, source, source, source, eps);
+        cuda.Add(resident, seed, seed);
+        Assert.False(resident.HostBytesCurrent);
+        cuda.RmsNormAdd(resident, resident, resident, resident, eps);
+        Assert.False(resident.HostBytesCurrent);
+        AssertClose(expected, resident);
+
+        static void AssertClose(Tensor reference, Tensor actual)
+        {
+            ReadOnlySpan<float> want = reference.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> got = actual.AsReadOnlySpan<float>();
+            for (int i = 0; i < want.Length; i++)
+                Assert.InRange(MathF.Abs(got[i] - want[i]), 0f, 0.0001f);
+        }
+    }
+
+    [CudaDeviceFact]
     public void CudaResidualNormsRespectTheNormalizedOutputType()
     {
         using IBackend backend = GpuDevices.OpenCuda();

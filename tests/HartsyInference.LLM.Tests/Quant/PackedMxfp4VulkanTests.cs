@@ -16,6 +16,32 @@ public sealed class PackedMxfp4VulkanTests
     public PackedMxfp4VulkanTests(ITestOutputHelper output) => _output = output;
 
     [Theory]
+    [InlineData(126, 7, 119, 6f, 118)]
+    [InlineData(126, 15, 119, -6f, 118)]
+    [InlineData(-126, 7, 253, 6f, 0)]
+    public void ExtremeFactorsPreserveFiniteProduct(int exponent, int code, int scaleByte, float magnitude, int resultExponent)
+    {
+        if (!VulkanContext.IsAvailable()) { _output.WriteLine("SKIPPED: Vulkan unavailable"); return; }
+        byte[] nibbles = new byte[16];
+        nibbles[0] = (byte)code;
+        float[] x = new float[32];
+        x[0] = MathF.ScaleB(1, exponent);
+        using Tensor weight = Bytes(nibbles, 1, 16);
+        using Tensor scale = Bytes([(byte)scaleByte], 1, 1);
+        QuantRecipe recipe = new()
+        {
+            Encoding = QuantEncoding.Mxfp4E8M0, Geometry = new BlockGeometry(1, 32), ScaleDType = DType.U8,
+            LogicalRows = 1, LogicalCols = 32, Scale = scale,
+        };
+        using Tensor input = Floats(x, 1, 32);
+        using Tensor actual = new(new TensorShape(1, 1), DType.F32);
+        using VulkanBackend backend = new();
+        backend.Mxfp4LinearF32(actual, input, weight, recipe);
+        backend.OffloadActivation(actual);
+        Assert.Equal(MathF.ScaleB(magnitude, resultExponent), actual.AsReadOnlySpan<float>()[0]);
+    }
+
+    [Theory]
     [InlineData(3, 64, 6)]
     [InlineData(1, 224, 40)]
     public void Vulkan_MatchesHostReference(int n, int cols, int rows)

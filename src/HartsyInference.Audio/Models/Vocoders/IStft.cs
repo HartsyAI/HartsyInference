@@ -27,14 +27,19 @@ public static class IStft
     /// end. When negative (default) it is <c>n_fft/2</c> (center padding). Vocos "same"
     /// padding — used by NeuCodec — passes <c>(n_fft - hopLength)/2</c>, yielding
     /// <c>frames * hopLength</c> output samples.</para></summary>
-    public static float[] Apply(float[] spectReal, float[] spectImag, int frames, int nFft, int hopLength, int edgePad = -1)
+    public static float[] Apply(float[] spectReal, float[] spectImag, int frames, int nFft, int hopLength, int edgePad = -1) =>
+        Apply(spectReal, spectImag, frames, nFft, hopLength, edgePad, null);
+
+    /// <summary>Uses a caller-supplied synthesis window with the corresponding overlap normalization.</summary>
+    internal static float[] Apply(float[] spectReal, float[] spectImag, int frames, int nFft, int hopLength, int edgePad, float[]? synthesisWindow)
     {
         int half = nFft / 2;
         int numBins = half + 1;
         if (spectReal.Length < (long)frames * numBins || spectImag.Length < (long)frames * numBins)
             throw new ArgumentException("spectrogram buffers too small for the requested frame count.");
 
-        float[] window = HannWindow.Get(nFft);
+        float[] window = synthesisWindow ?? HannWindow.Get(nFft);
+        if (window.Length != nFft) throw new ArgumentException("Expected one window coefficient per FFT sample.", nameof(synthesisWindow));
         // Sum of squared windows at each output position for normalization (overlap-add denominator).
         // torch.istft uses this to undo the overlap-add bias.
         int rawLen = checked((frames - 1) * hopLength + nFft);

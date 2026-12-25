@@ -1484,6 +1484,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Audio cuDNN convolution is on: requested, and cuDNN is available. The first call resolves cuDNN, fetching it if needed.</summary>
     private bool AudioConvCudnnOn => _audioConvCudnnRequested && CudnnRuntime.EnsureAvailable();
 
+    private int ProjectionCompute(int gemmType, Tensor input, Tensor weight) =>
+        F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
+            ? CublasApi.CUBLAS_COMPUTE_32F
+            : Compute32F(gemmType);
+
     /// <summary>Compute type for a GEMM whose operands resolved to <paramref name="gemmType"/>.</summary>
     /// <remarks>FAST_TF32 for F32 operands when allowed (and <see cref="HighPrecisionGemm"/> — an explicit
     /// full-precision request — is off), otherwise plain 32F accumulate (mixed F16-in/F32-acc stays 32F).</remarks>
@@ -2487,7 +2492,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // weight.DataPointer BEFORE this call touches the transfer caches (a mid-forward DataPointer read on a
         // device-cached tensor trips the lazy-sync consume and the outer finally would double-free pWeight —
         // bisected 2026-07-23, W8A8ReproTemp).
-        bool w8a8 = !rowRange && EnableW8A8 && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
+        bool w8a8 = !rowRange && EnableW8A8 && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
+            && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
             && weight.Shape.Rank == 2 && k % 4 == 0 && n % 4 == 0
             && (weight.DType == DType.F16 || weight.DType == DType.BF16 || weight.DType == DType.F32)
             && (input.DType == DType.F16 || input.DType == DType.F32)
@@ -3035,7 +3041,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
 
             int gemmType = CublasDataTypeForGemm(gemmDtype, input.DType, weight.DType, output.DType, m, n, k);
-            int gemmCompute = forceF32 ? CublasApi.CUBLAS_COMPUTE_32F : Compute32F(gemmType);
+            int gemmCompute = forceF32 ? CublasApi.CUBLAS_COMPUTE_32F : ProjectionCompute(gemmType, input, weight);
             int outputType = CublasDataTypeForGemm(output.DType, input.DType, weight.DType, output.DType, m, n, k);
 
             // Bias prep shared by the fused-epilogue path and the separate-add fallback:
@@ -3350,6 +3356,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             ulong weightPtr = CastIfNeeded(pWeight, weight.DType, gemmDtype, weight.ElementCount, out pWeightCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
+            int convCompute = ProjectionCompute(gemmType, input, weight);
             int gemmOutType = CublasApi.DataTypeOf(output.DType);
 
             for (int b = 0; b < batch; b++)
@@ -3380,7 +3387,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                             weightPtr, gemmType, colRows,
                             &beta,
                             outBandPtr, gemmOutType, colCols,
-                            Compute32F(gemmType), CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                            convCompute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
                     }
                     continue;
                 }
@@ -3425,7 +3432,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     weightPtr, gemmType, colRows,
                     &beta,
                     outBatchPtr, gemmOutType, colCols,
-                    Compute32F(gemmType), CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                    convCompute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
 
             // Add bias (cast if dtype mismatch)
@@ -3667,7 +3674,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         ulong pInput = 0, pWeight = 0, pBias = 0, pOutput = 0, pBiasCast = 0;
         bool cachedOutput = false;
         bool f32Call = input.DType == DType.F32;
-        bool f32Exact = f32Call && (HighPrecisionGemm || !_allowTf32);
+        bool f32Exact = f32Call && (HighPrecisionGemm || !_allowTf32
+            || F32ProjectionScope.RequiresF32(this, input.DType, weight.DType));
         string f32Shape = f32Call ? $"{batch},{inCh},{inH},{inW},{outCh},{kH},{kW},{strideH},{strideW},{padH},{padW},{(f32Exact ? "x" : "t")}" : "";
         if (f32Call)
         {
@@ -3836,8 +3844,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 GpuTransferHelper.FreeDevice(xd);
                 GpuTransferHelper.FreeDevice(xs);
             }
-            GpuTransferHelper.FreeDevice(pIn);
-            GpuTransferHelper.FreeDevice(pWeight);
+            GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
         }
     }
 
@@ -3873,8 +3880,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -3900,8 +3906,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -3927,8 +3932,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -3986,8 +3990,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (pWeightF32 != 0) GpuTransferHelper.FreeDevice(pWeightF32);
                 if (pOutF32 != 0) GpuTransferHelper.FreeDevice(pOutF32);
                 if (!cachedOutput && pOut != 0) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
         }
     }
@@ -4009,15 +4012,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (pInputScale == 0) return false;
 
         using NvtxRange _nvtx = NvtxRange.Push("AffineBroadcastRowIndexedToFp8");
-        int rank = input.Shape.Rank;
-        int dim = (int)input.Shape[rank - 1];
+        int dim = ValidateIndexedModulation(outputFp8, input, null, scaleTable, shiftTable, rowIndex);
         ulong pOut = 0, pIn = 0, pScale = 0, pShift = 0, pIdx = 0;
         bool cachedOutput = false;
         try
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             pScale = GpuTransferHelper.CopyToDevice(scaleTable);
-            pShift = shiftTable is not null ? GpuTransferHelper.CopyToDevice(shiftTable) : 0;
+            if (shiftTable is not null)
+                pShift = ReferenceEquals(shiftTable, scaleTable) ? pScale : GpuTransferHelper.CopyToDevice(shiftTable);
             pIdx = GpuTransferHelper.CopyToDevice(rowIndex);
             nuint outBytes = GpuTransferHelper.ByteSize(outputFp8);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -4031,7 +4034,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pIn);
             GpuTransferHelper.FreeDevice(pScale);
-            if (shiftTable is not null) GpuTransferHelper.FreeDevice(pShift);
+            if (pShift != pScale) GpuTransferHelper.FreeDevice(pShift);
             GpuTransferHelper.FreeDevice(pIdx);
         }
         return true;
@@ -4048,18 +4051,16 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if ((!f16 && !bf16 && !mixed && (output.DType != DType.F32 || residual.DType != DType.F32 || value.DType != DType.F32))
             || gate.DType != DType.F32)
             throw new NotSupportedException($"CUDA GatedResidualLastDim supports F32, F16/BF16 activations, or an F16 value on an F32 residual, with an F32 gate — got output={output.DType}, residual={residual.DType}, value={value.DType}, gate={gate.DType}.");
+        (int seqLen, int dim) = ValidateGatedResidual(output, residual, value, gate);
         using OpScope _op = EnterOp();
         EnsureKernels();
-        int rank = value.Shape.Rank;
-        int dim = (int)value.Shape[rank - 1];
-        int seqLen = rank >= 2 ? (int)value.Shape[rank - 2] : 1;
 
         ulong pOut = 0, pRes = 0, pVal = 0, pGate = 0;
         bool cachedOutput = false;
         try
         {
             pRes = GpuTransferHelper.CopyToDevice(residual);
-            pVal = GpuTransferHelper.CopyToDevice(value);
+            pVal = ReferenceEquals(value, residual) ? pRes : GpuTransferHelper.CopyToDevice(value);
             pGate = GpuTransferHelper.CopyToDevice(gate);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -4078,7 +4079,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pRes);
-            GpuTransferHelper.FreeDevice(pVal);
+            if (pVal != pRes) GpuTransferHelper.FreeDevice(pVal);
             GpuTransferHelper.FreeDevice(pGate);
         }
     }
@@ -4089,10 +4090,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         DType act = ValidateRowIndexedDtypes("GatedResidualRowIndexed", output, value, gateTable, null, rowIndex);
         if (residual.DType != act)
             throw new NotSupportedException($"CUDA GatedResidualRowIndexed needs residual in the activation dtype {act}, got {residual.DType}.");
-        int dim = (int)value.Shape[value.Shape.Rank - 1];
+        int dim = ValidateIndexedModulation(output, value, residual, gateTable, null, rowIndex);
         long total = value.ElementCount;
-        if (rowIndex.ElementCount < total / dim)
-            throw new ArgumentException($"GatedResidualRowIndexed rowIndex has {rowIndex.ElementCount} entries, need {total / dim}.", nameof(rowIndex));
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -4101,7 +4100,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         try
         {
             pRes = GpuTransferHelper.CopyToDevice(residual);
-            pVal = GpuTransferHelper.CopyToDevice(value);
+            pVal = ReferenceEquals(value, residual) ? pRes : GpuTransferHelper.CopyToDevice(value);
             pGate = GpuTransferHelper.CopyToDevice(gateTable);
             pIdx = GpuTransferHelper.CopyToDevice(rowIndex);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
@@ -4119,7 +4118,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pRes);
-            GpuTransferHelper.FreeDevice(pVal);
+            if (pVal != pRes) GpuTransferHelper.FreeDevice(pVal);
             GpuTransferHelper.FreeDevice(pGate);
             GpuTransferHelper.FreeDevice(pIdx);
         }
@@ -4741,9 +4740,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput) { GpuTransferHelper.FreeDevice(pResid); GpuTransferHelper.FreeDevice(pNorm); }
         }
     }
@@ -4781,9 +4778,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -4834,10 +4829,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW1);
-            GpuTransferHelper.FreeDevice(pW2);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW1, pW2]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -4880,9 +4872,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
         }
     }
@@ -7003,7 +6993,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // implicit-GEMM/Winograd engines run it — faster than the direct kernel on the wide vocoder convs.
         // Asymmetric (causal) pads ride the graph API's separate PRE/POST padding attributes, so the
         // HeartCodec/EnCodec-style left-padded convs qualify too. Output stays F32. Falls back to the direct
-        // kernel on grouped convs or any cuDNN failure (session-sticky).
+        // kernel on grouped convs or when no suitable plan is available.
         if (!_cudnnConvDead && groups == 1
             && AudioConvCudnnOn && TryCudnnConv1d(output, input, weight, bias, batch, cIn, cOut, tIn, tOut, kernel, stride, padLeft, padRight, dilation))
         {
@@ -7042,12 +7032,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
-    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): F32 output via TF32 tensor cores; weights/inputs cast F32, bias added after.</summary>
-    /// <remarks>Asymmetric (causal) pads pass straight through as PRE/POST paddings. Returns false (session-sticky) on any
-    /// cuDNN failure so the caller falls back to the direct kernel.</remarks>
+    /// <summary>cuDNN 1D convolution (mapped to 2D, H=1): F32 output, with full products for scoped pointwise projections.</summary>
+    /// <remarks>Asymmetric (causal) pads pass straight through as PRE/POST paddings. Returns false on a
+    /// cuDNN failure. An unavailable exact plan falls back to the direct kernel for this call only.</remarks>
     private unsafe bool TryCudnnConv1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int batch, int cIn, int cOut, int tIn, int tOut, int kernel, int stride, int padLeft, int padRight, int dilation)
     {
+        bool exact = kernel == 1 && F32ProjectionScope.RequiresF32(this, input.DType, weight.DType);
+        if (exact && StreamIsCapturing() && (_cudnnConv is null || padLeft != padRight || dilation != 1
+            || !_cudnnConv.HasForwardPlan(batch, cIn, 1, tIn, cOut, 1, kernel, 1, stride, 0, padLeft, CudnnApi.CUDNN_DATA_FLOAT, true)))
+            return false;
+
         ulong pIn = 0, pW = 0, pB = 0, pOut = 0, inCast = 0, wCast = 0, bCast = 0;
         bool cachedOutput = false;
         try
@@ -7061,7 +7056,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // 1D → 2D: N,C,H=1,W=tIn ; filter K,C,R=1,S=kernel ; strideW=stride, padW=padLeft/padRight, dilationW=dilation.
             _cudnnConv.Execute(inF32, wF32, pOut,
-                batch, cIn, 1, tIn, cOut, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation);
+                batch, cIn, 1, tIn, cOut, 1, kernel, 1, tOut, 1, stride, 0, padLeft, padRight, CudnnApi.CUDNN_DATA_FLOAT, 1, dilation,
+                exactFloat: exact);
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
@@ -7076,6 +7072,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 HartsyInference.Core.Logging.Logs.Info($"[cuDNN conv] audio conv1d engine engaged (cuDNN {CudnnApi.cudnnGetVersion()})");
             }
             return true;
+        }
+        catch (Exception ex) when (exact && (ex is InvalidOperationException or CudnnStatusException or OutOfVramException or CudaException))
+        {
+            // A failed exact plan can use the direct F32 kernel without disabling unrelated cuDNN calls.
+            return false;
         }
         catch (Exception ex)
         {
@@ -7874,8 +7875,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>The route an fp8 to BF16 cast takes. Only a card without native fp8 tensor cores (SM below 8.9) takes the in-place route,
     /// so a native-fp8 card keeps the ladder it had; the in-place kernel is optional (<c>moe_prefill.ptx</c>, SM 8.0+) and reads 16 bytes
-    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits: every e4m3 value is exact in F16 and in
-    /// BF16 (at most three mantissa bits, magnitude at most 480), so neither BF16 rounding has anything to round.</summary>
+    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits for every finite code: each finite e4m3
+    /// value is exact in F16 and in BF16 (at most three mantissa bits, magnitude at most 448), so neither BF16 rounding has anything to
+    /// round. The NaN codes 0x7F/0xFF stay NaN on both routes, though the NaN payload may differ.</summary>
     internal static Fp8Bf16CastRoute PlanFp8Bf16Cast(bool nativeFp8Device, bool hasInPlaceKernel, ulong destination, bool forceLadder) =>
         !nativeFp8Device && hasInPlaceKernel && !forceLadder && destination % 16 == 0 ? Fp8Bf16CastRoute.InPlace : Fp8Bf16CastRoute.Ladder;
 
@@ -8045,6 +8047,40 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         finally
         {
             if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
+    }
+
+    /// <summary>Test-only: runs the resident block-scaled unpack (<see cref="BlockScaleFormat.Nvfp4"/> or <see cref="BlockScaleFormat.Mxfp8"/>)
+    /// on host bytes and returns the F16 output bits, <c>[rows, cols]</c>. <paramref name="weight"/> is the packed e2m1 bytes
+    /// (<c>rows·cols/2</c>) or the e4m3 codes (<c>rows·cols</c>); <paramref name="blockScale"/> the swizzled scale bytes, stride
+    /// <paramref name="paddedCols"/>. Both scalars are 1.</summary>
+    internal unsafe ushort[] DequantBlockScaledToF16BitsForTest(BlockScaleFormat format, byte[] weight, byte[] blockScale, int rows, int cols,
+        int paddedCols)
+    {
+        EnsureKernels();
+        ulong pWeight = 0, pScale = 0, pOut = 0;
+        long count = (long)rows * cols;
+        try
+        {
+            pWeight = CudaMemory.AllocatePersistent((nuint)weight.Length);
+            pScale = CudaMemory.AllocatePersistent((nuint)blockScale.Length);
+            pOut = CudaMemory.AllocatePersistent((nuint)(count * DType.F16.SizeInBytes));
+            fixed (byte* w = weight) CudaMemory.CopyHostToDevice(pWeight, w, (nuint)weight.Length);
+            fixed (byte* s = blockScale) CudaMemory.CopyHostToDevice(pScale, s, (nuint)blockScale.Length);
+            if (format == BlockScaleFormat.Mxfp8)
+                _kernels!.LaunchMxfp8Dequant(pOut, pWeight, pScale, rows, cols, paddedCols, 1f, _stream.Handle, outBf16: false);
+            else
+                _kernels!.LaunchNvfp4Dequant(pOut, pWeight, pScale, rows, cols / 2, paddedCols, 1f, 1f, _stream.Handle, outBf16: false);
+            _stream.Synchronize();
+            ushort[] bits = new ushort[count];
+            fixed (ushort* dst = bits) CudaMemory.CopyDeviceToHost(dst, pOut, (nuint)(count * DType.F16.SizeInBytes));
+            return bits;
+        }
+        finally
+        {
+            if (pWeight != 0) CudaMemory.Free(pWeight);
+            if (pScale != 0) CudaMemory.Free(pScale);
             if (pOut != 0) CudaMemory.Free(pOut);
         }
     }
@@ -9102,6 +9138,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         using NvtxRange _nvtxProf = NvtxRange.Push("BroadcastAdd");
         using OpScope _op = EnterOp();
+        BroadcastAddContract.Validate(hidden, bias, channels, spatial);
+        if (hidden.ElementCount > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(hidden), "CUDA BroadcastAdd exceeds the launch element limit.");
+        int count = (int)hidden.ElementCount;
         EnsureKernels();
 
         ulong pHidden = 0, pBias = 0;
@@ -9111,11 +9151,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pBias = GpuTransferHelper.CopyToDevice(bias);
 
             if (hidden.DType == DType.F16)
-                _kernels!.LaunchBroadcastAddF16(pHidden, pBias, channels, spatial, (int)hidden.ElementCount, _stream.Handle);
+                _kernels!.LaunchBroadcastAddF16(pHidden, pBias, channels, spatial, count, _stream.Handle);
             else if (hidden.DType == DType.BF16)
-                _kernels!.LaunchBroadcastAddBf16(pHidden, pBias, channels, spatial, (int)hidden.ElementCount, _stream.Handle);
+                _kernels!.LaunchBroadcastAddBf16(pHidden, pBias, channels, spatial, count, _stream.Handle);
             else
-                _kernels!.LaunchBroadcastAdd(pHidden, pBias, channels, spatial, (int)hidden.ElementCount, _stream.Handle);
+                _kernels!.LaunchBroadcastAdd(pHidden, pBias, channels, spatial, count, _stream.Handle);
 
             // BroadcastAdd modifies hidden in-place. Clear old GPU callbacks before re-caching
             // to prevent CacheActivation's DataPointer access from firing the old sync callback

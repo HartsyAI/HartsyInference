@@ -18,7 +18,7 @@ internal static class SplitContract
                 $"Split supports the byte-addressable F32, F16, and BF16 dtypes; got {input.DType}.");
 
         int elementSize = input.DType.SizeInBytes;
-        ValidateTensorGeometry(input, elementSize, nameof(input));
+        ContiguousTensorContract.Validate(input, nameof(input), nameof(IBackend.Split));
         if ((uint)dim >= (uint)input.Shape.Rank)
             throw new ArgumentOutOfRangeException(
                 nameof(dim), dim, $"Split dimension must be in [0,{input.Shape.Rank}); got {dim}.");
@@ -33,7 +33,7 @@ internal static class SplitContract
                 throw new ArgumentException(
                     $"Split output {outputIndex} dtype {output.DType} must match input dtype {input.DType}.",
                     nameof(outputs));
-            ValidateTensorGeometry(output, elementSize, nameof(outputs));
+            ContiguousTensorContract.Validate(output, nameof(outputs), nameof(IBackend.Split));
             if (output.Shape.Rank != input.Shape.Rank)
                 throw new ArgumentException(
                     $"Split output {outputIndex} rank {output.Shape.Rank} must match input rank {input.Shape.Rank}.",
@@ -99,38 +99,5 @@ internal static class SplitContract
         }
 
         return new SplitGeometry(outer, input.Shape[dim], inner, elementSize);
-    }
-
-    private static void ValidateTensorGeometry(Tensor tensor, int elementSize, string parameterName)
-    {
-        if (tensor.Shape.Rank <= 0)
-            throw new ArgumentException("Split tensors must have rank at least one.", parameterName);
-
-        long elementCount = 1;
-        try
-        {
-            for (int axis = 0; axis < tensor.Shape.Rank; axis++)
-            {
-                long dimension = tensor.Shape[axis];
-                if (dimension <= 0)
-                    throw new ArgumentOutOfRangeException(
-                        parameterName, dimension, $"Split tensor axis {axis} must be positive.");
-                elementCount = checked(elementCount * dimension);
-            }
-        }
-        catch (OverflowException)
-        {
-            throw new ArgumentOutOfRangeException(
-                parameterName, "Split tensor geometry exceeds signed 64-bit indexing.");
-        }
-
-        if (tensor.ElementCount != elementCount)
-            throw new ArgumentException(
-                $"Split requires valid contiguous tensor geometry; shape {tensor.Shape} reports "
-                + $"{tensor.ElementCount} elements instead of {elementCount}.",
-                parameterName);
-        if (elementCount > long.MaxValue / elementSize)
-            throw new ArgumentOutOfRangeException(
-                parameterName, "Split tensor byte span exceeds signed 64-bit addressable storage.");
     }
 }

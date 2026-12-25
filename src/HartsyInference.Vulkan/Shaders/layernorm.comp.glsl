@@ -4,6 +4,7 @@
 //
 // Bindings: 0=x (in), 1=weight (per-dim, fp32), 2=bias (per-dim, fp32), 3=y (out)
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic      : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -36,51 +37,16 @@ layout(push_constant) uniform Push {
     float eps;
 } pc;
 
-shared float warp_sum[64];
-shared float warp_sqsum[64];
-shared float gMean;
-shared float gInvStd;
+#include "norm_moments.glsl"
 
 void main() {
     uint row = gl_WorkGroupID.x;
     if (row >= pc.totalRows) return;
     uint baseOff = row * pc.normDim;
 
-    float sum = 0.0, sqsum = 0.0;
+    float origin = normOrigin(baseOff, pc.normDim);
     for (uint i = gl_LocalInvocationIndex; i < pc.normDim; i += gl_WorkGroupSize.x) {
-        float v = TO_F32(x[baseOff + i]);
-        sum += v; sqsum += v * v;
-    }
-
-    sum   = subgroupAdd(sum);
-    sqsum = subgroupAdd(sqsum);
-    if (subgroupElect()) { warp_sum[gl_SubgroupID] = sum; warp_sqsum[gl_SubgroupID] = sqsum; }
-    barrier();
-
-    if (gl_SubgroupID == 0u) {
-        // Strided fold so gl_NumSubgroups > gl_SubgroupSize is handled (small-subgroup GPUs,
-        // e.g. Intel subgroup 8 at local 256 -> 32 subgroups). Each lane sums its strided
-        // share of the partials, then one subgroup reduction combines the lanes.
-        float w = 0.0, w2 = 0.0;
-        for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize) {
-            w  += warp_sum[k];
-            w2 += warp_sqsum[k];
-        }
-        w  = subgroupAdd(w);
-        w2 = subgroupAdd(w2);
-        if (subgroupElect()) {
-            float invN = 1.0 / float(pc.normDim);
-            float mean = w * invN;
-            float var  = w2 * invN - mean * mean;
-            gMean   = mean;
-            gInvStd = inversesqrt(var + pc.eps);
-        }
-    }
-    barrier();
-
-    float mean = gMean, invStd = gInvStd;
-    for (uint i = gl_LocalInvocationIndex; i < pc.normDim; i += gl_WorkGroupSize.x) {
-        float v = (TO_F32(x[baseOff + i]) - mean) * invStd;
+        float v = normalizeValue(TO_F32(x[baseOff + i]), origin);
         v = v * weight[i] + bias[i];
         y[baseOff + i] = FROM_F32(v);
     }

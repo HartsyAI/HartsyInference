@@ -20,6 +20,43 @@ public sealed class CudnnF32ConvGpuTests
 
     public CudnnF32ConvGpuTests(ITestOutputHelper output) => _output = output;
 
+    /// <summary>A pointwise identity must preserve every F32 mantissa after the ordinary length bucket is warm.</summary>
+    [Fact]
+    public void PointwiseProjection_KeepsExactAndDefaultPlansSeparate()
+    {
+        if (!CudaContext.IsAvailable()) { _output.WriteLine("SKIPPED: CUDA unavailable"); return; }
+        const int channels = 128;
+        using CudaBackend backend = new(0, PtxDir());
+        using Tensor input = Random(new TensorShape(1, channels, 128), new Random(19), 1f);
+        using Tensor weight = new(new TensorShape(channels, channels, 1), DType.F32);
+        Span<float> matrix = weight.AsSpan<float>();
+        matrix.Clear();
+        for (int i = 0; i < channels; i++) matrix[i * channels + i] = 1f;
+        float[] reference = input.AsReadOnlySpan<float>().ToArray();
+
+        float[] Run()
+        {
+            using Tensor output = new(input.Shape, DType.F32);
+            backend.Conv1d(output, input, weight, null, 1, 0, 0, 1, 1);
+            return output.AsReadOnlySpan<float>().ToArray();
+        }
+
+        float[] normal = Run();
+        Assert.True(backend.CudnnConvEngaged);
+        CudnnConvPlanStats before = backend.CudnnConvPlanStats;
+        using (new F32ProjectionScope(backend))
+        {
+            Assert.Equal(reference, Run());
+            Assert.Equal(reference, Run());
+        }
+        CudnnConvPlanStats after = backend.CudnnConvPlanStats;
+        Assert.Equal(before.PlanBuilds + 1, after.PlanBuilds);
+        Assert.Equal(before.BucketPlanBuilds, after.BucketPlanBuilds);
+        Assert.Equal(normal, Run());
+        Assert.Equal(after.PlanBuilds, backend.CudnnConvPlanStats.PlanBuilds);
+        Assert.False(backend.CudnnConvDead);
+    }
+
     // (name, batch, inCh, h, w, outCh, kH, kW, strideH, strideW, padH, padW, bias)
     public static IEnumerable<object[]> Shapes() =>
     [

@@ -161,56 +161,80 @@ internal static class AudioCheckpoints
         return [new AudioModelFile("pytorch_model.bin")];
     }
 
-    /// <summary>Loads one SUBFOLDER of a repo, fetching only that subfolder's files. Multi-component checkpoints (diffusers-style: <c>transformer/</c>, <c>vocoder/</c>, …) have no weights at the repo root, and pulling the whole repo would drag in every sibling component — for MiniMax Music 3 that is tens of gigabytes of formats the engine never reads.</summary>
+    /// <summary>Prefetch and loading must pick the same component. Check both single-file names and both
+    /// indexes locally before probing a different layout, especially for offline Transformers packages.</summary>
+    internal static async Task<IReadOnlyList<AudioModelFile>> ResolveSubfolderFilesAsync(
+        string repo, string subfolder, string category, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        string diffusion = $"{subfolder}/diffusion_pytorch_model.safetensors";
+        string model = $"{subfolder}/model.safetensors";
+        string[] alternatives = [model, $"{diffusion}.index.json", $"{model}.index.json"];
+        string? local = AudioModelCache.TryGetLocal(repo, diffusion, category, alternatives);
+        string? selected = local is null ? null : $"{subfolder}/{Path.GetFileName(local)}";
+        if (selected is null)
+        {
+            foreach (string candidate in alternatives.Prepend(diffusion))
+            {
+                if (await AudioModelCache.ExistsAsync(repo, candidate, category, ct: cancel).ConfigureAwait(false))
+                {
+                    selected = candidate;
+                    break;
+                }
+            }
+        }
+        if (selected is null)
+        {
+            throw new FileNotFoundException($"'{repo}/{subfolder}' has no safetensors weights (single-file or sharded).");
+        }
+        List<AudioModelFile> files = [new(selected, Repo: repo)];
+        if (selected.EndsWith(".index.json", StringComparison.Ordinal))
+        {
+            string index = local ?? await AudioModelCache.GetAsync(repo, selected, category, ct: cancel).ConfigureAwait(false);
+            foreach (string shard in ReadShardNames(index))
+            {
+                if (shard.IndexOfAny(['/', '\\', ':']) >= 0 || !shard.EndsWith(".safetensors", StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException($"Unexpected shard name in '{selected}'.");
+                }
+                files.Add(new AudioModelFile($"{subfolder}/{shard}", Repo: repo));
+            }
+            if (files.Count == 1)
+            {
+                throw new InvalidDataException($"No shards in '{selected}'.");
+            }
+        }
+        return files;
+    }
+
+    /// <summary>Loads just one component of a multi-component checkpoint.</summary>
     internal static async Task<(IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders)> LoadSubfolderAsync(
         string repo, string subfolder, string category, CancellationToken cancel)
     {
-        // diffusers components ship diffusion_pytorch_model.*; transformers ones ship model.*.
-        string[] singleFiles = ["diffusion_pytorch_model.safetensors", "model.safetensors"];
-        foreach (string name in singleFiles)
+        IReadOnlyList<AudioModelFile> files = await ResolveSubfolderFilesAsync(repo, subfolder, category, cancel).ConfigureAwait(false);
+        Dictionary<string, Tensor> merged = new(StringComparer.Ordinal);
+        List<IDisposable> loaders = [];
+        try
         {
-            try
+            foreach (AudioModelFile file in files)
             {
-                string path = await AudioModelCache.GetAsync(repo, $"{subfolder}/{name}", category, ct: cancel).ConfigureAwait(false);
-                SafeTensorsLoader loader = new SafeTensorsLoader();
+                if (file.Name.EndsWith(".index.json", StringComparison.Ordinal)) continue;
+                string path = await AudioModelCache.GetAsync(repo, file.Name, category, ct: cancel).ConfigureAwait(false);
+                SafeTensorsLoader loader = new();
+                loaders.Add(loader);
                 loader.Load(path);
-                return (loader.GetAllTensors(), [loader]);
-            }
-            catch (FileNotFoundException ex)
-            {
-                Logs.Debug($"[Audio] '{repo}/{subfolder}' has no {name} ({ex.Message}); trying the next layout.");
-            }
-        }
-
-        foreach (string name in singleFiles)
-        {
-            string indexName = $"{name}.index.json";
-            string indexPath;
-            try
-            {
-                indexPath = await AudioModelCache.GetAsync(repo, $"{subfolder}/{indexName}", category, ct: cancel).ConfigureAwait(false);
-            }
-            catch (FileNotFoundException ex)
-            {
-                Logs.Debug($"[Audio] '{repo}/{subfolder}' has no {indexName} ({ex.Message}); trying the next layout.");
-                continue;
-            }
-            Dictionary<string, Tensor> merged = new Dictionary<string, Tensor>(StringComparer.Ordinal);
-            List<IDisposable> loaders = [];
-            foreach (string shard in ReadShardNames(indexPath))
-            {
-                string shardPath = await AudioModelCache.GetAsync(repo, $"{subfolder}/{shard}", category, ct: cancel).ConfigureAwait(false);
-                SafeTensorsLoader shardLoader = new SafeTensorsLoader();
-                shardLoader.Load(shardPath);
-                loaders.Add(shardLoader);
-                foreach (KeyValuePair<string, Tensor> entry in shardLoader.GetAllTensors())
+                foreach (KeyValuePair<string, Tensor> entry in loader.GetAllTensors())
                 {
-                    merged[entry.Key] = entry.Value;
+                    merged.Add(entry.Key, entry.Value);
                 }
             }
             return (merged, [.. loaders]);
         }
-        throw new FileNotFoundException($"'{repo}/{subfolder}' has no safetensors weights (single-file or sharded).");
+        catch
+        {
+            foreach (IDisposable loader in loaders) loader.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Loads a local checkpoint by extension: safetensors (mmap) or a PyTorch pickle.</summary>

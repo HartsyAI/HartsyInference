@@ -3,6 +3,80 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.509
+
+## alpha.508
+
+- Improved Tatami height and roughness maps by giving the autoencoder the same wrapped border as ComfyUI.
+
+## alpha.507
+
+- Added VRM 1.0 export for rigged GLBs with user-assigned humanoid joints and optional expression bindings.
+
+## alpha.506
+
+- UniRig keeps the input GLB's primitive boundaries, UVs, vertex colors and supported embedded materials when adding a skeleton. OBJ input keeps UV seams and normals.
+
+## alpha.505
+
+- Add local DeFormer-S and DeFormer-M separation for 12 stereo sources. The upstream checkpoints require a separate noncommercial license and are never downloaded or bundled.
+
+## alpha.504
+
+- List local stem separators with their sample rates, checkpoint names and ordered sources. Separate stereo float samples with an installed Demucs checkpoint without downloading weights or converting to PCM16.
+
+## alpha.503
+
+- Generate base color, roughness, ambient occlusion, 16-bit height and normal maps from a texture with Comfy Tatami.
+
+## alpha.502
+
+- Bernini-R can edit a selected video range with reference images while preserving the source timeline and optional audio.
+
+## alpha.501
+
+- MiniMax Music 3 can split its autoregressive model across GPUs when it does not fit on one device.
+
+## alpha.500
+
+- ControlFoley accepts converted safetensors for its VAE and vocoder at their original cache paths.
+
+## alpha.499
+
+- MiniMax-Music3 and Fish Audio S2 Pro now use the built-in Qwen3 vocabulary for offline prompts.
+
+## alpha.498
+
+- Added MiniMax-Music3 prefetch. Offline loading now recognizes single-file components under either supported filename.
+
+## alpha.497
+
+- Added VibeVoice prefetch and support for single-file VibeVoice 1.5B checkpoints.
+
+## alpha.496
+
+- Added support for self-contained Bark voice packages with `vocab.txt` beside the checkpoint.
+
+## alpha.495
+
+- Speaker verification and diarization can share the CAM++ safetensors checkpoint installed for IndexTTS, even when its cache name ends in `.bin`.
+
+## alpha.494
+
+- IndexTTS 2.0 and 2.5 load both standalone and wrapped BigVGAN weights. Their emotion classifier can run offline with the packaged weights, configuration and tokenizer.
+
+## alpha.493
+
+- Piper supports resolved safetensors voices, checks both weights and voice configuration during prefetch, and honors speaking speed in regular and streaming speech.
+
+## alpha.492
+
+- Offline audio installs now load MusicGen Medium and SheetSage2, fix Qwen3-TTS 0.6B voice cloning and CSM on CUDA, and include a donated Kyutai voice with room for the last word of slower speech.
+
+## alpha.491
+
+- ACE Music V1 Flash offers optional cleanup of its decoder's repeating pattern and hiss in quiet moments; hiss reduction is unproven and can darken soft treble.
+
 ## alpha.490
 
 - Added local-only model resolution for individual host operations and streaming audio conversion across chunk boundaries.

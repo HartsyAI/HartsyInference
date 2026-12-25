@@ -24,7 +24,7 @@ public sealed class AceFlashMusicRecipe : IMusicRecipe
         // Guidance and the solver are read only to refuse every value but the model's own.
         Inputs = MusicInputs.Genre | MusicInputs.Steps | MusicInputs.Shift | MusicInputs.Guidance | MusicInputs.Solver | MusicInputs.Temperature
             | MusicInputs.TopK | MusicInputs.TopP | MusicInputs.RepetitionPenalty | MusicInputs.Metas | MusicInputs.VocalLanguage
-            | MusicInputs.ScorePlanning | MusicInputs.WholeSong | MusicInputs.Instrumental,
+            | MusicInputs.ScorePlanning | MusicInputs.WholeSong | MusicInputs.Instrumental | MusicInputs.Cleanup,
         Refused = MusicInputs.NegativePrompt,
     };
 

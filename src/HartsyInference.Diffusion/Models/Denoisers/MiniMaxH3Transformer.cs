@@ -79,6 +79,9 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     /// explicitly.</summary>
     public DType BodyDType { get; init; } = DType.F32;
 
+    /// <summary>True when the residual stream and all loaded projection matrices are dense F32.</summary>
+    internal bool HasOnlyDenseF32Projections { get; private set; }
+
     /// <summary>Takes ownership of the converted weights.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
@@ -93,6 +96,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             Require("audio_patch_proj.weight");
         }
         Require("final_layer.video_out.weight");
+        // An F32 stream can still have BF16 or packed blocks alongside F32 patch, time and output matrices.
+        HasOnlyDenseF32Projections = BodyDType == DType.F32 && _weights.All(static entry =>
+            entry.Value.Shape.Rank != 2 || !entry.Key.EndsWith(".weight", StringComparison.Ordinal)
+            || (entry.Value.DType == DType.F32 && entry.Value.QuantInfo is null));
     }
 
     public IEnumerable<Tensor> EnumerateWeights()

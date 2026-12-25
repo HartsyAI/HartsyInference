@@ -53,13 +53,22 @@ public static unsafe class Mxfp4LinearReference
             for (int r = 0; r < n; r++)
             {
                 double acc = 0;
-                for (int c = 0; c < cols; c++)
+                for (int block = 0; block < blocks; block++)
                 {
-                    int b = packed[o * (cols / 2) + c / 2];
-                    int nib = (c & 1) == 0 ? b & 0xF : b >> 4;
-                    float mag = E2M1[nib & 7] * (float)Math.Pow(2, scales[o * blocks + c / 32] - 127);
-                    float w = (nib & 8) != 0 ? -mag : mag;
-                    acc += x[r * cols + c] * w;
+                    // A decoded weight can exceed FP32 even when its product with x is small.
+                    // Keep the exact power of two and nibble in double, then round the product once.
+                    // Preserve the existing nonfinite interpretation of the reserved byte 255.
+                    int exponent = scales[o * blocks + block] - 127;
+                    double scale = exponent == 128 ? double.PositiveInfinity : Math.ScaleB(1.0, exponent);
+                    int start = block * 32;
+                    for (int c = start; c < start + 32; c++)
+                    {
+                        int b = packed[o * (cols / 2) + c / 2];
+                        int nib = (c & 1) == 0 ? b & 0xF : b >> 4;
+                        double magnitude = E2M1[nib & 7] * scale;
+                        double w = (nib & 8) != 0 ? -magnitude : magnitude;
+                        acc += (float)(x[r * cols + c] * w);
+                    }
                 }
                 y[r * rows + o] = (float)acc;
             }

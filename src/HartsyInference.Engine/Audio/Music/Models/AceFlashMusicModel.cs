@@ -1,5 +1,6 @@
 using System.Globalization;
 using HartsyInference.Audio.Cache;
+using HartsyInference.Audio.Dsp.Cleanup;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
@@ -42,8 +43,10 @@ internal static class AceFlashMusicModel
     /// <summary>What a run reports; the weights follow the time of each stage for a one-minute song in windows on an RTX 3060.</summary>
     internal static IReadOnlyList<(string Name, double Weight)> Stages(MusicRequest request)
     {
-        (string, double)[] music = [(MusicStageNames.Tokens, 50), (MusicStageNames.Flow, 15), (MusicStageNames.Decode, 15)];
-        return WantsScore(request) ? [(MusicStageNames.Score, 20), .. music] : music;
+        List<(string, double)> stages = [(MusicStageNames.Tokens, 50), (MusicStageNames.Flow, 15), (MusicStageNames.Decode, 15)];
+        if (WantsScore(request)) stages.Insert(0, (MusicStageNames.Score, 20));
+        if (AudioCleanupSettings.Parse(request.Cleanup) != AudioCleanupLevel.Off) stages.Add((MusicStageNames.Cleanup, 5));
+        return stages;
     }
 
     /// <summary>Passes the pipeline's progress on. The plan is a few lines of text, so it only opens the run's first stage.</summary>
@@ -127,8 +130,15 @@ internal static class AceFlashMusicModel
     private static MusicAudio Generate(AceFlashPipeline pipeline, IBackend backend, MusicRequest request, StagedProgress? progress,
         CancellationToken cancel)
     {
-        AceFlashResult result = pipeline.Generate(backend, BuildRequest(request), progress is null ? null : Reporter(progress, request), cancel);
-        return MusicAudio.Stereo(result.Left, result.Right) with { Meta = Describe(result.Song) };
+        AudioCleanupLevel cleanup = AudioCleanupSettings.Parse(request.Cleanup);
+        AceFlashResult result = pipeline.Generate(backend, BuildRequest(request), cleanup, progress is null ? null : Reporter(progress, request), cancel);
+        Dictionary<string, string> meta = Describe(result.Song);
+        if (result.PatternRemoved is { } removed)
+        {
+            meta["cleanup"] = cleanup.ToString().ToLowerInvariant();
+            meta["cleanupPatternRemoved"] = removed ? "true" : "false";
+        }
+        return MusicAudio.Stereo(result.Left, result.Right) with { Meta = meta };
     }
 
     /// <summary>What travels with the audio. The score has the keys that every model with an ABC score uses.</summary>

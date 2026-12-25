@@ -1259,6 +1259,16 @@ internal static unsafe class GpuTransferHelper
     /// <paramref name="stream"/>, waiting for each copy before the buffer is reused; returns once the last copy is done.</summary>
     internal static unsafe void StageMappedUpload(State s, ulong destination, Tensor source, nuint byteSize, nint stream)
     {
+        // A captured copy cannot fence the reusable host buffer until replay. Decline before
+        // taking a chunk so the eager retry can still use it.
+        if (stream != 0)
+        {
+            CudaDriverApi.cuStreamIsCapturing(stream, out int captureStatus).ThrowOnError();
+            if (captureStatus != 0)
+            {
+                throw new InvalidOperationException("Mapped weight uploads require an eager step.");
+            }
+        }
         long total = (long)byteSize;
         lock (s.MappedStaging)
         {
@@ -1459,6 +1469,18 @@ internal static unsafe class GpuTransferHelper
         {
             s.CachedPointers.Remove(s.WeightCache[weight]);
             s.WeightCache.Remove(weight);
+        }
+    }
+
+    /// <summary>Releases each input address once after an operation that can replace its own inputs.</summary>
+    /// <remarks>Repeated reads of a resident tensor share a pointer. Rebinding the output can evict that
+    /// pointer before cleanup. Uncached reads of the same tensor can have separate uploads to release.</remarks>
+    public static void FreeDistinctInputs(ReadOnlySpan<ulong> inputs)
+    {
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            ulong pointer = inputs[i];
+            if (pointer != 0 && !inputs[..i].Contains(pointer)) FreeDevice(pointer);
         }
     }
 

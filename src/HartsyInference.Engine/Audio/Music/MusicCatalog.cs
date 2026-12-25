@@ -235,17 +235,12 @@ internal static class MusicCatalog
     }
 
     /// <summary>The MusicGen combined checkpoint: small ships model.safetensors; medium ships pytorch_model.bin.</summary>
-    private static async Task<string> ResolveMusicGenCombinedAsync(string repo, CancellationToken cancel)
+    internal static async Task<string> ResolveMusicGenCombinedAsync(string repo, CancellationToken cancel)
     {
-        try
-        {
-            return await AudioModelCache.GetAsync(repo, "model.safetensors", category: "music", ct: cancel).ConfigureAwait(false);
-        }
-        catch (FileNotFoundException ex)
-        {
-            Logs.Debug($"[Audio][MusicGen] '{repo}' has no model.safetensors ({ex.Message}); using pytorch_model.bin.");
-            return await AudioModelCache.GetAsync(repo, "pytorch_model.bin", category: "music", ct: cancel).ConfigureAwait(false);
-        }
+        // Use the same choice as prefetch. Offline a missing first choice refuses the download
+        // before a file-not-found fallback could reach the installed checkpoint.
+        IReadOnlyList<AudioModelFile> files = await ResolveMusicGenFilesAsync(repo, audioGen: false, cancel).ConfigureAwait(false);
+        return await AudioModelCache.GetAsync(repo, files.Single().Name, category: "music", ct: cancel).ConfigureAwait(false);
     }
 
     /// <summary>Infers Small/Medium/Large from the decoder's final layer-norm width (1024/1536/2048).</summary>

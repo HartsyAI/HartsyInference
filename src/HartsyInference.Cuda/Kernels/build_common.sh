@@ -109,6 +109,12 @@ compile_one() {
         echo "missing source: $src" >&2
         exit 1
     fi
+    if "$list_only"; then
+        local compiler=nvrtc
+        if listed "$kernel" "${NVCC_BUILT[@]}" && [[ -z "${FLOOR_NVRTC:-}" ]]; then compiler=nvcc; fi
+        printf '%s\t%s\t%s\t%s\n' "${ptx##*/}" "${src##*/}" "$arch" "$compiler"
+        return
+    fi
     # FLOOR_NVRTC: the Turing floor pass builds new variant files with nvrtc even for an NVCC_BUILT kernel. A variant has no
     # shipped bytes to keep, and the pinned nvcc is not on every box.
     if listed "$kernel" "${NVCC_BUILT[@]}" && [[ -z "${FLOOR_NVRTC:-}" ]]; then
@@ -191,9 +197,11 @@ build_all() {
     INSTALL=true
     local ONLY=()
     local extra_arch=""
-    local floor_only=false
+    local floor_only=false list_only=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --list-release)  list_only=true; extra_arch="${RELEASE_ARCH:-}"; shift ;;
+            --release)       extra_arch="${RELEASE_ARCH:-}"; shift ;;
             --no-install)    INSTALL=false; shift ;;
             --floor-only)    floor_only=true; shift ;;
             --arch)          extra_arch="${2#sm_}"; shift 2 ;;
@@ -201,7 +209,7 @@ build_all() {
             *)  ONLY+=("$1"); shift ;;
         esac
     done
-    [[ -n "$PTXAS" ]] || echo "UNASSEMBLED: no ptxas beside nvcc or on PATH, so nothing emitted here is assembled; point HARTSY_NVCC at a full CUDA 13.0 toolkit"
+    "$list_only" || [[ -n "$PTXAS" ]] || echo "UNASSEMBLED: no ptxas beside nvcc or on PATH, so nothing emitted here is assembled; point HARTSY_NVCC at a full CUDA 13.0 toolkit"
     # --floor-only rebuilds just the new Turing variants and leaves every shipped baseline untouched. Its baseline bytes
     # come from the release that built them, and a rebuild with another toolchain need not reproduce them.
     if ! $floor_only; then
@@ -224,6 +232,7 @@ build_all() {
         fi
         for kernel in "${ARCH_VARIANTS[@]}"; do [[ -n "$kernel" ]] && want "$kernel" && compile_one "$kernel" "$extra_arch" variant; done
     fi
+    if "$list_only"; then return; fi
     "${THIS_DIR}/../check_ptx_isa.sh" >/dev/null || { echo "ERROR: a shipped PTX file is not ISA 9.0; run check_ptx_isa.sh" >&2; exit 1; }
     echo "done."
 }
