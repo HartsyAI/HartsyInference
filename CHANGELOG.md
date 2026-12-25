@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.503
+
+- Generate base color, roughness, ambient occlusion, 16-bit height and normal maps from a texture with Comfy Tatami.
+
 ## alpha.502
 
 - Bernini-R can edit a selected video range with reference images while preserving the source timeline and optional audio.

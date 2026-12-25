@@ -1,0 +1,74 @@
+# Comfy Tatami material maps
+
+The [Apache-2.0 release](https://huggingface.co/Comfy-Org/Comfy-Tatami/tree/d80a590524a01086eb7b2dd6af3bdcbc0a3dd085) supplies one Qwen-Image-Edit-2509 INT8 ConvRot base and five rank-128 LoRAs. The [image-to-material template](https://github.com/Comfy-Org/workflow_templates/blob/0b7d926a3ea5e40a26e930dae06813d79c572b45/templates/image_tatami_i2mat.json) starts with one flat texture. A text-to-material workflow first creates that texture in a separate generation.
+
+## What each pass loads
+
+Use model-only strength 1 and wrap both axes in the transformer and autoencoder. Encode the input once for each distinct VAE. Never merge two of these adapters into one pass. Nodes 52–54 supply the common base. The table follows each sampler's actual input links.
+
+| Map | Adapter node | Conditioning / VAE | Sampler → decode → optional postprocess → save | PNG |
+|---|---|---|---|---|
+| Base color | 49 | albedo 50 / 51 | 63 → 102 → 67 → 69 | sRGB RGB8 |
+| Roughness | 55 | albedo 50 / 51 | 62 → 103 → 66 | scalar 8 |
+| Ambient occlusion | 68 | depth 71 / log stage 2 72 | 74 → 107 → 79 | scalar 8 |
+| Height | 70 | depth 71 / log stage 2 72 | 78 → 106 → 81 → 82 | scalar 16 |
+| Normal | 83 | normals 84 / 85 | 88 → 110 → 90 → 91 | vector RGB8 |
+
+Use one conditional branch with the stored embedding, noise disabled and Euler sigmas 0.5 → 0. Node 53 selects shift 1.73 and [img_to_img_velocity](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/model_sampling.py). The input is the encoded texture. Denoised output equals input minus the model prediction. Do not multiply that prediction by sigma again. The template has no text encoder, negative prompt, CFG pair, mask, regional prompt, ControlNet, IP adapter or refiner.
+
+[Marigold postprocessing](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy_extras/nodes_marigold.py) normalizes signed normal vectors per pixel, applies the sRGB transfer to base color and inverts the normalized channel mean for height. Height normalization uses the entire image and a 1e-6 floor. AO and roughness go straight to [grayscale saving](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy_extras/nodes_images.py). Preserve floating point samples until export. Keep data maps out of color correction in the viewer.
+
+## Engine integration and validation
+
+| Path | Reuse | Material behavior |
+|---|---|---|
+| Qwen backbone | Swarm's `qwen-image-edit-plus` class, `QwenImageVariants`, `QwenImageRecipe`, `QuantizedWeightPolicy`, `QwenImageTransformer` | Use the 16-channel latent, two-by-two patches and timestep 0.5 from [Comfy's transformer](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/qwen_image/model.py). Generic Qwen editing uses a different conditioning path. |
+| Conditioning and loading | `CheckpointSource`, `LoraStack`, `QwenImagePipeline` and the VAE seamless scope | Start each pass on a copy of the base weight dictionary. Runtime LoRA terms stay with their map. Cancel at map and transformer block boundaries. |
+| Outputs | `TatamiMap`, `Srgb`, `PngEncoder` | `IImagesService.GenerateMaterialAsync` returns the selected PNGs in request order. ThreeD stores those originals and records a separate per-step viewer assignment. |
+
+The material path uses the existing joint projections and attention layer. Image query blocks see a complete period of keys centered on the block. The rotary positions of wrapped keys change by one grid period. Text keys shift with the window. Text queries use the ordinary joint grid. See [ComfyUI's torus implementation](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/modules/torus.py). The CPU test compares the result to direct attention on a rolled 4×4 grid.
+
+### Reproducing the check
+
+Set `paths.modelsRoot` to a Swarm models directory. The base belongs under `Stable-Diffusion`, adapters under `Lora`, the three conditionings under `Embeddings` and the VAEs under `VAE`. The engine also searches the folders in the table below. It does not download files during inference.
+
+For a real-weight run, set `HARTSY_GPU_TEST_KNOBS=paths.modelsRoot=<model root>`, `TATAMI_INPUT` to a PNG and `TATAMI_OUT` to a scratch folder. Run `TatamiRealWeightsTests.SelectedMapsFromOneTexture` in HartsyInference.Engine.Tests. Optional `TATAMI_MAPS` accepts comma-separated map names. Use the same image with the upstream image-to-material workflow. The comparison fixture is the first frame of FFmpeg's `testsrc2=size=256x256`.
+
+All twelve local files matched the hashes below. The base contains 3,613 entries including quantization metadata. Every adapter contains 723 rank-128 A/B pairs. Each pair's dimensions match the targeted base tensor after removing the `diffusion_model.` prefix. Each VAE contains 194 tensors. Stored albedo, depth and normals conditionings have 359, 338 and 354 tokens respectively, each of width 3,584.
+
+### Reference comparison
+
+On 2026-12-24 an RTX 3060 12 GB ran all five adapters in the order below. Each pass matched 723 of 723 weights. The native run took 29 m 52 s with streamed weights. The highest of 835 device-wide memory samples was 3,458 MiB. Sampling can miss brief peaks and includes other GPU users. The pinned ComfyUI workflow took 22 m 17 s using PyTorch 2.6.0+cu124, with VRAM offload, asynchronous offload disabled and 4 GB reserved. Both used the same 256×256 input.
+
+Values are decoded PNG samples divided by their integer maximum. The edge statistic averages the mean absolute differences between the two opposing rows and the two opposing columns. The test pattern itself has discontinuous edges.
+
+| Map | Depth | Mean absolute error | Maximum error | Pearson r | Edge difference, native / reference |
+|---|---:|---:|---:|---:|---:|
+| Base color | 8 | 0.007062 | 0.37255 | 0.99850 | 0.1355 / 0.1352 |
+| Roughness | 8 | 0.039627 | 0.07843 | 0.97541 | 0.0073 / 0.0052 |
+| Height | 16 | 0.033483 | 0.31057 | 0.98677 | 0.0600 / 0.0807 |
+| Ambient occlusion | 8 | 0.010155 | 0.21569 | 0.97246 | 0.0102 / 0.0123 |
+| Normal | 8 | 0.001535 | 0.02353 | 0.99994 | 0.0009 / 0.0013 |
+
+Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The cause of this offset remains open. One diagnostic texture establishes the map routing and precision but leaves accuracy on natural materials and larger resolutions unmeasured.
+
+The isolated ThreeD consumer imported all five upstream maps. The saved files matched SHA-256, including the 16-bit height PNG. A browser check assigned them to a UV-mapped GLB, reloaded the project and restored its original material.
+
+## Asset pins
+
+Expected SHA-256 values follow the [Hugging Face LFS inventory](https://huggingface.co/api/models/Comfy-Org/Comfy-Tatami/revision/d80a590524a01086eb7b2dd6af3bdcbc0a3dd085?blobs=true). Total size is 29,786,859,674 bytes.
+
+| Path | Bytes | SHA-256 |
+|---|---:|---|
+| `diffusion_models/qwen_image_edit_2509_int8_convrot.safetensors` | 20499083752 | `638402843782296122f42f2ff557a63a9535c4fbc3f6978308042c8d0f4012b4` |
+| `embeddings/marigold_v2_albedo_conditioning.safetensors` | 2573432 | `f3d70cc7d4d37743e3f4da197b97a2d2847a8a172a50f86112642ecfa99834fd` |
+| `embeddings/marigold_v2_depth_conditioning.safetensors` | 2422904 | `9f5c00a2df993136c541cdbc37bcfb81ab1ba81adaec25bfb9cbfff81edd7c9c` |
+| `embeddings/marigold_v2_normals_conditioning.safetensors` | 2537592 | `a0f82526b471482dfb2c2403aa63582f7732241d706f1f5b0daeda88762eeb5f` |
+| `loras/comfy_tatami_ao.safetensors` | 1703764632 | `42da1fdc5b1a8532a60c9558a0e2276f78362e2576257588ea64e30f27b98b5c` |
+| `loras/comfy_tatami_basecolor.safetensors` | 1703764632 | `fb97e312b490a2e073da00caaa06e5d188870d07ca9525c8b793ffd75b84696b` |
+| `loras/comfy_tatami_height.safetensors` | 1703764632 | `f609663cd0172cd1a3afdaa8298edde8880d8eaad81603a9cf468bc917a3005d` |
+| `loras/comfy_tatami_normal.safetensors` | 1703764632 | `abf70eb210157341aa0fb68da64f84e589fa51c8a7b2e23bab519998f5e60a67` |
+| `loras/comfy_tatami_roughness.safetensors` | 1703764632 | `f77284ce4e47e8c75f8514667d76ff1974cde3435673188e3930834587c0beaa` |
+| `vae/marigold_v2_albedo_vae.safetensors` | 253806278 | `91524d3ecafcbb25ceea3d7a76b09581eb27664fb1ba09996db3da2b1f91563f` |
+| `vae/marigold_v2_depth_log_stage2_vae.safetensors` | 253806278 | `0c1a95f7410678a93b59ba42b3a069f50b54ff9f6e35525699eb8fcd63ce332c` |
+| `vae/marigold_v2_normals_vae.safetensors` | 253806278 | `66db6213a47b53e8835df48c9977f06cd74c9a973c6f0ac4d65a725de03add71` |
