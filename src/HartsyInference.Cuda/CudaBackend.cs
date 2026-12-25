@@ -4031,8 +4031,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 GpuTransferHelper.FreeDevice(xd);
                 GpuTransferHelper.FreeDevice(xs);
             }
-            GpuTransferHelper.FreeDevice(pIn);
-            GpuTransferHelper.FreeDevice(pWeight);
+            GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
         }
     }
 
@@ -4068,8 +4067,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -4095,8 +4093,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -4122,8 +4119,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -4181,8 +4177,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (pWeightF32 != 0) GpuTransferHelper.FreeDevice(pWeightF32);
                 if (pOutF32 != 0) GpuTransferHelper.FreeDevice(pOutF32);
                 if (!cachedOutput && pOut != 0) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
         }
     }
@@ -4932,9 +4927,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput) { GpuTransferHelper.FreeDevice(pResid); GpuTransferHelper.FreeDevice(pNorm); }
         }
     }
@@ -4972,9 +4965,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -5025,10 +5016,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW1);
-            GpuTransferHelper.FreeDevice(pW2);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW1, pW2]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -5071,9 +5059,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
         }
     }

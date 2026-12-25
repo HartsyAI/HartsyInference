@@ -83,12 +83,7 @@ public sealed partial class CudaBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pSlots);
-            GpuTransferHelper.FreeDevice(pW);
-            GpuTransferHelper.FreeDevice(pNw);
-            if (pShared != 0) GpuTransferHelper.FreeDevice(pShared);
-            if (pGate != 0) GpuTransferHelper.FreeDevice(pGate);
+            GpuTransferHelper.FreeDistinctInputs([pA, pSlots, pW, pNw, pShared, pGate]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
