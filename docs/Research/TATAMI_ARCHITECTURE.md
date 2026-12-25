@@ -18,15 +18,41 @@ Use one conditional branch with the stored embedding, noise disabled and Euler s
 
 [Marigold postprocessing](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy_extras/nodes_marigold.py) normalizes signed normal vectors per pixel, applies the sRGB transfer to base color and inverts the normalized channel mean for height. Height normalization uses the entire image and a 1e-6 floor. AO and roughness go straight to [grayscale saving](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy_extras/nodes_images.py). Preserve floating point samples until export. Keep data maps out of color correction in the viewer.
 
-## Engine integration and outstanding checks
+## Engine integration and validation
 
-| Path | Reuse | Remaining work |
+| Path | Reuse | Material behavior |
 |---|---|---|
-| Qwen backbone | Swarm's `qwen-image-edit-plus` class, `QwenImageVariants`, `QwenImageRecipe`, `QuantizedWeightPolicy`, `QwenImageTransformer` | Verify checkpoint header, patch layout and timestep against [Comfy's transformer](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/qwen_image/model.py). Generic Qwen editing uses a different conditioning path. |
-| Conditioning and loading | `CheckpointSource`, `RecipeLoraMerge`, `QwenImagePipeline` and its seamless scope | Compare saved embeddings, VAE statistics and encoded latents. Keep the base immutable, isolate adapter caches and cancel between passes. |
-| Outputs | `TatamiMap`, `Srgb`, `PngEncoder`, `MeshMaterial` | Add the engine material service and ThreeD library. Keep original files including displacement. Pack roughness into glTF green on export. |
+| Qwen backbone | Swarm's `qwen-image-edit-plus` class, `QwenImageVariants`, `QwenImageRecipe`, `QuantizedWeightPolicy`, `QwenImageTransformer` | Use the 16-channel latent, two-by-two patches and timestep 0.5 from [Comfy's transformer](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/qwen_image/model.py). Generic Qwen editing uses a different conditioning path. |
+| Conditioning and loading | `CheckpointSource`, `LoraStack`, `QwenImagePipeline` and the VAE seamless scope | Start each pass on a copy of the base weight dictionary. Runtime LoRA terms stay with their map. Cancel at map and transformer block boundaries. |
+| Outputs | `TatamiMap`, `Srgb`, `PngEncoder` | `IImagesService.GenerateMaterialAsync` returns the selected PNGs in request order. ThreeD stores those originals and records a separate per-step viewer assignment. |
 
-Only the asset mapping and float-to-PNG conversion have synthetic coverage. No checkpoint headers, official inference, diffusers baseline or real Swarm generation have been verified. Before enabling this feature, compare all five passes on identical textures, alternating two inputs to detect stale adapters. Record peak memory, edge seams, normal Y direction, single-step residuals, float output ranges and 16-bit height fidelity. Confirm a project round-trip preserves all original files.
+The material path uses the existing joint projections and attention layer. Image query blocks see a complete period of keys centered on the block. The rotary positions of wrapped keys change by one grid period. Text keys shift with the window. Text queries use the ordinary joint grid. See [ComfyUI's torus implementation](https://github.com/Comfy-Org/ComfyUI/blob/f9d2c1082613bce3cbf0c41a8285bc6a91a9f9a6/comfy/ldm/modules/torus.py). The CPU test compares the result to direct attention on a rolled 4×4 grid.
+
+### Reproducing the check
+
+Set `paths.modelsRoot` to a Swarm models directory. The base belongs under `Stable-Diffusion`, adapters under `Lora`, the three conditionings under `Embeddings` and the VAEs under `VAE`. The engine also searches the folders in the table below. It does not download files during inference.
+
+For a real-weight run, set `HARTSY_GPU_TEST_KNOBS=paths.modelsRoot=<model root>`, `TATAMI_INPUT` to a PNG and `TATAMI_OUT` to a scratch folder. Run `TatamiRealWeightsTests.SelectedMapsFromOneTexture` in HartsyInference.Engine.Tests. Optional `TATAMI_MAPS` accepts comma-separated map names. Use the same image with the upstream image-to-material workflow. The comparison fixture is the first frame of FFmpeg's `testsrc2=size=256x256`.
+
+All twelve local files matched the hashes below. The base contains 3,613 entries including quantization metadata. Every adapter contains 723 rank-128 A/B pairs. Each pair's dimensions match the targeted base tensor after removing the `diffusion_model.` prefix. Each VAE contains 194 tensors. Stored albedo, depth and normals conditionings have 359, 338 and 354 tokens respectively, each of width 3,584.
+
+### Reference comparison
+
+On 2026-12-24 an RTX 3060 12 GB ran all five adapters in the order below. Each pass matched 723 of 723 weights. The native run took 29 m 52 s with streamed weights. The highest of 835 device-wide memory samples was 3,458 MiB. Sampling can miss brief peaks and includes other GPU users. The pinned ComfyUI workflow took 22 m 17 s using PyTorch 2.6.0+cu124, with VRAM offload, asynchronous offload disabled and 4 GB reserved. Both used the same 256×256 input.
+
+Values are decoded PNG samples divided by their integer maximum. The edge statistic averages the mean absolute differences between the two opposing rows and the two opposing columns. The test pattern itself has discontinuous edges.
+
+| Map | Depth | Mean absolute error | Maximum error | Pearson r | Edge difference, native / reference |
+|---|---:|---:|---:|---:|---:|
+| Base color | 8 | 0.007062 | 0.37255 | 0.99850 | 0.1355 / 0.1352 |
+| Roughness | 8 | 0.039627 | 0.07843 | 0.97541 | 0.0073 / 0.0052 |
+| Height | 16 | 0.033483 | 0.31057 | 0.98677 | 0.0600 / 0.0807 |
+| Ambient occlusion | 8 | 0.010155 | 0.21569 | 0.97246 | 0.0102 / 0.0123 |
+| Normal | 8 | 0.001535 | 0.02353 | 0.99994 | 0.0009 / 0.0013 |
+
+Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The cause of this offset remains open. One diagnostic texture establishes the map routing and precision but leaves accuracy on natural materials and larger resolutions unmeasured.
+
+The isolated ThreeD consumer imported all five upstream maps. The saved files matched SHA-256, including the 16-bit height PNG. A browser check assigned them to a UV-mapped GLB, reloaded the project and restored its original material.
 
 ## Asset pins
 
