@@ -7,7 +7,7 @@ namespace HartsyInference.Video.Encoding;
 /// (child processes — the pure-C# rule bans native LIBRARIES, and <see cref="FfmpegProcessEncoder"/> set
 /// the subprocess precedent). Throws a clear install hint when the binaries are missing. Uses PATH binaries
 /// by default, or the folder named by the <c>paths.ffmpegDir</c> setting (see <see cref="FfmpegLocator"/>).</summary>
-public sealed class FfmpegProcessDecoder(string? ffmpegPath = null, string? ffprobePath = null)
+public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, string? ffprobePath = null)
 {
     private readonly string _ffmpegPath = ffmpegPath ?? FfmpegLocator.Resolve("ffmpeg");
     private readonly string _ffprobePath = ffprobePath ?? FfmpegLocator.Resolve("ffprobe");
