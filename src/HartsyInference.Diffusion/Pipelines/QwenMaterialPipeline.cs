@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 
 namespace HartsyInference.Diffusion.Pipelines;
@@ -9,14 +10,21 @@ namespace HartsyInference.Diffusion.Pipelines;
 /// <summary>Marigold image-to-image velocity inference with a stored Qwen embedding and a single conditional step.</summary>
 public sealed class QwenMaterialPipeline(IBackend backend) : DiffusionPipelineBase(backend)
 {
+    // ComfyUI sd.py seamless_pad/seamless_crop (f9d2c108). The VAE's global attention must
+    // see the wrapped margin too, so only the transformer uses periodic attention windows.
+    private const int LatentBorder = 18;
+    private const int PixelBorder = LatentBorder * 8;
+
     /// <summary>Encodes once per Marigold VAE. The returned host tensor can be reused with several adapters.</summary>
     public Tensor Encode(QwenImageVaeEncoder encoder, Tensor pixels)
     {
-        using IDisposable tiling = BeginSeamlessTiling("true");
+        using IDisposable tiling = BeginSeamlessTiling(null);
         try
         {
             Backend.PreloadWeights(encoder.EnumerateWeights());
-            using Tensor latent = encoder.Encode(Backend, pixels);
+            using Tensor wrapped = VaeTiling.WrapBorder(pixels, PixelBorder);
+            using Tensor encoded = encoder.Encode(Backend, wrapped);
+            using Tensor latent = Center(encoded, LatentBorder);
             return QwenImagePipeline.PackLatent(latent, (int)latent.Shape[2], (int)latent.Shape[3], 16, 2);
         }
         finally
@@ -30,21 +38,29 @@ public sealed class QwenMaterialPipeline(IBackend backend) : DiffusionPipelineBa
     public Tensor Predict(QwenImageTransformer transformer, QwenImageVaeDecoder decoder, Tensor packed, Tensor conditioning,
         int width, int height, CancellationToken cancel)
     {
-        using IDisposable tiling = BeginSeamlessTiling("true");
+        using IDisposable tiling = BeginSeamlessTiling(null);
         using Tensor latent = Denoise(transformer, packed, conditioning, width, height, cancel);
         cancel.ThrowIfCancellationRequested();
         try
         {
             Backend.PreloadWeights(decoder.EnumerateWeights());
-            Tensor decoded = decoder.Decode(Backend, latent);
-            _ = decoded.AsSpan<float>();
-            return decoded;
+            using Tensor wrapped = VaeTiling.WrapBorder(latent, LatentBorder);
+            using Tensor decoded = decoder.Decode(Backend, wrapped);
+            return Center(decoded, PixelBorder);
         }
         finally
         {
             Backend.FreeWeights(decoder.EnumerateWeights());
             Backend.FreeActivations();
         }
+    }
+
+    private static Tensor Center(Tensor source, int border)
+    {
+        int h = checked((int)source.Shape[2] - 2 * border), w = checked((int)source.Shape[3] - 2 * border);
+        if (h <= 0 || w <= 0 || source.DType != DType.F32)
+            throw new InvalidDataException("Unexpected Marigold VAE output shape or precision.");
+        return VaeTiling.ExtractTile(source, (int)source.Shape[0], (int)source.Shape[1], border, border, h, w);
     }
 
     private Tensor Denoise(QwenImageTransformer transformer, Tensor packed, Tensor conditioning,
