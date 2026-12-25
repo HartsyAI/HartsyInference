@@ -45,11 +45,12 @@ public sealed class FishAudioDrama3Sampler
     /// and records it in the repetition window.</summary>
     public int SampleMain(ReadOnlySpan<float> candidateLogits, ReadOnlySpan<int> candidates)
     {
-        int main = candidates[FishAudioSampling.Sample(candidateLogits, Temperature, TopP, TopK, ref _rng, _scratch, temperatureFirst: true)];
+        int main = candidates[FishAudioSampling.Sample(candidateLogits, Temperature, TopP, TopK, ref _rng, _scratch,
+            temperatureFirst: true, retainCrossing: true)];
         if (_config.IsSemantic(main) && InWindow(main))
         {
             main = candidates[FishAudioSampling.Sample(candidateLogits, _config.RasTemperature, _config.RasTopP, _config.RasTopK, ref _rng,
-                _scratch, temperatureFirst: true)];
+                _scratch, temperatureFirst: true, retainCrossing: true)];
         }
         Remember(main);
         return main;
