@@ -397,7 +397,14 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                     cancel.ThrowIfCancellationRequested();
                     progress?.Report(MeshProgress.Plain(p.Step, p.TotalSteps));
                 }, cancel);
-                return new MeshResult { Data = result.Glb, Format = "glb" };
+                return new MeshResult
+                {
+                    Data = result.Glb,
+                    Format = "glb",
+                    Warnings = input.HadMotion
+                        ? [.. input.Notes, "UniRig applied a new skeleton to the bind pose. Source skins and animations were dropped."]
+                        : input.Notes
+                };
             },
             cancel);
     }
