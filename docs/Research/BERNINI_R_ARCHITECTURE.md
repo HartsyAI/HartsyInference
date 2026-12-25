@@ -87,3 +87,16 @@ The Wan 2.1 VAE decodes one latent frame at a time, so its memory depends on the
 | Detection and family | `WanVideoVariants.Bernini` routes to `BerniniRecipe` |
 
 A guidance scale of 1 or less runs the fully conditioned forward alone, for a guidance-distilled LoRA. No such LoRA has been run.
+
+## Swarm selection check
+
+On 2026-12-24 an isolated SwarmUI at `786a93a5` with [the backend at `229e8eb`](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend/commit/229e8eb) and HartsyInference 2.0.0-alpha.502 ran on an RTX 3060 12 GB. The input was one second of FFmpeg `testsrc2` at 256×256 and 16 fps, lossless H.264 with an AAC speech track. The reference was a solid blue PNG. The request selected [0.25, 0.75) seconds, preserved audio and asked for blue bars with unchanged geometry and motion. Seed 42, guidance 4 and nine generation frames were common to both runs.
+
+| Checkpoint | Steps | Generation time | Observations |
+|---|---:|---:|---|
+| Wan 2.1 Bernini-R 1.3B FP16 | 40 | 116.22 s | The blue effect weakened over the selection and the geometry distorted. |
+| Wan 2.2 Bernini-R A14B FP8 scaled pair | 3 | 4.94 min | The high and low experts both ran, each with 20 resident and 20 streamed blocks. |
+
+FFmpeg decoded both results to 16 RGB24 frames. Exactly frames 4 through 11 differed from the input in each result. Extracting the AAC streams without transcoding gave identical 8,613-byte ADTS files. A separate interrupted 1.3B request returned no output in 121 ms and all four Swarm queue counters reached zero. The timing is a single observation from a local client.
+
+These checks cover routing, range assembly and audio preservation. Full-step A14B quality, numerical agreement with the released pair and fidelity on natural footage remain open.
