@@ -32,20 +32,38 @@ public static class PngEncoder
         if (alpha is not null && alpha.Length < (long)width * height)
             throw new ArgumentException($"Alpha buffer too small: {alpha.Length} < {(long)width * height}.");
 
+        return EncodeScanlines(FilterScanlines(rgb, alpha, width, height), width, height, 8, alpha is null ? (byte)2 : (byte)6);
+    }
+
+    /// <summary>Writes a single-channel plane at its original precision. Sixteen-bit samples are in network byte order.</summary>
+    public static byte[] EncodeGray(ReadOnlySpan<byte> samples, int width, int height, int bitDepth)
+    {
+        if (bitDepth is not (8 or 16)) throw new ArgumentOutOfRangeException(nameof(bitDepth));
+        if (width <= 0 || height <= 0 || (long)width * height * (bitDepth / 8) != samples.Length)
+            throw new ArgumentException("Expected exactly one sample per pixel.", nameof(samples));
+        int stride = checked(width * (bitDepth / 8));
+        byte[] raw = new byte[checked((stride + 1) * height)];
+        for (int y = 0; y < height; y++)
+            samples.Slice(y * stride, stride).CopyTo(raw.AsSpan(y * (stride + 1) + 1));
+        return EncodeScanlines(raw, width, height, (byte)bitDepth, 0);
+    }
+
+    private static byte[] EncodeScanlines(byte[] rows, int width, int height, byte depth, byte colorType)
+    {
         using MemoryStream png = new MemoryStream();
         png.Write(Signature, 0, Signature.Length);
 
         Span<byte> ihdr = stackalloc byte[13];
         BinaryPrimitives.WriteInt32BigEndian(ihdr[..4], width);
         BinaryPrimitives.WriteInt32BigEndian(ihdr.Slice(4, 4), height);
-        ihdr[8] = 8;  // bit depth
-        ihdr[9] = alpha is null ? (byte)2 : (byte)6;  // color type: truecolor RGB, or truecolor with alpha
+        ihdr[8] = depth;
+        ihdr[9] = colorType;
         ihdr[10] = 0; // deflate
         ihdr[11] = 0; // adaptive filtering
         ihdr[12] = 0; // no interlace
         WriteChunk(png, "IHDR", ihdr);
 
-        WriteChunk(png, "IDAT", Deflate(FilterScanlines(rgb, alpha, width, height)));
+        WriteChunk(png, "IDAT", Deflate(rows));
         WriteChunk(png, "IEND", ReadOnlySpan<byte>.Empty);
         return png.ToArray();
     }
