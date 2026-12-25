@@ -39,13 +39,28 @@ public sealed class Qwen4PassSizeTests(Xunit.Abstractions.ITestOutputHelper outp
     [InlineData("tiny_sparse")]
     public void Cuda_PassSizesOfWholeBlocks_RoundDifferently_WithinTheBound(string fixture)
     {
-        using IBackend cuda = new CudaBackend(0, CudaPtxDirectory.Resolve());
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        CheckCudaPassSizes(cuda, fixture, [48, 32]);
+    }
+
+    [Trait("Category", "GpuIntegration")]
+    [CudaTheory]
+    [InlineData("tiny_ple")]
+    [InlineData("tiny_sparse")]
+    public void Cuda_RoutedF32ExpertsKeepPassSizeParityWithW8A8(string fixture)
+    {
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve()) { EnableW8A8 = true };
+        CheckCudaPassSizes(cuda, fixture, [48]);
+    }
+
+    private void CheckCudaPassSizes(CudaBackend cuda, string fixture, ReadOnlySpan<int> passSizes)
+    {
         using Qwen4Model model = Load(cuda, fixture);
         int[] ids = Ids(model, 96);
         float[] whole = Run(model, ids, int.MaxValue);
         int vocab = model.Config.VocabSize;
         float[] wholeLogits = model.Project(whole, ids.Length);
-        foreach (int rows in new[] { 48, 32 })
+        foreach (int rows in passSizes)
         {
             float[] cut = Run(model, ids, rows);
             float largest = 0, worst = 0;
