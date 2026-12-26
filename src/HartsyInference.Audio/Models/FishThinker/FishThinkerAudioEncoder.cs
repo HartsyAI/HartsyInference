@@ -10,6 +10,12 @@ namespace HartsyInference.Audio.Models.FishThinker;
 /// <summary>One Realtime1-Mini Thinker audio stream. Encode successive complete one-second blocks serially.</summary>
 public sealed class FishThinkerAudioEncoder : IDisposable
 {
+    /// <summary>One second of 16 kHz mono PCM.</summary>
+    public const int StepSamples = 16000;
+
+    /// <summary>Borrow this many samples from the next block to finish the last analysis frame.</summary>
+    public const int Lookahead = 240;
+
     private const int Frames = 100;
     private const int Rows = 13;
     private const int History = 255;
