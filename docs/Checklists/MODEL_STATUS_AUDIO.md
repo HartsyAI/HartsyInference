@@ -79,8 +79,9 @@ cover reduced synthetic weights and recorded scores. Checkpoint comparison and m
 
 **Fish Realtime1-Mini Thinker** 🔧 `FishThinkerAudioEncoder` turns one 128 by 100 mel block into 13
 embeddings of width 2048. [Reduced CPU checks](PARITY_VERIFICATION.md#fish-realtime1-mini-thinker)
-cover streaming, bounded attention and cancellation. PCM calibration, the trained tower and the language
-model integration remain open.
+cover streaming, bounded attention, cancellation and the 16 kHz `EncodePcm` frontend. Advance by 16,000
+samples after each 16,240-sample continuing call. A final call emits 1 to 14 embeddings and resets the
+stream. The trained tower, live microphone and language model integration remain open.
 
 ## Wake word
 

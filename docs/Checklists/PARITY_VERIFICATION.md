@@ -220,7 +220,14 @@ allows each row to see the previous 255 rows and itself. A NumPy F64 reference a
 within 8.90e-8 absolute error (limit 1e-5). A 254-row lookback differed by up to 0.000499.
 `FishThinkerAudioEncoderParityTests` retains eight reference rows spanning startup, eviction inside the
 twentieth block and cache compaction on the next two blocks. It also checks reset and cancellation.
-The PCM frontend, trained checkpoint, GPU execution and speech-to-text generation remain unverified.
+On the same date, `EncodePcm` processed a synthetic 48,001-sample 16 kHz waveform with two pauses and
+three amplitude levels. The [frontend reference](https://docs.vllm.ai/projects/vllm-omni/en/latest/api/vllm_omni/model_executor/models/fish_realtime/audio_frontend/)
+(source blob `a6228118053cf1e495224a9fc54770cb6aa32e50`) uses a 240-sample overhang for intermediate
+blocks and pads final blocks to a multiple of 640 before dropping the last frame. An independent NumPy
+F64 calculation used periodic Hann windows, Slaney filters and local dynamic ranges. The 100, 100 and
+101 frame blocks matched all 38,528 mel values within 2.79e-6 (limit 1e-4) and all 320 reduced tower
+outputs within 5.01e-8 (limit 1e-5). Ten independent final lengths from 0 through 16,240 samples gave at
+most 6.72e-8 error. The trained checkpoint, live microphone, GPU and language generation remain unverified.
 
 ### Voice agent (end to end)
 

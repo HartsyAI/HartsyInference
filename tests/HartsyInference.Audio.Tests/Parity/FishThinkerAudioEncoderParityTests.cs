@@ -99,6 +99,90 @@ public sealed class FishThinkerAudioEncoderParityTests
         Assert.Throws<ObjectDisposedException>(() => encoder.Encode(new float[Block]));
     }
 
+    [Fact]
+    [Trait("Category", "SyntheticSmoke")]
+    public void PcmBlocksBorrowOverlapAndResetAtEnd()
+    {
+        // NumPy F64, three amplitude levels and two pauses. The final 16,001 samples
+        // exercise the extra convolution block after the 640-sample padding step.
+        using CpuBackend cpu = new();
+        using Fixture fixture = new(cpu);
+        FishThinkerAudioEncoder encoder = fixture.Encoder;
+        float[] samples = TestSignal();
+        using Tensor first = encoder.EncodePcm(samples.AsSpan(0, 16240), false);
+        Assert.Throws<ArgumentException>(() => encoder.EncodePcm(samples.AsSpan(16000, 16239), false));
+        Assert.Throws<ArgumentException>(() => encoder.EncodePcm(samples.AsSpan(16000, 16241), true));
+        Assert.Throws<OperationCanceledException>(() => encoder.EncodePcm([], true, new CancellationToken(true)));
+        using Tensor second = encoder.EncodePcm(samples.AsSpan(16000, 16240), false);
+        using Tensor last = encoder.EncodePcm(samples.AsSpan(32000), true);
+        Assert.Equal(new TensorShape(1, 13, 8), first.Shape);
+        Assert.Equal(first.Shape, second.Shape);
+        Assert.Equal(new TensorShape(1, 14, 8), last.Shape);
+        Check(first, 0, -0.160668169f);
+        Check(first, 12, -0.166031175f);
+        Check(second, 0, -0.165409842f);
+        Check(second, 12, -0.162894947f);
+        Check(last, 0, -0.162892398f);
+        Check(last, 13, -0.163727943f);
+        using Tensor repeat = encoder.EncodePcm(samples.AsSpan(0, 16240), false);
+        Assert.True(first.AsReadOnlySpan<float>().SequenceEqual(repeat.AsReadOnlySpan<float>()));
+
+        static void Check(Tensor result, int row, float expected)
+        {
+            Assert.InRange(MathF.Abs(result.AsReadOnlySpan<float>()[row * 8] - expected), 0f, 1e-5f);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 1, 1)]
+    [InlineData(1, 1, 1)]
+    [InlineData(240, 1, 1)]
+    [InlineData(640, 1, 1)]
+    [InlineData(641, 5, 1)]
+    [InlineData(8000, 49, 7)]
+    [InlineData(16000, 97, 13)]
+    [InlineData(16001, 101, 14)]
+    [InlineData(16239, 101, 14)]
+    [InlineData(16240, 101, 14)]
+    public void FinalPcmRoundsUpBeforeDroppingTheLastFrame(int length, int frames, int rows)
+    {
+        using CpuBackend cpu = new();
+        using Fixture fixture = new(cpu);
+        float[] tail = new float[length];
+        using Tensor mel = FishThinkerMel.Extract(tail, true);
+        Assert.Equal(new TensorShape(128, frames), mel.Shape);
+        foreach (float value in mel.AsReadOnlySpan<float>()) Assert.Equal(-1.5f, value);
+        using Tensor result = fixture.Encoder.EncodePcm(tail, true);
+        Assert.Equal(new TensorShape(1, rows, 8), result.Shape);
+    }
+
+    [Fact]
+    public void RealLookaheadAndLocalNormalizationMatchTheMelReference()
+    {
+        float[] samples = TestSignal();
+        using Tensor first = FishThinkerMel.Extract(samples.AsSpan(0, 16240), false);
+        using Tensor second = FishThinkerMel.Extract(samples.AsSpan(16000, 16240), false);
+        Assert.Equal(new TensorShape(128, 100), first.Shape);
+        Assert.InRange(MathF.Abs(first.AsReadOnlySpan<float>()[0] + 0.992986106f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(first.AsReadOnlySpan<float>()[599] - 0.444025155f), 0f, 1e-4f);
+        Assert.InRange(MathF.Abs(second.AsReadOnlySpan<float>()[0] + 0.095675773f), 0f, 1e-4f);
+        samples.AsSpan(16000, 240).Clear();
+        using Tensor changed = FishThinkerMel.Extract(samples.AsSpan(0, 16240), false);
+        Assert.NotEqual(changed.AsReadOnlySpan<float>()[599], first.AsReadOnlySpan<float>()[599]);
+    }
+
+    private static float[] TestSignal()
+    {
+        float[] samples = new float[48001];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            if (i < 2000 || i is > 22000 and < 24500) continue;
+            int shift = i < 16000 ? 3 : i < 32000 ? 6 : 4;
+            samples[i] = (((i * 73L + i * 13L * i) % 65521 - 32760) >> shift) / 32768f;
+        }
+        return samples;
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly Dictionary<string, Tensor> _weights = [];
