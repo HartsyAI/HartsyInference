@@ -8,6 +8,7 @@
 // pay a per-step kernel. All kernels grid-stride and carry no sm_89 dependencies (Ampere targets).
 
 #include <cuda_fp16.h>
+#include "row_int8.cuh"
 
 #define ROW_THREADS 256u
 
@@ -21,7 +22,7 @@ extern "C" __global__ void w8a8_quant_rowwise_f16(
     const float* __restrict__ invScale)  // per-input-channel SmoothQuant 1/s_j, or nullptr (same "0 = none" convention as w8a8_dequant_bias's bias arg)
 {
     __shared__ float sm[ROW_THREADS];
-    __shared__ float sInv;
+    __shared__ RowInt8Scale rowFactors;
     unsigned int row = blockIdx.x;
     unsigned int tid = threadIdx.x;
     const __half* xr = x + (unsigned long long)row * cols;
@@ -44,21 +45,16 @@ extern "C" __global__ void w8a8_quant_rowwise_f16(
     }
     if (tid == 0)
     {
-        float amax = sm[0];
-        rowScale[row] = amax > 0.0f ? amax / 127.0f : 1.0f;
-        sInv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        rowFactors = row_int8_scale(sm[0]);
+        rowScale[row] = rowFactors.scale;
     }
     __syncthreads();
-    float inv = sInv;
+    const RowInt8Scale factors = rowFactors;
     for (unsigned int i = tid; i < cols; i += ROW_THREADS)
     {
         float v = __half2float(xr[i]);
         if (invScale) v *= invScale[i];
-        v *= inv;
-        int iv = __float2int_rn(v);
-        if (iv > 127) iv = 127;
-        if (iv < -127) iv = -127;
-        qr[i] = (signed char)iv;
+        qr[i] = row_int8_code(v, factors);
     }
 }
 
@@ -69,7 +65,7 @@ extern "C" __global__ void w8a8_quant_rowwise_f32(
     const float* __restrict__ invScale)  // see w8a8_quant_rowwise_f16
 {
     __shared__ float sm[ROW_THREADS];
-    __shared__ float sInv;
+    __shared__ RowInt8Scale rowFactors;
     unsigned int row = blockIdx.x;
     unsigned int tid = threadIdx.x;
     const float* xr = x + (unsigned long long)row * cols;
@@ -92,21 +88,16 @@ extern "C" __global__ void w8a8_quant_rowwise_f32(
     }
     if (tid == 0)
     {
-        float amax = sm[0];
-        rowScale[row] = amax > 0.0f ? amax / 127.0f : 1.0f;
-        sInv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        rowFactors = row_int8_scale(sm[0]);
+        rowScale[row] = rowFactors.scale;
     }
     __syncthreads();
-    float inv = sInv;
+    const RowInt8Scale factors = rowFactors;
     for (unsigned int i = tid; i < cols; i += ROW_THREADS)
     {
         float v = xr[i];
         if (invScale) v *= invScale[i];
-        v *= inv;
-        int iv = __float2int_rn(v);
-        if (iv > 127) iv = 127;
-        if (iv < -127) iv = -127;
-        qr[i] = (signed char)iv;
+        qr[i] = row_int8_code(v, factors);
     }
 }
 
