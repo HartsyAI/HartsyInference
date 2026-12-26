@@ -29,6 +29,8 @@ public static class Qwen4VisionInput
             throw new ArgumentException($"Image {h}x{w} is not a whole number of {block}-pixel merged blocks.", nameof(pixelValues));
         MRopeImageGrid grid = new(1, h / block, w / block);
 
+        // The merged rows seed the same recurrent state as the text embeddings.
+        using F32ProjectionScope projections = F32ProjectionScope.PreserveDenseF32(backend);
         using Tensor merged = encoder.Encode(backend, pixelValues);
         backend.Sync();
         int hidden = (int)merged.Shape[merged.Shape.Rank - 1];

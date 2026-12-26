@@ -196,6 +196,20 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
                 Assert.Null(scopedCapture);
                 Assert.True(SameBytes(reference, scoped));
             }
+            using (F32ProjectionScope.PreserveDenseF32(backend))
+            {
+                (float[] scoped, DType? scopedCapture) = RunWithCapture(backend, input, dense, bias, m);
+                if (dense.DType == DType.F32)
+                {
+                    Assert.Null(scopedCapture);
+                    Assert.True(SameBytes(reference, scoped));
+                }
+                else
+                {
+                    Assert.Equal(dense.DType, scopedCapture);
+                    Assert.True(SameBytes(quantized, scoped));
+                }
+            }
             (float[] resumed, DType? resumedCapture) = RunWithCapture(backend, input, dense, bias, m);
             Assert.Equal(dense.DType, resumedCapture);
             Assert.True(SameBytes(quantized, resumed));

@@ -8,6 +8,7 @@ public readonly ref struct F32ProjectionScope
 {
     [ThreadStatic] private static IBackend? t_backend;
     [ThreadStatic] private static IBackend? t_floatingInputBackend;
+    [ThreadStatic] private static IBackend? t_denseF32Backend;
 
     private readonly IBackend? _previous;
     private readonly Policy _policy;
@@ -32,10 +33,22 @@ public readonly ref struct F32ProjectionScope
             _previous = t_floatingInputBackend;
             t_floatingInputBackend = backend;
         }
+        else if (policy == Policy.DenseF32)
+        {
+            _previous = t_denseF32Backend;
+            t_denseF32Backend = backend;
+        }
     }
 
     /// <summary>Skips dynamic INT8 on linear projections with F32 inputs and outputs, retaining the current floating GEMM policy.</summary>
     public static F32ProjectionScope PreserveFloatingInputs(IBackend backend) => new(backend, Policy.FloatingInputs);
+
+    /// <summary>Keep all-F32 projections on floating GEMM across prefill and decode batch sizes. Lower-precision weights
+    /// retain their normal routes and the backend can still use TF32.</summary>
+    public static F32ProjectionScope PreserveDenseF32(IBackend backend) => new(backend, Policy.DenseF32);
+
+    internal static bool PreservesDenseF32(IBackend backend, DType input, DType weight, DType output) =>
+        ReferenceEquals(t_denseF32Backend, backend) && input == DType.F32 && weight == DType.F32 && output == DType.F32;
 
     /// <summary>Checks the original operands before any internal casts or unpacking.</summary>
     internal static bool RequiresF32(IBackend backend, DType input, DType weight) =>
@@ -50,7 +63,8 @@ public readonly ref struct F32ProjectionScope
     {
         if (_policy == Policy.FullPrecision) t_backend = _previous;
         else if (_policy == Policy.FloatingInputs) t_floatingInputBackend = _previous;
+        else if (_policy == Policy.DenseF32) t_denseF32Backend = _previous;
     }
 
-    private enum Policy : byte { Disabled, FullPrecision, FloatingInputs }
+    private enum Policy : byte { Disabled, FullPrecision, FloatingInputs, DenseF32 }
 }

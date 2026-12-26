@@ -2525,6 +2525,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         bool w8a8Candidate = !rowRange && EnableW8A8 && !skipDynamicW8A8 && !weight.ForceF32Gemm
             && !F32ProjectionScope.RequiresF32(this, input.DType, weight.DType)
             && !F32ProjectionScope.PreservesFloatingInputs(this, input.DType, output.DType)
+            && !F32ProjectionScope.PreservesDenseF32(this, input.DType, weight.DType, output.DType)
             && !(HighPrecisionGemm && ResolveGemmDtype(input.DType, weight.DType) == DType.F32)
             && _kernels!.HasW8A8Kernels && Int8Gemm.IsSupported && m >= 32
             && weight.Shape.Rank == 2 && k % 4 == 0 && n % 4 == 0

@@ -48,6 +48,36 @@ public sealed class F32ProjectionScopeTests
     }
 
     [Fact]
+    public void DenseF32KeepsMixedWeightsEligibleAndRestoresAfterAnException()
+    {
+        using CpuBackend first = new();
+        using CpuBackend second = new();
+        using (F32ProjectionScope.PreserveDenseF32(first))
+        {
+            Assert.True(Dense(first));
+            Assert.False(Dense(second));
+            Assert.False(Selected(first));
+            Assert.False(Preserved(first));
+            Assert.False(F32ProjectionScope.PreservesDenseF32(first, DType.F32, DType.BF16, DType.F32));
+            Assert.False(F32ProjectionScope.PreservesDenseF32(first, DType.F16, DType.F32, DType.F32));
+            Assert.False(F32ProjectionScope.PreservesDenseF32(first, DType.F32, DType.F32, DType.F16));
+            Assert.Throws<InvalidOperationException>(FailNested);
+            Assert.True(Dense(first));
+            Assert.False(Dense(second));
+        }
+        Assert.False(Dense(first));
+
+        static bool Dense(IBackend backend) => F32ProjectionScope.PreservesDenseF32(backend, DType.F32, DType.F32, DType.F32);
+
+        void FailNested()
+        {
+            using F32ProjectionScope nested = F32ProjectionScope.PreserveDenseF32(second);
+            Assert.True(Dense(second));
+            throw new InvalidOperationException();
+        }
+    }
+
+    [Fact]
     public void FloatingInputsOnlyProtectF32ActivationsOnTheIssuingThread()
     {
         using CpuBackend backend = new();
