@@ -9,6 +9,7 @@ namespace HartsyInference.Audio.Tests.Parity;
 public sealed class FishAtdAudioEncoderParityTests
 {
     [Fact]
+    [Trait("Category", "SyntheticSmoke")]
     public void LastFourRowsMatchTheCausalRotaryReference()
     {
         // NumPy F64 oracle. Three 100-frame blocks use separate zero-padded stride-two convolutions,
