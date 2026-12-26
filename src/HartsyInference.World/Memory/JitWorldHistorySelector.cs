@@ -8,7 +8,7 @@ public static class JitWorldHistorySelector
 {
     public const int FramesPerBlock = 17;
     private const int PoseSize = 16;
-    private static ReadOnlySpan<int> Offsets => [0, 2, 6, 10, 14];
+    private static readonly int[] Offsets = [0, 2, 6, 10, 14];
 
     /// <summary>Returns zero-based block indices in chronological order. Supply contiguous row-major OpenCV 4×4
     /// camera-to-world matrices from frame zero through the target, in double precision. A partial final block
@@ -121,10 +121,15 @@ public static class JitWorldHistorySelector
                     for (int col = 0; col < 3; col++)
                         trace += q[row * 4 + col] * h[row * 4 + col];
                 double angle = Math.Acos(Math.Clamp((trace - 1) * 0.5, -1, 1));
-                nearest = Math.Min(nearest, Distance(q, h) / scale + angle / Math.PI);
+                double normalized = Distance(q, h) / scale;
+                if (!double.IsFinite(normalized))
+                    throw new ArgumentException("Camera distances exceed the supported dynamic range.");
+                nearest = Math.Min(nearest, normalized + angle / Math.PI);
             }
             if (double.IsPositiveInfinity(nearest)) return nearest;
             total += nearest;
+            if (!double.IsFinite(total))
+                throw new ArgumentException("Camera distances exceed the supported dynamic range.");
         }
         return total / Offsets.Length;
     }
