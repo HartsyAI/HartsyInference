@@ -394,7 +394,7 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>The Gated DeltaNet output projection: a Q8_0 one (numerics.qwen4SsmOutQ8) reads its F32 input as it is
-    /// (<see cref="IBackend.LinearF32Input"/>), as the F16 projection it replaces does.</summary>
+    /// (<see cref="IBackend.LinearF32Input(Tensor, Tensor, Tensor)"/>), as the F16 projection it replaces does.</summary>
     private Tensor OutProjection(IBackend be, Tensor x, int rows, int outDim, string key)
     {
         Tensor w = _m[key];

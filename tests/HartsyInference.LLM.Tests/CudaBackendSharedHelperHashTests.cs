@@ -164,6 +164,37 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         Assert.True(coldMatches && warmMatches, "A flagged output differs from the dense FP32 reference.");
     }
 
+    [CudaDeviceFact]
+    public void FloatingInputProjection_WithBiasMatchesOrdinaryGemmAndPreservesW8A8()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        const int m = 64, k = 128;
+        using Tensor input = RandomF32(new TensorShape(m, k), 17);
+        using Tensor weight = RandomF32(new TensorShape(Rows, k), 18, 0.05f);
+        using Tensor bf16 = weight.CastTo(DType.BF16);
+        using Tensor bias = RandomF32(new TensorShape(Rows), 19, 0.1f);
+
+        foreach (Tensor dense in new[] { weight, bf16 })
+        {
+            backend.EnableW8A8 = false;
+            (float[] reference, DType? baseline) = RunWithCapture(backend, input, dense, bias, m);
+            backend.EnableW8A8 = true;
+            (float[] cold, DType? coldCapture) = RunWithCapture(backend, input, dense, bias, m, preserveF32Input: true);
+            (float[] quantized, DType? admitted) = RunWithCapture(backend, input, dense, bias, m);
+            (float[] warm, DType? warmCapture) = RunWithCapture(backend, input, dense, bias, m, preserveF32Input: true);
+
+            Assert.Null(baseline);
+            Assert.Null(coldCapture);
+            Assert.Equal(dense.DType, admitted);
+            Assert.Null(warmCapture);
+            Assert.True(SameBytes(reference, cold) && SameBytes(reference, warm));
+            Assert.False(SameBytes(reference, quantized));
+            Assert.True(backend.EnableW8A8);
+            output.WriteLine($"{dense.DType.Name} biased Linear admitted W8A8. Protected cold and cached results matched floating bytes.");
+        }
+    }
+
     /// <summary>A declined Ernie-size plain INT8 descriptor falls through before quantizing dense operands.</summary>
     [CudaDeviceFact]
     public void W8A8_UnsupportedDescriptorUsesDefaultDenseProjection()
@@ -544,7 +575,7 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         => MemoryMarshal.AsBytes(left.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(right.AsSpan()));
 
     private static (float[] Values, DType? CapturedWeight) RunWithCapture(
-        CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m)
+        CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m, bool preserveF32Input = false)
     {
         DType? captured = null;
         CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, operand) =>
@@ -554,7 +585,7 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         };
         try
         {
-            float[] values = RunLinear(backend, input, weight, bias, m);
+            float[] values = RunLinear(backend, input, weight, bias, m, preserveF32Input);
             Assert.All(values, value => Assert.True(float.IsFinite(value)));
             return (values, captured);
         }
@@ -564,10 +595,14 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         }
     }
 
-    private static float[] RunLinear(CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m)
+    private static float[] RunLinear(CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m,
+        bool preserveF32Input = false)
     {
         using Tensor result = new(new TensorShape(m, weight.Shape[0]), DType.F32);
-        backend.Linear(result, input, weight, bias);
+        if (preserveF32Input)
+            backend.LinearF32Input(result, input, weight, bias);
+        else
+            backend.Linear(result, input, weight, bias);
         return result.AsReadOnlySpan<float>().ToArray();
     }
 

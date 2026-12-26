@@ -2107,7 +2107,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         if (input.DType == DType.F32 && weight.DType == DType.F32)
         {
-            LinearImpl(output, input, weight, null, cacheWeightCast: true, skipDynamicW8A8: true);
+            LinearF32Input(output, input, weight, null);
             return;
         }
         bool dp4a = EnableDp4aGemv;
@@ -2120,6 +2120,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             EnableDp4aGemv = dp4a;
         }
+    }
+
+    /// <inheritdoc />
+    public void LinearF32Input(Tensor output, Tensor input, Tensor weight, Tensor? bias)
+    {
+        if (input.DType == DType.F32 && (weight.DType == DType.F32 || weight.DType == DType.BF16 || weight.DType == DType.F16))
+            LinearImpl(output, input, weight, bias, cacheWeightCast: true, skipDynamicW8A8: true);
+        else
+            Linear(output, input, weight, bias);
     }
 
     /// <summary>Linear layer via cuBLAS GemmEx with transpose: output = input × weight^T + bias.</summary>

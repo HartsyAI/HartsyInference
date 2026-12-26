@@ -86,6 +86,10 @@ public partial interface IBackend : IDisposable
     /// their ordinary floating-point compute policy. Every other backend runs <see cref="Linear"/>.</summary>
     void LinearF32Input(Tensor output, Tensor input, Tensor weight) => Linear(output, input, weight, null);
 
+    /// <summary>For dense floating weights, keeps the F32 activation out of dynamic INT8 while preserving the normal
+    /// floating GEMM policy and optional bias. Other operand formats follow <see cref="Linear"/>.</summary>
+    void LinearF32Input(Tensor output, Tensor input, Tensor weight, Tensor? bias) => Linear(output, input, weight, bias);
+
     /// <summary>GEMM against a contiguous ROW RANGE of <paramref name="weight"/> — rows <c>[weightRowOffset,
     /// weightRowOffset + weightRowCount)</c> of a <c>[outDim, inDim]</c> weight, with <paramref name="bias"/> sliced
     /// to match. Exists so a fused projection can be evaluated in parts WITHOUT materializing a sub-tensor: GPU
