@@ -28,7 +28,7 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
     /// <summary>Longest caption in tokens, and the context the prompt, its images and the caption share.</summary>
     public const int MaxCaptionTokens = 3584, ContextTokens = 8192;
 
-    private const int CacheVersion = 1, ReferenceMultiple = 32, MaxReferences = 10, MaxAspectRatio = 200;
+    private const int CacheVersion = 1, MaxReferences = 10;
     private const float TextToImagePresencePenalty = 1.5f;
     private const string ModelType = "qwen3_5", HeadKey = "lm_head.weight", LogTag = "[Flux3 upsampler]";
 
@@ -202,26 +202,8 @@ public sealed class Flux3PromptUpsampler : IPromptUpsampler
         ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(height, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(references, 1);
-        if (Math.Max(width, height) / (double)Math.Min(width, height) > MaxAspectRatio)
-            throw new ArgumentException($"A {width}x{height} reference is beyond the upsampler's {MaxAspectRatio}:1 limit.", nameof(width));
         int cap = references switch { 1 => 1024 * 1024, 2 => 724 * 724, _ => 512 * 512 };
-        int w = Round(width), h = Round(height);
-        if ((long)w * h > cap)
-        {
-            double beta = Math.Sqrt((double)width * height / cap);
-            (w, h) = (Floor(width / beta), Floor(height / beta));
-        }
-        if ((long)w * h > cap)
-        {
-            if (w == ReferenceMultiple)
-                h = Floor(cap / (double)w);
-            else
-                w = Floor(cap / (double)h);
-        }
-        return (w, h);
-
-        static int Round(int side) => Math.Max(ReferenceMultiple, (int)Math.Round(side / (double)ReferenceMultiple, MidpointRounding.ToEven) * ReferenceMultiple);
-        static int Floor(double side) => Math.Max(ReferenceMultiple, (int)Math.Floor(side / ReferenceMultiple) * ReferenceMultiple);
+        return Qwen35VisionTower.FitReference(width, height, cap);
     }
 
     private void EncodeReferences(IBackend backend, IReadOnlyList<ImageData> references, List<Tensor> tokens, List<MRopeImageGrid> grids)

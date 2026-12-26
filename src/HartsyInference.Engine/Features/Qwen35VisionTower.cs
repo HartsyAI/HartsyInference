@@ -141,6 +141,31 @@ public sealed class Qwen35VisionTower : IDisposable
         return new Qwen35VisionTower(encoder, config, owner);
     }
 
+    /// <summary>Fit a reference to the merged patch grid under an area cap before the PIL resize.</summary>
+    internal static (int Width, int Height) FitReference(int width, int height, int cap)
+    {
+        const int ReferenceMultiple = 32, MaxAspectRatio = 200;
+        if (Math.Max(width, height) / (double)Math.Min(width, height) > MaxAspectRatio)
+            throw new ArgumentException($"A {width}x{height} reference is beyond the vision encoder's {MaxAspectRatio}:1 limit.", nameof(width));
+        int w = Round(width), h = Round(height);
+        if ((long)w * h > cap)
+        {
+            double beta = Math.Sqrt((double)width * height / cap);
+            (w, h) = (Floor(width / beta), Floor(height / beta));
+        }
+        if ((long)w * h > cap)
+        {
+            if (w == ReferenceMultiple)
+                h = Floor(cap / (double)w);
+            else
+                w = Floor(cap / (double)h);
+        }
+        return (w, h);
+
+        static int Round(int side) => Math.Max(ReferenceMultiple, (int)Math.Round(side / (double)ReferenceMultiple, MidpointRounding.ToEven) * ReferenceMultiple);
+        static int Floor(double side) => Math.Max(ReferenceMultiple, (int)Math.Floor(side / ReferenceMultiple) * ReferenceMultiple);
+    }
+
     /// <summary>The merged tokens and merged grid of one image given as F32 RGB <c>[3, H, W]</c> in <c>[0, 1]</c>: the processor resizes
     /// and normalizes, then the tower runs. The grid is read from the processed size. The caller preloads and frees the weights.</summary>
     public (Tensor Tokens, MRopeImageGrid Grid) EncodeImage(IBackend backend, Tensor rgb)
