@@ -85,8 +85,10 @@ stream. `FishThinkerSession` combines these blocks with caller-supplied text tok
 Qwen3.5 vocabulary logits. Engine's `FishThinkerReplyService.Generate` takes contiguous 16 kHz mono
 chunks, supplies the overlap and samples after the last chunk. It streams visible answer text and
 returns proposed calls for host approval at a clean stop. The caller supplies text history and keeps
-the session exclusive. Every started turn resets the session on exit. Trained weights, the released
-tokenizer, real microphones and speech synthesis remain open.
+the session exclusive. Every started turn resets the session on exit. For output, `GenerateSpoken`
+takes a caller-selected synthesizer lease and delivers mono sentences at its sample rate. Cancel
+the turn and clear queued playback on interruption. Trained Thinker weights, its released tokenizer
+and real microphones remain open.
 
 ## Wake word
 

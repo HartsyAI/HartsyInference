@@ -1,5 +1,7 @@
 using System.Buffers;
 using HartsyInference.Audio.Models.FishThinker;
+using HartsyInference.Audio.Streaming;
+using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -37,6 +39,31 @@ public sealed class FishThinkerReplyService
     /// The synchronous callback receives only assistant text. The host owns tool permissions and execution.</summary>
     public FishThinkerReply Generate(IEnumerable<ReadOnlyMemory<float>> pcm, FishThinkerReplyOptions options,
         Action<string>? onText = null, CancellationToken cancellationToken = default)
+        => Run(pcm, options, onText, null, cancellationToken);
+
+    /// <summary>Speak answer sentences through a selected synthesizer, in order, on the calling thread.</summary>
+    /// <remarks>Open the lease before taking the device gates. As for direct synthesis, the caller owns the lease
+    /// and serializes device use. The host must discard audio already queued for playback on interruption.
+    /// The last pending sentence is delivered only after a clean stop.</remarks>
+    public FishThinkerReply GenerateSpoken(IEnumerable<ReadOnlyMemory<float>> pcm, FishThinkerReplyOptions options,
+        ISynthesizerLease synthesizer, SpeechRequest speech, Action<AudioChunk> onAudio, Action<string>? onText = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(synthesizer);
+        ArgumentNullException.ThrowIfNull(speech);
+        ArgumentNullException.ThrowIfNull(onAudio);
+        FishReplySpeech output = new(synthesizer, speech, onAudio, cancellationToken);
+        return Run(pcm, options, Stream, output, cancellationToken);
+
+        void Stream(string text)
+        {
+            onText?.Invoke(text);
+            output.Push(text);
+        }
+    }
+
+    private FishThinkerReply Run(IEnumerable<ReadOnlyMemory<float>> pcm, FishThinkerReplyOptions options,
+        Action<string>? onText, FishReplySpeech? output, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pcm);
         ArgumentNullException.ThrowIfNull(options);
@@ -60,7 +87,9 @@ public sealed class FishThinkerReplyService
             {
                 _session.PrefillText(prefix, cancellationToken);
                 AppendAudio(pcm, cancellationToken);
-                return Decode(suffix, options.MaxTokens, sampler, decoder, cancellationToken);
+                FishThinkerReply reply = Decode(suffix, options.MaxTokens, sampler, decoder, cancellationToken);
+                output?.Finish(reply);
+                return reply;
             }
             finally
             {

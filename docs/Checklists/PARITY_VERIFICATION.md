@@ -246,6 +246,13 @@ proposal. Unknown, malformed, unfinished, cancelled and token-limited calls prod
 The proposals were never executed. These checks do not establish trained speech quality, real Thinker
 tokenizer compatibility or microphone latency.
 
+The same day, a scripted reply through the reply decoder and sentence synthesizer used the local
+Piper en_US-joe-medium and Kokoro af_heart weights on CPU. The input included private reasoning,
+"The blue folder is ready." and two identical tool calls. Direct synthesis received only that
+sentence. At speed 1 and seed 42, each voice matched its direct F32 samples in 20 alternating warm
+pairs (40,960 samples at 22,050 Hz and 49,805 at 24,000 Hz respectively). Each replay yielded one
+proposal and no execution. This verifies real speech synthesis from replayed text.
+
 ### Voice agent (end to end)
 
 The phone-call gateway + voice host end-to-end verification that used to live in this section moved with

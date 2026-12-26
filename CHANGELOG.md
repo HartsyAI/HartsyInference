@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.518
 
-- Fish Realtime1-Mini Thinker can stream reply text from microphone audio and return separate tool proposals.
+- Fish Realtime1-Mini Thinker can stream text and speech from microphone audio and return separate tool proposals.
 
 ## alpha.517
 

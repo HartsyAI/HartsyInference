@@ -206,18 +206,18 @@ public sealed class FishThinkerReplyTests
         foreach (char c in text) Assert.False(decoder.Push(c));
     }
 
-    internal sealed class Tokens : ILlmTokenizer
+    internal sealed class Tokens(int endOfTurn = 248046) : ILlmTokenizer
     {
         public int? BosId => null;
-        public int? EosId => 248046;
-        public IReadOnlyList<int> StopIds => [248044, 248046];
+        public int? EosId => endOfTurn;
+        public IReadOnlyList<int> StopIds => [248044, endOfTurn];
         public string? BosToken => null;
         public string? EosToken => "<|im_end|>";
 
         public int? SpecialId(string token) => token switch
         {
             "<|endoftext|>" => 248044,
-            "<|im_end|>" => 248046,
+            "<|im_end|>" => endOfTurn,
             "<tool_call>" => 248058,
             "</tool_call>" => 248059,
             "<think>" => 248068,
