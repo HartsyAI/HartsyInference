@@ -229,6 +229,14 @@ F64 calculation used periodic Hann windows, Slaney filters and local dynamic ran
 outputs within 5.01e-8 (limit 1e-5). Ten independent final lengths from 0 through 16,240 samples gave at
 most 6.72e-8 error. The trained checkpoint, live microphone, GPU and language generation remain unverified.
 
+On 2026-12-26 UTC, `FishThinkerSessionTests` passed the same waveform through the reduced audio tower,
+a width-eight full-attention Qwen3.5 layer and a sparse untied output head. The 46-row prompt contains
+two text tokens, one opening marker, 40 audio positions across three calls, one closing marker and two
+more text tokens. Token 109 was then supplied to the decoder. All 16 selected logits across those two
+steps matched a NumPy F64 full-sequence calculation within 1.05e-7 (limit 1e-5). They also matched
+one-shot CPU F32 prefill exactly. This is a synthetic state and alignment check. The trained MoE,
+Gated DeltaNet layers, token sampling and tool execution were outside this test.
+
 ### Voice agent (end to end)
 
 The phone-call gateway + voice host end-to-end verification that used to live in this section moved with
