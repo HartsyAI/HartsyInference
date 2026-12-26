@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -20,10 +21,179 @@ namespace HartsyInference.LLM.Tests;
 /// A changed <c>HASH</c> line means the change moved the numerics of the route that line names; find that route and decide whether
 /// the move was intended. On a card without the W8A8 kernels or the cuBLASLt int8 GEMM (pre-Turing), the W8A8 case fails with "did not run"
 /// rather than skipping, deliberately: a pin test must not pass without running its route.</remarks>
+// The operand capture hook is shared by every CUDA backend in this test process.
+[Collection(GlobalKnobStore.Name)]
 [Trait("Category", "GpuIntegration")]
 public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
 {
     private const int Rows = 64;
+
+    /// <summary>A marked NVFP4 layer keeps its dense GEMM when only host dequantization can serve its scale layout.</summary>
+    [CudaDeviceFact]
+    public void FullPrecisionMatMul_Nvfp4HostDequantBypassesDynamicW8A8()
+    {
+        const int m = 64, k = 128, blocks = k / Nvfp4ResidentCodec.GroupSize;
+        using Tensor packed = new(new TensorShape(Rows, k), DType.F4E2M1);
+        // Host lookups fit in 127 rows, but the device unpack requires a full 128-row scale tile.
+        using Tensor scale = new(new TensorShape(127, blocks), DType.F8E4M3);
+        Assert.True(Nvfp4ResidentCodec.SwizzledScaleIndex(Rows - 1, blocks - 1, blocks) < scale.ElementCount);
+        using Tensor global = new(new TensorShape(1), DType.F32);
+        global.AsSpan<float>()[0] = 0.5f;
+        Random random = new(44);
+        random.NextBytes(packed.AsSpan<byte>());
+        Span<byte> scaleBytes = scale.AsSpan<byte>();
+        for (int i = 0; i < scaleBytes.Length; i++)
+            scaleBytes[i] = (byte)random.Next(0x28, 0x40);
+        QuantWeightInfo unmarked = new() { Format = "nvfp4", BlockScale = scale, GlobalScale = global };
+        packed.QuantInfo = unmarked with { FullPrecisionMatMul = true };
+        using Tensor dense = Nvfp4ResidentCodec.DequantToBf16(packed, scale, global);
+        using Tensor input = RandomF32(new TensorShape(m, k), 42);
+        using Tensor bias = RandomF32(new TensorShape(Rows), 43);
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+
+        (float[] Values, DType? Capture, long HostCalls) Project(Tensor weight)
+        {
+            long before = backend.HostDequantCount;
+            (float[] values, DType? capture) = RunWithCapture(backend, input, weight, bias, m);
+            return (values, capture, backend.HostDequantCount - before);
+        }
+
+        backend.EnableW8A8 = false;
+        (float[] reference, DType? referenceCapture, long referenceHost) = Project(dense);
+        (float[] packedOff, DType? offCapture, long offHost) = Project(packed);
+        backend.EnableW8A8 = true;
+        (float[] packedOn, DType? onCapture, long onHost) = Project(packed);
+        packed.QuantInfo = unmarked;
+        (float[] ordinary, DType? ordinaryCapture, long ordinaryHost) = Project(packed);
+
+        bool packedMatches = SameBytes(packedOff, packedOn);
+        output.WriteLine($"NVFP4 host calls (marked off/on, unmarked on): {offHost}/{onHost}/{ordinaryHost}; " +
+            $"dynamic dtypes (marked/unmarked): {onCapture?.Name ?? "none"}/{ordinaryCapture?.Name ?? "none"}; " +
+            $"marked output matches: {packedMatches}.");
+        Assert.Equal(0L, referenceHost);
+        Assert.Equal(1L, offHost);
+        Assert.Equal(1L, onHost);
+        Assert.Equal(1L, ordinaryHost);
+        Assert.Null(referenceCapture);
+        Assert.Null(offCapture);
+        Assert.True(SameBytes(reference, packedOff), "The packed reference differs from its dense BF16 equivalent.");
+        Assert.True(ordinaryCapture == DType.BF16, "The unmarked host fallback did not enter dynamic W8A8.");
+        Assert.False(SameBytes(packedOff, ordinary), "The unmarked W8A8 control reproduced the dense reference bytes.");
+        Assert.Null(onCapture);
+        Assert.True(packedMatches, "The marked NVFP4 result differs from its W8A8-off reference.");
+    }
+
+    /// <summary>A rotated checkpoint weight's dense GEMM requirement survives the host dequantization fallback.</summary>
+    [CudaDeviceFact]
+    public void FullPrecisionMatMul_HostDequantBypassesDynamicW8A8()
+    {
+        const int m = 64, n = 128, k = 256, group = 256;
+        using Tensor packed = Int8Weight(n, k, 31, out Tensor scale);
+        using Tensor rowScale = scale;
+        packed.QuantInfo = packed.QuantInfo! with { ConvRotGroupSize = group, FullPrecisionMatMul = true };
+        using Tensor dense = Int8ConvRotCodec.DequantToBf16(packed, rowScale, group);
+        using Tensor input = RandomF32(new TensorShape(m, k), 32);
+        using Tensor bias = RandomF32(new TensorShape(n), 33);
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        backend.PreloadWeights([packed]);
+
+        (float[] Values, DType? CapturedWeight) Project(Tensor weight)
+            => RunWithCapture(backend, input, weight, bias, m);
+
+        backend.EnableW8A8 = false;
+        (float[] denseReference, DType? referenceCapture) = Project(dense);
+        long before = backend.HostDequantCount;
+        (float[] packedReference, DType? packedReferenceCapture) = Project(packed);
+        long afterReference = backend.HostDequantCount;
+        backend.EnableW8A8 = true;
+        (float[] packedEnabled, DType? packedCapture) = Project(packed);
+        long afterPacked = backend.HostDequantCount;
+        (float[] denseEnabled, DType? denseCapture) = Project(dense);
+
+        bool packedMatches = SameBytes(packedReference, packedEnabled);
+        output.WriteLine($"Host unpack calls (off/on): {afterReference - before}/{afterPacked - afterReference}; " +
+            $"dynamic weight dtype (marked/unmarked): {packedCapture?.Name ?? "none"}/{denseCapture?.Name ?? "none"}; " +
+            $"packed bytes match: {packedMatches}.");
+        Assert.Equal(1L, afterReference - before);
+        Assert.Equal(1L, afterPacked - afterReference);
+        Assert.Equal(afterPacked, backend.HostDequantCount);
+        Assert.Null(referenceCapture);
+        Assert.Null(packedReferenceCapture);
+        Assert.True(SameBytes(denseReference, packedReference), "The packed reference differs from its dense BF16 equivalent.");
+        Assert.True(denseCapture == DType.BF16, "The unmarked dense BF16 control did not enter dynamic W8A8.");
+        Assert.False(SameBytes(denseReference, denseEnabled), "The lossy BF16 control reproduced the dense reference bytes.");
+        Assert.Null(packedCapture);
+        Assert.True(packedMatches, "The marked packed result differs from its W8A8-off reference.");
+    }
+
+    /// <summary>A weight's FP32 requirement holds before and after the same weight is cached as INT8.</summary>
+    [CudaDeviceFact]
+    public void ForceF32Gemm_BypassesW8A8BeforeAndAfterCachePopulation()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        const int m = 64, k = 128;
+        using Tensor input = RandomF32(new TensorShape(m, k), 17);
+        using Tensor weight = RandomF32(new TensorShape(Rows, k), 18, 0.05f);
+
+        (float[] Values, bool UsedInt8) Project(bool forceF32)
+        {
+            weight.ForceF32Gemm = forceF32;
+            (float[] values, DType? captured) = RunWithCapture(backend, input, weight, null, m);
+            return (values, captured is not null);
+        }
+
+        backend.EnableW8A8 = false;
+        (float[] reference, bool referenceInt8) = Project(forceF32: true);
+        backend.EnableW8A8 = true;
+        (float[] cold, bool coldInt8) = Project(forceF32: true);
+        (float[] quantized, bool unflaggedInt8) = Project(forceF32: false);
+        (float[] warm, bool warmInt8) = Project(forceF32: true);
+        (float[] repeated, bool repeatedInt8) = Project(forceF32: false);
+
+        bool coldMatches = SameBytes(reference, cold), warmMatches = SameBytes(reference, warm);
+        output.WriteLine($"INT8 observed in reference/cold flagged/unflagged/warm flagged/repeated unflagged: " +
+            $"{referenceInt8}/{coldInt8}/{unflaggedInt8}/{warmInt8}/{repeatedInt8}; dense matches: {coldMatches}/{warmMatches}.");
+        Assert.False(referenceInt8, "The dense reference entered dynamic W8A8.");
+        Assert.True(unflaggedInt8 && repeatedInt8, "The unflagged controls did not populate and use the W8A8 route.");
+        Assert.False(SameBytes(reference, quantized), "The lossy control reproduced the FP32 reference bytes.");
+        Assert.True(SameBytes(quantized, repeated), "The cached dynamic route did not repeat byte for byte.");
+        Assert.False(coldInt8 || warmInt8, "The flagged weight entered dynamic W8A8.");
+        Assert.True(coldMatches && warmMatches, "A flagged output differs from the dense FP32 reference.");
+    }
+
+    [CudaDeviceFact]
+    public void FloatingInputProjection_WithBiasMatchesOrdinaryGemmAndPreservesW8A8()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        const int m = 64, k = 128;
+        using Tensor input = RandomF32(new TensorShape(m, k), 17);
+        using Tensor weight = RandomF32(new TensorShape(Rows, k), 18, 0.05f);
+        using Tensor bf16 = weight.CastTo(DType.BF16);
+        using Tensor bias = RandomF32(new TensorShape(Rows), 19, 0.1f);
+
+        foreach (Tensor dense in new[] { weight, bf16 })
+        {
+            backend.EnableW8A8 = false;
+            (float[] reference, DType? baseline) = RunWithCapture(backend, input, dense, bias, m);
+            backend.EnableW8A8 = true;
+            (float[] cold, DType? coldCapture) = RunWithCapture(backend, input, dense, bias, m, preserveF32Input: true);
+            (float[] quantized, DType? admitted) = RunWithCapture(backend, input, dense, bias, m);
+            (float[] warm, DType? warmCapture) = RunWithCapture(backend, input, dense, bias, m, preserveF32Input: true);
+
+            Assert.Null(baseline);
+            Assert.Null(coldCapture);
+            Assert.Equal(dense.DType, admitted);
+            Assert.Null(warmCapture);
+            Assert.True(SameBytes(reference, cold) && SameBytes(reference, warm));
+            Assert.False(SameBytes(reference, quantized));
+            Assert.True(backend.EnableW8A8);
+            output.WriteLine($"{dense.DType.Name} biased Linear admitted W8A8. Protected cold and cached results matched floating bytes.");
+        }
+    }
 
     /// <summary>A declined Ernie-size plain INT8 descriptor falls through before quantizing dense operands.</summary>
     [CudaDeviceFact]
@@ -67,9 +237,45 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         }
 
         Assert.False(captured, "The declined W8A8 projection entered operand quantization.");
-        Assert.True(MemoryMarshal.AsBytes(reference.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(fallback.AsSpan())),
+        Assert.True(SameBytes(reference, fallback),
             "The fallback projection must reproduce the default dense output bytes.");
         output.WriteLine($"EXERCISED: cuBLASLt declined {m}x{n}x{k} and dense output matched the default.");
+    }
+
+    /// <summary>High precision protects a dense F32 projection even with a warm INT8 cache. F16 keeps its usual route.</summary>
+    [CudaDeviceFact]
+    public void HighPrecisionGemm_ProtectsF32AndKeepsF16W8A8()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        const int m = 64, k = 128;
+        using Tensor input = RandomF32(new TensorShape(m, k), 17);
+        using Tensor weight = RandomF32(new TensorShape(Rows, k), 18, 0.05f);
+        using Tensor halfInput = input.CastTo(DType.F16);
+        using Tensor halfWeight = weight.CastTo(DType.F16);
+
+        float[] Project(Tensor x, Tensor w, bool highPrecision, bool expectInt8)
+        {
+            backend.HighPrecisionGemm = highPrecision;
+            (float[] values, DType? captured) = RunWithCapture(backend, x, w, null, m);
+            if (expectInt8)
+                Assert.Equal(w.DType, captured);
+            else
+                Assert.Null(captured);
+            return values;
+        }
+
+        backend.EnableW8A8 = false;
+        float[] reference = Project(input, weight, true, false);
+        float[] halfReference = Project(halfInput, halfWeight, true, false);
+        backend.EnableW8A8 = true;
+        Assert.Equal(reference, Project(input, weight, true, false));
+        float[] quantized = Project(input, weight, false, true);
+        Assert.False(reference.AsSpan().SequenceEqual(quantized));
+        Assert.Equal(reference, Project(input, weight, true, false));
+        Assert.Equal(quantized, Project(input, weight, false, true));
+        float[] halfQuantized = Project(halfInput, halfWeight, false, true);
+        Assert.False(halfReference.AsSpan().SequenceEqual(halfQuantized));
+        Assert.Equal(halfQuantized, Project(halfInput, halfWeight, true, true));
     }
 
     /// <summary>Scoped dense F32 products bypass W8A8 both before and after the same weight has an int8 cache entry.</summary>
@@ -242,6 +448,120 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         Log("int8-hostdequant-bf16", int8Values);
     }
 
+    [CudaDeviceFact]
+    public void ActiveAdjunctKeepsF32InputThroughHostUnpack()
+    {
+        const int k = 128, blocks = k / Nvfp4ResidentCodec.GroupSize;
+        using Tensor packed = new(new TensorShape(Rows, k), DType.F4E2M1);
+        // The scale grid addresses all logical rows but lacks the final row of the device tile.
+        using Tensor scale = new(new TensorShape(127, blocks), DType.F8E4M3);
+        using Tensor global = new(new TensorShape(1), DType.F32);
+        global.AsSpan<float>()[0] = 0.5f;
+        Random random = new(115);
+        random.NextBytes(packed.AsSpan<byte>());
+        scale.AsSpan<byte>().Fill(0x30);
+        packed.QuantInfo = new QuantWeightInfo { Format = "nvfp4", BlockScale = scale, GlobalScale = global };
+        using Tensor input = RandomF32(new TensorShape(Rows, k), 116);
+        using Tensor delta = RandomF32(new TensorShape(Rows, k), 117, scale: 0.05f);
+        using Tensor carried = packed.WithLowRankAdjunct(new LowRankAdjunct
+        {
+            Terms = [new LowRankAdjunctTerm { Down = delta, Scale = 1f }],
+        });
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        backend.EnableW8A8 = false;
+        float[] reference = RunLinear(backend, input, carried, null, Rows);
+        backend.EnableW8A8 = true;
+        long before = backend.HostDequantCount;
+        (float[] active, DType? captured) = RunWithCapture(backend, input, carried, null, Rows);
+        Assert.Equal(1L, backend.HostDequantCount - before);
+        Assert.Null(captured);
+        Assert.True(SameBytes(reference, active));
+        Assert.Equal(DType.BF16, RunWithCapture(backend, input, packed, null, Rows).CapturedWeight);
+    }
+
+    [CudaDeviceFact]
+    public void ActiveAdjunctKeepsF32InputAndReleasesTheOrdinaryRoute()
+    {
+        const int k = 128, n = 128, rank = 32;
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        backend.HighPrecisionGemm = false;
+        using Tensor input = RandomF32(new TensorShape(Rows, k), 101);
+        using Tensor weight = RandomF32(new TensorShape(n, k), 102, scale: 0.05f);
+        using Tensor down = RandomF32(new TensorShape(rank, k), 103, scale: 0.1f);
+        using Tensor up = RandomF32(new TensorShape(n, rank), 104, scale: 0.1f);
+        AdjunctGate gate = new();
+        using Tensor carried = weight.WithLowRankAdjunct(new LowRankAdjunct
+        {
+            Terms = [new LowRankAdjunctTerm { Down = down, Up = up, Scale = 1f, Gate = gate }],
+        });
+
+        backend.EnableW8A8 = true;
+        (float[] before, DType? initial) = RunWithCapture(backend, input, carried, null, Rows);
+        Assert.Equal(DType.F32, initial);
+        using (gate.Enable(1f))
+        {
+            backend.EnableW8A8 = false;
+            float[] reference = RunLinear(backend, input, carried, null, Rows);
+            backend.EnableW8A8 = true;
+            (float[] active, DType? captured) = RunWithCapture(backend, input, carried, null, Rows);
+            Assert.Null(captured);
+            Assert.True(SameBytes(reference, active));
+            Assert.False(SameBytes(before, active));
+        }
+        (float[] after, DType? resumed) = RunWithCapture(backend, input, carried, null, Rows);
+        Assert.Equal(DType.F32, resumed);
+        Assert.True(SameBytes(before, after));
+    }
+
+    [CudaDeviceFact]
+    public void HcGatedManyRowsKeepsF32Input()
+        => AssertHcReadKeepsF32Input(composed: false);
+
+    [CudaDeviceFact]
+    public void HcGatedComposedReadKeepsF32Input()
+        => AssertHcReadKeepsF32Input(composed: true);
+
+    private void AssertHcReadKeepsF32Input(bool composed)
+    {
+        const int groups = 4, dim = 32, width = groups * dim, rank = 128;
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        using Tensor input = RandomF32(new TensorShape(Rows, groups, dim), 91);
+        using Tensor norm = RandomF32(new TensorShape(width), 92, scale: 0.05f, offset: 1f);
+        using Tensor down = RandomF32(new TensorShape(rank, width), 93, scale: 0.02f);
+        using Tensor up = RandomF32(new TensorShape(width, rank), 94, scale: 0.05f);
+        using Tensor injectWeight = RandomF32(new TensorShape(groups, width), 95, scale: 0.02f);
+        using Tensor mixed = new(new TensorShape(Rows, dim), DType.F32);
+        using Tensor inject = new(new TensorShape(Rows, groups), DType.F32);
+        if (!composed)
+        {
+            Assert.False(backend.HcGatedReadIsFused(Rows, groups, dim, rank));
+            bool rowsLoaded = backend.Kernels!.HasHcGatedRowsKernels;
+            output.WriteLine($"HC rows module loaded {rowsLoaded}, enabled {EngineKnobs.HcGatedRows.Value}.");
+        }
+        bool w8a8Enabled = backend.EnableW8A8;
+        bool gatedQuantized = false;
+        CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, _) => gatedQuantized = true;
+        try
+        {
+            if (composed)
+                HcGatedCompose.Read(backend, mixed, inject, input, norm, down, up, injectWeight, 1e-6f);
+            else
+                backend.HcGatedRead(mixed, inject, input, norm, down, up, injectWeight, 1e-6f);
+        }
+        finally
+        {
+            CudaBackend.CaptureW8A8Operands = null;
+        }
+
+        DType? ordinaryWeight = RunWithCapture(backend, input, down, null, Rows).CapturedWeight;
+        Assert.Equal(w8a8Enabled, backend.EnableW8A8);
+        Assert.Equal(w8a8Enabled ? DType.F32 : (DType?)null, ordinaryWeight);
+        Assert.False(gatedQuantized, "The gated residual read dynamically quantized a floating-point projection.");
+        Assert.All(mixed.AsReadOnlySpan<float>().ToArray(), value => Assert.True(float.IsFinite(value)));
+        Assert.All(inject.AsReadOnlySpan<float>().ToArray(), value => Assert.True(float.IsFinite(value)));
+    }
+
     private float[] RunFallback(CudaBackend backend, string name, Tensor input, Tensor weight, Tensor? bias, int m)
     {
         long before = backend.HostDequantCount;
@@ -251,10 +571,38 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
         return values;
     }
 
-    private static float[] RunLinear(CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m)
+    private static bool SameBytes(float[] left, float[] right)
+        => MemoryMarshal.AsBytes(left.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(right.AsSpan()));
+
+    private static (float[] Values, DType? CapturedWeight) RunWithCapture(
+        CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m, bool preserveF32Input = false)
+    {
+        DType? captured = null;
+        CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, operand) =>
+        {
+            if (weight.QuantInfo is null) Assert.Same(weight, operand);
+            captured = operand.DType;
+        };
+        try
+        {
+            float[] values = RunLinear(backend, input, weight, bias, m, preserveF32Input);
+            Assert.All(values, value => Assert.True(float.IsFinite(value)));
+            return (values, captured);
+        }
+        finally
+        {
+            CudaBackend.CaptureW8A8Operands = null;
+        }
+    }
+
+    private static float[] RunLinear(CudaBackend backend, Tensor input, Tensor weight, Tensor? bias, int m,
+        bool preserveF32Input = false)
     {
         using Tensor result = new(new TensorShape(m, weight.Shape[0]), DType.F32);
-        backend.Linear(result, input, weight, bias);
+        if (preserveF32Input)
+            backend.LinearF32Input(result, input, weight, bias);
+        else
+            backend.Linear(result, input, weight, bias);
         return result.AsReadOnlySpan<float>().ToArray();
     }
 

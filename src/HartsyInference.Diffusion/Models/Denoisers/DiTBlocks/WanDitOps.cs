@@ -15,6 +15,10 @@ public static unsafe class WanDitOps
     /// backend, so a latent that lives on the device is not read back.</summary>
     public static Tensor Patchify(IBackend backend, Tensor latent, int inC, int innerDim,
         (int T, int H, int W) patch, Tensor patchW2d, Tensor? patchB)
+        => Patchify(backend, latent, inC, innerDim, patch, patchW2d, patchB, preserveF32Input: false);
+
+    internal static Tensor Patchify(IBackend backend, Tensor latent, int inC, int innerDim,
+        (int T, int H, int W) patch, Tensor patchW2d, Tensor? patchB, bool preserveF32Input)
     {
         (int pt, int ph, int pw) = patch;
         int gt = (int)latent.Shape[2] / pt, gh = (int)latent.Shape[3] / ph, gw = (int)latent.Shape[4] / pw;
@@ -25,7 +29,10 @@ public static unsafe class WanDitOps
         Tensor outT = new Tensor(new TensorShape(s, innerDim), DType.F32);
         try
         {
-            backend.Linear(outT, patches, patchW2d, patchB);
+            if (preserveF32Input)
+                backend.LinearF32Input(outT, patches, patchW2d, patchB);
+            else
+                backend.Linear(outT, patches, patchW2d, patchB);
             return outT;
         }
         catch

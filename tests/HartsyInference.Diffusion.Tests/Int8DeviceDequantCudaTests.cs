@@ -88,9 +88,10 @@ public sealed class Int8DeviceDequantCudaTests(ITestOutputHelper output)
             using Tensor bias = Random(new TensorShape(Rows), 6, activations);
             using CudaBackend backend = GpuDevices.OpenCuda();
             backend.HighPrecisionGemm = highPrecision;
-            float[] expected = Linear(backend, input, dense, bias, activations);
-            float[] expectedFew = Linear(backend, few, dense, bias, activations);
-            float[] expectedWindow = Window(backend, input, dense, bias, Rows / 2, Rows / 2, activations);
+            (float[] expected, float[] expectedFew, float[] expectedWindow) = CudaDenseReference.Evaluate(backend, () => (
+                Linear(backend, input, dense, bias, activations),
+                Linear(backend, few, dense, bias, activations),
+                Window(backend, input, dense, bias, Rows / 2, Rows / 2, activations)));
             PreloadThenZeroTheHost(backend, weight);
 
             Assert.True(expected.AsSpan().SequenceEqual(Linear(backend, input, weight, bias, activations)), $"{lane}: Linear");
@@ -131,8 +132,9 @@ public sealed class Int8DeviceDequantCudaTests(ITestOutputHelper output)
             using Tensor b = Random(new TensorShape(Rows), 23, results);
             using CudaBackend backend = GpuDevices.OpenCuda();
             backend.HighPrecisionGemm = highPrecision;
-            float[] whole = Linear(backend, x, dense, b, results);
-            float[] window = Window(backend, x, dense, b, Offset, Rows - Offset, results);
+            (float[] whole, float[] window) = CudaDenseReference.Evaluate(backend, () => (
+                Linear(backend, x, dense, b, results),
+                Window(backend, x, dense, b, Offset, Rows - Offset, results)));
             // A copy per lane: the host bytes are zeroed once the device holds them.
             using Tensor packed = Int8Weight(Rows, Columns, seed: 21, out Tensor packedScale);
             using Tensor packedRowScale = packedScale;
@@ -192,7 +194,7 @@ public sealed class Int8DeviceDequantCudaTests(ITestOutputHelper output)
         using Tensor dense = Int8ConvRotCodec.DequantToBf16(weight, scale, group);
         using Tensor input = Random(new TensorShape(64, Columns), 32, DType.F32);
         using Tensor bias = Random(new TensorShape(Rows), 33, DType.F32);
-        float[] expected = Linear(backend, input, dense, bias, DType.F32);
+        float[] expected = CudaDenseReference.Evaluate(backend, () => Linear(backend, input, dense, bias, DType.F32));
         backend.PreloadWeights([weight]);
         Assert.Equal(expected, Linear(backend, input, weight, bias, DType.F32));
 

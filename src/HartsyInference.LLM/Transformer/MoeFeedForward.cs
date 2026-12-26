@@ -1899,14 +1899,14 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         TensorShape ff = new(1, rows, inter);
         Tensor gate = new(ff, DType.F32);
-        GenericTransformer.Project(backend, gate, x, gateW, null, _lowVram);
+        ProjectGatedExpert(backend, gate, x, gateW, shared);
         Tensor comb;
         // The clamp belongs to the routed experts unless ClampSharedExpert says otherwise; a shared expert beside them is then plain SiLU.
         ActivationKind activation = shared && !_moe.ClampSharedExpert && _moe.Activation == ActivationKind.SwigluClamped ? ActivationKind.Silu : _moe.Activation;
         if (activation is ActivationKind.SwigluOai or ActivationKind.SwigluClamped or ActivationKind.Situ)
         {
             Tensor gatedUp = new(ff, DType.F32);
-            GenericTransformer.Project(backend, gatedUp, x, upW, null, _lowVram);
+            ProjectGatedExpert(backend, gatedUp, x, upW, shared);
             comb = GatedFfn.SwiGlu(backend, activation, gate, gatedUp, _moe.SwigluLimit, _moe.SwigluAlpha,
                 _moe.ActivationSituBeta, _moe.ActivationSituLinearBeta);
         }
@@ -1916,15 +1916,24 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             GatedFfn.Activate(backend, activation, act, gate);
             gate.Dispose();
             Tensor up = new(ff, DType.F32);
-            GenericTransformer.Project(backend, up, x, upW, null, _lowVram);
+            ProjectGatedExpert(backend, up, x, upW, shared);
             comb = new(ff, DType.F32);
             backend.Mul(comb, act, up);
             act.Dispose(); up.Dispose();
         }
         Tensor outp = new(new TensorShape(1, rows, width), DType.F32);
-        GenericTransformer.Project(backend, outp, comb, downW, null, _lowVram);
+        ProjectGatedExpert(backend, outp, comb, downW, shared);
         comb.Dispose();
         return outp;
+    }
+
+    private void ProjectGatedExpert(IBackend backend, Tensor output, Tensor input, Tensor weight, bool shared)
+    {
+        // Routed token counts vary with pass size; keep their bias-free F32 projections on the same compute policy.
+        if (!shared && input.DType == DType.F32 && weight.DType == DType.F32 && output.DType == DType.F32)
+            backend.LinearF32Input(output, input, weight);
+        else
+            GenericTransformer.Project(backend, output, input, weight, null, _lowVram);
     }
 
     /// <summary>Whether the host expert runtime, and so expert offload, runs routed experts with <paramref name="activation"/>.</summary>
