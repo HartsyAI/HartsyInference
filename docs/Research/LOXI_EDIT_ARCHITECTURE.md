@@ -83,3 +83,110 @@ Card license apache-2.0.
 No dedicated GGUF or Comfy-Org, Kijai or city96 repack surfaced in the repository-name search.
 The FP8, ConvRot, MLX and NVFP4 labels above describe candidate formats. Their tensor layouts and
 output quality have not been checked.
+
+## Reference contract
+
+Use [the single-process driver](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/eval_loxi_edit.py)
+with one pass for the baseline. Its default is 832 pixels high by 480 wide, both multiples of 16.
+The reference is fit inside a centered white canvas. The driving frames use a centered crop.
+Use RGB in [-1, 1], preserve source FPS and compare saved tensors with the same random inputs.
+The driver seeds PyTorch with 43. A matching integer seed alone does not imply matching draws.
+
+- The reference driver imports the codec from lightvae but explicitly sets `use_lightvae=False`.
+  Establish the full Wan 2.1 VAE path before trying other codecs or TensorRT. Keep encoder and decoder
+  histories across chunks and clear both between clips. Encode the reference separately.
+- For N driving frames the driver processes floor((N - 1) / 4) chunks. Require at least five frames.
+  The first consumes five frames and yields two latent times. Each later four-frame block adds one.
+  Surface a trailing incomplete group to the caller. Do not silently change the advertised duration.
+- The codec grid is H/8 by W/8 with 16 channels. Each latent time contributes (H/16)(W/16) tokens.
+  The trunk has 30 blocks, width 1,536, 12 heads of 128, FFN width 8,960 and epsilon 1e-6.
+  Conditioning comes from the context array in replace.npz, cast to BF16. The interface exposes no
+  text encoder, free prompt, negative prompt, classifier-free guidance or separate mask.
+- At 1000 and 937.5 use the high-noise model. At 833.3333 and 625 use the low-noise model.
+  The boundary is 834. For normalized time t the velocity prediction v gives x0 = x - t v.
+  For next time u, mix (1 - u) x0 with u times fresh Gaussian noise. The endpoint is zero.
+  Preserve the random draw at the endpoint when comparing the next chunk's noise stream.
+
+## Attention and rollover
+
+The [attention block](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/wan/modules/model_loxiedit.py#L271-L339)
+caches normalized keys **before** rotation, plus values. Each of four steps owns a separate bank in
+each layer. The BF16 payload is 4 × 30 × 2 × 8 × 1,560 × 12 × 128 × 2 = 9,201,254,400 bytes at
+either orientation of 832 by 480, before weights, activations and codec state.
+
+Let R be the reference, G the generated stream and D the driving stream. Numbers denote latent times.
+The last D slot is temporary and is overwritten when the next G arrives.
+
+| Start time | Current queries | Keys used by attention | Persistent slots after this call |
+|---|---|---|---|
+| 0 | R G0 G1 D0 D1 | R G0 G1 D0 D1 | R G0 G1 |
+| 2 | G2 D2 | R G0 G1 G2 D2 | R G0 G1 G2 |
+| 5 | G5 D5 | R G0 G1 G2 G3 G4 G5 D5 | R G0 G1 G2 G3 G4 G5 |
+| 6 | G6 D6 | R G0 G2 G3 G4 G5 G6 D6 | R G0 G2 G3 G4 G5 G6 |
+| 7 | G7 D7 | R G0 G3 G4 G5 G6 G7 D7 | R G0 G3 G4 G5 G6 G7 |
+
+At rollover preserve slots 0 and 1. Copy slots 3 through 6 to 2 through 5 with overlap-safe semantics.
+Write the current G and D at 6 and 7. After steps 2 and 4, copy slots 2 through 7 into the preceding
+step's bank, for K and V in every layer. Leave the two anchors local to their original steps.
+An 11-chunk simulation with unique labels for layer, step, K/V and time agreed with an independent
+history list at each read. This tests indexing only.
+
+### A key rotation that needs two baselines
+
+Use three axis widths 44, 42 and 42 with theta 10,000, plus a full-width source rotation of 0 for G,
+1 for D and 2 for R. Time coordinates stop advancing after slot 5. The first chunk uses the same
+query and key tables. Subsequent chunks need different tables.
+
+At start 2 the [official driver](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/eval_loxi_edit.py#L365-L398)
+constructs seven frame groups of key frequencies, R G0 G1 G2 D0 D1 D2, for five live key groups.
+The [Triton indexing](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/wan/modules/model_loxiedit.py#L100-L121)
+uses the sequence length of the keys, consuming just the first five groups. Thus D2 receives time
+zero on K and time two on Q. At rollover eight groups consume a prefix of thirteen. This conclusion
+comes from source indexing. The eager multiply cannot directly broadcast those unequal lengths.
+The [custom ComfyUI sampler](https://github.com/smthemex/ComfyUI-LoxiEdit/blob/6276d2eaec722b5dda5359d45a82db2ea6ea258f/loxi_sampler.py#L141-L158)
+instead selects the current D slice for both. Capture the rotated tensors on each path before
+choosing a compatibility default. Ignoring this difference could leave first-chunk tests green.
+
+## Coverage and reuse
+
+The [custom nodes](https://github.com/smthemex/ComfyUI-LoxiEdit/blob/6276d2eaec722b5dda5359d45a82db2ea6ea258f/nodes.py)
+take two MODEL inputs and a specialized VAE loader. The node defaults to 448 high by 256 wide.
+The pinned [ComfyUI core](https://github.com/Comfy-Org/ComfyUI/tree/42fcf290e59d10fc02f0ffeda9a2be8232402b88)
+Wan implementation, detection, supported-model registry and Wan nodes had no Loxi identifier.
+The [Diffusers tree](https://github.com/huggingface/diffusers/tree/0fe91f0368fa636e43701120873fd4270a2e0915)
+had no Loxi-named pipeline. SwarmUI core at 786a93a50 and its HartsyInference backend at 7c6742259
+had no dedicated match in source and ModelSupport respectively. Live model enumeration with the files
+present remains untested.
+
+| Feature | Official | Custom nodes | Core ComfyUI / Diffusers / SwarmUI | Engine next step |
+|---|---|---|---|---|
+| One reference + driving clip | Yes | Yes | No dedicated path found | Require both inputs |
+| Four-step dual expert pair | Yes | Yes | Generic Wan loading only | Pin identity and step count |
+| Causal edit with bounded history | Yes | Yes, different K phase | No dedicated path found | Check first and rolling windows |
+| Live input and latency | Separate performance claim | File workflow | Unverified | Defer until measured |
+| Text-only, mask, multi-reference, ControlNet, LoRA, regional or style controls, upscale, audio | No such driver controls | No such sampler inputs | Generic features do not imply compatibility | Refuse unsupported inputs |
+
+- Follow [BerniniRecipe](../../src/HartsyInference.Engine/Recipes/Video/BerniniRecipe.cs) for separate
+  request and sampling rules over Wan loading. Use VideoService.PlanAsync before model or device work.
+  Bind both expert identities, context, codec, frame grid, size, cache estimate and supported controls
+  to the plan. Do not infer identity from the t2v label.
+- Inspect Wan21VaeEncoder, Wan21VaeDecoder and Wan21VaeLatentNorm against the codec at the first
+  one-frame input and each four-frame continuation. Validate normalization and causal padding.
+- Reuse [WanRope](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanRope.cs).
+  BuildSourceCosSin on a 30 by 52 grid for six G times, six D times and one R frame matched
+  an independent NumPy complex F64 calculation within 5.88e-8 over 5,191,680 F32 entries,
+  including duplicated pair components. These tables do not decide which D slice to use.
+- [WanVideoBlock](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanVideoBlock.cs)
+  currently assigns the same rotation to Q and K. In
+  [AttentionLayer](../../src/HartsyInference.Core/Layers/Attention/AttentionLayer.cs), the tap observes
+  unrotated projections and KV rewrite follows rotation. Preserve raw keys, then rotate the gathered
+  window at its new positions. A queue of already rotated keys would accumulate the wrong time offsets.
+  WanForwardCaches can retain fixed conditioning work separately from this per-step state.
+
+## Open checks
+
+Confirm tensor names, layout and dtype on disk. Compare the model input, each step's predicted velocity,
+layer K/V, codec state and decoded frames before and after rollover using identical saved noise.
+Measure identity, motion, background preservation, seams and peak memory. Test cancellation and state
+isolation across clips. Measure first frame and steady-state input-to-display latency on the intended
+hardware before exposing live controls. None of the synthetic checks establish real video parity.
