@@ -43,6 +43,47 @@ public sealed class DuoRepackerTests : IDisposable
         SafeTensorsStreamWriter.Write(path, entries);
     }
 
+    [Fact]
+    public void MergeInto_NativeFc1DoesNotExchangeGateAndValue()
+    {
+        Directory.CreateDirectory(_root);
+        string file = Path.Combine(_root, "native.safetensors");
+        const string module = "blocks.0.mlp.fc1";
+        WriteShard(file,
+            (module + DuoLoraKeyMap.LoraASuffix, DcpFixture.F32([1, 2], [2, 3])),
+            (module + DuoLoraKeyMap.LoraBSuffix, DcpFixture.F32([2, 1], [1, 5])));
+        using DuoLoraSource source = DuoLoraSource.FromSafetensors(file);
+        using Tensor original = new(new TensorShape(2, 2), DType.F32);
+        original.AsSpan<float>().Clear();
+        Dictionary<string, Tensor> weights = new() { [module + ".weight"] = original };
+        IReadOnlyList<Tensor> owned = DuoRepacker.MergeInto(weights, source, new DuoMergeOptions());
+        try
+        {
+            Assert.Equal(new float[] { 2, 3, 10, 15 }, weights[module + ".weight"].AsReadOnlySpan<float>().ToArray());
+        }
+        finally
+        {
+            foreach (Tensor weight in owned) weight.Dispose();
+        }
+    }
+
+    [Fact]
+    public void MergeInto_RefusesDuplicateNativeAndDiffusersSlots()
+    {
+        Directory.CreateDirectory(_root);
+        string file = Path.Combine(_root, "ambiguous.safetensors");
+        DcpFixture.Tensor1 single = DcpFixture.F32([1, 1], [1]);
+        WriteShard(file,
+            ("blocks.0.attn.qkv_proj.q_proj" + DuoLoraKeyMap.LoraASuffix, single),
+            ("blocks.0.attn.qkv_proj.q_proj" + DuoLoraKeyMap.LoraBSuffix, single),
+            ("transformer_blocks.0.attn.to_q" + DuoLoraKeyMap.LoraASuffix, single),
+            ("transformer_blocks.0.attn.to_q" + DuoLoraKeyMap.LoraBSuffix, single));
+        using DuoLoraSource source = DuoLoraSource.FromSafetensors(file);
+        InvalidDataException error = Assert.Throws<InvalidDataException>(
+            () => DuoRepacker.MergeInto(new Dictionary<string, Tensor>(), source, new DuoMergeOptions()));
+        Assert.Contains("slot 0", error.Message);
+    }
+
     private sealed record Fixture(string Backbone, string Dcp, float[] Qkv, float[] OutProj, float[] Fc1, float[] Fc2, float[] PatchProj,
         Dictionary<string, (float[] A, float[] B)> Lora);
 

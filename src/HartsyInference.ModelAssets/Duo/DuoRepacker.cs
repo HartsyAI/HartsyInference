@@ -231,7 +231,9 @@ public static class DuoRepacker
         foreach (string module in lora.Modules)
         {
             if (!DuoLoraKeyMap.TryMap(module, out DuoLoraTarget target)) { unmapped.Add(module); continue; }
-            if (!byKey.TryGetValue(target.BackboneKey, out List<(string, DuoLoraTarget)>? list)) byKey[target.BackboneKey] = list = [];
+            if (!byKey.TryGetValue(target.BackboneKey, out List<(string Module, DuoLoraTarget Target)>? list)) byKey[target.BackboneKey] = list = [];
+            if (list.Any(entry => entry.Target.Slot == target.Slot))
+                throw new InvalidDataException($"Multiple LoRA modules target '{target.BackboneKey}' slot {target.Slot}.");
             list.Add((module, target));
         }
         if (unmapped.Count > 0)
