@@ -1,3 +1,4 @@
+using HartsyInference.Voice.Audio;
 using HartsyInference.Voice.Turns.Fish;
 using Xunit;
 
@@ -74,9 +75,55 @@ public sealed class FishTurnDecoderTests
         token = FishTurnToken.Taken;
         Assert.True(policy.ShouldInterrupt(chunk, default));
         Assert.Null(seen);
-        Assert.False(policy.ShouldInterrupt(chunk, default));
+        Assert.True(policy.ShouldInterrupt(chunk, default));
         Assert.False(policy.ShouldInterrupt(chunk with { Reset = true, SpeakingTurn = 0 }, default));
         Assert.True(policy.ShouldInterrupt(chunk with { Reset = true }, default));
+    }
+
+    [Fact]
+    public void CallerCanKeepSpeakingPastTheHoldoffWithoutANewOnset()
+    {
+        FishInterruptionPolicy policy = new((window, prefix, logits, cancellation) =>
+            Scores(window.FirstSample == 0 ? FishTurnToken.Taken : FishTurnToken.Speaking).CopyTo(logits));
+        using ManualResetEventSlim ready = new();
+        using VoiceInterruptionWorker worker = new(policy, ready);
+        worker.Start();
+        float[] frame = new float[320];
+        for (int block = 0; block < 4; block++)
+        {
+            ready.Reset();
+            // The audio worker marks windows inside a 1000 ms holdoff ineligible with -1.
+            long start = block < 3 ? -1 : 0;
+            for (int i = 0; i < 16; i++)
+            {
+                worker.Push(frame, 7, start);
+            }
+            Assert.True(ready.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Equal(block == 3, worker.TryTake(7, 0));
+        }
+    }
+
+    [Fact]
+    public void PendingIntentDoesNotLeakPastEndResetOrReplyChange()
+    {
+        FishTurnToken token = FishTurnToken.Taken;
+        FishInterruptionPolicy policy = new((window, prefix, logits, cancellation) => Scores(token).CopyTo(logits));
+        VoiceInterruptionWindow chunk = new(Guid.NewGuid(), 0, 5, false, new float[5120]);
+        Assert.True(policy.ShouldInterrupt(chunk, default));
+        token = FishTurnToken.Silent;
+        Assert.False(policy.ShouldInterrupt(chunk, default));
+        token = FishTurnToken.End;
+        Assert.False(policy.ShouldInterrupt(chunk, default));
+        token = FishTurnToken.Speaking;
+        Assert.False(policy.ShouldInterrupt(chunk, default));
+        token = FishTurnToken.Taken;
+        Assert.True(policy.ShouldInterrupt(chunk with { Reset = true }, default));
+        token = FishTurnToken.Speaking;
+        Assert.False(policy.ShouldInterrupt(chunk with { SpeakingTurn = 6 }, default));
+        token = FishTurnToken.Taken;
+        Assert.True(policy.ShouldInterrupt(chunk with { Reset = true }, default));
+        token = FishTurnToken.Speaking;
+        Assert.False(policy.ShouldInterrupt(chunk with { Reset = true }, default));
     }
 
     [Fact]
