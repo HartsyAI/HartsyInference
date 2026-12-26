@@ -193,6 +193,16 @@ Streaming Moonshine small and medium failed on CUDA with a linear-shape mismatch
 |---|---|---|---|
 | **RNNoise** (xiph, `rnnoise10Ga_12`) | ✅ | Whole denoiser, 48 kHz, CPU F32, 1099 frames of jfk.wav (upsampled with ffmpeg), per-frame RMS error as a share of the reference clip's RMS. **Against the `--enable-dnn-debug-float` C build** (every layer in float from the same checkpoint — the like-for-like reference): clean median **0.017 %**, p99 0.26 %, max 1.08 %; with white noise at 5 dB SNR median **0.019 %**, p99 0.08 %, max 0.14 %; no frame above 5 % in either. Against the stock build (conv2 and GRUs on int8 copies): median 0.137 % / 0.166 %, p99 2.04 % / 0.90 %, max 5.13 % (2 frames above 5 %) / 1.80 % — upstream's own int8 and float builds differ from each other by median 0.131 % / 0.163 %, so that gap is upstream quantization, not the port. **The int8 port (`RnnoisePrecision.Int8`, on the tables from `rnnoise_data.c`) against the stock build:** clean median **0.034 %**, p99 0.46 %, max 1.57 %; noisy median **0.053 %**, p99 0.35 %, max 0.73 %. The int8 products themselves are exact sums of the same tables and codes, so the residual is the F32 port's (summation order in conv1 and the heads, exact against approximated activations, the front end), with a code moving by one step where an activation differs slightly. Test `Denoiser_Int8_MatchesUpstreamsDefaultBuild_OnRealSpeech` (gated on `HARTSYINFERENCE_RNNOISE_INT8_REF_DIR`). Weights: the float `conv1`, `dense_out` and `vad_dense` tables in upstream's `rnnoise_data.c` are bit-identical to `rnnoise10Ga_12.pth` (`tools/convert_rnnoise.py --check-c-tables`), and the C# install path (`RnnoiseInstaller`) and the Python converter produce tensor-identical files. | Reference: xiph/rnnoise @ `70f1d25` with model tarball `rnnoise_data-0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37.tar.gz`, `rnnoise_demo` built with gcc -O2 (SSE2) on x86-64, 2026-09-30. Test `RnnoiseParityTests` (gated on `HARTSYINFERENCE_RNNOISE_WEIGHTS` + `HARTSYINFERENCE_RNNOISE_REF_DIR`). The tarball's second checkpoint, `rnnoise10Gb_15.pth`, backs the smaller `rnnoise_data_little.c` and is not used. |
 
+### Fish Realtime1-Mini ATD
+
+On 2026-12-26 UTC, the CPU F32 encoder in `FishAtdAudioEncoderParityTests` used the geometry from
+[the model configuration](https://huggingface.co/fishaudio/realtime1-mini-atd/blob/3fd38d6f911f669452215168e4f97811acee70f7/config.json)
+with synthetic weights, 8 mel bins, 3 convolution channels, 2 layers, 2 heads of width 4, FFN width 12 and
+output width 5. Three 100-frame blocks give 39 positions. Rows 35 through 38 matched an independent NumPy F64
+calculation with maximum absolute error 6.37e-8 over 20 values (limit 1e-5). Changing only the last three
+frames left the first three selected rows bit-identical and changed the last by up to 0.00555.
+The trained 32-layer tower, GPU execution and live interruption accuracy have not been verified.
+
 ### Voice agent (end to end)
 
 The phone-call gateway + voice host end-to-end verification that used to live in this section moved with
