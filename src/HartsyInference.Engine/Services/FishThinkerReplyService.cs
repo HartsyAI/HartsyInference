@@ -117,7 +117,20 @@ public sealed class FishThinkerReplyService
         {
             throw new InvalidDataException("The Thinker template did not render the expected audio slot and assistant prompt.");
         }
-        return (ids[..prefix], suffix);
+        if (options.ToolExchange.Count == 0) return (ids[..prefix], suffix);
+
+        // Locate the audio slot from the original user turn. Tool output may itself contain the placeholder.
+        ChatMessage[] continued = [.. messages, .. options.ToolExchange];
+        int[] rendered = _template.Encode(_tokenizer, continued, true, options.EnableThinking, options.Tools);
+        int end = prefix + marker.Length;
+        if (rendered.Length <= ids.Length || !rendered.AsSpan().StartsWith(ids.AsSpan(0, end))
+            || !rendered.AsSpan().EndsWith(suffix)
+            || _template.ResolveParserState(_tokenizer, continued, options.EnableThinking, options.Tools).ReasoningOpen
+                != options.EnableThinking)
+        {
+            throw new InvalidDataException("The Thinker template did not preserve the audio slot and tool follow-up.");
+        }
+        return (ids[..prefix], rendered[end..]);
     }
 
     private void AppendAudio(IEnumerable<ReadOnlyMemory<float>> pcm, CancellationToken cancellationToken)

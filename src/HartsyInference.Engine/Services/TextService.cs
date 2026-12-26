@@ -3391,7 +3391,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return string.IsNullOrEmpty(systemPrompt) ? directive : systemPrompt + "\n\n" + directive;
     }
 
-    private static ChatMessage ToChatMessage(TextMessage m) => new(RoleName(m.Role), m.Content ?? "")
+    internal static ChatMessage ToChatMessage(TextMessage m) => new(RoleName(m.Role), m.Content ?? "")
     {
         ToolCalls = m.ToolCalls is { Count: > 0 }
             ? [.. m.ToolCalls.Select(c => new ChatToolCall(c.Id, c.Name, c.Arguments) { Namespace = c.Namespace })]
@@ -3402,7 +3402,7 @@ public sealed partial class TextService : ITextService, IDisposable
     };
 
     /// <summary>OpenAI-form tool JSON (<c>{"type":"function","function":{name,description,parameters}}</c>) for the chat template; null when no tools are offered. A schema that is not valid JSON fails here, before any model work.</summary>
-    private static IReadOnlyList<ToolSpec>? ToToolSpecs(IReadOnlyList<ToolDefinition>? tools)
+    internal static IReadOnlyList<ToolSpec>? ToToolSpecs(IReadOnlyList<ToolDefinition>? tools)
     {
         if (tools is not { Count: > 0 }) return null;
         List<ToolSpec> specs = new(tools.Count);

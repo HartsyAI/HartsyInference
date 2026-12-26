@@ -87,8 +87,14 @@ chunks, supplies the overlap and samples after the last chunk. It streams visibl
 returns proposed calls for host approval at a clean stop. The caller supplies text history and keeps
 the session exclusive. Every started turn resets the session on exit. For output, `GenerateSpoken`
 takes a caller-selected synthesizer lease and delivers mono sentences at its sample rate. Cancel
-the turn and clear queued playback on interruption. Trained Thinker weights, its released tokenizer
-and real microphones remain open.
+the turn and clear queued playback on interruption.
+
+For a tool follow-up, keep earlier turns in `History`. Call `WithToolRound` with the currently offered
+tools and only the messages appended by `ToolLoop` during this spoken turn. Include each assistant
+call group followed by its results in order, including denials. Pass the returned options and the same
+PCM samples to the next generation. This repeats audio encoding so the service can release the session
+while the host waits for approval. Trained Thinker weights, its released tokenizer and real microphones
+remain open.
 
 ## Wake word
 

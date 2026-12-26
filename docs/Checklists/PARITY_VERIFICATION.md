@@ -246,6 +246,12 @@ proposal. Unknown, malformed, unfinished, cancelled and token-limited calls prod
 The proposals were never executed. These checks do not establish trained speech quality, real Thinker
 tokenizer compatibility or microphone latency.
 
+Also on 2026-12-26, the [Thinker template](https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/ef956067ef3ec89fc59d9391719b5472854d8a59/chat_template.jinja)
+and Drama3 vocabulary gave the same token IDs before and after the audio slot as Transformers 5.27.1
+in eight cases. These used thinking on and off for a first turn, a result, a denial and a result
+containing the audio placeholder. With a reduced template and the 48,001-sample fixture, the service
+and manual text/audio/text calls produced 115 then 110 in all 50 warm pairs. No real tools ran.
+
 The same day, a scripted reply through the reply decoder and sentence synthesizer used the local
 Piper en_US-joe-medium and Kokoro af_heart weights on CPU. The input included private reasoning,
 "The blue folder is ready." and two identical tool calls. Direct synthesis received only that
