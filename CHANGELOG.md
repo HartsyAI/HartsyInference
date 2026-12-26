@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.534
+
+- Added dense 360-JEPA panorama features with patch alignment across rotations for the three local ViT-L/16 checkpoints.
+
 ## alpha.533
 
 - Added local Dust 2B generation of editable Sand3D source from a description or up to four reference images.
