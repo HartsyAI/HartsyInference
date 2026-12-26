@@ -4,11 +4,13 @@
 //
 //   x   : [M, K] F32
 //   xq  : [M, K] int8            (x[i] ≈ xd[block] * xq[i])
-//   xd  : [M, K/32] F32          per-32-block scale = amax/127
+//   xd  : [M, K/32] F32          per-32-block scale = amax/127, floored to the smallest positive float for nonzero blocks
 //   xs  : [M, K/32] F32          sum of the block's int8 values (for the Q4_K min term)
 //
 // Launch: one warp (32 lanes) per 32-block, 8 warps per CUDA block;
 // grid = ceil(M*K/32 / 8), blockDim = (32, 8). Warps are independent (no barriers).
+
+#include "fast_quantize_block.cuh"
 
 extern "C" __global__ void quantize_activation_q8_1_f32(
     signed char* __restrict__ xq,
@@ -21,23 +23,6 @@ extern "C" __global__ void quantize_activation_q8_1_f32(
     if (blk >= nblocks) return;
     const int lane = threadIdx.x;               // 0..31
 
-    const float v = x[(size_t)blk * 32 + lane];
-
-    // Warp reduce max |v|.
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-
-    const float scale = amax / 127.0f;
-    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
-    int q = __float2int_rn(v * inv);
-    q = max(-127, min(127, q));
-    xq[(size_t)blk * 32 + lane] = (signed char)q;
-
-    // Warp reduce sum of the int8 values.
-    int s = q;
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-
-    if (lane == 0) { xd[blk] = scale; xs[blk] = (float)s; }
+    const size_t offset = (size_t)blk * 32;
+    fast_quantize_block(xq + offset, xd + blk, xs + blk, x[offset + lane], lane);
 }

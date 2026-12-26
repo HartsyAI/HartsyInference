@@ -9,6 +9,7 @@
 // Build:  ./build.sh   (nvcc --ptx -arch=sm_80 lm_f32.cu -o lm_f32.ptx, installed into Ptx/)
 
 #include <cuda_fp16.h>
+#include "fast_quantize_block.cuh"
 
 extern "C" {
 
@@ -357,28 +358,6 @@ __global__ void lm_add_rmsnorm_f32(
 // fmaxf and the int sum are order-independent exact reductions, scale/inv/round are the same
 // expressions — so the GEMV consumes identical xq/xd/xs bytes to the separate-launch path.
 
-// Warp-level quantize of one aligned 32-block read back from the just-written output row.
-// All pointers pre-offset to the block; all 32 lanes must be active. Math verbatim from
-// quantize_activation_q8_1_f32.
-__device__ __forceinline__ void q8_1_quantize_block(
-    signed char* __restrict__ xq, float* __restrict__ xd, float* __restrict__ xs,
-    const float* __restrict__ src, unsigned int lane)
-{
-    const float v = src[lane];
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float scale = amax / 127.0f;
-    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
-    int q = __float2int_rn(v * inv);
-    q = max(-127, min(127, q));
-    xq[lane] = (signed char)q;
-    int s = q;
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if (lane == 0) { xd[0] = scale; xs[0] = (float)s; }
-}
-
 // dit_rmsnorm_f32 (verbatim body) + Q8_1 sidecar epilogue. Launch: grid = rows, block = 256,
 // shared = 256 floats — identical geometry to the unfused kernel, so the F32 output is
 // bit-identical. normDim must be a multiple of 32 (host-gated).
@@ -428,7 +407,7 @@ extern "C" __global__ void lm_rmsnorm_q8_1_f32(
     float* xdRow = xd + (size_t)row * nblk;
     float* xsRow = xs + (size_t)row * nblk;
     for (unsigned int blk = warpId; blk < nblk; blk += warps)
-        q8_1_quantize_block(xqRow + (size_t)blk * 32, xdRow + blk, xsRow + blk, outRow + (size_t)blk * 32, lane);
+        fast_quantize_block(xqRow + (size_t)blk * 32, xdRow + blk, xsRow + blk, outRow[(size_t)blk * 32 + lane], lane);
 }
 
 // lm_add_rmsnorm_f32 (verbatim body) + Q8_1 sidecar epilogue on normOut. Same launch geometry.
@@ -482,7 +461,7 @@ extern "C" __global__ void lm_add_rmsnorm_q8_1_f32(
     float* xdRow = xd + (size_t)row * nblk;
     float* xsRow = xs + (size_t)row * nblk;
     for (unsigned int blk = warpId; blk < nblk; blk += warps)
-        q8_1_quantize_block(xqRow + (size_t)blk * 32, xdRow + blk, xsRow + blk, normRow + (size_t)blk * 32, lane);
+        fast_quantize_block(xqRow + (size_t)blk * 32, xdRow + blk, xsRow + blk, normRow[(size_t)blk * 32 + lane], lane);
 }
 
 // The [gate | up] SiLU / GELU-tanh GLU body (the glu_f32 formulas, verbatim) + Q8_1 sidecar epilogue. Each warp's 32 threads compute 32
@@ -518,20 +497,8 @@ extern "C" __global__ void lm_glu_act_q8_1_f32(
     const float v = a * u;
     comb[gid] = v;
 
-    // Warp-local quantize of this 32-block (quantize_activation_q8_1_f32 math verbatim).
-    unsigned int lane = threadIdx.x & 31u;
-    float amax = fabsf(v);
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float scale = amax / 127.0f;
-    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
-    int q = __float2int_rn(v * inv);
-    q = max(-127, min(127, q));
-    xq[gid] = (signed char)q;
-    int s2 = q;
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
-    if (lane == 0) { xd[gid / 32] = scale; xs[gid / 32] = (float)s2; }
+    const unsigned int lane = threadIdx.x & 31u;
+    fast_quantize_block(xq + (gid - lane), xd + gid / 32, xs + gid / 32, v, lane);
 }
 
 // ── Qwen3.5 SSM decode step (seq=1): device-side conv + delta-rule recurrence ──────────────────
@@ -1080,7 +1047,7 @@ extern "C" __global__ void lm_norm_add_rmsnorm_q8_1_f32(
         float* xdRow = xd + (size_t)row * nblk;
         float* xsRow = xs + (size_t)row * nblk;
         for (unsigned int blk = warpId; blk < nblk; blk += warps)
-            q8_1_quantize_block(xqRow + (size_t)blk * 32, xdRow + blk, xsRow + blk, normRow + (size_t)blk * 32, lane);
+            fast_quantize_block(xqRow + (size_t)blk * 32, xdRow + blk, xsRow + blk, normRow[(size_t)blk * 32 + lane], lane);
     }
 }
 

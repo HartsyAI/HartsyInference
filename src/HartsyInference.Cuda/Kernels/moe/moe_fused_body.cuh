@@ -29,6 +29,8 @@
 #ifndef FUSED_COMMON_DEFINED
 #define FUSED_COMMON_DEFINED
 
+#include "../lm/fast_quantize_block.cuh"
+
 __device__ __forceinline__ float fused_warp_sum(float v)
 {
     #pragma unroll
@@ -44,19 +46,8 @@ __device__ __forceinline__ void fused_quantize_q8_1(const float* __restrict__ x,
     const int lane = threadIdx.x;
     const int blocks = len / 32;
     for (int blk = threadIdx.y; blk < blocks; blk += blockDim.y) {
-        const float v = x[(size_t)blk * 32 + lane];
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float scale = amax / 127.0f;
-        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
-        int q = __float2int_rn(v * inv);
-        q = max(-127, min(127, q));
-        xq[blk * 32 + lane] = (signed char)q;
-        int s = q;
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        if (lane == 0) { xd[blk] = scale; xs[blk] = (float)s; }
+        const size_t offset = (size_t)blk * 32;
+        fast_quantize_block(xq + offset, xd + blk, xs + blk, x[offset + lane], lane);
     }
 }
 

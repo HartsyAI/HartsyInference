@@ -1,7 +1,7 @@
 // The per-lane Q5_K x Q8_1 row dot of Kernels/lm/mul_mat_vec_q5k_q8_1.cu as a device function, for the expert-indexed and fused MoE kernels:
 // the same lane layout and the same per-super-block order, so a row's sum equals the dense decode GEMV's. Super-blocks sbStart,
 // sbStart + sbStride, ... (a warp-split caller passes its warp and warp count).
-#include "../lm/mul_mat_vec_q5k_q8_1.cu"
+#include "../lm/q5k_q8_1_block.cuh"
 
 __device__ __forceinline__ float q5k_q8_1_row_partial(
     const unsigned char* __restrict__ wrow,
