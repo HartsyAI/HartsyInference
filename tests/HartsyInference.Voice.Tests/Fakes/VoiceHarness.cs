@@ -22,7 +22,7 @@ internal sealed class VoiceHarness : IAsyncDisposable
     private OutboundReader? _reader;
 
     private VoiceHarness(VoiceModelSet models, bool ownsModels, VoiceAgentOptions options, FakeSpeech? speech, ITextService text,
-        ToolRegistry tools, int outboundCapacity, CpuBackend? device)
+        ToolRegistry tools, int outboundCapacity, CpuBackend? device, VoiceUtteranceReply? utteranceReply = null)
     {
         Options = options;
         _speech = speech;
@@ -31,7 +31,7 @@ internal sealed class VoiceHarness : IAsyncDisposable
         Models = models;
         _ownsModels = ownsModels;
         _device = device;
-        Session = new VoiceAgentSession(Models, text, tools, options, inboundCapacity: 0, outboundCapacity);
+        Session = new VoiceAgentSession(Models, text, tools, options, inboundCapacity: 0, outboundCapacity, utteranceReply: utteranceReply);
         Session.EventRaised += Record;
     }
 
@@ -66,14 +66,14 @@ internal sealed class VoiceHarness : IAsyncDisposable
     /// what the GPU thread asks of it.</summary>
     public static async Task<VoiceHarness> StartAsync(VoiceAgentOptions? options = null, FakeSpeech? speech = null, ScriptedTextService? text = null,
         ToolRegistry? tools = null, int outboundCapacity = 0, bool startReader = true, TimeSpan? readerPause = null,
-        Func<CpuBackend, IBackend>? device = null)
+        Func<CpuBackend, IBackend>? device = null, VoiceUtteranceReply? utteranceReply = null)
     {
         VoiceAgentOptions resolved = options ?? DefaultOptions();
         FakeSpeech fake = speech ?? new FakeSpeech();
         CpuBackend cpu = new();
         VoiceModelSet models = new(resolved, fake, device?.Invoke(cpu) ?? cpu, () => new LevelVadModel(), createDenoiser: null);
         VoiceHarness harness = new(models, ownsModels: true, resolved, fake, text ?? new ScriptedTextService(), tools ?? new ToolRegistry(),
-            outboundCapacity, cpu);
+            outboundCapacity, cpu, utteranceReply);
         return await harness.BeginAsync(startReader, readerPause ?? TimeSpan.FromMilliseconds(1));
     }
 
