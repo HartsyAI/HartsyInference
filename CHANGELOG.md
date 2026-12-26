@@ -3,6 +3,11 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.524
+
+- Wan video blocks can retain unrotated Loxi-Edit keys across chunks and apply the new window positions on read.
+  This is a cache component only. End-to-end Loxi-Edit generation is pending.
+
 ## alpha.523
 
 - Piper 1.5 voices now use their configured vowel clusters without replacing the ids of individual vowels.

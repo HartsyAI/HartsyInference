@@ -139,6 +139,12 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         DType? branchDType = null)
     {
         int s = (int)hidden.Shape[0];
+        if (selfAttnKvRewrite is LoxiAttentionCache.Window window)
+        {
+            if (animate2 is not null || selfAttnKvCapture is not null || selfAttnMask is not null)
+                throw new ArgumentException("Loxi attention supplies its own full key window.", nameof(selfAttnKvRewrite));
+            window.Validate(_heads, _headDim, s);
+        }
         DType branch = branchDType ?? DType.F32;
         if (hidden.DType != DType.F32)
             throw new NotSupportedException($"The Wan residual stream is F32, got {hidden.DType}.");
@@ -210,7 +216,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         IQkvTap? tap = kvCapture is null ? null : new Animate2Tap(this, kvCapture, input, s);
         AttentionCallContext context = new()
         {
-            QueryRotation = rotation, KeyRotation = rotation, Bias = mask, Tap = tap, KvRewrite = kvRewrite,
+            QueryRotation = rotation,
+            KeyRotation = kvRewrite is LoxiAttentionCache.Window ? QkRotation.None : rotation,
+            Bias = mask, Tap = tap, KvRewrite = kvRewrite,
         };
         if (animate2 is null)
         {
