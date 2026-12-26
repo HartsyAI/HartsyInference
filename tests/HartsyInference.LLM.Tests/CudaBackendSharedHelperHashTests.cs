@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
@@ -23,6 +24,53 @@ namespace HartsyInference.LLM.Tests;
 public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
 {
     private const int Rows = 64;
+
+    /// <summary>A declined Ernie-size plain INT8 descriptor falls through before quantizing dense operands.</summary>
+    [CudaDeviceFact]
+    public void W8A8_UnsupportedDescriptorUsesDefaultDenseProjection()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        const int m = 37, n = 96, k = 24;
+        backend.Context.EnsureCurrent();
+        using (Int8GemmExecutor executor = new())
+        {
+            if (!executor.IsSupported)
+            {
+                output.WriteLine("SKIPPED: no cuBLASLt handle for the W8A8 fallback fixture.");
+                return;
+            }
+            using Int8GemmExecutor.PreparedMatmul plan = executor.TryPrepare(m, n, k);
+            // This shape is refused on the job 128 configuration; newer cuBLASLt versions may admit it.
+            if (plan.IsSupported)
+            {
+                output.WriteLine($"SKIPPED: cuBLASLt admits the {m}x{n}x{k} fallback fixture on " +
+                    $"{backend.Context.DeviceName} (driver API {backend.Context.QueryDriverVersion()}).");
+                return;
+            }
+        }
+
+        using Tensor input = RandomF32(new TensorShape(m, k), 81);
+        using Tensor weight = RandomF32(new TensorShape(n, k), 82, 0.05f);
+        backend.EnableW8A8 = false;
+        float[] reference = RunLinear(backend, input, weight, null, m);
+        backend.EnableW8A8 = true;
+        bool captured = false;
+        CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, _) => captured = true;
+        float[] fallback;
+        try
+        {
+            fallback = RunLinear(backend, input, weight, null, m);
+        }
+        finally
+        {
+            CudaBackend.CaptureW8A8Operands = null;
+        }
+
+        Assert.False(captured, "The declined W8A8 projection entered operand quantization.");
+        Assert.True(MemoryMarshal.AsBytes(reference.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(fallback.AsSpan())),
+            "The fallback projection must reproduce the default dense output bytes.");
+        output.WriteLine($"EXERCISED: cuBLASLt declined {m}x{n}x{k} and dense output matched the default.");
+    }
 
     /// <summary>Scoped dense F32 products bypass W8A8 both before and after the same weight has an int8 cache entry.</summary>
     [CudaDeviceFact]
