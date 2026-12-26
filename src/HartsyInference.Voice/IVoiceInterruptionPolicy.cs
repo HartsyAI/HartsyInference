@@ -7,11 +7,18 @@ namespace HartsyInference.Voice;
 /// <param name="Reset">Clear streaming state before this window following a discontinuity or reply change.</param>
 /// <param name="Samples">Borrowed only for the duration of <see cref="IVoiceInterruptionPolicy.ShouldInterrupt"/>.</param>
 public readonly record struct VoiceInterruptionWindow(Guid SessionId, long FirstSample, int SpeakingTurn,
-    bool Reset, ReadOnlyMemory<float> Samples);
+    bool Reset, ReadOnlyMemory<float> Samples)
+{
+    /// <summary>Borrowed prefix of the next window for classifiers that need overlapping feature frames.</summary>
+    public ReadOnlyMemory<float> Lookahead { get; init; }
+}
 
 /// <summary>Optional per-call classifier for deciding whether overlapping speech should stop an audible reply.</summary>
 public interface IVoiceInterruptionPolicy
 {
+    /// <summary>Additional samples needed beyond the window, up to one 20 ms frame. Fixed at session start.</summary>
+    int LookaheadSamples => 0;
+
     /// <summary>Runs serially off the audio thread. Honor cancellation promptly when the call ends.</summary>
     /// <remarks>Overrides the probability and duration thresholds for interruption. Speech detection, endpointing
     /// and the configured holdoff still apply. Throwing disables this policy for the rest of the call.</remarks>

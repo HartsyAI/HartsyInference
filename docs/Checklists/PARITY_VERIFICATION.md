@@ -203,6 +203,13 @@ calculation with maximum absolute error 6.37e-8 over 20 values (limit 1e-5). Cha
 frames left the first three selected rows bit-identical and changed the last by up to 0.00555.
 The trained 32-layer tower, GPU execution and live interruption accuracy have not been verified.
 
+On 2026-12-26 UTC, `FishAtdScorerParityTests` passed deterministic 16 kHz PCM through the 128-bin
+mel frontend, a two-layer synthetic encoder and one full-attention Qwen3.5 layer of width 8 on CPU F32.
+The three 320 ms windows covered startup with four silence blocks, continued decoding and a context reset
+with retained audio overlap. An independent NumPy F64 implementation recomputed the full causal sequence.
+All 24 logits agreed within 1.32e-7 (limit 1e-5). Replaying after a full reset reproduced the first window.
+The test does not cover trained weights, gated delta layers, hardware acceleration or microphone input.
+
 ### Voice agent (end to end)
 
 The phone-call gateway + voice host end-to-end verification that used to live in this section moved with

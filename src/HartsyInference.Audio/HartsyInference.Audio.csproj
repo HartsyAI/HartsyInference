@@ -21,6 +21,7 @@
     <!-- Test project needs access to internals (LstmCell, WeightNormFusion, codec sub-classes)
          so per-layer numerical correctness can be tested without lifting everything to public. -->
     <InternalsVisibleTo Include="HartsyInference.Audio.Tests" />
+    <InternalsVisibleTo Include="HartsyInference.Voice.Tests" />
     <!-- Dedicated phonemizer test project needs the internal dictionary/interpreter types to verify
          per-layer correctness against real espeak-ng data without lifting them to public. -->
     <InternalsVisibleTo Include="HartsyInference.Audio.Phonemizer.Tests" />
