@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.528
+
+- Added internal Loxi-Edit checks for offline requests, artifact identities, usable frames and attention cache size.
+
 ## alpha.527
 
 - Connected the streaming Wan 2.1 codec to Loxi-Edit and added a count of unused trailing frames. Trained editing remains pending.
