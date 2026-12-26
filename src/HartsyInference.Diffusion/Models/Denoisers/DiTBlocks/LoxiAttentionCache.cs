@@ -46,9 +46,9 @@ internal sealed class LoxiAttentionCache : IDisposable
     internal Window ForStep(int start, int step, Tensor keyCos, Tensor keySin, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        cancel.ThrowIfCancellationRequested();
         if (start != _start || step != _step)
             throw new InvalidOperationException($"Expected latent start {_start}, step {_step}. Got {start}, {step}.");
+        CheckCancellation(cancel);
         int rows = (start == 0 ? 5 : Math.Min(start, 5) + 3) * _tokens;
         TensorShape expected = new(rows, _headDim);
         if (keyCos.Shape != expected || keySin.Shape != expected || keyCos.DType != DType.F32 || keySin.DType != DType.F32)
@@ -64,6 +64,13 @@ internal sealed class LoxiAttentionCache : IDisposable
             _store.Clear(i);
         _start = _step = 0;
         _revision++;
+    }
+
+    private void CheckCancellation(CancellationToken cancel)
+    {
+        if (!cancel.IsCancellationRequested) return;
+        Reset();
+        cancel.ThrowIfCancellationRequested();
     }
 
     private (Tensor K, Tensor V) Apply(IBackend backend, Tensor k, Tensor v, long revision, Tensor cos, Tensor sin, CancellationToken cancel)
@@ -105,12 +112,12 @@ internal sealed class LoxiAttentionCache : IDisposable
             backend.Rotary(RotaryCall.Rows(keys, cos, sin, keys.Shape[0], _heads, _headDim,
                 RotaryPairing.Interleaved, RopeTableLayout.InterleavedPair));
             cancel.ThrowIfCancellationRequested();
-            _revision++;
             if (++_step == Steps)
             {
                 _step = 0;
                 _start = _start == 0 ? 2 : checked(_start + 1);
             }
+            _revision++;
             return (keys, values);
         }
         catch
@@ -186,10 +193,10 @@ internal sealed class LoxiAttentionCache : IDisposable
         internal void Validate(int heads, int headDim, int tokens)
         {
             ObjectDisposedException.ThrowIf(cache._disposed, cache);
-            cancel.ThrowIfCancellationRequested();
             if (revision != cache._revision || heads != cache._heads || headDim != cache._headDim
                 || tokens != (cache._start == 0 ? 5 : 2) * cache._tokens)
                 throw new InvalidOperationException("Loxi window does not match this block or pass.");
+            cache.CheckCancellation(cancel);
         }
 
         /// <inheritdoc/>

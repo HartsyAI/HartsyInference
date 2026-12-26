@@ -175,11 +175,13 @@ present remains untested.
   an independent NumPy complex F64 calculation within 5.88e-8 over 5,191,680 F32 entries,
   including duplicated pair components. This isolates table construction from slot selection.
 - [WanVideoBlock](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanVideoBlock.cs)
-  currently assigns the same rotation to Q and K. In
-  [AttentionLayer](../../src/HartsyInference.Core/Layers/Attention/AttentionLayer.cs), the tap observes
-  unrotated projections and KV rewrite follows rotation. Preserve raw keys, then rotate the gathered
-  window at its new positions. A queue of already rotated keys would accumulate the wrong time offsets.
-  WanForwardCaches can retain fixed conditioning work separately from this per-step state.
+  rotates only Q when given a [Loxi window](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/LoxiAttentionCache.cs).
+  The rewrite receives normalized, unrotated K from [AttentionLayer](../../src/HartsyInference.Core/Layers/Attention/AttentionLayer.cs)
+  and rotates the gathered keys at their current positions. One cache serves one layer of one clip.
+  Both steps of each expert read the same previous history. Storing only the later step's G rows
+  implements the copy-back rule without retaining the temporary D rows. Four independent two-frame
+  anchors and two four-frame histories take 16 persistent frame pairs per layer. This excludes the
+  active window and its temporary tensors. F16 uses the same bytes per element as BF16 and F32 uses twice as many.
 
 ## Open checks
 
