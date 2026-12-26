@@ -8,7 +8,7 @@ using Session = HartsyInference.Diffusion.Models.Denoisers.WanVideoTransformer.L
 namespace HartsyInference.Diffusion.Tests;
 
 [Collection(GlobalKnobStore.Name)]
-public sealed class LoxiVideoSessionTests : IDisposable
+public sealed partial class LoxiVideoSessionTests : IDisposable
 {
     private readonly CpuBackend _backend = new();
     private readonly TinyWanCheckpoint _weights = new(16);

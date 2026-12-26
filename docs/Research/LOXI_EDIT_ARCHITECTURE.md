@@ -98,6 +98,10 @@ The driver seeds PyTorch with 43. A matching integer seed alone does not imply m
 - For N driving frames the driver processes floor((N - 1) / 4) chunks. Require at least five frames.
   The first consumes five frames and yields two latent times. Each later four-frame block adds one.
   Surface a trailing incomplete group to the caller. Do not silently change the advertised duration.
+  [LoxiClipPipeline](../../src/HartsyInference.Diffusion/Pipelines/LoxiClipPipeline.cs) reports both
+  counts before processing via Plan and again after Run. The caller supplies owned RGB groups of
+  one, then four frames and consumes decoded groups synchronously. The encoder normalizes latent
+  means and the decoder reverses that transform. Do not normalize again at the sampling boundary.
 - The codec grid is H/8 by W/8 with 16 channels. Each latent time contributes (H/16)(W/16) tokens.
   The trunk has 30 blocks, width 1,536, 12 heads of 128, FFN width 8,960 and epsilon 1e-6.
   Conditioning comes from the context array in replace.npz, cast to BF16. The interface exposes no
