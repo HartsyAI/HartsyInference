@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.533
+
+- Added local Dust 2B generation of editable Sand3D source from a description or up to four reference images.
+
 ## alpha.532
 
 - Added internal WearAct sampling across Wan layers for encoded garments and source clips.
