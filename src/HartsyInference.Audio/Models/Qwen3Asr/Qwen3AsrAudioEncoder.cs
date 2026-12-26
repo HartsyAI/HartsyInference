@@ -171,10 +171,10 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
     internal Tensor ForwardRotary(IBackend backend, Tensor mel, int frames, AttentionCallContext attention, ReadOnlySpan<int> outputRows)
         => Encode(backend, mel, frames, Qwen3AsrAttentionSpan.Full, attention, outputRows);
 
-    /// <summary>One complete convolution block. The caller commits or resets the stream after the projection head.</summary>
+    /// <summary>One incoming mel segment. The caller commits or resets the stream after the projection head.</summary>
     internal Tensor ForwardBlock(IBackend backend, Tensor mel, AttentionCallContext attention, StreamingEncoderAttention stream,
         CancellationToken cancellationToken)
-        => Encode(backend, mel, _cfg.ChunkFrames, Qwen3AsrAttentionSpan.Full, attention, default, stream, cancellationToken);
+        => Encode(backend, mel, (int)mel.Shape[1], Qwen3AsrAttentionSpan.Full, attention, default, stream, cancellationToken);
 
     private Tensor Encode(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span,
         AttentionCallContext attention, ReadOnlySpan<int> outputRows, StreamingEncoderAttention? stream = null,

@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.516
+
+- Fish Realtime1-Mini Thinker accepts 16 kHz microphone audio, including the final partial block.
+
 ## alpha.515
 
 - Audio can stream Fish Realtime1-Mini Thinker mel blocks into language-model embeddings.
