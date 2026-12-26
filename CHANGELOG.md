@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.510
+
+- Voice sessions can use a streaming interruption classifier while microphone capture and speech endpointing continue.
+
 ## alpha.509
 
 ## alpha.508

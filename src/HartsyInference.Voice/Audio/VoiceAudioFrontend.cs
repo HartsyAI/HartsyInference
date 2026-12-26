@@ -110,6 +110,23 @@ internal sealed class VoiceAudioFrontend : IDisposable
     /// <summary>Whether the VAD has a speech segment open.</summary>
     public bool InSpeech => _vad.InSpeech;
 
+    /// <summary>While a classifier is healthy, defer the speech detector's interruption decision to it.</summary>
+    internal bool UseInterruptionPolicy { get; set; }
+
+    /// <summary>Identify the open utterance, so a late result cannot interrupt on behalf of another speaker segment.</summary>
+    internal long SpeechStart => _vad.SpeechStartSample;
+
+    /// <summary>Only accept a policy decision for an armed, audible reply with active speech.</summary>
+    internal bool CanInterrupt(int turn) => _bargeInEnabled && turn != 0 && _observedTurn == turn && _bargeInTurn != turn
+        && _vad.InSpeech && ClockSamples - _speakingSince >= _bargeInHoldoffSamples;
+
+    /// <summary>Keep the interrupted utterance for transcription after a successful reply flush.</summary>
+    internal void RecordInterruption(int turn)
+    {
+        _bargeInTurn = turn;
+        _bargeInClock = ClockSamples;
+    }
+
     /// <summary>Speech probability of the last VAD chunk.</summary>
     public float LastProbability => _vad.LastProbability;
 
@@ -317,7 +334,7 @@ internal sealed class VoiceAudioFrontend : IDisposable
             _speakingSince = windowStart;
             _bargeInRun = 0;
         }
-        if (turn == _bargeInTurn || windowStart - _speakingSince < _bargeInHoldoffSamples)
+        if (UseInterruptionPolicy || turn == _bargeInTurn || windowStart - _speakingSince < _bargeInHoldoffSamples)
         {
             return VoiceFrameEvents.None;
         }
