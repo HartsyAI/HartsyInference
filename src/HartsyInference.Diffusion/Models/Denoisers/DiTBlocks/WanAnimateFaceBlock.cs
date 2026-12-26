@@ -44,7 +44,11 @@ public sealed unsafe class WanAnimateFaceBlock(int dim, int heads, int headDim, 
         }
         // The projections, the per-head RMS norm on Q and K, the attention and the output projection are the shared layer's.
         _layer = new AttentionLayer(
-            new AttentionLayerConfig { Heads = _heads, KvHeads = _heads, HeadDim = _headDim, QkNorm = AttentionQkNorm.PerHead, ComputeDType = DType.F32 },
+            new AttentionLayerConfig
+            {
+                Heads = _heads, KvHeads = _heads, HeadDim = _headDim, QkNorm = AttentionQkNorm.PerHead,
+                ComputeDType = DType.F32, PreserveF32QueryAndOutputInputs = true,
+            },
             new AttentionLayerWeights
             {
                 Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = _kB, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,

@@ -7,6 +7,23 @@ internal static partial class CublasLtApi
 {
     private const string LibName = "cublasLt";
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct MatmulAlgo
+    {
+        public fixed ulong Data[8];
+    }
+
+    // cublasLtMatmulHeuristicResult_t in CUDA 12/13 (96 bytes on supported x64 targets).
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct HeuristicResult
+    {
+        public MatmulAlgo Algo;
+        public nuint WorkspaceSize;
+        public int State;
+        public float WavesCount;
+        public fixed int Reserved[4];
+    }
+
     // ── Handle Management ───────────────────────────────────────────────
 
     [LibraryImport(LibName, EntryPoint = "cublasLtCreate")]

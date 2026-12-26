@@ -95,7 +95,7 @@ public sealed class LongCatInt8DeviceVsHostCudaTests
         using Tensor input = RandomInput();
         using CudaBackend backend = GpuDevices.OpenCuda();
 
-        float[] oldRoute = Linear(backend, input, dense);
+        float[] oldRoute = CudaDenseReference.Evaluate(backend, () => Linear(backend, input, dense));
         float[] got = Linear(backend, input, weight);
         AssertSameBits(oldRoute, got, "another family's forced-float32 weight (host fallback, BF16 GEMM)");
     }

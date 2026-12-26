@@ -194,10 +194,10 @@ public sealed partial class CudaBackend
             }
             GpuTransferHelper.CacheActivation(xn, pXn, bytes);
         }
-        Linear(low, xn, down, null);
+        LinearF32Input(low, xn, down);
         Scale(low, low, 1f / n);
         Silu(low, low);
-        Linear(gate, low, up, null);
+        LinearF32Input(gate, low, up);
         using (OpScope _op = EnterOp())
         {
             ulong pGate = GpuTransferHelper.CopyToDevice(gate), pXn = GpuTransferHelper.CopyToDevice(xn);
@@ -220,7 +220,7 @@ public sealed partial class CudaBackend
             GpuTransferHelper.CacheActivation(mixed, pMixed, bytes);
         }
         if (injectWeight is null) return;
-        Linear(inject!, xn, injectWeight, null);
+        LinearF32Input(inject!, xn, injectWeight);
         Scale(inject!, inject!, 1f / n);
         Sigmoid(inject!, inject!);
         Scale(inject!, inject!, 2f);

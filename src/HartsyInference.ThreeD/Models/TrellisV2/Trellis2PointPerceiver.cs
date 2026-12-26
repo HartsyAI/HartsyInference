@@ -291,9 +291,10 @@ public sealed class Trellis2PointPerceiver
         using Tensor kvNormed = new(context.Shape, DType.F32);
         backend.LayerNorm(kvNormed, context, _weights[b + "norm_kv.weight"], _weights[b + "norm_kv.bias"], NormEps);
         using Tensor key = new(context.Shape, DType.F32);
-        backend.Linear(key, kvNormed, qkv[1].Weight, qkv[1].Bias);
+        // The number of points in a chunk must not change the precision of its keys and values.
+        backend.LinearF32Input(key, kvNormed, qkv[1].Weight, qkv[1].Bias);
         using Tensor value = new(context.Shape, DType.F32);
-        backend.Linear(value, kvNormed, qkv[2].Weight, qkv[2].Bias);
+        backend.LinearF32Input(value, kvNormed, qkv[2].Weight, qkv[2].Bias);
 
         using Tensor attended = new(q.Shape, DType.F32);
         PerVoxelAttention(query.AsReadOnlySpan<float>(), key.AsReadOnlySpan<float>(), value.AsReadOnlySpan<float>(), lengths, attended.AsSpan<float>());

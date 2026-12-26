@@ -38,6 +38,21 @@ public sealed class Grog3DFlowGpuTests(ITestOutputHelper output)
         RunAll(backend);
     }
 
+    [Fact]
+    public void OnCuda_WithDynamicW8A8_EveryStageMatchesUpstream()
+    {
+        if (!CudaContext.IsAvailable())
+        {
+            output.WriteLine("SKIPPED: CUDA unavailable");
+            return;
+        }
+
+        using CudaBackend backend = new(0, PtxDir()) { EnableW8A8 = true, HighPrecisionGemm = false };
+        RunAll(backend);
+        Assert.True(backend.EnableW8A8);
+        Assert.False(backend.HighPrecisionGemm);
+    }
+
     /// <summary>The same on CUDA inside <see cref="ExactGemmScope"/> (plain F32 matrix multiplies and attention, no TF32): shows whether the CUDA numbers above come from TF32.</summary>
     [Fact]
     public void OnCuda_UnderExactGemm_EveryStageMatchesUpstream()

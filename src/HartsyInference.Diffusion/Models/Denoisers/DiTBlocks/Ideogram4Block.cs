@@ -188,7 +188,10 @@ public sealed unsafe class Ideogram4Block : IStreamingBlock
         System.Diagnostics.Stopwatch? attnSw = null;
         if (Ideogram4Profile.Enabled) { backend.Sync(); attnSw = System.Diagnostics.Stopwatch.StartNew(); }
         QkRotation mrope = new(QkRotationKind.RotateHalfPaired, cos, sin);
-        Tensor attn = _attention!.Forward(backend, mod1, mod1, new AttentionCallContext { QueryRotation = mrope, KeyRotation = mrope, Bias = attentionMask });
+        // Keep the attention projections floating while leaving the larger feed-forward layers eligible for INT8.
+        Tensor attn;
+        using (F32ProjectionScope.PreserveFloatingInputs(backend))
+            attn = _attention!.Forward(backend, mod1, mod1, new AttentionCallContext { QueryRotation = mrope, KeyRotation = mrope, Bias = attentionMask });
         if (Ideogram4Profile.Enabled) { backend.Sync(); Ideogram4Profile.AttentionMs += attnSw!.Elapsed.TotalMilliseconds; }
         mod1.Dispose();
 

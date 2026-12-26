@@ -71,7 +71,7 @@ public sealed class DsaIndexer : IDisposable
             throw new ArgumentException("keyStore must be F32 [capacity, HeadDim] with room for these positions.", nameof(keyStore));
         RequireRope(startPos + tokens);
         Tensor bias = _w.KeyNormBias ?? _ownedZeroBias ?? throw new ObjectDisposedException(nameof(DsaIndexer));
-        float[] k = HostOps.Project(_backend, x, tokens, _dim, _w.Wk, hd);
+        float[] k = HostOps.Project(_backend, x, tokens, _dim, _w.Wk, hd, preserveF32Input: true);
         HostOps.LayerNorm(_backend, k, hd, _w.KeyNormWeight, bias, _s.KeyNormEps);
         Rotate(k, [1, tokens, hd], HostOps.Range(startPos, tokens));
         if (_s.Hadamard) HostOps.Hadamard(_backend, k, hd);
@@ -102,12 +102,12 @@ public sealed class DsaIndexer : IDisposable
         width = Math.Min(_s.TopK, keyRows);
         if (keyRows == 0) return [];
 
-        float[] q = HostOps.Project(_backend, qLatent, tokens, _qLoraRank, _w.WqB, nh * hd);
+        float[] q = HostOps.Project(_backend, qLatent, tokens, _qLoraRank, _w.WqB, nh * hd, preserveF32Input: true);
         Rotate(q, [1, tokens, nh, hd], positions.ToArray());
         if (_s.Hadamard) HostOps.Hadamard(_backend, q, hd);
         HostOps.RoundTrip(_backend, q, hd, _s.QueryEncoding);
 
-        float[] weights = HostOps.Project(_backend, x, tokens, _dim, _w.WeightsProj, nh);
+        float[] weights = HostOps.Project(_backend, x, tokens, _dim, _w.WeightsProj, nh, preserveF32Input: true);
         float weightScale = 1f / MathF.Sqrt(hd) / MathF.Sqrt(nh);
         for (int i = 0; i < weights.Length; i++) weights[i] *= weightScale;
 

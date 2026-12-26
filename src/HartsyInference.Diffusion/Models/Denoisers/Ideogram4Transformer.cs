@@ -39,7 +39,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
     // their device copies; FreeWeights+Dispose on replacement (the Krea2Transformer _cachedTxt pattern).
     private IBackend? _cacheBackend;
     private Tensor? _cachedCond;
-    private (object? Text, object? References) _cachedCondKey;
+    private (object? Text, object? References, bool F16References) _cachedCondKey;
     private Tensor? _cachedCos, _cachedSin;
     private object? _cachedRopeKey;
 
@@ -192,14 +192,17 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
             throw new ArgumentException($"The role array does not mark rows {numText} to {numCond - 1}, and only those, as reference tokens.", nameof(indicator));
         _cacheBackend = backend;
 
+        // Match the image projections to the block policy. Regional attention requires F32 even on the F16 route.
+        bool f16Blocks = DitDtype.Act == DType.F16 && attentionMask is null;
+
         // ── Input embedding: the step-invariant [text, references] rows, then input_proj over the image rows only. ──
         Tensor imageRows = new Tensor(new TensorShape(batch, numImg, emb), DType.F32);
-        backend.Linear(imageRows, imageTokens, _inputProjW!, _inputProjB);
+        ProjectImageRows(backend, imageRows, imageTokens, _inputProjW!, _inputProjB, f16Blocks);
         Ideogram4DebugDump.Dump("input_proj", imageRows);
         Tensor h = imageRows;
         if (numCond > 0)
         {
-            Tensor cond = GetOrBuildConditioning(backend, llmTextFeatures, referenceTokens, numText, numRef, emb);
+            Tensor cond = GetOrBuildConditioning(backend, llmTextFeatures, referenceTokens, numText, numRef, emb, f16Blocks);
             h = new Tensor(new TensorShape(batch, seqLen, emb), DType.F32);
             backend.Concat(h, [cond, imageRows], dim: 1);
             imageRows.Dispose();
@@ -219,8 +222,6 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
 
         // ── Blocks ──
         // F16 hot path (numerics.ditF16): cast once at the loop boundary; the blocks follow the input dtype.
-        // Masked (regional) passes stay F32 — the additive-mask SDPA path is F32-only.
-        bool f16Blocks = DiTBlocks.DitDtype.Act == DType.F16 && attentionMask is null;
         Tensor cur = f16Blocks ? Utilities.DtypeCastHelper.EnsureDtype(backend, h, DType.F16) : h;
 
         // Across-step First-Block cache (QwenImageTransformer wiring): block 0 always runs and its output is
@@ -286,20 +287,29 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         {
             imgHidden = cur;
         }
-        Tensor outVel = ApplyFinalLayer(backend, imgHidden, adalnInput, batch, numImg, emb);
+        Tensor outVel = ApplyFinalLayer(backend, imgHidden, adalnInput, batch, numImg, emb, f16Blocks);
         imgHidden.Dispose();
         adalnInput.Dispose();
         Ideogram4DebugDump.DumpOutput(outVel);
         return outVel;
     }
 
+    // These rows use F32 storage in both modes. Keep ordinary dispatch on the mixed-precision path.
+    private static void ProjectImageRows(IBackend backend, Tensor output, Tensor input, Tensor weight, Tensor? bias, bool f16Blocks)
+    {
+        if (f16Blocks) backend.Linear(output, input, weight, bias);
+        else backend.LinearF32Input(output, input, weight, bias);
+    }
+
     /// <summary>Builds (or returns the cached) conditioning prefix <c>[1, numText + numRef, emb]</c>:
     /// <c>[llm_cond_proj(llm_cond_norm(text)) | ref_latent_proj(references)]</c>. Computed once per prompt instead of once per
     /// forward, and pinned on-device so per-step FreeActivations cannot evict it.</summary>
-    private Tensor GetOrBuildConditioning(IBackend backend, Tensor? llmTextFeatures, Tensor? referenceTokens, int numText, int numRef, int emb)
+    private Tensor GetOrBuildConditioning(IBackend backend, Tensor? llmTextFeatures, Tensor? referenceTokens, int numText, int numRef, int emb,
+        bool f16Blocks)
     {
+        bool f16References = numRef > 0 && f16Blocks;
         if (_cachedCond is not null && ReferenceEquals(_cachedCondKey.Text, llmTextFeatures)
-            && ReferenceEquals(_cachedCondKey.References, referenceTokens))
+            && ReferenceEquals(_cachedCondKey.References, referenceTokens) && _cachedCondKey.F16References == f16References)
         {
             return _cachedCond;
         }
@@ -323,7 +333,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         if (numRef > 0)
         {
             references = new Tensor(new TensorShape(1, numRef, emb), DType.F32);
-            backend.Linear(references, referenceTokens!, _refLatentProjW!, _refLatentProjB);
+            ProjectImageRows(backend, references, referenceTokens!, _refLatentProjW!, _refLatentProjB, f16Blocks);
         }
         Tensor cond = (text ?? references)!;
         if (text is not null && references is not null)
@@ -336,7 +346,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
 
         backend.PreloadWeights(new[] { cond });
         _cachedCond = cond;
-        _cachedCondKey = (llmTextFeatures, referenceTokens);
+        _cachedCondKey = (llmTextFeatures, referenceTokens, f16References);
         return cond;
     }
 
@@ -363,7 +373,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
     }
 
     /// <summary>Final layer: <c>linear(norm_final(x) * (1 + adaln(silu(c))))</c>. <c>norm_final</c> is non-affine LayerNorm (eps 1e-6); modulation is scale-only.</summary>
-    private Tensor ApplyFinalLayer(IBackend backend, Tensor x, Tensor adalnInput, int batch, int seqLen, int emb)
+    private Tensor ApplyFinalLayer(IBackend backend, Tensor x, Tensor adalnInput, int batch, int seqLen, int emb, bool f16Blocks)
     {
         // scale = 1 + adaln_modulation(silu(adaln_input))  — note the EXTRA silu (adaln_input is already silu'd).
         Tensor silu = new Tensor(adalnInput.Shape, DType.F32);
@@ -385,7 +395,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         scalePlus1.Dispose();
 
         Tensor outVel = new Tensor(new TensorShape(batch, seqLen, _config.InChannels), DType.F32);
-        backend.Linear(outVel, modulated, _finalLinearW!, _finalLinearB);
+        ProjectImageRows(backend, outVel, modulated, _finalLinearW!, _finalLinearB, f16Blocks);
         modulated.Dispose();
         return outVel;
     }

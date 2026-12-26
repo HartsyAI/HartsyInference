@@ -75,6 +75,9 @@ public sealed record AttentionLayerConfig
     /// <summary>How Q, K, V and the gate are projected.</summary>
     public AttentionProjection Projection { get; init; }
 
+    /// <summary>Keeps F32 query and output projection inputs on the ordinary floating GEMM path.</summary>
+    public bool PreserveF32QueryAndOutputInputs { get; init; }
+
     /// <summary>The QK normalization.</summary>
     public AttentionQkNorm QkNorm { get; init; }
 
@@ -148,6 +151,8 @@ public sealed record AttentionLayerConfig
             throw new ArgumentException("The equal-head token-major entry cannot serve grouped key/value heads; use TokenMajorGqa.");
         if (QkNorm == AttentionQkNorm.FullWidth && KvHeads != Heads)
             throw new ArgumentException("The full-width QK norm runs with equal query and key/value heads.");
+        if (PreserveF32QueryAndOutputInputs && (Projection != AttentionProjection.PerWeight || Gate != AttentionGate.None))
+            throw new ArgumentException("Preserving F32 query and output inputs requires ungated per-weight projections.");
         if (Gate == AttentionGate.PerHeadDoubledSigmoid && Projection != AttentionProjection.GroupedByInput)
             throw new ArgumentException("The per-head gate is projected with the query, grouped by input.");
         if (Projection is AttentionProjection.FusedSlice or AttentionProjection.FusedSplitNorm

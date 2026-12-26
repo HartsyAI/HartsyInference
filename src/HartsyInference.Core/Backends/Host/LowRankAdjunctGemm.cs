@@ -44,7 +44,7 @@ public static class LowRankAdjunctGemm
             if (term.Up is null)
             {
                 using Tensor fullDelta = new(deltaShape, output.DType);
-                backend.Linear(fullDelta, input, term.Down, null);
+                Project(backend, fullDelta, input, term.Down);
                 backend.Scale(fullDelta, fullDelta, term.EffectiveScale * outputDamp);
                 backend.Add(output, output, fullDelta);
                 continue;
@@ -52,12 +52,20 @@ public static class LowRankAdjunctGemm
             // The strength folds on the [M, rank] intermediate, not on the [M, outFeatures] result: same value, and
             // at LoRA ranks that is two orders of magnitude less traffic.
             using Tensor projected = new(new TensorShape(rows, term.Down.Shape[0]), output.DType);
-            backend.Linear(projected, input, term.Down, null);
+            Project(backend, projected, input, term.Down);
             backend.Scale(projected, projected, term.EffectiveScale * outputDamp);
             using Tensor delta = new(deltaShape, output.DType);
-            backend.Linear(delta, projected, term.Up, null);
+            Project(backend, delta, projected, term.Up);
             backend.Add(output, output, delta);
         }
+    }
+
+    private static void Project(IBackend backend, Tensor output, Tensor input, Tensor factor)
+    {
+        if (input.DType == DType.F32 && output.DType == DType.F32 && factor.DType == DType.F32)
+            backend.LinearF32Input(output, input, factor);
+        else
+            backend.Linear(output, input, factor, null);
     }
 
     /// <summary>Refuses an operand carrying an adjunct at an op that cannot apply one, naming the op so the miss is an error rather than a weaker-looking LoRA.</summary>

@@ -28,6 +28,26 @@ public sealed unsafe class Int8GemmExecutor : CublasLtExecutorBase
     /// 496-538 — that gap is a KERNEL problem (see VIDEO.md for their exact CUTLASS config), not a host one.</para></remarks>
     public void Run(ulong weight, ulong input, ulong outPtr, int m, int n, int k, nint stream)
     {
+        using PreparedMatmul plan = Prepare(m, n, k, allowUnsupported: false);
+        RunPrepared(weight, input, outPtr, in plan, stream);
+    }
+
+    /// <summary>Prepares the exact plain-TN plan before dynamic W8A8 changes buffer residency.</summary>
+    internal PreparedMatmul TryPrepare(int m, int n, int k) => Prepare(m, n, k, allowUnsupported: true);
+
+    /// <summary>Runs on the prepared descriptors and algorithm without querying the heuristic again.</summary>
+    internal void RunPrepared(ulong weight, ulong input, ulong outPtr, in PreparedMatmul plan, nint stream)
+    {
+        int alpha = 1, beta = 0;
+        CublasLtApi.MatmulAlgo algo = plan.Algo;
+        int status = Matmul(plan.Descriptor, &alpha, weight, plan.LayoutA, input, plan.LayoutB,
+            &beta, outPtr, plan.LayoutD, (nint)(&algo), stream);
+        if (status != CublasLtApi.CUBLAS_STATUS_SUCCESS)
+            throw new InvalidOperationException($"cublasLtMatmul int8 rc={status} for {plan.M}x{plan.N}x{plan.K}.");
+    }
+
+    private PreparedMatmul Prepare(int m, int n, int k, bool allowUnsupported)
+    {
         if (!IsSupported)
             throw new InvalidOperationException("Int8GemmExecutor.Run called without cuBLASLt support. Check IsSupported first.");
         ThrowIfDisposed();
@@ -46,24 +66,61 @@ public sealed unsafe class Int8GemmExecutor : CublasLtExecutorBase
             CublasLtApi.cublasLtMatmulPreferenceSetAttribute(
                 pref, CublasLtApi.CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsBytes, (nuint)sizeof(ulong)).ThrowOnCublasError();
 
-            byte* heuristic = stackalloc byte[128];
+            CublasLtApi.HeuristicResult heuristic = default;
             int hRc = CublasLtApi.cublasLtMatmulAlgoGetHeuristic(LtHandle, desc, layoutA, layoutB, layoutD, layoutD,
-                pref, 1, heuristic, out int returnedAlgoCount);
-            if (hRc != 0 || returnedAlgoCount < 1)
+                pref, 1, &heuristic, out int returnedAlgoCount);
+            if (allowUnsupported)
+            {
+                if (IsUnsupported(hRc))
+                    return default;
+                hRc.ThrowOnCublasError();
+                if (returnedAlgoCount == 0 || IsUnsupported(heuristic.State))
+                    return default;
+                heuristic.State.ThrowOnCublasError();
+                if (heuristic.WorkspaceSize > WorkspaceBytes)
+                    throw new InvalidOperationException($"cuBLASLt int8 heuristic exceeded the workspace limit for {m}x{n}x{k}.");
+            }
+            else if (hRc != CublasLtApi.CUBLAS_STATUS_SUCCESS || returnedAlgoCount < 1)
+            {
                 throw new InvalidOperationException(
                     $"cuBLASLt int8 heuristic found no algorithm for {m}x{n}x{k} (rc={hRc}, count={returnedAlgoCount}) — " +
                     "plain-layout int8 TN unsupported here; the COL32 interleaved path would be the fallback.");
+            }
 
-            int a = 1, beta = 0;
-            int mRc = Matmul(desc, &a, weight, layoutA, input, layoutB, &beta, outPtr, layoutD, (nint)heuristic, stream);
-            if (mRc != 0)
-                throw new InvalidOperationException($"cublasLtMatmul int8 rc={mRc} for {m}x{n}x{k}.");
+            PreparedMatmul plan = new(desc, layoutA, layoutB, layoutD, heuristic.Algo, m, n, k);
+            desc = layoutA = layoutB = layoutD = 0;
+            return plan;
         }
         finally
         {
             if (pref != 0) CublasLtApi.cublasLtMatmulPreferenceDestroy(pref);
             DestroyLayouts(layoutA, layoutB, layoutD);
             DestroyDesc(desc);
+        }
+    }
+
+    private static bool IsUnsupported(int status)
+        => status is CublasLtApi.CUBLAS_STATUS_NOT_SUPPORTED or CublasLtApi.CUBLAS_STATUS_ARCH_MISMATCH;
+
+    /// <summary>Owns the native descriptors for one INT8 GEMM; a default plan owns no resources.</summary>
+    internal readonly ref struct PreparedMatmul(nint desc, nint layoutA, nint layoutB, nint layoutD,
+        CublasLtApi.MatmulAlgo algo, int m, int n, int k)
+    {
+        internal readonly nint Descriptor = desc;
+        internal readonly nint LayoutA = layoutA;
+        internal readonly nint LayoutB = layoutB;
+        internal readonly nint LayoutD = layoutD;
+        internal readonly CublasLtApi.MatmulAlgo Algo = algo;
+        internal readonly int M = m;
+        internal readonly int N = n;
+        internal readonly int K = k;
+
+        internal bool IsSupported => Descriptor != 0;
+
+        public void Dispose()
+        {
+            DestroyLayouts(LayoutA, LayoutB, LayoutD);
+            DestroyDesc(Descriptor);
         }
     }
 }

@@ -5,6 +5,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Vulkan;
 using Xunit;
 using Xunit.Abstractions;
@@ -192,6 +193,20 @@ public sealed class AttentionMergeHeadsModuleTests(ITestOutputHelper output)
 
     // Recorded on the CPU backend before the merge moved onto the shared layer (batch 2, 3 frames).
     private static readonly float[] PocketCpuStats = [-573.892f, 578.72943f, -0.035805613f, -0.017486608f, -0.029979678f, -0.003725144f, -0.002890177f, 0.017869834f, 0.0026051404f, -0.011795155f];
+
+    [Fact]
+    public void PocketTtsOnlyLeavesFeedForwardLayersOnOrdinaryLinear()
+    {
+        using CpuBackend cpu = new();
+        List<(long Out, long In)> ordinary = [];
+        IBackend observed = ForwardingBackend.Create(cpu, (_, _, weight, _) =>
+        {
+            ordinary.Add((weight.Shape[0], weight.Shape[1]));
+            return false;
+        });
+        PocketForward(observed, 2, 3);
+        Assert.Equal(new[] { (2048L, 512L), (512L, 2048L), (2048L, 512L), (512L, 2048L) }, ordinary);
+    }
 
     [Fact]
     public void PocketTtsDecoderOnTheCpuMatchesItsRecordedOutput()

@@ -8,13 +8,16 @@ namespace HartsyInference.LLM.Transformer;
 /// <see cref="IBackend"/> op and copies the result back.</summary>
 internal static class HostOps
 {
-    /// <summary><c>y = x @ weight^T</c> through <see cref="IBackend.Linear"/>.</summary>
-    public static float[] Project(IBackend backend, ReadOnlySpan<float> x, int rows, int inDim, Tensor weight, int outDim)
+    /// <summary><c>y = x @ weight^T</c> with optional floating input for dense F32 weights. Packed weights keep their existing dispatch.</summary>
+    public static float[] Project(IBackend backend, ReadOnlySpan<float> x, int rows, int inDim, Tensor weight, int outDim, bool preserveF32Input = false)
     {
         if (x.Length != (long)rows * inDim) throw new ArgumentException($"x must hold {rows}x{inDim} values.", nameof(x));
         using Tensor input = HostMath.Tensor(x, rows, inDim);
         using Tensor output = new(new TensorShape(rows, outDim), DType.F32);
-        backend.Linear(output, input, weight, null);
+        if (preserveF32Input && weight.DType == DType.F32)
+            backend.LinearF32Input(output, input, weight);
+        else
+            backend.Linear(output, input, weight, null);
         return output.AsReadOnlySpan<float>().ToArray();
     }
 
