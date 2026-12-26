@@ -57,6 +57,35 @@ public sealed class LoxiAttentionCacheTests
     }
 
     [Fact]
+    public void HalfPrecisionKeysAndValuesSurviveTheFirstPrefixRead()
+    {
+        using CpuBackend backend = new();
+        using LoxiAttentionCache cache = new(backend, 1, 1, 2);
+        using Tensor cos = Filled(5, 2, 1);
+        using Tensor sin = Filled(5, 2, 0);
+        for (int i = 0; i <= 4; i++)
+        {
+            int rows = i == 4 ? 2 : 5;
+            Tensor k = new(new TensorShape(rows, 2), DType.F16);
+            Tensor v = new(k.Shape, DType.F16);
+            k.AsSpan<Half>().Fill((Half)(i + 1));
+            v.AsSpan<Half>().Fill((Half)(10 * (i + 1)));
+            (Tensor keys, Tensor values) = cache.ForStep(i == 4 ? 2 : 0, i % 4, cos, sin).Rewrite(backend, k, v);
+            using (keys)
+            using (values)
+            {
+                if (i != 4) continue;
+                ReadOnlySpan<int> expected = [1, 1, 2, 5, 5];
+                for (int j = 0; j < 10; j++)
+                {
+                    Assert.Equal((Half)expected[j / 2], keys.AsReadOnlySpan<Half>()[j]);
+                    Assert.Equal((Half)(10 * expected[j / 2]), values.AsReadOnlySpan<Half>()[j]);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void CancellationAndResetInvalidateThePreviousClip()
     {
         using CpuBackend backend = new();

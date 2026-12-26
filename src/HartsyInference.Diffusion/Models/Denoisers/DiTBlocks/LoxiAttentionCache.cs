@@ -17,7 +17,6 @@ internal sealed class LoxiAttentionCache : IDisposable
     private readonly int _heads;
     private readonly int _headDim;
     private readonly KvSegmentStore _store;
-    private readonly Tensor[] _parts = new Tensor[History + 2];
     private int _start;
     private int _step;
     private long _revision;
@@ -141,21 +140,22 @@ internal sealed class LoxiAttentionCache : IDisposable
         Tensor joined = new(new TensorShape((4 + history) * _tokens, live.Shape[1]), live.DType);
         try
         {
-            _parts[0] = keys ? _store.Keys(0, _step) : _store.Values(0, _step);
+            Tensor anchors = keys ? _store.Keys(0, _step) : _store.Values(0, _step);
+            // A full write first avoids uploading an uninitialized host buffer before the partial device writes.
+            StridedCopies.FillFrom(_backend, joined, anchors);
+            StridedCopies.ScatterAxis(_backend, joined, anchors, 0, 0);
             for (int i = 0; i < history; i++)
-                _parts[i + 1] = keys ? _store.Keys(bank, i) : _store.Values(bank, i);
-            _parts[history + 1] = live;
-            _backend.Concat(joined, _parts.AsSpan(0, history + 2), 0);
+            {
+                Tensor frame = keys ? _store.Keys(bank, i) : _store.Values(bank, i);
+                StridedCopies.ScatterAxis(_backend, joined, frame, 0, (2 + i) * _tokens);
+            }
+            StridedCopies.ScatterAxis(_backend, joined, live, 0, (2 + history) * _tokens);
             return joined;
         }
         catch
         {
             joined.Dispose();
             throw;
-        }
-        finally
-        {
-            Array.Clear(_parts);
         }
     }
 
