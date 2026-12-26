@@ -164,13 +164,14 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
     /// <summary>Encodes the first <paramref name="frames"/> columns of <paramref name="mel"/> <c>[NumMelBins, T]</c> to
     /// <c>[1, AudioTokens(frames), OutputDim]</c>; the caller owns the result.</summary>
     public Tensor Forward(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span = Qwen3AsrAttentionSpan.Full)
-        => Encode(backend, mel, frames, span, default);
+        => Encode(backend, mel, frames, span, default, default);
 
     /// <summary>Run a single attention segment with caller-supplied rotary positions in place of stem sinusoids.</summary>
-    internal Tensor ForwardRotary(IBackend backend, Tensor mel, int frames, AttentionCallContext attention)
-        => Encode(backend, mel, frames, Qwen3AsrAttentionSpan.Full, attention);
+    internal Tensor ForwardRotary(IBackend backend, Tensor mel, int frames, AttentionCallContext attention, ReadOnlySpan<int> outputRows)
+        => Encode(backend, mel, frames, Qwen3AsrAttentionSpan.Full, attention, outputRows);
 
-    private Tensor Encode(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span, AttentionCallContext attention)
+    private Tensor Encode(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span,
+        AttentionCallContext attention, ReadOnlySpan<int> outputRows)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(mel);
@@ -203,10 +204,15 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         bool addPositions = attention.QueryRotation.Kind == QkRotationKind.None;
         using Tensor stem = RunStem(backend, mel, stride, frames, chunks, padded, addPositions);
         using Tensor attended = RunLayers(backend, stem, valid, window, attention);
-        return Head(backend, attended, tokens);
+        if (outputRows.IsEmpty) return Head(backend, attended, tokens);
+
+        // The projection head acts independently on each row.
+        using Tensor selected = new(new TensorShape(1, outputRows.Length, _cfg.DModel), DType.F32);
+        backend.GatherRows(selected, attended, outputRows);
+        return Head(backend, selected, outputRows.Length);
     }
 
-    /// <summary>The stem over all chunks with positions added: <c>[chunks * Stem(padded), DModel]</c>.</summary>
+    /// <summary>The stem over all chunks with optional additive positions, shaped <c>[chunks * Stem(padded), DModel]</c>.</summary>
     private Tensor RunStem(IBackend backend, Tensor mel, int stride, int frames, int chunks, int padded, bool addPositions)
     {
         int d = _cfg.DModel;
