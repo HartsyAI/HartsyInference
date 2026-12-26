@@ -69,10 +69,7 @@ __device__ __forceinline__ unsigned int e8m0_of(float amax)
     return (unsigned int)(stored < 1 ? 1 : stored > 254 ? 254 : stored);
 }
 
-// float -> e4m3fn (bias 7, max normal 448, no inf; 0x7F/0xFF = NaN). Round-half-away-from-zero on
-// the mantissa (vs the IEEE ties-to-even a hardware cvt would do) — a <=0.5-ulp difference on exact
-// ties only, irrelevant for activation quantization. Values past the 448+16 rounding midpoint clamp
-// to +-448 (satfinite semantics: quantization must never emit NaN).
+// Round to nearest even, saturating overflow and infinities to +/-448. NaNs retain their sign.
 __device__ __forceinline__ unsigned char f32_to_e4m3(float f)
 {
     unsigned char sign = (unsigned char)((__float_as_uint(f) >> 24) & 0x80u);

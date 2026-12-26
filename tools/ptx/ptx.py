@@ -19,7 +19,7 @@ VERSION = "13.0.88"
 # These are sources. Missing generated modules must never be inferred to be handwritten.
 HANDWRITTEN = {
     name + ".ptx": "70" for name in """
-    broadcast_add_bf16 broadcast_add_f16 broadcast_add_f32 cast_bf16_f32 cast_f32_f16 cast_f8e4m3_f16
+    broadcast_add_bf16 broadcast_add_f16 broadcast_add_f32 cast_bf16_f32 cast_f32_f16
     elementwise_bf16 elementwise_f16 elementwise_f32 groupnorm_bf16 groupnorm_f16 groupnorm_f32
     groupnorm_silu_bf16 groupnorm_silu_f16 groupnorm_silu_f32 layernorm_bf16 layernorm_f16 layernorm_f32
     softmax_f16 softmax_f32 spatial_bf16 spatial_f16 spatial_f32 transpose_f16 transpose_f32

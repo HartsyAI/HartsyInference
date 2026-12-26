@@ -306,6 +306,15 @@ public sealed partial class CudaKernels : IDisposable
 
     // ── FP8 Cast Modules + Handles ────────────────────────────────────────
     private readonly CudaModule _castF8Module;
+    private readonly nint _castF16ToF8E4M3;
+    private readonly nint _castF8E5M2ToF16;
+    private readonly nint _castF8E4M3ToF32;
+    private readonly nint _castF8E5M2ToF32;
+    private readonly nint _castF16ToF8E5M2;
+    private readonly nint _castBf16ToF8E4M3;
+    private readonly nint _castBf16ToF8E5M2;
+    private readonly nint _castF32ToF8E4M3;
+    private readonly nint _castF32ToF8E5M2;
     private readonly nint _castF8E4M3ToF16;
 
     // ── FP8 Activation Quantization (native fp8 GEMM path) ───────────────
@@ -319,7 +328,6 @@ public sealed partial class CudaKernels : IDisposable
     private readonly CudaModule _castBf16Module;
     private readonly nint _castBf16ToF32;
     private readonly nint _castF32ToBf16;
-    private readonly nint _castF16ToF8E4M3;
 
     // ── GGUF Dequant Modules + Handles ───────────────────────────────────
 
@@ -865,6 +873,14 @@ public sealed partial class CudaKernels : IDisposable
 
         // ── FP8 Cast ─────────────────────────────────────────────────────
         _castF8Module = LoadOwnedModule(Ptx("cast_f8e4m3_f16"));
+        _castF8E5M2ToF16 = _castF8Module.GetFunction("cast_f8e5m2_to_f16");
+        _castF8E4M3ToF32 = _castF8Module.GetFunction("cast_f8e4m3_to_f32");
+        _castF8E5M2ToF32 = _castF8Module.GetFunction("cast_f8e5m2_to_f32");
+        _castF16ToF8E5M2 = _castF8Module.GetFunction("cast_f16_to_f8e5m2");
+        _castBf16ToF8E4M3 = _castF8Module.GetFunction("cast_bf16_to_f8e4m3");
+        _castBf16ToF8E5M2 = _castF8Module.GetFunction("cast_bf16_to_f8e5m2");
+        _castF32ToF8E4M3 = _castF8Module.GetFunction("cast_f32_to_f8e4m3");
+        _castF32ToF8E5M2 = _castF8Module.GetFunction("cast_f32_to_f8e5m2");
         _castF8E4M3ToF16 = _castF8Module.GetFunction("cast_f8e4m3_to_f16");
         _castF16ToF8E4M3 = _castF8Module.GetFunction("cast_f16_to_f8e4m3");
 
@@ -3485,6 +3501,27 @@ public sealed partial class CudaKernels : IDisposable
     /// <summary>Launches FP16 to FP8 E4M3 cast with saturation. Input is 2 bytes/element, output is 1 byte/element.</summary>
     public void LaunchCastF16ToF8E4M3(ulong output, ulong input, int count, nint stream)
         => LaunchUnaryImpl(_castF16ToF8E4M3, output, input, count, stream);
+
+    /// <summary>Decodes a checkpoint weight without applying its per-tensor GEMM scale.</summary>
+    internal void LaunchCastFromFp8(ulong output, ulong input, DType from, DType to, int count, nint stream)
+    {
+        bool e5 = from == DType.F8E5M2;
+        nint kernel = to == DType.F16 ? (e5 ? _castF8E5M2ToF16 : _castF8E4M3ToF16)
+            : to == DType.F32 ? (e5 ? _castF8E5M2ToF32 : _castF8E4M3ToF32)
+            : throw new NotSupportedException($"Unsupported FP8 cast from {from} to {to}.");
+        LaunchUnaryImpl(kernel, output, input, count, stream);
+    }
+
+    /// <summary>Rounds to the target FP8 format directly from the source precision.</summary>
+    internal void LaunchCastToFp8(ulong output, ulong input, DType from, DType to, int count, nint stream)
+    {
+        bool e5 = to == DType.F8E5M2;
+        nint kernel = from == DType.F16 ? (e5 ? _castF16ToF8E5M2 : _castF16ToF8E4M3)
+            : from == DType.BF16 ? (e5 ? _castBf16ToF8E5M2 : _castBf16ToF8E4M3)
+            : from == DType.F32 ? (e5 ? _castF32ToF8E5M2 : _castF32ToF8E4M3)
+            : throw new NotSupportedException($"Unsupported FP8 cast from {from} to {to}.");
+        LaunchUnaryImpl(kernel, output, input, count, stream);
+    }
 
     /// <summary>Block count the absmax pass-1 launches for <paramref name="count"/> elements; size the blockMax scratch buffer with this.</summary>
     public static int Fp8AbsMaxBlockCount(int count) => Math.Min(1024, (count + 255) / 256);
