@@ -71,9 +71,9 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 
 ## Turn detection
 
-**Fish Realtime1-Mini ATD** 🔧 The streaming mel frontend, causal audio encoder and turn decoder are available as components.
-[Component checks](PARITY_VERIFICATION.md#fish-realtime1-mini-atd) cover synthetic input and recorded scores.
-The language trunk, live scorer, checkpoint comparison and microphone tests remain open.
+**Fish Realtime1-Mini ATD** 🔧 The opt-in `FishAtdScorer` connects the streaming mel frontend, causal audio
+encoder, Qwen3.5 trunk and turn decoder. [Component checks](PARITY_VERIFICATION.md#fish-realtime1-mini-atd)
+cover reduced synthetic weights and recorded scores. Checkpoint comparison and microphone tests remain open.
 
 ## Wake word
 
