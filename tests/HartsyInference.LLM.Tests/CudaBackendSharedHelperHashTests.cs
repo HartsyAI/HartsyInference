@@ -190,6 +190,15 @@ public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
             Assert.Null(warmCapture);
             Assert.True(SameBytes(reference, cold) && SameBytes(reference, warm));
             Assert.False(SameBytes(reference, quantized));
+            using (F32ProjectionScope.PreserveFloatingInputs(backend))
+            {
+                (float[] scoped, DType? scopedCapture) = RunWithCapture(backend, input, dense, bias, m);
+                Assert.Null(scopedCapture);
+                Assert.True(SameBytes(reference, scoped));
+            }
+            (float[] resumed, DType? resumedCapture) = RunWithCapture(backend, input, dense, bias, m);
+            Assert.Equal(dense.DType, resumedCapture);
+            Assert.True(SameBytes(quantized, resumed));
             Assert.True(backend.EnableW8A8);
             output.WriteLine($"{dense.DType.Name} biased Linear admitted W8A8. Protected cold and cached results matched floating bytes.");
         }
