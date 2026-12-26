@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
@@ -70,8 +71,13 @@ public sealed class DustSourceService : IDisposable
         List<MRopeImageGrid> grids = [];
         try
         {
+            double visionMs = 0;
             if (views is { Count: > 0 })
+            {
+                long start = Stopwatch.GetTimestamp();
                 EncodeViews(backend, views, images, grids, cancel);
+                visionMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            }
             int[] ids = PromptIds(_tokenizer, _template, description, [.. grids.Select(grid => grid.Tokens)]);
             if (ids.Length > Context - maxTokens)
                 throw new ArgumentException("The Dust prompt and response budget exceed the context window.");
@@ -80,8 +86,10 @@ public sealed class DustSourceService : IDisposable
             try
             {
                 backend.PreloadWeights(_model.EnumerateWeights());
-                return Qwen35VlGenerator.Generate(_model, _tokenizer, backend, ids, _markers.ImagePadId,
+                cancel.ThrowIfCancellationRequested();
+                VisionGeneration output = Qwen35VlGenerator.Generate(_model, _tokenizer, backend, ids, _markers.ImagePadId,
                     images, [.. grids], maxTokens, greedy, cancel);
+                return output with { PrefillMilliseconds = output.PrefillMilliseconds + visionMs };
             }
             finally
             {
