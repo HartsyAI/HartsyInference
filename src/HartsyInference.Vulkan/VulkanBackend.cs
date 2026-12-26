@@ -1485,131 +1485,130 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
 
     #region Normalization
 
-    private void DispatchPerRowNorm(
-        string shader,
-        int storageBufs,
-        Tensor output,
-        Tensor input,
-        Tensor? weight,
-        Tensor? bias,
-        float eps,
-        int normDim,
-        int totalRows)
-    {
-        VulkanBuffer inBuf = GetBuffer(input);
-        VulkanBuffer? wBuf = weight is null ? null : GetBuffer(weight);
-        VulkanBuffer? bBuf = bias is null ? null : GetBuffer(bias);
-
-        // Norm weight/bias are FP32 in the shader signature regardless of activation dtype.
-        // Cast if user-supplied weight/bias are FP16.
-        VulkanBuffer? wOwned = null, bOwned = null;
-        VulkanBuffer? wEff = wBuf, bEff = bBuf;
-        if (weight is not null && weight.DType != DType.F32) (wEff, wOwned) = CastIfNeeded(weight, wBuf!, DType.F32);
-        if (bias is not null && bias.DType != DType.F32) (bEff, bOwned) = CastIfNeeded(bias, bBuf!, DType.F32);
-
-        ulong outBytes = (ulong)(output.ElementCount * output.DType.SizeInBytes);
-        VulkanBuffer outBuf = _xfer.AllocateDevice(outBytes);
-        try
-        {
-            uint local = 256;
-            ReadOnlySpan<SpecConstant> spec = new SpecConstant[]
-            {
-                SpecConstant.UInt(0, local), SpecConstant.UInt(1, 1), SpecConstant.UInt(2, 1)
-            };
-            VulkanKernel k = GetKernel(shader, storageBufs, spec);
-
-            Span<byte> pc = stackalloc byte[3 * 4];
-            BinaryWriteUInt(pc, 0, (uint)normDim);
-            BinaryWriteUInt(pc, 4, (uint)totalRows);
-            BinaryWriteFloat(pc, 8, eps);
-
-            // Build buffer list per shader expectation:
-            //   3 SSBO: x, weight, y          (rmsnorm)
-            //   4 SSBO: x, weight, bias, y    (layernorm, groupnorm, groupnorm_silu)
-            if (storageBufs == 3)
-            {
-                Span<ulong> bufs = stackalloc ulong[] { inBuf.Handle, wEff!.Handle, outBuf.Handle };
-                Dispatch(k, bufs, pc, (uint)totalRows, 1, 1);
-            }
-            else
-            {
-                Span<ulong> bufs = stackalloc ulong[] { inBuf.Handle, wEff!.Handle, bEff!.Handle, outBuf.Handle };
-                Dispatch(k, bufs, pc, (uint)totalRows, 1, 1);
-            }
-
-            CacheOutput(output, outBuf);
-        }
-        catch (Exception ex)
-        {
-            Logs.Error("Vulkan DispatchPerRowNorm dispatch failed", ex);
-            outBuf.Dispose();
-            throw;
-        }
-        finally
-        {
-            if (wOwned is not null) _xfer.FreeDevice(wOwned);
-            if (bOwned is not null) _xfer.FreeDevice(bOwned);
-        }
-    }
-
     public void GroupNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, int groups, float eps)
     {
+        ArgumentNullException.ThrowIfNull(bias);
         using OpScope _op = EnterOp();
-        DispatchGroupNorm(output, input, weight, bias, groups, eps, fused: false);
+        DispatchNorm("groupnorm", output, input, weight, bias, groups, eps);
     }
 
     public void GroupNormSilu(Tensor output, Tensor input, Tensor weight, Tensor bias, int groups, float eps)
     {
+        ArgumentNullException.ThrowIfNull(bias);
         using OpScope _op = EnterOp();
-        DispatchGroupNorm(output, input, weight, bias, groups, eps, fused: true);
+        DispatchNorm("groupnorm_silu", output, input, weight, bias, groups, eps);
     }
 
-    private void DispatchGroupNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, int groups, float eps, bool fused)
+    public void LayerNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, float eps)
     {
-        int N = (int)input.Shape[0];
-        int C = (int)input.Shape[1];
-        int H = input.Shape.Rank > 2 ? (int)input.Shape[2] : 1;
-        int W = input.Shape.Rank > 3 ? (int)input.Shape[3] : 1;
+        ArgumentNullException.ThrowIfNull(bias);
+        using OpScope _op = EnterOp();
+        DispatchNorm("layernorm", output, input, weight, bias, null, eps);
+    }
 
-        VulkanBuffer inBuf = GetBuffer(input);
-        VulkanBuffer wBuf = GetBuffer(weight);
-        VulkanBuffer bBuf = GetBuffer(bias);
+    /// <summary>Validates storage and dispatch extents before any uploads. A null group count selects last-axis normalization.</summary>
+    internal static (int Width, int Rows, int Spatial) NormGeometry(Tensor output, Tensor input, Tensor weight,
+        Tensor? bias, int? groups, uint maxGroupsX, uint maxBufferBytes)
+    {
+        int rank = input.Shape.Rank;
+        if (rank < (groups.HasValue ? 2 : 1))
+            throw new ArgumentException($"Missing normalization dimensions in {input.Shape}.", nameof(input));
+        if (output.DType != DType.F16 && output.DType != DType.F32 && output.DType != DType.BF16)
+            throw new NotSupportedException($"Unsupported Vulkan normalization output type {output.DType}.");
 
-        VulkanBuffer? wOwned = null, bOwned = null;
-        VulkanBuffer wEff = wBuf, bEff = bBuf;
-        if (weight.DType != DType.F32) { (wEff, wOwned) = CastIfNeeded(weight, wBuf, DType.F32); }
-        if (bias.DType != DType.F32) { (bEff, bOwned) = CastIfNeeded(bias, bBuf, DType.F32); }
+        // The shader reads and writes the input type. F16 -> BF16 also needs an intermediate F32 buffer.
+        int bytes = input.DType == DType.F16 && output.DType == DType.F16 ? sizeof(ushort) : sizeof(float);
+        long count = 1;
+        for (int i = 0; i < rank; i++)
+        {
+            long dim = input.Shape[i];
+            if (dim <= 0 || dim > maxBufferBytes / bytes / count)
+                throw new ArgumentException($"Unsupported Vulkan normalization shape {input.Shape}.", nameof(input));
+            count *= dim;
+        }
+        if (output.ElementCount != count)
+            throw new ArgumentException($"Normalization needs {count} outputs, got {output.ElementCount}.", nameof(output));
 
-        ulong outBytes = (ulong)(output.ElementCount * output.DType.SizeInBytes);
-        VulkanBuffer outBuf = _xfer.AllocateDevice(outBytes);
+        int width = (int)input.Shape[groups.HasValue ? 1 : rank - 1];
+        if (weight.ElementCount != width)
+            throw new ArgumentException($"Normalization needs {width} weights, got {weight.ElementCount}.", nameof(weight));
+        if (bias is not null && bias.ElementCount != width)
+            throw new ArgumentException($"Normalization needs {width} biases, got {bias.ElementCount}.", nameof(bias));
+        if ((long)width * sizeof(float) > maxBufferBytes)
+            throw new NotSupportedException($"Normalization affine width {width} exceeds the Vulkan storage buffer limit.");
+
+        int rows = (int)(count / width);
+        int spatial = 1;
+        if (groups is int g)
+        {
+            if (g <= 0 || width % g != 0)
+                throw new ArgumentException($"Group count {g} must positively divide {width} channels.", nameof(groups));
+            int batch = (int)input.Shape[0];
+            // The shader uses H and W only as H * W. Include every trailing axis of [B,C,T,H,W] clips.
+            spatial = rows / batch;
+            rows = batch * g;
+        }
+        if (rows > maxGroupsX || (input.DType != output.DType && GroupCount(count, LocalX1D) > maxGroupsX)
+            || ((weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32)) && GroupCount(width, LocalX1D) > maxGroupsX))
+            throw new NotSupportedException($"Normalization or a required cast exceeds the Vulkan X limit of {maxGroupsX}.");
+        return (width, rows, spatial);
+    }
+
+    private void DispatchNorm(string name, Tensor output, Tensor input, Tensor weight, Tensor? bias, int? groups, float eps)
+    {
+        string shader = name + DtypeSuffix(input.DType);
+        (int width, int rows, int spatial) = NormGeometry(output, input, weight, bias, groups,
+            Vk.MaxComputeWorkGroupCountX, Vk.MaxStorageBufferRange);
+        if (Vk.MaxComputeWorkGroupInvocations < LocalX1D || Vk.MaxComputeWorkGroupSizeX < LocalX1D
+            || Vk.SubgroupSize < LocalX1D / 64 || (Vk.SubgroupOps & VkSubgroupFeatureFlags.Arithmetic) == 0)
+            throw new NotSupportedException($"{name} requires a 256-thread workgroup with at most 64 arithmetic subgroups.");
+
+        if ((input.DType == DType.F16 || output.DType == DType.F16) && !Capabilities.SupportsF16)
+            throw new NotSupportedException($"{name} requires FP16 storage and arithmetic for half-precision activations.");
+        if (output.DType == DType.BF16 && !Vk.Storage16Bit)
+            throw new NotSupportedException($"{name} requires 16-bit storage for BF16 output.");
+
+        Span<byte> pc = stackalloc byte[groups.HasValue ? 24 : 12];
+        if (groups is int g)
+        {
+            BinaryWriteUInt(pc, 0, (uint)input.Shape[0]);
+            BinaryWriteUInt(pc, 4, (uint)width);
+            BinaryWriteUInt(pc, 8, (uint)spatial);
+            BinaryWriteUInt(pc, 12, 1);
+            BinaryWriteUInt(pc, 16, (uint)g);
+            BinaryWriteFloat(pc, 20, eps);
+        }
+        else
+        {
+            BinaryWriteUInt(pc, 0, (uint)width);
+            BinaryWriteUInt(pc, 4, (uint)rows);
+            BinaryWriteFloat(pc, 8, eps);
+        }
+
+        using Tensor? normalized = output.DType == input.DType ? null : new(input.Shape, input.DType);
+        VulkanBuffer? wOwned = null, bOwned = null, outBuf = null;
         try
         {
-            string shader = (fused ? "groupnorm_silu" : "groupnorm") + DtypeSuffix(input.DType);
-            uint local = 256;
-            ReadOnlySpan<SpecConstant> spec = new SpecConstant[]
+            VulkanKernel kernel = GetKernel(shader, bias is null ? 3 : 4, _default1DSpec);
+            Span<ulong> bufs = stackalloc ulong[bias is null ? 3 : 4];
+            bufs[0] = GetBuffer(input).Handle;
+            (VulkanBuffer w, wOwned) = CastIfNeeded(weight, GetBuffer(weight), DType.F32);
+            bufs[1] = w.Handle;
+            if (bias is not null)
             {
-                SpecConstant.UInt(0, local), SpecConstant.UInt(1, 1), SpecConstant.UInt(2, 1)
-            };
-            VulkanKernel k = GetKernel(shader, 4, spec);
-
-            Span<byte> pc = stackalloc byte[6 * 4];
-            BinaryWriteUInt(pc, 0, (uint)N);
-            BinaryWriteUInt(pc, 4, (uint)C);
-            BinaryWriteUInt(pc, 8, (uint)H);
-            BinaryWriteUInt(pc, 12, (uint)W);
-            BinaryWriteUInt(pc, 16, (uint)groups);
-            BinaryWriteFloat(pc, 20, eps);
-
-            Span<ulong> bufs = stackalloc ulong[] { inBuf.Handle, wEff.Handle, bEff.Handle, outBuf.Handle };
-            uint groupsX = (uint)(N * groups);
-            Dispatch(k, bufs, pc, groupsX, 1, 1);
-
-            CacheOutput(output, outBuf);
+                (VulkanBuffer b, bOwned) = CastIfNeeded(bias, GetBuffer(bias), DType.F32);
+                bufs[2] = b.Handle;
+            }
+            outBuf = _xfer.AllocateDevice((ulong)(input.ElementCount * input.DType.SizeInBytes));
+            bufs[^1] = outBuf.Handle;
+            Dispatch(kernel, bufs, pc, (uint)rows);
+            CacheOutput(normalized ?? output, outBuf);
+            outBuf = null;
         }
         catch (Exception ex)
         {
-            Logs.Error("Vulkan DispatchGroupNorm dispatch failed", ex);
-            outBuf.Dispose();
+            Logs.Error($"Vulkan {name} dispatch failed", ex);
+            outBuf?.Dispose();
             throw;
         }
         finally
@@ -1617,15 +1616,11 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             if (wOwned is not null) _xfer.FreeDevice(wOwned);
             if (bOwned is not null) _xfer.FreeDevice(bOwned);
         }
-    }
 
-    public void LayerNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, float eps)
-    {
-        using OpScope _op = EnterOp();
-        int normDim = (int)input.Shape[input.Shape.Rank - 1];
-        int totalRows = (int)(input.ElementCount / normDim);
-        string shader = "layernorm" + DtypeSuffix(input.DType);
-        DispatchPerRowNorm(shader, 4, output, input, weight, bias, eps, normDim, totalRows);
+        if (normalized is null) return;
+        if (output.DType == DType.F16) CastToF16(output, normalized);
+        else if (output.DType == DType.BF16) CastToBf16(output, normalized);
+        else CastToF32(output, normalized);
     }
 
     /// <summary>Per-token gated residual with the gate gather fused in.</summary>
@@ -1875,11 +1870,9 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
 
     public void RmsNorm(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
         using OpScope _op = EnterOp();
-        int normDim = (int)input.Shape[input.Shape.Rank - 1];
-        int totalRows = (int)(input.ElementCount / normDim);
-        string shader = "rmsnorm" + DtypeSuffix(input.DType);
-        DispatchPerRowNorm(shader, 3, output, input, weight, null, eps, normDim, totalRows);
+        DispatchNorm("rmsnorm", output, input, weight, null, null, eps);
     }
 
     public void GatedResidualLastDim(Tensor output, Tensor residual, Tensor value, Tensor gate)

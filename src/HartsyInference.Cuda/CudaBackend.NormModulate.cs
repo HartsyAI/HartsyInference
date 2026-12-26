@@ -18,6 +18,7 @@ public sealed partial class CudaBackend
             ValidateModulationWidth(call.Input);
         NormModulateGeometry g = NormModulateContract.Validate(call);
         if (g.Rows == 0) return;
+        CudaKernels.ValidateNormModulateWidth(call.Kind, call.Axis, call.Input.Shape[call.Input.Shape.Rank - 1]);
         if (call.Modulation.RowIndex is not null) ValidateModulationIndices(call.Modulation, g.Rows, g.Width);
         using OpScope _op = EnterOp();
         EnsureKernels();

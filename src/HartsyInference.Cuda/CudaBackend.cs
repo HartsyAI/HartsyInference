@@ -11,7 +11,6 @@ using HartsyInference.Cuda.Profiling;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Contracts;
 using HartsyInference.Core.Backends.Layout;
-using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Memory.Host;
 
@@ -3776,192 +3775,6 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     #region Normalization
 
-    /// <summary>Casts weight/bias down from F32 to <paramref name="target"/> (F16/BF16) — common for norm params in low-precision models.</summary>
-    /// <returns>Pointers to use (the originals when no cast was needed) plus any allocated cast buffers, which the caller must free.</returns>
-    // Any affine dtype other than the kernel's must be converted, not just F32 — an F16-checkpoint affine
-    // fed raw to the BF16 GroupNorm reads as garbage scale/shift (flat-gray output; caught by the SeedVR2
-    // BF16-VAE bring-up on the numz fp16 checkpoint, 2026-08-01).
-    private (ulong wPtr, ulong bPtr, ulong wCast, ulong bCast) CastAffineDownIfF32(
-        ulong pW, DType wDType, long wCount, ulong pB, DType bDType, long bCount, DType target)
-    {
-        ulong wPtr = pW, bPtr = pB, wCast = 0, bCast = 0;
-        if (wDType != target)
-        {
-            wCast = CudaMemory.Allocate((nuint)(wCount * target.SizeInBytes));
-            CastOnGpu(wCast, pW, wDType, target, wCount);
-            wPtr = wCast;
-        }
-        if (bDType != target)
-        {
-            bCast = CudaMemory.Allocate((nuint)(bCount * target.SizeInBytes));
-            CastOnGpu(bCast, pB, bDType, target, bCount);
-            bPtr = bCast;
-        }
-        return (wPtr, bPtr, wCast, bCast);
-    }
-
-    public void GroupNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, int groups, float eps)
-    {
-        using NvtxRange _nvtx = NvtxRange.Push("GroupNorm");
-        using OpScope _op = EnterOp();
-        EnsureKernels();
-
-        int batch = (int)input.Shape[0];
-        int channels = (int)input.Shape[1];
-        int spatial = 1;
-        for (int d = 2; d < input.Shape.Rank; d++)
-        {
-            spatial *= (int)input.Shape[d];
-        }
-
-        ulong pOut = 0, pIn = 0, pW = 0, pB = 0, pWCast = 0, pBCast = 0;
-        bool cachedOutput = false;
-        try
-        {
-            pIn = GpuTransferHelper.CopyToDevice(input);
-            pW = GpuTransferHelper.CopyToDevice(weight);
-            pB = GpuTransferHelper.CopyToDevice(bias);
-            nuint outBytes = GpuTransferHelper.ByteSize(output);
-            pOut = GpuTransferHelper.AllocateDevice(outBytes);
-
-            if (input.DType == DType.F16)
-            {
-                (ulong wPtr, ulong bPtr, pWCast, pBCast) = CastAffineDownIfF32(
-                    pW, weight.DType, weight.ElementCount, pB, bias.DType, bias.ElementCount, DType.F16);
-                _kernels!.LaunchGroupNormF16(
-                    pOut, pIn, wPtr, bPtr,
-                    batch, channels, spatial, groups, eps,
-                    _stream.Handle);
-            }
-            else if (input.DType == DType.BF16)
-            {
-                (ulong wPtr, ulong bPtr, pWCast, pBCast) = CastAffineDownIfF32(
-                    pW, weight.DType, weight.ElementCount, pB, bias.DType, bias.ElementCount, DType.BF16);
-                _kernels!.LaunchGroupNormBf16(
-                    pOut, pIn, wPtr, bPtr,
-                    batch, channels, spatial, groups, eps,
-                    _stream.Handle);
-            }
-            else
-            {
-                // F32 input path: the kernel reads weight/bias AS F32, so a F16/BF16 affine (common for repacked
-                // VAEs, e.g. HunyuanVideo) must be upcast to F32 first — otherwise its raw bytes are misread as F32
-                // (~1e38 garbage → washed-out / near-zero output). Mirrors the F16/BF16 paths' F32→low-precision cast.
-                ulong wPtr = pW, bPtr = pB;
-                if (weight.DType != DType.F32)
-                {
-                    pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    CastOnGpu(pWCast, pW, weight.DType, DType.F32, weight.ElementCount);
-                    wPtr = pWCast;
-                }
-                if (bias.DType != DType.F32)
-                {
-                    pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 4));
-                    CastOnGpu(pBCast, pB, bias.DType, DType.F32, bias.ElementCount);
-                    bPtr = pBCast;
-                }
-                _kernels!.LaunchGroupNorm(
-                    pOut, pIn, wPtr, bPtr,
-                    batch, channels, spatial, groups, eps,
-                    _stream.Handle);
-            }
-
-            GpuTransferHelper.CacheActivation(output, pOut, outBytes);
-            cachedOutput = true;
-        }
-        finally
-        {
-            if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-            GpuTransferHelper.FreeDevice(pIn);
-            GpuTransferHelper.FreeDevice(pW);
-            GpuTransferHelper.FreeDevice(pB);
-            if (pWCast != 0) CudaMemory.FreeAsync(pWCast, _stream.Handle);
-            if (pBCast != 0) CudaMemory.FreeAsync(pBCast, _stream.Handle);
-        }
-    }
-
-    public void LayerNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, float eps)
-    {
-        using NvtxRange _nvtx = NvtxRange.Push("LayerNorm");
-        using OpScope _op = EnterOp();
-        EnsureKernels();
-
-        int normDim = (int)input.Shape[input.Shape.Rank - 1];
-        int totalRows = (int)(input.ElementCount / normDim);
-
-        ulong pOut = 0, pIn = 0, pW = 0, pB = 0, pWCast = 0, pBCast = 0;
-        bool cachedOutput = false;
-        try
-        {
-            pIn = GpuTransferHelper.CopyToDevice(input);
-            pW = GpuTransferHelper.CopyToDevice(weight);
-            pB = GpuTransferHelper.CopyToDevice(bias);
-            nuint outBytes = GpuTransferHelper.ByteSize(output);
-            pOut = GpuTransferHelper.AllocateDevice(outBytes);
-
-            if (input.DType == DType.F16)
-            {
-                (ulong wPtr, ulong bPtr, pWCast, pBCast) = CastAffineDownIfF32(
-                    pW, weight.DType, weight.ElementCount, pB, bias.DType, bias.ElementCount, DType.F16);
-                _kernels!.LaunchLayerNormF16(
-                    pOut, pIn, wPtr, bPtr,
-                    normDim, totalRows, eps,
-                    _stream.Handle);
-            }
-            else if (input.DType == DType.BF16)
-            {
-                (ulong wPtr, ulong bPtr, pWCast, pBCast) = CastAffineDownIfF32(
-                    pW, weight.DType, weight.ElementCount, pB, bias.DType, bias.ElementCount, DType.BF16);
-                _kernels!.LaunchLayerNormBf16(
-                    pOut, pIn, wPtr, bPtr,
-                    normDim, totalRows, eps,
-                    _stream.Handle);
-            }
-            else
-            {
-                // F32-input path: the kernel reads weight/bias as F32, so cast F16/BF16 affine UP to F32 first.
-                // (A model cast to F16 keeps F16 norm affine; without this the F32 kernel reinterprets the F16
-                // bytes → garbage affine → near-zero output. Same dtype-mismatch class as GroupNormSilu.)
-                ulong wPtr = pW;
-                ulong bPtr = pB;
-                if (weight.DType == DType.F16 || weight.DType == DType.BF16)
-                {
-                    pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    if (weight.DType == DType.F16) _kernels!.LaunchCastF16ToF32(pWCast, pW, (int)weight.ElementCount, _stream.Handle);
-                    else _kernels!.LaunchCastBf16ToF32(pWCast, pW, (int)weight.ElementCount, _stream.Handle);
-                    wPtr = pWCast;
-                }
-                if (bias.DType == DType.F16 || bias.DType == DType.BF16)
-                {
-                    pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 4));
-                    if (bias.DType == DType.F16) _kernels!.LaunchCastF16ToF32(pBCast, pB, (int)bias.ElementCount, _stream.Handle);
-                    else _kernels!.LaunchCastBf16ToF32(pBCast, pB, (int)bias.ElementCount, _stream.Handle);
-                    bPtr = pBCast;
-                }
-                // An F16 output is an F32 residual stream feeding an F16 branch: normalized in F32 by the generic norm kernel, rounded once.
-                if (output.DType == DType.F16)
-                    _kernels!.LaunchNormModulate(pOut, pIn, wPtr, bPtr, 0, 0, 0, NormKind.LayerNorm, NormAxis.LastDim, DType.F32, DType.F16, false, eps,
-                        new NormModulateGeometry(totalRows, normDim, 1, 0, normDim, 0, 0), _stream.Handle);
-                else if (output.DType == DType.F32)
-                    _kernels!.LaunchLayerNorm(pOut, pIn, wPtr, bPtr, normDim, totalRows, eps, _stream.Handle);
-                else
-                    throw new NotSupportedException($"CUDA LayerNorm writes an F32 input as F32 or F16, not {output.DType}.");
-            }
-
-            GpuTransferHelper.CacheActivation(output, pOut, outBytes);
-            cachedOutput = true;
-        }
-        finally
-        {
-            if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-            GpuTransferHelper.FreeDevice(pIn);
-            GpuTransferHelper.FreeDevice(pW);
-            GpuTransferHelper.FreeDevice(pB);
-            if (pWCast != 0) CudaMemory.FreeAsync(pWCast, _stream.Handle);
-            if (pBCast != 0) CudaMemory.FreeAsync(pBCast, _stream.Handle);
-        }
-    }
-
     /// <summary>Diagnostic counters for the prefill weight-cast paths; <see cref="DumpCastStats"/> logs them when a caller asks.</summary>
     /// <remarks>transient-because-budget-gate, transient-because-uncached-path (QuantizedMatMul / non-preloaded), and newly-cached casts.</remarks>
     private static long _castTransientGated, _castTransientUncachedPath, _castCachedNew;
@@ -3993,6 +3806,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public unsafe void RmsNormEmitQ8(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
         int rank = input.Shape.Rank;
         long lastDim = input.Shape[rank - 1];
         long rows = input.ElementCount / lastDim;
@@ -4030,13 +3844,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 GpuTransferHelper.FreeDevice(xd);
                 GpuTransferHelper.FreeDevice(xs);
             }
-            GpuTransferHelper.FreeDevice(pIn);
-            GpuTransferHelper.FreeDevice(pWeight);
+            GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
         }
     }
 
     public unsafe void RmsNorm(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        RmsNormContract.Validate(output, input, weight);
         using NvtxRange _nvtx = NvtxRange.Push("RmsNorm");
         using OpScope _op = EnterOp();
         int rank = input.Shape.Rank;
@@ -4066,8 +3880,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -4093,8 +3906,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -4120,8 +3932,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             finally
             {
                 if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
             return;
         }
@@ -4179,8 +3990,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (pWeightF32 != 0) GpuTransferHelper.FreeDevice(pWeightF32);
                 if (pOutF32 != 0) GpuTransferHelper.FreeDevice(pOutF32);
                 if (!cachedOutput && pOut != 0) GpuTransferHelper.FreeDevice(pOut);
-                GpuTransferHelper.FreeDevice(pIn);
-                GpuTransferHelper.FreeDevice(pWeight);
+                GpuTransferHelper.FreeDistinctInputs([pIn, pWeight]);
             }
         }
     }
@@ -4900,9 +4710,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void AddRmsNorm(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateResidual(residOut, normOut, a, b, weight);
         using NvtxRange _nvtx = NvtxRange.Push("AddRmsNorm");
         // Unfused composition for the dtypes the fused kernel lacks; an ((IBackend)this) hop would re-enter here.
-        if (residOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
+        if (residOut.DType != DType.F32 || normOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
         {
             Add(residOut, a, b);
             RmsNorm(normOut, residOut, weight, eps);
@@ -4929,18 +4740,18 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput) { GpuTransferHelper.FreeDevice(pResid); GpuTransferHelper.FreeDevice(pNorm); }
         }
     }
 
     public void AddRmsNormEmitQ8(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateResidual(residOut, normOut, a, b, weight);
         int normDim = (int)weight.ElementCount;
         long rows = a.ElementCount / normDim;
         if (!_quantAtProducer || !EnableDp4aGemv || rows != 1 || normDim % 32 != 0
-            || residOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
+            || residOut.DType != DType.F32 || normOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
         {
             AddRmsNorm(residOut, normOut, a, b, weight, eps);
             return;
@@ -4967,8 +4778,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -4982,9 +4792,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void NormAddRmsNormEmitQ8(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor w1, Tensor w2, float eps)
     {
+        RmsNormContract.ValidateNormAdd(residOut, a, b, w1);
+        RmsNormContract.Validate(normOut, residOut, w2);
         int normDim = (int)w2.ElementCount;
         long rows = a.ElementCount / normDim;
-        if (residOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32
+        if (residOut.DType != DType.F32 || normOut.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32
             || w1.DType != DType.F32 || w2.DType != DType.F32 || (int)w1.ElementCount != normDim)
         {
             // Unfused composition for the dtypes the fused kernel lacks; an ((IBackend)this) hop would re-enter here.
@@ -5017,10 +4829,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW1);
-            GpuTransferHelper.FreeDevice(pW2);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW1, pW2]);
             if (!cachedOutput)
             {
                 GpuTransferHelper.FreeDevice(pResid);
@@ -5034,6 +4843,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void RmsNormAdd(Tensor output, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateNormAdd(output, a, b, weight);
         int normDim = (int)weight.ElementCount;
         long rows = a.ElementCount / normDim;
         if (output.DType != DType.F32 || a.DType != DType.F32 || b.DType != DType.F32 || weight.DType != DType.F32)
@@ -5062,9 +4872,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         finally
         {
-            GpuTransferHelper.FreeDevice(pA);
-            GpuTransferHelper.FreeDevice(pB);
-            GpuTransferHelper.FreeDevice(pW);
+            GpuTransferHelper.FreeDistinctInputs([pA, pB, pW]);
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
         }
     }
@@ -5561,124 +5369,6 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pIn);
-        }
-    }
-
-    /// <summary>Fused GroupNorm + SiLU via single PTX kernel. Eliminates intermediate allocation.</summary>
-    public void GroupNormSilu(Tensor output, Tensor input, Tensor weight, Tensor bias, int groups, float eps)
-    {
-        using NvtxRange _nvtx = NvtxRange.Push("GroupNormSilu");
-        using OpScope _op = EnterOp();
-        EnsureKernels();
-
-        int batch = (int)input.Shape[0];
-        int channels = (int)input.Shape[1];
-        int spatial = 1;
-        for (int d = 2; d < input.Shape.Rank; d++)
-        {
-            spatial *= (int)input.Shape[d];
-        }
-
-        ulong pOut = 0, pIn = 0, pW = 0, pB = 0, pWCast = 0, pBCast = 0;
-        bool cachedOutput = false;
-        try
-        {
-            pIn = GpuTransferHelper.CopyToDevice(input);
-            pW = GpuTransferHelper.CopyToDevice(weight);
-            pB = GpuTransferHelper.CopyToDevice(bias);
-            nuint outBytes = GpuTransferHelper.ByteSize(output);
-            pOut = GpuTransferHelper.AllocateDevice(outBytes);
-
-            if (input.DType == DType.F16)
-            {
-                // Cast weight/bias to F16 if stored as F32 (common for norm params in FP16 models)
-                ulong wPtr = pW;
-                ulong bPtr = pB;
-                if (weight.DType == DType.F32)
-                {
-                    pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 2));
-                    _kernels!.LaunchCastF32ToF16(pWCast, pW, (int)weight.ElementCount, _stream.Handle);
-                    wPtr = pWCast;
-                }
-                if (bias.DType == DType.F32)
-                {
-                    pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 2));
-                    _kernels!.LaunchCastF32ToF16(pBCast, pB, (int)bias.ElementCount, _stream.Handle);
-                    bPtr = pBCast;
-                }
-                _kernels!.LaunchGroupNormSiluF16(
-                    pOut, pIn, wPtr, bPtr,
-                    batch, channels, spatial, groups, eps,
-                    _stream.Handle);
-            }
-            else if (input.DType == DType.BF16)
-            {
-                // BF16 path: chosen for SDXL VAE so resnet activations (which exceed
-                // F16's 65504 range) stay finite. Weights/biases must match BF16 — cast
-                // from F32 if needed. See PHASE_3_DEVIATIONS.md #36 for the F16-overflow
-                // pattern; same family of bug, different op site.
-                ulong wPtr = pW;
-                ulong bPtr = pB;
-                if (weight.DType == DType.F32)
-                {
-                    pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 2));
-                    _kernels!.LaunchCastF32ToBf16(pWCast, pW, (int)weight.ElementCount, _stream.Handle);
-                    wPtr = pWCast;
-                }
-                if (bias.DType == DType.F32)
-                {
-                    pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 2));
-                    _kernels!.LaunchCastF32ToBf16(pBCast, pB, (int)bias.ElementCount, _stream.Handle);
-                    bPtr = pBCast;
-                }
-                _kernels!.LaunchGroupNormSiluBf16(
-                    pOut, pIn, wPtr, bPtr,
-                    batch, channels, spatial, groups, eps,
-                    _stream.Handle);
-            }
-            else
-            {
-                // F32 activation path: the kernel reads weight/bias as F32. Norm params are often stored
-                // in a narrower dtype (e.g. the Flux.2 VAE ships BF16 norm weights while the latent stays
-                // F32) — cast them up to F32 first, else the kernel reinterprets BF16/F16 bytes as F32 and
-                // produces a wrong affine (washed-out decode). Mirrors the F16/BF16 paths above.
-                ulong wPtr = pW;
-                ulong bPtr = pB;
-                if (weight.DType == DType.BF16 || weight.DType == DType.F16)
-                {
-                    pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    if (weight.DType == DType.BF16)
-                        _kernels!.LaunchCastBf16ToF32(pWCast, pW, (int)weight.ElementCount, _stream.Handle);
-                    else
-                        _kernels!.LaunchCastF16ToF32(pWCast, pW, (int)weight.ElementCount, _stream.Handle);
-                    wPtr = pWCast;
-                }
-                if (bias.DType == DType.BF16 || bias.DType == DType.F16)
-                {
-                    pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 4));
-                    if (bias.DType == DType.BF16)
-                        _kernels!.LaunchCastBf16ToF32(pBCast, pB, (int)bias.ElementCount, _stream.Handle);
-                    else
-                        _kernels!.LaunchCastF16ToF32(pBCast, pB, (int)bias.ElementCount, _stream.Handle);
-                    bPtr = pBCast;
-                }
-                _kernels!.LaunchGroupNormSilu(
-                    pOut, pIn, wPtr, bPtr,
-                    batch, channels, spatial, groups, eps,
-                    _stream.Handle);
-            }
-
-            GpuTransferHelper.CacheActivation(output, pOut, outBytes);
-            cachedOutput = true;
-        }
-        finally
-        {
-            if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
-            GpuTransferHelper.FreeDevice(pIn);
-            GpuTransferHelper.FreeDevice(pW);
-            GpuTransferHelper.FreeDevice(pB);
-            if (pWCast != 0) CudaMemory.FreeAsync(pWCast, _stream.Handle);
-            if (pBCast != 0) CudaMemory.FreeAsync(pBCast, _stream.Handle);
         }
     }
 
@@ -8099,9 +7789,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             // F8 → F16 → F32 (two-step via temp buffer)
             ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
-            _kernels!.LaunchCastF8E4M3ToF16(temp, input, count, _stream.Handle);
-            _kernels!.LaunchCastF16ToF32(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
+            try
+            {
+                _kernels!.LaunchCastF8E4M3ToF16(temp, input, count, _stream.Handle);
+                _kernels!.LaunchCastF16ToF32(output, temp, count, _stream.Handle);
+            }
+            finally
+            {
+                CudaMemory.FreeAsync(temp, _stream.Handle);
+            }
         }
         else if (srcDtype.IsFp8 && dstDtype == DType.BF16)
             CastFp8ToBf16(output, input, srcDtype, count);
@@ -8139,17 +7835,29 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             // BF16 → F32 → F16 (lossy via temp F32 buffer)
             ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            _kernels!.LaunchCastBf16ToF32(temp, input, count, _stream.Handle);
-            _kernels!.LaunchCastF32ToF16(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
+            try
+            {
+                _kernels!.LaunchCastBf16ToF32(temp, input, count, _stream.Handle);
+                _kernels!.LaunchCastF32ToF16(output, temp, count, _stream.Handle);
+            }
+            finally
+            {
+                CudaMemory.FreeAsync(temp, _stream.Handle);
+            }
         }
         else if (srcDtype == DType.F16 && dstDtype == DType.BF16)
         {
             // F16 → F32 → BF16 (round-trip via F32)
             ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            _kernels!.LaunchCastF16ToF32(temp, input, count, _stream.Handle);
-            _kernels!.LaunchCastF32ToBf16(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
+            try
+            {
+                _kernels!.LaunchCastF16ToF32(temp, input, count, _stream.Handle);
+                _kernels!.LaunchCastF32ToBf16(output, temp, count, _stream.Handle);
+            }
+            finally
+            {
+                CudaMemory.FreeAsync(temp, _stream.Handle);
+            }
         }
         else
             throw new NotSupportedException($"GPU cast from {srcDtype} to {dstDtype} not supported.");
