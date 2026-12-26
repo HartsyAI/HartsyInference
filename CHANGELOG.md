@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.526
+
+- Connected both Wan experts to Loxi-Edit sampling with clip-scoped attention history. Trained video generation is pending.
+
 ## alpha.525
 
 - Added the four-step Loxi-Edit chunk sampler. Trained video generation is still pending.

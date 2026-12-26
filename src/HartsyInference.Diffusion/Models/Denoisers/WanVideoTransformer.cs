@@ -13,7 +13,7 @@ using HartsyInference.Core.Memory.Vram.Streaming;
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
 /// <summary>Wan-Video DiT (<c>WanTransformer3DModel</c>, Wan2.2 TI2V-5B), ported from diffusers. B=1 over a VAE latent <c>[1,48,T,H,W]</c>: Conv3d <c>(1,2,2)</c> patchify → 30 blocks (self-attn + per-head 3D RoPE / cross-attn to umT5 / FFN, 6-param AdaLN, FP32 LayerNorms) → final AdaLN + <c>proj_out</c> + unpatchify → <c>[1,48,T,H,W]</c>. Reuses backend ops + <see cref="DiTUtils"/> + (pipeline) the <c>Wan22VaeDecoder</c> + T5 encoder. See <c>docs/Research/WAN_VIDEO_ARCHITECTURE.md</c>.</summary>
-public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoiser
+public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamableDenoiser
 {
     private readonly WanVideoConfig _config;
     private readonly WanVideoBlock[] _blocks;
