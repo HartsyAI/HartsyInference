@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.515
+
+- Audio can stream Fish Realtime1-Mini Thinker mel blocks into language-model embeddings.
+
 ## alpha.514
 
 - Voice can score streaming Fish Realtime1-Mini ATD windows with a caller-provided checkpoint.

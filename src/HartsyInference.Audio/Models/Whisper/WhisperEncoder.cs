@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Diagnostics;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Tensors;
@@ -322,7 +323,8 @@ internal sealed unsafe class WhisperEncoderLayer
         _finalLnBias = WhisperOps.EnsureF32(weights[$"{prefix}.final_layer_norm.bias"]);
     }
 
-    public Tensor Forward(IBackend backend, Tensor hidden, AttentionCallContext attention = default)
+    public Tensor Forward(IBackend backend, Tensor hidden, AttentionCallContext attention = default,
+        StreamingEncoderAttention? stream = null, int layer = 0)
     {
         int batch = (int)hidden.Shape[0];
         int seqLen = (int)hidden.Shape[1];
@@ -333,7 +335,15 @@ internal sealed unsafe class WhisperEncoderLayer
         Tensor normed = new(shape, DType.F32);
         backend.LayerNorm(normed, hidden, _attnLnWeight!, _attnLnBias!, _cfg.LayerNormEps);
 
-        Tensor projected = _attn!.Forward(backend, normed, normed, attention with { ReleaseInputs = true });
+        Tensor projected;
+        if (stream is null)
+        {
+            projected = _attn!.Forward(backend, normed, normed, attention with { ReleaseInputs = true });
+        }
+        else
+        {
+            using (normed) projected = stream.Forward(backend, _attn!, normed, layer, attention);
+        }
 
         Tensor residual1 = new(shape, DType.F32);
         backend.Add(residual1, hidden, projected);

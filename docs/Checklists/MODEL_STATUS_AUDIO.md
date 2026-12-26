@@ -75,6 +75,13 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 encoder, Qwen3.5 trunk and turn decoder. [Component checks](PARITY_VERIFICATION.md#fish-realtime1-mini-atd)
 cover reduced synthetic weights and recorded scores. Checkpoint comparison and microphone tests remain open.
 
+## Speech input for language models
+
+**Fish Realtime1-Mini Thinker** 🔧 `FishThinkerAudioEncoder` turns one 128 by 100 mel block into 13
+embeddings of width 2048. [Reduced CPU checks](PARITY_VERIFICATION.md#fish-realtime1-mini-thinker)
+cover streaming, bounded attention and cancellation. PCM calibration, the trained tower and the language
+model integration remain open.
+
 ## Wake word
 
 | Model | Status | Notes |
