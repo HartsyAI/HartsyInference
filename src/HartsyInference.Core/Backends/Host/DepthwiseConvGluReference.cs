@@ -24,10 +24,15 @@ public static class DepthwiseConvGluReference
             throw new ArgumentException($"DepthwiseConvGlu taps must be F32, got {taps.DType.Name}.", nameof(taps));
         if (bias is not null && bias.DType != DType.F32)
             throw new ArgumentException($"DepthwiseConvGlu bias must be F32, got {bias.DType.Name}.", nameof(bias));
-        long pixels = (long)frames * height * width;
+        if (height - 1 > int.MaxValue - (kernel - 1) || width - 1 > int.MaxValue - (kernel - 1))
+            throw new ArgumentOutOfRangeException(nameof(kernel), "DepthwiseConvGlu padded coordinates must fit in Int32.");
+        long pixels = checked((long)frames * height * width);
         if (input.ElementCount % pixels != 0 || (input.ElementCount / pixels) % 2 != 0)
             throw new ArgumentException($"DepthwiseConvGlu input {input.Shape} is not {pixels} pixels of an even channel count.", nameof(input));
         long channels = input.ElementCount / pixels;
+        // The host loop addresses channels and the flattened kernel with signed int strides.
+        if (channels is <= 0 or > int.MaxValue || (long)kernel * kernel > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(input), "DepthwiseConvGlu needs positive Int32 channel and kernel strides.");
         long hidden = channels / 2;
         if (output.ElementCount != pixels * hidden)
             throw new ArgumentException($"DepthwiseConvGlu output {output.Shape} must hold {pixels} pixels of {hidden} channels.", nameof(output));

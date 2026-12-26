@@ -101,9 +101,22 @@ public sealed partial class CudaKernels
         }
     }
 
+    // The by-value kernel argument has eight slots and chunk_activate_f32 casts its in-row remainder to int.
+    internal static long ValidateChunkLaunch(int count, int activationCount, long rows, int width)
+    {
+        if (count is < 1 or > ChunkActivateReference.MaxChunks || count != activationCount)
+            throw new ArgumentException("Expected one activation per chunk within the CUDA argument capacity.", nameof(count));
+        if (width <= 0 || (long)count * width > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(width), "The packed CUDA row must fit in Int32.");
+        if (rows <= 0 || rows > long.MaxValue / sizeof(float) / width / count)
+            throw new ArgumentOutOfRangeException(nameof(rows));
+        return rows * width * count;
+    }
+
     /// <summary>Launches the chunk split of an F32 <c>[rows, count · width]</c> input into <paramref name="outputs"/> through <paramref name="activations"/>.</summary>
     public unsafe void LaunchChunkActivate(ReadOnlySpan<ulong> outputs, ulong input, ReadOnlySpan<ChunkActivation> activations, long rows, int width, nint stream)
     {
+        long total = ValidateChunkLaunch(outputs.Length, activations.Length, rows, width);
         ChunkActivateArgs args = new() { Rows = (ulong)rows, Width = width, Count = outputs.Length };
         for (int c = 0; c < outputs.Length; c++)
         {
@@ -113,7 +126,6 @@ public sealed partial class CudaKernels
         ulong inArg = input;
         void** a = stackalloc void*[2];
         a[0] = &inArg; a[1] = &args;
-        long total = rows * width * outputs.Length;
         uint grid = (uint)Math.Min((total + BlockSize - 1) / BlockSize, NormMaxBlocks);
         CudaDriverApi.cuLaunchKernel(_chunkActivateF32, grid, 1, 1, BlockSize, 1, 1, 0, stream, (nint)a, 0).ThrowOnError();
     }
