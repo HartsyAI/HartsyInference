@@ -54,6 +54,37 @@ public sealed class PackedMxfp4CudaTests
             Assert.True(MathF.Abs(want[i] - got[i]) <= 1e-3f * MathF.Max(1f, MathF.Abs(want[i])), $"y[{i}] host {want[i]} cuda {got[i]}");
     }
 
+    [Theory]
+    [InlineData(126, 7, 119, 6f, 118)]
+    [InlineData(126, 15, 119, -6f, 118)]
+    [InlineData(-126, 7, 253, 6f, 0)]
+    [InlineData(-149, 1, 253, 0.5f, -23)]
+    public void ExtremeFactorsPreserveFiniteProduct(int exponent, int code, int scaleByte, float magnitude, int resultExponent)
+    {
+        if (!CudaContext.IsAvailable()) { _output.WriteLine("SKIPPED: CUDA unavailable"); return; }
+        const int cols = 32;
+        byte[] packed = new byte[cols / 2];
+        packed[0] = (byte)code;
+        float[] x = new float[cols];
+        x[0] = MathF.ScaleB(1f, exponent);
+        using Tensor weight = Bytes(packed, 1, cols / 2);
+        using Tensor scale = Bytes([(byte)scaleByte], 1, 1);
+        QuantRecipe recipe = new()
+        {
+            Encoding = QuantEncoding.Mxfp4E8M0, Geometry = new BlockGeometry(1, 32), ScaleDType = DType.U8,
+            LogicalRows = 1, LogicalCols = cols, Scale = scale,
+        };
+        using Tensor input = Floats(x, 1, cols);
+        using Tensor actual = new(new TensorShape(1, 1), DType.F32);
+        using CudaBackend backend = new(0, PtxDir());
+        backend.Mxfp4LinearF32(actual, input, weight, recipe);
+        RequireDeviceKernel(backend);
+        backend.OffloadActivation(actual);
+
+        // The exact one-term dot avoids rounding either x * code or code * scale in isolation.
+        Assert.Equal(MathF.ScaleB(magnitude, resultExponent), actual.AsReadOnlySpan<float>()[0]);
+    }
+
     /// <summary>Fails the test when the MXFP4 module is not loaded: the backend would answer from the host reference, and the device
     /// path would not run.</summary>
     internal static void RequireDeviceKernel(CudaBackend backend)
