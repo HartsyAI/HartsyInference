@@ -51,7 +51,12 @@ extern "C" __global__ void absmax_finalize_scale(
         if (tid < s && sm[tid + s] > sm[tid]) sm[tid] = sm[tid + s];
         __syncthreads();
     }
-    if (tid == 0) scale[0] = sm[0] > 0.0f ? sm[0] / 448.0f : 1.0f;
+    if (tid == 0)
+    {
+        // A positive peak can round to a zero scale. Keep the smallest positive
+        // FP32 scale so even this case has a defined quantization grid.
+        scale[0] = sm[0] > 0.0f ? fmaxf(sm[0] / 448.0f, __uint_as_float(1u)) : 1.0f;
+    }
 }
 
 // out[i] = e4m3(x[i] * 448/amax), reading the dequant scale written by absmax_finalize_scale.
@@ -61,8 +66,7 @@ extern "C" __global__ void quant_f32_e4m3(
 {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float rs = 1.0f / scale[0];
-    out[i] = f32_to_e4m3(x[i] * rs);
+    out[i] = quantize_activation_e4m3(x[i], scale[0]);
 }
 
 // ── F16-activation twins (the Krea2 F16-activation path) ───────────────────────────────────────
@@ -99,6 +103,5 @@ extern "C" __global__ void quant_f16_e4m3(
 {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float rs = 1.0f / scale[0];
-    out[i] = f32_to_e4m3(h16_to_f32(x[i]) * rs);
+    out[i] = quantize_activation_e4m3(h16_to_f32(x[i]), scale[0]);
 }

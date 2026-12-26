@@ -154,3 +154,12 @@ __device__ __forceinline__ float h16_to_f32(unsigned short h)
     else { bits = sign | ((expo - 15u + 127u) << 23) | (mant << 13); }
     return __uint_as_float(bits);
 }
+
+// Dynamic and checkpoint scales share this path. At or below 2^-128 the
+// reciprocal overflows, so zero times the reciprocal would become NaN.
+// Keep the original multiply and rounding for all other scales.
+__device__ __forceinline__ unsigned char quantize_activation_e4m3(float x, float scale)
+{
+    float scaled = scale <= __uint_as_float(0x00200000u) ? __fdiv_rn(x, scale) : x * (1.0f / scale);
+    return f32_to_e4m3(scaled);
+}
