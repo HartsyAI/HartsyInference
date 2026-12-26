@@ -127,7 +127,14 @@ public sealed unsafe class Wav2Vec2Encoder
     /// <summary><see cref="EncodeAllLayers(IBackend, ReadOnlySpan{float})"/> with the conv features first resampled to
     /// <paramref name="featureFrames"/> frames (<c>align_corners=True</c> linear, before the feature projection), the way
     /// LongCat-Video-Avatar 1.0's wrapper sets the feature rate; 0 keeps the conv rate. The result has that many frames.</summary>
-    public Tensor EncodeAllLayers(IBackend backend, ReadOnlySpan<float> waveform, int featureFrames)
+    public Tensor EncodeAllLayers(IBackend backend, ReadOnlySpan<float> waveform, int featureFrames) =>
+        Encode(backend, waveform, featureFrames, allLayers: true);
+
+    /// <summary>Final [frames, hidden] representation for a projection head, without stacking intermediate states.</summary>
+    public Tensor EncodeFinal(IBackend backend, ReadOnlySpan<float> waveform) =>
+        Encode(backend, waveform, 0, allLayers: false);
+
+    private Tensor Encode(IBackend backend, ReadOnlySpan<float> waveform, int featureFrames, bool allLayers)
     {
         if (featureFrames < 0) throw new ArgumentOutOfRangeException(nameof(featureFrames), featureFrames, "Feature frame count is negative.");
         int samples = waveform.Length;
@@ -184,7 +191,7 @@ public sealed unsafe class Wav2Vec2Encoder
         AddPositionalConv(backend, hidden, t);
 
         int numStates = _config.NumHiddenStates;
-        Tensor stacked = new Tensor(new TensorShape(t, numStates, _config.Hidden), DType.F32);
+        Tensor? stacked = allLayers ? new Tensor(new TensorShape(t, numStates, _config.Hidden), DType.F32) : null;
         if (_config.StableLayerNorm)
         {
             // Stable (pre-norm, wav2vec2-large): NO layer_norm before the layers; harvest each layer's INPUT,
@@ -192,12 +199,13 @@ public sealed unsafe class Wav2Vec2Encoder
             Tensor h = hidden;
             for (int i = 0; i < _layers.Length; i++)
             {
-                WriteState(stacked, h, i, t, numStates);
+                if (stacked is not null) WriteState(stacked, h, i, t, numStates);
                 Tensor next = EncoderLayerStable(backend, h, _layers[i], t);
                 h.Dispose();
                 h = next;
             }
             Tensor final = new Tensor(h.Shape, DType.F32); backend.LayerNorm(final, h, _encNormW!, _encNormB!, _config.Eps); h.Dispose();
+            if (stacked is null) return final;
             WriteState(stacked, final, numStates - 1, t, numStates);
             final.Dispose();
         }
@@ -205,14 +213,15 @@ public sealed unsafe class Wav2Vec2Encoder
         {
             // Post-norm: encoder.layer_norm BEFORE the layers; hs[0] = the normed input, then after each layer.
             Tensor h = new Tensor(hidden.Shape, DType.F32); backend.LayerNorm(h, hidden, _encNormW!, _encNormB!, _config.Eps); hidden.Dispose();
-            WriteState(stacked, h, 0, t, numStates);
+            if (stacked is not null) WriteState(stacked, h, 0, t, numStates);
             for (int i = 0; i < _layers.Length; i++)
             {
                 Tensor next = EncoderLayer(backend, h, _layers[i], t);
                 h.Dispose();
                 h = next;
-                WriteState(stacked, h, i + 1, t, numStates);
+                if (stacked is not null) WriteState(stacked, h, i + 1, t, numStates);
             }
+            if (stacked is null) return h;
             h.Dispose();
         }
         return stacked;
