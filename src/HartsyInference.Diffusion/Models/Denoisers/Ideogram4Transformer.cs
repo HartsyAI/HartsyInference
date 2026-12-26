@@ -194,7 +194,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
 
         // ── Input embedding: the step-invariant [text, references] rows, then input_proj over the image rows only. ──
         Tensor imageRows = new Tensor(new TensorShape(batch, numImg, emb), DType.F32);
-        backend.Linear(imageRows, imageTokens, _inputProjW!, _inputProjB);
+        backend.LinearF32Input(imageRows, imageTokens, _inputProjW!, _inputProjB);
         Ideogram4DebugDump.Dump("input_proj", imageRows);
         Tensor h = imageRows;
         if (numCond > 0)
@@ -323,7 +323,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         if (numRef > 0)
         {
             references = new Tensor(new TensorShape(1, numRef, emb), DType.F32);
-            backend.Linear(references, referenceTokens!, _refLatentProjW!, _refLatentProjB);
+            backend.LinearF32Input(references, referenceTokens!, _refLatentProjW!, _refLatentProjB);
         }
         Tensor cond = (text ?? references)!;
         if (text is not null && references is not null)
@@ -385,7 +385,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         scalePlus1.Dispose();
 
         Tensor outVel = new Tensor(new TensorShape(batch, seqLen, _config.InChannels), DType.F32);
-        backend.Linear(outVel, modulated, _finalLinearW!, _finalLinearB);
+        backend.LinearF32Input(outVel, modulated, _finalLinearW!, _finalLinearB);
         modulated.Dispose();
         return outVel;
     }

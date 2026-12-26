@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
@@ -5,6 +6,7 @@ using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
@@ -61,6 +63,35 @@ public sealed class Ideogram46ParityTests : IDisposable
             attentionMask: null, referenceTokens: inputs.References);
         AssertRelRms(name, velocity, $"{name}.velocity_exact_rope", ExactRope);
         AssertRelRms(name, velocity, $"{name}.velocity", Released);
+    }
+
+    [Fact]
+    public void FloatingAttentionLeavesTheFeedForwardProjectionsEligibleForInt8()
+    {
+        using Ideogram4Transformer transformer = new(Tiny);
+        Dictionary<string, Tensor> weights = _weights.GetAllTensors();
+        transformer.LoadWeights(weights);
+        using Inputs inputs = InputsFor("two");
+        Dictionary<Tensor, bool> ordinary = new();
+        IBackend backend = _backend;
+        backend = ForwardingBackend.Create(_backend, (output, input, weight, _) =>
+        {
+            Assert.False(F32ProjectionScope.RequiresF32(backend, input.DType, weight.DType));
+            ordinary[weight] = F32ProjectionScope.PreservesFloatingInputs(backend, input.DType, output.DType);
+            return false;
+        });
+        using Tensor velocity = transformer.Forward(backend, inputs.Features, inputs.Noise, Timestep, inputs.Positions, inputs.Roles,
+            attentionMask: null, referenceTokens: inputs.References);
+        AssertRelRms("two", velocity, "two.velocity_exact_rope", ExactRope);
+        Assert.DoesNotContain(weights["input_proj.weight"], ordinary.Keys);
+        Assert.DoesNotContain(weights[Ideogram4Config.ReferenceMarker], ordinary.Keys);
+        Assert.DoesNotContain(weights["final_layer.linear.weight"], ordinary.Keys);
+        for (int i = 0; i < Tiny.NumLayers; i++)
+        {
+            Assert.True(ordinary[weights[$"layers.{i}.attention.qkv.weight"]]);
+            Assert.True(ordinary[weights[$"layers.{i}.attention.o.weight"]]);
+            Assert.False(ordinary[weights[$"layers.{i}.feed_forward.w2.weight"]]);
+        }
     }
 
     [Theory]
