@@ -11,6 +11,8 @@ internal static class LoxiChunkSampler
     private const float ExpertBoundary = 834f;
     private static readonly FlowRefineSchedule Schedule = new([1f, 0.9375f, 833.3333f / 1000f, 0.625f, 0f]);
 
+    internal static int Steps => Schedule.Steps;
+
     /// <summary>Return owned F32 latents for start 0 (two frames) or start 2, 3, ... (one frame).</summary>
     /// <param name="reference">One borrowed reference frame for the first chunk only.</param>
     /// <param name="driving">Borrowed driving frames in [1,16,T,H,W] order.</param>

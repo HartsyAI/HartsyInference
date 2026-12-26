@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Tests.Shared;
 using Xunit;
 using Session = HartsyInference.Diffusion.Models.Denoisers.WanVideoTransformer.LoxiVideoSession;
@@ -80,13 +81,17 @@ public sealed partial class LoxiVideoSessionTests : IDisposable
         _high.BeforeBlockForward = _ => high++;
         _low.BeforeBlockForward = _ => low++;
         using Session clip = Open();
+        Assert.Equal(LoxiAttentionCache.RetainedBytes(_high.Config, 8, 0, DType.F32), clip.HistoryBytes);
         using Tensor first = clip.Sample(_reference, _driving, Draw);
+        Assert.Equal(LoxiAttentionCache.RetainedBytes(_high.Config, 8, 1, DType.F32), clip.HistoryBytes);
         const long pairBytes = 2 * 8 * 256 * sizeof(float);
         for (int start = 2; start <= 9; start++)
         {
             Assert.Equal(start, clip.Start);
             using Tensor next = clip.Sample(null, _reference, Draw);
             Assert.Equal(2 * (8 + 2 * Math.Min(4, start)) * pairBytes, clip.HistoryBytes);
+            Assert.Equal(LoxiAttentionCache.RetainedBytes(_high.Config, 8, start, DType.F32), clip.HistoryBytes);
+            Assert.Equal(LoxiAttentionCache.RetainedBytes(_high.Config, 8, start, DType.F16), clip.HistoryBytes / 2);
             Assert.Equal(4 * start, high);
             Assert.Equal(high, low);
         }

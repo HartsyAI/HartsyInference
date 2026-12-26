@@ -41,6 +41,18 @@ internal sealed class LoxiAttentionCache : IDisposable
     /// <summary>Persistent K/V bytes, excluding the active attention operands.</summary>
     internal long Bytes => _store.Bytes;
 
+    /// <summary>Persistent K/V after complete chunks across all layers. Each step has two anchor
+    /// frames. Each pair of steps shares one capped history. Excludes active attention tensors.</summary>
+    internal static long RetainedBytes(WanVideoConfig config, int tokensPerFrame, int chunks, DType precision)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(tokensPerFrame, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(chunks);
+        if (precision != DType.F32 && precision != DType.F16)
+            throw new ArgumentException("Loxi history requires F32 or F16.", nameof(precision));
+        int pairs = chunks == 0 ? 0 : Steps * 2 + Steps / 2 * Math.Min(History, chunks);
+        return checked(2L * pairs * tokensPerFrame * config.InnerDim * config.NumLayers * precision.SizeInBytes);
+    }
+
     /// <summary>Bind one zero-based step at latent start 0, 2, 3, ... to borrowed full-window key tables.</summary>
     internal Window ForStep(int start, int step, Tensor keyCos, Tensor keySin, CancellationToken cancel = default)
     {

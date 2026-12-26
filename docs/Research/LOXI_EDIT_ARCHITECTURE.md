@@ -182,6 +182,13 @@ present remains untested.
   request and sampling rules over Wan loading. Use VideoService.PlanAsync before model or device work.
   Bind both expert identities, context, codec, frame grid, size, cache estimate and supported controls
   to the plan. Do not infer identity from the t2v label.
+  [LoxiEditPlan](../../src/HartsyInference.Engine/Planning/LoxiEditPlan.cs) checks these rules
+  against inspected metadata before registration. It preserves the probed frame rate, uses source
+  dimensions unless specified, and reports the completed prefix and the unused part of the requested
+  range. The estimate covers retained F32 K/V alone. The two experts and VAE use the Soul-AILab
+  digests. The DeepBeepMeep context digest is a candidate pending comparison with the original Git
+  blob. The future resolver must obtain the hashes from VideoCheckpointHashCache, bind the request
+  and recheck artifact stamps. A successful metadata check alone cannot authorize model loading.
 - Inspect Wan21VaeEncoder, Wan21VaeDecoder and Wan21VaeLatentNorm against the codec at the first
   one-frame input and each four-frame continuation. Validate normalization and causal padding.
 - Reuse [WanRope](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanRope.cs).
