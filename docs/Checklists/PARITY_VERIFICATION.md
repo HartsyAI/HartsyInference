@@ -237,6 +237,15 @@ steps matched a NumPy F64 full-sequence calculation within 1.05e-7 (limit 1e-5).
 one-shot CPU F32 prefill exactly. This is a synthetic state and alignment check. The trained MoE,
 Gated DeltaNet layers, token sampling and tool execution were outside this test.
 
+On 2026-12-26 UTC, `FishThinkerReplyTests` compared the service with manual greedy sampling on the
+same fixture. Twenty-millisecond chunks gave the same two token IDs as explicit blocks at 16,240,
+16,241 and 48,001 samples. The last case gave 115 then 110 in all 50 alternating warm pairs.
+The pinned Thinker chat template also ran with the related Drama3 tokenizer and the reduced weights.
+In nine scripted reply cases the speech text matched expectations. Two identical calls produced one
+proposal. Unknown, malformed, unfinished, cancelled and token-limited calls produced none.
+The proposals were never executed. These checks do not establish trained speech quality, real Thinker
+tokenizer compatibility or microphone latency.
+
 ### Voice agent (end to end)
 
 The phone-call gateway + voice host end-to-end verification that used to live in this section moved with

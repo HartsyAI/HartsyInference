@@ -11,9 +11,9 @@ namespace HartsyInference.Audio.Models.FishThinker;
 /// Validation errors and pre-cancelled calls preserve state. A failure during inference resets the entire session.</remarks>
 public sealed class FishThinkerSession : IDisposable
 {
-    private const int AudioStart = 248070;
-    private const int AudioEnd = 248071;
-    private const int AudioPad = 248076;
+    public const int AudioStart = 248070;
+    public const int AudioEnd = 248071;
+    public const int AudioPad = 248076;
     private readonly IBackend _backend;
     private readonly FishThinkerAudioEncoder _audio;
     private readonly Qwen35Model _language;
@@ -29,6 +29,9 @@ public sealed class FishThinkerSession : IDisposable
 
     /// <summary>Number of text, marker and audio rows already in the language context.</summary>
     public int Position => _language.CurrentPosition;
+
+    /// <summary>Unused positions available to the next input or sampled token.</summary>
+    public int RemainingTokens => _language.ContextCapacity - Position;
 
     /// <summary>True between the first continuing block and the end of the utterance.</summary>
     public bool AudioOpen { get; private set; }
@@ -165,7 +168,7 @@ public sealed class FishThinkerSession : IDisposable
 
     private void RequireSpace(int count)
     {
-        if (count > _language.ContextCapacity - Position)
+        if (count > RemainingTokens)
         {
             throw new InvalidOperationException("Thinker context is full. Reset and prefill a shorter conversation.");
         }

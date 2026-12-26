@@ -82,7 +82,11 @@ embeddings of width 2048. [Reduced CPU checks](PARITY_VERIFICATION.md#fish-realt
 cover streaming, bounded attention, cancellation and the 16 kHz `EncodePcm` frontend. Advance by 16,000
 samples after each 16,240-sample continuing call. A final call emits 1 to 14 embeddings and resets the
 stream. `FishThinkerSession` combines these blocks with caller-supplied text token IDs and returns
-Qwen3.5 vocabulary logits. Trained weights, live microphones and conversation generation remain open.
+Qwen3.5 vocabulary logits. Engine's `FishThinkerReplyService.Generate` takes contiguous 16 kHz mono
+chunks, supplies the overlap and samples after the last chunk. It streams visible answer text and
+returns proposed calls for host approval at a clean stop. The caller supplies text history and keeps
+the session exclusive. Every started turn resets the session on exit. Trained weights, the released
+tokenizer, real microphones and speech synthesis remain open.
 
 ## Wake word
 
