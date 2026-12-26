@@ -96,6 +96,9 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
     public int LookaheadSamples => Overlap;
 
     /// <inheritdoc/>
+    public bool FallbackOnTimeout => true;
+
+    /// <inheritdoc/>
     public bool ShouldInterrupt(VoiceInterruptionWindow window, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

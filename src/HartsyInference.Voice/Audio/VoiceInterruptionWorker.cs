@@ -17,6 +17,7 @@ internal sealed class VoiceInterruptionWorker : IDisposable
     private readonly CancellationTokenSource _ending = new();
     private readonly Thread _thread;
     private readonly int _lookahead;
+    private readonly bool _fallbackOnTimeout;
     private float[] _capture;
     private float[] _pending;
     private long _boundarySpeechStart;
@@ -37,6 +38,7 @@ internal sealed class VoiceInterruptionWorker : IDisposable
     {
         _policy = policy;
         _lookahead = policy.LookaheadSamples;
+        _fallbackOnTimeout = policy.FallbackOnTimeout;
         if (_lookahead is < 0 or > VoiceAudioFrontend.FrameSamples)
         {
             throw new ArgumentOutOfRangeException(nameof(policy), "Lookahead must fit in one 20 ms microphone frame.");
@@ -50,6 +52,9 @@ internal sealed class VoiceInterruptionWorker : IDisposable
 
     /// <summary>A failed classifier leaves the session on its ordinary speech detector.</summary>
     public bool Failed => Volatile.Read(ref _failed);
+
+    /// <summary>Audio-thread state. Keep the detector active across skipped windows until inference catches up.</summary>
+    internal bool UseSpeechDetector { get; private set; }
 
     /// <summary>Start the classifier outside the real-time loop.</summary>
     public void Start() => _thread.Start();
@@ -104,13 +109,15 @@ internal sealed class VoiceInterruptionWorker : IDisposable
     /// <summary>Consume once. A decision expires when the next full window has elapsed.</summary>
     public bool TryTake(int turn, long speechStart)
     {
-        if (Volatile.Read(ref _state) != Complete)
-        {
-            return false;
-        }
-        bool accepted = _interrupt && turn != 0 && turn == _window.SpeakingTurn
-            && _speechStart >= 0 && speechStart == _speechStart && _window.FirstSample >= _invalidBefore
-            && _offset - _window.FirstSample < 2 * WindowSamples;
+        int state = Volatile.Read(ref _state);
+        if (state == Idle) return false;
+        bool expired = _offset - _window.FirstSample >= 2 * WindowSamples;
+        if (expired && _fallbackOnTimeout) UseSpeechDetector = true;
+        if (state != Complete) return false;
+
+        bool current = !expired && turn == _window.SpeakingTurn && _window.FirstSample >= _invalidBefore;
+        if (current) UseSpeechDetector = false;
+        bool accepted = current && _interrupt && turn != 0 && _speechStart >= 0 && speechStart == _speechStart;
         Volatile.Write(ref _state, Idle);
         return accepted;
     }

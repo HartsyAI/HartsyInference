@@ -245,7 +245,9 @@ internal sealed class VoiceAudioWorker : IDisposable
             _skipPolicySamples = _inbound.Available + _frameFill;
         }
         int turn = _signals.SpeakingTurn;
-        if (!_stopping && policy.TryTake(turn, _frontend.SpeechStart) && _frontend.CanInterrupt(turn))
+        bool interrupt = policy.TryTake(turn, _frontend.SpeechStart);
+        _frontend.UseInterruptionPolicy = !policy.UseSpeechDetector;
+        if (!_stopping && interrupt && _frontend.CanInterrupt(turn))
         {
             long now = MonotonicClock.NowNs();
             if (_signals.TryBargeIn(turn, now))

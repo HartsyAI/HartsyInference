@@ -19,6 +19,10 @@ public interface IVoiceInterruptionPolicy
     /// <summary>Additional samples needed beyond the window, up to one 20 ms frame. Fixed at session start.</summary>
     int LookaheadSamples => 0;
 
+    /// <summary>Let the ordinary speech detector handle interruptions after a missed decision deadline,
+    /// until the next timely result for the current reply. Opt in only if a missed decision may be bypassed.</summary>
+    bool FallbackOnTimeout => false;
+
     /// <summary>Runs serially off the audio thread. Honor cancellation promptly when the call ends.</summary>
     /// <remarks>Overrides the probability and duration thresholds for interruption. Speech detection, endpointing
     /// and the configured holdoff still apply. Throwing disables this policy for the rest of the call.</remarks>

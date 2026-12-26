@@ -336,6 +336,7 @@ internal sealed class VoiceAudioFrontend : IDisposable
         }
         if (UseInterruptionPolicy || turn == _bargeInTurn || windowStart - _speakingSince < _bargeInHoldoffSamples)
         {
+            _bargeInRun = 0;
             return VoiceFrameEvents.None;
         }
         if (_vad.LastProbability < _bargeInProbability)
