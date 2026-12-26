@@ -81,6 +81,30 @@ public sealed class VideoRangeEditorTests
     }
 
     [FfmpegFact]
+    public async Task EmptyPresentationIntervalFailsBeforeGeneration()
+    {
+        DirectoryInfo dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            string source = Path.Combine(dir.FullName, "gap.mp4");
+            await RunAsync("ffmpeg", "-v error -f lavfi -i testsrc2=duration=1:size=64x48:rate=16 "
+                + $"-vf \"select='not(eq(n,7))'\" -fps_mode vfr -c:v libx264 \"{source}\"");
+            VideoRequest input = Input(await File.ReadAllBytesAsync(source));
+            Task<VideoGenerationResult> Stop(VideoRequest _) => throw new OperationCanceledException("Reached inference");
+
+            // Frame 7 is missing and frame 8 falls on the exclusive end.
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                VideoRangeEditor.RenderAsync(input, new(7d / 16, 8d / 16), 16, Stop, default));
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                VideoRangeEditor.RenderAsync(input, new(8d / 16, 9d / 16), 16, Stop, default));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [FfmpegFact]
     public async Task EditKeepsSourceTimelineAndUnselectedFrames()
     {
         foreach (bool variable in new[] { false, true })
