@@ -106,6 +106,11 @@ The driver seeds PyTorch with 43. A matching integer seed alone does not imply m
   The boundary is 834. For normalized time t the velocity prediction v gives x0 = x - t v.
   For next time u, mix (1 - u) x0 with u times fresh Gaussian noise. The endpoint is zero.
   Preserve the random draw at the endpoint when comparing the next chunk's noise stream.
+  [LoxiChunkSampler](../../src/HartsyInference.Diffusion/Schedulers/LoxiChunkSampler.cs) follows
+  [the driver](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/eval_loxi_edit.py#L347-L405)
+  in F32. Only the generated slots change between steps. Use FlowRefineSchedule for the sigma
+  values alone. Its deterministic update would reuse the previous noise. The sampler instead
+  mixes the clean estimate with a fresh draw each time. BF16 rounding on CUDA remains unverified.
 
 ## Attention and rollover
 
