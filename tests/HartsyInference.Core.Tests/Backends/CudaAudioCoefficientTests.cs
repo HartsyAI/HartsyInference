@@ -10,6 +10,20 @@ namespace HartsyInference.Core.Tests.Backends;
 public sealed class CudaAudioCoefficientTests
 {
     [CudaDeviceFact]
+    public void SigmoidPreservesEveryValueWhenAttentionFlattensTheBatch()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using Tensor input = new(new TensorShape(1, 23, 2560), DType.F32);
+        Span<float> values = input.AsSpan<float>();
+        for (int i = 0; i < values.Length; i++) values[i] = (i % 29 - 14) * 0.25f;
+        using Tensor reference = new(input.Shape, input.DType);
+        using Tensor flat = new(new TensorShape(23, 2560), input.DType);
+        cuda.Sigmoid(reference, input);
+        cuda.Sigmoid(flat, input);
+        Assert.True(reference.AsReadOnlySpan<float>().SequenceEqual(flat.AsReadOnlySpan<float>()));
+    }
+
+    [CudaDeviceFact]
     public void PreluAndSnakeReadHalfAndBfloatCoefficientsAsFloats()
     {
         using IBackend cuda = GpuDevices.OpenCuda();

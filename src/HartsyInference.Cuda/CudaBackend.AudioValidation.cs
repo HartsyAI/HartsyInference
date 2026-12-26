@@ -7,7 +7,7 @@ public sealed partial class CudaBackend
     /// <summary>Checks the output and signed count before dispatching a contiguous audio activation.</summary>
     internal static int ValidateAudioUnary(string operation, Tensor output, Tensor input, bool allowHalf = false)
     {
-        int count = ValidateUnaryFloatOp(operation, output, input);
+        int count = ValidateUnaryFloatStorage(operation, output, input);
         if (input.DType != DType.F32 && !(allowHalf && input.DType == DType.F16))
             throw new NotSupportedException($"CUDA {operation} does not support {input.DType}.");
         return count;
@@ -17,7 +17,9 @@ public sealed partial class CudaBackend
     internal static void ValidateAudioChannels(string operation, Tensor output, Tensor input, Tensor alpha,
         Tensor? beta, bool sharedAlpha)
     {
-        ValidateAudioUnary(operation, output, input);
+        ValidateUnaryFloatOp(operation, output, input);
+        if (input.DType != DType.F32)
+            throw new NotSupportedException($"CUDA {operation} requires F32 activations.");
         ValidateAudioShape(input);
         long channels = input.Shape[1];
         ValidateCoefficient(alpha, channels, sharedAlpha, nameof(alpha));

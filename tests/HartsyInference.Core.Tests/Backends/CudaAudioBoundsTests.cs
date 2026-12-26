@@ -30,6 +30,18 @@ public sealed class CudaAudioBoundsTests
     }
 
     [Fact]
+    public void SigmoidCanFlattenTheBatchButChannelOperationsCannot()
+    {
+        using Tensor input = new(new TensorShape(1, 23, 2560), DType.F32);
+        using Tensor flat = new(new TensorShape(23, 2560), DType.F32);
+        using Tensor longer = new(new TensorShape(23, 2561), DType.F32);
+        using Tensor alpha = new(new TensorShape(23), DType.F32);
+        Assert.Equal(23 * 2560, CudaBackend.ValidateAudioUnary("Sigmoid", flat, input, allowHalf: true));
+        Assert.Throws<HartsyInferenceException>(() => CudaBackend.ValidateAudioUnary("Sigmoid", longer, input, allowHalf: true));
+        Assert.Throws<HartsyInferenceException>(() => CudaBackend.ValidateAudioChannels("Snake", flat, input, alpha, null, false));
+    }
+
+    [Fact]
     public void SnakeNeedsChannelCoefficientsAndPreluAlsoAcceptsAScalar()
     {
         using Tensor x = new(new TensorShape(2, 3, 7), DType.F32);

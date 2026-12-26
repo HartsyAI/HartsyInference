@@ -7064,6 +7064,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         if (!output.Shape.Equals(input.Shape))
             throw new HartsyInferenceException($"CUDA {operation} requires matching shapes; got output={output.Shape}, input={input.Shape}.");
+        return ValidateUnaryFloatStorage(operation, output, input);
+    }
+
+    // Flat kernels index both contiguous buffers by the same linear offset. A caller can fold batch into sequence.
+    private static int ValidateUnaryFloatStorage(string operation, Tensor output, Tensor input)
+    {
+        if (output.ElementCount != input.ElementCount)
+            throw new HartsyInferenceException($"CUDA {operation} requires matching element counts. Got output={output.Shape}, input={input.Shape}.");
         if (output.DType != input.DType)
             throw new NotSupportedException($"CUDA {operation} requires matching dtypes; got output={output.DType}, input={input.DType}.");
         if (input.DType != DType.F32 && input.DType != DType.F16 && input.DType != DType.BF16)
