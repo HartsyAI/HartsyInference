@@ -2781,7 +2781,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // stay PACKED fp8. The F16 branch is what keeps the DiT F16-activation path on the native fp8
                     // GEMM — without it, F16 input falls through to the cuBLAS path, which (with CacheWeightCasts
                     // off, the fp8 VRAM recipe) re-casts the whole fp8 weight set to F16 every step (Axis-B).
-                    int count = (int)input.ElementCount;
+                    int count = checked((int)input.ElementCount);
                     pInputFp8 = CudaMemory.Allocate((nuint)count);
                     // A checkpoint-supplied static activation scale replaces the absmax pass entirely: two of the
                     // three launches go away, and with them a full extra read of the activation AND a grid-wide
@@ -2836,7 +2836,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
             if (blockScaled is { } format)
             {
-                int count = m * k;
+                int count = checked(m * k);
                 int paddedRows = (m + 127) / 128 * 128;
                 int paddedCols = blockScales.PaddedCols;
                 pInputPacked = CudaMemory.Allocate((nuint)format.OperandType().ComputeByteCount(count));
@@ -8410,7 +8410,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         EnsureKernels();
         int rows = (int)input.Shape[0], cols = (int)input.Shape[1];
         int paddedRows = (int)scaleOut.Shape[0], paddedCols = (int)scaleOut.Shape[1];
-        int count = rows * cols;
+        int count = checked(rows * cols);
         ulong pIn = 0, pOut = 0, pScale = 0, pScratch = 0;
         bool cachedOut = false, cachedScale = false, cachedScalars = false;
         try
@@ -8448,7 +8448,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         using OpScope _op = EnterOp();
         EnsureKernels();
-        int count = (int)input.ElementCount;
+        int count = checked((int)input.ElementCount);
         ulong pIn = 0, pOut = 0, pScale = 0, pScratch = 0;
         bool cachedOut = false, cachedScale = false;
         try

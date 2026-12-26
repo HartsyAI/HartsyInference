@@ -2119,7 +2119,7 @@ public sealed partial class CudaKernels : IDisposable
         if (cols % group != 0)
             throw new ArgumentException($"cols={cols} is not a multiple of the {format} block size {group}.", nameof(cols));
 
-        int count = rows * cols;
+        int count = checked(rows * cols);
         ulong xA = x, scA = scratch; float wsA = weightScale;
         long threads = (long)rows * (cols / group);
         uint grid = (uint)((threads + BlockSize - 1) / BlockSize);
@@ -3487,7 +3487,11 @@ public sealed partial class CudaKernels : IDisposable
         => LaunchUnaryImpl(_castF16ToF8E4M3, output, input, count, stream);
 
     /// <summary>Block count the absmax pass-1 launches for <paramref name="count"/> elements; size the blockMax scratch buffer with this.</summary>
-    public static int Fp8AbsMaxBlockCount(int count) => Math.Min(1024, (count + 255) / 256);
+    public static int Fp8AbsMaxBlockCount(int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        return (int)Math.Min(1024L, (count + 255L) / 256);
+    }
 
     /// <summary>Two-pass per-tensor absmax → writes the e4m3 DEQUANT scale (<c>amax/448</c>, or 1.0 for an all-zero tensor) to <paramref name="scaleOut"/>[0] (device F32). <paramref name="blockMax"/> is scratch of ≥ <see cref="Fp8AbsMaxBlockCount"/> floats. Fully async — the scale stays on-device for CUBLASLT_MATMUL_DESC_B_SCALE_POINTER.</summary>
     public unsafe void LaunchFp8AbsMaxScale(ulong x, ulong blockMax, ulong scaleOut, int count, nint stream)
