@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Moe;
@@ -25,6 +26,22 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 public sealed class Qwen4VisionCudaTests
 {
     private const float Tolerance = 1e-3f;
+
+    [CudaDeviceFact]
+    public void Cuda_ImageTower_WithDynamicW8A8_PreservesFloatingRows()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        cuda.HighPrecisionGemm = false;
+        cuda.EnableW8A8 = false;
+        Qwen4ImageFeatures reference = EncodeOn(cuda);
+        cuda.EnableW8A8 = true;
+        Qwen4ImageFeatures candidate = EncodeOn(cuda);
+        Assert.True(cuda.EnableW8A8);
+        Assert.False(cuda.HighPrecisionGemm);
+        Assert.Equal(reference.Grid, candidate.Grid);
+        Assert.True(MemoryMarshal.AsBytes(reference.Rows.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(candidate.Rows.AsSpan())),
+            "Dynamic INT8 changed the image rows that seed the text cache.");
+    }
 
     [CudaDeviceFact]
     public void Cuda_ImagePrompt_MatchesTheCpuPath()
