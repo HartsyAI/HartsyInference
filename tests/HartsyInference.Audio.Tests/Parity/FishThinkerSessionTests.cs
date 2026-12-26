@@ -116,7 +116,7 @@ public sealed class FishThinkerSessionTests
         Assert.Throws<ArgumentOutOfRangeException>(() => FishThinkerSession.FromHuggingFace(cpu, "{}", weights, 0));
     }
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly Dictionary<string, Tensor> _weights = [];
         public FishThinkerSession Session { get; }
