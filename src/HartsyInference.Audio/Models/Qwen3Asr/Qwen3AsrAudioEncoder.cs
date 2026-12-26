@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.QwenOmni;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Qwen3Asr;
@@ -163,6 +164,13 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
     /// <summary>Encodes the first <paramref name="frames"/> columns of <paramref name="mel"/> <c>[NumMelBins, T]</c> to
     /// <c>[1, AudioTokens(frames), OutputDim]</c>; the caller owns the result.</summary>
     public Tensor Forward(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span = Qwen3AsrAttentionSpan.Full)
+        => Encode(backend, mel, frames, span, default);
+
+    /// <summary>Run a single attention segment with caller-supplied rotary positions in place of stem sinusoids.</summary>
+    internal Tensor ForwardRotary(IBackend backend, Tensor mel, int frames, AttentionCallContext attention)
+        => Encode(backend, mel, frames, Qwen3AsrAttentionSpan.Full, attention);
+
+    private Tensor Encode(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span, AttentionCallContext attention)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(mel);
@@ -192,13 +200,14 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         }
         // Upstream sizes a window from the padded chunk's row count, so a clip of one short chunk gets a short window.
         int window = span == Qwen3AsrAttentionSpan.Full ? tokens : rowsPerChunk * (_cfg.NWindowInfer / chunkFrames);
-        using Tensor stem = RunStem(backend, mel, stride, frames, chunks, padded);
-        using Tensor attended = RunLayers(backend, stem, valid, window);
+        bool addPositions = attention.QueryRotation.Kind == QkRotationKind.None;
+        using Tensor stem = RunStem(backend, mel, stride, frames, chunks, padded, addPositions);
+        using Tensor attended = RunLayers(backend, stem, valid, window, attention);
         return Head(backend, attended, tokens);
     }
 
     /// <summary>The stem over all chunks with positions added: <c>[chunks * Stem(padded), DModel]</c>.</summary>
-    private Tensor RunStem(IBackend backend, Tensor mel, int stride, int frames, int chunks, int padded)
+    private Tensor RunStem(IBackend backend, Tensor mel, int stride, int frames, int chunks, int padded, bool addPositions)
     {
         int d = _cfg.DModel;
         int rows = Qwen3AsrAudioConfig.Stem(padded);
@@ -208,7 +217,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
             for (int first = 0; first < chunks; first += ConvGroup)
             {
                 int count = Math.Min(ConvGroup, chunks - first);
-                parts.Add(RunStemGroup(backend, mel, stride, frames, first, count, padded));
+                parts.Add(RunStemGroup(backend, mel, stride, frames, first, count, padded, addPositions));
             }
             Tensor joined;
             if (parts.Count == 1)
@@ -229,7 +238,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         }
     }
 
-    private Tensor RunStemGroup(IBackend backend, Tensor mel, int stride, int frames, int firstChunk, int count, int padded)
+    private Tensor RunStemGroup(IBackend backend, Tensor mel, int stride, int frames, int firstChunk, int count, int padded, bool addPositions)
     {
         int bins = _cfg.NumMelBins;
         int chunkFrames = _cfg.ChunkFrames;
@@ -270,6 +279,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         backend.Linear(projected, seq, _convOutWeight!, null);
         seq.Dispose();
 
+        if (!addPositions) return projected;
         Tensor pos = new(projected.Shape, DType.F32);
         float* pSrc = (float*)_positions.DataPointer;
         float* pDst = (float*)pos.DataPointer;
@@ -294,7 +304,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
 
     /// <summary>The encoder layers over the <paramref name="valid"/> rows of <paramref name="stem"/>, attending within blocks of
     /// <paramref name="window"/> rows; returns <c>[1, valid.Length, DModel]</c>.</summary>
-    private Tensor RunLayers(IBackend backend, Tensor stem, int[] valid, int window)
+    private Tensor RunLayers(IBackend backend, Tensor stem, int[] valid, int window, AttentionCallContext attention)
     {
         int d = _cfg.DModel;
         int tokens = valid.Length;
@@ -306,7 +316,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
                 int length = Math.Min(window, tokens - start);
                 using Tensor block = new(new TensorShape(1, length, d), DType.F32);
                 backend.GatherRows(block, stem, valid.AsSpan(start, length));
-                blocks.Add(Layers(backend, block));
+                blocks.Add(Layers(backend, block, attention));
             }
             if (blocks.Count == 1)
             {
@@ -324,12 +334,12 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         }
     }
 
-    private Tensor Layers(IBackend backend, Tensor input)
+    private Tensor Layers(IBackend backend, Tensor input, AttentionCallContext attention)
     {
         Tensor x = input;
         foreach (WhisperEncoderLayer layer in _layers)
         {
-            Tensor next = layer.Forward(backend, x);
+            Tensor next = layer.Forward(backend, x, attention);
             if (!ReferenceEquals(x, input)) x.Dispose();
             x = next;
         }
