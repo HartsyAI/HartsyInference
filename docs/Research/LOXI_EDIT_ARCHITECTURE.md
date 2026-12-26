@@ -111,6 +111,11 @@ The driver seeds PyTorch with 43. A matching integer seed alone does not imply m
   in F32. Only the generated slots change between steps. Use FlowRefineSchedule for the sigma
   values alone. Its deterministic update would reuse the previous noise. The sampler instead
   mixes the clean estimate with a fresh draw each time. BF16 rounding on CUDA remains unverified.
+- The internal [Wan session](../../src/HartsyInference.Diffusion/Models/Denoisers/WanVideoTransformer.Loxi.cs)
+  borrows both loaded experts for one clip. It [pads the fixed context before projection](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/wan/modules/model_loxiedit.py#L652-L656)
+  because the biased projection maps zero input rows to nonzero features. Each expert has its
+  own projected context. Both experts share one ordered history per layer. Abandon the whole clip
+  on failure or cancellation because the layer histories can be at different steps.
 
 ## Attention and rollover
 
