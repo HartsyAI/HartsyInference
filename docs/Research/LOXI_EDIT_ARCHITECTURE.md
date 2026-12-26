@@ -131,21 +131,19 @@ step's bank, for K and V in every layer. Leave the two anchors local to their or
 An 11-chunk simulation with unique labels for layer, step, K/V and time agreed with an independent
 history list at each read. This tests indexing only.
 
-### A key rotation that needs two baselines
+### Match query and key positions
 
 Use three axis widths 44, 42 and 42 with theta 10,000, plus a full-width source rotation of 0 for G,
 1 for D and 2 for R. Time coordinates stop advancing after slot 5. The first chunk uses the same
 query and key tables. Subsequent chunks need different tables.
 
 At start 2 the [official driver](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/eval_loxi_edit.py#L365-L398)
-constructs seven frame groups of key frequencies, R G0 G1 G2 D0 D1 D2, for five live key groups.
-The [Triton indexing](https://github.com/Soul-AILab/Loxi-Edit/blob/94e91ee5edc5d67ac985325dc48250caa17b8c24/wan/modules/model_loxiedit.py#L100-L121)
-uses the sequence length of the keys, consuming just the first five groups. Thus D2 receives time
-zero on K and time two on Q. At rollover eight groups consume a prefix of thirteen. This conclusion
-comes from source indexing. The eager multiply cannot directly broadcast those unequal lengths.
-The [custom ComfyUI sampler](https://github.com/smthemex/ComfyUI-LoxiEdit/blob/6276d2eaec722b5dda5359d45a82db2ea6ea258f/loxi_sampler.py#L141-L158)
-instead selects the current D slice for both. Capture the rotated tensors on each path before
-choosing a compatibility default. Ignoring this difference could leave first-chunk tests green.
+builds five key groups, R G0 G1 G2 D2. Only the generated positions use a prefix.
+The driving slice covers the current position on both Q and K. At start 6 the driver reuses the
+last tables from start 5. Eight active key groups use rotations R G0 G1 G2 G3 G4 G5 D5.
+The data occupying those slots have advanced, so G2 now uses the time-one rotation while G6
+and D6 both use time five. The [custom ComfyUI sampler](https://github.com/smthemex/ComfyUI-LoxiEdit/blob/6276d2eaec722b5dda5359d45a82db2ea6ea258f/loxi_sampler.py#L141-L158)
+selects the same slices. Check rotations at start 2 and rollover separately from first-chunk parity.
 
 ## Coverage and reuse
 
@@ -162,7 +160,7 @@ present remains untested.
 |---|---|---|---|---|
 | One reference + driving clip | Yes | Yes | No dedicated path found | Require both inputs |
 | Four-step dual expert pair | Yes | Yes | Generic Wan loading only | Pin identity and step count |
-| Causal edit with bounded history | Yes | Yes, different K phase | No dedicated path found | Check first and rolling windows |
+| Causal edit with bounded history | Yes | Yes, same K slice | No dedicated path found | Check first and rolling windows |
 | Live input and latency | Separate performance claim | File workflow | Unverified | Defer until measured |
 | Text-only, mask, multi-reference, ControlNet, LoRA, regional or style controls, upscale, audio | No such driver controls | No such sampler inputs | Generic features do not imply compatibility | Refuse unsupported inputs |
 
@@ -175,7 +173,7 @@ present remains untested.
 - Reuse [WanRope](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanRope.cs).
   BuildSourceCosSin on a 30 by 52 grid for six G times, six D times and one R frame matched
   an independent NumPy complex F64 calculation within 5.88e-8 over 5,191,680 F32 entries,
-  including duplicated pair components. These tables do not decide which D slice to use.
+  including duplicated pair components. This isolates table construction from slot selection.
 - [WanVideoBlock](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanVideoBlock.cs)
   currently assigns the same rotation to Q and K. In
   [AttentionLayer](../../src/HartsyInference.Core/Layers/Attention/AttentionLayer.cs), the tap observes
