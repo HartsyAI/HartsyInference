@@ -11,6 +11,7 @@
 // disjoint slots, so only the stage boundaries need a barrier.
 
 #include <cuda_fp16.h>
+#include "row_int8.cuh"
 
 #define CONVROT_STAGE(SH, GROUP, QUARTER, WORK)                                        \
     for (unsigned int stride = 1; stride < (GROUP); stride <<= 2)                      \
@@ -70,6 +71,26 @@ extern "C" __global__ void convrot_rotate_f32(
     for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) out[base + i] = sh[i];
 }
 
+// Each 256-thread block owns one row. Every lane participates, including lanes
+// without input, whose peak is zero. Only thread zero consumes the final peak.
+__device__ __forceinline__ float convrot_warp_peak(float value)
+{
+    for (int delta = 16; delta > 0; delta >>= 1)
+        value = fmaxf(value, __shfl_down_sync(0xffffffffu, value, delta));
+    return value;
+}
+
+__device__ __forceinline__ float convrot_row_peak(float value, float* warpPeaks)
+{
+    const unsigned int lane = threadIdx.x & 31;
+    const unsigned int warp = threadIdx.x >> 5;
+    const float peak = convrot_warp_peak(value);
+    if (lane == 0) warpPeaks[warp] = peak;
+    __syncthreads();
+    if (warp != 0) return 0.0f;
+    return convrot_warp_peak(lane < 8 ? warpPeaks[lane] : 0.0f);
+}
+
 // ── Fused ConvRot + per-row int8 quantization ───────────────────────────────────────────────
 // The split version cost 7 bytes per element (read x, write the rotated f16, read it back, write int8);
 // staging the row in shared memory instead costs 3 (read x, write int8), because the per-row absmax the
@@ -81,8 +102,8 @@ extern "C" __global__ void convrot_rotate_f32(
 // stages, same amax/127 scale, same __float2int_rn + clamp to +/-127.
 #define CONVROT_QUANT_BODY(LOADEXPR, ROUNDEXPR)                                               \
     extern __shared__ float sh[];                                                             \
-    __shared__ float sm[256];                                                                 \
-    __shared__ float sInv;                                                                    \
+    __shared__ float warpPeaks[8];                                                            \
+    __shared__ RowInt8Scale rowFactors;                                                       \
     unsigned int row = blockIdx.x;                                                            \
     unsigned int tid = threadIdx.x;                                                           \
     signed char* qr = q + (unsigned long long)row * cols;                                     \
@@ -98,27 +119,17 @@ extern "C" __global__ void convrot_rotate_f32(
     float m = 0.0f;                                                                           \
     for (unsigned int i = tid; i < cols; i += blockDim.x)                                     \
     { float a = fabsf(sh[i]); if (a > m) m = a; }                                             \
-    sm[tid] = m;                                                                              \
-    __syncthreads();                                                                          \
-    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1)                                    \
-    {                                                                                         \
-        if (tid < s && sm[tid + s] > sm[tid]) sm[tid] = sm[tid + s];                          \
-        __syncthreads();                                                                      \
-    }                                                                                         \
+    const float peak = convrot_row_peak(m, warpPeaks);                                        \
     if (tid == 0)                                                                             \
     {                                                                                         \
-        float amax = sm[0];                                                                   \
-        rowScale[row] = amax > 0.0f ? amax / 127.0f : 1.0f;                                   \
-        sInv = amax > 0.0f ? 127.0f / amax : 0.0f;                                            \
+        rowFactors = row_int8_scale(peak);                                                    \
+        rowScale[row] = rowFactors.scale;                                                     \
     }                                                                                         \
     __syncthreads();                                                                          \
-    float inv = sInv;                                                                         \
+    const RowInt8Scale factors = rowFactors;                                                  \
     for (unsigned int i = tid; i < cols; i += blockDim.x)                                     \
     {                                                                                         \
-        int iv = __float2int_rn(sh[i] * inv);                                                 \
-        if (iv > 127) iv = 127;                                                               \
-        if (iv < -127) iv = -127;                                                             \
-        qr[i] = (signed char)iv;                                                              \
+        qr[i] = row_int8_code(sh[i], factors);                                                \
     }
 
 extern "C" __global__ void convrot_quant_rowwise_f16(
@@ -184,8 +195,8 @@ extern "C" __global__ void convrot_quant_rowwise_wide_f16(
     extern __shared__ float smem[];
     float* scratch = smem;
     __half* row = (__half*)(smem + tile);
-    __shared__ float sm[256];
-    __shared__ float sInv;
+    __shared__ float warpPeaks[8];
+    __shared__ RowInt8Scale rowFactors;
     unsigned int tid = threadIdx.x;
     const __half* xr = x + (unsigned long long)blockIdx.x * cols;
     signed char* qr = q + (unsigned long long)blockIdx.x * cols;
@@ -206,26 +217,16 @@ extern "C" __global__ void convrot_quant_rowwise_wide_f16(
         }
         __syncthreads();
     }
-    sm[tid] = m;
-    __syncthreads();
-    for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1)
-    {
-        if (tid < s && sm[tid + s] > sm[tid]) sm[tid] = sm[tid + s];
-        __syncthreads();
-    }
+    const float peak = convrot_row_peak(m, warpPeaks);
     if (tid == 0)
     {
-        float amax = sm[0];
-        rowScale[blockIdx.x] = amax > 0.0f ? amax / 127.0f : 1.0f;
-        sInv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        rowFactors = row_int8_scale(peak);
+        rowScale[blockIdx.x] = rowFactors.scale;
     }
     __syncthreads();
-    float inv = sInv;
+    const RowInt8Scale factors = rowFactors;
     for (unsigned int i = tid; i < cols; i += blockDim.x)
     {
-        int iv = __float2int_rn(__half2float(row[i]) * inv);
-        if (iv > 127) iv = 127;
-        if (iv < -127) iv = -127;
-        qr[i] = (signed char)iv;
+        qr[i] = row_int8_code(__half2float(row[i]), factors);
     }
 }
