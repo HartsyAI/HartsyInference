@@ -16,13 +16,14 @@ namespace HartsyInference.Voice;
 
 /// <summary>One phone call's voice agent: caller audio in, spoken replies out, with endpointing, barge-in, tool calls
 /// and per-turn latency metrics.</summary>
-/// <remarks>Three workers, and the order in which they may lock:
+/// <remarks>The session's workers:
 /// <list type="bullet">
 /// <item>T1, the audio thread (<see cref="VoiceAudioWorker"/>): denoises and scores caller audio in 20 ms frames,
 /// decides endpoints and barge-ins. Lock-free on its per-frame path and allocation-free after warm-up.</item>
 /// <item>T2, the model set's GPU thread: recognition and synthesis, one job at a time, one device-gate hold per job.</item>
 /// <item>T3, the turn loop (async): transcript → conversation → <see cref="ToolLoop"/> on the given
 /// <see cref="ITextService"/> (thinking off) → sentences → synthesis on T2 → resampler → the outbound queue.</item>
+/// <item>An optional classifier thread borrows raw audio windows and returns interruption decisions to T1.</item>
 /// </list>
 /// The session's state lock is never held across an await; the rings and queues it may touch while holding it are
 /// leaves, and T1 never takes it. Events are raised on a pool thread, never on T1 or T2, in order.
@@ -70,9 +71,16 @@ public sealed partial class VoiceAgentSession : IAsyncDisposable
     {
     }
 
+    /// <summary>Creates a session with a borrowed per-call interruption policy. Keep it alive until EndAsync completes.</summary>
+    public VoiceAgentSession(VoiceModelSet models, ITextService text, ToolRegistry tools, VoiceAgentOptions options,
+        IVoiceInterruptionPolicy interruptionPolicy)
+        : this(models, text, tools, options, 0, 0, interruptionPolicy ?? throw new ArgumentNullException(nameof(interruptionPolicy)))
+    {
+    }
+
     /// <summary>Test seam: ring capacities (powers of two; 0 selects 30 s).</summary>
     internal VoiceAgentSession(VoiceModelSet models, ITextService text, ToolRegistry tools, VoiceAgentOptions options,
-        int inboundCapacity, int outboundCapacity)
+        int inboundCapacity, int outboundCapacity, IVoiceInterruptionPolicy? interruptionPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(models);
         ArgumentNullException.ThrowIfNull(text);
@@ -98,7 +106,8 @@ public sealed partial class VoiceAgentSession : IAsyncDisposable
         {
             denoiser = models.CreateDenoiser();
             VoiceAudioFrontend frontend = new(_cpu, vad, denoiser, _signals, options);
-            _audio = new VoiceAudioWorker(frontend, _signals, new AudioSink(this), inboundCapacity, Math.Min(backlogLimit, inboundCapacity));
+            _audio = new VoiceAudioWorker(frontend, _signals, new AudioSink(this), inboundCapacity,
+                Math.Min(backlogLimit, inboundCapacity), options.BargeInEnabled ? interruptionPolicy : null);
         }
         catch
         {

@@ -30,6 +30,9 @@ internal sealed class VoiceAudioWorker : IDisposable
     private readonly ManualResetEventSlim _doorbell = new(false);
     private readonly float[] _frame = new float[VoiceAudioFrontend.FrameSamples];
     private readonly long _backlogLimit;
+    private readonly VoiceInterruptionWorker? _policy;
+    private long _seenDrops;
+    private long _skipPolicySamples;
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Thread? _thread;
     private int _frameFill;
@@ -41,7 +44,8 @@ internal sealed class VoiceAudioWorker : IDisposable
     private int _disposed;
 
     /// <summary>Takes ownership of <paramref name="frontend"/>. <paramref name="inboundCapacity"/> is a power of two.</summary>
-    public VoiceAudioWorker(VoiceAudioFrontend frontend, VoiceTurnSignals signals, IVoiceAudioSink sink, int inboundCapacity, long backlogLimitSamples)
+    public VoiceAudioWorker(VoiceAudioFrontend frontend, VoiceTurnSignals signals, IVoiceAudioSink sink, int inboundCapacity,
+        long backlogLimitSamples, IVoiceInterruptionPolicy? interruptionPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(frontend);
         ArgumentNullException.ThrowIfNull(signals);
@@ -52,6 +56,11 @@ internal sealed class VoiceAudioWorker : IDisposable
         _signals = signals;
         _sink = sink;
         _backlogLimit = Math.Min(backlogLimitSamples, inboundCapacity);
+        if (interruptionPolicy is not null)
+        {
+            _policy = new VoiceInterruptionWorker(interruptionPolicy, _doorbell);
+            _frontend.UseInterruptionPolicy = true;
+        }
     }
 
     /// <summary>Completes once warm-up is done and frames are being processed; faults if the thread failed first.</summary>
@@ -84,6 +93,7 @@ internal sealed class VoiceAudioWorker : IDisposable
         {
             throw new InvalidOperationException("The voice audio thread is already running.");
         }
+        _policy?.Start();
         _thread = new Thread(Run) { Name = "voice-audio", IsBackground = true };
         _thread.Start();
     }
@@ -98,12 +108,17 @@ internal sealed class VoiceAudioWorker : IDisposable
         {
             thread.Join();
         }
+        _policy?.Dispose();
     }
 
     /// <summary>Processes every whole frame queued so far on the calling thread; the thread loop's body.</summary>
     internal void ProcessAvailable()
     {
         TrimBacklog();
+        if (_policy is not null)
+        {
+            CheckInterruption(_policy);
+        }
         while (true)
         {
             _frameFill += _inbound.Read(_frame.AsSpan(_frameFill));
@@ -114,6 +129,20 @@ internal sealed class VoiceAudioWorker : IDisposable
             _frameFill = 0;
             _frames++;
             VoiceFrameEvents events = _frontend.ProcessFrame(_frame);
+            if (_policy is not null && !_policy.Failed)
+            {
+                if (_skipPolicySamples > 0)
+                {
+                    _skipPolicySamples -= _frame.Length;
+                    _policy.Reset(_frame.Length);
+                }
+                else
+                {
+                    int turn = _signals.SpeakingTurn;
+                    _policy.Push(_frame, turn, _frontend.CanInterrupt(turn) ? _frontend.SpeechStart : -1);
+                }
+                CheckInterruption(_policy);
+            }
             if (events != VoiceFrameEvents.None)
             {
                 Dispatch(events);
@@ -200,6 +229,33 @@ internal sealed class VoiceAudioWorker : IDisposable
         }
     }
 
+    private void CheckInterruption(VoiceInterruptionWorker policy)
+    {
+        if (policy.Failed)
+        {
+            _frontend.UseInterruptionPolicy = false;
+            return;
+        }
+        long drops = _inbound.DroppedSamples;
+        if (drops != _seenDrops)
+        {
+            // A full ring loses the tail. Skip the queued prefix and any frame straddling the gap.
+            policy.Reset(drops - _seenDrops);
+            _seenDrops = drops;
+            _skipPolicySamples = _inbound.Available + _frameFill;
+        }
+        int turn = _signals.SpeakingTurn;
+        if (!_stopping && policy.TryTake(turn, _frontend.SpeechStart) && _frontend.CanInterrupt(turn))
+        {
+            long now = MonotonicClock.NowNs();
+            if (_signals.TryBargeIn(turn, now))
+            {
+                _frontend.RecordInterruption(turn);
+                _sink.OnBargeIn(turn, now);
+            }
+        }
+    }
+
     private void TrimBacklog()
     {
         long excess = _inbound.Available - _backlogLimit;
@@ -220,6 +276,8 @@ internal sealed class VoiceAudioWorker : IDisposable
         // The partial frame and the model state belong to audio that is gone; resume clean on the fresh audio. The
         // turn loop reports the drop, so this thread does no logging. The call-audio detectors reset with it, so a key held
         // across the trim is reported again and detector offsets restart at 0.
+        _policy?.Reset(dropped + _frameFill);
+        _skipPolicySamples = Math.Max(0, _skipPolicySamples - dropped - _frameFill);
         _frameFill = 0;
         _frontend.Reset();
         Volatile.Write(ref _droppedOldest, _droppedOldest + dropped);
