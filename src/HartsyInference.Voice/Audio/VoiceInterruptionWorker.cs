@@ -16,8 +16,10 @@ internal sealed class VoiceInterruptionWorker : IDisposable
     private readonly ManualResetEventSlim _request = new(false);
     private readonly CancellationTokenSource _ending = new();
     private readonly Thread _thread;
-    private float[] _capture = new float[WindowSamples];
-    private float[] _pending = new float[WindowSamples];
+    private readonly int _lookahead;
+    private float[] _capture;
+    private float[] _pending;
+    private long _boundarySpeechStart;
     private VoiceInterruptionWindow _window;
     private long _offset;
     private long _invalidBefore;
@@ -34,6 +36,14 @@ internal sealed class VoiceInterruptionWorker : IDisposable
     public VoiceInterruptionWorker(IVoiceInterruptionPolicy policy, ManualResetEventSlim audioReady)
     {
         _policy = policy;
+        _lookahead = policy.LookaheadSamples;
+        if (_lookahead is < 0 or > VoiceAudioFrontend.FrameSamples)
+        {
+            throw new ArgumentOutOfRangeException(nameof(policy), "Lookahead must fit in one 20 ms microphone frame.");
+        }
+        int size = WindowSamples + (_lookahead == 0 ? 0 : VoiceAudioFrontend.FrameSamples);
+        _capture = new float[size];
+        _pending = new float[size];
         _audioReady = audioReady;
         _thread = new Thread(Run) { Name = "voice-interruption", IsBackground = true };
     }
@@ -64,19 +74,28 @@ internal sealed class VoiceInterruptionWorker : IDisposable
         frame.CopyTo(_capture.AsSpan(_fill));
         _fill += frame.Length;
         _offset += frame.Length;
-        if (_fill < WindowSamples)
+        // Input is delivered in whole 20 ms frames. Bind the VAD segment at the end of the
+        // actual window, before the optional lookahead can introduce a different utterance.
+        if (_fill == WindowSamples) _boundarySpeechStart = speechStart;
+        if (_fill < WindowSamples + _lookahead)
         {
             return;
         }
-        _fill = 0;
+        long first = _offset - _fill;
+        _fill -= WindowSamples;
         if (Volatile.Read(ref _state) != Idle)
         {
+            _capture.AsSpan(WindowSamples, _fill).CopyTo(_capture);
             _reset = true;
             return;
         }
         (_capture, _pending) = (_pending, _capture);
-        _window = new VoiceInterruptionWindow(_sessionId, _offset - WindowSamples, turn, _reset, _pending);
-        _speechStart = speechStart;
+        _pending.AsSpan(WindowSamples, _fill).CopyTo(_capture);
+        _window = new VoiceInterruptionWindow(_sessionId, first, turn, _reset, _pending.AsMemory(0, WindowSamples))
+        {
+            Lookahead = _pending.AsMemory(WindowSamples, _lookahead)
+        };
+        _speechStart = _boundarySpeechStart;
         _reset = false;
         Volatile.Write(ref _state, Running);
         _request.Set();
