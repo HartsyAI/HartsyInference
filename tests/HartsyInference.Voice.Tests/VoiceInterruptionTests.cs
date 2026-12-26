@@ -227,6 +227,61 @@ public sealed class VoiceInterruptionTests
         Assert.Equal(1, signals.FlushEpoch);
     }
 
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    public async Task LateClassifierCanReturnInterruptionToTheSpeechDetector(bool fallback, bool enabled, bool expected)
+    {
+        using CpuBackend cpu = new();
+        VoiceTurnSignals signals = new();
+        Sink sink = new();
+        VoiceAgentOptions options = VoiceHarness.DefaultOptions() with { BargeInEnabled = enabled, BargeInHoldoffMs = 0 };
+        VoiceAudioFrontend frontend = new(cpu, new LevelVadModel(), null, signals, options);
+        using ManualResetEventSlim entered = new();
+        Policy slow = new((_, token) =>
+        {
+            entered.Set();
+            token.WaitHandle.WaitOne();
+            token.ThrowIfCancellationRequested();
+            return true;
+        }) { FallbackOnTimeout = fallback, LookaheadSamples = 240 };
+        using VoiceAudioWorker worker = new(frontend, signals, sink, 32768, 32768, slow);
+        worker.Start();
+        await worker.Ready.WaitAsync(Timeout);
+        signals.BeginSpeaking(5);
+        float[] speech = new float[48 * 320];
+        Array.Fill(speech, 0.9f);
+        worker.Push(speech.AsSpan(0, 17 * 320));
+        Assert.True(entered.Wait(Timeout));
+        Assert.False(sink.Barged.Task.IsCompleted);
+        worker.Push(speech.AsSpan(17 * 320));
+        Assert.True(SpinWait.SpinUntil(() => worker.ProcessedFrames == 48, Timeout));
+        Assert.Equal(expected, sink.Barged.Task.IsCompletedSuccessfully);
+        Assert.Equal(expected ? 1 : 0, signals.FlushEpoch);
+    }
+
+    [Fact]
+    public void TimelyDecisionRestoresTheClassifierAfterExpiry()
+    {
+        using ManualResetEventSlim ready = new();
+        Policy policy = new((_, _) => false) { FallbackOnTimeout = true, LookaheadSamples = 240 };
+        using VoiceInterruptionWorker worker = new(policy, ready);
+        worker.Start();
+        PushFrames(worker, 17, 7);
+        Assert.True(ready.Wait(Timeout));
+        PushFrames(worker, 14, 7);
+        Assert.False(worker.UseSpeechDetector);
+        PushFrames(worker, 1, 7);
+        Assert.False(worker.TryTake(7, 0));
+        Assert.True(worker.UseSpeechDetector);
+        ready.Reset();
+        PushFrames(worker, 1, 7);
+        Assert.True(ready.Wait(Timeout));
+        Assert.False(worker.TryTake(7, 0));
+        Assert.False(worker.UseSpeechDetector);
+    }
+
     private static void PushFrames(VoiceInterruptionWorker worker, int count, int turn)
     {
         float[] frame = new float[320];
@@ -238,6 +293,9 @@ public sealed class VoiceInterruptionTests
 
     private sealed class Policy(Func<VoiceInterruptionWindow, CancellationToken, bool> classify) : IVoiceInterruptionPolicy
     {
+        public bool FallbackOnTimeout { get; init; }
+        public int LookaheadSamples { get; init; }
+
         public bool ShouldInterrupt(VoiceInterruptionWindow window, CancellationToken cancellationToken) =>
             classify(window, cancellationToken);
     }
