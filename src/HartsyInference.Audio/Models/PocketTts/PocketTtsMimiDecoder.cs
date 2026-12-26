@@ -142,7 +142,10 @@ internal sealed unsafe class PocketTtsMimiDecoder(string prefix = "mimi")
             // self-attention block: cur + ls1 * out_proj(attn(LN1(cur)))
             Tensor normed = new(cur.Shape, DType.F32);
             backend.LayerNorm(normed, cur, _n1W[i]!, _n1B[i]!, LnEps);
-            Tensor qkv = WhisperOps.ProjectLinear(backend, normed, _inProjW[i]!, null, batch, t, Dim, 3 * Dim);
+            // Keep the attention projections in floating point as the audio sequence grows.
+            // The feed-forward layers below retain their ordinary quantization policy.
+            Tensor qkv = new(new TensorShape(batch, t, 3 * Dim), DType.F32);
+            backend.LinearF32Input(qkv, normed, _inProjW[i]!);
             normed.Dispose();
 
             Tensor qMh = new(new TensorShape(batch, NHeads, t, HeadDim), DType.F32);
@@ -156,7 +159,8 @@ internal sealed unsafe class PocketTtsMimiDecoder(string prefix = "mimi")
             using Tensor attn = _attention.AttendHeadMajorOperands(backend, qMh, kMh, vMh, new AttentionCallContext { Bias = mask });
 
             Tensor attnFlat = _attention.MergeHeads(backend, attn, new TensorShape(batch, t, Dim));   // consumes attn; the using only covers a throw
-            Tensor outp = WhisperOps.ProjectLinear(backend, attnFlat, _outProjAttnW[i]!, null, batch, t, Dim, Dim);
+            Tensor outp = new(new TensorShape(batch, t, Dim), DType.F32);
+            backend.LinearF32Input(outp, attnFlat, _outProjAttnW[i]!);
             attnFlat.Dispose();
             AddScaled(cur, outp, _ls1[i]!, batch, t);   // cur += ls1 * outp
             outp.Dispose();

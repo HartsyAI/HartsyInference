@@ -111,13 +111,15 @@ public sealed class DsaAttention : IDisposable
         int h = s.Heads, kvr = s.KvLoraRank, rd = s.QkRopeDim, latent = s.LatentDim, endPos = startPos + tokens;
         int[] positions = HostOps.Range(startPos, tokens);
 
-        float[] qLatent = HostOps.Project(_backend, x, tokens, s.Dim, _w.QA, s.QLoraRank);
+        // A prefill row also feeds the cached latent and the sparse key selection. Keep its input
+        // precision independent of whether the same row arrives alone during decode.
+        float[] qLatent = HostOps.Project(_backend, x, tokens, s.Dim, _w.QA, s.QLoraRank, preserveF32Input: true);
         HostOps.RmsNorm(_backend, qLatent, s.QLoraRank, _w.QANorm, s.NormEps);
-        float[] q = HostOps.Project(_backend, qLatent, tokens, s.QLoraRank, _w.QB, h * s.QkHeadDim);
+        float[] q = HostOps.Project(_backend, qLatent, tokens, s.QLoraRank, _w.QB, h * s.QkHeadDim, preserveF32Input: true);
         if (_rope is not null) PartialRotary.Rotate(_backend, _rope, rd, q, [1, tokens, h, s.QkHeadDim], positions, inverse: false, s.RopePairing);
 
         // the latent row is [RMS-normed latent | rotated shared key], cached at its position
-        float[] kv = HostOps.Project(_backend, x, tokens, s.Dim, _w.KvA, latent);
+        float[] kv = HostOps.Project(_backend, x, tokens, s.Dim, _w.KvA, latent, preserveF32Input: true);
         float[] kvLatent = new float[tokens * kvr], keyPe = new float[tokens * rd];
         for (int t = 0; t < tokens; t++)
         {
@@ -146,9 +148,9 @@ public sealed class DsaAttention : IDisposable
             // ERNIE gates from the query latent; Kimi's g_proj gates from the hidden state (GateFromHidden).
             float[] gateIn = s.GateFromHidden ? x.ToArray() : qLatent;
             int gateCols = s.GateFromHidden ? s.Dim : s.QLoraRank;
-            AttentionOutputGate.ApplySigmoid(o, HostOps.Project(_backend, gateIn, tokens, gateCols, gateWeight, h * s.VDim));
+            AttentionOutputGate.ApplySigmoid(o, HostOps.Project(_backend, gateIn, tokens, gateCols, gateWeight, h * s.VDim, preserveF32Input: true));
         }
-        HostOps.Project(_backend, o, tokens, h * s.VDim, _w.WoB, s.Dim).CopyTo(y);
+        HostOps.Project(_backend, o, tokens, h * s.VDim, _w.WoB, s.Dim, preserveF32Input: true).CopyTo(y);
     }
 
     // [tokens, heads, QkHeadDim] queries to [tokens, heads, LatentDim]: the no-position part times each head's key rows, then the rotated part.

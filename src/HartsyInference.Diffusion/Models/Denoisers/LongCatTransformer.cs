@@ -261,7 +261,7 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
         cur.Dispose();
         // The final linear's output stays F32: autocast('cuda', float32) runs it in F32 (checked on CUDA). Its input is rounded above.
         using Tensor projected = new(new TensorShape((long)frames * hw, _finalW!.Shape[0]), DType.F32);
-        backend.Linear(projected, modulated, _finalW!, _finalB);
+        backend.LinearF32Input(projected, modulated, _finalW!, _finalB);
         Probe?.Invoke("final_layer", projected);
         Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, frames / pt, gridH, gridW, _config.PatchSize);
         Probe?.Invoke("velocity", velocity);
@@ -274,9 +274,11 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
     {
         int dim = _config.HiddenSize;
         if (!_bf16Route)
-            return WanDitOps.Patchify(backend, latent, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias);
+            return WanDitOps.Patchify(backend, latent, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias,
+                preserveF32Input: true);
         using Tensor rounded = LongCatOps.RoundToBf16(backend, latent);
-        Tensor patched = WanDitOps.Patchify(backend, rounded, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias);
+        Tensor patched = WanDitOps.Patchify(backend, rounded, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias,
+            preserveF32Input: true);
         return LongCatOps.RoundOwned(backend, patched, on: true);
     }
 

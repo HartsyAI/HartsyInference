@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Cpu;
@@ -6,6 +7,7 @@ using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Vulkan;
 using Xunit;
 using Xunit.Abstractions;
@@ -18,7 +20,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// <para>The tolerance was fixed before the first run: 1e-5 relative to the larger of 1 and the value, on the CPU
 /// backend. The two forms reach the CPU attention by different entries (one batch item takes the token-major entry, a
 /// batch the head-major one), so the last bits may differ and bit-equality is not asked.</para>
-/// <para>On a GPU every case requires the batched forward to equal the former forward on the same backend bit for bit.
+/// <para>On a GPU the batched and per-frame schedules must agree bit for bit with the same projection precision.
 /// Against the former forward on the CPU the bound is 1e-4 on Vulkan and 2e-3 on CUDA, whose F32 dense row multiplies
 /// in TF32; it is asserted below dim 512 and reported at it, because at dim 512 with these random weights CUDA's
 /// forward is 8.7e-3 from the CPU whether batched or not (its five linears and the attention all multiply in TF32).</para></summary>
@@ -78,7 +80,7 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
 
     /// <summary>The former forward: per-frame slices, one attention call a frame, a concat.</summary>
     private static Tensor FormerForward(IBackend backend, AttentionLayer attention, Dictionary<string, Tensor> w, int index, int dim,
-        Tensor hidden, Tensor audioLocal, Tensor audioGlobal, int seqLen)
+        Tensor hidden, Tensor audioLocal, Tensor audioGlobal, int seqLen, bool floatingAttention = false)
     {
         string p = $"audio_injector.injector.{index}", ada = $"audio_injector.injector_adain_layers.{index}.linear";
         int t = (int)audioLocal.Shape[0], nTok = (int)audioLocal.Shape[1], n = seqLen / t, totalS = (int)(hidden.ElementCount / dim);
@@ -101,17 +103,19 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
         using Tensor adain = new(top.Shape, DType.F32);
         backend.AffineBroadcastLastDim(adain, normed, scale1p, shift);
 
+        // The CPU oracle keeps the original Linear calls. Device comparisons isolate the change in batching.
+        Action<Tensor, Tensor, Tensor, Tensor?> project = floatingAttention ? backend.LinearF32Input : backend.Linear;
         using Tensor q = new(new TensorShape(seqLen, dim), DType.F32);
-        backend.Linear(q, adain, w[$"{p}.q.weight"], w[$"{p}.q.bias"]);
+        project(q, adain, w[$"{p}.q.weight"], w[$"{p}.q.bias"]);
         using Tensor qn = new(q.Shape, DType.F32);
         backend.RmsNorm(qn, q, w[$"{p}.norm_q.weight"], QkEps);
         int kvRows = t * nTok;
         using Tensor k = new(new TensorShape(kvRows, dim), DType.F32);
-        backend.Linear(k, audioLocal, w[$"{p}.k.weight"], w[$"{p}.k.bias"]);
+        project(k, audioLocal, w[$"{p}.k.weight"], w[$"{p}.k.bias"]);
         using Tensor kn = new(k.Shape, DType.F32);
         backend.RmsNorm(kn, k, w[$"{p}.norm_k.weight"], QkEps);
         using Tensor v = new(new TensorShape(kvRows, dim), DType.F32);
-        backend.Linear(v, audioLocal, w[$"{p}.v.weight"], w[$"{p}.v.bias"]);
+        project(v, audioLocal, w[$"{p}.v.weight"], w[$"{p}.v.bias"]);
 
         Tensor[] frameOuts = new Tensor[t];
         for (int ti = 0; ti < t; ti++)
@@ -126,7 +130,7 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
         foreach (Tensor f in frameOuts) f.Dispose();
 
         using Tensor residual = new(new TensorShape(seqLen, dim), DType.F32);
-        backend.Linear(residual, attnFlat, w[$"{p}.o.weight"], w[$"{p}.o.bias"]);
+        project(residual, attnFlat, w[$"{p}.o.weight"], w[$"{p}.o.bias"]);
         Tensor topAdded = new(new TensorShape(seqLen, dim), DType.F32);
         backend.Add(topAdded, top, residual);
         if (totalS == seqLen) return topAdded;
@@ -153,6 +157,13 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
             using Tensor hidden = Random(11, 1f, seqLen + trailing, dim);
             using Tensor audioLocal = Random(12, 1f, frames, audioTokens, dim), audioGlobal = Random(13, 1f, frames, 1, dim);
             using Tensor expected = FormerForward(backend, injector.AttentionStage, weights, index, dim, hidden, audioLocal, audioGlobal, seqLen);
+            if (device is null)
+            {
+                using Tensor matched = FormerForward(backend, injector.AttentionStage, weights, index, dim, hidden,
+                    audioLocal, audioGlobal, seqLen, floatingAttention: true);
+                Assert.True(MemoryMarshal.AsBytes(expected.AsReadOnlySpan<float>()).SequenceEqual(
+                    MemoryMarshal.AsBytes(matched.AsReadOnlySpan<float>())), "The floating policy changed the per-frame CPU oracle.");
+            }
             using Tensor actual = injector.Forward(device ?? backend, hidden, index, audioLocal, audioGlobal, seqLen);
             device?.Sync();
 
@@ -214,7 +225,8 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
             // the batched forward against the former one on this backend.
             using (CpuBackend cpu = new())
             using (Tensor onCpu = FormerForward(cpu, injector.AttentionStage, weights, 0, d, hidden, audioLocal, audioGlobal, seqLen))
-            using (Tensor formerHere = FormerForward(device, injector.AttentionStage, weights, 0, d, hidden, audioLocal, audioGlobal, seqLen))
+            using (Tensor formerHere = FormerForward(device, injector.AttentionStage, weights, 0, d, hidden,
+                audioLocal, audioGlobal, seqLen, floatingAttention: true))
             using (Tensor batchedHere = injector.Forward(device, hidden, 0, audioLocal, audioGlobal, seqLen))
             {
                 device.Sync();
@@ -225,7 +237,8 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
             for (int run = 0; run < 6; run++)
             {
                 long start = Stopwatch.GetTimestamp();
-                using (FormerForward(device, injector.AttentionStage, weights, 0, d, hidden, audioLocal, audioGlobal, seqLen)) device.Sync();
+                using (FormerForward(device, injector.AttentionStage, weights, 0, d, hidden,
+                    audioLocal, audioGlobal, seqLen, floatingAttention: true)) device.Sync();
                 if (run > 0) former = Math.Min(former, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
                 start = Stopwatch.GetTimestamp();
                 using (injector.Forward(device, hidden, 0, audioLocal, audioGlobal, seqLen)) device.Sync();
@@ -260,7 +273,7 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
 
     /// <summary>On one backend the batched forward is the former per-frame forward bit for bit: batching changes which
     /// call a frame rides in, not its arithmetic.</summary>
-    private static void SameBackendMatches(int frames, int tokensAFrame, int audioTokens, int trailing, int dim, int heads, int index,
+    private void SameBackendMatches(int frames, int tokensAFrame, int audioTokens, int trailing, int dim, int heads, int index,
         IBackend device)
     {
         int seqLen = frames * tokensAFrame;
@@ -272,9 +285,19 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
             injector.LoadWeights(weights);
             using Tensor hidden = Random(11, 1f, seqLen + trailing, dim);
             using Tensor audioLocal = Random(12, 1f, frames, audioTokens, dim), audioGlobal = Random(13, 1f, frames, 1, dim);
-            using Tensor former = FormerForward(device, injector.AttentionStage, weights, index, dim, hidden, audioLocal, audioGlobal, seqLen);
+            using Tensor former = FormerForward(device, injector.AttentionStage, weights, index, dim, hidden,
+                audioLocal, audioGlobal, seqLen, floatingAttention: true);
             using Tensor batched = injector.Forward(device, hidden, index, audioLocal, audioGlobal, seqLen);
             device.Sync();
+            if (device is CudaBackend { EnableW8A8: true } && dim < 512)
+            {
+                using Tensor original = FormerForward(device, injector.AttentionStage, weights, index, dim, hidden,
+                    audioLocal, audioGlobal, seqLen);
+                device.Sync();
+                double delta = Worst(original, batched);
+                Assert.True(double.IsFinite(delta));
+                output.WriteLine($"{frames} frames, dim {dim}, original dynamic per-frame vs floating batched max relative error {delta:G9}");
+            }
             ReadOnlySpan<float> e = former.AsReadOnlySpan<float>(), a = batched.AsReadOnlySpan<float>();
             Assert.Equal(e.Length, a.Length);
             int differ = 0;
@@ -316,6 +339,45 @@ public sealed class WanS2VAudioInjectorTests(ITestOutputHelper output)
     [InlineData(20, 400, 5, 64, 512, 8, 0)]  // the GPU tests' large case, with trailing rows
     public void TheBatchedForwardMatchesTheFormerPerFrameForward(int frames, int tokensAFrame, int audioTokens, int trailing, int dim,
         int heads, int index) => ForwardMatches(frames, tokensAFrame, audioTokens, trailing, dim, heads, index);
+
+    [Theory]
+    [InlineData(4, 12)]
+    [InlineData(7, 9)]
+    public void OnlyTheTwoAdaLnProjectionsUseOrdinaryLinear(int frames, int tokensAFrame)
+    {
+        const int dim = 32, audioTokens = 5;
+        int seqLen = frames * tokensAFrame;
+        Dictionary<string, Tensor> weights = Weights(1, dim);
+        WanS2VAudioInjector injector = new(1, dim, 4, 8);
+        try
+        {
+            injector.LoadWeights(weights);
+            using CpuBackend cpu = new();
+            List<(Tensor Weight, Tensor? Bias)> ordinary = [];
+            IBackend observer = ForwardingBackend.Create(cpu, (_, _, weight, bias) =>
+            {
+                ordinary.Add((weight, bias));
+                return false;
+            });
+            using Tensor hidden = Random(11, 1f, seqLen, dim);
+            using Tensor audioLocal = Random(12, 1f, frames, audioTokens, dim), audioGlobal = Random(13, 1f, frames, 1, dim);
+            using Tensor result = injector.Forward(observer, hidden, 0, audioLocal, audioGlobal, seqLen);
+            Assert.Equal(2, ordinary.Count);
+            const string ada = "audio_injector.injector_adain_layers.0.linear";
+            for (int i = 0; i < ordinary.Count; i++)
+            {
+                using Tensor weight = Half(weights[$"{ada}.weight"], dim, second: i == 1);
+                using Tensor bias = Half(weights[$"{ada}.bias"], dim, second: i == 1);
+                Assert.True(weight.AsReadOnlySpan<float>().SequenceEqual(ordinary[i].Weight.AsReadOnlySpan<float>()));
+                Assert.NotNull(ordinary[i].Bias);
+                Assert.True(bias.AsReadOnlySpan<float>().SequenceEqual(ordinary[i].Bias!.AsReadOnlySpan<float>()));
+            }
+        }
+        finally
+        {
+            Release(injector, weights);
+        }
+    }
 
     /// <summary>A frame attends only to its own audio tokens: changing another frame's audio leaves its rows as they were.
     /// This is what "one batch item a frame" has to keep.</summary>

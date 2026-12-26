@@ -43,8 +43,8 @@ public static class HcGatedCompose
     }
 
     /// <summary>The read as separate ops on <paramref name="b"/>, nothing on the host: RmsNorm per group (a ones weight), the
-    /// <paramref name="normScale"/> broadcast, then Linear, Scale, Silu, Linear, Sigmoid, Mul and HcPreMix (and Linear, Scale, Sigmoid, Scale
-    /// for the write weights). The ones weight and the mean weights are small per-call tensors.</summary>
+    /// <paramref name="normScale"/> broadcast, then the F32-input projections and gated group mean. The ones weight and the mean
+    /// weights are small per-call tensors.</summary>
     public static void Read(IBackend b, Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight,
         float eps)
     {
@@ -62,17 +62,17 @@ public static class HcGatedCompose
         b.AffineBroadcastLastDim(scaled, wide, normScale, null);
         using Tensor xn = scaled.IntoShape(new TensorShape(rows, D));
         using Tensor low = new(new TensorShape(rows, r), DType.F32);
-        b.Linear(low, xn, down, null);
+        b.LinearF32Input(low, xn, down);
         b.Scale(low, low, 1f / n);
         b.Silu(low, low);
         Tensor gate = new(new TensorShape(rows, D), DType.F32);
-        b.Linear(gate, low, up, null);
+        b.LinearF32Input(gate, low, up);
         b.Sigmoid(gate, gate);
         b.Mul(gate, gate, xn);
         using Tensor gated = gate.IntoShape(new TensorShape(rows, n, d));
         b.HcPreMix(mixed, gated, mean);
         if (injectWeight is null) return;
-        b.Linear(inject!, xn, injectWeight, null);
+        b.LinearF32Input(inject!, xn, injectWeight);
         b.Scale(inject!, inject!, 1f / n);
         b.Sigmoid(inject!, inject!);
         b.Scale(inject!, inject!, 2f);

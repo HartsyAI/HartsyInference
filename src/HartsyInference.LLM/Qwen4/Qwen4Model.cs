@@ -1316,6 +1316,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 LayerHookForTest?.Invoke(i, T);
                 IBackend be = _layerBackends[i];
+                // Each stage owns its cache. A token's recurrent state must not switch to dynamic INT8
+                // when a prefill pass crosses the GEMM row threshold and back on the next decode step.
+                using F32ProjectionScope projections = F32ProjectionScope.PreserveDenseF32(be);
                 bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
                 if (StageProfiler.Enabled && (i == from || boundary))
                 {
@@ -1468,6 +1471,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         if (!_logitsOut) return rows.AsReadOnlySpan<float>().ToArray();
         using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
         using Tensor logits = new(new TensorShape(1, _V), DType.F32);
+        using F32ProjectionScope projections = F32ProjectionScope.PreserveDenseF32(_outBackend);
         _outBackend.Linear(logits, rows, _m["lm_head.weight"], null);
         return logits.AsReadOnlySpan<float>().ToArray();
     }
@@ -1480,6 +1484,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
+        using F32ProjectionScope projections = F32ProjectionScope.PreserveDenseF32(_outBackend);
         return Lin(_outBackend, hidden, rows, _d, _V, "lm_head.weight");
     }
 

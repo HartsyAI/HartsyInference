@@ -450,7 +450,9 @@ public sealed unsafe class ZImageTransformer : IDisposable
         Tensor refinedImage = imgPadded;
         for (int i = 0; i < _noiseRefiners.Length; i++)
         {
-            Tensor next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope, noiseBias);
+            Tensor next;
+            using (F32ProjectionScope.PreserveFloatingInputs(backend))
+                next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope, noiseBias);
             refinedImage.Dispose();
             refinedImage = next;
         }
@@ -693,7 +695,9 @@ public sealed unsafe class ZImageTransformer : IDisposable
         Tensor refinedImage = imgPadded;
         for (int i = 0; i < _noiseRefiners.Length; i++)
         {
-            Tensor next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope, noiseBias);
+            Tensor next;
+            using (F32ProjectionScope.PreserveFloatingInputs(backend))
+                next = _noiseRefiners[i].Forward(backend, refinedImage, tEmb, _refinerRope, noiseBias);
             refinedImage.Dispose();
             refinedImage = next;
             ZImageDebugDump.Dump($"noise_refiner.{i}", refinedImage);
@@ -940,7 +944,9 @@ public sealed unsafe class ZImageTransformer : IDisposable
         Tensor refined = capPadded;
         for (int i = 0; i < _contextRefiners.Length; i++)
         {
-            Tensor next = _contextRefiners[i].Forward(backend, refined, _captionRope, refBias);
+            Tensor next;
+            using (F32ProjectionScope.PreserveFloatingInputs(backend))
+                next = _contextRefiners[i].Forward(backend, refined, _captionRope, refBias);
             refined.Dispose();
             refined = next;
             ZImageDebugDump.Dump($"context_refiner.{i}", refined);

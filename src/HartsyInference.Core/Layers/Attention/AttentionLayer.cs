@@ -312,7 +312,7 @@ public sealed partial class AttentionLayer
         Tensor? qMh = null;
         try
         {
-            backend.Linear(q, qInput, w.Query!, w.QueryBias);
+            ProjectQuery(backend, w, q, qInput);
             if (releaseInput) qInput.Dispose();
             if (_config.QkNorm != AttentionQkNorm.None)
             {
@@ -467,7 +467,7 @@ public sealed partial class AttentionLayer
             return (q, k, v, gate);
         }
 
-        backend.Linear(q, qInput, w.Query!, w.QueryBias);
+        ProjectQuery(backend, w, q, qInput);
         backend.Linear(k, kvInput, w.Key!, w.KeyBias);
         backend.Linear(v, kvInput, w.Value!, w.ValueBias);
         if (context.ValueRowScale is { } rowScale)
@@ -526,6 +526,14 @@ public sealed partial class AttentionLayer
         }
     }
 
+    private void ProjectQuery(IBackend backend, AttentionLayerWeights w, Tensor output, Tensor input)
+    {
+        if (_config.PreserveF32QueryAndOutputInputs)
+            backend.LinearF32Input(output, input, w.Query!, w.QueryBias);
+        else
+            backend.Linear(output, input, w.Query!, w.QueryBias);
+    }
+
     /// <summary>Q first, its input disposed, then K and V: a cross-attention's query input never coexists with K and V.</summary>
     private (Tensor Q, Tensor K, Tensor V, Tensor? Gate) ProjectReleasingQuery(IBackend backend, AttentionLayerWeights w, Tensor qInput,
         Tensor kvInput, DType act, DType kvAct)
@@ -535,7 +543,7 @@ public sealed partial class AttentionLayer
         Tensor q = new(ProjectedShape(qInput.Shape, _config.Heads), act);
         try
         {
-            backend.Linear(q, qInput, w.Query!, w.QueryBias);
+            ProjectQuery(backend, w, q, qInput);
         }
         catch
         {
@@ -1003,7 +1011,10 @@ public sealed partial class AttentionLayer
             default:
             {
                 Tensor projected = new(outShape, act);
-                backend.Linear(projected, flat, w.Output!, w.OutputBias);
+                if (_config.PreserveF32QueryAndOutputInputs)
+                    backend.LinearF32Input(projected, flat, w.Output!, w.OutputBias);
+                else
+                    backend.Linear(projected, flat, w.Output!, w.OutputBias);
                 flat.Dispose();
                 return projected;
             }

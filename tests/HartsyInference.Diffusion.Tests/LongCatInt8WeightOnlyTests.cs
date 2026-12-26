@@ -70,7 +70,7 @@ public sealed class LongCatInt8WeightOnlyTests
         using CudaBackend backend = GpuDevices.OpenCuda();
 
         float[] resident = Linear(backend, input, weight, bias);
-        float[] expected = Linear(backend, input, dense, bias);
+        float[] expected = CudaDenseReference.Evaluate(backend, () => Linear(backend, input, dense, bias));
         Assert.True(Separation(resident, expected) > RouteSeparation,
             $"the resident route is within {Separation(resident, expected):E2} of the dense one, so this case cannot tell them apart");
 
