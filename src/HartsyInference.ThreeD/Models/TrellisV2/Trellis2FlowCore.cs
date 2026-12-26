@@ -116,6 +116,10 @@ internal sealed class Trellis2FlowCore : IDisposable
             throw;
         }
 
+        // Dense point-conditioned velocity is sensitive to INT8 rounding in both attention and the MLP.
+        // Keep the floating GEMM policy for those blocks. Sparse geometry and texture still use ordinary dispatch.
+        using F32ProjectionScope precision = _config.Dense && _config.PointConditioning is not null
+            ? F32ProjectionScope.PreserveFloatingInputs(backend) : default;
         Tensor x = h;
         for (int i = 0; i < _blocks.Length; i++)
         {
