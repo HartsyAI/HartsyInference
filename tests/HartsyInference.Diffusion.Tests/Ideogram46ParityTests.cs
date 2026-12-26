@@ -66,6 +66,42 @@ public sealed class Ideogram46ParityTests : IDisposable
     }
 
     [Fact]
+    public void ImageProjectionsAndCachedReferencesFollowTheBlockPrecision()
+    {
+        using IDisposable mode = KnobProfile.Create("ideogram46-mixed").With(EngineKnobs.DitF16, true).Push();
+        // Isolate input, prefix caching and output from the GPU-only F16 attention kernels.
+        using Ideogram4Transformer transformer = new(Tiny with { NumLayers = 0 });
+        Dictionary<string, Tensor> weights = _weights.GetAllTensors();
+        transformer.LoadWeights(weights);
+        using Inputs inputs = InputsFor("two");
+        int length = inputs.Roles.Length;
+        using Tensor mask = new(new TensorShape(1, 1, length, length), DType.F32);
+        List<Tensor> ordinary = [];
+        IBackend backend = ForwardingBackend.Create(_backend, (_, _, weight, _) =>
+        {
+            ordinary.Add(weight);
+            return false;
+        });
+
+        Check(null, mixed: true, rebuild: true);
+        Check(null, mixed: true, rebuild: false);
+        Check(mask, mixed: false, rebuild: true);
+        Check(mask, mixed: false, rebuild: false);
+        Check(null, mixed: true, rebuild: true);
+
+        void Check(Tensor? attentionMask, bool mixed, bool rebuild)
+        {
+            ordinary.Clear();
+            using Tensor velocity = transformer.Forward(backend, inputs.Features, inputs.Noise, Timestep, inputs.Positions, inputs.Roles,
+                attentionMask, referenceTokens: inputs.References);
+            Assert.Equal(mixed, ordinary.Contains(weights["input_proj.weight"]));
+            Assert.Equal(mixed, ordinary.Contains(weights["final_layer.linear.weight"]));
+            Assert.Equal(rebuild, ordinary.Contains(weights["llm_cond_proj.weight"]));
+            Assert.Equal(mixed && rebuild, ordinary.Contains(weights[Ideogram4Config.ReferenceMarker]));
+        }
+    }
+
+    [Fact]
     public void FloatingAttentionLeavesTheFeedForwardProjectionsEligibleForInt8()
     {
         using Ideogram4Transformer transformer = new(Tiny);
