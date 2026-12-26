@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.519
+
+- Wan 2.1 VAE encoders and decoders can retain temporal context across separately submitted frame groups.
+
 ## alpha.518
 
 - Fish Realtime1-Mini Thinker can stream text and speech from microphone audio and return separate tool proposals.
