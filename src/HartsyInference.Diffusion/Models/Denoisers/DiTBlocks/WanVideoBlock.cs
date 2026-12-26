@@ -11,6 +11,12 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
+/// <summary>Consumes unrotated keys and applies rotary positions after gathering its full window.</summary>
+internal interface IWanKeyWindow : IKvRewrite
+{
+    void Validate(int heads, int headDim, int tokens);
+}
+
 /// <summary>Wan-Video DiT block (<c>WanTransformerBlock</c>), ported from diffusers. B=1 over <c>[S, dim]</c>: self-attention + per-head 3D RoPE → cross-attention to umT5 → gelu-approx FFN. AdaLN is 6-param (self-attn shift/scale/gate + FFN shift/scale/gate; cross-attn ungated). Pre-norms are FP32 LayerNorm (norm1/norm3 no-affine, norm2 affine when cross_attn_norm); QK-norm is RMSNorm-across-heads. Reuses backend <c>LayerNorm</c>/<c>RmsNorm</c>/<c>ScaledDotProductAttention</c> + <see cref="WanRope"/>.</summary>
 public sealed unsafe class WanVideoBlock : IStreamingBlock
 {
@@ -139,10 +145,10 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         DType? branchDType = null)
     {
         int s = (int)hidden.Shape[0];
-        if (selfAttnKvRewrite is LoxiAttentionCache.Window window)
+        if (selfAttnKvRewrite is IWanKeyWindow window)
         {
             if (animate2 is not null || selfAttnKvCapture is not null || selfAttnMask is not null)
-                throw new ArgumentException("Loxi attention supplies its own full key window.", nameof(selfAttnKvRewrite));
+                throw new ArgumentException("Windowed attention supplies its own keys and values.", nameof(selfAttnKvRewrite));
             window.Validate(_heads, _headDim, s);
         }
         DType branch = branchDType ?? DType.F32;
@@ -217,7 +223,7 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         AttentionCallContext context = new()
         {
             QueryRotation = rotation,
-            KeyRotation = kvRewrite is LoxiAttentionCache.Window ? QkRotation.None : rotation,
+            KeyRotation = kvRewrite is IWanKeyWindow ? QkRotation.None : rotation,
             Bias = mask, Tap = tap, KvRewrite = kvRewrite,
         };
         if (animate2 is null)
