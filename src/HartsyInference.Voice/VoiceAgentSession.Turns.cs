@@ -288,9 +288,29 @@ public sealed partial class VoiceAgentSession
         {
             TextRequest request = session.BuildRequest();
             _llmStartNs = MonotonicClock.NowNs();
-            IAsyncEnumerable<TextChunk> chunks = ToolLoop.RunAsync(session._text, session._llm, request, session._tools, session._options.MaxToolRoundsPerTurn, cancel);
+            IAsyncEnumerable<TextChunk> chunks;
+            if (input.Kind == VoiceTurnKind.Utterance && session._utteranceReply is { } respond)
+            {
+                // Omit the whole current user message, including any merged, unanswered input. The responder owns its tool loop and permissions.
+                List<TextMessage> history = [];
+                for (int i = 0; i < request.Messages.Count - 1; i++)
+                {
+                    TextMessage message = request.Messages[i];
+                    if (message.Role is TextRole.User or TextRole.Assistant && !string.IsNullOrWhiteSpace(message.Content))
+                    {
+                        history.Add(new TextMessage { Role = message.Role, Content = message.Content });
+                    }
+                }
+                cancel.ThrowIfCancellationRequested();
+                chunks = respond(id, input.Audio!, history, cancel);
+            }
+            else
+            {
+                chunks = ToolLoop.RunAsync(session._text, session._llm, request, session._tools, session._options.MaxToolRoundsPerTurn, cancel);
+            }
             await foreach (TextChunk chunk in chunks.WithCancellation(cancel).ConfigureAwait(false))
             {
+                cancel.ThrowIfCancellationRequested();
                 switch (chunk.Kind)
                 {
                     case TextChunkKind.Chunk when !string.IsNullOrEmpty(chunk.Text):

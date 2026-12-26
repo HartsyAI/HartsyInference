@@ -40,6 +40,7 @@ public sealed partial class VoiceAgentSession : IAsyncDisposable
 
     private readonly VoiceModelSet _models;
     private readonly ITextService _text;
+    private readonly VoiceUtteranceReply? _utteranceReply;
     private readonly ToolRegistry _tools;
     private readonly VoiceAgentOptions _options;
     private readonly ModelSpec _llm;
@@ -78,9 +79,19 @@ public sealed partial class VoiceAgentSession : IAsyncDisposable
     {
     }
 
+    /// <summary>Opts into sending recognized microphone turns to a borrowed responder. Keep the responder and
+    /// optional interruption policy alive until EndAsync completes. Typed and keypad turns still use the text
+    /// service and local tools. Transcription-only sessions never invoke the responder.</summary>
+    public VoiceAgentSession(VoiceModelSet models, ITextService text, ToolRegistry tools, VoiceAgentOptions options,
+        IVoiceInterruptionPolicy? interruptionPolicy, VoiceUtteranceReply utteranceReply)
+        : this(models, text, tools, options, 0, 0, interruptionPolicy, utteranceReply ?? throw new ArgumentNullException(nameof(utteranceReply)))
+    {
+    }
+
     /// <summary>Test seam: ring capacities (powers of two; 0 selects 30 s).</summary>
     internal VoiceAgentSession(VoiceModelSet models, ITextService text, ToolRegistry tools, VoiceAgentOptions options,
-        int inboundCapacity, int outboundCapacity, IVoiceInterruptionPolicy? interruptionPolicy = null)
+        int inboundCapacity, int outboundCapacity, IVoiceInterruptionPolicy? interruptionPolicy = null,
+        VoiceUtteranceReply? utteranceReply = null)
     {
         ArgumentNullException.ThrowIfNull(models);
         ArgumentNullException.ThrowIfNull(text);
@@ -91,6 +102,7 @@ public sealed partial class VoiceAgentSession : IAsyncDisposable
         VoiceTurnOutput.Validate(models.SynthesisSampleRate, options.OutboundSampleRate);
         _models = models;
         _text = text;
+        _utteranceReply = utteranceReply;
         _tools = tools;
         _options = options;
         _llm = VoiceModelSet.ResolveLlm(options);
