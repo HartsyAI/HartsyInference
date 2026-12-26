@@ -5503,8 +5503,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void AdaInstanceNorm1d(Tensor output, Tensor input, Tensor gamma, Tensor beta, float eps)
     {
-        if (input.DType != DType.F32 || gamma.DType != DType.F32 || beta.DType != DType.F32)
-            throw new NotSupportedException($"CUDA AdaInstanceNorm1d supports F32 only — got input {input.DType}, gamma {gamma.DType}, beta {beta.DType}.");
+        ValidateAudioNorm(output, input, gamma, beta);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -5541,8 +5540,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void LeakyRelu(Tensor output, Tensor input, float slope)
     {
-        if (input.DType != DType.F32)
-            throw new NotSupportedException($"CUDA LeakyRelu currently supports F32 only — got {input.DType}.");
+        int count = ValidateAudioUnary(nameof(LeakyRelu), output, input);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -5553,7 +5551,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels!.LaunchAudioLeakyRelu(pOut, pIn, slope, (int)input.ElementCount, _stream.Handle);
+            _kernels!.LaunchAudioLeakyRelu(pOut, pIn, slope, count, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
@@ -7121,8 +7119,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     public void Sigmoid(Tensor output, Tensor input)
     {
         using NvtxRange _nvtxProf = NvtxRange.Push("Sigmoid");
-        if (input.DType != DType.F32 && !(input.DType == DType.F16 && output.DType == DType.F16))
-            throw new NotSupportedException($"CUDA Sigmoid supports F32 or F16 — got {input.DType}.");
+        int count = ValidateAudioUnary(nameof(Sigmoid), output, input, allowHalf: true);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7134,9 +7131,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             if (input.DType == DType.F16)
-                _kernels!.LaunchDitSigmoidF16(pOut, pIn, (int)input.ElementCount, _stream.Handle);
+                _kernels!.LaunchDitSigmoidF16(pOut, pIn, count, _stream.Handle);
             else
-                _kernels!.LaunchAudioSigmoid(pOut, pIn, (int)input.ElementCount, _stream.Handle);
+                _kernels!.LaunchAudioSigmoid(pOut, pIn, count, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
@@ -7150,8 +7147,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     public void Tanh(Tensor output, Tensor input)
     {
         using NvtxRange _nvtxProf = NvtxRange.Push("Tanh");
-        if (input.DType != DType.F32)
-            throw new NotSupportedException($"CUDA Tanh currently supports F32 only — got {input.DType}.");
+        int count = ValidateAudioUnary(nameof(Tanh), output, input);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7162,7 +7158,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels!.LaunchTanh(pOut, pIn, (int)input.ElementCount, _stream.Handle);
+            _kernels!.LaunchTanh(pOut, pIn, count, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
@@ -7175,8 +7171,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void Prelu(Tensor output, Tensor input, Tensor alpha)
     {
-        if (input.DType != DType.F32)
-            throw new NotSupportedException($"CUDA Prelu currently supports F32 only — got {input.DType}.");
+        ValidateAudioChannels(nameof(Prelu), output, input, alpha, null, sharedAlpha: true);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7184,19 +7179,22 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         int perCh = alpha.ElementCount > 1 ? 1 : 0;
 
         ulong pOut = 0, pIn = 0, pAlpha = 0;
+        ulong alphaCast = 0;
         bool cachedOutput = false;
         try
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             pAlpha = GpuTransferHelper.CopyToDevice(alpha);
+            ulong alphaF32 = CastIfNeeded(pAlpha, alpha.DType, DType.F32, alpha.ElementCount, out alphaCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels!.LaunchAudioPrelu(pOut, pIn, pAlpha, batch, channels, timeDim, perCh, _stream.Handle);
+            _kernels!.LaunchAudioPrelu(pOut, pIn, alphaF32, batch, channels, timeDim, perCh, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
         finally
         {
+            if (alphaCast != 0) CudaMemory.FreeAsync(alphaCast, _stream.Handle);
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pIn);
             GpuTransferHelper.FreeDevice(pAlpha);
@@ -7205,8 +7203,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void RepeatTime(Tensor output, Tensor input, int numSamples)
     {
-        if (input.DType != DType.F32)
-            throw new NotSupportedException($"CUDA RepeatTime currently supports F32 only — got {input.DType}.");
+        ValidateAudioRepeat(output, input, numSamples);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7232,8 +7229,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void Elu(Tensor output, Tensor input, float alpha)
     {
-        if (input.DType != DType.F32)
-            throw new NotSupportedException($"CUDA Elu currently supports F32 only — got {input.DType}.");
+        int count = ValidateAudioUnary(nameof(Elu), output, input);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7244,7 +7240,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels!.LaunchAudioElu(pOut, pIn, alpha, (int)input.ElementCount, _stream.Handle);
+            _kernels!.LaunchAudioElu(pOut, pIn, alpha, count, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
@@ -7257,8 +7253,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public void Snake(Tensor output, Tensor input, Tensor alpha, Tensor? beta)
     {
-        if (input.DType != DType.F32)
-            throw new NotSupportedException($"CUDA Snake currently supports F32 only — got {input.DType}.");
+        ValidateAudioChannels(nameof(Snake), output, input, alpha, beta, sharedAlpha: false);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7266,20 +7261,25 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         int batch = (int)input.Shape[0], channels = (int)input.Shape[1], timeDim = (int)input.Shape[2];
 
         ulong pOut = 0, pIn = 0, pAlpha = 0, pBeta = 0;
+        ulong alphaCast = 0, betaCast = 0;
         bool cachedOutput = false;
         try
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             pAlpha = GpuTransferHelper.CopyToDevice(alpha);
             pBeta = beta is null ? 0 : GpuTransferHelper.CopyToDevice(beta);
+            ulong alphaF32 = CastIfNeeded(pAlpha, alpha.DType, DType.F32, alpha.ElementCount, out alphaCast);
+            ulong betaF32 = beta is null ? 0 : CastIfNeeded(pBeta, beta.DType, DType.F32, beta.ElementCount, out betaCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels!.LaunchAudioSnake(pOut, pIn, pAlpha, pBeta, batch, channels, timeDim, _stream.Handle);
+            _kernels!.LaunchAudioSnake(pOut, pIn, alphaF32, betaF32, batch, channels, timeDim, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
         finally
         {
+            if (alphaCast != 0) CudaMemory.FreeAsync(alphaCast, _stream.Handle);
+            if (betaCast != 0) CudaMemory.FreeAsync(betaCast, _stream.Handle);
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
             GpuTransferHelper.FreeDevice(pIn);
             GpuTransferHelper.FreeDevice(pAlpha);
@@ -7770,8 +7770,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     public void Mish(Tensor output, Tensor input)
     {
         using NvtxRange _nvtx = NvtxRange.Push("Mish");
-        if (output.DType != DType.F32 || input.DType != DType.F32)
-            throw new NotSupportedException("CUDA Mish supports F32 only.");
+        int count = ValidateAudioUnary(nameof(Mish), output, input);
         using OpScope _op = EnterOp();
         EnsureKernels();
 
@@ -7782,7 +7781,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels!.LaunchAudioMish(pOut, pIn, (int)input.ElementCount, _stream.Handle);
+            _kernels!.LaunchAudioMish(pOut, pIn, count, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
             cachedOutput = true;
         }
