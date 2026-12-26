@@ -8,9 +8,7 @@ namespace HartsyInference.Diffusion.Models.Vae;
 /// vs the Wan2.2 encoder there is no pixel patchify, no AvgDown shortcuts, a flat <c>encoder.downsamples.{idx}</c>
 /// list, and same-channel stride-2 downsample convs.
 ///
-/// <para><b>Scope:</b> the single-frame / first-chunk path (one RGB frame → one latent frame) — what Matrix-Game 2.0
-/// needs for the conditioning image. The temporal stride-2 <c>time_conv</c>s are skipped on the first chunk;
-/// multi-frame streaming encode is the shared Wan-family follow-up. Numerics validation-pending.</para></summary>
+/// <para>Use <see cref="OpenStream"/> for successive RGB groups arriving over time.</para></summary>
 public sealed unsafe class Wan21VaeEncoder : IWanVaeEncoder
 {
     private readonly int _zDim;
@@ -124,6 +122,19 @@ public sealed unsafe class Wan21VaeEncoder : IWanVaeEncoder
             throw new ArgumentException($"expected RGB [1,3,1,H,W]; got {rgb.Shape}.", nameof(rgb));
         return EncodeCore(backend, rgb);
     }
+
+    /// <summary>Open a causal encoder for F32 RGB [1,3,T,H,W] in [-1,1]. Push one frame, then groups of four.</summary>
+    public Wan21VaeStream OpenStream(IBackend backend)
+    {
+        if (_quantConv is null)
+            throw new InvalidOperationException("Load encoder weights before opening a stream.");
+        if (_zDim != 16 || _dimMult.Length != 4 || !_temperalDownsample.AsSpan().SequenceEqual([false, true, true]))
+            throw new NotSupportedException("Streaming requires the Wan 2.1 16-channel 4×8×8 configuration.");
+        return new Wan21VaeStream(backend, encode: true, EncodeNext);
+    }
+
+    private Tensor EncodeNext(IBackend backend, Tensor rgb, Wan22StreamCache cache)
+        => FinishEncode(backend, EncodeChunk(backend, rgb, cache));
 
     /// <summary>Encodes a full RGB clip <c>[1, 3, T, H, W]</c> in [-1, 1] to the normalized latent
     /// <c>[1, 16, (T−1)/4+1, H/8, W/8]</c> (whole-clip causal temporal compression). For VACE / Video2Video.</summary>

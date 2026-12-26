@@ -143,18 +143,7 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
         if ((int)latent.Shape[1] != _zDim)
             throw new ArgumentException($"latent channels {latent.Shape[1]} != z_dim {_zDim}.", nameof(latent));
 
-        Tensor z = VaeOps.Clone(latent);
-        Wan21VaeLatentNorm.Denormalize(z);
-        if (_computeDtype != DType.F32)
-        {
-            Tensor cast = new Tensor(z.Shape, _computeDtype);
-            backend.CastToBf16(cast, z);
-            z.Dispose();
-            z = cast;
-        }
-        Tensor x = _conv2!.Forward(backend, z);
-        z.Dispose();
-
+        Tensor x = ProjectLatent(backend, latent);
         int t = (int)x.Shape[2];
         List<Tensor> groups = new();
         if (t == 1)
@@ -176,6 +165,33 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
         Tensor rgb = groups.Count == 1 ? groups[0] : Vae3dLayout.ConcatFrames(groups);
         if (groups.Count != 1) foreach (Tensor g in groups) g.Dispose();
         return rgb;
+    }
+
+    /// <summary>Open a causal decoder for successive normalized F32 latent frames [1,16,1,H,W].</summary>
+    public Wan21VaeStream OpenStream(IBackend backend)
+    {
+        if (_headConv is null)
+            throw new InvalidOperationException("Load decoder weights before opening a stream.");
+        if (_zDim != 16 || _dimMult.Length != 4 || !_temperalUpsample.AsSpan().SequenceEqual([true, true, false]))
+            throw new NotSupportedException("Streaming requires the Wan 2.1 16-channel 4×8×8 configuration.");
+        return new Wan21VaeStream(backend, encode: false, DecodeNext);
+    }
+
+    private Tensor DecodeNext(IBackend backend, Tensor latent, Wan22StreamCache cache)
+    {
+        using Tensor x = ProjectLatent(backend, latent);
+        return Wan22VaeDecoder.ToF32(backend, DecodeFrame(backend, x, cache));
+    }
+
+    private Tensor ProjectLatent(IBackend backend, Tensor latent)
+    {
+        using Tensor z = VaeOps.Clone(latent);
+        Wan21VaeLatentNorm.Denormalize(z);
+        if (_computeDtype == DType.F32)
+            return _conv2!.Forward(backend, z);
+        using Tensor cast = new(z.Shape, _computeDtype);
+        backend.CastToBf16(cast, z);
+        return _conv2!.Forward(backend, cast);
     }
 
     private Tensor DecodeFrame(IBackend backend, Tensor x, Wan22StreamCache? cache)
