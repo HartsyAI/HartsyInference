@@ -114,20 +114,23 @@ public sealed unsafe class WanS2VAudioInjector
         backend.AffineBroadcastLastDim(adain, normed, scale1p, shift);
         normed.Dispose(); scale1p.Dispose(); shift.Dispose();
 
-        // Q from the modulated video tokens; K/V from the audio tokens; full-dim RMSNorm QK-norm. Each is shaped
-        // [t, tokens, dim]: one batch item a frame.
-        Tensor q = new Tensor(new TensorShape(t, n, _dim), DType.F32); backend.Linear(q, adain, inj.QW!, inj.QB); adain.Dispose();
+        // Video and audio rows cross the dynamic INT8 threshold at different frame counts. Keep both inputs floating.
+        Tensor q = new Tensor(new TensorShape(t, n, _dim), DType.F32);
+        backend.LinearF32Input(q, adain, inj.QW!, inj.QB);
+        adain.Dispose();
         Tensor qn = new Tensor(q.Shape, DType.F32); backend.RmsNorm(qn, q, inj.NQ!, _eps); q.Dispose();
-        Tensor k = new Tensor(new TensorShape(t, nTok, _dim), DType.F32); backend.Linear(k, audioLocal, inj.KW!, inj.KB);
+        Tensor k = new Tensor(new TensorShape(t, nTok, _dim), DType.F32);
+        backend.LinearF32Input(k, audioLocal, inj.KW!, inj.KB);
         Tensor kn = new Tensor(k.Shape, DType.F32); backend.RmsNorm(kn, k, inj.NK!, _eps); k.Dispose();
-        Tensor v = new Tensor(new TensorShape(t, nTok, _dim), DType.F32); backend.Linear(v, audioLocal, inj.VW!, inj.VB);
+        Tensor v = new Tensor(new TensorShape(t, nTok, _dim), DType.F32);
+        backend.LinearF32Input(v, audioLocal, inj.VW!, inj.VB);
 
         // One call for every frame: frame ti's n video tokens attend only to its nTok audio tokens, because each frame
         // is a batch item. The layer takes the three operands over and disposes them.
         Tensor attnFlat = _attention.AttendFlat(backend, qn, kn, v, new TensorShape(seqLen, _dim), default);
 
         Tensor residual = new Tensor(new TensorShape(seqLen, _dim), DType.F32);
-        backend.Linear(residual, attnFlat, inj.OW!, inj.OB);
+        backend.LinearF32Input(residual, attnFlat, inj.OW!, inj.OB);
         attnFlat.Dispose();
         if (injectorIdx == 0 || injectorIdx == _inj.Length - 1)
             WanVideoDebugDump.Dump($"audio_delta_inj{injectorIdx}", residual);
