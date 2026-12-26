@@ -1,4 +1,5 @@
 using HartsyInference.Core.Tensors;
+using HartsyInference.Vision.Dinov2;
 
 namespace HartsyInference.Vision.DepthPro2;
 
@@ -8,30 +9,9 @@ namespace HartsyInference.Vision.DepthPro2;
 /// </summary>
 public static class DepthPro2Preprocessor
 {
-    private static readonly float[] Mean = [0.485f, 0.456f, 0.406f];
-    private static readonly float[] Std = [0.229f, 0.224f, 0.225f];
-
     /// <summary>Interleaved RGB24 as <c>(x / 255 - mean) / std</c> in a new F32 <c>[1, 3, H, W]</c> tensor the caller owns.</summary>
-    public static Tensor Normalize(ReadOnlySpan<byte> rgb, int width, int height)
-    {
-        if (width <= 0 || height <= 0 || rgb.Length != (long)width * height * 3)
-            throw new ArgumentException($"Expected {width}x{height}x3 RGB bytes; got {rgb.Length}.", nameof(rgb));
-        Tensor pixels = new(new TensorShape(1, 3, height, width), DType.F32);
-        Span<float> o = pixels.AsSpan<float>();
-        int plane = width * height;
-        // One table per channel, each entry the same expression the pixel loop evaluated, so a lookup gives the identical float.
-        Span<float> lut = stackalloc float[256];
-        for (int c = 0; c < 3; c++)
-        {
-            float mean = Mean[c], std = Std[c];
-            for (int v = 0; v < 256; v++) lut[v] = (v / 255f - mean) / std;
-            Span<float> channel = o.Slice(c * plane, plane);
-            for (int i = 0; i < plane; i++)
-                channel[i] = lut[rgb[i * 3 + c]];
-        }
-
-        return pixels;
-    }
+    public static Tensor Normalize(ReadOnlySpan<byte> rgb, int width, int height) =>
+        Dinov2ImagePreprocessor.Normalize(rgb, width, height);
 
     /// <summary><see cref="Normalize"/> of every frame (RGB24, all <paramref name="width"/> × <paramref name="height"/>) stacked into a new F32
     /// <c>[T, 3, H, W]</c> tensor the caller owns.</summary>

@@ -21,6 +21,28 @@ public sealed unsafe class Dinov2ImagePreprocessor
         _imageSize = imageSize;
     }
 
+    /// <summary>Interleaved RGB24 as <c>(x / 255 - mean) / std</c> in a new F32 <c>[1, 3, H, W]</c> tensor the caller owns.</summary>
+    public static Tensor Normalize(ReadOnlySpan<byte> rgb, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || (long)width * height > int.MaxValue / 3 || rgb.Length != width * height * 3)
+            throw new ArgumentException($"Expected {width}x{height}x3 RGB bytes, got {rgb.Length}.", nameof(rgb));
+        Tensor pixels = new(new TensorShape(1, 3, height, width), DType.F32);
+        Span<float> o = pixels.AsSpan<float>();
+        int plane = width * height;
+        // One table per channel, each entry the same expression the pixel loop evaluated, so a lookup gives the identical float.
+        Span<float> lut = stackalloc float[256];
+        for (int c = 0; c < 3; c++)
+        {
+            float mean = Mean[c], std = Std[c];
+            for (int v = 0; v < 256; v++) lut[v] = (v / 255f - mean) / std;
+            Span<float> channel = o.Slice(c * plane, plane);
+            for (int i = 0; i < plane; i++)
+                channel[i] = lut[rgb[i * 3 + c]];
+        }
+
+        return pixels;
+    }
+
     /// <summary>Resizes + normalizes an interleaved-RGB24 image to <c>[1, 3, size, size]</c>.</summary>
     public Tensor Preprocess(ReadOnlySpan<byte> rgbPixels, int srcWidth, int srcHeight)
     {
