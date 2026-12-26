@@ -81,6 +81,96 @@ public sealed class FishThinkerSession : IDisposable
         }
     }
 
+    /// <summary>Consume text such as an encoded user-role prefix without computing vocabulary scores.</summary>
+    public void PrefillText(ReadOnlySpan<int> tokens, CancellationToken cancellationToken = default)
+        => ProcessText(tokens, false, cancellationToken);
+
+    /// <summary>Consume one or more text tokens and return vocabulary logits at the final position.
+    /// Use the assistant prefix after final audio, then feed the tokens selected by the caller.</summary>
+    public float[] ForwardText(ReadOnlySpan<int> tokens, CancellationToken cancellationToken = default)
+        => ProcessText(tokens, true, cancellationToken);
+
+    private float[] ProcessText(ReadOnlySpan<int> tokens, bool project, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (AudioOpen) throw new InvalidOperationException("Finish the current audio segment before adding text.");
+        if (tokens.IsEmpty) throw new ArgumentException("At least one text token is required.", nameof(tokens));
+        RequireSpace(tokens.Length);
+        int[] ids = tokens.ToArray();
+        foreach (int id in ids)
+        {
+            if ((uint)id >= (uint)_language.VocabSize || id is AudioPad or AudioStart or AudioEnd)
+            {
+                throw new ArgumentException($"Invalid text token {id}. Supply audio through AppendPcm.", nameof(tokens));
+            }
+        }
+        try
+        {
+            float[] logits = [];
+            if (project)
+            {
+                logits = _language.ForwardLastLogits(_backend, ids);
+            }
+            else
+            {
+                using Tensor embeds = new(new TensorShape(1, ids.Length, _language.DModel), DType.F32);
+                _language.EmbedLookup(embeds, ids);
+                using Tensor hidden = _language.ForwardEmbedsHidden(_backend, embeds, ids.Length);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            return logits;
+        }
+        catch
+        {
+            Reset();
+            throw;
+        }
+    }
+
+    /// <summary>Append 16 kHz mono PCM with the overlap and final-block rules of
+    /// <see cref="FishThinkerAudioEncoder.EncodePcm"/>. Returns the number of audio rows, excluding markers.
+    /// The language context survives the last block so the next text tokens can start the response.</summary>
+    public int AppendPcm(ReadOnlySpan<float> samples, bool isFinal, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        int rows = _audio.CountRows(samples.Length, isFinal);
+        int count = rows + (AudioOpen ? 0 : 1) + (isFinal ? 1 : 0);
+        // A continuing block needs space for at least one final audio row and the closing marker.
+        RequireSpace(isFinal ? count : count + 2);
+        int[] ids = new int[count];
+        Array.Fill(ids, AudioPad);
+        if (!AudioOpen) ids[0] = AudioStart;
+        if (isFinal) ids[^1] = AudioEnd;
+        try
+        {
+            using Tensor encoded = _audio.EncodePcm(samples, isFinal, cancellationToken);
+            _backend.Sync();
+            cancellationToken.ThrowIfCancellationRequested();
+            using Tensor embeds = new(new TensorShape(1, count, _language.DModel), DType.F32);
+            _language.EmbedLookup(embeds, ids);
+            QwenOmniProcessor.SpliceAudioRows(ids, AudioPad, embeds.AsSpan<float>(), encoded.AsReadOnlySpan<float>(), _language.DModel);
+            using Tensor hidden = _language.ForwardEmbedsHidden(_backend, embeds, count);
+            cancellationToken.ThrowIfCancellationRequested();
+            AudioOpen = !isFinal;
+            return rows;
+        }
+        catch
+        {
+            Reset();
+            throw;
+        }
+    }
+
+    private void RequireSpace(int count)
+    {
+        if (count > _language.ContextCapacity - Position)
+        {
+            throw new InvalidOperationException("Thinker context is full. Reset and prefill a shorter conversation.");
+        }
+    }
+
     /// <summary>Discard the conversation and all acoustic history.</summary>
     public void Reset()
     {

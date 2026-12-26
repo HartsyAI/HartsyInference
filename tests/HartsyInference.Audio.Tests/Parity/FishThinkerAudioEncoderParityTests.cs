@@ -108,7 +108,7 @@ public sealed class FishThinkerAudioEncoderParityTests
         using CpuBackend cpu = new();
         using Fixture fixture = new(cpu);
         FishThinkerAudioEncoder encoder = fixture.Encoder;
-        float[] samples = TestSignal();
+        float[] samples = FishAudioFixture.TestSignal();
         using Tensor first = encoder.EncodePcm(samples.AsSpan(0, 16240), false);
         Assert.Throws<ArgumentException>(() => encoder.EncodePcm(samples.AsSpan(16000, 16239), false));
         Assert.Throws<ArgumentException>(() => encoder.EncodePcm(samples.AsSpan(16000, 16241), true));
@@ -159,7 +159,7 @@ public sealed class FishThinkerAudioEncoderParityTests
     [Fact]
     public void RealLookaheadAndLocalNormalizationMatchTheMelReference()
     {
-        float[] samples = TestSignal();
+        float[] samples = FishAudioFixture.TestSignal();
         using Tensor first = FishThinkerMel.Extract(samples.AsSpan(0, 16240), false);
         using Tensor second = FishThinkerMel.Extract(samples.AsSpan(16000, 16240), false);
         Assert.Equal(new TensorShape(128, 100), first.Shape);
@@ -171,17 +171,6 @@ public sealed class FishThinkerAudioEncoderParityTests
         Assert.NotEqual(changed.AsReadOnlySpan<float>()[599], first.AsReadOnlySpan<float>()[599]);
     }
 
-    private static float[] TestSignal()
-    {
-        float[] samples = new float[48001];
-        for (int i = 0; i < samples.Length; i++)
-        {
-            if (i < 2000 || i is > 22000 and < 24500) continue;
-            int shift = i < 16000 ? 3 : i < 32000 ? 6 : 4;
-            samples[i] = (((i * 73L + i * 13L * i) % 65521 - 32760) >> shift) / 32768f;
-        }
-        return samples;
-    }
 
     private sealed class Fixture : IDisposable
     {

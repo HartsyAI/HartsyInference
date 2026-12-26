@@ -20,13 +20,7 @@ internal static class FishThinkerMel
     /// <summary>Complete blocks borrow the STFT overhang from the next block. Only the last block pads and drops a frame.</summary>
     internal static Tensor Extract(ReadOnlySpan<float> samples, bool isFinal)
     {
-        const int window = FishThinkerAudioEncoder.StepSamples + FishThinkerAudioEncoder.Lookahead;
-        if (isFinal ? samples.Length > window : samples.Length != window)
-        {
-            throw new ArgumentException("Expected 16,240 samples for a continuing block or up to 16,240 for the final block.", nameof(samples));
-        }
-        int length = isFinal ? Math.Max(1, (samples.Length + PadMultiple - 1) / PadMultiple) * PadMultiple : window;
-        MelSpectrogramExtractor extractor = isFinal ? Final : Streaming;
+        (MelSpectrogramExtractor extractor, int length) = Layout(samples.Length, isFinal);
         Tensor mel = new(new TensorShape(Bins, extractor.OutputFrames(length)), DType.F32);
         try
         {
@@ -38,5 +32,22 @@ internal static class FishThinkerMel
             mel.Dispose();
             throw;
         }
+    }
+
+    internal static int FrameCount(int samples, bool isFinal)
+    {
+        (MelSpectrogramExtractor extractor, int length) = Layout(samples, isFinal);
+        return extractor.OutputFrames(length);
+    }
+
+    private static (MelSpectrogramExtractor, int) Layout(int samples, bool isFinal)
+    {
+        const int window = FishThinkerAudioEncoder.StepSamples + FishThinkerAudioEncoder.Lookahead;
+        if (isFinal ? samples > window : samples != window)
+        {
+            throw new ArgumentException("Expected 16,240 samples for a continuing block or up to 16,240 for the final block.", nameof(samples));
+        }
+        int length = isFinal ? Math.Max(1, (samples + PadMultiple - 1) / PadMultiple) * PadMultiple : window;
+        return (isFinal ? Final : Streaming, length);
     }
 }

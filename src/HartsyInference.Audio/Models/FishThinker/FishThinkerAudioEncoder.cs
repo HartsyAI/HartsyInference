@@ -69,6 +69,8 @@ public sealed class FishThinkerAudioEncoder : IDisposable
         _position = 0;
     }
 
+    internal int CountRows(int samples, bool isFinal) => _tower.Config.AudioTokens(FishThinkerMel.FrameCount(samples, isFinal));
+
     /// <summary>Consume a channel-major [128, 100] mel block. The caller owns the F32 [1, 13, 2048] embeddings.</summary>
     /// <remarks>Cancellation before processing preserves the stream. Failure or cancellation during inference
     /// invalidates the partially written history, so the next block starts a new stream.</remarks>

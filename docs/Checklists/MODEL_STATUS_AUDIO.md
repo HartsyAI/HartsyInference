@@ -81,7 +81,8 @@ cover reduced synthetic weights and recorded scores. Checkpoint comparison and m
 embeddings of width 2048. [Reduced CPU checks](PARITY_VERIFICATION.md#fish-realtime1-mini-thinker)
 cover streaming, bounded attention, cancellation and the 16 kHz `EncodePcm` frontend. Advance by 16,000
 samples after each 16,240-sample continuing call. A final call emits 1 to 14 embeddings and resets the
-stream. The trained tower, live microphone and language model integration remain open.
+stream. `FishThinkerSession` combines these blocks with caller-supplied text token IDs and returns
+Qwen3.5 vocabulary logits. Trained weights, live microphones and conversation generation remain open.
 
 ## Wake word
 
