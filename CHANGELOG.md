@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.536
+
+- Added offline phoneme peak timing for 16 kHz speech using the local Wav2Vec2 LV-60 eSpeak checkpoint.
+
 ## alpha.535
 
 - Added lazy loading and native H3 projection mapping for the JiT-World student adapter.

@@ -106,6 +106,35 @@ public sealed class Wav2Vec2EncoderTests
         return (t - 2) / 2 + 1;
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EncodeFinal_ReturnsOnlyTheLastStateForEveryFrame(bool stable)
+    {
+        Wav2Vec2EncoderConfig config = Tiny with { StableLayerNorm = stable };
+        (Wav2Vec2Encoder encoder, List<Tensor> owned) = Build(config);
+        try
+        {
+            using CpuBackend backend = new();
+            float[] speech = Speech(400);
+            using Tensor all = encoder.EncodeAllLayers(backend, speech);
+            using Tensor last = encoder.EncodeFinal(backend, speech);
+            Assert.Equal(2, last.Shape.Rank);
+            Assert.Equal(all.Shape[0], last.Shape[0]);
+            Assert.Equal(all.Shape[2], last.Shape[1]);
+            for (int t = 0; t < last.Shape[0]; t++)
+            {
+                int offset = (t * config.NumHiddenStates + config.NumLayers) * config.Hidden;
+                Assert.True(all.AsReadOnlySpan<float>().Slice(offset, config.Hidden)
+                    .SequenceEqual(last.AsReadOnlySpan<float>().Slice(t * config.Hidden, config.Hidden)));
+            }
+        }
+        finally
+        {
+            foreach (Tensor tensor in owned) tensor.Dispose();
+        }
+    }
+
     [Fact]
     public void FeatureFrames_AtTheConvRate_IsTheDefaultPath()
     {
