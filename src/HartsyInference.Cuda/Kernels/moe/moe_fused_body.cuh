@@ -12,7 +12,7 @@
 //   fused_row_bytes(K)                        bytes of one routed weight row of K elements
 //   fused_row_partial(w, xq, xd, xs, K, lane) per-lane partial dot of one routed weight row against one Q8_1 row (one warp per row)
 // and optionally FUSED_HAS_PAIR with fused_row_partial_pair(wg, wu, xq, xd, xs, K, lane, &g, &u).
-// The Q8_0 row dot (mul_mat_vec_q8_0_q8_1.cu) must be included as well: the shared expert is the routed format (sharedFmt 0) or Q8_0 (1).
+// The Q8_0 row dot (q8_0_q8_1_row.cuh) must be included as well: the shared expert is the routed format (sharedFmt 0) or Q8_0 (1).
 //
 // Weights: by default expert e's rows sit at base + e * expertStride (a resident stack). With rowPtrs set (an expert cache whose experts
 // are separate allocations), row r reads its gate/up/down rows from rowPtrs[r], rowPtrs[rows + r] and rowPtrs[2 * rows + r]; a 0 entry
@@ -29,6 +29,8 @@
 #ifndef FUSED_COMMON_DEFINED
 #define FUSED_COMMON_DEFINED
 
+#include "../lm/fast_quantize_block.cuh"
+
 __device__ __forceinline__ float fused_warp_sum(float v)
 {
     #pragma unroll
@@ -44,19 +46,8 @@ __device__ __forceinline__ void fused_quantize_q8_1(const float* __restrict__ x,
     const int lane = threadIdx.x;
     const int blocks = len / 32;
     for (int blk = threadIdx.y; blk < blocks; blk += blockDim.y) {
-        const float v = x[(size_t)blk * 32 + lane];
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float scale = amax / 127.0f;
-        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
-        int q = __float2int_rn(v * inv);
-        q = max(-127, min(127, q));
-        xq[blk * 32 + lane] = (signed char)q;
-        int s = q;
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        if (lane == 0) { xd[blk] = scale; xs[blk] = (float)s; }
+        const size_t offset = (size_t)blk * 32;
+        fast_quantize_block(xq + offset, xd + blk, xs + blk, x[offset + lane], lane);
     }
 }
 

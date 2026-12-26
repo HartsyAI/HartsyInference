@@ -17,26 +17,9 @@
 // weight [N,K] Q5_K row-major; xq [M,K] int8; xd/xs [M,K/32] F32.
 // Launch: blockDim = (32, WARPS_PER_BLOCK); grid = (ceil(N/WARPS_PER_BLOCK), M). Requires K % 256 == 0.
 
-#include <cuda_fp16.h>
+#include "q5k_q8_1_block.cuh"
 
-#define SUPER_ELEMS 256
-#define SUPER_BYTES 176
-#define SUB_ELEMS 32
 #define WARP_SIZE 32
-
-// Word-based get_scale_min_k4 (see mul_mat_vec_q4k_q8_1.cu).
-__device__ __forceinline__ void get_scale_min_k4_words(
-    int j, unsigned int s0, unsigned int s1, unsigned int s2, unsigned int* d, unsigned int* m)
-{
-    if (j < 4) {
-        *d = (s0 >> (8 * j)) & 63u;
-        *m = (s1 >> (8 * j)) & 63u;
-    } else {
-        const int jj = 8 * (j - 4);
-        *d = ((s2 >> jj) & 0x0Fu) | (((s0 >> (jj + 6)) & 3u) << 4);
-        *m = (((s2 >> jj) >> 4) & 0x0Fu) | (((s1 >> (jj + 6)) & 3u) << 4);
-    }
-}
 
 extern "C" __global__ void mul_mat_vec_q5k_q8_1(
     float* __restrict__ output,

@@ -1,5 +1,5 @@
-// Expert-indexed Q4_0 x Q8_1 GEMV (see moe_id_body.cuh). Wraps the dp4a row dot of Kernels/lm/mul_mat_vec_q4_0_q8_1.cu.
-#include "../lm/mul_mat_vec_q4_0_q8_1.cu"
+// Expert-indexed Q4_0 x Q8_1 GEMV (see moe_id_body.cuh). Wraps the dp4a row dot in Kernels/lm/q4_0_q8_1_row.cuh.
+#include "../lm/q4_0_q8_1_row.cuh"
 
 #define MOE_ID_SUFFIX _q4_0
 
