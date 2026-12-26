@@ -8,7 +8,7 @@ namespace HartsyInference.Diffusion.Pipelines;
 /// <summary>Offline F32 Loxi-Edit with a bounded RGB working set. Borrows loaded models and backend.
 /// Each run owns its clip's attention and causal codec histories.</summary>
 internal sealed class LoxiClipPipeline(IBackend backend, Wan21VaeEncoder encoder, Wan21VaeDecoder decoder,
-    WanVideoTransformer high, WanVideoTransformer low)
+    WanVideoTransformer high, WanVideoTransformer low, Action<WanVideoTransformer?>? stage = null)
 {
     /// <summary>The initial latent pair needs five frames. Only complete groups of four may follow.</summary>
     internal static (int Frames, int Trailing) Plan(int frameCount)
@@ -41,7 +41,7 @@ internal sealed class LoxiClipPipeline(IBackend backend, Wan21VaeEncoder encoder
         using Wan21VaeStream encode = encoder.OpenStream(backend);
         using Wan21VaeStream decode = decoder.OpenStream(backend);
         using WanVideoTransformer.LoxiVideoSession session = new(backend, high, low, context, textLength,
-            checked((int)shape[3]) / 8, checked((int)shape[4]) / 8);
+            checked((int)shape[3]) / 8, checked((int)shape[4]) / 8, stage);
 
         // The reference must not enter the driving stream's temporal convolutions.
         using (Tensor image = encoder.EncodeFrame(backend, reference))
@@ -75,6 +75,7 @@ internal sealed class LoxiClipPipeline(IBackend backend, Wan21VaeEncoder encoder
 
         void WriteLatent(int start, Tensor latent)
         {
+            stage?.Invoke(null);
             using Tensor rgb = decode.Push(latent, cancel);
             write(start, rgb);
             cancel.ThrowIfCancellationRequested();

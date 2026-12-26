@@ -11,14 +11,13 @@ namespace HartsyInference.Engine.Planning;
 /// <summary>Full-file SHA-256 values from the engine's artifact inspection, never request fields.</summary>
 internal sealed record LoxiEditHashes(string High, string Low, string Vae, string Context);
 
-/// <summary>Offline Loxi-Edit metadata only. This does not register a recipe or authorize execution.
-/// A future resolver must bind the inspected files and recheck their stamps before loading.</summary>
+/// <summary>Offline Loxi-Edit metadata for a clip. LoxiEditFiles binds and rechecks the inspected snapshot.</summary>
 internal sealed record LoxiEditPlan(
     LoxiEditHashes Artifacts, int Width, int Height, double Fps, int Frames, int TrailingFrames,
     int Chunks, int TokensPerFrame, long HistoryBytes)
 {
-    // Soul-AILab BF16 experts and Wan2.1_VAE.pth, plus the pinned DeepBeepMeep context candidate.
-    // See docs/Research/LOXI_EDIT_ARCHITECTURE.md. The context still needs comparison with the Git blob.
+    // Soul-AILab BF16 experts and Wan2.1_VAE.pth, plus the original replace.npz.
+    // See docs/Research/LOXI_EDIT_ARCHITECTURE.md. Verified against Git blob 6c809c738a5192c4650018661205cfbe488bc738.
     internal static readonly LoxiEditHashes Pinned = new(
         "44448b5587802054b9d4e183ac39677591a1e243b25a64d7cb715a6a3c09d416",
         "4dfdbd832ac4d2eaa2900cd0dc03e42f3a3d8e74d7a11b386b1dec543326203a",
