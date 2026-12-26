@@ -1,3 +1,4 @@
+using HartsyInference.Audio.Layers;
 using HartsyInference.Audio.Models.QwenOmni;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
@@ -170,8 +171,14 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
     internal Tensor ForwardRotary(IBackend backend, Tensor mel, int frames, AttentionCallContext attention, ReadOnlySpan<int> outputRows)
         => Encode(backend, mel, frames, Qwen3AsrAttentionSpan.Full, attention, outputRows);
 
+    /// <summary>One complete convolution block. The caller commits or resets the stream after the projection head.</summary>
+    internal Tensor ForwardBlock(IBackend backend, Tensor mel, AttentionCallContext attention, StreamingEncoderAttention stream,
+        CancellationToken cancellationToken)
+        => Encode(backend, mel, _cfg.ChunkFrames, Qwen3AsrAttentionSpan.Full, attention, default, stream, cancellationToken);
+
     private Tensor Encode(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span,
-        AttentionCallContext attention, ReadOnlySpan<int> outputRows)
+        AttentionCallContext attention, ReadOnlySpan<int> outputRows, StreamingEncoderAttention? stream = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(mel);
@@ -203,7 +210,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         int window = span == Qwen3AsrAttentionSpan.Full ? tokens : rowsPerChunk * (_cfg.NWindowInfer / chunkFrames);
         bool addPositions = attention.QueryRotation.Kind == QkRotationKind.None;
         using Tensor stem = RunStem(backend, mel, stride, frames, chunks, padded, addPositions);
-        using Tensor attended = RunLayers(backend, stem, valid, window, attention);
+        using Tensor attended = RunLayers(backend, stem, valid, window, attention, stream, cancellationToken);
         if (outputRows.IsEmpty) return Head(backend, attended, tokens);
 
         // The projection head acts independently on each row.
@@ -310,7 +317,8 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
 
     /// <summary>The encoder layers over the <paramref name="valid"/> rows of <paramref name="stem"/>, attending within blocks of
     /// <paramref name="window"/> rows; returns <c>[1, valid.Length, DModel]</c>.</summary>
-    private Tensor RunLayers(IBackend backend, Tensor stem, int[] valid, int window, AttentionCallContext attention)
+    private Tensor RunLayers(IBackend backend, Tensor stem, int[] valid, int window, AttentionCallContext attention,
+        StreamingEncoderAttention? stream, CancellationToken cancellationToken)
     {
         int d = _cfg.DModel;
         int tokens = valid.Length;
@@ -322,7 +330,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
                 int length = Math.Min(window, tokens - start);
                 using Tensor block = new(new TensorShape(1, length, d), DType.F32);
                 backend.GatherRows(block, stem, valid.AsSpan(start, length));
-                blocks.Add(Layers(backend, block, attention));
+                blocks.Add(Layers(backend, block, attention, stream, cancellationToken));
             }
             if (blocks.Count == 1)
             {
@@ -340,16 +348,26 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         }
     }
 
-    private Tensor Layers(IBackend backend, Tensor input, AttentionCallContext attention)
+    private Tensor Layers(IBackend backend, Tensor input, AttentionCallContext attention, StreamingEncoderAttention? stream,
+        CancellationToken cancellationToken)
     {
         Tensor x = input;
-        foreach (WhisperEncoderLayer layer in _layers)
+        try
         {
-            Tensor next = layer.Forward(backend, x, attention);
-            if (!ReferenceEquals(x, input)) x.Dispose();
-            x = next;
+            for (int i = 0; i < _layers.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Tensor next = _layers[i].Forward(backend, x, attention, stream, i);
+                if (!ReferenceEquals(x, input)) x.Dispose();
+                x = next;
+            }
+            return x;
         }
-        return x;
+        catch
+        {
+            if (!ReferenceEquals(x, input)) x.Dispose();
+            throw;
+        }
     }
 
     /// <summary><c>ln_post</c>, <c>proj1</c>, GELU, <c>proj2</c>: <c>[1, tokens, OutputDim]</c>.</summary>

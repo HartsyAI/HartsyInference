@@ -210,6 +210,18 @@ with retained audio overlap. An independent NumPy F64 implementation recomputed 
 All 24 logits agreed within 1.32e-7 (limit 1e-5). Replaying after a full reset reproduced the first window.
 The test does not cover trained weights, gated delta layers, hardware acceleration or microphone input.
 
+### Fish Realtime1-Mini Thinker
+
+On 2026-12-26 UTC the CPU F32 streaming audio tower processed 22 synthetic blocks of 128 mel bins by
+100 frames. The reduced tower used 3 convolution channels, 2 encoder layers, 2 heads of width 4, FFN
+width 12 and output width 8. The [configuration](https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/ef956067ef3ec89fc59d9391719b5472854d8a59/config.json)
+allows each row to see the previous 255 rows and itself. A NumPy F64 reference applied this mask to all
+286 rows together with uninterrupted interleaved rotary positions. All 2,288 projected values agreed
+within 8.90e-8 absolute error (limit 1e-5). A 254-row lookback differed by up to 0.000499.
+`FishThinkerAudioEncoderParityTests` retains eight reference rows spanning startup, eviction inside the
+twentieth block and cache compaction on the next two blocks. It also checks reset and cancellation.
+The PCM frontend, trained checkpoint, GPU execution and speech-to-text generation remain unverified.
+
 ### Voice agent (end to end)
 
 The phone-call gateway + voice host end-to-end verification that used to live in this section moved with

@@ -31,15 +31,10 @@ public sealed class FishAtdAudioEncoderParityTests
                 NumMelBins = 8, DownsampleHiddenSize = 3, DModel = 8, Heads = 2, FfnDim = 12, Layers = 2,
                 NWindow = 50, NWindowInfer = 800, OutputDim = 5
             });
-            foreach ((string key, long[] shape) in encoder.ExpectedWeights())
-            {
-                Tensor value = new(new TensorShape(shape), DType.F32);
-                weights.Add($"audio_encoder.{key}", value);
-                Fill(key, value.AsSpan<float>());
-            }
+            FishAudioFixture.Populate(encoder.ExpectedWeights(), weights);
             encoder.LoadWeights(weights);
             float[] mel = new float[8 * 300];
-            Fill("mel", mel);
+            FishAudioFixture.Fill("mel", mel);
             using Tensor output = encoder.Encode(cpu, mel);
             Assert.Equal(new TensorShape(1, 4, 5), output.Shape);
             ReadOnlySpan<float> actual = output.AsReadOnlySpan<float>();
@@ -71,18 +66,5 @@ public sealed class FishAtdAudioEncoderParityTests
         using FishAtdAudioEncoder encoder = new();
         Assert.Throws<ArgumentException>(() => encoder.Encode(cpu, new float[128 * 299]));
         Assert.Throws<ArgumentException>(() => encoder.Encode(cpu, new float[128 * 301]));
-    }
-
-    private static void Fill(string key, Span<float> values)
-    {
-        uint state = 17;
-        foreach (char ch in key) state = unchecked(state * 31 + ch);
-        float offset = key.EndsWith("norm.weight", StringComparison.Ordinal) || key == "ln_post.weight" ? 1f : 0f;
-        float scale = key == "mel" ? 8f : 1f;
-        for (int i = 0; i < values.Length; i++)
-        {
-            state = unchecked(1664525u * state + 1013904223u);
-            values[i] = offset + scale * ((int)(state >> 16) - 32768) / 131072f;
-        }
     }
 }
