@@ -14,8 +14,12 @@ public sealed partial class CudaBackend
     public void NormModulate(in NormModulateCall call)
     {
         using NvtxRange _nvtx = NvtxRange.Push("NormModulate");
+        if (call.Modulation.RowIndex is not null && call.Axis == NormAxis.LastDim)
+            ValidateModulationWidth(call.Input);
         NormModulateGeometry g = NormModulateContract.Validate(call);
         if (g.Rows == 0) return;
+        CudaKernels.ValidateNormModulateWidth(call.Kind, call.Axis, call.Input.Shape[call.Input.Shape.Rank - 1]);
+        if (call.Modulation.RowIndex is not null) ValidateModulationIndices(call.Modulation, g.Rows, g.Width);
         using OpScope _op = EnterOp();
         EnsureKernels();
         if (!_kernels!.HasNormModulate(call.Input.DType, call.Output.DType))
@@ -54,9 +58,11 @@ public sealed partial class CudaBackend
     {
         using NvtxRange _nvtx = NvtxRange.Push("ChunkActivate");
         (long rows, int width) = ChunkActivateReference.Validate(outputs, input, activations);
+        CudaKernels.ValidateChunkLaunch(outputs.Length, activations.Length, rows, width);
         using OpScope _op = EnterOp();
         EnsureKernels();
         Span<ulong> pOuts = stackalloc ulong[outputs.Length];
+        pOuts.Clear(); // Cleanup also runs if upload or a later output allocation fails.
         ulong pIn = 0;
         int cached = 0;
         try

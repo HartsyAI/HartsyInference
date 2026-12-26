@@ -9,6 +9,9 @@ public static class ModelCatalog
 {
     private static readonly List<CatalogEntry> Entries = Build();
 
+    /// <summary>Available single-checkpoint stereo music separators. Reading capabilities requires no device or weights.</summary>
+    public static IReadOnlyList<StemSeparatorInfo> StemSeparators => FxCatalog.StemSeparators;
+
     /// <summary>Every catalogued model in display order.</summary>
     public static IReadOnlyList<CatalogEntry> All => Entries;
 
@@ -2995,6 +2998,11 @@ public static class ModelCatalog
                 // load/forward code rewritten to match — out of scope for this pass; deliberately left
                 // ValidationPending/not-CliDrivable rather than half-fixing it. No Assets listed (nothing to
                 // pre-fetch until the loader matches).
+            },
+            new CatalogEntry
+            {
+                Id = "deformer", Modality = fx, DisplayName = "DeFormer (12 stems)", Architecture = "band-split axial transformer",
+                Status = ok, Licence = "CC-BY-NC-4.0", Features = CatalogFeatures.LocalDeviceSeparator, CliDrivable = true,
             },
             new CatalogEntry
             {

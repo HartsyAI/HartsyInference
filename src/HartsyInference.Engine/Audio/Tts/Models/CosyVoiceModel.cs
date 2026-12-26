@@ -43,6 +43,7 @@ internal static class CosyVoiceModel
 
     internal static TtsModelDescriptor Descriptor { get; } = new TtsModelDescriptor
     {
+        SupportsLayerSharding = true,
         ResolveRepo = variant => (variant ?? string.Empty).Contains('/', StringComparison.Ordinal) ? variant! : Repo,
         ResolveFiles = (_, _) => Task.FromResult<IReadOnlyList<AudioModelFile>>(ModelFiles),
         ValidateReferenceSeconds = CosyVoiceReferenceGuard.CheckSeconds,

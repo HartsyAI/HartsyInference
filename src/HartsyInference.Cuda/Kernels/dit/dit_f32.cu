@@ -420,11 +420,11 @@ __global__ void conv_transpose2d_f32(
     int N, int Cin, int Cout, int iH, int iW, int oH, int oW,
     int kH, int kW, int sH, int sW, int pH, int pW)
 {
-    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long total = (long)N * Cout * oH * oW;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * Cout * oH * oW;
     if (idx >= total) return;
     int ox = (int)(idx % oW);
-    long r = idx / oW;
+    long long r = idx / oW;
     int oy = (int)(r % oH);
     r /= oH;
     int co = (int)(r % Cout);
@@ -442,9 +442,9 @@ __global__ void conv_transpose2d_f32(
             if (tx % sW != 0) continue;
             int ix = tx / sW;
             if (ix < 0 || ix >= iW) continue;
-            const float* inRow = in + (((long)b * Cin) * iH + iy) * iW + ix;
-            const float* wRow = weight + ((long)co * kH + ky) * kW + kx;
-            long inStride = (long)iH * iW, wStride = (long)Cout * kH * kW;
+            const float* inRow = in + (((long long)b * Cin) * iH + iy) * iW + ix;
+            const float* wRow = weight + ((long long)co * kH + ky) * kW + kx;
+            long long inStride = (long long)iH * iW, wStride = (long long)Cout * kH * kW;
             for (int ci = 0; ci < Cin; ci++)
                 acc += inRow[ci * inStride] * wRow[ci * wStride];
         }
@@ -708,10 +708,10 @@ __global__ void conv3d_f32(
     int N, int Cin, int Cout, int iD, int iH, int iW, int oD, int oH, int oW,
     int kD, int kH, int kW, int sD, int sH, int sW, int pD, int pH, int pW)
 {
-    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long total = (long)N * Cout * oD * oH * oW;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * Cout * oD * oH * oW;
     if (idx >= total) return;
-    int ow = (int)(idx % oW); long r = idx / oW;
+    int ow = (int)(idx % oW); long long r = idx / oW;
     int oh = (int)(r % oH); r /= oH;
     int od = (int)(r % oD); r /= oD;
     int co = (int)(r % Cout); int b = (int)(r / Cout);
@@ -719,8 +719,8 @@ __global__ void conv3d_f32(
     int id0 = od * sD - pD, ih0 = oh * sH - pH, iw0 = ow * sW - pW;
     for (int ci = 0; ci < Cin; ci++)
     {
-        const float* src = in + (((long)b * Cin + ci) * iD) * iH * iW;
-        long wOff = (((long)co * Cin + ci) * kD) * kH * kW;
+        const float* src = in + (((long long)b * Cin + ci) * iD) * iH * iW;
+        long long wOff = (((long long)co * Cin + ci) * kD) * kH * kW;
         for (int kd = 0; kd < kD; kd++)
         {
             int id = id0 + kd; if (id < 0 || id >= iD) continue;

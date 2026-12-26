@@ -31,6 +31,7 @@ internal static class YueMusicModel
     internal static MusicModelDescriptor Descriptor { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = false,
+        SupportsLayerSharding = true,
         CacheKey = selector => MusicCatalog.ResolveLocalCheckpoint(AudioWeightsCatalog.YueId, selector),
         LoadAsync = (context, selector, cancel) => LoadAsync(context, MusicCatalog.ResolveLocalCheckpoint(AudioWeightsCatalog.YueId, selector), cancel),
         Stages = _ => [(MusicStageNames.Tokens, 85), (MusicStageNames.Decode, 15)],

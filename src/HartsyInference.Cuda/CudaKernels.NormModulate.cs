@@ -63,11 +63,20 @@ public sealed partial class CudaKernels
     /// <summary>True when the kernels serve this activation dtype pair.</summary>
     public bool HasNormModulate(DType inDtype, DType outDtype) => _normModulate.ContainsKey((inDtype, outDtype));
 
+    /// <summary>Leaves room for the signed row loop's final block-stride increment in norm_modulate.cu.</summary>
+    internal static void ValidateNormModulateWidth(NormKind kind, NormAxis axis, long width)
+    {
+        // Flat modulation uses a 64-bit index and the channel kernel increments by one.
+        if (kind != NormKind.None && axis == NormAxis.LastDim && width > int.MaxValue - (BlockSize - 1))
+            throw new ArgumentOutOfRangeException(nameof(width), width, "CUDA normalization row exceeds the signed loop limit.");
+    }
+
     /// <summary>Launches a norm-and-modulate with geometry <paramref name="g"/>: the row kernel for a norm along the last axis, the
     /// channel kernel along the channel axis, the flat kernel for no norm. Absent vectors are 0; <paramref name="onePlus"/> is the scale mode.</summary>
     public unsafe void LaunchNormModulate(ulong output, ulong input, ulong weight, ulong bias, ulong scale, ulong shift, ulong rowIndex,
         NormKind kind, NormAxis axis, DType inDtype, DType outDtype, bool onePlus, float eps, in NormModulateGeometry g, nint stream)
     {
+        ValidateNormModulateWidth(kind, axis, g.Width);
         (nint rows, nint flat, nint channel) = _normModulate[(inDtype, outDtype)];
         NormModulateGeomArgs args = new()
         {
@@ -101,9 +110,22 @@ public sealed partial class CudaKernels
         }
     }
 
+    // The by-value kernel argument has eight slots and chunk_activate_f32 casts its in-row remainder to int.
+    internal static long ValidateChunkLaunch(int count, int activationCount, long rows, int width)
+    {
+        if (count is < 1 or > ChunkActivateReference.MaxChunks || count != activationCount)
+            throw new ArgumentException("Expected one activation per chunk within the CUDA argument capacity.", nameof(count));
+        if (width <= 0 || (long)count * width > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(width), "The packed CUDA row must fit in Int32.");
+        if (rows <= 0 || rows > long.MaxValue / sizeof(float) / width / count)
+            throw new ArgumentOutOfRangeException(nameof(rows));
+        return rows * width * count;
+    }
+
     /// <summary>Launches the chunk split of an F32 <c>[rows, count · width]</c> input into <paramref name="outputs"/> through <paramref name="activations"/>.</summary>
     public unsafe void LaunchChunkActivate(ReadOnlySpan<ulong> outputs, ulong input, ReadOnlySpan<ChunkActivation> activations, long rows, int width, nint stream)
     {
+        long total = ValidateChunkLaunch(outputs.Length, activations.Length, rows, width);
         ChunkActivateArgs args = new() { Rows = (ulong)rows, Width = width, Count = outputs.Length };
         for (int c = 0; c < outputs.Length; c++)
         {
@@ -113,7 +135,6 @@ public sealed partial class CudaKernels
         ulong inArg = input;
         void** a = stackalloc void*[2];
         a[0] = &inArg; a[1] = &args;
-        long total = rows * width * outputs.Length;
         uint grid = (uint)Math.Min((total + BlockSize - 1) / BlockSize, NormMaxBlocks);
         CudaDriverApi.cuLaunchKernel(_chunkActivateF32, grid, 1, 1, BlockSize, 1, 1, 0, stream, (nint)a, 0).ThrowOnError();
     }

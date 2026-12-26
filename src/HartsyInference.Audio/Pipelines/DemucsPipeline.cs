@@ -44,8 +44,14 @@ public sealed unsafe class DemucsPipeline : IDisposable
     /// trained segment because Hybrid Transformer models support no more than that (7.8 s for htdemucs).</para></summary>
     public (float[] Left, float[] Right)[] Separate(IBackend backend, float[] stereoLeft, float[] stereoRight,
         int shifts, double? overlap, double? segmentSeconds, int seed)
+        => Separate(backend, stereoLeft, stereoRight, shifts, overlap, segmentSeconds, seed, CancellationToken.None);
+
+    /// <summary>Separates with cancellation at each shift and segment boundary.</summary>
+    public (float[] Left, float[] Right)[] Separate(IBackend backend, float[] stereoLeft, float[] stereoRight,
+        int shifts, double? overlap, double? segmentSeconds, int seed, CancellationToken cancel)
     {
         ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         if (backend is null) throw new ArgumentNullException(nameof(backend));
         if (stereoLeft is null || stereoRight is null) throw new ArgumentNullException(nameof(stereoLeft));
         if (stereoLeft.Length != stereoRight.Length)
@@ -53,7 +59,7 @@ public sealed unsafe class DemucsPipeline : IDisposable
 
         if (shifts > 0)
         {
-            return SeparateShifted(backend, stereoLeft, stereoRight, shifts, overlap, segmentSeconds, seed);
+            return SeparateShifted(backend, stereoLeft, stereoRight, shifts, overlap, segmentSeconds, seed, cancel);
         }
         int length = stereoLeft.Length;
         int channels = _cfg.AudioChannels;
@@ -73,8 +79,10 @@ public sealed unsafe class DemucsPipeline : IDisposable
 
         for (int offset = 0; offset < length; offset += stride)
         {
+            cancel.ThrowIfCancellationRequested();
             int clen = Math.Min(seg, length - offset);
-            Tensor chunkStems = RunChunk(backend, stereoLeft, stereoRight, offset, clen, channels, srcs, seg, length);
+            using Tensor chunkStems = RunChunk(backend, stereoLeft, stereoRight, offset, clen, channels, srcs, seg, length);
+            cancel.ThrowIfCancellationRequested();
             float* cs = (float*)chunkStems.DataPointer;
             for (int s = 0; s < srcs; s++)
                 for (int c = 0; c < channels; c++)
@@ -84,13 +92,13 @@ public sealed unsafe class DemucsPipeline : IDisposable
                     for (int j = 0; j < clen; j++) dst[offset + j] += weight[j] * cs[b + j];
                 }
             for (int j = 0; j < clen; j++) wsum[offset + j] += weight[j];
-            chunkStems.Dispose();
             if (offset + clen >= length) break;
         }
 
         (float[] Left, float[] Right)[] result = new (float[], float[])[srcs];
         for (int s = 0; s < srcs; s++)
         {
+            cancel.ThrowIfCancellationRequested();
             float[] left = new float[length];
             float[] right = new float[length];
             float[] al = acc[s * channels + 0];
@@ -109,7 +117,7 @@ public sealed unsafe class DemucsPipeline : IDisposable
     /// <summary>Demucs's shift trick: for each repetition, drop a random 0..max_shift prefix, separate the
     /// remainder, then realign and average. Upstream uses a half-second maximum shift.</summary>
     private (float[] Left, float[] Right)[] SeparateShifted(IBackend backend, float[] left, float[] right,
-        int shifts, double? overlap, double? segmentSeconds, int seed)
+        int shifts, double? overlap, double? segmentSeconds, int seed, CancellationToken cancel)
     {
         int length = left.Length;
         int maxShift = Math.Max(1, _cfg.SampleRate / 2);
@@ -122,6 +130,7 @@ public sealed unsafe class DemucsPipeline : IDisposable
         Random rng = new(seed == 0 ? 1234 : seed);
         for (int r = 0; r < shifts; r++)
         {
+            cancel.ThrowIfCancellationRequested();
             int off = rng.Next(0, maxShift + 1);
             int shiftedLen = length - off;
             if (shiftedLen <= 0) { continue; }
@@ -129,7 +138,7 @@ public sealed unsafe class DemucsPipeline : IDisposable
             float[] sr = new float[shiftedLen];
             Array.Copy(left, off, sl, 0, shiftedLen);
             Array.Copy(right, off, sr, 0, shiftedLen);
-            (float[] Left, float[] Right)[] part = Separate(backend, sl, sr, 0, overlap, segmentSeconds, seed);
+            (float[] Left, float[] Right)[] part = Separate(backend, sl, sr, 0, overlap, segmentSeconds, seed, cancel);
             for (int s = 0; s < srcs; s++)
             {
                 for (int j = 0; j < shiftedLen; j++)
@@ -143,6 +152,7 @@ public sealed unsafe class DemucsPipeline : IDisposable
         (float[] Left, float[] Right)[] result = new (float[], float[])[srcs];
         for (int s = 0; s < srcs; s++)
         {
+            cancel.ThrowIfCancellationRequested();
             float[] l = new float[length];
             float[] rr = new float[length];
             for (int j = 0; j < length; j++)

@@ -147,7 +147,8 @@ public partial interface IBackend : IDisposable
     /// <summary>4D permute swapping dims 1 and 2: [B, S, H, D] → [B, H, S, D].</summary>
     void Permute0213(Tensor output, Tensor input, int s, int h, int d);
 
-    /// <summary>Broadcast add: hidden [B, C, ...spatial] += bias [B, C] in-place.</summary>
+    /// <summary>Adds one bias to each contiguous spatial row of hidden in place. The flat layouts are
+    /// [B, C, spatial] and [B, C], with positive extents, matching dtypes and nonoverlapping storage.</summary>
     void BroadcastAdd(Tensor hidden, Tensor bias, int channels, int spatial);
 
     /// <summary>Concatenate tensors along the specified dimension.</summary>

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -22,6 +23,46 @@ namespace HartsyInference.LLM.Tests;
 public sealed class CudaBackendSharedHelperHashTests(ITestOutputHelper output)
 {
     private const int Rows = 64;
+
+    /// <summary>Scoped dense F32 products bypass W8A8 both before and after the same weight has an int8 cache entry.</summary>
+    [CudaDeviceFact]
+    public void F32Projection_BypassesW8A8AndRestoresIt()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        const int k = 128, m = 64;
+        using Tensor input = RandomF32(new TensorShape(m, k), 17);
+        using Tensor weight = RandomF32(new TensorShape(Rows, k), 18, 0.05f);
+        float[] Project() => RunLinear(backend, input, weight, null, m);
+
+        backend.EnableW8A8 = false;
+        backend.HighPrecisionGemm = true;
+        float[] reference = Project();
+        backend.HighPrecisionGemm = false;
+        backend.EnableW8A8 = true;
+        using (new F32ProjectionScope(backend))
+        {
+            Assert.Equal(reference, Project());
+        }
+
+        bool captured = false;
+        CudaBackend.CaptureW8A8Operands = (_, _, _, _, _, _) => captured = true;
+        float[] quantized;
+        try
+        {
+            quantized = Project();
+        }
+        finally
+        {
+            CudaBackend.CaptureW8A8Operands = null;
+        }
+        Assert.True(captured, "The unscoped W8A8 branch did not run.");
+        Assert.False(reference.AsSpan().SequenceEqual(quantized));
+        using (new F32ProjectionScope(backend))
+        {
+            Assert.Equal(reference, Project());
+        }
+        Assert.Equal(quantized, Project());
+    }
 
     /// <summary>The W8A8 branch of <c>LinearCore</c> (a 16-bit weight, m &gt;= 32, <c>EnableW8A8</c>): without a bias, with an F32 bias, and
     /// with an F16 bias (the transient cast). Then the resident int8 chain, whose GEMM+dequant is the same helper, with and without bias.</summary>

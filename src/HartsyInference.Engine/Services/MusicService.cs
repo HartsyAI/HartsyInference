@@ -71,7 +71,7 @@ public sealed partial class MusicService : IMusicService
         ThrottledProgress throttle = new ThrottledProgress(progress ?? new LoggedProgress(LogTag));
         WavSampleFormat wavFormat = request.WavFormat ?? WavSampleFormat.Pcm16;
         IBackend backend = _engine.Backend;
-        MusicLoadContext loadContext = BuildLoadContext(backend, request);
+        MusicLoadContext loadContext = BuildLoadContext(backend, request, descriptor.SupportsLayerSharding);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
@@ -312,7 +312,7 @@ public sealed partial class MusicService : IMusicService
         }
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
-        MusicLoadContext loadContext = BuildLoadContext(backend, request);
+        MusicLoadContext loadContext = BuildLoadContext(backend, request, descriptor.SupportsLayerSharding);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
         ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
@@ -356,10 +356,10 @@ public sealed partial class MusicService : IMusicService
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>
-    internal MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request)
+    internal MusicLoadContext BuildLoadContext(IBackend primary, MusicRequest request, bool supportsLayerSharding = true)
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
-        bool sharded = shardDevices.Count >= 2;
+        bool sharded = supportsLayerSharding && shardDevices.Count >= 2;
         List<(string Selector, IBackend Backend)>? stages = null;
         if (sharded)
         {

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Backends.Contracts;
 using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Attention;
@@ -290,9 +291,9 @@ public sealed partial class CpuBackend : IBackend
     {
         ThrowIfDisposed();
         CpuF32Operands.Require(nameof(BroadcastAdd), hidden, bias);
+        long batch = BroadcastAddContract.Validate(hidden, bias, channels, spatial);
         float* hPtr = (float*)hidden.DataPointer;
         float* bPtr = (float*)bias.DataPointer;
-        long batch = hidden.ElementCount / ((long)channels * spatial);
 
         for (long b = 0; b < batch; b++)
         {

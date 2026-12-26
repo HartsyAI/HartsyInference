@@ -19,7 +19,11 @@ public static unsafe class ChunkActivateReference
             throw new ArgumentException($"ChunkActivate takes 1 to {MaxChunks} outputs with one activation each; got {outputs.Length} outputs and {activations.Length} activations.", nameof(outputs));
         if (input.DType != DType.F32)
             throw new NotSupportedException($"ChunkActivate takes an F32 input; got {input.DType}.");
+        if (input.Shape.Rank == 0 || input.ElementCount <= 0)
+            throw new ArgumentException("ChunkActivate requires nonempty rows.", nameof(input));
         long packed = input.Shape[input.Shape.Rank - 1];
+        if (packed <= 0 || packed / outputs.Length > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(input), "Each chunk must have a positive Int32 width.");
         if (packed % outputs.Length != 0)
             throw new ArgumentException($"The input's last extent {packed} is not {outputs.Length} chunks.", nameof(input));
         int width = (int)(packed / outputs.Length);
@@ -31,6 +35,9 @@ public static unsafe class ChunkActivateReference
                 throw new ArgumentException($"Output {c} holds {rows} rows of {width} F32 elements; got {output.DType} {output.Shape}.", nameof(outputs));
             if (output.HasOverlappingHostStorageWithoutSync(input))
                 throw new ArgumentException($"Output {c} overlaps the input.", nameof(outputs));
+            for (int previous = 0; previous < c; previous++)
+                if (output.HasOverlappingHostStorageWithoutSync(outputs[previous]))
+                    throw new ArgumentException($"Output {c} overlaps output {previous}.", nameof(outputs));
             if (!Enum.IsDefined(activations[c]))
                 throw new ArgumentOutOfRangeException(nameof(activations), activations[c], $"Unknown activation for chunk {c}.");
         }

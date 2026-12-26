@@ -51,11 +51,21 @@ public sealed record JointAttentionConfig
     public bool HeadMajorForSage { get; init; }
 }
 
+/// <summary>Divides a joint call into query windows after projection and normalization. Inputs are borrowed, output is owned.</summary>
+public interface IJointAttentionWindows
+{
+    /// <summary>Returns rows in original sequence order, applying each window's own positional rotation.</summary>
+    Tensor Attend(IBackend backend, AttentionLayer layer, Tensor q, Tensor k, Tensor v);
+}
+
 /// <summary>The per-call inputs of a joint attention. Every member is borrowed for the call.</summary>
 public readonly record struct JointCallContext
 {
     /// <summary>The joint call's rotation, bias, probe and K/V hooks, over the joint rows.</summary>
     public AttentionCallContext Joint { get; init; }
+
+    /// <summary>Optional query partition with its own rotations. Mutually exclusive with joint attention overrides.</summary>
+    public IJointAttentionWindows? Windows { get; init; }
 
     /// <summary>The one stream whose Q and K rotate alone, after the norms and before the concatenation (a model that rotates
     /// its image rows only); null for none.</summary>
@@ -153,7 +163,7 @@ public sealed class JointAttention
             }
 
             AttentionCallContext joint = context.Joint;
-            AttendJoint(backend, ref q, ref k, ref v, rows, batch, attended, in joint);
+            AttendJoint(backend, ref q, ref k, ref v, rows, batch, attended, in joint, context.Windows);
         }
         catch
         {
@@ -211,7 +221,7 @@ public sealed class JointAttention
     }
 
     private void AttendJoint(IBackend backend, ref StreamTensors q, ref StreamTensors k, ref StreamTensors v, ReadOnlySpan<int> rows,
-        int batch, Span<Tensor?> attended, in AttentionCallContext joint)
+        int batch, Span<Tensor?> attended, in AttentionCallContext joint, IJointAttentionWindows? windows = null)
     {
         int n = _streams.Length;
         Tensor? jq = null, jk = null, jv = null, flat = null;
@@ -225,7 +235,20 @@ public sealed class JointAttention
             jk = ConcatInOrder(backend, ref k, n, jointShape);
             jv = ConcatInOrder(backend, ref v, n, jointShape);
 
-            flat = (batch == 1 ? _joint : _jointBatched).AttendFlat(backend, jq, jk, jv, jointShape, in joint);
+            AttentionLayer layer = batch == 1 ? _joint : _jointBatched;
+            if (windows is null)
+            {
+                flat = layer.AttendFlat(backend, jq, jk, jv, jointShape, in joint);
+            }
+            else
+            {
+                if (!joint.Equals(default(AttentionCallContext)))
+                    throw new ArgumentException("Windowed attention supplies its own joint context.");
+                flat = windows.Attend(backend, layer, jq, jk, jv);
+                jq.Dispose();
+                jk.Dispose();
+                jv.Dispose();
+            }
             int offset = 0;
             foreach (int stream in _config.ConcatOrder)
             {

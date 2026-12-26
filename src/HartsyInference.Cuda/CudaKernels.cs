@@ -390,6 +390,10 @@ public sealed partial class CudaKernels : IDisposable
     private readonly nint _mulMatVecQ5KQ8_1;
 
     private const uint BlockSize = 256;
+
+    /// <summary>The gated residual and affine FP8 kernels process one element per thread without a grid stride.</summary>
+    internal const long MaxModulationElements = (long)int.MaxValue * BlockSize;
+
     /// <summary>Every GGUF dequant kernel by its dtype: the function, and the threads one launch block runs (one block per quant block). Adding a type is one <see cref="BindGgufDequant"/> line.</summary>
     private readonly Dictionary<DType, (nint Function, int ThreadsPerBlock)> _ggufDequant = new();
     private readonly List<CudaModule> _ownedModules = [];

@@ -22,6 +22,14 @@ public sealed class ImagesService : IImagesService
     internal ImagesService(InferenceEngine engine) => _engine = engine;
 
     /// <inheritdoc/>
+    public Task<IReadOnlyList<MaterialMap>> GenerateMaterialAsync(MaterialRequest request, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        TatamiMap[] maps = TatamiMaterial.Validate(request);
+        return Task.Run(() => TatamiMaterial.Generate(_engine.Backend, request.Texture, maps, cancel), cancel);
+    }
+
+    /// <inheritdoc/>
     public Task<ImageResult> GenerateAsync(ModelSpec spec, ImageRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);

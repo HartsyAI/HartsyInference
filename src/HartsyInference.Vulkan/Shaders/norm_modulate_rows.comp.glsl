@@ -57,7 +57,7 @@ layout(push_constant) uniform Push {
     float eps;
 } pc;
 
-shared float warpSums[64];
+shared float warpSums[gl_WorkGroupSize.x];
 shared float gMean;
 shared float gFactor;
 
@@ -80,12 +80,14 @@ void main() {
     if (row >= pc.rows) return;
     uint base = row * pc.width;
 
+    // Only subgroup zero holds block_sum, and local invocation zero may be in another subgroup.
+    bool writer = gl_SubgroupID == 0u && subgroupElect();
     float mean = 0.0, factor = 1.0;
     if (KIND == 1u) {
         float partial = 0.0;
         for (uint i = gl_LocalInvocationIndex; i < pc.width; i += gl_WorkGroupSize.x) partial += float(x[base + i]);
         float sum = block_sum(partial);
-        if (gl_LocalInvocationIndex == 0u) gMean = sum / float(pc.width);
+        if (writer) gMean = sum / float(pc.width);
         barrier();
         mean = gMean;
         float vpart = 0.0;
@@ -94,7 +96,7 @@ void main() {
             vpart += d * d;
         }
         float variance = block_sum(vpart);
-        if (gl_LocalInvocationIndex == 0u) gFactor = inversesqrt(variance / float(pc.width) + pc.eps);
+        if (writer) gFactor = inversesqrt(variance / float(pc.width) + pc.eps);
         barrier();
         factor = gFactor;
     } else if (KIND != 0u) {
@@ -104,7 +106,7 @@ void main() {
             partial += v * v;
         }
         float sumSq = block_sum(partial);
-        if (gl_LocalInvocationIndex == 0u)
+        if (writer)
             gFactor = KIND == 2u ? inversesqrt(sumSq / float(pc.width) + pc.eps) : sqrt(float(pc.width)) / max(sqrt(sumSq), pc.eps);
         barrier();
         factor = gFactor;

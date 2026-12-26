@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
@@ -58,6 +59,9 @@ internal sealed class AudioRuntime
     /// <summary>Resident Demucs stem-separation pipelines, keyed by model name.</summary>
     internal AudioRunnerCache<DemucsRunner> Demucs { get; }
 
+    /// <summary>Resident local DeFormer checkpoints, keyed by variant and path.</summary>
+    internal AudioRunnerCache<DeFormerPipeline> DeFormer { get; }
+
     /// <summary>Resident MDX-Net vocal separators (Kim_Vocal_2), keyed by weights path or model id.</summary>
     internal AudioRunnerCache<MdxVocalRunner> Mdx { get; }
 
@@ -77,11 +81,12 @@ internal sealed class AudioRuntime
         Music = new AudioRunnerCache<IMusicRunner>("music");
         Vc = new AudioRunnerCache<IVcRunner>("vc");
         Demucs = new AudioRunnerCache<DemucsRunner>("fx:demucs");
+        DeFormer = new AudioRunnerCache<DeFormerPipeline>("fx:deformer");
         Enhance = new AudioRunnerCache<EnhanceRunner>("fx:enhance");
         Mdx = new AudioRunnerCache<MdxVocalRunner>("fx:mdx");
         Isolator = new AudioRunnerCache<VoiceIsolatorRunner>("fx:isolator");
         LiveMusic = new AudioRunnerCache<ILiveMusicRunner>("livemusic");
-        _caches = [Tts, Stt, Music, Vc, Demucs, Enhance, Mdx, Isolator, LiveMusic];
+        _caches = [Tts, Stt, Music, Vc, Demucs, DeFormer, Enhance, Mdx, Isolator, LiveMusic];
     }
 
     /// <summary>Drops every resident audio pipeline of THIS engine, pinned ones included, and revokes every open lease. Called when the engine releases its backend or frees memory, since a pipeline that bound to the old device (ACE-Step) must not survive into the next one — a pin protects a runner from memory pressure, not from losing its device. Waits up to <paramref name="waitSeconds"/> in total for an in-flight generation and for lease calls in flight, so the release does not dispose a pipeline out from under either; on timeout it proceeds anyway — teardown must never hang.</summary>

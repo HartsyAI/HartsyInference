@@ -12,7 +12,11 @@ public static class TorchStft
 {
     /// <summary>Transforms mono <paramref name="x"/>; <paramref name="real"/> and <paramref name="imag"/> come back as <c>[frames, n_fft/2 + 1]</c> row-major.</summary>
     /// <exception cref="ArgumentException">The clip is not longer than <c>n_fft/2</c> (torch's reflect padding needs that), or the sizes are not positive and even.</exception>
-    public static int Forward(ReadOnlySpan<float> x, int nFft, int hop, out float[] real, out float[] imag)
+    public static int Forward(ReadOnlySpan<float> x, int nFft, int hop, out float[] real, out float[] imag) =>
+        Forward(x, nFft, hop, null, out real, out imag);
+
+    /// <summary>Uses a caller-supplied analysis window, or the periodic Hann default.</summary>
+    internal static int Forward(ReadOnlySpan<float> x, int nFft, int hop, float[]? analysisWindow, out float[] real, out float[] imag)
     {
         if (nFft <= 0 || nFft % 2 != 0 || hop <= 0) throw new ArgumentException("n_fft must be positive and even and hop positive.");
         int pad = nFft / 2;
@@ -29,7 +33,8 @@ public static class TorchStft
 
         int frames = 1 + (paddedLength - nFft) / hop;
         int bins = nFft / 2 + 1;
-        float[] window = HannWindow.Get(nFft);
+        float[] window = analysisWindow ?? HannWindow.Get(nFft);
+        if (window.Length != nFft) throw new ArgumentException("Expected one window coefficient per FFT sample.", nameof(analysisWindow));
         float[] re = new float[(long)frames * bins], im = new float[(long)frames * bins];
         float[] re2 = re, im2 = im;
         CpuParallel.For(frames, (long)frames * nFft * 16, f =>

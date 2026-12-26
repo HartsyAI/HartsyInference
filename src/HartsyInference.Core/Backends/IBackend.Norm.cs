@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Contracts;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Tensors;
@@ -24,6 +25,7 @@ public partial interface IBackend
     /// <summary>Fused residual-add + RMSNorm: <c>residOut = a + b; normOut = rmsnorm(residOut) · weight</c>, one pass instead of two.</summary>
     void AddRmsNorm(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateResidual(residOut, normOut, a, b, weight);
         Add(residOut, a, b);
         RmsNorm(normOut, residOut, weight, eps);
     }
@@ -41,6 +43,8 @@ public partial interface IBackend
     /// <paramref name="normOut"/> (see <see cref="RmsNormEmitQ8"/>). Backends without a fused kernel fall back to the exact composition.</remarks>
     void NormAddRmsNormEmitQ8(Tensor residOut, Tensor normOut, Tensor a, Tensor b, Tensor w1, Tensor w2, float eps)
     {
+        RmsNormContract.ValidateNormAdd(residOut, a, b, w1);
+        RmsNormContract.Validate(normOut, residOut, w2);
         Tensor n1 = new(b.Shape, DType.F32);
         try
         {
@@ -54,6 +58,7 @@ public partial interface IBackend
     /// <remarks>Backends without a fused kernel fall back to the exact composition.</remarks>
     void RmsNormAdd(Tensor output, Tensor a, Tensor b, Tensor weight, float eps)
     {
+        RmsNormContract.ValidateNormAdd(output, a, b, weight);
         Tensor n = new(b.Shape, DType.F32);
         try
         {

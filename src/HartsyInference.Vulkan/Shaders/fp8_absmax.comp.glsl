@@ -30,7 +30,7 @@ layout(push_constant) uniform Push {
     uint numBlocks;   // workgroups of the first pass
 } pc;
 
-shared uint warp_max[64];
+shared uint warp_max[gl_WorkGroupSize.x];
 
 #include "div_rn.glsl"
 #include "quant_scale.glsl"

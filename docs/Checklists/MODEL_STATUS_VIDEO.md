@@ -461,6 +461,13 @@ of the five-picture clip, and the swapped shirt came out closed over an undershi
 **API.** `POST /v1/native/video/stream` ran a 512x512 picture edit (98 s, loading included) and a 480x272, 17-frame video edit (66 s), 20
 steps each, on the same card: every step and frame arrived as an event. An init image at 81 frames is refused with a 422 at planning.
 
+**Range editing, 2026-12-24.** On an RTX 3060 12 GB, `IVideoService.EditAsync` resolved the 1.3B FP16 checkpoint through the
+Wan 2.1 family and file metadata. The input was a one-second 256×144 test pattern at 16 fps with a black 128×128 reference
+image. Seed 42, three steps, nine generated frames. Decoded frame hashes changed only at indices 4–11 for the half-open
+0.25–0.75 s selection. This checks routing and assembly. Visual quality and the A14B pair were not tested for this feature.
+`VideoRangeEditorTests` uses synthetic replacements to check presentation times, untouched frames and audio packet timing
+on fixed-rate silent and variable-rate AAC fixtures.
+
 **Tinted blocks on plain areas.** A 480x272 video edit shows faint tinted blocks on the snow in its last frames. The model makes them:
 ByteDance's sampler with diffusers' VAE gives the same ones from the same inputs, and the engine's latent is 1.1e-2 from theirs after 20 steps
 ([parity](PARITY_VERIFICATION.md)). They get stronger with more steps and nearly vanish at 640x368.

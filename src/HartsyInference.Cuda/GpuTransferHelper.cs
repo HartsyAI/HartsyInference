@@ -1472,6 +1472,18 @@ internal static unsafe class GpuTransferHelper
         }
     }
 
+    /// <summary>Releases each input address once after an operation that can replace its own inputs.</summary>
+    /// <remarks>Repeated reads of a resident tensor share a pointer. Rebinding the output can evict that
+    /// pointer before cleanup. Uncached reads of the same tensor can have separate uploads to release.</remarks>
+    public static void FreeDistinctInputs(ReadOnlySpan<ulong> inputs)
+    {
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            ulong pointer = inputs[i];
+            if (pointer != 0 && !inputs[..i].Contains(pointer)) FreeDevice(pointer);
+        }
+    }
+
     /// <summary>Frees a GPU buffer asynchronously on the compute stream. Skips cached pointers (weight + activation) and arena pointers.</summary>
     public static void FreeDevice(ulong gpuPtr)
     {
