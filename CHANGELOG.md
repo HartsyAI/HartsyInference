@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.523
+
+- Piper 1.5 voices now use their configured vowel clusters without replacing the ids of individual vowels.
+
 ## alpha.522
 
 - Voice sessions can send a recognized microphone turn to a host-managed audio responder while keeping typed replies on the existing text service.
