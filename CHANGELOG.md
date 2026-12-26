@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.521
+
+- Fish Thinker can answer a spoken question using tool results returned by the host.
+
 ## alpha.520
 
 - World can select two earlier video blocks from a camera path using JiT-World’s history policy.
