@@ -199,10 +199,10 @@ internal sealed class LoxiAttentionCache : IDisposable
     }
 
     /// <summary>Wan rotates Q normally. This one-shot rewrite takes unrotated K and rotates after gathering the window.</summary>
-    internal sealed class Window(LoxiAttentionCache cache, long revision, Tensor cos, Tensor sin, CancellationToken cancel) : IKvRewrite
+    internal sealed class Window(LoxiAttentionCache cache, long revision, Tensor cos, Tensor sin, CancellationToken cancel) : IWanKeyWindow
     {
         /// <summary>Check the block's query layout before running the projections.</summary>
-        internal void Validate(int heads, int headDim, int tokens)
+        public void Validate(int heads, int headDim, int tokens)
         {
             ObjectDisposedException.ThrowIf(cache._disposed, cache);
             if (revision != cache._revision || heads != cache._heads || headDim != cache._headDim

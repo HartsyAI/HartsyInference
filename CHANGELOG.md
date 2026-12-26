@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.531
+
+- Added internal WearAct attention history for garment references and rolling video blocks. Trained editing remains pending.
+
 ## alpha.530
 
 - Fish turn detection now falls back to the speech detector while its decisions are late.
