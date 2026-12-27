@@ -21,6 +21,39 @@ public sealed class MiniMaxH3VideoVaeEncoderEndToEndTests(ITestOutputHelper outp
     internal const int Width = 80, Height = 48;
 
     [Fact]
+    public void SampledPrefixKeepsTheFullNoiseStrideAndBothRoundingSteps()
+    {
+        using MiniMaxH3VideoVaeEncoder encoder = new(new MiniMaxH3VideoVaeConfig
+        {
+            LatentChannels = 2,
+            LatentsMean = [0.2f, -0.15f],
+            LatentsStd = [0.87f, 1.25f]
+        });
+        using Tensor moments = new(new TensorShape([1L, 4, 3, 1, 1]), DType.F32);
+        using Tensor noise = new(new TensorShape([1L, 2, 5, 1, 1]), DType.F32);
+        float[] distribution = [0.33331f, 0.5f, 0, -0.66665f, 1.10159f, 0, -99, 0.6f, 0, -0.7f, 50, 0];
+        float[] draws = [-1, 1.314f, 0, 0, 0, -0.65f, 0.0002f, 0, 0, 0];
+        distribution.CopyTo(moments.AsSpan<float>());
+        draws.CopyTo(noise.AsSpan<float>());
+        using Tensor result = encoder.SamplePrefix(moments, noise, 2);
+        // NumPy F32, variance clamped before exponentiation, then FP16, normalize, BF16 nearest even.
+        Assert.Equal(new float[] { 0.1533203125f, 2.390625f, -0.78125f, 4.53125f }, result.AsReadOnlySpan<float>().ToArray());
+    }
+
+    [Fact]
+    public void SampledPrefixChecksTheInputAndNoiseBeforeUsingWeights()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3VideoVaeEncoder encoder = new();
+        using Tensor noise = new(new TensorShape([1L, 24, 7, 2, 2]), DType.F32);
+        byte[] frame = new byte[32 * 32 * 3];
+        Assert.Throws<ArgumentException>(() => encoder.EncodeSampledPrefix(backend, frame, 64, 64, noise, 5));
+        Assert.Throws<ArgumentException>(() => encoder.EncodeSampledPrefix(backend, new byte[64 * 64 * 3], 64, 64, noise, 5));
+        Assert.Throws<ArgumentOutOfRangeException>(() => encoder.EncodeSampledPrefix(backend, frame, 32, 32, noise, 6));
+        Assert.Throws<OperationCanceledException>(() => encoder.EncodeSampledPrefix(backend, frame, 32, 32, noise, 5, new CancellationToken(true)));
+    }
+
+    [Fact]
     public void TheLatentIsBitEqualToTheHostPadEncoderAndEveryIntermediateIsDisposedOnce()
     {
         using SafeTensorsLoader weights = OpenWeights();

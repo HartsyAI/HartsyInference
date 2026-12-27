@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Diagnostics;
 
@@ -222,17 +223,92 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
             throw new ArgumentException($"expected {(long)width * height * 3} bytes for {width}x{height}; got {rgb24.Length}.", nameof(rgb24));
         }
         Tensor normalized = new Tensor(new TensorShape([1L, 3, 1, height, width]), DType.F32);
-        float* p = (float*)normalized.DataPointer;
-        long plane = (long)height * width;
+        FillUnitRgb(normalized, rgb24, width * height, 1);
+        return EncodeNormalized(backend, normalized);
+    }
+
+    /// <summary>Sample the beginning of a reference video from its first complete VAE chunk.
+    /// Supply frame-major RGB24 and CPU F32 Gaussian noise in [1,C,T,H,W] for the entire encoded sequence,
+    /// including positions beyond the returned prefix. One RGB frame repeats throughout the first chunk.
+    /// The caller owns the F32 output, rounded through FP16 before normalization and BF16 afterwards.</summary>
+    public Tensor EncodeSampledPrefix(IBackend backend, ReadOnlySpan<byte> rgb24, int width, int height,
+        Tensor noise, int tokens, CancellationToken cancel = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(noise);
+        cancel.ThrowIfCancellationRequested();
+        int clip = _config.ClipLength;
+        if (width <= 0 || height <= 0 || width % _config.VaeRatio != 0 || height % _config.VaeRatio != 0)
+            throw new ArgumentException("Expected positive RGB dimensions divisible by the VAE ratio.");
+        int frameBytes = checked(width * height * 3);
+        if (rgb24.Length != frameBytes && rgb24.Length != (long)clip * frameBytes)
+            throw new ArgumentException($"Expected one frame or {clip} complete RGB frames.", nameof(rgb24));
+        if (tokens < 1 || tokens > _config.TokensChunkSize)
+            throw new ArgumentOutOfRangeException(nameof(tokens));
+        if (noise.DType != DType.F32 || noise.Shape.Rank != 5 || noise.Shape[0] != 1 || noise.Shape[1] != _config.LatentChannels
+            || noise.Shape[2] < tokens || noise.Shape[3] != height / _config.VaeRatio || noise.Shape[4] != width / _config.VaeRatio)
+            throw new ArgumentException("Noise must cover the requested latent prefix.", nameof(noise));
+        using Tensor input = new(new TensorShape([1L, 3, clip, height, width]), DType.F32);
+        FillUnitRgb(input, rgb24, width * height, clip);
+        using ExactGemmScope precision = new(backend);
+        using Tensor moments = AdaptiveEncode(backend, input, cancel);
+        backend.Sync();
+        cancel.ThrowIfCancellationRequested();
+        return SamplePrefix(moments, noise, tokens);
+    }
+
+    internal Tensor SamplePrefix(Tensor moments, Tensor noise, int tokens)
+    {
+        int channels = _config.LatentChannels;
+        int h = checked((int)moments.Shape[3]), w = checked((int)moments.Shape[4]);
+        int count = checked(tokens * h * w);
+        int plane = checked((int)moments.Shape[2] * h * w);
+        int stride = checked((int)noise.Shape[2] * h * w);
+        if (moments.Shape[1] != channels * 2 || count > plane || noise.Shape[3] != h || noise.Shape[4] != w)
+            throw new InvalidDataException("Video encoder moments do not match the configured sampling geometry.");
+        ReadOnlySpan<float> distribution = moments.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> gaussian = noise.AsReadOnlySpan<float>();
+        Tensor result = new(new TensorShape([1L, channels, tokens, h, w]), DType.F32);
+        try
+        {
+            Span<float> samples = result.AsSpan<float>();
+            for (int c = 0; c < channels; c++)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    float mean = distribution[c * plane + i];
+                    float logVariance = distribution[(channels + c) * plane + i];
+                    float sigma = MathF.Exp(0.5f * Math.Clamp(logVariance, -30f, 20f));
+                    float sample = (float)(Half)(mean + sigma * gaussian[c * stride + i]);
+                    float normal = (sample - _config.LatentsMean[c]) / _config.LatentsStd[c];
+                    samples[c * count + i] = BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(normal));
+                }
+            }
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+    }
+
+    private void FillUnitRgb(Tensor input, ReadOnlySpan<byte> rgb24, int plane, int frames)
+    {
+        Span<float> normalized = input.AsSpan<float>();
         for (int c = 0; c < 3; c++)
         {
             float mean = _config.PixelMean[c], std = _config.PixelStd[c];
-            for (long pix = 0; pix < plane; pix++)
+            for (int f = 0; f < frames; f++)
             {
-                p[c * plane + pix] = (rgb24[(int)(pix * 3 + c)] / 255f - mean) / std;
+                int start = rgb24.Length == plane * 3 ? 0 : f * plane * 3;
+                for (int i = 0; i < plane; i++)
+                {
+                    normalized[(c * frames + f) * plane + i] = (rgb24[start + i * 3 + c] / 255f - mean) / std;
+                }
             }
         }
-        return EncodeNormalized(backend, normalized);
     }
 
     /// <summary>The stack, posterior mean and latent normalisation over pixels already in the encoder's normalised space; disposes
