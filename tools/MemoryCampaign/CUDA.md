@@ -224,3 +224,18 @@ weights and the largest CPU workspace. Neither command allocated the full checkp
 These are corrected forecasts and model-free handoff tests. A new 3060 run is required to establish
 output parity and actual peak memory. The forecast does not measure allocator fragmentation, the
 UNet activation allowance is generic and the 4090 process peak includes allocations beyond weights.
+
+## Windows DA3 Small on the RTX 3060
+
+The local Windows RTX 3060 ran the DA3 Small checkpoint on the 256 by 256 shapes fixture, with CUDA driver 610.88 and two logical processors exposed to each .NET 10 CLI. Each row used a fresh worker. The control was `431be0949`. The candidate was built with the engine changes in `d4c861da9`, before that commit, so the binary reported the preceding `edd81a4b4` revision. Both runners had 257 PTX files. These are standalone CLI runs with a shared desktop. They do not measure in-process cache retention. Missing NVTX disabled profiling annotations.
+
+| Run | CLI ms | Host free at launch (bytes) | Commit free at launch (bytes) | Peak working set (bytes) | Sampled private (bytes) | GPU free at start (MiB) | Whole-card high (MiB) | Process samples | Longest gap (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Main 1 | 1,577 | 20,956,897,280 | 48,046,845,952 | 770,007,040 | 1,200,742,400 | 11,098 | 1,421 | 7 | 218 |
+| PR 1 | 1,812 | 20,794,810,368 | 47,966,642,176 | 815,349,760 | 1,243,693,056 | 11,098 | 1,421 | 8 | 220 |
+| Main 2 | 1,930 | 20,547,260,416 | 47,918,080,000 | 803,905,536 | 1,297,485,824 | 11,098 | 1,469 | 9 | 218 |
+| PR 2 | 1,707 | 20,666,105,856 | 47,976,579,072 | 815,013,888 | 1,256,648,704 | 11,046 | 1,360 | 8 | 218 |
+
+Before this table, an initial alternating sequence took 6,021, 5,418, 1,629 and 1,602 ms. The two fast workers reported only about 2.7 MiB of working set. The old asynchronous delay could leave the monitor queued behind redirected pipe reads. Those host peaks are unusable. The table repeats the same inputs with the monitor waiting on the cancellation handle between samples. A 1 MiB stop test ended its worker in 46 ms. A separate one-second timeout stopped the CPU DA3 worker after six samples in 1,083 ms, with a longest gap of 218 ms. Sampling can still miss short allocations. The 200 ms NVIDIA samples include desktop activity. The timing lead reversed between the two pairs. No speedup, dedicated VRAM peak or memory-fit guarantee is established.
+
+All eight raw depth arrays held 65,536 finite floats. The arrays and both PNGs were byte-identical across runs. File SHA-256 values were `12cd83baf633bdf77267331ec7c895761025e8a4a69b4a251db17ef6ac387911` for depth.npy, `5094bd67d899e4ea6d8f34fabc632a3188fb872580b7fe543360844628ed24ab` for depth.png and `7a8179c06a64000cf6b63e5d4191d8c7a06fcc6aafd2143d10b2294f753c5557` for image.png. These GPU checks are counted separately from the CPU catalog.

@@ -123,7 +123,8 @@ internal static class CaseRunner
         using Process child = Process.Start(start) ?? throw new InvalidOperationException("CLI launch failed.");
         Task stdout = child.StandardOutput.BaseStream.CopyToAsync(output);
         Task stderr = child.StandardError.BaseStream.CopyToAsync(errors);
-        long peakRam = 0, peakPrivate = 0;
+        long peakRam = 0, peakPrivate = 0, lastSample = 0, longestGap = 0;
+        int samples = 0;
         string? stop = null;
         try
         {
@@ -135,6 +136,10 @@ internal static class CaseRunner
                 {
                     peakRam = Math.Max(peakRam, child.PeakWorkingSet64);
                     peakPrivate = Math.Max(peakPrivate, child.PrivateMemorySize64);
+                    long now = watch.ElapsedMilliseconds;
+                    longestGap = Math.Max(longestGap, now - lastSample);
+                    lastSample = now;
+                    samples++;
                 }
                 catch (InvalidOperationException) when (child.HasExited)
                 {
@@ -150,8 +155,11 @@ internal static class CaseRunner
                     row = row with { StopCheck = room };
                     break;
                 }
-                await Task.Delay(200, cancel);
+                // Redirected pipe reads can occupy both workers on a two-core runtime. Keep the
+                // serial guard on this thread so pressure checks never queue behind worker output.
+                if (cancel.WaitHandle.WaitOne(200)) cancel.ThrowIfCancellationRequested();
             }
+            longestGap = Math.Max(longestGap, watch.ElapsedMilliseconds - lastSample);
         }
         finally
         {
@@ -175,6 +183,7 @@ internal static class CaseRunner
         {
             Status = stop ?? (child.ExitCode != 0 ? "failed" : files.Length == 0 ? "missing-output" : "completed"),
             ExitCode = child.ExitCode, Milliseconds = watch.ElapsedMilliseconds, PeakWorkingSet = peakRam, SampledPrivateBytes = peakPrivate,
+            ProcessSamples = samples, LongestSampleGapMilliseconds = longestGap,
             Outputs = files, Trial = trial,
         };
     }
@@ -233,6 +242,8 @@ internal sealed record Observation(string Modality, string Model, string Backend
     public long Milliseconds { get; init; }
     public long PeakWorkingSet { get; init; }
     public long SampledPrivateBytes { get; init; }
+    public int ProcessSamples { get; init; }
+    public long LongestSampleGapMilliseconds { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? MaximumProcessMiB { get; init; }
     public string[] Outputs { get; init; } = [];
