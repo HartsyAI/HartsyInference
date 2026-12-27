@@ -286,6 +286,26 @@ The CPU HTTP integration test used the same five local paths at grid 16 and a 1 
 
 For the Mini replay the minimum is 48,999,164 bytes below the process's sampled private peak. It omits the runtime, allocator overhead, unprofiled stages and data-dependent output. The 3,819,958,234 bytes of file mappings are separate from the private minimum. A warm forecast still includes the weights when checking a cap but asks for only the additional workspace from current free RAM and commit.
 
+### Clef-2 decision retention and Qwen4 gates
+
+On Windows CPU, the local tiny Clef-2 release uses a 32-shard Qwen4 trunk with four layers. Before the ownership change, disposing the pipeline returned the file mappings but left 9,216 native bytes per open until finalization. A tensor lifetime trace found four BF16 router matrices and four BF16 shared expert gates converted to F32 in `MoeFeedForward`. The shared trunk had no references to those converted tensors in its disposal list. After one cached open and three transient opens, the diagnostic run retained 36,864 native bytes.
+
+The trunk now owns the converted matrices and lists the same tensors for dense preload and execution. The revised CPU check retained 1,178,536 mapped bytes and 411,360 native bytes after each request with `keep`, then returned both counters to baseline at disposal. With `unload`, every request returned both counters to baseline. Both modes produced identical responses for two valid requests and refused the control-token case. No collection ran between requests. To repeat, set `HARTSY_CLEF2_TINY_ANSWERS` to `clef2_tiny_answers.json` in the assembled tiny release directory and run `DecisionRetentionIntegrationTests` on its own.
+
+The local 33,014,210,912-byte Clef-2 Q4_K_M GGUF is a separate header check. Its 1,042 descriptors include 40 F32 routers of 256 × 2,048 elements and 40 F32 shared gates of 2,048 elements. Together they account for 84,213,760 bytes on the device and no private F32 widening copies. The engine read all 1,042 descriptors and matched the local release configuration, including PLE layer numbering. No full-size decision ran. Model-free checks also cover non-F32 gate copies in split and host forecasts.
+
+### CSM 1B speech on CPU
+
+The offline seed-42 run started with 21,178,429,440 RAM bytes and 40,247,971,840 commit bytes free. The first completed run took 79.199 s and produced 7,680 mono PCM16 samples at 24 kHz. The waveform ranged from -10,410 to 9,832. Peak working set was 5,874,311,168 bytes and sampled private memory reached 2,870,755,328 bytes. A second fresh CLI using the same offline manifest, two logical CPUs and the same guard on main `431be0949` produced the identical WAV (SHA-256 `268a0e28d5586c827d6215e8740bd09d59eb64eb7e5f8c7c94a06b9149e62817`). Main started with 20,937,162,752 RAM bytes and 40,137,175,040 commit bytes free. It took 59.263 s, peaked at 5,873,217,536 working-set bytes and reached 2,870,222,848 sampled private bytes. The branch ran first. Filesystem cache and competing work were uncontrolled. The branch took 19.936 s longer in this pair and used roughly 1 MiB more peak working set. This checks output integrity against the earlier engine. It has no speech quality reference.
+
+### Hunyuan3D Part on CPU
+
+The full P3-SAM worker loaded the local 450,968,044-byte checkpoint and read the Mini replay GLB. It sampled 100,000 surface points with seed 42. The last completed progress event was 6 of 13, after the first 150 of 400 prompts. The three groups of 50 prompts took 524.682, 496.363 and 519.716 s. At the 1,800.162 s timeout it had reached 3,992,629,248 bytes peak working set and 3,516,755,968 sampled private bytes. Available RAM at the stop was 17,741,647,872 bytes, above the 7 GiB floor. There was no segmented GLB.
+
+The next change removed duplicate managed first-layer weights and biases from the ten MLPs (9,698,304 bytes by header), writes selected columns directly into the tensors and releases the per-point head buffers before labeling. Those buffers depend on both widths in the file. The three first heads use width 512, and five more use 256. With 100,000 points the eight terms, reused work buffers, ones column and logit weights together account for 2,151,215,360 F32 bytes after the first prompt on CPU. That is a tensor count, excluding the encoder, masks, labeling, other weights and runtime. Full-size peak reduction has not been measured.
+
+The before and after CPU builds each loaded 513 tensors, extracted features on the same 6,000-point ellipsoid, then computed all three masks and IoU scores for one prompt. The raw F32 outputs gave identical SHA-256 `04e08336d59829d3ede53c1e154ff0de626283b192e81e3ae08dcc756ea85450`. This checks a component only. The model-free lane injected an allocation failure at each of the six parameter copies and verified release without collection.
+
 ## Refreshed inventory on December 27
 
 A new walk at `b16a2da55` found 8,377 supported-extension paths and 7,646 physical files, with no traversal errors. Compared with the first snapshot, 196 identities were new or changed in size and 224 build artifacts were absent. The 13 new JiT-World Ref2VA-r128 shards all passed header inspection. The scanner reused matching successful non-GGUF entries by identity, path, length and modification time. It re-read every GGUF. For each identity below only its last result counts.
@@ -355,9 +375,9 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 199 recorded attempts. Of those, 96 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, two timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 45 distinct catalog keys, including 29 without a completed CLI run in the original snapshot. Combined coverage is 63 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 201 recorded attempts. Of those, 97 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 46 distinct catalog keys, including 30 without a completed CLI run in the original snapshot. Combined coverage is 64 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
-The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
+The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 244 untried keys, the original scanner found 38 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
 | Modality | Output | Unsuccessful | Preflight only | Untried | Total |
 |---|---:|---:|---:|---:|---:|
@@ -366,18 +386,18 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Fx | 5 | 1 | 0 | 0 | 6 |
 | Image | 1 | 0 | 2 | 53 | 56 |
 | LiveMusic | 0 | 0 | 0 | 1 | 1 |
-| Mesh | 1 | 0 | 4 | 17 | 22 |
+| Mesh | 1 | 1 | 4 | 16 | 22 |
 | Music | 0 | 0 | 0 | 12 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
-| Speech | 16 | 0 | 5 | 9 | 30 |
+| Speech | 17 | 0 | 4 | 9 | 30 |
 | Text | 5 | 0 | 2 | 71 | 78 |
 | Transcribe | 7 | 0 | 0 | 2 | 9 |
 | Video | 1 | 0 | 1 | 28 | 30 |
 | Vision | 24 | 1 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 63 | 2 | 14 | 245 | 324 |
+| Total | 64 | 3 | 13 | 244 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 

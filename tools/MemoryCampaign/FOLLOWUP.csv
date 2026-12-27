@@ -20,6 +20,7 @@ mesh12za,case-0F3AEEB01DAE7591,Mesh,hunyuan3d-mini,,,timeout,completed,220831,11
 mesh13b,case-D4EBDFA55A3B45D6,Mesh,hunyuan3d-mini,,,timeout,completed,249856,11679899648,21580980224,40502145024
 additional,case-215B65C4F757BAA4,Mesh,hunyuan3d-mv,,,unexecuted,host-unavailable,,,7712018432,31036964864
 idle,case-9413E01614B1924C,Mesh,hunyuan3d-mv,,,unexecuted,host-unavailable,,,17632464896,38649802752
+part13p,case-52784056B4654730,Mesh,hunyuan3d-part,,,unexecuted,timeout,1800162,3992629248,20096892928,39112855552
 additional,case-FD9EB05CA41D10BE,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,7709921280,31034900480
 idle,case-C4DD72EDED0FCCBD,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,12904681472,32264425472
 ab9u-branch1,case-63483FA35F3B4CC9,Signal,universal-brain-base,,,completed,completed,1511,562778112,14739984384,32835227648
@@ -37,6 +38,7 @@ additional,case-0822D5D4F8B605B7,Speech,cosyvoice,,2-0.5b,unexecuted,host-unavai
 cosy12j,case-28CB90E6A1E9CC34,Speech,cosyvoice,,2-0.5b,unexecuted,completed,76042,5193629696,21789810688,39649431552
 idle,case-29FA373B9DE760B4,Speech,cosyvoice,,2-0.5b,unexecuted,host-unavailable,,,13107814400,32357871616
 additional,case-163E9850D1C32E54,Speech,csm,,1b,unexecuted,host-unavailable,,,7555227648,30889377792
+csm14e,case-25F098FFB53F50C2,Speech,csm,,1b,unexecuted,completed,79199,5874311168,21178429440,40247971840
 idle,case-0F351C04D36D8051,Speech,csm,,1b,unexecuted,host-unavailable,,,18612903936,40028172288
 additional,case-71A471170F108168,Speech,dia,,1.6b,unexecuted,host-unavailable,,,7723446272,31048650752
 idle,case-4AECD42DEC3F886E,Speech,dia,,1.6b,unexecuted,host-unavailable,,,18081677312,35662540800
