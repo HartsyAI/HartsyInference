@@ -227,6 +227,19 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <summary>The element type of the KV cache now (F32, or F16 after a long prompt on a backend that attends over F16).</summary>
     public DType KvStorageDType => _kvCache.StorageDType;
 
+    /// <summary>Borrowed for memory accounting while the model is idle. A new reservation may replace it.</summary>
+    internal FixedKvCache ContextCache => _kvCache;
+
+    /// <summary>The managed state arrays exist at load. Their tensor mirrors appear on first use and survive a reset.</summary>
+    internal IEnumerable<Tensor> RecurrentMirrors()
+    {
+        for (int i = 0; i < _convHistT.Length; i++)
+        {
+            if (_convHistT[i] is { } history) yield return history;
+            if (_deltaStateT[i] is { } state) yield return state;
+        }
+    }
+
     /// <summary>The context length the GGUF declares (<c>context_length</c>); a reservation never goes past it. <see cref="int.MaxValue"/> when the model has none (a checkpoint loaded from tensors).</summary>
     public int ContextLimit { get; internal set; } = int.MaxValue;
 
@@ -290,16 +303,18 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         long bytes = (long)attentionLayers * 2 * NumKvHeads * AttnHeadDim * capacity * (dtype == DType.F16 ? 2 : 4);
         if (!copy)
         {
-            // Nothing is in the old cache: free it first, and give its buffers back to the driver, so the free figure below is what the new cache really has.
-            _kvCache.Dispose();
+            // ReserveContext requires an empty cache. Install a usable fallback before releasing the
+            // old buffers: even trimming, probing or constructing the requested cache can fail. These
+            // are lazy descriptors only, so this does not allocate a second host or device cache.
+            FixedKvCache previous = _kvCache;
+            _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, _baseContext);
+            previous.Dispose();
             backend.TrimMemoryPool();
-            try { RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes()); }
-            catch
-            {
-                _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, _baseContext);   // a model that refused a request stays usable for the next one
-                throw;
-            }
+            RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes());
+            if (capacity == _baseContext && dtype == DType.F32) return;
+            FixedKvCache fallback = _kvCache;
             _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, capacity, dtype);
+            fallback.Dispose();
             return;
         }
         // A growth keeps the old cache until the rows are copied, so the new one must fit beside it; a refusal leaves the old cache as it was.
