@@ -267,6 +267,17 @@ The 12 errors include four empty files, three 3-byte test files, two truncated b
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
 
+### SAM 3 on CPU
+
+The local 3,450,062,241-byte `sam3.pt` matched the catalog SHA-256. Two fresh Windows workers ran `Sam3RealWeightsTests` with `HARTSY_SAM3_CHECKPOINT` pointing to that file. Each loaded the entire model, encoded an 80 × 64 image containing a red 32 × 32 square, segmented it, checked source-size binary masks, finite boxes and ordered scores, then verified that the disposed pipeline refused another call. The top mask was compared with the exact square. Times include test startup and shared host contention.
+
+| Image grid | Mask grid | Results | Top score | Mask intersection over union | Wall time (s) | Peak working set (bytes) | Sampled private (bytes) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 336 × 336 | 96 × 96 | 200 | 0.925020 | 0.996094 | 67.422 | 3,943,968,768 | 3,977,465,856 |
+| 1008 × 1008 | 288 × 288 | 1 | 0.907166 | 1.000000 | 296.437 | 5,010,964,480 | 5,046,853,632 |
+
+The smaller test retained all 200 queries using a score floor of −1. The default run used the normal threshold of 0.5. Free memory stayed above 15,404,288 KiB of physical RAM and 33,702,148 KiB of commit. The catalog has no direct CLI route for this model. These tests exercise the vision pipeline without Auto placement and stay outside the CLI totals. One synthetic shape does not establish general accuracy or upstream parity.
+
 ### BiRefNet HR on CPU
 
 A retry with a longer deadline launched with 21,779,685,376 available physical bytes and 39,936,888,832 available commit bytes. It ran for 361.066 s. The harness stopped only this worker when available RAM dropped to 7,958,278,144 bytes, below its 7.5 GiB floor. Working set reached 14,261,547,008 bytes and sampled private memory reached 16,554,696,704 bytes. This run did not produce a matte or establish the full peak.
@@ -334,6 +345,10 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Total | 62 | 3 | 14 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
+
+### Repeat of the 136 CPU path checks
+
+At `1cdbb1711`, the original path list produced 11 resident forecasts, 15 refusals, 99 unknowns, nine resolution-only results and two missing paths. Both were tiny Qwen4 test fixtures in an old build directory. The current inventory contained another pair with the same filenames, each byte-identical by SHA-256 to its fixture in the repository. Replacing only those two paths in a fresh copy of the list produced 12 resident, 14 infeasible, 101 unknown, nine resolution-only and no errors. The Qwen4 rows lack a CPU profile. The first pass and second pass used different free-memory readings. Llama 3.2 3B Q4_K_M fit the second time with 17.72 GiB required and 18.59 GiB available for the assumed context. The explicit work below uses fewer KV rows.
 
 ### CPU projections under an 18 GiB limit
 

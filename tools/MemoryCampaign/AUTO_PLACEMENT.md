@@ -36,6 +36,8 @@ For Llama, Qwen2, Qwen3 and Granite MoE CPU GGUF, the load normally keeps concat
 
 A tighter request can replace an idle fused model if the measured private weights and current readings admit a separate load. Preview leaves the slot untouched. Execution checks again after release and before generating. A deployment, active lease, paged scheduler or retained KV excludes this replacement. Explicit retention keeps the loaded model and a feasible alternative after unload is reported only after pricing it.
 
+Preview, reuse, replacement and lease checks now compare absolute checkpoint paths ordinally. An extra `./` cannot make a kept slot look replaceable. Tool definitions count as prompt input even without chat messages. The synthetic Jinja fixture renders 97 and 9,000 tokens, and the larger request fails without evicting the first model when the cap equals the first forecast.
+
 ## Executor and coverage limits
 
 | Route | Admission and execution | Evidence still needed |
@@ -73,7 +75,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
 | LLM | 2,052 | 15 |
-| Engine | 3,798 | 33 |
+| Engine | 3,799 | 33 |
 | API | 349 | 10 |
 | CLI | 283 | 9 |
 | Diffusion | 1,832 | 19 |
@@ -85,7 +87,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,283** | **115** |
+| **Total** | **13,284** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
