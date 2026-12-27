@@ -2,6 +2,7 @@ using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
@@ -156,6 +157,51 @@ public sealed class HybridMemoryTests
         Assert.False(split.Feasible);
         Assert.Equal(2, split.Stages!.Count);
         Assert.Equal(split.Stages[0].EndLayer, split.Stages[1].StartLayer);
+    }
+
+    [Fact]
+    public void FailedResidentPreloadRepricesMissesWithFreshReadingsAndOriginalRestrictions()
+    {
+        HybridMemoryProfile profile = Profile(true) with { DeviceExpertMisses = true };
+        TextPlacementDemand demand = new(0, 0, 40, 0, 8192, 131072);
+        MemoryPolicy policy = MemoryPolicy.Resolve(null, new()
+        {
+            Devices = ["cuda:1"], CpuCompute = "off", PinnedRamLimit = "0", RamLimit = "36GiB", VramLimit = "40GiB",
+        });
+        TextPlacement initial = TextPlacementProbe.PlanSnapshot(demand, profile, [new("cuda:1", 40 * GiB)],
+            TextPlacementMode.Auto, policy, 36 * GiB, 80 * GiB, 128);
+        Assert.True(initial.Feasible, initial.Reason);
+        Assert.Equal(TextPlacementMode.Gpu, initial.Mode);
+        TextRequest request = new() { Messages = [], Placement = "auto", Device = "cuda:1", Memory = policy };
+        OutOfVramException failure = new("upload");
+        TextRequest retry = Assert.IsType<TextRequest>(TextService.HybridOffloadRetry(initial, request, policy,
+            new InvalidOperationException("upload", failure)));
+        Assert.Equal("offload", retry.Placement);
+        Assert.Equal(request.Device, retry.Device);
+        Assert.Equal(profile.Experts / 2, retry.Memory!.ExpertCacheVramBytes);
+        Assert.Equal(policy, retry.Memory with { ExpertCacheVram = null });
+
+        TextPlacement Replan(long gpu) => TextPlacementProbe.PlanSnapshot(demand, profile, [new("cuda:1", gpu)],
+            TextPlacementModes.Parse(retry.Placement), retry.Memory, 36 * GiB, 80 * GiB, 128);
+        TextPlacement slower = Replan(16 * GiB);
+        Assert.True(slower.Feasible, slower.Reason);
+        Assert.False(slower.CpuExperts);
+        Assert.Equal(0, slower.ExpertHostBudgetBytes);
+        Assert.InRange(slower.ExpertBudgetBytes, TextPlacementPlanner.MinExpertBudgetBytes, profile.Experts / 2);
+        Assert.True(slower.ExpertUploadBytes > 0);
+        Assert.False(Replan(GiB).Feasible);
+        Assert.Null(TextService.HybridOffloadRetry(initial, retry, retry.Memory, failure));
+        Assert.Null(TextService.HybridOffloadRetry(slower, request, policy, failure));
+        Assert.Null(TextService.HybridOffloadRetry(initial with { Hybrid = profile with { Experts = 0 } }, request, policy, failure));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request with { Placement = "gpu" }, policy, failure));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request with { CacheWeightCasts = true }, policy, failure));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request, policy with { AllowFallback = false }, failure));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request, policy with { CpuOffload = "off" }, failure));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request, policy, new AggregateException(failure, new OperationCanceledException())));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request, policy, new InvalidDataException("corrupt", failure)));
+        Assert.Null(TextService.HybridOffloadRetry(initial, request, policy, new OutOfVramException("fatal") { RetryCannotHelp = true }));
+        MemoryPolicy fixedCache = policy with { ExpertCacheVram = "768MiB" };
+        Assert.Same(fixedCache, TextService.HybridOffloadRetry(initial, request, fixedCache, failure)!.Memory);
     }
 
     [Fact]

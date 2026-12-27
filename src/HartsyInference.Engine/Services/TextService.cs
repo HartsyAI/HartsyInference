@@ -2139,6 +2139,15 @@ public sealed partial class TextService : ITextService, IDisposable
                     Logs.Warning("[TextService] Qwen4 resident upload ran out of VRAM. Replanning once for expert offload.");
                     continue;
                 }
+                if (HybridOffloadRetry(attempted.Plan, request, policy, error) is { } hybrid)
+                {
+                    DisposeStageBackends(slot);
+                    CollectReleased(reclaim: true);
+                    request = hybrid;
+                    policy = hybrid.Memory!;
+                    Logs.Warning("[TextService] Resident expert upload ran out of VRAM. Replanning once for a bounded expert cache.");
+                    continue;
+                }
                 if (SmallerExpertCache(attempted.Plan, policy, error) is not { } retry) throw;
                 policy = retry;
                 request = request with { Memory = retry };
@@ -2231,21 +2240,43 @@ public sealed partial class TextService : ITextService, IDisposable
         if (policy.AllowFallback == false || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage
             || policy.Mode is not null || policy.SplitMode is not null || policy.SplitRatios is not null
             || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
-            || !Recoverable(error)) return null;
+            || !RecoverableUpload(error)) return null;
         return request with { Placement = "offload", Memory = policy };
-
-        static bool Recoverable(Exception failure) => failure switch
-        {
-            OutOfVramException oom => !oom.RetryCannotHelp,
-            OperationCanceledException or InvalidDataException or NotSupportedException => false,
-            AggregateException aggregate => aggregate.InnerExceptions.Count > 0 && aggregate.InnerExceptions.All(Recoverable),
-            _ => failure.InnerException is { } inner && Recoverable(inner),
-        };
     }
+
+    /// <summary>Retry a packed MoE preload only on its selected CUDA device. The planner prices misses,
+    /// mapped pages and commit again with fresh readings before attaching any expert cache.</summary>
+    internal static TextRequest? HybridOffloadRetry(TextPlacement? plan, TextRequest request, MemoryPolicy policy, Exception error)
+    {
+        if (plan is not { Feasible: true, Mode: TextPlacementMode.Gpu, Hybrid: { } model, Devices.Count: 1 }
+            || model.Experts <= TextPlacementPlanner.MinExpertBudgetBytes || !plan.DeviceKey.StartsWith("cuda:", StringComparison.Ordinal)
+            || !policy.AllowsCpuOffload || policy.AllowFallback == false || request.CacheWeightCasts == true
+            || policy.Mode is not null || policy.SplitMode is not null || policy.SplitRatios is not null
+            || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
+            || !RecoverableUpload(error)) return null;
+        if (policy.ExpertCacheVramBytes is long cap)
+        {
+            if (cap < TextPlacementPlanner.MinExpertBudgetBytes || cap >= model.Experts) return null;
+        }
+        else
+        {
+            long limit = Math.Max(TextPlacementPlanner.MinExpertBudgetBytes, model.Experts / 2);
+            policy = policy with { ExpertCacheVram = limit.ToString(CultureInfo.InvariantCulture) };
+        }
+        return request with { Placement = "offload", Memory = policy };
+    }
+
+    private static bool RecoverableUpload(Exception failure) => failure switch
+    {
+        OutOfVramException oom => !oom.RetryCannotHelp,
+        OperationCanceledException or InvalidDataException or NotSupportedException or OutOfMemoryException => false,
+        AggregateException aggregate => aggregate.InnerExceptions.Count > 0 && aggregate.InnerExceptions.All(RecoverableUpload),
+        _ => failure.InnerException is { } inner && RecoverableUpload(inner),
+    };
 
     internal static MemoryPolicy? SmallerExpertCache(TextPlacement? plan, MemoryPolicy policy, Exception error)
     {
-        if (error is not OutOfVramException { RetryCannotHelp: false } || policy.AllowFallback == false || policy.ExpertCacheVram is not null
+        if (!RecoverableUpload(error) || policy.AllowFallback == false || policy.ExpertCacheVram is not null
             || plan is not { Mode: TextPlacementMode.Offload, Feasible: true }
             || plan.ExpertBudgetBytes <= TextPlacementPlanner.MinExpertBudgetBytes) return null;
         long limit = Math.Max(TextPlacementPlanner.MinExpertBudgetBytes, plan.ExpertBudgetBytes / 2);
@@ -2332,7 +2363,7 @@ public sealed partial class TextService : ITextService, IDisposable
             placement = PlanPlacement(deviceKey, path, request, replaceable: replaceable);
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
-        if (!qwen4) attempted = (placement, false);
+        if (!qwen4 && placement?.Mode == TextPlacementMode.Offload) attempted = (placement, false);
         cancel.ThrowIfCancellationRequested();
         UnloadSlot(slot, reclaim: true);
         if (placement is not null && replaceable > 0)
@@ -2343,7 +2374,7 @@ public sealed partial class TextService : ITextService, IDisposable
             placement = PlanPlacement(deviceKey, path, request);
             if (!placement.Feasible) throw new HartsyInferenceException(placement.Reason);
             if (hybrid) hybridPlan = placement;
-            if (!qwen4) attempted = (placement, false);
+            if (!qwen4) attempted = (placement.Mode == TextPlacementMode.Offload ? placement : null, false);
         }
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
@@ -2492,13 +2523,17 @@ public sealed partial class TextService : ITextService, IDisposable
                     slot.CacheWeightCastsApplied = false;
                     slot.ExpertOffloads.Add(AttachPlannedExperts(backend, trunk, trunk.EnumerateWeightGroups(false), hybridPlan));
                 }
-                else backend.PreloadWeightGroups(trunk.EnumerateWeightGroups());
+                else
+                {
+                    attempted = (hybridPlan, false);
+                    backend.PreloadWeightGroups(trunk.EnumerateWeightGroups());
+                    attempted = default;
+                }
             }
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend,
                 slot.SsmModel.Template, preload: hybridPlan is null);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
-            slot.LoadedPath = path;
             // qwen35 ships a Qwen3-VL mmproj sidecar it loads now; qwen4exp's loads on the first image, so its placement is the text-only one.
             if (qwen4)
             {
@@ -2510,10 +2545,9 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 LoadVisionInto(slot, path, ssmBackbone: true);
             }
-            // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
-            // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
             slot.PlannedPlacement = placement;
             slot.PlacementRequested = placement is null ? null : request.Placement;
+            slot.LoadedPath = path;
             Logs.Info($"[TextService] Loaded GGUF SSM model '{Path.GetFileName(path)}' ({architecture}) on {deviceKey}."
                 + (slot.VisionPath is not null ? $" + vision '{Path.GetFileName(slot.VisionPath)}'." : "."));
             return;
