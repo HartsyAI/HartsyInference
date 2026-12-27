@@ -78,7 +78,11 @@ internal readonly record struct Sam3MemoryProfile(long SourceBytes, long Widened
 
     /// <summary>The source image spans loading and preprocessing. ZIP reorder scratch and the transient
     /// safetensors map both disappear before widening, RoPE creation and normalization.</summary>
-    internal PartialHostAdmission Admission(int width, int height, bool cached)
+    internal PartialHostAdmission Admission(int width, int height, bool cached) =>
+        Admission(width, height, cached, out _);
+
+    /// <summary>After loading, only the preprocessing workspace has yet to materialize.</summary>
+    internal PartialHostAdmission Admission(int width, int height, bool cached, out long coldLoadBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
@@ -93,6 +97,7 @@ internal readonly record struct Sam3MemoryProfile(long SourceBytes, long Widened
             long preprocessing = normalized + Math.Max(interleaved, normalized);
             long retained = RetainedBytes;
             long temporary = cached ? preprocessing : Math.Max(preprocessing, ArchivePeakBytes - retained);
+            coldLoadBytes = cached ? 0 : retained + (temporary - preprocessing);
             long mapped = cached ? 0 : MappingBytes;
             HostMemoryEstimate weights = new()
             {

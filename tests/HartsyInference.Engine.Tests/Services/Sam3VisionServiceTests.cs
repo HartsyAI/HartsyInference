@@ -182,7 +182,7 @@ public sealed class Sam3VisionServiceTests : IDisposable
         _engine.HostMemoryProbe = () => Full;
         await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, unload with { Threshold = 0.5 }));
         int probes = 0;
-        _engine.HostMemoryProbe = () => ++probes == 1 ? Room : Full;
+        _engine.HostMemoryProbe = () => ++probes <= 2 ? Room : Full; // Fail at output packing.
         await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, unload));
         Assert.Equal(0, runner.Releases);
         Assert.Equal(2, runner.Calls);
@@ -195,13 +195,65 @@ public sealed class Sam3VisionServiceTests : IDisposable
         Assert.Equal(pending, MemoryReservation.PendingHost());
     }
 
+    [Theory]
+    [InlineData(100_000_000)]
+    [InlineData(200_000_000)]
+    public async Task LoadedWeightsAndReorderScratchLeaveOnlyPreprocessingPending(long archivePeak)
+    {
+        ModelSpec spec = Local();
+        Sam3MemoryProfile profile = new(100_000_000, 20_000_000, 5_308_416, archivePeak, 0);
+        _engine.VisionInternal.Sam3Header = _ => profile;
+        const long workspace = 2L * 1008 * 1008 * 3 * sizeof(float);
+        long cold = Math.Max(archivePeak, profile.RetainedBytes + workspace);
+        (long host, long commit) = MemoryReservation.PendingHost();
+        int loads = 0, forwards = 0;
+        _engine.VisionInternal.Sam3Loader = (config, _) =>
+        {
+            loads++;
+            Assert.Equal((host + cold, commit + cold), MemoryReservation.PendingHost());
+            return new Runner(config.ScoreThreshold)
+            {
+                DuringForward = () =>
+                {
+                    forwards++;
+                    Assert.Equal((host + workspace, commit + workspace), MemoryReservation.PendingHost());
+                    // A second job sees room net of live tensors. Only preprocessing is still pending.
+                    using MemoryReservation other = MemoryReservation.AcquireHost(
+                        new HostMemoryReading(1L << 30, host + workspace + 1, commit + workspace + 1), 1, CancellationToken.None);
+                    Assert.Throws<OutOfHostMemoryException>(() => MemoryReservation.AcquireHost(
+                        new HostMemoryReading(1L << 30, host + workspace + 1, commit + workspace + 1), 1, CancellationToken.None));
+                },
+            };
+        };
+        await _engine.Vision.RunAsync(spec, Work);
+        await _engine.Vision.RunAsync(spec, Work);
+        Assert.Equal(1, loads);
+        Assert.Equal(2, forwards);
+        Assert.Equal((host, commit), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
+    public async Task LostCommitDuringLoadRejectsBeforeForwardAndReleasesTheColdRunner()
+    {
+        ModelSpec spec = Local();
+        (long, long) pending = MemoryReservation.PendingHost();
+        int probes = 0;
+        _engine.HostMemoryProbe = () => ++probes == 1 ? Room : Room with { AvailableCommitBytes = 0 };
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work));
+        Runner runner = Assert.Single(_loaded);
+        Assert.Equal(0, runner.Calls);
+        Assert.Equal(1, runner.Releases);
+        Assert.Equal(0, _engine.VisionInternal.CachedModelCount);
+        Assert.Equal(pending, MemoryReservation.PendingHost());
+    }
+
     [Fact]
     public async Task FailedColdPackingAndFailedWarmForwardReleaseTheRunnerAndReservation()
     {
         ModelSpec spec = Local();
         (long, long) pending = MemoryReservation.PendingHost();
         int probes = 0;
-        _engine.HostMemoryProbe = () => ++probes == 1 ? Room : Full;
+        _engine.HostMemoryProbe = () => ++probes <= 2 ? Room : Full; // Fail at output packing.
         await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work));
         Assert.Equal(1, Assert.Single(_loaded).Releases);
         Assert.Equal(0, _engine.VisionInternal.CachedModelCount);
@@ -227,6 +279,7 @@ public sealed class Sam3VisionServiceTests : IDisposable
         internal Tensor? Input;
         internal int Calls, Releases;
         internal bool Empty, Fail;
+        internal Action? DuringForward { get; init; }
 
         public IReadOnlyList<TextGroundedPromptResult> Segment(IBackend backend, Tensor image, IReadOnlyList<string> prompts)
         {
@@ -236,6 +289,7 @@ public sealed class Sam3VisionServiceTests : IDisposable
             Assert.Equal("red square", Assert.Single(prompts));
             Input = image;
             Calls++;
+            DuringForward?.Invoke();
             if (Fail) throw new InvalidOperationException("Injected SAM 3 failure.");
             return [new TextGroundedPromptResult(prompts[0], 2, 1, Empty ? [] : [new TextGroundedInstance(0.9f, -0.1f, 0, 1, 1, [1, 0])])];
         }

@@ -117,21 +117,34 @@ public sealed partial class VisionService
             Sam3Key key = Sam3Key.For(path, threshold);
             bool cached = _sam3?.Key == key;
             Sam3MemoryProfile? profile = Sam3Profile(key);
-            PartialHostAdmission inputPlan = profile.GetValueOrDefault().Admission(image.Width, image.Height, cached);
+            PartialHostAdmission inputPlan = profile.GetValueOrDefault().Admission(image.Width, image.Height, cached, out long coldLoadBytes);
             Sam3Entry? active = null;
             bool forwarding = false, completed = false;
             try
             {
                 TextGroundedPromptResult result;
-                using (inputPlan.Reserve(_engine.HostMemoryProbe(), policy, cancel, cached))
+                using (MemoryReservation? reservation = inputPlan.Reserve(_engine.HostMemoryProbe(), policy, cancel, cached))
                 {
                     using Tensor input = FeatureImaging.RgbToTensorZeroOne(image.Rgb, image.Width, image.Height);
+                    // The source image already appears in live readings during the checkpoint load.
+                    reservation?.Materialized("host", input.OwnedHostBytes);
+                    reservation?.Materialized("commit", input.OwnedHostBytes);
                     // Threshold is fixed at construction. Replace only after admission, keeping one checkpoint at most.
                     cancel.ThrowIfCancellationRequested();
                     if (_sam3?.Key != key) ReleaseSam3();
                     active = _sam3 ?? new Sam3Entry(key, Sam3Loader(config, key.Path), profile);
+                    // Owned tensors and RoPE are now live. Any excess reorder scratch has been released.
+                    // A warm reservation never included the resident weights.
+                    reservation?.Materialized("host", coldLoadBytes);
+                    reservation?.Materialized("commit", coldLoadBytes);
                     cancel.ThrowIfCancellationRequested();
                     using IDisposable gate = DeviceGate.Acquire(backend, cancel);
+                    if (reservation is not null)
+                    {
+                        HostMemoryReading machine = _engine.HostMemoryProbe();
+                        reservation.Recheck("host", machine.LoadRoom(policy.AllowsStorage));
+                        reservation.Recheck("commit", machine.AvailableCommitBytes);
+                    }
                     forwarding = true;
                     result = active.Runner.Segment(backend, input, [prompt]).Single();
                     forwarding = false;

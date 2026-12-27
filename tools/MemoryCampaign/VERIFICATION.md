@@ -427,7 +427,17 @@ The local 3,450,062,241-byte `sam3.pt` matched the catalog SHA-256. Two fresh Wi
 
 The smaller test retained all 200 queries using a score floor of −1. The default run used the normal threshold of 0.5. Free memory stayed above 15,404,288 KiB of physical RAM and 33,702,148 KiB of commit. These earlier pipeline checks predate the standalone CLI route and stay outside the CLI totals. One synthetic shape does not establish general accuracy or upstream parity.
 
-With the new standalone route the offline CLI preview priced 12,254,208 bytes for the 80 × 64 planar input and the 1008 × 1008 normalized image. Both CPU and unpinned Auto returned `Unknown` for total memory. A 1 MiB limit was infeasible by 10.69 MiB during preprocessing. These checks opened no weights for inference. The later RGB mask packing claim depends on the result count. The weight inventory and forward peak remain unknown.
+An earlier preprocessing-only preview priced 12,254,208 bytes and omitted the resize buffer. On December 27,
+`99249412e` read the same local ZIP tensor table with the .NET 10 CLI in offline mode. For the 80 × 64 input,
+`--confidence 0.5 --retention unload` priced 3,449,659,104 bytes of private source tensors, 5,308,416 bytes of RoPE
+tables and 24,446,976 bytes of input and preprocessing storage. No backbone widening was necessary. The **3,479,414,496
+byte minimum** returned `Unknown` with 15,082,737,664 bytes of available RAM and 34,595,655,680 bytes of commit.
+A second preview with `--ram-limit 3GiB` returned `Infeasible` by 246.23 MiB. Neither preview ran a forward pass.
+
+The earlier default-grid test process peaked 1,531,549,984 bytes above this minimum. The comparison includes
+test-host overhead, inference workspace and masks. A checkpoint minimum cannot predict that peak. The engine
+releases the pending charge for each live input and loaded checkpoint before forwarding, preserving the pending
+preprocessing allocation. Mask packing is checked separately when the result count is known.
 
 ### BiRefNet HR on CPU
 
