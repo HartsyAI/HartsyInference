@@ -26,10 +26,12 @@ idle,case-2FBDC14A5B923C04,Speech,bark,,,unexecuted,host-unavailable,,,203388559
 sp10a,case-CF81A97F10234DA9,Speech,bark,,,unexecuted,host-pressure,59097,6165184512,13103706112,31115448320
 sp10r,case-7A8A277859B13E12,Speech,bark,,,unexecuted,host-unavailable,,,10873327616,28184846336
 sp10w,case-809191F0E7A1357E,Speech,bark,,,unexecuted,host-unavailable,,,9979494400,27066281984
+sp12b,case-A6E4703001E92F08,Speech,bark,,,unexecuted,completed,405250,3946893312,22900314112,41107329024
 additional,case-1FC4F1D7A5873603,Speech,chatterbox,,,unexecuted,host-unavailable,,,7721369600,31053922304
 idle,case-AAC60CE4F5EB9E67,Speech,chatterbox,,,unexecuted,host-unavailable,,,10623918080,28832858112
 offline-cpu7,case-D780372981984A56,Speech,chatterbox,,,unexecuted,completed,210476,4205105152,18595049472,39393136640
 additional,case-0822D5D4F8B605B7,Speech,cosyvoice,,2-0.5b,unexecuted,host-unavailable,,,7675023360,31002247168
+cosy12j,case-28CB90E6A1E9CC34,Speech,cosyvoice,,2-0.5b,unexecuted,completed,76042,5193629696,21789810688,39649431552
 idle,case-29FA373B9DE760B4,Speech,cosyvoice,,2-0.5b,unexecuted,host-unavailable,,,13107814400,32357871616
 additional,case-163E9850D1C32E54,Speech,csm,,1b,unexecuted,host-unavailable,,,7555227648,30889377792
 idle,case-0F351C04D36D8051,Speech,csm,,1b,unexecuted,host-unavailable,,,18612903936,40028172288
@@ -166,6 +168,7 @@ guarded,case-95C8FDE9723D9915,Vision,birefnet-matting,,,timeout,host-unavailable
 vision-day7k,case-3FAD77EE4E17DCFF,Vision,birefnet-matting,,,timeout,completed,583201,4911235072,14587056128,34624331776
 guarded,case-E92D43E6A1F5A517,Vision,birefnet-v2-dis5k,,,timeout,host-unavailable,,,6472814592,16346464256
 vision-day7k,case-9F5AE4DE84E59F91,Vision,birefnet-v2-dis5k,,,timeout,completed,373554,5527990272,15013490688,33707622400
+da12d,case-217486824D9EBD8A,Vision,da3-metric-l,,,timeout,completed,62736,2606088192,19772055552,40519843840
 guarded,case-8D4E2FDC1CC8BD0A,Vision,da3-metric-l,,,timeout,host-unavailable,,,6108491776,18750570496
 da10h,case-8A424373746A731E,Vision,da3-mono-l,,,timeout,completed,84849,2759688192,12159606784,30361858048
 guarded,case-205405D06C041302,Vision,da3-mono-l,,,timeout,host-unavailable,,,5781630976,18883903488

@@ -121,6 +121,30 @@ The streaming clock starts after the placement preview and stops at the first no
 
 All eight requests matched their previewed device and mode. Qwen3.5 completed 12 tokens and Granite eight per request. Each model's four completion digests matched. No request received prompt-cache credit. Every unload left the placement list empty. The Qwen worker peaked at 4,644,884,480 working-set bytes and 3,868,733,440 sampled private bytes. Granite peaked at 6,444,638,208 and 5,593,055,232 bytes respectively. These process readings have different scopes from planned allocations including headroom.
 
+### Alternating CPU models in one slot on December 27
+
+The `switch-cpu` run at `aa671c6e6` alternated Granite 3.0 MoE 1B A400M Instruct Q4_K_M and Qwen3.5 0.8B Q4_K_M for two cycles with no explicit unload between requests. The process started with 22,825,541,632 bytes of physical RAM and 40,934,252,544 bytes of commit available. Each model reproduced its own greedy digest. Granite emitted eight tokens and Qwen emitted 12. No prefix tokens were credited. The loaded device and mode agreed with the preview, the loaded placement retained no provisional credit, and the final explicit unload emptied the slot list.
+
+| Destination | Forecast host bytes | Forecast commit bytes | First visible text in ms | Elapsed ms | Decode tokens/s | Working set after completion in bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Granite | 6,899,342,512 | 6,077,497,488 | 7,613 | 8,851 | 5.67 | 6,439,591,936 |
+| Qwen | 5,403,347,200 | 4,881,792,000 | 8,660 | 11,112 | 4.49 | 4,604,915,712 |
+| Granite | 6,899,342,512 | 6,077,497,488 | 3,207 | 3,927 | 9.72 | 6,436,057,088 |
+| Qwen | 5,403,347,200 | 4,881,792,000 | 3,088 | 5,466 | 4.62 | 4,599,693,312 |
+
+The worker peaked at 6,540,795,904 working-set bytes and 5,627,850,752 sampled private bytes. Despite the successful switches, the preview counted only 704,655,360 bytes as replaceable for Granite and zero for Qwen. Granite's 24 layers have three stacks of 32 experts each, with 512 × 1,024 F32 values per expert. That accounts for 4,831,838,208 more bytes in the converted stack owners. The per-expert slices borrow those allocations. The Qwen loader also owns converted weights independently of its vision tower. Neither a working-set reading nor the full checkpoint length is a safe amount to credit.
+
+After the ownership change, the same command started with 22,250,905,600 physical bytes and 40,738,295,808 bytes of commit available. The worker peaked at 6,540,623,872 working-set bytes and 5,660,643,328 sampled private bytes. All four requests matched the earlier device, mode, host forecast, commit forecast, token counts and output digests. The time to first visible text is measured after preview. These runs shared the machine with other jobs. The third and fourth requests were slower on replay and the timings do not establish a performance improvement.
+
+| Destination | Old provisional bytes | Revised provisional bytes | First visible text in ms | Elapsed ms | Decode tokens/s | Working set after completion in bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Granite | 0 | 0 | 7,413 | 8,638 | 5.79 | 6,439,522,304 |
+| Qwen | 704,655,360 | 5,536,493,568 | 8,864 | 10,713 | 5.95 | 4,604,497,920 |
+| Granite | 0 | 3,007,578,112 | 4,873 | 6,651 | 3.94 | 6,439,763,968 |
+| Qwen | 704,655,360 | 5,536,493,568 | 4,035 | 6,317 | 4.82 | 4,597,972,992 |
+
+The extra Granite credit exactly matches the 72 private expert stacks. The Qwen amount excludes its separate vision projector. No loaded placement retained provisional credit. These measurements cover two specific checkpoints with enough free memory for either load. Separate model-free cases exercise refusal under hard caps.
+
 ## Alternating Windows CPU comparison on December 27
 
 Expected identical outputs. The fresh Release builds used main `431be0949` and branch `118e005e9`. Each arm used the same local inputs and command options. We ran the seven cases in order on main, branch, main, then branch. Every case ran in a fresh CPU CLI process with downloads disabled. All 28 workers completed. The SHA-256 digests matched across all four runs per case, including both signal arrays. This compares output stability on the fixtures. It does not measure GPU performance.
@@ -247,6 +271,10 @@ Across three roots the catalog returned 877 unresolved entries, 8 with incomplet
 
 A separate attempt to compare all 14 stages of the local Swin Tiny checkpoint to the saved upstream tensors reached the RAM stop at 74.89 seconds. Remaining physical memory sampled at 5,885,928 KiB on the shared host. The harness stopped its worker before a parity result. This is neither a failed numerical comparison nor a measured peak for the model.
 
+On retry the same Lite model matched the local PyTorch reference at all 14 stages. The largest relative RMS error was 3.29e-5. One of 307,200 matte pixels differed by more than one level, with a maximum difference of two. V2 Lite also passed all 18 stages at 1120 × 800 with padded attention windows. Its worst stage relative RMS error was 1.35e-5 and the matte differed by at most one level. The standard V2 Lite reference also passed all 18 stages with a worst relative RMS error of 1.3e-05 and a maximum matte difference of one level. These CPU checks used separate processes and overlapped other host work.
+
+The offline DA3 Metric Large CLI retry at `aa671c6e6` completed in 62,736 ms. The 110-pixel focal length request returned two 101 × 113 PNG files. The worker peaked at 2,606,088,192 working-set bytes and 1,236,504,576 sampled private bytes. This verifies CLI completion separately from the earlier service-level focal length test.
+
 ### Refreshed CPU previews for the grouped checkpoints
 
 With the December 27 CPU profiles, the 71 explicit paths produced 67 assessments and four speech resolutions. All 41 images and eight LongCat Avatar video paths reported a load estimate for host-owned bytes. The SDXL load alone required 17,901,883,620 bytes and was declined. The other 48 lacked a full CPU generation peak and remained unknown. These paths can include separate components of one pipeline.
@@ -277,7 +305,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 191 recorded attempts. Of those, 90 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 40 distinct catalog keys, including 24 without a completed CLI run in the original snapshot. Combined coverage is 58 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 194 recorded attempts. Of those, 93 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 43 distinct catalog keys, including 27 without a completed CLI run in the original snapshot. Combined coverage is 61 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -292,14 +320,14 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Music | 0 | 0 | 0 | 12 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
-| Speech | 14 | 1 | 6 | 9 | 30 |
+| Speech | 16 | 0 | 5 | 9 | 30 |
 | Text | 4 | 0 | 3 | 71 | 78 |
 | Transcribe | 7 | 0 | 0 | 2 | 9 |
 | Video | 1 | 0 | 1 | 28 | 30 |
-| Vision | 23 | 2 | 0 | 27 | 52 |
+| Vision | 24 | 1 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 58 | 5 | 16 | 245 | 324 |
+| Total | 61 | 3 | 15 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 
@@ -316,6 +344,10 @@ The same batch started Bark with 13,103,706,112 available bytes. After 59,097 ms
 The converted Bark package stores a 4,516,754,656-byte safetensors file under the PyTorch filename. In a separate test the actual three-stage GPT and EnCodec runner loaded twice, using the local file and BERT vocabulary explicitly. Each time the live mapping counter rose by exactly the file length and returned to baseline on disposal. The checkpoint reader now borrows the mapped tensors for the runner lifetime, avoiding a private copy of 4,516,658,184 payload bytes. This does not establish a peak for synthesis.
 
 Separately, the Nano checkpoint matched the CPU reference at every compared decoding position. Arabic, English and Japanese had zero argmax differences over 58, 36 and 31 positions. The worst relative encoder output difference was 6.282 × 10⁻⁶. Four alignment tokenizer tests passed, including all 56 transcript word lists (1,883 words). This comparison used saved reference dumps with local weights.
+
+On the later full Bark retry at `aa671c6e6`, the same offline model and seed ran to completion in 405,250 ms. The guard observed 22,900,314,112 bytes available physical RAM and 41,107,329,024 bytes available commit at launch. The process peaked at 3,946,893,312 working-set bytes and 298,393,600 sampled private bytes. The WAV contained 48,000 mono PCM16 samples at 24 kHz and was non-silent. No waveform reference was available. The earlier run stopped under pressure, so these are not matched performance measurements.
+
+The CosyVoice 2 0.5B retry used the installed package and a local 2.175-second reference. It completed in 76,042 ms with 21,789,810,688 physical bytes and 39,649,431,552 bytes of commit available at launch. The process reached a 5,193,629,696-byte working set and 4,274,380,800 sampled private bytes. The non-silent mono PCM16 WAV contained 18,240 samples at 24 kHz. This checks execution and output format only.
 
 ### Batch transcription replay
 
