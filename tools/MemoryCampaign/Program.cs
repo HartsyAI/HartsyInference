@@ -27,6 +27,8 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["warm-asr", string selector, string audioRoot, string audio, string device])
+            return await WarmTranscriptionAsync(selector, audioRoot, audio, device);
         if (args is ["warm", string checkpoint, string backend])
             return await WarmAsync(checkpoint, backend);
         if (args is ["run", string executable, string manifest, string output])
@@ -79,6 +81,41 @@ internal static class Program
 
         int headers = InspectFiles(args[0], Path.Combine(args[1], "headers.jsonl"));
         return headers == 0 && catalogFailures == 0 ? 0 : 1;
+    }
+
+    /// <summary>Force two cold loads and two cache hits. Record process readings and equality only.
+    /// Neither transcript text nor a digest of private speech belongs in the report.</summary>
+    private static async Task<int> WarmTranscriptionAsync(string selector, string root, string audio, string backend)
+    {
+        using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false)
+            .With(EngineKnobs.ModelsRoot, Path.GetFullPath(root)).Push();
+        using InferenceEngine engine = new(backend);
+        ModelSpec spec = ModelResolver.Resolve(selector, null, Modality.Transcribe);
+        AudioClip clip = new() { Data = await File.ReadAllBytesAsync(audio), Format = Path.GetExtension(audio).TrimStart('.') };
+        string? reference = null;
+        Console.WriteLine("Cycle,Pass,Device,Cached,HostNeed,DeviceNeed,HostFree,CommitFree,DeviceFree,ElapsedMs,WorkingSet,PrivateBytes,ProcessPeakWorkingSet");
+        for (int cycle = 0; cycle < 2; cycle++)
+        {
+            for (int pass = 0; pass < 2; pass++)
+            {
+                MemoryPolicy policy = new() { Retention = pass == 0 ? "keep" : "unload" };
+                MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1) { Memory = policy });
+                if (fit.Verdict == MemoryFitVerdict.Infeasible || fit.Audio is not { } plan)
+                    throw new InvalidOperationException(fit.Reason);
+                if (plan.Cached != (pass == 1)) throw new InvalidOperationException("Unexpected audio runner reuse.");
+                Stopwatch watch = Stopwatch.StartNew();
+                TranscriptResult result = await engine.Transcribe.RunAsync(spec, new AudioRequest { Audio = clip, Language = "en", Memory = policy });
+                watch.Stop();
+                reference ??= result.Text;
+                if (string.IsNullOrWhiteSpace(reference) || reference != result.Text)
+                    throw new InvalidOperationException("Empty or changed transcription across runs.");
+                using Process process = Process.GetCurrentProcess();
+                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Device},{plan.Cached},{plan.RequiredHostBytes},{plan.RequiredDeviceBytes},{plan.AvailableHostBytes},{plan.AvailableCommitBytes},{plan.AvailableDeviceBytes},{watch.ElapsedMilliseconds},{process.WorkingSet64},{process.PrivateMemorySize64},{process.PeakWorkingSet64}"));
+            }
+            MemoryFit closed = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1));
+            if (closed.Audio?.Cached != false) throw new InvalidOperationException("The audio runner did not unload.");
+        }
+        return 0;
     }
 
     private static async Task<int> WarmAsync(string checkpoint, string backend)

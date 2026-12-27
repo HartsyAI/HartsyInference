@@ -151,9 +151,46 @@ A later Hunyuan3D Mini CPU case used the 256 by 256 shapes fixture with one flow
 
 The Grog3D CPU shape encoder consumed 1,900,498 cells from the saved real input and produced 4,436 latent cells, matching the upstream count. The maximum absolute difference was 1.34 × 10⁻⁵ and relative RMS was 3.34 × 10⁻⁷. Encoding took 342.6 s. The testhost peaked at 5.43 GiB working set. This is encoder parity only. The separate Paint 2.0 worker never started because available physical memory remained below the 16 GiB campaign threshold during the 180 s admission window.
 
+The CPU BiRefNet 512 and Dynamic tests each compared 14 stages with their local reference tensors. Preprocessing matched exactly. No pixel among 307,200 differed from its reference matte by more than one 8-bit level. Worst relative RMS differences were 7.40 × 10⁻⁶ and 1.53 × 10⁻⁵. Peak working sets were 2,632,560,640 and 2,810,712,064 bytes. These test the CPU pipeline directly and bypass Auto placement.
+
+The Clef-2 decision head was compared against the same saved 455-token, three-question reference. The standalone safetensors head had a worst absolute logit difference of 1.79 × 10⁻⁶ and peak working set of 1,181,204,480 bytes. The Q4_K_M GGUF head had a worst difference of 6.48 × 10⁻³ and peak working set of 1,007,194,112 bytes. Both tokenizers exactly matched 454 cases and the decomposed-text check passed. These checks use saved hidden rows and omit the trunk. The JiT-World student adapter check indexed 312 modules and 624 tensors, then read and compared the first refiner query pair. It does not exercise a full world model.
+
+The Grog3D CPU preprocessing check matched all 1,900,498 O-Voxel cells and 5,701,494 offsets against the saved 512-grid reference. Testhost peak working set was 596,910,080 bytes. The separate model inventory found 4.694 billion parameters and a largest stage of 5.03 GiB at F32 or 2.51 GiB at 16 bits. These sizes describe the weights alone. A separate structure test using the actual decoder and a fixture flow reached its 540-second timeout at low CPU priority. The testhost peaked at 553,070,592 bytes of working set. Available RAM stayed above 12 GiB. The timeout leaves decoder correctness unresolved.
+
+Two CPU checks used the installed music model components without generating audio. The Magenta RT3 MusicCoCa tokenizer, mapping stages and discrete style tokens passed three upstream comparisons. Maximum raw, mapped and normalized embedding differences were 1.91 × 10⁻⁵, 1.03 × 10⁻⁵ and 6.85 × 10⁻⁷. Peak working set was 801,808,384 bytes. YuE2 native and Comfy adapter layouts produced identical deltas for 196 split weights and identical BF16 results on 21 merged projections from layers 0, 13 and 27. Peak working set was 955,269,120 bytes.
+
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 121 results, 44 finished with an output, 73 could not start under current host pressure, three stopped when available RAM dropped during a run, and one timed out. The completed rows cover 28 catalog keys. Nineteen had no completed CLI run in the original snapshot, bringing combined coverage to 53 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 144 results, 52 finished with an output, 88 could not start under current host pressure, three stopped when available RAM dropped during a run, and one timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+
+Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
+
+### Batch transcription replay
+
+The local CPU CLI used the same speech fixture with the new Whisper profile. All byte counts below are bytes. Private memory was sampled during the run. The three completed transcripts were byte-identical to their earlier CPU campaign outputs for the same selector.
+
+| Selector | Mapped weights | Required conversions and decode cache | Peak working set | Sampled peak private | Wall seconds |
+|---|---:|---:|---:|---:|---:|
+| whisper:tiny | 151,062,464 | 23,937,024 | 279,982,080 | 89,477,120 | 5.982 |
+| whisper:tiny.en | 151,060,980 | 23,937,024 | 281,468,928 | 89,800,704 | 5.632 |
+| whisper:small | 966,995,880 | 143,622,144 | 1,210,101,760 | 201,924,608 | 31.902 |
+| distilwhisper:large-v3 | 1,512,875,328 | 3,065,518,080 | — | — | guard skipped |
+
+The mandatory allocation is a lower bound. Private peaks exceeded it by 58–66 million bytes on the completed runs. Process overhead, input and feature buffers and forward workspaces are outside this estimate. Mapped pages can also contribute to the working set. The forecast stays unknown when these are the only measurements. DistilWhisper needed 3,025,623,040 bytes for conversions plus a 39,895,040-byte decode cache, and the replay never reached its 17 GiB launch threshold. Its earlier completion predates the profile.
+
+The new `warm-asr` check on the CPU repeated this fixture twice in one process per selector. Each of the six cycles observed a cold runner, a cached runner and then a cold preview after explicit unload. All twelve calls produced a nonempty transcript identical across the four calls for their selector. Times include decoding the waveform. Other work was active, so elapsed time alone cannot identify a speedup.
+
+| Selector | Cycle 1 cold / warm ms | Cycle 2 cold / warm ms | Process peak working set in bytes | Final working set after unload in bytes |
+|---|---:|---:|---:|---:|
+| whisper:tiny | 3,996 / 1,707 | 1,994 / 1,951 | 280,485,888 | 99,287,040 |
+| whisper:tiny.en | 3,497 / 2,138 | 2,203 / 1,661 | 280,756,224 | 98,533,376 |
+| whisper:small | 28,162 / 21,989 | 15,743 / 15,068 | 1,204,674,560 | 90,292,224 |
+
+For Whisper Small the second cold run retained 1,055,670,272 working-set bytes at return. The following warm run unloaded its runner and left 90,292,224 bytes. The observed decrease of 965,378,048 bytes is close to the 966,995,880-byte mapping. Process readings include runtime activity and cannot establish that every page belonged to the mapping.
+
+### Other audio
+
+NeuTTS Air ran on CPU without a reference in 142.664 s. The worker peaked at 3,358,408,704 bytes of working set and 2,212,687,872 sampled private bytes. Its mono PCM16 WAV had 34,080 samples at 24 kHz, with values ranging from -19,059 to 25,339. This verifies a non-silent output. Voice quality and the spoken content remain unchecked.
 
 After a competing video job finished, Kim Vocal 2 completed in 137.949 s, Resemble Enhance in 97.882 s, F5 v1-base in 166.327 s and Fish Speech 1.4 in 25.647 s. SparkTTS 0.5B took 518.951 s. Fish Speech 1.5 took 262.101 s and IndexTTS 1.5 took 319.531 s. Both Qwen3TTS 0.6B variants produced audio, with CustomVoice at 96.029 s and Base at 497.225 s. StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The Deformer small run stopped at its 720 s timeout with a sampled peak working set of 1.51 GiB. The low-memory retries completed both the native ONNX and safetensors variants of Piper, multiple Whisper checkpoints, DA3 Small, PocketTTS and two Kokoro copies.
 
@@ -168,6 +205,14 @@ The DINOv3 image route at `71a514169` reran the earlier failing CLI case with th
 A separate path audit found 32 primary GGUF checkpoint sets and 41 primary image sets after grouping shards. Five GGUF sets and one image set had local execution evidence. Two image GGUFs appear in both lists. These counts cover the scanned roots and available local run logs. They omit sidecars, fixtures, vocabularies and separate GPU-agent runs. Installation completeness and distinct product counts cannot be inferred from filenames.
 
 At `5e619d27d` the CPU preview also checked all 71 paths in the grouped primary sets. The 41 images returned one infeasible and 40 unknown results. Of 18 text checkpoints two returned resident, nine infeasible and seven unknown. All eight videos returned unknown. Four speech models resolved without a forecast. In this build 48 image and video requests had no device-memory reading or CPU-specific projection. The seven text layouts without CPU profiles were Clef2, Moss-VL, two Nanbeige files, Qwen4 and two SenseNova Loop files. These checks did not generate outputs.
+
+The subsequent CPU-only replay returned host byte estimates for all 41 images and eight videos. A partial load estimate does not certify generation. SDXL needed 16.67 GiB and had 14.62 GiB available when measured. The other 48 image and video forecasts remained unknown. The seven text layouts above remained unprofiled.
+
+### SD 1.5 CPU load
+
+For the local `v1-5-pruned-emaonly-fp16.safetensors`, the engine forecast 492,241,920 bytes for the 196 CLIP-L conversions and a retained 2,132,696,762-byte mapping. The default forecast distinguishes anonymous copies from mapped pages. With a 1 MiB RAM cap both the 512 by 512 preview and the one-step generation request refused the 469.44 MiB of copies before construction. The CPU convolution cache and generation peak remain unverified. The model-free test checks mandatory storage against the encoder's actual tensor ownership. The [earlier CUDA run](CUDA.md) used a separate workload.
+
+A separate uncapped CPU run generated a 128 by 128 PNG in 68.143 s using one step, CFG 1 and seed 42. The worker peaked at 5,294,374,912 bytes of working set and 3,196,813,312 sampled private bytes. The one-step image was noisy. This run checks construction and execution only. The working set exceeded the CLIP copies plus file mapping by 2,669,436,230 bytes. That difference includes the process, kernel copies and workspace. It does not isolate activation memory.
 
 ## DINOv3 CPU admission
 

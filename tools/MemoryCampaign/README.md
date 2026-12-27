@@ -33,6 +33,19 @@ dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- preview artif
 
 This passes the explicit path to the engine resolver and requests CPU assessment for text, image, video, mesh, vision and embedding. For recipes with a host profile, `HostBytes` records the owned bytes. Mapped pages are accounted for separately by the engine. Text uses assumed context. Other modalities record resolution only. A missing capacity reading can return Unknown. Compare the recorded reasons against the current machine before starting inference.
 
+## Batch speech reuse
+
+For an installed Whisper variant and an existing short speech clip, run
+
+```powershell
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- warm-asr whisper:tiny E:/Models/HartsyInference clip.wav cpu
+```
+
+The command disables model downloads. Each of two cycles keeps a cold runner, transcribes again with
+`retention=unload` and checks that the next preview is cold. It verifies identical nonempty transcripts without
+writing them. The CSV records working set and private bytes after each request. The process peak is cumulative.
+A partial memory estimate can be unknown. Run this check with separate host and device safeguards on shared machines.
+
 ## Replay
 
 Build the CLI first. Supply a JSON array of trusted workloads like this one. Include every weight, sidecar and input affecting the command in Files. Use the working directory in which the paths resolve.
