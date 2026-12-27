@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Qwen4;
@@ -17,6 +18,25 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
         long physical = checked(demand.DenseBytes + demand.ExpertBytes + demand.KvBytes
             + LlmPlacement.DeviceHeadroom(device.TotalBytes, allWeights: true));
         return demand with { ResidentAdmission = (physical, device.FreeBytes), SupportsEmptyExpertCache = true };
+    }
+
+    /// <summary>Qwen4 budgets the projections as loaded. A CUDA cast cache consults physical free memory and cannot
+    /// enforce a smaller model budget. Expert offload also disables retention on its own backend.</summary>
+    internal static TextPlacement WithCastPolicy(TextPlacement plan, MemoryPolicy policy, bool? requested)
+    {
+        if (!plan.Feasible) return plan;
+        bool offload = plan.Mode == TextPlacementMode.Offload || plan.CpuExperts;
+        if (requested == true && (policy.ConstrainsVram || offload))
+        {
+            string reason = offload ? "expert offload" : "a VRAM limit or reserve";
+            return plan with
+            {
+                Feasible = false,
+                Reason = $"Qwen4 cannot retain CUDA weight casts with {reason}. Set CacheWeightCasts to false or Auto.",
+            };
+        }
+        bool allOffloaded = plan.Mode == TextPlacementMode.Offload || plan.Qwen4Stages?.Offloaded.All(static x => x) == true;
+        return plan with { CacheWeightCasts = policy.ConstrainsVram || allOffloaded ? false : requested };
     }
 
     /// <summary>Promoting a separate token table is optional. Charge the complete allocation before
@@ -96,6 +116,23 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
                 ? fallback with { Reason = $"{fallback.Reason} Split unavailable. {error.Message}" }
                 : new TextPlacement(TextPlacementMode.Split, false, names, 0, 0, devices.Sum(static d => d.FreeBytes), error.Message);
         }
+    }
+
+    /// <summary>After opening the backends, the same stage must still fit the original cuts and the two phase
+    /// limits. Recheck accepts raw free bytes and excludes the caller's existing reservation.</summary>
+    internal static long RecheckBudget(TextDeviceBudget stage, TextPlacementDevice live, MemoryPolicy policy,
+        long scratch, MemoryReservation reservation)
+    {
+        if (live.FreeBytes < 0 || live.TotalBytes <= 0)
+            throw new NotSupportedException($"Cannot verify Qwen4 memory on {stage.Device} after opening the backend.");
+        long free = reservation.RecheckRoom(stage.Device, live.FreeBytes);
+        long budget = Budget(live with { FreeBytes = free }, policy, scratch);
+        long room = Math.Max(0, budget - TextService.Qwen4PlanSlackBytes);
+        long resident = stage.RequiredBytes - stage.ReserveBytes - scratch;
+        if (resident > room)
+            throw new OutOfVramException($"Qwen4 stage {stage.Device} needs {MemoryReservation.Size(resident)} for weights and state. "
+                + $"{MemoryReservation.Size(room)} is usable after opening the backend. Free {MemoryReservation.Size(resident - room)}.");
+        return budget;
     }
 
     /// <summary>Resident upload headroom and prefill workspace overlap. Enforce each constraint on

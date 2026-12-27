@@ -1592,7 +1592,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
     /// keeps room for its full-attention layers' caches, which every new sequence preallocates for <paramref name="contextTokens"/>.</summary>
     private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens, MemoryPolicy policy,
-        TextPlacement? selected = null)
+        TextRequest request, TextPlacement? selected = null, MemoryReservation? reservation = null)
     {
         DisposeStageBackends(slot);
         using GgufLoader header = new();
@@ -1610,28 +1610,32 @@ public sealed partial class TextService : ITextService, IDisposable
         try
         {
             foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
-            budgets = BudgetsFor(backends);
-            for (int i = 0; i < budgets.Length; i++)
-            {
-                budgets[i] = Math.Min(budgets[i], policy.VramLimitBytes ?? long.MaxValue);
-                budgets[i] -= Math.Max(0, (policy.VramReserveBytes ?? 0) - Qwen4PlanSlackBytes);
-                if (budgets[i] <= 0) throw new OutOfVramException($"No usable VRAM on {shardDevices[i]} after the requested reserve.");
-            }
             if (selected?.Qwen4Stages is { } stagesSelected)
             {
+                ArgumentNullException.ThrowIfNull(reservation);
                 (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = stagesSelected;
+                budgets = new long[backends.Count];
                 for (int i = 0; i < budgets.Length; i++)
                 {
-                    TextDeviceBudget cost = selected.DeviceBudgets![i];
-                    long current = backends[i].FreeMemoryBytes();
-                    if (cost.RequiredBytes > current)
-                        throw new OutOfVramException($"Qwen4 stage {cost.Device} needs {cost.RequiredBytes - current:N0} more bytes after opening the backend.");
+                    DeviceMemoryUsage usage = backends[i].GetDeviceMemoryUsage();
+                    long free = MemoryDeviceInventory.ConstrainFree(backends[i], usage.FreeBytes);
+                    TextPlacementDevice live = new(shardDevices[i], free) { TotalBytes = usage.TotalBytes };
+                    budgets[i] = Qwen4StagePlacement.RecheckBudget(selected.DeviceBudgets![i], live, policy,
+                        selected.Qwen4PrefillBytes, reservation);
                 }
+                reservation.Recheck("host", HostMemoryInfo.LoadRoomBytes());
+                if (OperatingSystem.IsWindows()) reservation.Recheck("commit", HostMemoryInfo.AvailableCommitBytes());
             }
             else
             {
+                if (policy.ConstrainsVram)
+                    throw new NotSupportedException("A Qwen4 split needs a stage forecast to enforce a VRAM limit or reserve.");
+                budgets = BudgetsFor(backends);
                 (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = PlanQwen4SplitFor(header, layers, shardDevices, budgets, contextTokens);
+                if (request.CacheWeightCasts == true && offloaded.Any(static b => b))
+                    throw new NotSupportedException("Qwen4 expert offload requires CacheWeightCasts set to false or Auto.");
             }
+            ApplyCacheWeightCastsOverride(slot, request, backends, request.CacheWeightCasts.HasValue, Qwen4PlanSlackBytes);
             if (offloaded.Any(static b => b))
             {
                 if (!policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage)
@@ -1699,7 +1703,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     slot.ExpertOffloads.Add(stageOffloads[s]!);
                 }
                 LimitQwen4Copies(slot, selected?.ExpertHostBudgetBytes ?? 0, selected?.Qwen4Stages);
-                slot.CacheWeightCastsApplied = false;
+                slot.CacheWeightCastsApplied = backends.Any(static b => b.CacheWeightCasts) ? null : false;
             }
 
             slot.PreloadRedundantWeightSplitsApplied = null;
@@ -1721,6 +1725,7 @@ public sealed partial class TextService : ITextService, IDisposable
             $"Split across {string.Join(" and ", shardDevices)}: {string.Join("; ", stageLines)}.")
         {
             CpuExperts = expertsOffloaded, StorageBacked = expertsOffloaded, Stages = plan, ContextTokens = contextTokens,
+            CacheWeightCasts = request.CacheWeightCasts,
         };
         string ranges = string.Join(", ", plan.Select(s => $"{s.Device} [{s.StartLayer},{s.EndLayer})"));
         Logs.Info($"[TextService] Loaded GGUF Qwen4 '{Path.GetFileName(path)}' split across {ranges}"
@@ -2107,7 +2112,16 @@ public sealed partial class TextService : ITextService, IDisposable
                     _engine.Placement.TensorParallelDegree, request, warm ? slot : null);
             if (warm && slot.Backend is { } active && slot.ExtraStageBackends is null)
                 MemoryDevices.ValidateBackend(active, policy);
-            if (warm && slot.PlannedPlacement is { } loaded) ValidateReuse(loaded, policy, request);
+            if (warm && slot.PlannedPlacement is { } loaded)
+            {
+                ValidateReuse(loaded, policy, request);
+                if (slot.SsmModel?.Model is Qwen4SsmModel)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    TextPlacement checkedPlan = ReuseQwen4Casts(slot, loaded, request, preview: false);
+                    if (!checkedPlan.Feasible) throw new HartsyInferenceException(checkedPlan.Reason);
+                }
+            }
         }
         string? retryReason = null;
         for (int attempt = 0; ; attempt++)
@@ -2239,7 +2253,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Retry a failed Qwen4 resident upload through the ordinary planner, admission and loader with all original limits.</summary>
     internal static TextRequest? Qwen4OffloadRetry(TextRequest request, MemoryPolicy policy, Exception error)
     {
-        if (policy.AllowFallback == false || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage
+        if (request.CacheWeightCasts == true || policy.AllowFallback == false || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage
             || policy.Mode is not null || policy.SplitMode is not null || policy.SplitRatios is not null
             || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
             || !RecoverableUpload(error)) return null;
@@ -2398,7 +2412,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (shardDevices.Length >= 2 && qwen4 && !genericSplit)
         {
-            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request), policy);
+            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request), policy, request);
             return;
         }
         if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly && !genericSplit)
@@ -2416,7 +2430,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 throw new HartsyInferenceException($"Cannot load '{Path.GetFileName(path)}': {placement.Reason}");
             if (placement.CacheWeightCasts is bool retain)
             {
-                if (!retain && request.CacheWeightCasts is null && placement.Mode != TextPlacementMode.Offload)
+                if (!qwen4 && !retain && request.CacheWeightCasts is null && placement.Mode != TextPlacementMode.Offload)
                     Logs.Warning($"[TextService] {placement.Reason}");
                 request = request with { CacheWeightCasts = retain };
             }
@@ -2426,7 +2440,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 if (qwen4)
                 {
                     if (placement.CpuExperts) Logs.Warning($"[TextService] Qwen4 may read cold experts from storage. {placement.Reason}");
-                    LoadQwen4Split(slot, path, [.. placement.Devices], placement.ContextTokens ?? PlannedContextTokens(request), policy, placement);
+                    LoadQwen4Split(slot, path, [.. placement.Devices], placement.ContextTokens ?? PlannedContextTokens(request),
+                        policy, request, placement, splitReservation);
                 }
                 else
                 {
@@ -3277,15 +3292,16 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Applies <see cref="TextRequest.CacheWeightCasts"/> to every backend just created for a slot (a
     /// no-op when the request leaves it null — the backend's own default stands), and records the resulting
     /// effective value on <paramref name="slot"/> for <see cref="LoadInto"/>'s later-request mismatch check.</summary>
-    private static void ApplyCacheWeightCastsOverride(TextDeviceSlot slot, TextRequest request, IEnumerable<IBackend> backends, bool planned = false)
+    private static void ApplyCacheWeightCastsOverride(TextDeviceSlot slot, TextRequest request, IEnumerable<IBackend> backends,
+        bool planned = false, long? stageReserve = null)
     {
         List<IBackend> list = [.. backends];
         foreach (IBackend backend in list)
         {
             if (request.CacheWeightCasts is { } value) backend.CacheWeightCasts = value;
-            // Leave half the normal CUDA reserve for other kernels, contexts and allocator overhead.
+            // Leave half this stage's reserve for other kernels, contexts and allocator overhead.
             if (backend is CudaBackend cuda)
-                cuda.GroupedExpertScratchLimitBytes = planned ? TextPlacementPlanner.ReserveBytes / 2 : long.MaxValue;
+                cuda.GroupedExpertScratchLimitBytes = planned ? (stageReserve ?? TextPlacementPlanner.ReserveBytes) / 2 : long.MaxValue;
         }
         slot.CacheWeightCastsApplied = list.Count > 0 ? list[0].CacheWeightCasts : null;
     }

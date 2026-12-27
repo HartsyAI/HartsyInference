@@ -26,7 +26,8 @@ public sealed partial class TextService
     private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request)
     {
         TextPlacement plan = loaded.Placement;
-        if (plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && request.Memory?.ConstrainsVram != true)
+        if (plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && request.Memory?.ConstrainsVram != true
+            && !(request.CacheWeightCasts.HasValue && plan.Qwen4PrefillBytes > 0))
             return plan with { Reason = $"Already loaded. {plan.Reason}" };
         if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
             return Unavailable();
@@ -37,7 +38,11 @@ public sealed partial class TextService
             {
                 List<MemoryClaim> claims = [];
                 if (slot.SsmModel is { Model: Qwen4SsmModel model } ssm)
+                {
+                    plan = ReuseQwen4Casts(slot, plan, request, preview: true);
+                    if (!plan.Feasible) return plan;
                     plan = Qwen4RunContext(slot, ssm, model, plan, request, preview: true, claims);
+                }
                 if (!plan.Feasible) return plan;
                 if (HasQwen4Copies(plan))
                     return Qwen4CopyPlan(slot, plan, request.Memory, claims.Count > 0 ? plan.CommitBytes : 0, out _, out _);

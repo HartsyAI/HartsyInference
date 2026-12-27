@@ -95,6 +95,60 @@ public sealed partial class TextService
         return CheckQwen4Context(loaded, prompt.Count, request.MaxTokens, window, reserved);
     }
 
+    /// <summary>Unrestricted automatic CUDA slots can have retained weight casts. Under a tighter policy,
+    /// count the actual copies on each stage and stop further growth. The copies already reduce live free memory
+    /// and commit, so they affect the total model cap but never the incremental run reservation.</summary>
+    internal static TextPlacement PriceQwen4Casts(TextPlacement loaded, MemoryPolicy policy, bool? requested, Func<int, long> held)
+    {
+        if (loaded.Mode == TextPlacementMode.Cpu) return loaded;
+        TextPlacement target = Qwen4StagePlacement.WithCastPolicy(loaded, policy, requested);
+        if (!target.Feasible) return target;
+        if (target.CacheWeightCasts != false || loaded.CacheWeightCasts == false) return loaded;
+        if (loaded.CacheWeightCasts == true)
+            return loaded with { Feasible = false, Reason = "Qwen4 was loaded with forced CUDA cast retention. Unload it before changing the policy." };
+        if (loaded.DeviceBudgets is not { } stages || stages.Count != loaded.Devices.Count)
+            return loaded with { Feasible = false, Reason = "Qwen4 has no stage budgets. Unload it before changing the cast policy." };
+        long extra = loaded.Qwen4Stages is null ? AdditionalReserve(policy) : 0;
+        List<TextDeviceBudget> charged = [];
+        for (int i = 0; i < stages.Count; i++)
+        {
+            TextDeviceBudget stage = stages[i];
+            long bytes = held(i);
+            if (bytes < 0)
+                return loaded with
+                {
+                    Feasible = false, TelemetryMissing = true,
+                    Reason = $"Unknown Qwen4 CUDA cast storage on {stage.Device}. Unload the idle model and retry.",
+                };
+            long need = checked(stage.RequiredBytes + bytes);
+            charged.Add(stage with { RequiredBytes = need, WeightCastBytes = bytes });
+            if (policy.VramLimitBytes is long limit && need > limit - extra)
+                return loaded with
+                {
+                    Feasible = false,
+                    Reason = $"Qwen4 on {stage.Device} exceeds the VRAM limit by {MemoryReservation.Size(checked(need + extra - limit))} "
+                        + $"including {MemoryReservation.Size(bytes)} of retained CUDA casts. Unload the idle model and retry.",
+                };
+        }
+        return target with { DeviceBudgets = charged, RequiredBytes = charged.Sum(static stage => stage.RequiredBytes) };
+    }
+
+    /// <summary>The slot lock prevents another forward from adding a cast between measurement and application.</summary>
+    private static TextPlacement ReuseQwen4Casts(TextDeviceSlot slot, TextPlacement loaded, TextRequest request, bool preview)
+    {
+        IBackend Stage(int i) => slot.Placement?.Stages[i].Backend ?? slot.Backend!;
+        TextPlacement result = PriceQwen4Casts(loaded, request.Memory ?? new MemoryPolicy(), request.CacheWeightCasts,
+            i => Stage(i).GetDeviceMemoryUsage().WeightCastBytes);
+        if (!preview && result.Feasible && result.CacheWeightCasts == false && loaded.CacheWeightCasts != false)
+        {
+            ApplyCacheWeightCastsOverride(slot, request with { CacheWeightCasts = false },
+                Enumerable.Range(0, loaded.Devices.Count).Select(Stage), planned: true,
+                stageReserve: loaded.Qwen4Stages is null ? null : Qwen4PlanSlackBytes);
+            slot.PlannedPlacement = result;
+        }
+        return result;
+    }
+
     /// <summary>The backend reading already excludes materialized cache rows and hot experts.</summary>
     internal readonly record struct Qwen4StageUsage(long Context, long Held, long ExpertGrowth, long? Available, long PendingParameters = 0);
 

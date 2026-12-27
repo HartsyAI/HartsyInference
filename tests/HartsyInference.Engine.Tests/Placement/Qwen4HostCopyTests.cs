@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
@@ -68,6 +69,42 @@ public sealed class Qwen4HostCopyTests
         Assert.Equal(7 * GiB, Usable(new() { VramReserve = "3GiB" }));
         Assert.Equal(6 * GiB, Usable(new() { VramLimit = "9GiB", VramReserve = "1GiB" }));
         Assert.Equal(0, Qwen4StagePlacement.Budget(device, new() { VramLimit = "2GiB" }, 2 * GiB));
+    }
+
+    [Fact]
+    public void OpenedSplitHonorsTheSameUploadAndPrefillPeaksWithoutCountingItsOwnReservation()
+    {
+        const string key = "cuda:62551";
+        TextPlacementDevice live = new(key, 10 * GiB) { TotalBytes = 12 * GiB };
+        MemoryPolicy policy = new() { VramReserve = "7 GiB" };
+        TextDeviceBudget stage = new(key, 10 * GiB, 10 * GiB, 7 * GiB);
+        long forecast = Qwen4StagePlacement.Budget(live, policy, GiB);
+        Assert.Equal(2 * GiB + TextService.Qwen4PlanSlackBytes, forecast);
+        using MemoryReservation lease = MemoryReservation.Acquire([new MemoryClaim(key, stage.RequiredBytes, live.FreeBytes)]);
+        long Recheck(TextPlacementDevice device) => Qwen4StagePlacement.RecheckBudget(stage, device, policy, GiB, lease);
+        Assert.Equal(forecast, Recheck(live));
+        Assert.Throws<OutOfVramException>(() => Recheck(live with { FreeBytes = live.FreeBytes - 1 }));
+        Assert.Throws<NotSupportedException>(() => Recheck(live with { TotalBytes = 0 }));
+        using MemoryReservation competing = MemoryReservation.Acquire([new MemoryClaim(key, MiB, live.FreeBytes + MiB)]);
+        Assert.Throws<OutOfVramException>(() => Recheck(live));
+        Assert.Equal(forecast, Recheck(live with { FreeBytes = live.FreeBytes + MiB }));
+    }
+
+    [Fact]
+    public void OpenedSplitCanLoseItsUploadMarginWhileThePrefillEstimateStillFits()
+    {
+        const string key = "cuda:62552";
+        TextPlacementDevice live = new(key, 10 * GiB) { TotalBytes = 12 * GiB };
+        long scratch = GiB, reserve = TextService.Qwen4PlanSlackBytes;
+        TextDeviceBudget stage = new(key, 6 * GiB + scratch + reserve, live.FreeBytes, reserve);
+        using MemoryReservation lease = MemoryReservation.Acquire([new MemoryClaim(key, stage.RequiredBytes, live.FreeBytes)]);
+        Assert.Equal(Qwen4StagePlacement.Budget(live, new(), scratch),
+            Qwen4StagePlacement.RecheckBudget(stage, live, new(), scratch, lease));
+        TextPlacementDevice reduced = live with { FreeBytes = live.FreeBytes - MiB };
+        Assert.True(reduced.FreeBytes > stage.RequiredBytes);
+        Assert.Throws<OutOfVramException>(() => Qwen4StagePlacement.RecheckBudget(stage, reduced, new(), scratch, lease));
+        using MemoryReservation competing = MemoryReservation.Acquire([new MemoryClaim(key, MiB, live.FreeBytes)]);
+        Assert.Throws<OutOfVramException>(() => Qwen4StagePlacement.RecheckBudget(stage, live, new(), scratch, lease));
     }
 
     [Fact]

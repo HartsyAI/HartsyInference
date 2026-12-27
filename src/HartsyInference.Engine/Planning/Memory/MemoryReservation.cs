@@ -68,14 +68,21 @@ internal sealed class MemoryReservation : IDisposable
     /// <summary>Checks a fresh reading before allocation, after any wait for the device or eviction. Does not count this lease twice.</summary>
     internal void Recheck(string resource, long? availableBytes)
     {
-        if (availableBytes is not long available) return;
+        if (availableBytes is long available) RecheckRoom(resource, available);
+    }
+
+    /// <summary>Recheck the pending claim and return room net of competing leases, from the same reading and lock.</summary>
+    internal long RecheckRoom(string resource, long available)
+    {
         ArgumentOutOfRangeException.ThrowIfNegative(available);
         lock (Sync)
         {
-            if (!_claims.TryGetValue(resource, out MemoryClaim claim)) return;
+            if (!_claims.TryGetValue(resource, out MemoryClaim claim))
+                return Math.Max(0, available - Pending.GetValueOrDefault(resource));
             long pending = Pending[resource] - claim.RequiredBytes;
             if (claim.RequiredBytes > available - pending)
                 throw Refusal(claim with { AvailableBytes = available }, Math.Max(0, available - pending), pending);
+            return available - pending;
         }
     }
 

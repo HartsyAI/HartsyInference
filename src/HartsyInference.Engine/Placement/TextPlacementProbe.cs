@@ -284,6 +284,7 @@ public static class TextPlacementProbe
             if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
             if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
             {
+                result = Qwen4StagePlacement.WithCastPolicy(result, policy, request?.CacheWeightCasts);
                 result = result with { Qwen4PrefillBytes = demand.PrefillBytes };
                 if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table)
                     && CudaBackend.SupportsEmbedRowLayout(table.DType, probe.Metadata.GetInteger($"{arch}.embedding_length")))
