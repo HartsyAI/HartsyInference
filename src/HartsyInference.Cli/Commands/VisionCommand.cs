@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Vision;
 using HartsyInference.ModelAssets.Checkpoints;
 using Spectre.Console;
@@ -12,8 +13,24 @@ namespace HartsyInference.Cli.Commands;
 public sealed class VisionCommand : Command<VisionCommand.Settings>
 {
     /// <summary>Options for <c>hartsy vision</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : DeviceMemoryCliSettings
     {
+        /// <summary>Allow the model to run on the CPU.</summary>
+        [CommandOption("--cpu-compute")]
+        [Description("Allow CPU model execution (auto, on or off).")]
+        public string? CpuCompute { get; init; }
+
+        /// <summary>Allow automatic selection to fall back to CPU.</summary>
+        [CommandOption("--cpu-fallback")]
+        [Description("Allow automatic fallback to CPU (auto, on or off).")]
+        public string? CpuFallback { get; init; }
+
+        internal MemoryPolicy? Policy()
+        {
+            MemoryPolicy memory = DevicePolicy() with { CpuCompute = CpuCompute, CpuFallback = CpuFallback };
+            return memory == new MemoryPolicy() ? null : memory;
+        }
+
         /// <summary>Path to the input image, or a folder of images for frame and multi-view modes.</summary>
         [CommandArgument(0, "<image>")]
         [Description("Path to the input image, or a folder of .png/.bmp images (sorted by name): the frames for track/interpolate (and metric-depth with --fps), or the views for multi-view depth/metric-depth/geometry.")]
@@ -177,7 +194,8 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         string label = CommandRunner.ResolveLabel(spec, model);
 
         return CommandRunner.Run(Modality.Vision, spec, settings.Image, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: false);
+            settings.Output, label, showResponseRule: false,
+            engineOptions: settings.Policy() is MemoryPolicy memory ? new EngineOptions { Memory = memory } : null);
     }
 
     /// <summary>True when <paramref name="path"/> is an existing file whose tensors are a Depth Pro 2 depth network.</summary>

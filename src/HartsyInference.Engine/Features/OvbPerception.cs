@@ -309,10 +309,13 @@ public static class OvbPerception
         Img2Img = new Img2Img { InitImage = image, Mode = Img2ImgMode.Reference },
     };
 
-    private static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec)
+    /// <summary>Route each generation through image admission, including a vision caller's limits.</summary>
+    internal static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec,
+        VisionRequest? controls = null)
     {
         ModelSpec image = ImageSpecFor(spec);
-        return (request, cancel) => engine.Images.GenerateAsync(image, request, null, cancel);
+        return (request, cancel) => engine.Images.GenerateAsync(image, controls is null
+            ? request : request with { Memory = controls.Memory, Vram = controls.Vram }, null, cancel);
     }
 
     private static void RequireHandled(ModelSpec spec)

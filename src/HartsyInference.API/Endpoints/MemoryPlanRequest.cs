@@ -41,7 +41,7 @@ public sealed class MemoryPlanRequest
     /// <summary>Convert the HTTP envelope to the engine's estimate input without guessing missing geometry.</summary>
     internal MemoryEstimateRequest ToEstimate()
     {
-        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh))
+        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding))
             throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
         if (Modality != Modality.Text && Request is not null)
             throw new ArgumentException("Only a text preview accepts request.");
@@ -49,8 +49,8 @@ public sealed class MemoryPlanRequest
             throw new ArgumentException("Specify memory once, either in request or at the top level.");
         if (Request?.Vram is not null && Vram is not null)
             throw new ArgumentException("Specify vram once, either in request or at the top level.");
-        if (Modality is Modality.Image or Modality.Video && (Width is null || Height is null))
-            throw new ArgumentException("Image and video previews require width and height.");
+        if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
+            throw new ArgumentException("Image, video and vision previews require width and height.");
         if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
             throw new ArgumentException("Preview dimensions and batch must be positive.");
         TextRequest? text = Request is null ? null : Request with { Memory = Request.Memory ?? Memory, Vram = Request.Vram ?? Vram };

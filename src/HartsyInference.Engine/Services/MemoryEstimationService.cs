@@ -7,6 +7,7 @@ using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
@@ -41,11 +42,22 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
 
     internal MemoryEstimationService(InferenceEngine engine) => _engine = engine;
 
+    // Only the image-backed perception routes can use an image recipe's memory profile.
+    private static ModelSpec ResolveVision(ModelSpec spec)
+    {
+        if (spec.Modality != Modality.Vision) return spec;
+        if (OvbPerception.Handles(spec)) return OvbPerception.ImageSpecFor(spec);
+        return Rmbg3Matte.Handles(spec) ? spec with { Modality = Modality.Image } : spec;
+    }
+
     /// <inheritdoc/>
     public Task<MemoryEstimate> EstimateAsync(ModelSpec spec, MemoryEstimateRequest request,
         CancellationToken cancel = default)
     {
         cancel.ThrowIfCancellationRequested();
+        spec = ResolveVision(spec);
+        if (spec.Modality is Modality.Vision or Modality.Embedding)
+            throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(spec.Modality));
         if (spec.Modality == Modality.Mesh)
         {
             string id = MeshService.IdOf(spec);
@@ -63,6 +75,16 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     public Task<MemoryFit> AssessAsync(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel = default)
     {
         cancel.ThrowIfCancellationRequested();
+        spec = ResolveVision(spec);
+        if (spec.Modality is Modality.Vision or Modality.Embedding)
+        {
+            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true);
+            return Task.FromResult(new MemoryFit
+            {
+                Verdict = MemoryFitVerdict.Unknown, Reason = PrimaryModelAdmission.MissingProfile(spec.Modality),
+                EffectiveTier = VramPolicyRegistry.Resolve(_engine.Backend, request.Vram).Tier,
+            });
+        }
         IBackend backend = _engine.Backend;
         VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
         if (spec.Modality == Modality.Mesh)

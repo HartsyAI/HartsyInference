@@ -32,7 +32,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--modality")]
-        [Description("Text (default), image, video or mesh.")]
+        [Description("Text (default), image, video, mesh, vision or embedding.")]
         public Modality Modality { get; init; } = Modality.Text;
 
         [CommandOption("--device")]
@@ -87,10 +87,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
         internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
         {
-            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh))
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
-            if (Modality is Modality.Image or Modality.Video && (Width is null || Height is null))
-                throw new ArgumentException("Image and video previews require --width and --height.");
+            if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
+                throw new ArgumentException("Image, video and vision previews require --width and --height.");
             if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
                 throw new ArgumentException("Preview dimensions and batch must be positive.");
             MemoryPolicy? policy = Policy();
@@ -179,6 +179,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         if (plan.ExpertBudgetBytes > 0 || plan.ExpertHostBudgetBytes > 0)
         {
             Console.WriteLine($"Expert cache: {Size(plan.ExpertBudgetBytes)} VRAM and {Size(plan.ExpertHostBudgetBytes)} RAM");
+            if (plan.ExpertUploadBytes > 0)
+                Console.WriteLine($"Temporary expert uploads add {Size(plan.ExpertUploadBytes)} at peak");
             Console.WriteLine($"CPU experts: {plan.CpuExperts}, storage-backed: {plan.StorageBacked}");
         }
         foreach (LlmStagePlan stage in plan.Stages ?? [])

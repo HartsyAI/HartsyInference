@@ -1,4 +1,5 @@
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Requests;
 
@@ -17,6 +18,9 @@ public enum VisionSequenceKind
 /// accept this record. <see cref="Services.VisionRequestValidator"/> enforces the per-mode rules.</summary>
 public sealed record VisionBatchRequest
 {
+    /// <summary>Device and resource restrictions subject to the server's memory policy.</summary>
+    public MemoryPolicy? Memory { get; init; }
+
     /// <summary>The ordered images. All must share one size.</summary>
     public required IReadOnlyList<ImageData> Images { get; init; }
 

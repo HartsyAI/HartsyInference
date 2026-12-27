@@ -55,7 +55,11 @@ public static class Rmbg3Matte
     }
 
     /// <summary>Generates the matte for <paramref name="image"/> and returns it as straight 8-bit alpha, <c>width × height</c>.</summary>
-    public static async Task<byte[]> AlphaAsync(InferenceEngine engine, ModelSpec spec, ImageData image, CancellationToken cancel, int seed = Seed)
+    public static Task<byte[]> AlphaAsync(InferenceEngine engine, ModelSpec spec, ImageData image, CancellationToken cancel, int seed = Seed)
+        => AlphaAsync(engine, spec, image, cancel, seed, null);
+
+    internal static async Task<byte[]> AlphaAsync(InferenceEngine engine, ModelSpec spec, ImageData image, CancellationToken cancel,
+        int seed, VisionRequest? controls)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(image);
@@ -65,6 +69,8 @@ public static class Rmbg3Matte
         ImageRequest request = new()
         {
             Prompt = Instruction,
+            Memory = controls?.Memory,
+            Vram = controls?.Vram,
             Width = width,
             Height = height,
             Seed = seed,

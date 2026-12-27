@@ -7,10 +7,12 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.Engine.Vision;
+using HartsyInference.Engine.Vision.OpenVisionBanana;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.PyTorch;
@@ -88,6 +90,7 @@ public sealed class VisionService : IVisionService, IDisposable
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
         VisionRequestValidator.Validate(request);
+        cancel.ThrowIfCancellationRequested();
         if (OvbPerception.Handles(spec))
             return OpenVisionBanana(spec, request, cancel);
         if (Rmbg3Matte.Handles(spec))
@@ -96,6 +99,7 @@ public sealed class VisionService : IVisionService, IDisposable
                 throw new NotSupportedException($"RMBG 3.0 ('{spec.Requested}') only does background removal and matting, not {request.Mode}.");
             return Rmbg3(spec, request, cancel);
         }
+        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory);
         return Task.Run(
             () =>
             {
@@ -129,6 +133,8 @@ public sealed class VisionService : IVisionService, IDisposable
     {
         ArgumentNullException.ThrowIfNull(spec);
         CheckBatch(request, VisionSequenceKind.Views);
+        cancel.ThrowIfCancellationRequested();
+        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory);
         if (IsDepthAnything3SingleView(spec))
         {
             throw new NotSupportedException($"Depth Anything 3 mono/metric large ('{spec.Requested}') runs one image at a time and has no camera or cross-view attention; send the images as separate requests, "
@@ -162,6 +168,9 @@ public sealed class VisionService : IVisionService, IDisposable
     {
         ArgumentNullException.ThrowIfNull(spec);
         CheckBatch(request, VisionSequenceKind.Frames);
+        cancel.ThrowIfCancellationRequested();
+        if (request.Memory is not null) request = request with { Memory = request.Memory.Snapshot() };
+        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, deferBackend: true);
         if (request.Mode != VisionMode.MetricDepth || !IsDepthPro2(spec))
             throw NoModelFor(request.Mode, spec);
         DepthPro2VideoMode mode = request.FrameBuffering == VisionFrameBuffering.Unbuffered
@@ -524,6 +533,8 @@ public sealed class VisionService : IVisionService, IDisposable
     private async Task MetricDepthFramesAsync(ModelSpec spec, string path, VisionBatchRequest request, int window, int overlap,
         DepthPro2VideoMode mode, ChannelWriter<VisionFrameResult> writer, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
+        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory);
         DepthPro2Model model = GetOrLoad(_depthPro2Cache, path, () => LoadDepthPro2(spec, path));
         int width = request.Images[0].Width, height = request.Images[0].Height;
         byte[][] frames = [.. request.Images.Select(frame => frame.Rgb)];
@@ -734,13 +745,15 @@ public sealed class VisionService : IVisionService, IDisposable
     /// by name: the model answers only these tasks.</summary>
     private async Task<VisionResult> OpenVisionBanana(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
+        Func<ImageRequest, CancellationToken, Task<ImageResult>> generate = OvbPerception.Generator(_engine, spec, request);
         switch (request.Mode)
         {
             case VisionMode.Segment:
                 string[] classes = (request.Prompt ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
                 if (classes.Length == 0)
                     throw new ArgumentException("Open Vision Banana segments the classes its prompt names: pass them comma-separated, e.g. -p \"car,person,road\".", nameof(request));
-                return OvbPerception.ToVisionResult(await OvbPerception.SegmentAsync(_engine, spec, request.Image, classes, legends: 1, cancel).ConfigureAwait(false));
+                return OvbPerception.ToVisionResult(await OvbPerception.SegmentAsync(generate, request.Image, classes, 1,
+                    OvbPerception.Seed, OvbSemsegStyle.Quickstart, cancel).ConfigureAwait(false));
             case VisionMode.Instance:
                 string phrase = (request.Prompt ?? "").Trim();
                 if (phrase.Length == 0 || phrase.Contains(','))
@@ -748,13 +761,13 @@ public sealed class VisionService : IVisionService, IDisposable
                     throw new ArgumentException(
                         "Open Vision Banana segments the instances of one noun phrase: pass it as the prompt, e.g. -p \"car\".", nameof(request));
                 }
-                OvbInstanceSegmentation instances = await OvbPerception.InstancesAsync(_engine, spec, request.Image, phrase, cancel)
+                OvbInstanceSegmentation instances = await OvbPerception.InstancesAsync(generate, request.Image, phrase, OvbPerception.Seed, cancel)
                     .ConfigureAwait(false);
                 return OvbPerception.ToVisionResult(instances);
             case VisionMode.Depth:
-                return OvbPerception.ToVisionResult(await OvbPerception.DepthAsync(_engine, spec, request.Image, cancel).ConfigureAwait(false));
+                return OvbPerception.ToVisionResult(await OvbPerception.DepthAsync(generate, request.Image, OvbPerception.Seed, cancel).ConfigureAwait(false));
             case VisionMode.Normal:
-                return OvbPerception.ToVisionResult(await OvbPerception.NormalsAsync(_engine, spec, request.Image, cancel).ConfigureAwait(false));
+                return OvbPerception.ToVisionResult(await OvbPerception.NormalsAsync(generate, request.Image, OvbPerception.Seed, cancel).ConfigureAwait(false));
             default:
                 throw new NotSupportedException(
                     $"Open Vision Banana ('{spec.Requested}') answers segment, instance, depth and normal tasks, not {request.Mode}.");
@@ -767,7 +780,7 @@ public sealed class VisionService : IVisionService, IDisposable
     private async Task<VisionResult> Rmbg3(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         ImageData image = request.Image;
-        byte[] alpha = await Rmbg3Matte.AlphaAsync(_engine, spec, image, cancel, request.Seed ?? Rmbg3Matte.Seed).ConfigureAwait(false);
+        byte[] alpha = await Rmbg3Matte.AlphaAsync(_engine, spec, image, cancel, request.Seed ?? Rmbg3Matte.Seed, request).ConfigureAwait(false);
         float[] coverage = new float[alpha.Length];
         for (int i = 0; i < coverage.Length; i++)
             coverage[i] = alpha[i] / 255f;

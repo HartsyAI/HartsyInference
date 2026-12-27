@@ -209,7 +209,7 @@ public static class CompatEndpoints
                 return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "Field 'input' must be non-empty.", "invalid_request_error");
 
             ModelSpec spec = ModelResolver.Resolve(req.Model, modelPathArg: null, Modality.Embedding);
-            EmbeddingRequest embeddingRequest = new EmbeddingRequest { Input = inputs };
+            EmbeddingRequest embeddingRequest = new EmbeddingRequest { Input = inputs, Memory = req.Hartsy?.Memory };
             try
             {
                 EmbeddingResult result = await queue.EnqueueAsync(() => engine.Embeddings.GenerateAsync(spec, embeddingRequest, ct), ct);

@@ -361,6 +361,7 @@ public sealed class SpeechGenerationRequest
 /// <summary>OpenAI embeddings request. <c>input</c> is kept as a raw <see cref="JsonElement"/> since OpenAI accepts either a single string or an array of strings — parsed in <c>CompatEndpoints</c> rather than a custom converter, since it's one call site. <c>encoding_format</c> only supports <c>"float"</c> (the default); OpenAI's <c>"base64"</c> option isn't implemented, so it's rejected rather than silently returning float arrays under a base64-shaped request. A <c>dimensions</c> request that doesn't match the model's real output width is rejected too — no truncation, since Matryoshka-style truncate-and-renormalize correctness hasn't been verified for the embedding models this engine actually ships.</summary>
 public sealed class EmbeddingsRequest
 {
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("input")] public JsonElement Input { get; set; }
     [JsonPropertyName("encoding_format")] public string EncodingFormat { get; set; } = "float";
