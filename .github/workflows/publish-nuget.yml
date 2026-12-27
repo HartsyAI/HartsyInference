@@ -43,7 +43,8 @@ concurrency:
 jobs:
   publish:
     name: Pack + push to NuGet.org
-    runs-on: ubuntu-latest
+    # CUDA 13.0.88 headers conflict with the rsqrt declarations on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -82,7 +83,7 @@ jobs:
           echo "Publishing version: $PREFIX-$SUFFIX"
 
       - name: Stage the complete CUDA release before evaluating MSBuild items
-        run: python3 tools/ptx/ptx.py stage "$RUNNER_TEMP/cuda-stage"
+        run: bash tools/ptx/rebuild.sh "$RUNNER_TEMP/cuda-stage"
 
       - name: Pack libraries
         env:

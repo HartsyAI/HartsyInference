@@ -54,6 +54,17 @@ def check(root, version, stage, feed, sources):
             dotnet("publish", "-c", "Release", "-f", framework, "--no-build", "--no-restore")
             verify(stage, output / "publish" / "Ptx")
 
+            # An upgrade can leave files newer than the replacement package in both output trees.
+            for directory in (output, output / "publish"):
+                stale = next((directory / "Ptx").glob("*.ptx"))
+                when = stale.stat().st_mtime + 86400
+                stale.write_bytes(b"old module")
+                os.utime(stale, (when, when))
+            dotnet("build", "-c", "Release", "-f", framework, "--no-restore")
+            verify(stage, output / "Ptx")
+            dotnet("publish", "-c", "Release", "-f", framework, "--no-build", "--no-restore")
+            verify(stage, output / "publish" / "Ptx")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
