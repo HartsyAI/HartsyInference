@@ -134,3 +134,30 @@ The Llama runs with a 3,840 MiB limit selected on-demand conversion and the back
 | Qwen3.5 single | 301 / 35 | 145.7 / 359.3 | 6.027 |
 
 The 3060 MovieRoll retest returned zero readbacks and maximum error 0.002360, below the unchanged 0.0025 threshold. The earlier failure remains in the historical results. The cause of the difference across those runs was not isolated.
+
+## Reusing a capped slot and running Granite experts
+
+On `1032b151e` with the same .547 kernels and devices, five processes completed 11 generations. The first Llama call on the 4090 retained 1,856 MiB of converted projections. Both later calls used a 5,450 MiB cap. Preview projected another 1,544.69 MiB for each call without changing the live cache setting. The first capped generation disabled further growth. The backend kept the same model, slot and 1,856 MiB of converted projections. Changes in GPU memory were +3,934, +64 and 0 MiB over the three calls.
+
+Granite used 40 prompt tokens. The offloaded route limited the expert device cache to 512 MiB and expert copies in RAM to 64 MiB. The cache held 511.90 MiB on the GPU and no copies on the host at sampling time. Cumulative hits rose from 782 to 1,575. The first call used 5,713 resident rows, 2,235 streamed and 116 computed on CPU. Both calls together processed 11,543 resident rows, 4,353 streamed and 232 on CPU. The OS reported zero physical read bytes and major faults. Storage was permitted and the planner reported `StorageBacked=false`. This is a warm filesystem measurement. Cold SSD latency and sustained paging are unverified.
+
+Pairs give first and second call values in MiB. Forecasts for the second call cover incremental needs. Device deltas are changes since the previous reading, so they omit transient peaks. The layer cuts matched the plan on both models.
+
+| Route and GPU | Forecast | Device delta |
+|---|---:|---:|
+| Granite resident, 4090 | 7580.03 / 6248.77 | 1026 / 0 |
+| Granite offload, 4090 | 2577.65 / 1575.99 | 810 / 32 |
+| Llama split, 4090, 11 layers | 3673.08 / 1544.17 | 2026 / 0 |
+| Llama split, 3060, 5 layers | 3278.40 / 2044.55 | 1339 / 0 |
+| Granite split, 4090, 16 layers | 5465.04 / 4615.94 | 662 / 0 |
+| Granite split, 3060, 8 layers | 3643.78 / 3175.12 | 515 / 0 |
+
+| Route | Generation seconds | Model first token ms | Decode tokens/s | Process peak RSS MiB |
+|---|---:|---:|---:|---:|
+| Llama roomy then capped | 2.0463 / 0.0709 | 229.61 / 14.50 | 122.78 / 135.00 | 3676.13 |
+| Granite resident | 1.5756 / 0.0421 | 289.24 / 16.21 | 32.94 / 47.89 | 1757.67 |
+| Granite offload | 2.0460 / 0.3462 | 305.90 / 56.99 | 3.59 / 3.60 | 1762.71 |
+| Llama split | 2.5587 / 0.0722 | 252.86 / 11.38 | 90.79 / 119.13 | 3947.41 |
+| Granite split | 2.0575 / 0.0475 | 338.49 / 18.05 | 24.44 / 41.96 | 2009.86 |
+
+The final capped Llama call took 0.0967 seconds with a 20.11 ms first token and 103.17 tokens/s. Each model produced the same decoded output across its tested routes. Logits were not compared. The short offload run traded much lower decode throughput for a smaller GPU footprint.
