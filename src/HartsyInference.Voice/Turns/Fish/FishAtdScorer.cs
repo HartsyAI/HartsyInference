@@ -11,6 +11,7 @@ namespace HartsyInference.Voice.Turns.Fish;
 public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
 {
     private const int Slots = 8;
+    private const int Preroll = 4;
     private const int AudioPad = 248076;
     private const int TurnSlot = 252237;
     private const int Playing = 252235;
@@ -27,6 +28,7 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
     private readonly Tensor _head;
     private readonly float[] _pcm = new float[Step + Overlap];
     private readonly int[] _ids = [TurnSlot, 248070, AudioPad, AudioPad, AudioPad, AudioPad, 248071, Idle];
+    private readonly float[]?[] _silence = new float[Preroll - 1][];
     private bool _started;
     private int _disposed;
 
@@ -81,7 +83,9 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
         try
         {
             audio.LoadWeights(weights, DType.BF16);
-            language = Qwen35Model.FromHuggingFace(weights, text, maxSequenceLength: 2000 * Slots);
+            // Start with ten seconds of rows. The Qwen trunk grows the cache on demand up to
+            // decoder rollover instead of committing a full ten-minute conversation at startup.
+            language = Qwen35Model.FromHuggingFace(weights, text, maxSequenceLength: 32 * Slots);
             return new FishAtdScorer(backend, audio, language);
         }
         catch
@@ -106,6 +110,30 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
         return _policy.ShouldInterrupt(window, cancellationToken);
     }
 
+    /// <summary>Run both prefill and streaming kernels on silence before attaching this scorer to a call.</summary>
+    /// <remarks>Optional. Use the same backend as the call. This operation cannot run concurrently with scoring.</remarks>
+    public void WarmUp(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_started) throw new InvalidOperationException("Warm up the classifier before the first window.");
+        float[] silence = new float[Step + Overlap];
+        VoiceInterruptionWindow window = new(Guid.Empty, 0, 0, true, silence.AsMemory(0, Step))
+        {
+            Lookahead = silence.AsMemory(Step)
+        };
+        Span<float> logits = stackalloc float[TurnIds.Length];
+        try
+        {
+            Score(window, null, logits, cancellationToken);
+            Score(window with { Reset = false, FirstSample = Step }, null, logits, cancellationToken);
+        }
+        finally
+        {
+            // Even a cancelled warm-up must leave the first real window on a fresh stream.
+            _started = false;
+        }
+    }
+
     /// <summary>Advance one 320 ms window. The previous step has already consumed its first 240 samples.</summary>
     internal void Score(VoiceInterruptionWindow window, FishTurnToken? resetPrefix, Span<float> logits, CancellationToken token)
     {
@@ -114,30 +142,57 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
             throw new ArgumentException("ATD requires 5120 samples, 240 lookahead samples and eight logits.");
         }
         token.ThrowIfCancellationRequested();
-        if (window.Reset || !_started)
+        bool reset = window.Reset || !_started;
+        int count = reset ? (Preroll + 1) * Slots : Slots;
+        int width = _language.DModel;
+        using Tensor rows = new(new TensorShape(1, count, width), DType.F32);
+        if (reset)
         {
             _language.ResetState();
             _mel.Reset();
             Array.Clear(_pcm);
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < Preroll; i++)
             {
-                if (i == 3) window.Samples.Span[..Overlap].CopyTo(_pcm.AsSpan(Step - Overlap));
-                Advance(_pcm.AsSpan(0, _mel.RequiredSamples), i == 0 ? TurnIds[0] : TurnSlot, false, false, default, token);
+                bool silent = i < Preroll - 1;
+                // The last preroll FFT includes real audio. Only the first three
+                // windows are independent of the caller. Advance the mel clock even on a hit.
+                if (!silent) window.Samples.Span[..Overlap].CopyTo(_pcm.AsSpan(Step - Overlap));
+                ReadOnlySpan<float> history = _mel.Append(_pcm.AsSpan(0, _mel.RequiredSamples));
+                Span<float> group = rows.AsSpan<float>().Slice(i * Slots * width, Slots * width);
+                if (silent && _silence[i] is { } cached)
+                {
+                    cached.CopyTo(group);
+                }
+                else
+                {
+                    Encode(group, history, i == 0 ? TurnIds[0] : TurnSlot, false, token);
+                    if (silent) _silence[i] = group.ToArray();
+                }
             }
             resetPrefix = null;
-            _started = true;
         }
         if (resetPrefix.HasValue) _language.ResetState();
         window.Samples.Span[Overlap..].CopyTo(_pcm);
         window.Lookahead.Span.CopyTo(_pcm.AsSpan(Step - Overlap));
         int prefix = resetPrefix is FishTurnToken background ? TurnIds[(int)background] : TurnSlot;
-        Advance(_pcm.AsSpan(0, Step), prefix, window.SpeakingTurn != 0, resetPrefix.HasValue, logits, token);
+        Encode(rows.AsSpan<float>()[^(width * Slots)..], _mel.Append(_pcm.AsSpan(0, Step), resetPrefix.HasValue),
+            prefix, window.SpeakingTurn != 0, token);
+
+        // Causal attention lets the whole reset run through the language model in one prefill.
+        using Tensor hidden = _language.ForwardEmbedsHidden(_backend, rows, count);
+        using Tensor last = new(new TensorShape(1, 1, width), DType.F32);
+        _backend.GatherRows(last, hidden, [count - 1]);
+        using Tensor scores = new(new TensorShape(1, 1, TurnIds.Length), DType.F32);
+        _backend.Linear(scores, last, _head, null);
+        _backend.Sync();
+        scores.AsReadOnlySpan<float>().CopyTo(logits);
+        _started = true;
     }
 
-    private void Advance(ReadOnlySpan<float> pcm, int prefix, bool playing, bool rollover, Span<float> logits, CancellationToken token)
+    private void Encode(Span<float> group, ReadOnlySpan<float> history, int prefix, bool playing, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        using Tensor encoded = _audio.Encode(_backend, _mel.Append(pcm, rollover));
+        using Tensor encoded = _audio.Encode(_backend, history);
         _backend.Sync();
         token.ThrowIfCancellationRequested();
         _ids[0] = prefix;
@@ -145,17 +200,8 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
         int width = _language.DModel;
         using Tensor rows = new(new TensorShape(1, Slots, width), DType.F32);
         _language.EmbedLookup(rows, _ids);
-        QwenOmniProcessor.SpliceAudioRows(_ids, AudioPad, rows.AsSpan<float>(), encoded.AsReadOnlySpan<float>(), width);
-        using Tensor hidden = _language.ForwardEmbedsHidden(_backend, rows, Slots);
-        if (logits.IsEmpty) return;
-
-        // Only the assistant-state row predicts a decision. Restrict projection to the eight turn tokens.
-        using Tensor last = new(new TensorShape(1, 1, width), DType.F32);
-        _backend.GatherRows(last, hidden, [Slots - 1]);
-        using Tensor scores = new(new TensorShape(1, 1, TurnIds.Length), DType.F32);
-        _backend.Linear(scores, last, _head, null);
-        _backend.Sync();
-        scores.AsReadOnlySpan<float>().CopyTo(logits);
+        rows.AsReadOnlySpan<float>().CopyTo(group);
+        QwenOmniProcessor.SpliceAudioRows(_ids, AudioPad, group, encoded.AsReadOnlySpan<float>(), width);
     }
 
     /// <summary>Release both towers and the selected output rows.</summary>
