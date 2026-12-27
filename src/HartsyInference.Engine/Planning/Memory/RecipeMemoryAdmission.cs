@@ -453,18 +453,22 @@ internal static class RecipeMemoryAdmission
 
     /// <summary>Fitting the minimum cannot establish a fit for generation.</summary>
     internal static MemoryFit PreviewHostLoad(HostMemoryReading machine, MemoryPolicy memory, VramTier tier,
-        HostMemoryEstimate estimate, string reason)
+        HostMemoryEstimate estimate, string reason, bool cached = false)
     {
         bool refused = false;
         try
         {
-            ValidateClaims(HostClaims(machine, memory, cached: false, estimate, streamed: false));
+            ValidateClaims(HostClaims(machine, memory, cached, estimate, streamed: false));
         }
         catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
         {
             reason = failure.Message;
             refused = failure is OutOfHostMemoryException;
         }
+        long reserve = memory.RamReserveBytes ?? 0;
+        long? free = machine.LoadRoom(memory.AllowsStorage) is long room ? Math.Max(0, room - reserve) : null;
+        // A rejected load still reports its minimum. Retained weights reduce current free memory already.
+        long required = cached ? 0 : HostLoadBytes(estimate, memory, streamed: false, cached: false);
         return new MemoryFit
         {
             Verdict = refused ? MemoryFitVerdict.Infeasible : MemoryFitVerdict.Unknown,
@@ -474,19 +478,27 @@ internal static class RecipeMemoryAdmission
             {
                 Verdict = refused ? HostMemoryVerdict.Infeasible : HostMemoryVerdict.Unknown,
                 Estimate = estimate,
+                Load = new HostLoadBudget(cached, required, MemoryReservation.Available("host", free),
+                    Math.Min(required, estimate.OwnedBytes), MemoryReservation.Available("commit", machine.AvailableCommitBytes), reserve),
                 TotalBytes = machine.TotalBytes,
                 Reason = reason,
             },
         };
     }
 
-    /// <summary>Check retained allocations against warm caps without reserving their bytes again.</summary>
-    internal static long CheckHostLimit(HostMemoryEstimate estimate, MemoryPolicy memory, bool streamed, bool cached)
+    private static long HostLoadBytes(HostMemoryEstimate estimate, MemoryPolicy memory, bool streamed, bool cached)
     {
         long hostBytes = HostBound(memory) ? estimate.OwnedBytes : EngineKnobs.HostRamRefuse.Value && streamed ? estimate.FirmBytes : 0;
         hostBytes = Math.Max(hostBytes, checked(estimate.StagedBytes + estimate.CpuWorkspaceBytes));
         if (cached) hostBytes -= estimate.ConversionScratchBytes;
         if (!memory.AllowsStorage) hostBytes = checked(hostBytes + estimate.AdditionalMappedBytes(cached));
+        return hostBytes;
+    }
+
+    /// <summary>Check retained allocations against warm caps without reserving their bytes again.</summary>
+    internal static long CheckHostLimit(HostMemoryEstimate estimate, MemoryPolicy memory, bool streamed, bool cached)
+    {
+        long hostBytes = HostLoadBytes(estimate, memory, streamed, cached);
         if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
         {
             string resource = estimate.FirstPromptBytes > 0 ? "Host RAM through the first prompt" : "Host RAM";

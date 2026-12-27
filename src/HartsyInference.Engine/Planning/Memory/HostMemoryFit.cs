@@ -12,6 +12,12 @@ public sealed record HostMemoryFit
     /// <summary>The machine's host RAM, as <c>HostMemoryInfo.TotalBytes</c> read it; null when unknown.</summary>
     public long? TotalBytes { get; init; }
 
+    /// <summary>Incremental load budget, when this forecast separates checkpoint load from generation.</summary>
+    public HostLoadBudget? Load { get; init; }
+
+    /// <summary>Known generation allocations for a mesh request, separate from checkpoint loading.</summary>
+    public MeshWorkspaceBudget? Mesh { get; init; }
+
     /// <summary>A one-line, user-facing explanation that names the requirement.</summary>
     public required string Reason { get; init; }
 }
