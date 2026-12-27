@@ -24,7 +24,7 @@ for name in (
     "vision-day7k", "offline-cpu7", "sd15-cpu8", "asr8", "kyutai8", "asr8r", "supplement8", "asr9d", "asr9j",
     "ab9u-branch1", "ab9u-branch2", "sp10a", "da10h", "sp10r", "sp10w",
     "rvc10z", "rvc10z2", "rvc11d", "rvc11d2", "rvc11g",
-    "sp12b", "da12d", "cosy12j", "hr12n", "llama12q",
+    "sp12b", "da12d", "cosy12j", "hr12n", "llama12q", "mesh12z", "mesh12za",
 ):
     BATCHES[RUNS / name] = name
 DEFAULTS = tuple(directory for directory in BATCHES if directory.is_dir())

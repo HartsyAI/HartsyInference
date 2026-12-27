@@ -243,6 +243,10 @@ checks. The direct pipeline reached its 425.3 s cap. No complete 3D output was v
 
 A later Hunyuan3D Mini CPU case used the 256 by 256 shapes fixture with one flow step, grid 16 and seed 42. The worker timed out after 360 seconds without producing a GLB. Its sampled peak working set was 10,197 MiB with 6,811 MiB private. The model still has no dedicated memory estimate.
 
+The extended Hunyuan3D Mini retry at `a3d8a8162` exposed a default CPU failure after 171.059 s. F16 activations reached an F32-only linear operation. Peak working set was 11,642,978,304 bytes and sampled private memory reached 7,805,366,272 bytes. A small double-stream and single-stream block fixture reproduced the same failure with `numerics.ditF16` enabled and passed with it disabled. Both settings passed after gating the fast path on the backend's F16 activation capability.
+
+A fresh CPU process ran the same checkpoint and inputs with the fix. Both attempts had a 1,200 s timeout and a 7 GiB physical RAM stop floor. The fixed run launched with 21,955,690,496 bytes of RAM and 40,880,668,672 bytes of commit available. It completed in 220.831 s, with a peak working set of 11,679,838,208 bytes and 7,843,467,264 sampled private bytes. The 2,708-byte GLB had 30 finite vertex positions and 56 triangles, each with three distinct indices between 0 and 29. This verifies a low-grid CPU generation and valid geometry buffers. Visual quality, the default step count, larger grids and GPU behavior remain unverified here.
+
 The Grog3D CPU shape encoder consumed 1,900,498 cells from the saved real input and produced 4,436 latent cells, matching the upstream count. The maximum absolute difference was 1.34 × 10⁻⁵ and relative RMS was 3.34 × 10⁻⁷. Encoding took 342.6 s. The testhost peaked at 5.43 GiB working set. This is encoder parity only. The separate Paint 2.0 worker never started because available physical memory remained below the 16 GiB campaign threshold during the 180 s admission window.
 
 The CPU BiRefNet 512 and Dynamic tests each compared 14 stages with their local reference tensors. Preprocessing matched exactly. No pixel among 307,200 differed from its reference matte by more than one 8-bit level. Worst relative RMS differences were 7.40 × 10⁻⁶ and 1.53 × 10⁻⁵. Peak working sets were 2,632,560,640 and 2,810,712,064 bytes. These test the CPU pipeline directly and bypass Auto placement.
@@ -320,7 +324,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 196 recorded attempts. Of those, 94 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 44 distinct catalog keys, including 28 without a completed CLI run in the original snapshot. Combined coverage is 62 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 198 recorded attempts. Of those, 95 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, two timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 45 distinct catalog keys, including 29 without a completed CLI run in the original snapshot. Combined coverage is 63 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -331,7 +335,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Fx | 5 | 1 | 0 | 0 | 6 |
 | Image | 1 | 0 | 2 | 53 | 56 |
 | LiveMusic | 0 | 0 | 0 | 1 | 1 |
-| Mesh | 0 | 1 | 4 | 17 | 22 |
+| Mesh | 1 | 0 | 4 | 17 | 22 |
 | Music | 0 | 0 | 0 | 12 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
@@ -342,7 +346,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Vision | 24 | 1 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 62 | 3 | 14 | 245 | 324 |
+| Total | 63 | 2 | 14 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 

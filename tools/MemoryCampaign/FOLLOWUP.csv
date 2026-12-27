@@ -15,6 +15,8 @@ additional,case-C8E08E9FEAA5F50A,Mesh,hunyuan3d,,,unexecuted,host-unavailable,,,
 idle,case-2BCA6A57C3415813,Mesh,hunyuan3d,,,unexecuted,host-unavailable,,,13752225792,32350769152
 additional,case-917EFBB8819B23B5,Mesh,hunyuan3d-fast,,,unexecuted,host-unavailable,,,7709880320,31034900480
 idle,case-1535EE26A1A5E7E1,Mesh,hunyuan3d-fast,,,unexecuted,host-unavailable,,,14917296128,33953206272
+mesh12z,case-FAF576D2EEC9E185,Mesh,hunyuan3d-mini,,,timeout,failed,171059,11642978304,22593761280,41310674944
+mesh12za,case-0F3AEEB01DAE7591,Mesh,hunyuan3d-mini,,,timeout,completed,220831,11679838208,21955690496,40880668672
 additional,case-215B65C4F757BAA4,Mesh,hunyuan3d-mv,,,unexecuted,host-unavailable,,,7712018432,31036964864
 idle,case-9413E01614B1924C,Mesh,hunyuan3d-mv,,,unexecuted,host-unavailable,,,17632464896,38649802752
 additional,case-FD9EB05CA41D10BE,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,7709921280,31034900480

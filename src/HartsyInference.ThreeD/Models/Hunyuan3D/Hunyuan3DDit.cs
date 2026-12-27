@@ -180,8 +180,8 @@ public sealed unsafe class Hunyuan3DDit : IHunyuan3DDenoiser
         // F16 hot path (numerics.ditF16): one cast into F16 at the block-loop boundary — the double/single blocks
         // dtype-follow their input, so the whole loop runs in F16 (half the HBM traffic + F16 tensor-core GEMMs).
         // The timestep-modulation vec stays F32; the final layer casts back to F32 below. Matches Python fp16.
-        DType act = DitDtype.Act;
-        if (act == DType.F16)
+        // The CPU linear kernels require F32 inputs and outputs even when the GPU fast path is enabled.
+        if (backend.SupportsF16Activations && DitDtype.Act == DType.F16)
         {
             Tensor imgF = new(img.Shape, DType.F16); backend.CastToF16(imgF, img);
             Tensor txtF = new(txt.Shape, DType.F16); backend.CastToF16(txtF, txt);

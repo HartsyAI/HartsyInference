@@ -80,14 +80,14 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | CLI | 283 | 9 |
 | Diffusion | 1,832 | 19 |
 | Audio | 1,190 | 21 |
-| ThreeD | 1,457 | 1 |
+| ThreeD | 1,459 | 1 |
 | Vision | 217 | 1 |
 | Vision.Dinov3 | 55 | 0 |
 | Voice | 63 | 0 |
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,284** | **115** |
+| **Total** | **13,286** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
