@@ -106,6 +106,26 @@ def summarize(catalog, directories):
     return sorted(rows, key=lambda r: (r.Modality, r.Model, r.CatalogVariant, r.SelectorVariant, r.Batch, r.Case)), pending
 
 
+def modality_coverage(catalog, rows):
+    """One outcome per original catalog key. Completed overrides earlier pressure or timeouts."""
+    states = {key: {status} for key, status in catalog.items()}
+    for row in rows:
+        states[row.Modality, row.Model, row.CatalogVariant].add(row.Status)
+    totals = {}
+    for (modality, _, _), statuses in states.items():
+        counts = totals.setdefault(modality, [0, 0, 0, 0])
+        if "completed" in statuses:
+            outcome = 0
+        elif statuses.intersection({"failed", "host-pressure", "commit-pressure", "timeout", "missing-output", "worker-error"}):
+            outcome = 1
+        elif statuses - {"unexecuted"}:
+            outcome = 2
+        else:
+            outcome = 3
+        counts[outcome] += 1
+    return dict(sorted(totals.items()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", type=Path, nargs="*", default=DEFAULTS)
@@ -129,6 +149,9 @@ def main():
     print(f"Completed {len(passed)}/{len(rows)} reported attempts. {pending} case directories lack results.")
     print(f"{len(set(passed))} distinct completed keys, {len(set(passed) - prior)} newly completed.")
     print(f"Original {len(prior)}/{len(catalog)}. Combined {len(prior.union(passed))}/{len(catalog)}.")
+    print("Modality | Completed | Unsuccessful | Preflight only | Untried | Total")
+    for modality, counts in modality_coverage(catalog, rows).items():
+        print(modality, *counts, sum(counts), sep=" | ")
 
 
 if __name__ == "__main__":

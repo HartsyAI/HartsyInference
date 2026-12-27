@@ -49,11 +49,13 @@ internal static class Program
                 return 130;
             }
         }
-        if (args.Length < 3 || (args[0] == "run" && args.Length != 4) || (args[0] == "preview" && args.Length is not (4 or 5)))
+        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-asr" ||
+            (args[0] == "preview" && args.Length is not (4 or 5)))
         {
             Console.Error.WriteLine("usage: MemoryCampaign <inventory.csv> <results-dir> <model-root> [model-root ...]");
             Console.Error.WriteLine("       MemoryCampaign preview <paths.csv> <output.jsonl> <model-root> [backend]");
             Console.Error.WriteLine("       MemoryCampaign warm <local.gguf> <backend>");
+            Console.Error.WriteLine("       MemoryCampaign warm-asr <selector> <model-root> <audio> <backend>");
             Console.Error.WriteLine("       MemoryCampaign run <cli> <cases.json> <results-dir>");
             return 2;
         }

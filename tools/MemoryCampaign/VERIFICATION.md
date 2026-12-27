@@ -161,7 +161,29 @@ Two CPU checks used the installed music model components without generating audi
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 144 results, 52 finished with an output, 88 could not start under current host pressure, three stopped when available RAM dropped during a run, and one timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 145 results, 52 finished with an output, 88 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+
+The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Untried includes keys without a resolved local checkpoint. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
+
+| Modality | Output | Unsuccessful | Preflight only | Untried | Total |
+|---|---:|---:|---:|---:|---:|
+| Decision | 0 | 0 | 0 | 2 | 2 |
+| Embedding | 0 | 0 | 0 | 1 | 1 |
+| Fx | 5 | 1 | 0 | 0 | 6 |
+| Image | 1 | 0 | 2 | 53 | 56 |
+| LiveMusic | 0 | 0 | 0 | 1 | 1 |
+| Mesh | 0 | 1 | 4 | 17 | 22 |
+| Music | 0 | 0 | 0 | 12 | 12 |
+| Restore | 0 | 0 | 0 | 15 | 15 |
+| Signal | 1 | 0 | 0 | 0 | 1 |
+| Speech | 14 | 0 | 7 | 9 | 30 |
+| Text | 4 | 0 | 3 | 71 | 78 |
+| Transcribe | 7 | 0 | 0 | 2 | 9 |
+| Video | 1 | 0 | 1 | 28 | 30 |
+| Vision | 22 | 3 | 0 | 27 | 52 |
+| VoiceConvert | 2 | 0 | 0 | 0 | 2 |
+| World | 0 | 0 | 0 | 7 | 7 |
+| Total | 57 | 5 | 17 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 
@@ -178,13 +200,16 @@ The local CPU CLI used the same speech fixture with the new Whisper profile. All
 
 The mandatory allocation is a lower bound. Private peaks exceeded it by 58–66 million bytes on the completed runs. Process overhead, input and feature buffers and forward workspaces are outside this estimate. Mapped pages can also contribute to the working set. The forecast stays unknown when these are the only measurements. DistilWhisper needed 3,025,623,040 bytes for conversions plus a 39,895,040-byte decode cache, and the replay never reached its 17 GiB launch threshold. Its earlier completion predates the profile.
 
-The new `warm-asr` check on the CPU repeated this fixture twice in one process per selector. Each of the six cycles observed a cold runner, a cached runner and then a cold preview after explicit unload. All twelve calls produced a nonempty transcript identical across the four calls for their selector. Times include decoding the waveform. Other work was active, so elapsed time alone cannot identify a speedup.
+The new `warm-asr` check on the CPU repeated this fixture twice in one process per selector. Each of the eight cycles observed a cold runner, a cached runner and then a cold preview after explicit unload. All sixteen calls produced a nonempty transcript identical across the four calls for their selector. Times include decoding the waveform. Other work was active, so elapsed time alone cannot identify a speedup.
 
 | Selector | Cycle 1 cold / warm ms | Cycle 2 cold / warm ms | Process peak working set in bytes | Final working set after unload in bytes |
 |---|---:|---:|---:|---:|
 | whisper:tiny | 3,996 / 1,707 | 1,994 / 1,951 | 280,485,888 | 99,287,040 |
 | whisper:tiny.en | 3,497 / 2,138 | 2,203 / 1,661 | 280,756,224 | 98,533,376 |
 | whisper:small | 28,162 / 21,989 | 15,743 / 15,068 | 1,204,674,560 | 90,292,224 |
+| distilwhisper:large-v3 | 124,427 / 80,646 | 92,877 / 79,266 | 4,703,825,920 | 3,110,445,056 |
+
+DistilWhisper ran with 14 GiB free at launch as the minimum for this separate check. The warm forecast fell from 3,065,518,080 bytes to 39,895,040 because conversions were already resident. After the final unload the next preview reported a cold runner, yet private memory was still 3,074,895,872 bytes. Dropping a model reference does not immediately return the managed heap to Windows. The table uses process-reported working set peaks. The external sampler overflowed a 32-bit counter on this run, so no sampled private peak is reported for it.
 
 For Whisper Small the second cold run retained 1,055,670,272 working-set bytes at return. The following warm run unloaded its runner and left 90,292,224 bytes. The observed decrease of 965,378,048 bytes is close to the 966,995,880-byte mapping. Process readings include runtime activity and cannot establish that every page belonged to the mapping.
 
@@ -192,7 +217,7 @@ For Whisper Small the second cold run retained 1,055,670,272 working-set bytes a
 
 NeuTTS Air ran on CPU without a reference in 142.664 s. The worker peaked at 3,358,408,704 bytes of working set and 2,212,687,872 sampled private bytes. Its mono PCM16 WAV had 34,080 samples at 24 kHz, with values ranging from -19,059 to 25,339. This verifies a non-silent output. Voice quality and the spoken content remain unchecked.
 
-After a competing video job finished, Kim Vocal 2 completed in 137.949 s, Resemble Enhance in 97.882 s, F5 v1-base in 166.327 s and Fish Speech 1.4 in 25.647 s. SparkTTS 0.5B took 518.951 s. Fish Speech 1.5 took 262.101 s and IndexTTS 1.5 took 319.531 s. Both Qwen3TTS 0.6B variants produced audio, with CustomVoice at 96.029 s and Base at 497.225 s. StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The Deformer small run stopped at its 720 s timeout with a sampled peak working set of 1.51 GiB. The low-memory retries completed both the native ONNX and safetensors variants of Piper, multiple Whisper checkpoints, DA3 Small, PocketTTS and two Kokoro copies.
+After a competing video job finished, Kim Vocal 2 completed in 137.949 s, Resemble Enhance in 97.882 s, F5 v1-base in 166.327 s and Fish Speech 1.4 in 25.647 s. SparkTTS 0.5B took 518.951 s. Fish Speech 1.5 took 262.101 s and IndexTTS 1.5 took 319.531 s. Both Qwen3TTS 0.6B variants produced audio, with CustomVoice at 96.029 s and Base at 497.225 s. StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The Deformer small run stopped at its 720 s timeout with a sampled peak working set of 1.51 GiB. A retry of the same DeFormer model also timed out after 1,800 s at 1,620,197,376 bytes peak working set. It still had 10.60 GiB of physical headroom when stopped. The low-memory retries completed both the native ONNX and safetensors variants of Piper, multiple Whisper checkpoints, DA3 Small, PocketTTS and two Kokoro copies.
 
 BiRefNet general finished the 101 by 113 abstract portrait fixture on CPU in 127.757 s. Its working set peaked at 4.92 GiB. The matte and cutout PNGs decoded, but the mask was uniformly zero. A separate shapes control with a circle and square on white completed in 189.551 s. Both shapes had sampled alpha 254 and the background sample was zero. BiRefNet Matting completed in 583.201 s on the shapes fixture. Both runs produced nonconstant masks and the standalone matte equaled the cutout alpha. This is a structural check. Matting did not select the square at the sampled point.
 
